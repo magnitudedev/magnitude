@@ -2342,7 +2342,8 @@ struct prefill_direct {
         device const Operand *keys, device const Operand *values, device float *partials, device float *statistics,
         ulong M, ulong R, float scale, bool softplus, threadgroup const prefill_interval *intervals,
         threadgroup const prefill_run *runs, uint kv_head, uint partition, device const Operand *query_rows,
-        uint head, ulong first_token, device const float *sinks) {
+        uint head, ulong first_token, uint tiles_lo, uint tiles_hi, prefill_selection selection, uint tile,
+        device const float *sinks) {
         constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
         constexpr uint KV = SEISMIC_DIM_KV;
         score_op score;
@@ -2421,9 +2422,50 @@ struct prefill_direct {
                 product.run(p, v, output);
             };
 
+            // A WorkList (B > 0) walks its query tile's listed key tiles, every
+            // key masked per row against both its span bounds and the selection
+            // bitmap, clamped to the current decoded-history round's interval.
+            for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
+                const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
+                const ulong span = ulong(entry.x);
+                const int tile_first = entry.y;
+                const prefill_interval interval = intervals[span];
+                const int lo = metal::max(tile_first, interval.lo);
+                const int hi = metal::min(tile_first + int(TILE), interval.hi);
+                if (lo >= hi)
+                    continue;
+                const bool historical = span < R;
+                const prefill_rows rows{visible, fresh, R, span, historical, 0, 0, selection};
+                const auto rows_at = [&](int at) {
+                    return historical ? history.direct(at, kv_head)
+                        : direct_rows<Operand>{keys + kv_head * W, values + kv_head * W, 0, int(M) + int(KEYS)};
+                };
+                for (int first = lo; first < hi;) {
+                    const direct_rows<Operand> operands = rows_at(first);
+                    const int start = operands.start(first, KEYS);
+                    const int next = metal::min(metal::min(first + int(KEYS), operands.limit()), hi);
+                    k_tensor k(const_cast<device Operand *>(operands.keys + operands.offset(start)), k_extents(),
+                        metal::array<int32_t, 2>{1, int32_t(KV * W)});
+                    score.run(q, k, scores);
+                    float x[ELEMENTS];
+                    ATTENTION_UNROLL
+                    for (uint16_t i = 0; i < ELEMENTS; ++i) {
+                        const auto at = scores.get_multidimensional_index(i);
+                        const uint token = uint(first_token) + uint(at[1]);
+                        const int2 bounds = token < rows_total ? rows.at(token) : int2(0);
+                        const int rlo = metal::max(first, bounds.x);
+                        const int rhi = metal::min(next, bounds.y);
+                        const int t = start + int(at[0]);
+                        x[i] = t >= rlo && t < rhi && rows.reads(token, t) ? scores[i] * scale : -INFINITY;
+                    }
+                    absorb(x, operands.values + operands.offset(start));
+                    first = next;
+                }
+            }
+
             // The threadgroup's runs (`schedule`), so the loop over a run's
             // steps keeps nothing of the span walk in registers.
-            const uint count = uint(runs[0].first);
+            const uint count = selection.words == 0 ? uint(runs[0].first) : 0u;
             for (uint entry = 1; entry <= count; ++entry) {
                 const prefill_run run = runs[entry];
                 const bool historical = run.span < uint(R);
@@ -2562,23 +2604,26 @@ inline void prefill_windows(History history, device const Scalar *query, device 
         for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
             const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
             const ulong index = ulong(entry.x);
-            const int first = entry.y;
             const prefill_interval interval = intervals[index];
+            const int first = metal::max(entry.y, interval.lo);
+            const int hi = metal::min(entry.y + int(KEYS), interval.hi);
+            if (first >= hi)
+                continue;
             const bool historical = index < R;
             const prefill_rows rows{visible, fresh, R, index, historical, 0, 0, selection};
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                history.template stage_key<THREADS>(staged, first, hi, kv_head, thread_index);
             else
-                prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, keys, first, hi, kv_head, thread_index);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::scores(query_rows, staged, Form::PITCH, first, false, rows, first_token, M, scale, state);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                history.template stage_value<THREADS>(staged, first, hi, kv_head, thread_index);
             else
-                prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, values, first, hi, kv_head, thread_index);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::accumulate(staged, Form::PITCH, window_first, state);
@@ -2698,7 +2743,7 @@ inline void prefill_owned_direct(PREFILL_OWNED_PARAMETERS) {
     Form::windows(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M, R, scale,
         softplus, intervals, reinterpret_cast<threadgroup const prefill_run *>(intervals + R + 1), kv_head,
         partition, queries + (own.first_token * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP + own.head) * ATTENTION_W, own.head,
-        own.first_token, sinks);
+        own.first_token, tiles_lo, tiles_hi, selection, tile, sinks);
 }
 #endif
 
@@ -3576,10 +3621,15 @@ inline void prefill_attend(History history, device const Scalar *query, device c
     } else {
 #if SEISMIC_HAS_TENSOR_OPS
         if constexpr (PREFILL_DIRECT != 0) {
-            if (thread_index == 0)
-                prefill_direct<QT, History>::schedule(history, intervals,
-                    reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1), M, R, kv_head, stored, tiles_lo,
-                    tiles_hi);
+            if (thread_index == 0) {
+                if (selection.words == 0) {
+                    prefill_direct<QT, History>::schedule(history, intervals,
+                        reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1), M, R, kv_head, stored, tiles_lo,
+                        tiles_hi);
+                } else {
+                    reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1)[0] = prefill_run{0, int(stored), 0u, 0u};
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             prefill_owned_direct<QT, History>(PREFILL_OWNED_ARGUMENTS);
         } else if constexpr (prefill_tensors_fit(QT)) {

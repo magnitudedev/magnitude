@@ -47,10 +47,10 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     SEISMIC_RESULT_4_PARAM(indexer_query_cells),                                        \
     SEISMIC_RESULT_5_PARAM(indexer_key_cells),                                          \
     device uchar *normalized [[buffer(SEISMIC_BUFFER_SCRATCH_NORMALIZED)]],             \
-    device float *packed [[buffer(SEISMIC_BUFFER_SCRATCH_PACKED)]],                     \
-    device half *token_factors [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_FACTORS)]],        \
+    device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
+    device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
     device half *factors [[buffer(SEISMIC_BUFFER_SCRATCH_FACTORS)]],                    \
-    device float *token_scales [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_SCALES)]],         \
+    device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *scales [[buffer(SEISMIC_BUFFER_SCRATCH_SCALES)]],                     \
     device const float *query_scale [[buffer(SEISMIC_BUFFER_QUERY_SCALE)]],             \
     device const float *gate_scale [[buffer(SEISMIC_BUFFER_GATE_SCALE)]],               \
@@ -171,6 +171,26 @@ kernel void attention_project_gemm(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMEN
 template <uint TALL_M, uint TALL_K, uint STAGERS>
 kernel void attention_project_tall(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     PROJECTION_SEGMENTED_TALL;
+}
+#endif
+#ifdef SEISMIC_FORMING_ATTENTION_PROJECT_QUANTIZE
+kernel void attention_project_quantize(PROJECTION_ARGUMENTS, PROJECTION_THREADGROUP_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_QUANTIZE;
+}
+#endif
+#ifdef SEISMIC_FORMING_ATTENTION_PROJECT_COEFFICIENTS
+kernel void attention_project_coefficients(PROJECTION_ARGUMENTS, PROJECTION_ITEM_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_COEFFICIENTS;
+}
+#endif
+#ifdef SEISMIC_FORMING_ATTENTION_PROJECT_INT8
+kernel void attention_project_int8(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8;
+}
+#endif
+#ifdef SEISMIC_FORMING_ATTENTION_PROJECT_UNSERVED
+kernel void attention_project_unserved(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_UNSERVED;
 }
 #endif
 #ifdef SEISMIC_FORMING_ATTENTION_PROJECT_GEMV_ROWS

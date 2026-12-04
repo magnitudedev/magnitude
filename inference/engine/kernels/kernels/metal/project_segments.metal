@@ -32,10 +32,10 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     SEISMIC_RESULT_3_PARAM(y3_cells),                                                   \
     device uchar *staged [[buffer(SEISMIC_BUFFER_SCRATCH_STAGED)]],                     \
     device uchar *fragments [[buffer(SEISMIC_BUFFER_SCRATCH_FRAGMENTS)]],               \
-    device float *packed [[buffer(SEISMIC_BUFFER_SCRATCH_PACKED)]],                     \
-    device half *token_factors [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_FACTORS)]],        \
+    device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
+    device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
     device half *factors [[buffer(SEISMIC_BUFFER_SCRATCH_FACTORS)]],                    \
-    device float *token_scales [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_SCALES)]],         \
+    device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *scales [[buffer(SEISMIC_BUFFER_SCRATCH_SCALES)]],                     \
     device const float *w0_scale [[buffer(SEISMIC_BUFFER_W0_SCALE)]],                   \
     device const float *w1_scale [[buffer(SEISMIC_BUFFER_W1_SCALE)]],                   \
@@ -149,6 +149,26 @@ kernel void project_segments_gemm(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENT
 template <uint TALL_M, uint TALL_K, uint STAGERS>
 kernel void project_segments_tall(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     PROJECTION_SEGMENTED_TALL;
+}
+#endif
+#ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_QUANTIZE
+kernel void project_segments_quantize(PROJECTION_ARGUMENTS, PROJECTION_THREADGROUP_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_QUANTIZE;
+}
+#endif
+#ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_COEFFICIENTS
+kernel void project_segments_coefficients(PROJECTION_ARGUMENTS, PROJECTION_ITEM_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_COEFFICIENTS;
+}
+#endif
+#ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_INT8
+kernel void project_segments_int8(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8;
+}
+#endif
+#ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_UNSERVED
+kernel void project_segments_unserved(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_UNSERVED;
 }
 #endif
 #ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_PACK

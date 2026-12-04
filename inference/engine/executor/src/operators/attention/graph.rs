@@ -113,7 +113,10 @@ impl<'a, G: GraphDraft + 'a> Clone for SelectionGraphEntries<'a, G> {
 /// The WorkList prefill of a selected read's history codec.
 pub(crate) enum SelectedPrefillEntries<'a, G: GraphDraft + 'a> {
     Dense(G::Binding<'a, attention_prefill::Entry>),
-    AffineK8V4(G::Binding<'a, attention_prefill_k8v4::Entry>),
+    AffineK8V4 {
+        prefill: G::Binding<'a, attention_prefill_k8v4::Entry>,
+        prefill_listed: Option<G::Binding<'a, attention_prefill_k8v4::Entry>>,
+    },
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for SelectedPrefillEntries<'a, G> {}
@@ -249,9 +252,13 @@ impl<'a> From<&'a AttentionKernels> for AttentionGraphEntries<'a, NativeGraph> {
                         SelectedPrefillKernel::Dense(kernel) => {
                             SelectedPrefillEntries::Dense(kernel)
                         }
-                        SelectedPrefillKernel::AffineK8V4(kernel) => {
-                            SelectedPrefillEntries::AffineK8V4(kernel)
-                        }
+                        SelectedPrefillKernel::AffineK8V4 {
+                            prefill,
+                            prefill_listed,
+                        } => SelectedPrefillEntries::AffineK8V4 {
+                            prefill,
+                            prefill_listed: prefill_listed.as_ref(),
+                        },
                     },
                 }),
             low_rank_query: kernels
@@ -603,7 +610,10 @@ impl CheckedAttentionEntries {
             absorbed: self.absorbed.as_ref().map(|absorbed| G::bind_ranged(&absorbed[..])),
             selection: self.selection.as_ref().map(|selection| {
                 selection.entries(match self.history.encoding() {
-                    HistoryEncoding::Affine => SelectedPrefillEntries::AffineK8V4(G::bind(&self.mix[..])),
+                    HistoryEncoding::Affine => SelectedPrefillEntries::AffineK8V4 {
+                        prefill: G::bind(&self.mix[..]),
+                        prefill_listed: self.lists.then(|| G::bind(&self.mix[..])),
+                    },
                     _ => SelectedPrefillEntries::Dense(G::bind(&self.mix[..])),
                 })
             }),
@@ -620,10 +630,10 @@ impl CheckedAttentionEntries {
 }
 
 /// Whether `binding`'s prefill graphs may list their launch's history row
-/// tiles where its device reads decoded history: an affine history read
-/// whole (a selected read's WorkList prefill lists none).
+/// tiles where its device reads decoded history: any affine history read
+/// (both dense `B = 0` and selected WorkList `B > 0`).
 pub(crate) fn lists_history_tiles(binding: AttentionBinding) -> bool {
-    binding.history.encoding() == HistoryEncoding::Affine && binding.selection.is_none()
+    binding.history.encoding() == HistoryEncoding::Affine
 }
 
 /// A layer's attention form: the static axes its history codec's fused
@@ -2137,12 +2147,26 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
     // tiles sizes its per-call history storage by them, never by the store's
     // reservation; a class that lists none (and an injection-only route,
     // which attends to nothing) reads the history in place.
-    let listed = match &history {
-        AttentionHistoryEntries::AffineK8V4 {
-            prefill_listed: Some(kernel),
-            ..
-        } if !decode && !inject_only && !numbers.history_tiles.is_zero() => Some(*kernel),
-        _ => None,
+    let listed = if !decode && !inject_only && !numbers.history_tiles.is_zero() {
+        match (&selected_prefill, &history) {
+            (
+                Some(SelectedPrefillEntries::AffineK8V4 {
+                    prefill_listed: Some(kernel),
+                    ..
+                }),
+                _,
+            ) => Some(*kernel),
+            (
+                None,
+                AttentionHistoryEntries::AffineK8V4 {
+                    prefill_listed: Some(kernel),
+                    ..
+                },
+            ) => Some(*kernel),
+            _ => None,
+        }
+    } else {
+        None
     };
     let tile_dimensions = dimensions
         .iter()
@@ -2603,7 +2627,9 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
                 .slice_leading(0, 0)
                 .reshape(&[Dim::from(0), Dim::from(1)]);
             let kernel = match &selected_prefill {
-                Some(SelectedPrefillEntries::AffineK8V4(selected)) => selected,
+                Some(SelectedPrefillEntries::AffineK8V4 { prefill, .. }) => {
+                    listed.as_ref().unwrap_or(prefill)
+                }
                 None => listed.as_ref().unwrap_or(prefill),
                 Some(_) => return Err("a selected prefill of another codec".into()),
             };

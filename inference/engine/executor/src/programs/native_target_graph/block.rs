@@ -59,7 +59,11 @@ fn slot_lists(
     match slot.mixer() {
         crate::MixerProgramSlot::Attention(binding) => {
             crate::operators::attention::graph::lists_history_tiles(binding)
-                && state.lists_history_tiles(backend, binding.shape.widths.width)
+                && state.lists_history_tiles(
+                    backend,
+                    binding.shape.widths.width,
+                    binding.selection.is_some(),
+                )
         }
         _ => false,
     }

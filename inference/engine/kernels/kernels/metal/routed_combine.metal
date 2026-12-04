@@ -114,7 +114,7 @@ kernel void routed_combine_int8_rows(COMBINE_ARGUMENTS, PROJECTION_THREADGROUP_A
     if constexpr (!projection::int8_path<packets::W1, packets::W2>())
         return;
     COMBINE_EXPANSION;
-    projection::int8_quantize<packets::int8<packets::W1>::interleaved>(in, COMBINE_INT8_OPERAND, m, k,
+    projection::int8_quantize(in, COMBINE_INT8_OPERAND, m, k,
         index, thread_index, lane, 1.0f);
 }
 #endif
@@ -229,7 +229,7 @@ kernel void routed_combine_down_int8_rows(COMBINE_ARGUMENTS, PROJECTION_THREADGR
     if constexpr (!projection::int8_path<packets::W0>())
         return;
     COMBINE_DOWN;
-    projection::int8_quantize<packets::int8<packets::W0>::interleaved>(in, COMBINE_INT8_OPERAND, m, k,
+    projection::int8_quantize(in, COMBINE_INT8_OPERAND, m, k,
         index, thread_index, lane, 1.0f);
 }
 #endif

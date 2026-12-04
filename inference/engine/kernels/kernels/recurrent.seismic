@@ -107,11 +107,11 @@ native gated_delta_project for metal from "metal/gated_delta_project.metal":
     static (H, PT, NM, NK, NV, W, QB, ZB)
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight)
     scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * H * 2) when M > 16 or M >= MATRIX_FROM
-    launch gated_delta_project_stage before batch when (M > 16 or M >= MATRIX_FROM) and (M <= 64 or TALL == 0 or PACK == 1):
+    launch gated_delta_project_stage before batch when (M > 16 or M >= MATRIX_FROM) and (M <= 64 or TALL == 0 or INT8 == 1 or PACK == 1):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch gated_delta_project_stage_tall before tall when M > 64 and TALL == 1 and PACK == 0:
+    launch gated_delta_project_stage_tall before tall when M > 64 and TALL == 1 and INT8 == 0 and PACK == 0:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)

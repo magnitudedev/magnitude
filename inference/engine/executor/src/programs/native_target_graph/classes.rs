@@ -767,7 +767,11 @@ pub(super) fn block_listings(
         crate::MixerProgramSlot::Attention(binding)
             if crate::operators::attention::graph::lists_history_tiles(binding) =>
         {
-            state.decoded_history_form(backend, binding.shape.widths.width)
+            state.decoded_history_form(
+                backend,
+                binding.shape.widths.width,
+                binding.selection.is_some(),
+            )
         }
         _ => None,
     };
@@ -818,6 +822,9 @@ pub(super) fn block_classes(
                 if lists {
                     for &listed in &listings.tiles {
                         classes.push((rows, segments, slot_count, listed, 0));
+                        if scores {
+                            classes.push((rows, segments, slot_count, listed, 1));
+                        }
                     }
                 }
             }

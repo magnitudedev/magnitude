@@ -456,8 +456,9 @@ pub fn reads_decoded_history(
     backend: BackendName,
     tensor_operations: bool,
     head_width: u64,
+    selected: bool,
 ) -> bool {
-    DecodedHistoryForm::of(backend, tensor_operations, head_width).is_some()
+    DecodedHistoryForm::of(backend, tensor_operations, head_width, selected).is_some()
 }
 
 /// How a form of the affine K8/V4 prefill entry that reads history decoded
@@ -482,15 +483,24 @@ pub enum DecodedHistoryForm {
 
 impl DecodedHistoryForm {
     /// The form a device of `backend` has for heads of `head_width`
-    /// columns, if any ([`reads_decoded_history`]).
-    pub fn of(backend: BackendName, tensor_operations: bool, head_width: u64) -> Option<Self> {
+    /// columns, if any ([`reads_decoded_history`]). Selected (`B > 0`)
+    /// WorkList prefills list decoded history tiles only where the backend's
+    /// selected entry admits `L = 1` (Metal 4 tensor operations).
+    pub fn of(
+        backend: BackendName,
+        tensor_operations: bool,
+        head_width: u64,
+        selected: bool,
+    ) -> Option<Self> {
         match backend {
             BackendName::Metal
-                if tensor_operations || matches!(head_width, 128 | 256 | 512) =>
+                if tensor_operations || (!selected && matches!(head_width, 128 | 256 | 512)) =>
             {
                 Some(Self::Windowed)
             }
-            BackendName::Cuda if matches!(head_width, 32 | 64 | 128 | 256 | 512) => {
+            BackendName::Cuda
+                if !selected && matches!(head_width, 32 | 64 | 128 | 256 | 512) =>
+            {
                 Some(Self::Staged)
             }
             _ => None,
@@ -1717,8 +1727,8 @@ impl StateResourcePlan {
     /// their launch's rows see, beside the class that lists none: where the
     /// planned device has a form of the affine prefill entry that reads
     /// history decoded for the call ([`reads_decoded_history`]).
-    pub fn lists_history_tiles(&self, backend: BackendName, head_width: u64) -> bool {
-        self.decoded_history_form(backend, head_width).is_some()
+    pub fn lists_history_tiles(&self, backend: BackendName, head_width: u64, selected: bool) -> bool {
+        self.decoded_history_form(backend, head_width, selected).is_some()
     }
 
     /// The form of the affine prefill entry that reads this plan's history
@@ -1730,8 +1740,9 @@ impl StateResourcePlan {
         &self,
         backend: BackendName,
         head_width: u64,
+        selected: bool,
     ) -> Option<DecodedHistoryForm> {
-        DecodedHistoryForm::of(backend, self.tensor_operations(), head_width)
+        DecodedHistoryForm::of(backend, self.tensor_operations(), head_width, selected)
             .filter(|_| self.codec == KvCodec::AffineK8V4)
     }
 
@@ -2677,14 +2688,17 @@ mod slab_plan_tests {
     /// graph is sealed for a class its form does nothing different at.
     #[test]
     fn the_decoded_history_form_declares_its_smallest_listing_class() {
-        let form = |backend, tensor_operations, width| {
-            DecodedHistoryForm::of(backend, tensor_operations, width)
+        let form = |backend, tensor_operations, width, selected| {
+            DecodedHistoryForm::of(backend, tensor_operations, width, selected)
         };
-        assert_eq!(form(BackendName::Metal, true, 64), Some(DecodedHistoryForm::Windowed));
-        assert_eq!(form(BackendName::Metal, false, 256), Some(DecodedHistoryForm::Windowed));
-        assert_eq!(form(BackendName::Metal, false, 64), None);
-        assert_eq!(form(BackendName::Cuda, false, 64), Some(DecodedHistoryForm::Staged));
-        assert_eq!(form(BackendName::Cpu, false, 256), None);
+        assert_eq!(form(BackendName::Metal, true, 64, false), Some(DecodedHistoryForm::Windowed));
+        assert_eq!(form(BackendName::Metal, true, 256, true), Some(DecodedHistoryForm::Windowed));
+        assert_eq!(form(BackendName::Metal, false, 256, false), Some(DecodedHistoryForm::Windowed));
+        assert_eq!(form(BackendName::Metal, false, 256, true), None);
+        assert_eq!(form(BackendName::Metal, false, 64, false), None);
+        assert_eq!(form(BackendName::Cuda, false, 64, false), Some(DecodedHistoryForm::Staged));
+        assert_eq!(form(BackendName::Cuda, true, 256, true), None);
+        assert_eq!(form(BackendName::Cpu, false, 256, false), None);
         assert_eq!(DecodedHistoryForm::Windowed.smallest_listing_tiles(), Some(16));
         assert_eq!(DecodedHistoryForm::Staged.smallest_listing_tiles(), None);
     }

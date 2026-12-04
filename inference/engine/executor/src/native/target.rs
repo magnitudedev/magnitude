@@ -615,7 +615,10 @@ pub struct SelectionKeyKernels {
 #[derive(Clone, Debug)]
 pub enum SelectedPrefillKernel {
     Dense(NativeKernel<attention_prefill::Entry>),
-    AffineK8V4(NativeKernel<attention_prefill_k8v4::Entry>),
+    AffineK8V4 {
+        prefill: NativeKernel<attention_prefill_k8v4::Entry>,
+        prefill_listed: Option<NativeKernel<attention_prefill_k8v4::Entry>>,
+    },
 }
 
 /// A sublayer's output entries by its `SublayerTail`: the operator's own

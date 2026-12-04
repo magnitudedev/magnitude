@@ -53,6 +53,16 @@ inline void write_grid(device int *grid, uint x, uint y) {
     grid[2] = 1;
 }
 
+// Swizzle `(tile.x, tile.y)` within 4-row-block vertical strips so consecutive
+// M-tiles of the same expert share their weight tiles in L2 cache while keeping
+// activation blocks resident across N-tiles (bijection on `[0, grid.x) x [0, grid.y)`).
+inline uint2 swizzle_tile(uint3 tile, uint3 grid) {
+    const uint group_y = tile.y & ~3u;
+    const uint group_h = min(4u, grid.y - group_y);
+    const uint flat = (tile.y - group_y) * grid.x + tile.x;
+    return uint2(flat / group_h, group_y + (flat % group_h));
+}
+
 // The grids of an expert pass over `rows` grouped rows and `used` blocks of
 // `tile_rows` rows (`routed_experts`): a stage threadgroup per row, a
 // quantize threadgroup per block row, and `subtiles` row tiles of each used
@@ -632,7 +642,7 @@ inline projection::int8_scratch int8_forms(device uchar *operand, ulong operand_
     device uchar *block_sums = row_scales + operand_rows * (columns / 32u) * 2u;
     return projection::int8_scratch{operand, reinterpret_cast<device half *>(row_scales),
         reinterpret_cast<device half *>(block_sums), reinterpret_cast<device float *>(table),
-        reinterpret_cast<device half *>(table + int8_coef_bytes(rows, columns))};
+        reinterpret_cast<device half *>(table + int8_coef_bytes(rows, columns)), nullptr};
 }
 template <typename Packing>
 inline Packing packing_table(device uchar *table, uint rows, uint columns, bool sums) {

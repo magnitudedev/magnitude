@@ -27,15 +27,10 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],                 \
     device float *small_partials [[buffer(SEISMIC_BUFFER_SCRATCH_SMALL_PARTIALS)]],     \
     device uchar *fragments [[buffer(SEISMIC_BUFFER_SCRATCH_FRAGMENTS)]],               \
-    device uchar *quantized [[buffer(SEISMIC_BUFFER_SCRATCH_QUANTIZED)]],               \
-    device half *row_scales [[buffer(SEISMIC_BUFFER_SCRATCH_ROW_SCALES)]],              \
-    device half *block_sums [[buffer(SEISMIC_BUFFER_SCRATCH_BLOCK_SUMS)]],              \
-    device float *down_coefficients [[buffer(SEISMIC_BUFFER_SCRATCH_DOWN_COEFFICIENTS)]], \
-    device half *down_biases [[buffer(SEISMIC_BUFFER_SCRATCH_DOWN_BIASES)]],            \
-    device float *packed [[buffer(SEISMIC_BUFFER_SCRATCH_PACKED)]],                     \
-    device half *token_factors [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_FACTORS)]],        \
+    device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
+    device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
     device half *down_factors [[buffer(SEISMIC_BUFFER_SCRATCH_DOWN_FACTORS)]],          \
-    device float *token_scales [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_SCALES)]],         \
+    device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *down_scales [[buffer(SEISMIC_BUFFER_SCRATCH_DOWN_SCALES)]],           \
     device const float *down_scale [[buffer(SEISMIC_BUFFER_DOWN_SCALE)]],               \
     device const float *down_bound [[buffer(SEISMIC_BUFFER_DOWN_BOUND)]],               \
@@ -73,10 +68,8 @@ kernel void dense_output_stage(PROJECTION_ARGUMENTS,
 
 #define PROJECTION_GROUPS 1
 #define PROJECTION_GEMV_INPUT(x) const auto x = raw
-#define PROJECTION_INT8_SCRATCH \
-    const projection::int8_scratch scratch{quantized, row_scales, block_sums, down_coefficients, down_biases}
-#define PROJECTION_PACKING_SCRATCH \
-    const projection::packing_scratch scratch{packed, token_factors, token_scales, down_factors, down_scales}
+#define PROJECTION_FACTORS down_factors
+#define PROJECTION_SCALES down_scales
 #define PROJECTION_BOUNDS                                                               \
     constexpr uint BOUNDS = SEISMIC_DIM_DB != 0 ? 1 : 0;                                \
     const projection::packing_bounds<BOUNDS> bounds{{down_bound}}

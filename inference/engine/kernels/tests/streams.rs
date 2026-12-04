@@ -1604,7 +1604,7 @@ fn metal_stream_mix_up_admits_tall_k64_at_rank_320() {
             .1
     }, &[])
     .unwrap();
-    assert_eq!(default_spec.param("TALL"), Some(0), "dense bf16 stream_mix_up defaults to TALL=0 (direct gemm)");
+    assert_eq!(default_spec.param("TALL"), Some(1), "dense bf16 stream_mix_up defaults to TALL=1 (tall gemm)");
     let specialization = declared::declared(&device, &entry, |name| {
         statics[..3]
             .iter()
@@ -1720,10 +1720,13 @@ fn metal_stream_mix_down_64x32_split4_defaults_and_odd_tails() {
     }
 }
 
-/// On Metal without tensor operations, `q3k` (`PACK_FOLDS == 2`) and `iq4xs`
-/// (`PACK_RESIDUE == 1`) route to `TALL = 1, PACK = 0, TALL_K = 128` by default
-/// in both dense (`dense_output`) and stacked routed (`routed_experts`)
-/// projections, while single-fold `q4k` retains `PACK = 1`.
+/// On Metal without tensor operations (`device.tensor_ops == 0`), `q3k`
+/// (`PACK_FOLDS == 2`, `row_bytes < 16`) and `iq4xs` (`PACK_RESIDUE == 1`)
+/// route to `TALL = 1, PACK = 0, TALL_K = 128` by default in dense (`dense_output`)
+/// projections, while single-fold `q4k` retains `PACK = 1`. Stacked routed
+/// (`routed_experts`) projections default to `TALL = 0, DOWN_TALL = 0` when
+/// `PACK = 0 / DOWN_PACK = 0`, admit explicit `TALL = 1, DOWN_TALL = 1` with
+/// `TALL_K = 128, DOWN_TALL_K = 128`, and retain `PACK = 1` for `q2g64`.
 #[test]
 fn metal_q3k_and_iq4xs_default_to_tall_k128() {
     let backend = seismic::BackendName::Metal;
@@ -1732,44 +1735,52 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
     let iq4xs = seismic::Element::stored("iq4xs", resident).unwrap();
     let q4k = seismic::Element::stored("q4k", resident).unwrap();
     let q2g64 = seismic::Element::stored("q2g64", resident).unwrap();
-    fn default_metal_spec<E: seismic::Entry>(
+    fn metal_floor_spec<E: seismic::Entry>(
         elements: &[(&str, seismic::Element)],
         statics: impl Fn(&str) -> u64,
+        params: &[(&str, u64)],
     ) -> seismic::NativeSpecialization {
         let backend = seismic::BackendName::Metal;
         let native = seismic::generated::native_implementation_at::<E>(backend, elements)
             .unwrap()
             .expect("Metal native implementation");
         let bound = native.at_device(&seismic::device::BackendFloor(backend));
-        let at = bound
+        let with_statics = bound
             .statics
             .iter()
             .fold(seismic::NativeSpecialization::new(), |at, name| {
                 at.with_static(name.clone(), statics(name))
             });
+        let at = params
+            .iter()
+            .fold(with_statics, |at, &(name, value)| at.with_param(name, value));
         bound.default_specialization(&at).unwrap()
     }
     let dense_tall = crate::common::metal_launch::<magnitude_kernels::dense_output::Entry>("tall");
     for (name, weight) in [("q3k", q3k), ("iq4xs", iq4xs)] {
-        let spec = default_metal_spec::<magnitude_kernels::dense_output::Entry>(
+        let spec = metal_floor_spec::<magnitude_kernels::dense_output::Entry>(
             &[("A", seismic::Element::bf16()), ("DW", weight)],
             |dim| match dim {
                 "H" | "F" => 512,
-                "DS" | "DB" => 0,
+                "SN" => 1,
+                "IN" | "DS" | "DB" => 0,
                 other => panic!("unexpected static {other}"),
             },
+            &[],
         );
         assert_eq!(spec.param("TALL"), Some(1), "dense_output {name} defaults to TALL=1");
         assert_eq!(spec.param("PACK"), Some(0), "dense_output {name} defaults to PACK=0");
         assert_eq!(spec.launch_param(dense_tall, "TALL_K"), Some(128), "dense_output {name} defaults to TALL_K=128");
     }
-    let q4k_spec = default_metal_spec::<magnitude_kernels::dense_output::Entry>(
+    let q4k_spec = metal_floor_spec::<magnitude_kernels::dense_output::Entry>(
         &[("A", seismic::Element::bf16()), ("DW", q4k)],
         |dim| match dim {
             "H" | "F" => 512,
-            "DS" | "DB" => 0,
+            "SN" => 1,
+            "IN" | "DS" | "DB" => 0,
             other => panic!("unexpected static {other}"),
         },
+        &[],
     );
     assert_eq!(q4k_spec.param("PACK"), Some(1), "dense_output q4k retains PACK=1");
 
@@ -1780,28 +1791,45 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
         ("iq4xs", iq4xs, iq4xs, iq4xs),
         ("mixed_iq4xs_q3k", iq4xs, q3k, q3k),
     ] {
-        let spec = default_metal_spec::<magnitude_kernels::routed_experts::Entry>(
+        let routed_statics = |dim: &str| match dim {
+            "H" | "F" => 512,
+            "T" => 32,
+            "GS" | "US" | "LB" => 0,
+            other => panic!("unexpected static {other}"),
+        };
+        let default_spec = metal_floor_spec::<magnitude_kernels::routed_experts::Entry>(
             &[
                 ("A", seismic::Element::bf16()),
                 ("EGW", gate),
                 ("EUW", up),
                 ("EDW", down),
             ],
-            |dim| match dim {
-                "H" | "F" => 512,
-                "T" => 32,
-                "GS" | "US" | "LB" => 0,
-                other => panic!("unexpected static {other}"),
-            },
+            routed_statics,
+            &[],
         );
-        assert_eq!(spec.param("TALL"), Some(1), "routed_experts {name} defaults to TALL=1");
-        assert_eq!(spec.param("PACK"), Some(0), "routed_experts {name} defaults to PACK=0");
-        assert_eq!(spec.launch_param(routed_tall, "TALL_K"), Some(128), "routed_experts {name} defaults to TALL_K=128");
-        assert_eq!(spec.param("DOWN_TALL"), Some(1), "routed_experts {name} defaults to DOWN_TALL=1");
-        assert_eq!(spec.param("DOWN_PACK"), Some(0), "routed_experts {name} defaults to DOWN_PACK=0");
-        assert_eq!(spec.launch_param(routed_down_tall, "DOWN_TALL_K"), Some(128), "routed_experts {name} defaults to DOWN_TALL_K=128");
+        assert_eq!(default_spec.param("TALL"), Some(0), "routed_experts {name} defaults to TALL=0 when PACK=0");
+        assert_eq!(default_spec.param("PACK"), Some(0), "routed_experts {name} defaults to PACK=0");
+        assert_eq!(default_spec.param("DOWN_TALL"), Some(0), "routed_experts {name} defaults to DOWN_TALL=0 when DOWN_PACK=0");
+        assert_eq!(default_spec.param("DOWN_PACK"), Some(0), "routed_experts {name} defaults to DOWN_PACK=0");
+
+        let tall_spec = metal_floor_spec::<magnitude_kernels::routed_experts::Entry>(
+            &[
+                ("A", seismic::Element::bf16()),
+                ("EGW", gate),
+                ("EUW", up),
+                ("EDW", down),
+            ],
+            routed_statics,
+            &[("TALL", 1), ("DOWN_TALL", 1)],
+        );
+        assert_eq!(tall_spec.param("TALL"), Some(1), "routed_experts {name} admits TALL=1");
+        assert_eq!(tall_spec.param("PACK"), Some(0), "routed_experts {name} explicit TALL=1 keeps PACK=0");
+        assert_eq!(tall_spec.launch_param(routed_tall, "TALL_K"), Some(128), "routed_experts {name} TALL=1 selects TALL_K=128");
+        assert_eq!(tall_spec.param("DOWN_TALL"), Some(1), "routed_experts {name} admits DOWN_TALL=1");
+        assert_eq!(tall_spec.param("DOWN_PACK"), Some(0), "routed_experts {name} explicit DOWN_TALL=1 keeps DOWN_PACK=0");
+        assert_eq!(tall_spec.launch_param(routed_down_tall, "DOWN_TALL_K"), Some(128), "routed_experts {name} DOWN_TALL=1 selects DOWN_TALL_K=128");
     }
-    let q2g64_spec = default_metal_spec::<magnitude_kernels::routed_experts::Entry>(
+    let q2g64_spec = metal_floor_spec::<magnitude_kernels::routed_experts::Entry>(
         &[
             ("A", seismic::Element::bf16()),
             ("EGW", q2g64),
@@ -1814,6 +1842,7 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
             "GS" | "US" | "LB" => 0,
             other => panic!("unexpected static {other}"),
         },
+        &[],
     );
     assert_eq!(q2g64_spec.param("PACK"), Some(1), "routed_experts q2g64 retains PACK=1");
 }
