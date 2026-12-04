@@ -143,6 +143,41 @@ impl DomainError {
         };
         Self::Capacity(CapacityError::from_short(resource, &short))
     }
+
+    /// Classify a `seismic::ExecutionError` capacity or allocation refusal into
+    /// a typed [`CapacityError`] targeting the store that refused it:
+    /// [`ResourceKind::HostStaging`] when a split-store device's driver
+    /// reported [`seismic::RefusalReading::Host`], else
+    /// [`ResourceKind::DeviceMemory`].
+    pub(crate) fn execution_capacity_refusal(
+        execution: &seismic::ExecutionError,
+        split_host: bool,
+        device_bytes: u64,
+        host_bytes: u64,
+    ) -> Option<crate::CapacityError> {
+        let is_host = split_host
+            && matches!(
+                execution,
+                seismic::ExecutionError::DeviceRefused {
+                    reading: seismic::RefusalReading::Host,
+                    ..
+                }
+            );
+        let resource = if is_host {
+            ResourceKind::HostStaging
+        } else {
+            ResourceKind::DeviceMemory
+        };
+        let fallback = if is_host { host_bytes } else { device_bytes };
+        if let Some((required, available)) = execution.capacity_refusal() {
+            let required = if fallback > 0 { fallback.max(required) } else { required };
+            return Some(CapacityError::new(resource, required, available));
+        }
+        if matches!(execution, seismic::ExecutionError::AllocationFailed(_)) {
+            return Some(CapacityError::new(resource, fallback.max(1), 0));
+        }
+        None
+    }
 }
 
 impl std::fmt::Display for DomainError {
@@ -3110,16 +3145,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 AllocationError::Tensor(error)
                 | AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
             )) => match error {
-                seismic::TensorError::Execution(execution)
-                    if execution.capacity_refusal().is_some()
-                        || matches!(execution, seismic::ExecutionError::AllocationFailed(_)) =>
-                {
-                    let (required, available) = execution.capacity_refusal().unwrap_or((1, 0));
-                    DomainError::Capacity(CapacityError::new(
-                        ResourceKind::DeviceMemory,
-                        required,
-                        available,
-                    ))
+                seismic::TensorError::Execution(execution) => {
+                    if let Some(capacity) = DomainError::execution_capacity_refusal(
+                        execution,
+                        ledgers.has_separate_host(),
+                        0,
+                        0,
+                    ) {
+                        DomainError::Capacity(capacity)
+                    } else {
+                        DomainError::Device(DeviceError::Execution(format!("component import: {error}")))
+                    }
                 }
                 other => DomainError::Device(DeviceError::Execution(format!("component import: {other}"))),
             },

@@ -593,6 +593,12 @@ impl DeviceLedgers {
         &self.host
     }
 
+    /// Whether the device's own memory and host RAM are distinct stores
+    /// (discrete GPU rather than unified memory).
+    pub fn has_separate_host(&self) -> bool {
+        !Arc::ptr_eq(&self.device.store, &self.host.store)
+    }
+
     /// The granule pool of `class` of the store `device` places `contract`
     /// in, opened at `granule`: its blocks whole granules the backend's
     /// allocations waste least on ([`seismic::block_bytes`],
