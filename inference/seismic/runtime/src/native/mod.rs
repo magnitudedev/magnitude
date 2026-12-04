@@ -1530,11 +1530,73 @@ fn cpu_route(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Identify prepared packed-weight projection compute launches eligible for
+    // SMT sibling scaling at logical `M == 1`: strictly driven by the checked
+    // `formation` metadata (single-group ungrouped operands sharing one logical
+    // row-count dimension, bound to packed weights, sole non-staging compute
+    // launch with automatic worker count).
+    let has_packed_weights = bindings.iter().any(|(element, representation)| {
+        implementation.cpu_binding(entry, element) == Some(seismic_lang::checked::CpuBinding::Weights)
+            && matches!(
+                seismic_lang::registry::representation_info(representation).kind,
+                seismic_lang::registry::RepresentationKind::PackedRows(_)
+            )
+    });
+    let formation_row_dim = implementation.formation.as_ref().and_then(|formation| {
+        if !has_packed_weights || formation.operands.is_empty() {
+            return None;
+        }
+        let mut dim_idx: Option<usize> = None;
+        for operand in &formation.operands {
+            if operand.groups != seismic_lang::checked::NativeNatExpr::Constant(1) {
+                return None;
+            }
+            let seismic_lang::checked::NativeNatExpr::Dimension(ref dim_name) = operand.rows else {
+                return None;
+            };
+            let idx = entry.dimensions.iter().position(|d| d == dim_name)?;
+            match dim_idx {
+                None => dim_idx = Some(idx),
+                Some(prev) if prev != idx => return None,
+                Some(_) => {}
+            }
+        }
+        dim_idx
+    });
+    let compute_launches = implementation
+        .launches
+        .iter()
+        .enumerate()
+        .filter(|(idx, launch)| {
+            !launch.staging
+                && implementation
+                    .formation
+                    .as_ref()
+                    .is_none_or(|f| *idx != f.launch as usize)
+        })
+        .count();
+    let smt_single_row_dim = implementation
+        .launches
+        .iter()
+        .enumerate()
+        .map(|(idx, launch)| {
+            let eligible = compute_launches == 1
+                && !launch.staging
+                && launch.grid.is_none()
+                && workers[idx] == 0
+                && implementation
+                    .formation
+                    .as_ref()
+                    .is_some_and(|f| idx != f.launch as usize);
+            eligible.then_some(formation_row_dim).flatten()
+        })
+        .collect::<Vec<_>>();
     Ok(cpu::CpuRoute {
         opened: opened.clone(),
         tier,
         launches,
         workers,
+        smt_single_row_dim,
         params,
     })
 }
@@ -5188,6 +5250,127 @@ mod issue_lifecycle_tests {
         assert!(!matches!(device.native.order.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
             "the order lock is released");
         assert!(tensor.allocation().try_acquire(true).is_some(), "the device permit is released");
+    }
+
+    #[test]
+    fn prepared_packed_projection_marks_only_compute_launch_smt_eligible() {
+        static KERNELS: CpuNativeKernels = CpuNativeKernels {
+            digest: "smt-projection-route",
+            elements: &[],
+            launches: &[
+                CpuLaunchVariants {
+                    kernel: "form",
+                    variants: &crate::native::cpu::UNRUN_VARIANTS,
+                },
+                CpuLaunchVariants {
+                    kernel: "proj_rows",
+                    variants: &crate::native::cpu::UNRUN_VARIANTS,
+                },
+            ],
+        };
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "proj.seismic".into(),
+            text: "\
+fn proj[M, N, K](x: &tensor[M, K] f32, w: &tensor[N, K] W) -> tensor[M, N] f32:
+    let mut out = tensor[M, N] f32
+    parallel for m in 0..M:
+        parallel for n in 0..N:
+            let mut sum = 0.0
+            for k in 0..K:
+                sum = sum + x[m, k] * f32(w[n, k])
+            out[m, n] = sum
+    return out
+
+projection quantized for cpu:
+    let FORM_ROWS = M for tiled
+    params (ROWS in [8, 4, 2, 1] default 8, arithmetic form INT8 in [0, 1] default 0 for tiled)
+    scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand formed (INT8 == 1) for tiled
+    scratch rows bytes (M * K * 4) operand rows for tiled
+    launch form for tiled:
+        threadgroups (FORM_ROWS, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+native proj for cpu from \"proj.rs\":
+    project quantized tiled (W) over (M, K) operand (x)
+    launch proj_rows:
+        threadgroups (ceil_div(N, ROWS), 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"
+            .into(),
+        }]))
+        .expect("proj source checks");
+        let entry = module.entry_named("proj").expect("proj entry");
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let q4k = seismic_lang::registry::representation("q4k@rows8").expect("q4k@rows8 representation");
+        let prepared = NativePrepared::prepare(
+            &device,
+            &module,
+            entry,
+            ElementBindings::new().bind("W", q4k),
+            NativeSpecialization::new().with_param("ROWS", 8).with_param("INT8", 1),
+            Some(&KERNELS),
+        )
+        .expect("packed projection prepares");
+        let NativeRoute::Cpu(route) = &prepared.route else {
+            unreachable!("CPU device prepares a CPU route");
+        };
+        assert_eq!(route.smt_single_row_dim, vec![None, Some(0)]);
+        // Staging/form launch stays on physical cores even at M == 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[0], route.smt_single_row_dim[0], &[1, 2560, 2560], 64),
+            8
+        );
+        // Compute launch scales to sibling count at logical M == 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[1], route.smt_single_row_dim[1], &[1, 2560, 2560], 64),
+            16
+        );
+        // Compute launch stays on physical cores at M > 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[1], route.smt_single_row_dim[1], &[2, 2560, 2560], 64),
+            8
+        );
+
+        // Unpacked weight binding (f32) is never SMT-eligible.
+        let f32_rep = seismic_lang::registry::representation("f32").expect("f32 representation");
+        let unpacked = NativePrepared::prepare(
+            &device,
+            &module,
+            entry,
+            ElementBindings::new().bind("W", f32_rep),
+            NativeSpecialization::new().with_param("ROWS", 8).with_param("INT8", 0),
+            Some(&KERNELS),
+        )
+        .expect("unpacked projection prepares");
+        let NativeRoute::Cpu(unpacked_route) = &unpacked.route else {
+            unreachable!("CPU device prepares a CPU route");
+        };
+        assert_eq!(unpacked_route.smt_single_row_dim, vec![None, None]);
+
+        let x = Arc::new(
+            TensorInner::zeros(&crate::memory::Charges::tally(&device), f32_rep, &[1, 16]).unwrap(),
+        );
+        let w = Arc::new(
+            TensorInner::zeros(&crate::memory::Charges::tally(&device), f32_rep, &[16, 16]).unwrap(),
+        );
+        let mut args = EncodedArgs::new();
+        args.push_tensor(x);
+        args.push_tensor(w);
+        let call = unpacked
+            .prepare_call(
+                &mut ScratchArena::new(crate::memory::Charges::tally(&device)),
+                args,
+                None,
+                Parking::Unanswered,
+            )
+            .unwrap();
+        let calls = [call];
+        StandaloneCalls { kernel: &unpacked, calls: &calls }
+            .submit(1, false)
+            .unwrap();
     }
 
     #[test]

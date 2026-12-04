@@ -319,14 +319,26 @@ const fn least<C: Codes, K: Coefficients, V: Vectors>() -> i32 {
 /// Lane `r` of pair `i` of `out`, for pairs `0..packets`: the codes
 /// (`codes[u][r]`, per unit of `unit` values) of row `r`'s 16-value groups
 /// `2 i` and `2 i + 1`, times `factor`, as the low and high 16-bit halves.
+///
+/// # Safety
+/// The caller's tier has AVX2 (`V::QUANTIZED_DOTS >= 1`).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn group_pairs(codes: &[[i32; 8]; UNITS], unit: usize, factor: i32, packets: usize, out: &mut [[i32; 8]; Q8_BLOCK / PACKET]) {
-    for (i, out) in out.iter_mut().enumerate().take(packets) {
-        let (low, high) = (&codes[2 * i * 16 / unit], &codes[(2 * i + 1) * 16 / unit]);
-        for r in 0..8 {
-            // Each product fits 16 bits (asserted where `tile` makes them).
-            out[r] = ((low[r] * factor) & 0xffff) | ((high[r] * factor) << 16);
+unsafe fn group_pairs(codes: &[[i32; 8]; UNITS], unit: usize, factor: i32, packets: usize, out: &mut [[i32; 8]; Q8_BLOCK / PACKET]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let f = _mm256_set1_epi32(factor);
+        let mask = _mm256_set1_epi32(0xffff);
+        for (i, out) in out.iter_mut().enumerate().take(packets) {
+            let lo = _mm256_loadu_si256(codes[2 * i * 16 / unit].as_ptr().cast());
+            let hi = _mm256_loadu_si256(codes[(2 * i + 1) * 16 / unit].as_ptr().cast());
+            let (lo, hi) = if factor == 1 {
+                (lo, hi)
+            } else {
+                (_mm256_mullo_epi32(lo, f), _mm256_mullo_epi32(hi, f))
+            };
+            let packed = _mm256_or_si256(_mm256_and_si256(lo, mask), _mm256_slli_epi32::<16>(hi));
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), packed);
         }
     }
 }
@@ -354,6 +366,11 @@ pub trait Source: Copy {
     /// `step` lies in the source's block.
     #[cfg(target_arch = "aarch64")]
     unsafe fn neon(self, step: usize, quad: usize) -> std::arch::aarch64::int8x16_t;
+
+    /// Prefetch the cache lines of packet `local` in the lookahead block, if any.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn prefetch_packet(self, _local: usize) {}
 
     /// Step `step`'s values, without quantized dots.
     fn values(self, step: usize) -> [i8; 32];
@@ -399,6 +416,10 @@ impl Source for Decoded<'_> {
 struct Spans<C, K, V> {
     low: *const u8,
     high: *const u8,
+    #[cfg(target_arch = "x86_64")]
+    pf_low: *const u8,
+    #[cfg(target_arch = "x86_64")]
+    pf_high: *const u8,
     codes: PhantomData<(C, K, V)>,
 }
 
@@ -551,6 +572,8 @@ pub(super) unsafe fn decode_b_panel_i8_256_rows8<C: Codes, K: Coefficients, cons
             let spans = Spans::<C, K, V> {
                 low: at.plane(RowPlaneRole::Codes),
                 high: at.plane(RowPlaneRole::High),
+                pf_low: std::ptr::null(),
+                pf_high: std::ptr::null(),
                 codes: PhantomData,
             };
 
@@ -693,6 +716,38 @@ impl<C: Codes, K: Coefficients, V: Vectors> Source for Spans<C, K, V> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn prefetch_packet(self, local: usize) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let panel = Self::PANEL;
+        // Budget <= 2 prefetches per packet (<= 16 per block, matching L1D LFB
+        // depth): 64-byte stride for 4-bit single-plane panels (128 B/packet),
+        // 128-byte stride (relying on L2 spatial prefetch for the companion
+        // line) on wider multi-plane / 8-bit panels.
+        let step = if panel.high == 0 && panel.low <= 4 { 64 } else { 128 };
+        if !self.pf_low.is_null() {
+            let pkt_bytes = 32 * panel.low as usize;
+            if pkt_bytes >= step {
+                let base = self.pf_low.wrapping_add(local * pkt_bytes);
+                let mut off = 0;
+                while off < pkt_bytes {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(base.wrapping_add(off).cast()) };
+                    off += step;
+                }
+            } else if local % (step / pkt_bytes) == 0 {
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(self.pf_low.wrapping_add(local * pkt_bytes).cast()) };
+            }
+        }
+        if panel.high > 0 && !self.pf_high.is_null() {
+            let pkt_bytes = 32 * panel.high as usize;
+            let stride = (128 / pkt_bytes).max(1);
+            if local % stride == 0 {
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(self.pf_high.wrapping_add(local * pkt_bytes).cast()) };
+            }
+        }
+    }
+
     fn values(self, _: usize) -> [i8; 32] {
         unreachable!("spans are read in place only with quantized dots")
     }
@@ -717,8 +772,13 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
 ) {
     let (blocks, strips) = (crate::quant::blocks(k), m.div_ceil(R));
     assert!(x.len() == strips * blocks && out.len() == m * n, "{m} x {n} products of {blocks} blocks");
+    #[cfg(target_arch = "x86_64")]
+    if const { C::PANEL.is_some() && V::QUANTIZED_DOTS >= 1 } && m == 1 {
+        if unsafe { tile_single_panel::<C, K, STORAGE, V, R>(first, geometry, n, x, k, out) } {
+            return;
+        }
+    }
     out.fill(0.0);
-    let mut panel = Panel([[0; 32]; STEPS]);
     let mut side = Side {
         widen: [[1; 8]; UNITS],
         minimums: [[0; 8]; UNITS],
@@ -740,6 +800,81 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
         for r in live..8 {
             rows[r] = rows[0];
         }
+        // Strip `s` against `source`, as wide as its rows.
+        macro_rules! strip {
+            ($source:expr, $s:expr, $b:expr, $packets:expr) => {{
+                let (x, width) = (&x[$s * blocks + $b], (m - R * $s).min(R));
+                let out = &mut out[R * $s * n + group..];
+                // A strip is at most `R` rows wide: the widths above `R`
+                // are never compiled.
+                macro_rules! wide {
+                    ($w:literal) => {
+                        if const { $w <= R } {
+                            unsafe { strip::<C, K, V, _, $w, R>($source, &side, x, $packets, width, live, n, out) }
+                        } else {
+                            unreachable!("a strip is at most {R} rows wide")
+                        }
+                    };
+                }
+                match width {
+                    1 => wide!(1),
+                    2 => wide!(2),
+                    3 | 4 => wide!(4),
+                    _ => wide!(8),
+                }
+            }};
+        }
+        if tiled && V::QUANTIZED_DOTS >= 1 && strips == 1 {
+            #[cfg(target_arch = "x86_64")]
+            let next_group_row0 = (m == 1 && group + 8 < n)
+                .then(|| geometry.row(first.wrapping_add((group + 8) * geometry.stride)));
+            for b in 0..blocks {
+                #[cfg(target_arch = "x86_64")]
+                let (mut pf_low, mut pf_high) = (std::ptr::null(), std::ptr::null());
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if m == 1 {
+                        (pf_low, pf_high) =
+                            prefetch_lookahead_2::<STORAGE>(&rows[0], next_group_row0.as_ref(), b, blocks);
+                    } else if b + 1 < blocks {
+                        let next = At::group(&rows[0], (b + 1) * (Q8_BLOCK / STORAGE));
+                        next.prefetch_codes();
+                        let scales = next.plane(RowPlaneRole::Scales);
+                        if !scales.is_null() {
+                            unsafe { _mm_prefetch::<_MM_HINT_T0>(scales.cast()) };
+                        }
+                    } else if group + 8 < n {
+                        let next_rows = geometry.rows::<8>(first.wrapping_add((group + 8) * geometry.stride));
+                        At::group(&next_rows[0], 0).prefetch_codes();
+                    }
+                }
+                let packets = block_packets(b, k).len();
+                unsafe { K::tile_side::<STORAGE, V>(&rows, b, packets, true, &mut side) };
+                #[cfg(target_arch = "x86_64")]
+                if K::INTEGER_UNITS {
+                    if least != 0 {
+                        unsafe { group_pairs(&side.widen, K::UNIT, least, packets, &mut side.pairs[0]) };
+                    }
+                    if K::BIASED {
+                        unsafe { group_pairs(&side.minimums, K::UNIT, 1, packets, &mut side.pairs[1]) };
+                    }
+                }
+                let at = At::group(&rows[0], b * (Q8_BLOCK / STORAGE));
+                let spans = Spans::<C, K, V> {
+                    low: at.plane(RowPlaneRole::Codes),
+                    high: at.plane(RowPlaneRole::High),
+                    #[cfg(target_arch = "x86_64")]
+                    pf_low,
+                    #[cfg(target_arch = "x86_64")]
+                    pf_high,
+                    codes: PhantomData,
+                };
+                strip!(spans, 0, b, packets);
+            }
+            continue;
+        }
+        let mut panel = Panel([[0; 32]; STEPS]);
         for b in 0..blocks {
             #[cfg(target_arch = "x86_64")]
             {
@@ -780,56 +915,163 @@ pub(super) unsafe fn tile<C: Codes, K: Coefficients, const STORAGE: usize, V: Ve
             #[cfg(target_arch = "x86_64")]
             if K::INTEGER_UNITS && V::QUANTIZED_DOTS >= 1 {
                 if least != 0 {
-                    group_pairs(&side.widen, K::UNIT, least, packets, &mut side.pairs[0]);
+                    unsafe { group_pairs(&side.widen, K::UNIT, least, packets, &mut side.pairs[0]) };
                 }
                 if K::BIASED {
-                    group_pairs(&side.minimums, K::UNIT, 1, packets, &mut side.pairs[1]);
+                    unsafe { group_pairs(&side.minimums, K::UNIT, 1, packets, &mut side.pairs[1]) };
                 }
-            }
-            // Strip `s` against `source`, as wide as its rows.
-            macro_rules! strip {
-                ($source:expr, $s:expr) => {{
-                    let (x, width) = (&x[$s * blocks + b], (m - R * $s).min(R));
-                    let out = &mut out[R * $s * n + group..];
-                    // A strip is at most `R` rows wide: the widths above `R`
-                    // are never compiled.
-                    macro_rules! wide {
-                        ($w:literal) => {
-                            if const { $w <= R } {
-                                unsafe { strip::<C, K, V, _, $w, R>($source, &side, x, packets, width, live, n, out) }
-                            } else {
-                                unreachable!("a strip is at most {R} rows wide")
-                            }
-                        };
-                    }
-                    match width {
-                        1 => wide!(1),
-                        2 => wide!(2),
-                        3 | 4 => wide!(4),
-                        _ => wide!(8),
-                    }
-                }};
             }
             if tiled && V::QUANTIZED_DOTS >= 1 {
                 let at = At::group(&rows[0], b * (Q8_BLOCK / STORAGE));
                 let spans = Spans::<C, K, V> {
                     low: at.plane(RowPlaneRole::Codes),
                     high: at.plane(RowPlaneRole::High),
+                    #[cfg(target_arch = "x86_64")]
+                    pf_low: std::ptr::null(),
+                    #[cfg(target_arch = "x86_64")]
+                    pf_high: std::ptr::null(),
                     codes: PhantomData,
                 };
-                if strips == 1 {
-                    strip!(spans, 0);
-                    continue;
-                }
                 unsafe { fill::<V, _>(spans, packets * 8, &mut panel) };
             } else {
                 unsafe { convert::<C, STORAGE, V>(&rows, b, packets, tiled, least, &mut panel) };
             }
             for s in 0..strips {
-                strip!(Decoded(&panel), s);
+                strip!(Decoded(&panel), s, b, packets);
             }
         }
     }
+}
+
+/// Look 2 blocks ahead (crossing smoothly into `next_group_row0` at the end
+/// of a tile), prefetching `Scales` and `Supers` once per block and returning
+/// `(pf_low, pf_high)` for smooth per-packet `Codes`/`High` prefetching.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn prefetch_lookahead_2<const STORAGE: usize>(
+    row0: &Row,
+    next_group_row0: Option<&Row>,
+    b: usize,
+    blocks: usize,
+) -> (*const u8, *const u8) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let pf_at = if b + 2 < blocks {
+        Some(At::group(row0, (b + 2) * (Q8_BLOCK / STORAGE)))
+    } else {
+        next_group_row0.and_then(|nr| {
+            let nb = b + 2 - blocks;
+            (nb < blocks).then(|| At::group(nr, nb * (Q8_BLOCK / STORAGE)))
+        })
+    };
+    let Some(pf) = pf_at else {
+        return (std::ptr::null(), std::ptr::null());
+    };
+    let scales = pf.plane(RowPlaneRole::Scales);
+    if !scales.is_null() {
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>(scales.cast());
+            _mm_prefetch::<_MM_HINT_T0>(scales.wrapping_add(64).cast());
+        }
+    }
+    let supers = pf.plane(RowPlaneRole::Supers);
+    if !supers.is_null() {
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(supers.cast()) };
+    }
+    (pf.plane(RowPlaneRole::Codes), pf.plane(RowPlaneRole::High))
+}
+
+/// Dedicated single-row (`m == 1`, any `Q8Tile<R>` strip width `R >= 1`)
+/// streaming path for `rows8` panels on x86 with quantized dots. Keeps the
+/// 8-row float accumulator in a YMM register across all K blocks and writes
+/// `out` once per 8-row tile.
+///
+/// Returns `false` (leaving `out` untouched) if `geometry.matrix_rows` is not
+/// a multiple of 8 or `first` is not aligned to a `rows8` panel tile boundary.
+///
+/// # Safety
+/// As [`tile`], with `m == 1`, `C::PANEL.is_some()`, `V::QUANTIZED_DOTS >= 1`,
+/// `x.len() == blocks(k)` (row 0 of each `Q8Tile<R>` populated), and `out.len() == n`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn tile_single_panel<C: Codes, K: Coefficients, const STORAGE: usize, V: Vectors, const R: usize>(
+    first: *const u8,
+    geometry: &RowGeometry,
+    n: usize,
+    x: &[Q8Tile<R>],
+    k: usize,
+    out: &mut [f32],
+) -> bool {
+    use std::arch::x86_64::*;
+    if n == 0 {
+        return true;
+    }
+    if geometry.matrix_rows % 8 != 0 {
+        return false;
+    }
+    let first_rows = geometry.rows::<8>(first);
+    if !Row::panel_tile(&first_rows, n.min(8)) {
+        return false;
+    }
+    let blocks = crate::quant::blocks(k);
+    let shift = const { least::<C, K, V>() };
+    let skip_min_pairs = const {
+        K::INTEGER_UNITS
+            && K::UNIT == PACKET
+            && least::<C, K, V>() == 0
+            && x86::block_form::<C, K, V>().uses_dots32()
+    };
+    let mut side = Side {
+        widen: [[1; 8]; UNITS],
+        minimums: [[0; 8]; UNITS],
+        factors: [[0.0; 8]; 2],
+        scales: [[0.0; 8]; UNITS],
+        biases: [[0.0; 8]; UNITS],
+        pairs: [[[0; 8]; Q8_BLOCK / PACKET]; 2],
+    };
+    for group in (0..n).step_by(8) {
+        let live = (n - group).min(8);
+        let mut rows = geometry.rows::<8>(first.wrapping_add(group * geometry.stride));
+        debug_assert!(Row::panel_tile(&rows, live));
+        for r in live..8 {
+            rows[r] = rows[0];
+        }
+        let next_group_row0 = (group + 8 < n)
+            .then(|| geometry.row(first.wrapping_add((group + 8) * geometry.stride)));
+        let mut acc = unsafe { _mm256_setzero_ps() };
+        for b in 0..blocks {
+            let (pf_low, pf_high) =
+                prefetch_lookahead_2::<STORAGE>(&rows[0], next_group_row0.as_ref(), b, blocks);
+            let packets = block_packets(b, k).len();
+            unsafe { K::tile_side::<STORAGE, V>(&rows, b, packets, true, &mut side) };
+            if K::INTEGER_UNITS {
+                if shift != 0 {
+                    unsafe { group_pairs(&side.widen, K::UNIT, shift, packets, &mut side.pairs[0]) };
+                }
+                if K::BIASED && !skip_min_pairs {
+                    unsafe { group_pairs(&side.minimums, K::UNIT, 1, packets, &mut side.pairs[1]) };
+                }
+            }
+            let at = At::group(&rows[0], b * (Q8_BLOCK / STORAGE));
+            let spans = Spans::<C, K, V> {
+                low: at.plane(RowPlaneRole::Codes),
+                high: at.plane(RowPlaneRole::High),
+                pf_low,
+                pf_high,
+                codes: PhantomData,
+            };
+            let units = unsafe { integers::<C, K, V, _, 1, R>(spans, &side, &x[b], packets) };
+            let [values] = K::tile_combine::<V, 1, R>(&side, &units, &x[b]);
+            unsafe { acc = _mm256_add_ps(acc, _mm256_loadu_ps(values.as_ptr())) };
+        }
+        if live == 8 {
+            unsafe { _mm256_storeu_ps(out[group..].as_mut_ptr(), acc) };
+        } else {
+            let mut tmp = [0.0f32; 8];
+            unsafe { _mm256_storeu_ps(tmp.as_mut_ptr(), acc) };
+            out[group..group + live].copy_from_slice(&tmp[..live]);
+        }
+    }
+    true
 }
 
 /// One strip of `width` (at most `W`) activation rows against the source's
@@ -848,7 +1090,7 @@ unsafe fn strip<C: Codes, K: Coefficients, V: Vectors, S: Source, const W: usize
     out: &mut [f32],
 ) {
     let units = unsafe { integers::<C, K, V, S, W, R>(source, side, x, packets) };
-    let values = K::tile_combine::<W, R>(side, &units, x);
+    let values = K::tile_combine::<V, W, R>(side, &units, x);
     for (a, values) in values.iter().enumerate().take(width) {
         for (sum, value) in out[a * n..a * n + live].iter_mut().zip(values) {
             *sum += value;

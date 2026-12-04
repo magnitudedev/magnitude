@@ -29,6 +29,8 @@
     reason = "the one place the engine starts a thread or a runtime"
 )]
 
+#[cfg(target_os = "linux")]
+pub mod affinity;
 pub mod pool;
 
 use std::any::Any;

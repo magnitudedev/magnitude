@@ -1050,6 +1050,59 @@ mod tests {
         assert!(tested >= 20, "{tested} elements tested");
     }
 
+    #[test]
+    fn tile_single_panel_matches_dot_q8() {
+        // `matrix_rows = 24` (% 8 == 0, 3 panels) with 3 full K-blocks + partial
+        // tail block exercises `tile_single_panel` through BOTH `tile_q8`
+        // (`R = TILE_ROWS`, `m = 1`) and `dot_q8` (`R = 1`, `m = 1`), including
+        // full-panel (`n = 24`) and ragged-tail (`n = 21`) spans, verified
+        // bit-for-bit against `reference_q8`.
+        let (k, matrix_rows) = (3 * 256 + 32 * 2, 24);
+        let blocks = crate::quant::blocks(k);
+        let activation = (0..k).map(|i| ((i * 53 % 251) as f32 - 125.0) / 113.0).collect::<Vec<_>>();
+        let mut quantized = vec![Q8Block::ZERO; blocks];
+        crate::quant::quantize(&activation, &mut quantized);
+        let mut tiles = vec![Q8Tile::ZERO; crate::quant::tiles(1, blocks)];
+        crate::quant::interleave(&quantized, 1, blocks, &mut tiles);
+        let mut tested = 0;
+        for representation in int8_elements() {
+            let (data, geometry) = rows(representation, matrix_rows, k, 29);
+            for tier in Tier::detected().unwrap().at_or_below() {
+                let kernels = kernels_of(tier, representation);
+                if !kernels.tiled() {
+                    continue;
+                }
+                let reference = |r: usize| unsafe {
+                    (kernels.reference_q8)(data.as_ptr().add(r * geometry.stride), &geometry, &quantized, k)
+                };
+                for n in [matrix_rows, 21] {
+                    let mut tile_out = vec![f32::NAN; n];
+                    unsafe { kernels.tile_q8(data.as_ptr(), &geometry, n, &tiles, 1, k, &mut tile_out) };
+                    for r in 0..n {
+                        assert_eq!(
+                            tile_out[r].to_bits(),
+                            reference(r).to_bits(),
+                            "{representation} {tier:?} single-panel tile_q8 vs reference (n={n}, r={r})"
+                        );
+                    }
+                    if kernels.spans(&geometry) {
+                        let mut dot_out = vec![f32::NAN; n];
+                        unsafe { kernels.dot_q8(data.as_ptr(), &geometry, &quantized, k, &mut dot_out) };
+                        for r in 0..n {
+                            assert_eq!(
+                                tile_out[r].to_bits(),
+                                dot_out[r].to_bits(),
+                                "{representation} {tier:?} single-panel tile_q8 vs dot_q8 (n={n}, r={r})"
+                            );
+                        }
+                    }
+                }
+                tested += 1;
+            }
+        }
+        assert!(tested >= 20, "{tested} elements tested");
+    }
+
     /// The component throughput rule: a component call per row block across
     /// the whole row runs within a bound of the same loop with the body
     /// inlined, for every representation and row block, on the detected tier

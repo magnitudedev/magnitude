@@ -65,8 +65,10 @@ pub struct Executor {
     /// this device's launches grow is charged to.
     own: Arc<dyn Entry>,
     /// The device's properties (`seismic_lang::device::cpu`): its units are
-    /// the pool's participants, the submitting thread included.
+    /// the pool's physical-core participants, the submitting thread included.
     properties: seismic_lang::device::cpu::Properties,
+    /// Total participants including SMT siblings, when present on the host.
+    smt_participants: usize,
 }
 
 /// The sources of a CPU device's properties: its worker pool.
@@ -101,10 +103,15 @@ impl Executor {
         &self.properties
     }
 
-    /// Participants of the worker pool, the submitting thread included: the
-    /// device's units.
+    /// Physical-core participants of the worker pool, the submitting thread
+    /// included: the device's units.
     pub fn workers(&self) -> usize {
         self.properties.units.get() as usize
+    }
+
+    /// Total participants including SMT siblings, when present on the host.
+    pub fn smt_workers(&self) -> usize {
+        self.smt_participants
     }
 
     /// Run a sequence of authored native launches as one pool job and
@@ -123,12 +130,16 @@ impl Executor {
     }
 
     pub(crate) fn from_workers(workers: Arc<SharedWorkers>, own: Arc<dyn Entry>) -> Self {
-        let participants = workers.lock().count();
+        let (participants, smt_participants) = {
+            let guard = workers.lock();
+            (guard.count(), guard.smt_count())
+        };
         Self {
             workers,
             own,
             properties: seismic_lang::device::cpu::describe(&Pool { participants }, &Default::default())
                 .expect("a worker pool answers its participants"),
+            smt_participants,
         }
     }
 }

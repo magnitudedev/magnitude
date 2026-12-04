@@ -142,7 +142,7 @@ native dense_output for cpu from "cpu/dense_output.rs":
     where DS <= 1
     project quantized tiled (DW) over (O, F) operand (product)
     launch dense_output_rows:
-        threadgroups (ceil_div(H, ROWS), 1, 1)
+        threadgroups (ceil_div(H, min(ROWS, 32 + 96 * min(1, O / 16))), 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
 # The up-only feed-forward expansion (Nemotron-H's ReLU² dense layers and

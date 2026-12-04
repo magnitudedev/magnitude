@@ -465,6 +465,22 @@ mod neon {
     }
 }
 
+/// Partition `0..total` across `parts` work items on [`TILE_ROWS`] (8-row)
+/// panel boundaries whenever `parts <= ceil_div(total, TILE_ROWS)`, clamping
+/// the final end to `total` so every item stays aligned with `rows8` panels;
+/// falls back to scalar partitioning for finer grids (`parts > ceil_div(total, TILE_ROWS)`).
+#[inline(always)]
+pub fn panel_part_rows(part: u64, parts: u64, total: usize) -> std::ops::Range<usize> {
+    let split = |p: u64, n: usize| (p as usize * n) / parts as usize;
+    let panels = total.div_ceil(TILE_ROWS);
+    if (parts as usize) > panels {
+        return split(part, total)..split(part + 1, total);
+    }
+    let start = (split(part, panels) * TILE_ROWS).min(total);
+    let end = (split(part + 1, panels) * TILE_ROWS).min(total);
+    start..end
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -746,6 +762,25 @@ pub(crate) mod tests {
         ] {
             let expected: i16 = pattern.iter().map(|&c| i16::from(c)).sum();
             assert_eq!(neon::sum_16(&pattern), expected);
+        }
+    }
+
+    #[test]
+    fn panel_part_rows_aligns_panels_and_preserves_finer_grids() {
+        assert_eq!(panel_part_rows(0, 9, 264), 0..24);
+        assert_eq!(panel_part_rows(1, 9, 264), 24..56);
+        for (h, parts, expect_aligned) in [(264usize, 9u64, true), (300, 10, true), (264, 66, false)] {
+            let mut cursor = 0usize;
+            for g in 0..parts {
+                let r = panel_part_rows(g, parts, h);
+                assert_eq!(r.start, cursor, "gap or overlap at H={h}, parts={parts}, g={g}");
+                if expect_aligned {
+                    assert_eq!(r.start % TILE_ROWS, 0, "unaligned panel start {} at H={h}, g={g}", r.start);
+                    assert!(r.len() <= 32, "part too wide: {} at H={h}, g={g}", r.len());
+                }
+                cursor = r.end;
+            }
+            assert_eq!(cursor, h, "partition did not cover 0..{h}");
         }
     }
 }

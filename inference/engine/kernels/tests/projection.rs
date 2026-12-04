@@ -4412,6 +4412,60 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
     }
 }
 
+/// CPU `dense_output` partitions `0..H` across `cx.groups()[0]` at the `O = 15`
+/// vs `O = 16` non-AMX/AMX grid boundary even when `H` is not divisible by `ROWS`.
+#[test]
+fn cpu_dense_output_o15_o16_partial_h_matches_reference() {
+    for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
+        let repr = Repr::of(Format::Q4K);
+        let act = Act::Bf16;
+        let (h, f) = (300, 256);
+        let down = weight(repr, h, f, 41, 1.0);
+        for o in [15usize, 16usize] {
+            let mut rng = Rng::new(o as u64 + 700);
+            let residual = (0..o * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let out_rows = (0..o).map(|i| ((i * 5 + 1) % o) as i32).collect::<Vec<_>>();
+            let product = (0..o * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+            let (expected, bound) = dense_output_reference(
+                device.backend(), act, &down, &residual, &product, &out_rows,
+            );
+            let native = dense_output_native(
+                &device, act, &down, &residual, o, &product, &out_rows, MAPPINGS[0],
+            );
+            assert_within(
+                &format!("cpu dense_output Q4K H={h} O={o}"),
+                &native,
+                &expected,
+                &bound,
+            );
+        }
+    }
+}
+
+/// CPU `dense_output` at `H = 264, O = 1` (9 groups at `step = 32`) keeps every
+/// work item aligned to an 8-row `rows8` panel start while covering `0..264`
+/// exhaustively, and matches the reference output.
+#[test]
+fn cpu_dense_output_h264_panel_aligned_and_exhaustive() {
+    for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
+        let repr = Repr::of(Format::Q4K);
+        let act = Act::Bf16;
+        let (h, f, o) = (264, 256, 1);
+        let down = weight(repr, h, f, 43, 1.0);
+        let mut rng = Rng::new(743);
+        let residual = (0..o * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+        let out_rows = vec![0i32];
+        let product = (0..o * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+        let (expected, bound) = dense_output_reference(
+            device.backend(), act, &down, &residual, &product, &out_rows,
+        );
+        let native = dense_output_native(
+            &device, act, &down, &residual, o, &product, &out_rows, MAPPINGS[0],
+        );
+        assert_within("cpu dense_output Q4K H=264 O=1", &native, &expected, &bound);
+    }
+}
+
 /// The Vulkan dense GEMV's F32 staging (STAGE) and its decode by logic and
 /// adds (DECODE) keep every value: `dense_output` at one and three rows, over
 /// sign, offset, two's complement, k-quant and grid codes, is bit for bit

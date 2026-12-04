@@ -141,115 +141,18 @@ pub(crate) fn processors(sys: &impl Sys) -> Processors {
         .unwrap_or_else(|error| panic!("invariant violated: the processors the OS reports: {error}"))
 }
 
-/// `cpus` as a CPU set.
-fn cpu_set(cpus: &[usize]) -> Result<libc::cpu_set_t, String> {
-    if let Some(cpu) = cpus.iter().find(|&&cpu| cpu >= libc::CPU_SETSIZE as usize) {
-        return Err(format!("CPU {cpu} is beyond a CPU set"));
-    }
-    // SAFETY: a zeroed set holding `cpus`.
-    Ok(unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        cpus.iter().for_each(|&cpu| libc::CPU_SET(cpu, &mut set));
-        set
-    })
-}
-
-/// `sched_setaffinity` of thread `tid` of the process to `set`; a thread
-/// that exited needs none.
-fn place_thread(tid: libc::pid_t, set: &libc::cpu_set_t, cpus: &[usize]) -> Result<(), String> {
-    // SAFETY: a CPU set, applied to thread `tid` of this process.
-    if unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), set) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(format!(
-                "sched_setaffinity of thread {tid} to CPUs {cpus:?}: {error}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The threads [`pin`] placed, by id, while they run: [`place_process`]
-/// places none of them.
-static PINNED: std::sync::Mutex<std::collections::BTreeSet<libc::pid_t>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-/// The calling thread's entry in [`PINNED`], taken out as it exits.
-struct Pinned(libc::pid_t);
-
-impl Drop for Pinned {
-    fn drop(&mut self) {
-        PINNED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
-    }
-}
-
-thread_local! {
-    static PIN: std::cell::OnceCell<Pinned> = const { std::cell::OnceCell::new() };
-}
-
 /// `sched_setaffinity` of every thread of the process (`/proc/self/task`)
-/// but those [`pin`] placed to `cpus`, pass after pass until one finds no
-/// thread it had not placed: a thread started during a pass by one not yet
-/// placed is placed by the next. Serialized with [`pin`] under [`PINNED`]
-/// so a concurrent `pin` is never overwritten.
+/// but those [`pin`] placed to `cpus`, coordinated through
+/// [`seismic_threads::affinity::place_process`].
 pub(crate) fn place_process(cpus: &[usize]) -> Result<(), String> {
-    let set = cpu_set(cpus)?;
-    let pinned = PINNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut placed = pinned.clone();
-    loop {
-        let tasks = std::fs::read_dir("/proc/self/task")
-            .map_err(|error| format!("/proc/self/task: {error}"))?;
-        let mut new = false;
-        for task in tasks {
-            let name = task
-                .map_err(|error| format!("/proc/self/task: {error}"))?
-                .file_name();
-            let tid = name
-                .to_str()
-                .and_then(|name| name.parse::<libc::pid_t>().ok())
-                .ok_or_else(|| format!("/proc/self/task/{name:?} is no thread"))?;
-            if placed.insert(tid) {
-                new = true;
-                place_thread(tid, &set, cpus)?;
-            }
-        }
-        if !new {
-            return Ok(());
-        }
-    }
+    seismic_threads::affinity::place_process(cpus)
 }
 
 /// `sched_setaffinity` of the calling thread to `cpus`, which [`place_process`]
-/// then leaves where it is. Serialized with [`place_process`] under [`PINNED`].
+/// then leaves where it is, coordinated through
+/// [`seismic_threads::affinity::pin`].
 pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
-    let set = cpu_set(cpus)?;
-    let mut pinned = PINNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SAFETY: a CPU set, applied to the calling thread.
-    let placed =
-        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
-    match placed {
-        0 => {
-            // SAFETY: the calling thread's id.
-            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
-            pinned.insert(tid);
-            drop(pinned);
-            PIN.with(|pin| {
-                pin.get_or_init(|| Pinned(tid));
-            });
-            Ok(())
-        }
-        _ => Err(format!(
-            "sched_setaffinity to CPUs {cpus:?}: {}",
-            std::io::Error::last_os_error()
-        )),
-    }
+    seismic_threads::affinity::pin(cpus)
 }
 
 /// The PCI function's `numa_node` (`crate::processors::device_node`): that

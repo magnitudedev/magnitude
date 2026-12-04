@@ -2857,7 +2857,7 @@ pub trait Coefficients: Copy + Send + Sync + 'static {
     /// Each of the `W` activation rows' products with the eight rows, from
     /// the block's accumulator `units`: the single-row dot's `f32`
     /// arithmetic, in its order, every row a lane.
-    fn tile_combine<const W: usize, const R: usize>(side: &tile::Side, units: &Self::Units<W>, x: &Q8Tile<R>) -> [[f32; 8]; W];
+    fn tile_combine<V: Vectors, const W: usize, const R: usize>(side: &tile::Side, units: &Self::Units<W>, x: &Q8Tile<R>) -> [[f32; 8]; W];
 
     /// [`Format::dot_q8_tiles`] of rows whose codes are `C`.
     ///
@@ -3409,7 +3409,7 @@ impl<S: Scale, const GROUP: usize, const BIAS: bool, const CODE_EXPONENT: i32> C
     }
 
     #[inline(always)]
-    fn tile_combine<const W: usize, const R: usize>(_: &tile::Side, units: &tile::Sums<W>, _: &Q8Tile<R>) -> [[f32; 8]; W] {
+    fn tile_combine<V: Vectors, const W: usize, const R: usize>(_: &tile::Side, units: &tile::Sums<W>, _: &Q8Tile<R>) -> [[f32; 8]; W] {
         // Each row's fused sum in group order, as `Coefficients::dot_q8`,
         // already scaled per packet (`tile::Sums`).
         units.values
@@ -3526,18 +3526,23 @@ pub trait Locals: Copy + Send + Sync + 'static {
         None
     }
 
-    /// The (scale, bias) codes of records `record ..` of a rows8 span (`at`
-    /// a storage group of a tile's lane 0), a record of its eight rows a
-    /// vector, the next eight a second with groups of 16 values: `[scales,
-    /// biases]`, as [`Locals::x86_groups`] decodes them. None without a
-    /// vector form on tier `V`.
+    /// Writes the (scale, bias) codes of records `record ..` of a rows8 span
+    /// (`at` a storage group of a tile's lane 0) directly into `widen` and
+    /// `minimums`, a record of its eight rows a vector, the next eight a second
+    /// with groups of 16 values. Returns `false` without a vector form on tier `V`.
     ///
     /// # Safety
-    /// `at` is a storage group of lane 0 of a rows8 tile.
+    /// `at` is a storage group of lane 0 of a rows8 tile, and `widen`/`minimums`
+    /// have length at least `(Q8_BLOCK / GROUP / 8).max(1)`.
     #[inline(always)]
-    unsafe fn groups8<const GROUP: usize, V: Vectors>(at: At, record: usize) -> Option<[[[i32; 8]; 2]; 2]> {
-        let _ = (at, record);
-        None
+    unsafe fn groups8<const GROUP: usize, V: Vectors>(
+        at: At,
+        record: usize,
+        widen: &mut [[i32; 8]],
+        minimums: &mut [[i32; 8]],
+    ) -> bool {
+        let _ = (at, record, widen, minimums);
+        false
     }
 
     /// The (scale, bias) codes' values of `GROUP`-value coefficient group
@@ -3665,8 +3670,24 @@ impl<L: Interpretation, const BITS: u32, B: PlaneBias> Locals for Scales<L, BITS
         if !Self::X86_GROUPS || bytes > 16 {
             return None;
         }
-        let mut fields = [0u8; 16];
-        unsafe { std::ptr::copy_nonoverlapping(scales, fields.as_mut_ptr(), bytes) };
+        // Load `bytes <= 16` directly into an XMM register without a stack
+        // bounce, avoiding a 15-cycle store-to-load forwarding stall per call.
+        let raw_fields = unsafe {
+            match bytes {
+                16 => _mm_loadu_si128(scales.cast()),
+                12 => _mm_insert_epi32::<2>(
+                    _mm_loadl_epi64(scales.cast()),
+                    scales.add(8).cast::<i32>().read_unaligned(),
+                ),
+                8 => _mm_loadl_epi64(scales.cast()),
+                4 => _mm_cvtsi32_si128(scales.cast::<i32>().read_unaligned()),
+                _ => {
+                    let mut buf = [0u8; 16];
+                    std::ptr::copy_nonoverlapping(scales, buf.as_mut_ptr(), bytes);
+                    _mm_loadu_si128(buf.as_ptr().cast())
+                }
+            }
+        };
         // Lane `i` of vector `v` takes group `8v + i`'s field: its first
         // byte and the next two as the lane's low bytes, shifted down by its
         // first bit's place in its first byte.
@@ -3694,7 +3715,7 @@ impl<L: Interpretation, const BITS: u32, B: PlaneBias> Locals for Scales<L, BITS
         let mask = unsafe { _mm256_set1_epi32((1 << BITS) - 1) };
         let mut out = [[unsafe { _mm256_setzero_si256() }; 2]; 2];
         unsafe {
-            let fields = _mm256_broadcastsi128_si256(_mm_loadu_si128(fields.as_ptr().cast()));
+            let fields = _mm256_broadcastsi128_si256(raw_fields);
             for vector in 0..groups.div_ceil(8) {
                 let field = _mm256_srlv_epi32(
                     _mm256_shuffle_epi8(fields, _mm256_loadu_si256(select[vector].as_ptr().cast())),
@@ -3710,20 +3731,28 @@ impl<L: Interpretation, const BITS: u32, B: PlaneBias> Locals for Scales<L, BITS
     }
 
     #[inline(always)]
-    unsafe fn groups8<const GROUP: usize, V: Vectors>(at: At, record: usize) -> Option<[[[i32; 8]; 2]; 2]> {
+    unsafe fn groups8<const GROUP: usize, V: Vectors>(
+        at: At,
+        record: usize,
+        widen: &mut [[i32; 8]],
+        minimums: &mut [[i32; 8]],
+    ) -> bool {
         // A record's eight rows' fields one after another: a storage group's
         // fields as a row of rows16 holds them.
         let (fields, _) = at.field(RowPlaneRole::Scales, record, Self::WIDTH);
-        let mut out = [[[0i32; 8]; 2]; 2];
         #[cfg(target_arch = "x86_64")]
         if V::QUANTIZED_DOTS >= 1 {
-            let vectors = unsafe { Self::x86_groups::<GROUP>(fields) }?;
-            for (out, vectors) in out.iter_mut().zip(vectors) {
-                for (out, vector) in out.iter_mut().zip(vectors) {
-                    unsafe { std::arch::x86_64::_mm256_storeu_si256(out.as_mut_ptr().cast(), vector) };
+            let Some(vectors) = (unsafe { Self::x86_groups::<GROUP>(fields) }) else {
+                return false;
+            };
+            let count = (Q8_BLOCK / GROUP).div_ceil(8);
+            for v in 0..count {
+                unsafe { std::arch::x86_64::_mm256_storeu_si256(widen[v].as_mut_ptr().cast(), vectors[0][v]) };
+                if Self::MINIMUM {
+                    unsafe { std::arch::x86_64::_mm256_storeu_si256(minimums[v].as_mut_ptr().cast(), vectors[1][v]) };
                 }
             }
-            return Some(out);
+            return true;
         }
         #[cfg(target_arch = "aarch64")]
         if V::QUANTIZED_DOTS >= 1 && Self::X86_GROUPS && (Q8_BLOCK / GROUP * Self::WIDTH).div_ceil(8) <= 16 {
@@ -3763,12 +3792,12 @@ impl<L: Interpretation, const BITS: u32, B: PlaneBias> Locals for Scales<L, BITS
                 }
             }
             for (field, raw) in raw.into_iter().enumerate().take(lanes) {
-                (out[0][field / 8][field % 8], out[1][field / 8][field % 8]) = Self::split(raw);
+                (widen[field / 8][field % 8], minimums[field / 8][field % 8]) = Self::split(raw);
             }
-            return Some(out);
+            return true;
         }
-        let _ = (fields, &mut out);
-        None
+        let _ = (fields, widen, minimums);
+        false
     }
 
     #[inline(always)]
@@ -4925,14 +4954,21 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         // record a unit, one or two decoded at a time. (No closures: a
         // closure would not take the caller's features.)
         let group = At::group(&rows[0], b);
-        let mut vectors = panel && (GROUP == 16 || GROUP == 32);
-        for first in (0..if vectors { units } else { 0 }).step_by((Q8_BLOCK / GROUP / 8).max(1)) {
-            let Some([scales, minimums]) = (unsafe { L::groups8::<GROUP, V>(group, first) }) else {
-                vectors = false;
-                break;
-            };
-            for (v, (scales, minimums)) in scales.into_iter().zip(minimums).enumerate().take(Q8_BLOCK / GROUP / 8) {
-                (side.widen[first + v], side.minimums[first + v]) = (scales, minimums);
+        let step = (Q8_BLOCK / GROUP / 8).max(1);
+        let mut vectors = panel && const { (GROUP == 16 || GROUP == 32) && L::X86_GROUPS };
+        if vectors {
+            for first in (0..units).step_by(step) {
+                if !unsafe {
+                    L::groups8::<GROUP, V>(
+                        group,
+                        first,
+                        &mut side.widen[first..],
+                        &mut side.minimums[first..],
+                    )
+                } {
+                    vectors = false;
+                    break;
+                }
             }
         }
         if vectors {
@@ -4959,8 +4995,31 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     }
 
     #[inline(always)]
-    fn tile_combine<const W: usize, const R: usize>(side: &tile::Side, units: &tile::Scaled<W>, _: &Q8Tile<R>) -> [[f32; 8]; W] {
+    fn tile_combine<V: Vectors, const W: usize, const R: usize>(side: &tile::Side, units: &tile::Scaled<W>, _: &Q8Tile<R>) -> [[f32; 8]; W] {
         let mut out = [[0.0f32; 8]; W];
+        #[cfg(target_arch = "x86_64")]
+        if V::QUANTIZED_DOTS >= 1 {
+            use std::arch::x86_64::*;
+            unsafe {
+                let f0 = _mm256_loadu_ps(side.factors[0].as_ptr());
+                let f1 = if Self::BIASED { _mm256_loadu_ps(side.factors[1].as_ptr()) } else { _mm256_setzero_ps() };
+                for (a, out) in out.iter_mut().enumerate() {
+                    let scaled = _mm256_mul_ps(f0, _mm256_loadu_ps(units.scaled[a].as_ptr()));
+                    let value = if !Self::BIASED {
+                        scaled
+                    } else {
+                        let bias = _mm256_mul_ps(f1, _mm256_loadu_ps(units.minimums[a].as_ptr()));
+                        if Self::SUBTRACT {
+                            _mm256_sub_ps(scaled, bias)
+                        } else {
+                            _mm256_add_ps(scaled, bias)
+                        }
+                    };
+                    _mm256_storeu_ps(out.as_mut_ptr(), value);
+                }
+            }
+            return out;
+        }
         for (a, out) in out.iter_mut().enumerate() {
             // Each row's `scaled` and `minimums`, already scaled per packet, as `Hier::dot_rows`.
             let (scaled, minimums) = (&units.scaled[a], &units.minimums[a]);

@@ -407,9 +407,13 @@ impl<'a> Weights<'a> {
         // SAFETY: the rows lie inside the operand (`from_raw`).
         let whole = unsafe { self.kernels.dot_q8_tiles(self.base.add(first * self.geometry.stride), &self.geometry, x, self.k, out) };
         if !whole {
-            let block = self.row_block();
-            for (index, out) in out.chunks_exact_mut(block).enumerate() {
-                self.dot_q8(first + block * index, x, out);
+            if self.spans() {
+                self.dot_q8(first, x, out);
+            } else {
+                let block = self.row_block();
+                for (index, out) in out.chunks_exact_mut(block).enumerate() {
+                    self.dot_q8(first + block * index, x, out);
+                }
             }
         }
     }

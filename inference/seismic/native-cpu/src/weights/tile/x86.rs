@@ -97,6 +97,11 @@ impl Form {
     const fn paired_by(self, wanted: Products) -> bool {
         matches!(self, Self::Pairs(chunks) if chunks.products as u8 == wanted as u8)
     }
+
+    /// Whether the instance multiplies with 32-bit VNNI dots (`Products::Dots32`).
+    pub(super) const fn uses_dots32(self) -> bool {
+        matches!(self, Self::Pairs(c) | Self::Steps(Steps::Shifted(c)) if matches!(c.products, Products::Dots32))
+    }
 }
 
 /// The most instructions `j`, a power of two dividing `ops`, whose products
@@ -238,6 +243,9 @@ trait Lanes {
     /// `acc` plus `sums`, per 32-bit lane.
     unsafe fn add(acc: Self::V, sums: Self::V) -> Self::V;
 
+    /// `acc` plus `sums`, per 16-bit lane.
+    unsafe fn add_i16(acc: Self::V, sums: Self::V) -> Self::V;
+
     /// `acc` plus, per 32-bit lane, the products of the 16-bit halves of
     /// `pairs` and `codes`.
     unsafe fn widen<T: Vectors>(acc: Self::V, pairs: Self::V, codes: Self::V) -> Self::V;
@@ -289,6 +297,11 @@ impl Lanes for Step {
     #[inline(always)]
     unsafe fn add(acc: __m256i, sums: __m256i) -> __m256i {
         unsafe { _mm256_add_epi32(acc, sums) }
+    }
+
+    #[inline(always)]
+    unsafe fn add_i16(acc: __m256i, sums: __m256i) -> __m256i {
+        unsafe { _mm256_add_epi16(acc, sums) }
     }
 
     #[inline(always)]
@@ -346,6 +359,11 @@ impl Lanes for Pair {
     #[inline(always)]
     unsafe fn add(acc: __m512i, sums: __m512i) -> __m512i {
         unsafe { _mm512_add_epi32(acc, sums) }
+    }
+
+    #[inline(always)]
+    unsafe fn add_i16(acc: __m512i, sums: __m512i) -> __m512i {
+        unsafe { _mm512_add_epi16(acc, sums) }
     }
 
     #[inline(always)]
@@ -452,19 +470,41 @@ unsafe fn unit<L: Lanes, P: Multiply<L>, V: Vectors, S: Source, const W: usize, 
 ) {
     unsafe {
         for chunk in 0..ops / together {
-            let mut products = [L::zero(); W];
-            for op in 0..together {
-                let step = (u * ops + chunk * together + op) * L::STEPS;
-                let weights = L::weights(source, step);
-                for (a, products) in products.iter_mut().enumerate() {
-                    *products = P::product::<V>(*products, weights, L::activations(x, step, a));
+            if W == 1 && together >= 2 && together % 2 == 0 {
+                // Break the 5-cycle `vpdpbusd` / `vpmaddubsw` dependency chain
+                // in two for single-row decode; integer addition is exact and
+                // associative.
+                let mut p0 = L::zero();
+                let mut p1 = L::zero();
+                let base = u * ops + chunk * together;
+                for op in (0..together).step_by(2) {
+                    let step0 = (base + op) * L::STEPS;
+                    let step1 = (base + op + 1) * L::STEPS;
+                    let w0 = L::weights(source, step0);
+                    let w1 = L::weights(source, step1);
+                    p0 = P::product::<V>(p0, w0, L::activations(x, step0, 0));
+                    p1 = P::product::<V>(p1, w1, L::activations(x, step1, 0));
                 }
-            }
-            for (acc, products) in acc.iter_mut().zip(products) {
-                *acc = match codes {
-                    Some(codes) => L::widen::<V>(*acc, products, codes),
-                    None => L::add(*acc, products),
+                let products = if P::DOTS32 { L::add(p0, p1) } else { L::add_i16(p0, p1) };
+                acc[0] = match codes {
+                    Some(codes) => L::widen::<V>(acc[0], products, codes),
+                    None => L::add(acc[0], products),
                 };
+            } else {
+                let mut products = [L::zero(); W];
+                for op in 0..together {
+                    let step = (u * ops + chunk * together + op) * L::STEPS;
+                    let weights = L::weights(source, step);
+                    for (a, products) in products.iter_mut().enumerate() {
+                        *products = P::product::<V>(*products, weights, L::activations(x, step, a));
+                    }
+                }
+                for (acc, products) in acc.iter_mut().zip(products) {
+                    *acc = match codes {
+                        Some(codes) => L::widen::<V>(*acc, products, codes),
+                        None => L::add(*acc, products),
+                    };
+                }
             }
         }
     }
@@ -511,7 +551,11 @@ unsafe fn unit_sums<P: Multiply<Step>, K: Coefficients, V: Vectors, S: Source, c
     unsafe {
         // 16-bit chunks widen by one; VNNI's 32-bit sums add as they are.
         let ones = if P::DOTS32 { None } else { Some(Step::codes(&[1; 8], false)) };
-        for u in 0..packets * PACKET / K::UNIT {
+        let units_per_packet = PACKET / K::UNIT;
+        for u in 0..packets * units_per_packet {
+            if W == 1 && u % units_per_packet == 0 {
+                source.prefetch_packet(u / units_per_packet);
+            }
             let mut acc = [Step::zero(); W];
             unit::<Step, P, V, S, W, R>(source, x, u, K::UNIT / 4, together, ones, &mut acc);
             for (a, acc) in acc.into_iter().enumerate() {
@@ -574,6 +618,38 @@ unsafe fn block<L: Lanes, P: Multiply<L>, K: Coefficients, V: Vectors, S: Source
         let mut scaled_f = [_mm256_setzero_ps(); W];
         let mut minimums_f = [_mm256_setzero_ps(); W];
         for local in 0..packets {
+            if W == 1 {
+                source.prefetch_packet(local);
+            }
+            if W == 1 && units_per_packet == 1 && P::DOTS32 {
+                // Single-row packet-granularity VNNI (`q4k`, `q5k`): sum the
+                // two half-lanes first (`L::rows`) and apply each row's scale
+                // with one 256-bit `vpmulld`, avoiding per-packet `L::codes`
+                // (`vpermd`) and 512-bit `vpdpwssd`. Exact in `i32`.
+                let mut packet_raw = [L::zero(); W];
+                unit::<L, P, V, S, W, R>(source, x, local, ops, together, None, &mut packet_raw);
+                let rows = L::rows(packet_raw[0]);
+                let scale_v = _mm256_loadu_si256(side.widen[local].as_ptr().cast());
+                let mut ps = _mm256_mullo_epi32(rows, scale_v);
+                let d = _mm256_set1_ps(x.d[0][local]);
+                if least != 0 {
+                    let sums = Step::sums(x, local, 0);
+                    ps = Step::widen::<V>(ps, sums, Step::side(&side.pairs[0], local));
+                    if K::BIASED {
+                        let pm = Step::widen::<V>(Step::zero(), sums, Step::side(&side.pairs[1], local));
+                        minimums_f[0] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(pm), minimums_f[0]);
+                    }
+                } else if K::BIASED {
+                    let sum_pkt = i32::from(x.sums[0][2 * local]) + i32::from(x.sums[0][2 * local + 1]);
+                    let pm = _mm256_mullo_epi32(
+                        _mm256_loadu_si256(side.minimums[local].as_ptr().cast()),
+                        _mm256_set1_epi32(sum_pkt),
+                    );
+                    minimums_f[0] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(pm), minimums_f[0]);
+                }
+                scaled_f[0] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(ps), scaled_f[0]);
+                continue;
+            }
             let mut packet_scaled = [L::zero(); W];
             for h in 0..units_per_packet {
                 let u = local * units_per_packet + h;
