@@ -409,6 +409,10 @@ pub(super) struct Served {
     drafter: u64,
     /// Requests with images since the projector was imported.
     vision: u64,
+    /// Measured wall-clock seconds to import and bind the drafter from cold.
+    pub(super) drafter_import_seconds: f64,
+    /// Measured wall-clock seconds to import and bind the vision projector from cold.
+    pub(super) vision_import_seconds: f64,
 }
 
 impl IdleCache {
@@ -1073,15 +1077,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), bytes));
             }
         }
-        if let Some(read) = self.expert_measures().and_then(|measures| measures.read.measured().copied()) {
-            let served = self.served;
-            for (cache, uses) in [
-                (self.head_component.idle_cache(), served.drafter),
-                (self.vision_component.idle_cache(), served.vision),
-            ] {
-                let Some(cache) = cache else { continue };
-                let Some(bytes) = std::num::NonZeroU64::new(cache.bytes()) else { continue };
-                cache.value(Value::recompute(read.seconds(bytes.get()), uses, bytes));
+        let read = self.expert_measures().and_then(|measures| measures.read.measured().copied());
+        let served = self.served;
+        for (cache, uses, measured_import) in [
+            (self.head_component.idle_cache(), served.drafter, served.drafter_import_seconds),
+            (self.vision_component.idle_cache(), served.vision, served.vision_import_seconds),
+        ] {
+            let Some(cache) = cache else { continue };
+            let Some(bytes) = std::num::NonZeroU64::new(cache.bytes()) else { continue };
+            let read_seconds = read.map_or(0.0, |line| line.seconds(bytes.get()));
+            let reload_seconds = measured_import.max(read_seconds);
+            if reload_seconds > 0.0 {
+                cache.value(Value::recompute(reload_seconds, uses.max(1), bytes));
             }
         }
         Ok(())

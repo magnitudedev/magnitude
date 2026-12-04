@@ -2254,6 +2254,42 @@ fn a_repeated_image_is_encoded_once_and_placed_at_every_occurrence() {
     assert!(placed[1].1 != *repeated_features);
 }
 
+/// `request_needs_vision_encode` returns `true` only when opening/resuming at
+/// `from` will actually emit an `Operation::Encode`, so cached image spans
+/// fully behind the resumed prefix position do not over-protect `CacheKind::Vision`.
+#[test]
+fn request_needs_vision_encode_skips_cached_image_spans() {
+    let (mut domain, mut bindings) = fixture(None);
+    let request = RequestId(601);
+    // Image "img-1" placed at row 2 (span [2..3)) in an 8-row prompt.
+    domain
+        .install_input(request, vision_input(&[(2, "img-1")], 8))
+        .unwrap();
+
+    // Fresh open (from = None, position = 0): image span [2..3) requires encode.
+    assert!(domain.request_needs_vision_encode(request, None));
+
+    // Build a ResumeState from a separate request to test resume positions.
+    let helper = RequestId(602);
+    domain
+        .install_input(helper, vision_input(&[(2, "img-1")], 8))
+        .unwrap();
+    let encodes = domain.open_served(&mut bindings, helper, None).unwrap();
+    assert_eq!(encodes.len(), 1);
+    let state = domain.resume_state(helper).unwrap();
+
+    // Resuming at or past span.end (position == 3): no encode needed -> Vision evictable.
+    assert!(
+        !domain.request_needs_vision_encode(request, Some((&state, 3))),
+        "cached image span fully before resume position must not require vision encode"
+    );
+    // Resuming at span.start (position == 2): image span [2..3) still needs encode.
+    assert!(
+        domain.request_needs_vision_encode(request, Some((&state, 2))),
+        "uncached image span at resume position must require vision encode"
+    );
+}
+
 /// A later turn re-sends the conversation, so an image from an earlier turn
 /// placed again is a repeat within the new prompt. Resuming past the first
 /// placement encodes the image once more for the remaining placement only.

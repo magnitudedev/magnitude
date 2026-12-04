@@ -565,6 +565,14 @@ impl<S: PrefixState> PrefixCache<S> {
         }))
     }
 
+    /// Non-mutating lookup returning the best cached entry and resume position
+    /// that [`Self::lookup`] would choose, without incrementing `lookups`/`hits`
+    /// or refreshing LRU `last_use`.
+    pub fn peek(&self, path: PrefixPath, bound: usize) -> Option<(&CachedPrefix<S>, usize)> {
+        let (index, position) = self.best(path, bound)?;
+        Some((&self.entries[index], position))
+    }
+
     /// The position [`Self::lookup`] would resume `path` at, or zero,
     /// without counting as a use.
     pub fn deepest(&self, path: PrefixPath, bound: usize) -> usize {
@@ -2331,6 +2339,41 @@ mod tests {
 
         run_case(1);
         run_case(16);
+    }
+
+    #[test]
+    fn peek_matches_lookup_without_mutating_stats_lru_or_worth() {
+        let mut cache = PrefixCache::new(capacity(16));
+        let prompt = text(128, "peek-test");
+        assert!(retain(&mut cache, &prompt, 64, rows(1..65)));
+        let retained_id = cache.entries[0].id;
+
+        let lookups_before = cache.lookups;
+        let hits_before = cache.entries[0].hits;
+        let last_use_before = cache.entries[0].last_use;
+        let worth_before = cache.worth(0);
+
+        for _ in 0..5 {
+            let (entry, pos) = cache
+                .peek(prompt.path(), prompt.prompt.len())
+                .expect("peek must find retained entry");
+            assert_eq!(entry.id, retained_id);
+            assert_eq!(pos, 64);
+        }
+
+        assert_eq!(cache.lookups, lookups_before, "peek must not increment lookups");
+        assert_eq!(cache.entries[0].hits, hits_before, "peek must not increment hits");
+        assert_eq!(cache.entries[0].last_use, last_use_before, "peek must not refresh LRU");
+        assert_eq!(cache.worth(0), worth_before, "peek must not change worth()");
+
+        let hit = cache
+            .lookup(prompt.path(), prompt.prompt.len())
+            .unwrap()
+            .expect("lookup must match peek");
+        assert_eq!(hit.id, retained_id);
+        assert_eq!(hit.position, 64);
+        assert_eq!(cache.lookups, lookups_before + 1);
+        assert_eq!(cache.entries[0].hits, hits_before + 1);
     }
 }
 

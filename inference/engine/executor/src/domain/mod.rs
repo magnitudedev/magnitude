@@ -3213,6 +3213,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     available_room,
                 )
                 .map_err(DomainError::Input)?;
+                let import_started = std::time::Instant::now();
                 let (resident, fresh) = self.import_component(
                     claiming,
                     loader,
@@ -3242,6 +3243,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 })();
                 if bound.is_err() && fresh {
                     self.head_component.unload();
+                } else if bound.is_ok() && fresh {
+                    self.served.drafter_import_seconds = import_started.elapsed().as_secs_f64();
                 }
                 bound
             }
@@ -3337,6 +3340,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     available_room,
                 )
                 .map_err(DomainError::Input)?;
+                let import_started = std::time::Instant::now();
                 let (resident, fresh) = self.import_component(
                     claiming,
                     loader,
@@ -3359,6 +3363,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 })();
                 if bound.is_err() && fresh {
                     self.vision_component.unload();
+                } else if bound.is_ok() && fresh {
+                    self.served.vision_import_seconds = import_started.elapsed().as_secs_f64();
                 }
                 bound
             }

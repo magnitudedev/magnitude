@@ -36,12 +36,23 @@ use magnitude_executor::{
     ProgramFamily, RequestId, ResourceKind, ResourcePlan, StateBindings, SubmitError,
     BuiltForm, FrontGrant, FrontPass, GuessKind, SubmitFailure, WorkKind, Yielded,
 };
-use magnitude_executor::memory::ledger::Relief;
+use magnitude_executor::memory::ledger::{CacheKind, Relief};
 use magnitude_family_contracts::PreparedModelInput;
 use magnitude_generation::{
-    FinishReason, Generation, InputLayout, MethodCheckpoint, OutputToken, PrefixReuse, RoundStart,
-    StartedRound, TimedLaunch,
+    FinishReason, Generation, InputLayout, MethodCheckpoint, MethodChoice, OutputToken,
+    PrefixReuse, RoundStart, StartedRound, TimedLaunch,
 };
+
+/// Idle cache kinds protected from relief while opening a request in
+/// `Service::make_resident`.
+fn make_resident_excluded(uses_drafter: bool, needs_vision: bool) -> &'static [CacheKind] {
+    match (uses_drafter, needs_vision) {
+        (true, true) => &[CacheKind::Drafter, CacheKind::Vision],
+        (true, false) => &[CacheKind::Drafter],
+        (false, true) => &[CacheKind::Vision],
+        (false, false) => &[],
+    }
+}
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
@@ -2762,6 +2773,17 @@ trait MemoryStep: MemoryHost + Sized {
         bindings: &mut StateBindings,
         first: Result<T, DomainError>,
         preempting: bool,
+        attempt: impl FnMut(&mut Self, &mut StateBindings) -> Result<Result<T, DomainError>, RequestError>,
+    ) -> Result<Relieved<T>, RequestError> {
+        self.relieve_excluding(bindings, first, preempting, |_| &[], attempt)
+    }
+
+    fn relieve_excluding<T>(
+        &mut self,
+        bindings: &mut StateBindings,
+        first: Result<T, DomainError>,
+        preempting: bool,
+        mut excluded: impl FnMut(&Self) -> &'static [CacheKind],
         mut attempt: impl FnMut(&mut Self, &mut StateBindings) -> Result<Result<T, DomainError>, RequestError>,
     ) -> Result<Relieved<T>, RequestError> {
         let mut current = first;
@@ -2788,8 +2810,10 @@ trait MemoryStep: MemoryHost + Sized {
                         } else {
                             let lacks = capacity.lacks();
                             let evictable = self.evictable();
+                            let excluded_kinds = excluded(self);
                             let allow = match preempting {
                                 true => Relief::CacheAndRequests(&evictable),
+                                false if !excluded_kinds.is_empty() => Relief::CacheExcluding(excluded_kinds),
                                 false => Relief::CacheOnly,
                             };
                             match self.domain().plan_relief_excluding(capacity.resource, lacks, allow, &exhausted) {
@@ -3305,7 +3329,47 @@ impl<F: ProgramFamily> Service<F> {
                 Ok(this.domain.open_state_at(unchained, id, from, rows).map(|encodes| Some((hit, encodes))))
             };
         let first = open(self, bindings).map_err(fatal)?;
-        let relieved = self.relieve(bindings, first, false, open).map_err(fatal)?;
+        // Protect the idle drafter only when this request actually uses
+        // drafting (not `MethodChoice::Plain`), and protect the idle vision
+        // encoder only when the request's current resume position still has
+        // uncached/unencoded image spans that require vision encoding.
+        // Re-evaluated on each relief iteration because an earlier eviction can
+        // drop the prefix cache entry that previously covered an image span.
+        let uses_drafter = generation.method_choice() != MethodChoice::Plain;
+        let needs_vision = |this: &Self| -> bool {
+            let from = prefix
+                .then(|| {
+                    this.prefix_cache
+                        .peek(PrefixPath::of(&generation), generation.resume_bound())
+                })
+                .flatten()
+                .map(|(entry, position)| (entry.state(), position));
+            this.domain.request_needs_vision_encode(id, from)
+        };
+        let mut relieved = self
+            .relieve_excluding(
+                bindings,
+                first,
+                false,
+                |this| make_resident_excluded(uses_drafter, needs_vision(this)),
+                open,
+            )
+            .map_err(fatal)?;
+        // Tight-VRAM / long-context fallback: if protecting the optional idle
+        // drafter still left the request short of capacity (with no pending
+        // async relief), retry allowing `CacheKind::Drafter` eviction while
+        // continuing to protect `CacheKind::Vision` whenever encoding is needed.
+        if uses_drafter && !relieved.pending && matches!(relieved.current, Err(DomainError::Capacity(_))) {
+            relieved = self
+                .relieve_excluding(
+                    bindings,
+                    relieved.current,
+                    false,
+                    |this| make_resident_excluded(false, needs_vision(this)),
+                    open,
+                )
+                .map_err(fatal)?;
+        }
         let (hit, encodes) = match relieved.current {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
@@ -6921,6 +6985,23 @@ mod front_rows_tests {
                         && c.available == 34_000_000
             ),
             "AllocationCapacity must classify as RequestError::Capacity, got {classified:?}"
+        );
+    }
+
+    #[test]
+    fn make_resident_excluded_protects_only_used_drafter_and_uncached_vision() {
+        use magnitude_executor::memory::ledger::CacheKind;
+
+        // Plain request with no vision encode protects neither Drafter nor Vision.
+        assert_eq!(super::make_resident_excluded(false, false), &[]);
+        // Plain request with uncached image span protects Vision only (Drafter evictable).
+        assert_eq!(super::make_resident_excluded(false, true), &[CacheKind::Vision]);
+        // Drafting request with cached/no image spans protects Drafter only (Vision evictable).
+        assert_eq!(super::make_resident_excluded(true, false), &[CacheKind::Drafter]);
+        // Drafting request with uncached image span protects both Drafter and Vision.
+        assert_eq!(
+            super::make_resident_excluded(true, true),
+            &[CacheKind::Drafter, CacheKind::Vision]
         );
     }
 }

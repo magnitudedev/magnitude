@@ -1657,6 +1657,30 @@ fn a_change_keeps_cache_whole_or_not_at_all() {
     assert_eq!(cached[0].bytes(), 4 * GB, "the weights kept their value as they came back");
 }
 
+/// `Relief::CacheExcluding` skips excluded cache kinds even when they have
+/// lower value than remaining cache, taking the remaining cache instead, and
+/// returns `None` if only excluded cache exists.
+#[test]
+fn relief_cache_excluding_skips_required_optional_components() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let drafter = ledger.cached_with(CacheKind::Drafter, 4 * GB, Reclaim::Deferred).expect("drafter fits");
+    drafter.value(Value::per_byte(0.1, NonZeroU64::new(4 * GB).unwrap()));
+    let bank = ledger.cached_with(CacheKind::Bank, 8 * GB, Reclaim::Deferred).expect("bank fits");
+    bank.value(Value::per_byte(10.0, NonZeroU64::new(8 * GB).unwrap()));
+
+    let plan = ledger
+        .plan_relief(2 * GB, Relief::CacheExcluding(&[CacheKind::Drafter]), crate::memory::ledger::Frees::Room)
+        .expect("bank covers 2 GB while drafter is excluded");
+    assert_eq!(ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle)).yielded, 2 * GB);
+    assert_eq!(drafter.bytes(), 4 * GB, "excluded drafter is untouched");
+    assert_eq!(bank.bytes(), 6 * GB, "bank yields instead of excluded drafter");
+
+    let none = ledger.plan_relief(10 * GB, Relief::CacheExcluding(&[CacheKind::Drafter]), crate::memory::ledger::Frees::Room);
+    assert!(none.is_none(), "excluded drafter cannot cover shortfall beyond remaining bank");
+}
+
 /// A change keeps nothing once it claims: a change joined to one that
 /// claims already panics at a keep, so no claim of a change takes the cache
 /// it keeps.

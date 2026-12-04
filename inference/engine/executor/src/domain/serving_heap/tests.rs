@@ -2081,3 +2081,24 @@ fn head_and_vision_mutually_exclude_via_host_park_on_discrete_and_unload_on_unif
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// Idle optional components are valued from their measured import+bind time
+/// (even without streamed `expert_measures`), with at least one use credited
+/// so freshly loaded components are never treated as zero-cost cache.
+#[test]
+fn idle_drafter_valued_from_measured_import_seconds() {
+    use crate::memory::ledger::{CacheKind, Holding, Value};
+    let (directory, mut domain, _bindings, ledger) = holding_an_idle_drafter("idle-drafter-import-seconds", false);
+    domain.served.drafter_import_seconds = 4.8;
+    domain.value_cache(None).unwrap();
+    let drafter_value = ledger
+        .entries()
+        .into_iter()
+        .find(|entry| entry.holding == Holding::Cache(CacheKind::Drafter))
+        .expect("idle drafter entry")
+        .value;
+    let expected = Value::recompute(4.8, 1, std::num::NonZeroU64::new(4096).unwrap());
+    assert_eq!(drafter_value, expected, "drafter cache must reflect measured import seconds");
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
