@@ -10,6 +10,7 @@
 const SEQUENTIAL_ROWS = 7
 const METAL_CHUNK_PIECE = 16
 const CUDA_CHUNK_PIECE = 16
+const VULKAN_CHUNK_PIECE = 16
 
 # Recurrent (gated delta net) block execution: a normed projection, and the
 # state advance publishing the gated output rows. The output projection is a
@@ -630,25 +631,34 @@ native gated_delta_chunk for cuda from "cuda/gated_delta_chunk.cu":
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
-# Vulkan: no WY piece. `inputs` convolves and normalizes every chunked row
-# once into scratch with the step's arithmetic; the scan keeps the step's
-# workgroup geometry with each state row on a group of 8 lanes, so a row's dot
-# products are short per-lane chains and a group butterfly, and advances the
-# chunked rows sequentially, staging them in spans of rows. Slots of at most
+# Vulkan: cooperative-matrix WY form over pieces of VULKAN_CHUNK_PIECE rows
+# when the device supports f16 16x16x16 cooperative matrices with wide
+# accumulators and 32-lane subgroups (matching CUDA's split-f16 WY form), and
+# the row-sequential staged-span form otherwise. Slots of at most
 # SEQUENTIAL_ROWS rows (MTP verify) and zero-stop slots get the step's bits;
-# the rows after a stop row advance row-sequentially from the published
-# state. The scan stores the raw outputs to `mixed`, and `gate` forms each
-# (head, row) as the step's does past its projection GEMV's 8 rows.
+# rows after a stop row advance row-sequentially from the published state.
+# The scan stores raw outputs to `mixed`, and `gate` forms each (head, row).
 native gated_delta_chunk for vulkan from "vulkan/gated_delta_chunk.comp":
     static (NK, NV, W, C)
-    params (ROWS in [4, 2] default 4, WARPS in [8, 4] default 8)
-    where W % 32 == 0 and W <= 256 and W % (ROWS * WARPS) == 0 and C <= 8 and (8 * (2 * W + ROWS * WARPS) + 16) * 4 <= device.shared_bytes_per_group
-    scratch inputs bytes (M * ((2 * NK + NV) * W + 2 * NV) * 4)
+    params (WY in [1, 0] default greatest where WY == 0 or (device.matrix == 1 and device.wide_accumulators == 1 and device.subgroup_width == 32 and device.max_group_threads >= 256 and NV % NK == 0 and NV / NK <= 8 and (32 * W + 128 + (NV / NK) * 304) * 4 <= device.shared_bytes_per_group and 96 * W + 160 * 32 + 1680 <= device.shared_bytes_per_group),
+            ROWS in [32, 64, 128, 4, 2] default greatest where (WY == 1 and ROWS >= 32 and W % ROWS == 0 and 2 * ROWS <= device.max_group_threads and 96 * W + 160 * ROWS + 1680 <= device.shared_bytes_per_group and (NV * (W / ROWS) >= device.units or ROWS == 32)) or (WY == 0 and ROWS <= 4),
+            WARPS in [4, 8] default 4)
+    where W % 32 == 0 and W <= 256 and C <= 8 and ((WY == 1 and WARPS == 4 and ROWS >= 32 and device.matrix == 1 and device.wide_accumulators == 1 and device.subgroup_width == 32 and device.max_group_threads >= 256 and NV % NK == 0 and NV / NK <= 8 and W % ROWS == 0 and 2 * ROWS <= device.max_group_threads and (32 * W + 128 + (NV / NK) * 304) * 4 <= device.shared_bytes_per_group and 96 * W + 160 * ROWS + 1680 <= device.shared_bytes_per_group) or (WY == 0 and ROWS <= 4 and W % (ROWS * WARPS) == 0 and WARPS * 32 <= device.max_group_threads and (8 * (2 * W + ROWS * WARPS) + 16) * 4 <= device.shared_bytes_per_group and (device.matrix == 0 or device.wide_accumulators == 0 or device.subgroup_width != 32 or device.max_group_threads < 256 or NV % NK != 0 or NV / NK > 8 or (32 * W + 128 + (NV / NK) * 304) * 4 > device.shared_bytes_per_group or 96 * W + 160 * 32 + 1680 > device.shared_bytes_per_group)))
+    scratch pieces bytes ((ceil_div(M, VULKAN_CHUNK_PIECE) + B) * (NK * 96 * W + NV * (32 * W + 1168))) when WY == 1
+    scratch inputs bytes (M * ((2 * NK + NV) * W + 2 * NV) * 4) when WY == 0
     scratch mixed bytes (M * NV * W * 4)
-    launch gated_delta_chunk_inputs:
+    launch gated_delta_chunk_prepare when WY == 1:
+        threadgroups (ceil_div(M, VULKAN_CHUNK_PIECE) + B, NK, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes ((32 * W + 128 + (NV / NK) * 304) * 4)
+    launch gated_delta_chunk_scan_wy when WY == 1:
+        threadgroups (W / ROWS, NV, B)
+        threads_per_threadgroup (2 * ROWS, 1, 1)
+        shared_bytes (96 * W + 160 * ROWS + 1680)
+    launch gated_delta_chunk_inputs when WY == 0:
         threadgroups (M, ceil_div(2 * NK + NV, 4), 1)
         threads_per_threadgroup (128, 1, 1)
-    launch gated_delta_chunk_scan:
+    launch gated_delta_chunk_scan when WY == 0:
         threadgroups (NV, W / (ROWS * WARPS), B)
         threads_per_threadgroup (WARPS * 32, 1, 1)
         shared_bytes ((8 * (2 * W + ROWS * WARPS) + 16) * 4)

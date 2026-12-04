@@ -18,6 +18,7 @@ use common::{
     bound::Float,
     recurrent_bound::{
         Bounds, Native, RowTrace, Shape, SlotTrace, StateRow, Trace, CUDA_CHUNK_PIECE, METAL_CHUNK_PIECE,
+        VULKAN_CHUNK_PIECE,
         SEQUENTIAL_ROWS,
     },
 };
@@ -1355,6 +1356,7 @@ fn model(case: &Case, native: Native) -> Modelled {
     let (piece, f16, chunks_after) = match native {
         Native::Chunk(BackendName::Metal) => (METAL_CHUNK_PIECE, true, false),
         Native::Chunk(BackendName::Cuda) => (CUDA_CHUNK_PIECE, true, false),
+        Native::ChunkWy(BackendName::Vulkan) => (VULKAN_CHUNK_PIECE, true, false),
         _ => (0, false, false),
     };
     let single = |x: f32| if f16 { Float::F16.round(x as f64) as f32 } else { x };
@@ -1563,6 +1565,7 @@ fn bounds_hold_for_a_cpu_model_of_each_form() {
             Native::Step(BackendName::Cpu),
             Native::Chunk(BackendName::Metal),
             Native::Chunk(BackendName::Cuda),
+            Native::ChunkWy(BackendName::Vulkan),
         ] {
             let modelled = model(case, native);
             let bounds = case.bounds(native);

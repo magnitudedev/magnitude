@@ -1,10 +1,22 @@
 // gated_delta_chunk (large row classes): the same contract as
-// `gated_delta_step`, in `lib/recurrent/chunk.glsl`'s launches over Gated
-// DeltaNet's gates (one decay per value head).
+// `gated_delta_step`, in `lib/recurrent/chunk.glsl`'s cooperative-matrix WY
+// launches when `SEISMIC_TUNE_WY == 1` or row-sequential launches otherwise,
+// over Gated DeltaNet's gates (one decay per value head).
 #define KERNEL_A SEISMIC_ELEMENT_A
+#if SEISMIC_TUNE_WY
+#define CHUNK_WY 1
+#endif
 #include "lib/recurrent/recurrent.glsl"
 #include "lib/recurrent/chunk.glsl"
+#if SEISMIC_TUNE_WY
+void gated_delta_chunk_prepare() {
+    chunk_wy_prepare(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PIECES));
+}
 
+void gated_delta_chunk_scan_wy() {
+    chunk_wy_scan(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PIECES));
+}
+#else
 void gated_delta_chunk_inputs() {
     chunk_inputs();
 }
@@ -12,6 +24,7 @@ void gated_delta_chunk_inputs() {
 void gated_delta_chunk_scan() {
     chunk_scan();
 }
+#endif
 
 void gated_delta_chunk_gate() {
     recurrent_gate(false);
