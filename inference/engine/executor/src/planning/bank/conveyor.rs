@@ -357,8 +357,8 @@ impl ExpertBankPlan {
 
     /// The conveyor's active record count (`V` of `routed_round`): starts at
     /// the demand-only baseline [`BankStructure::conveyor_records`] and may be
-    /// widened post-settlement on unified memory strictly within the lender
-    /// group's spare resident envelope ([`Self::with_capacity_neutral_uma_conveyor`]).
+    /// widened post-settlement capacity-neutrally via
+    /// [`Self::with_capacity_neutral_conveyor`].
     pub fn conveyor_records(&self) -> u64 {
         self.structured.lending.conveyor.conveyor.records
     }
@@ -381,67 +381,14 @@ impl ExpertBankPlan {
         Ok(next)
     }
 
-    /// Non-circular, capacity-neutral UMA conveyor loan: given a bank whose
-    /// `slots` and `paths` have already been settled on the demand-only
-    /// baseline (`2 * round_records`), widen the conveyor strictly within the
-    /// lender group's already-committed spare resident envelope so that:
-    /// - Every group's `records_at(group, self.slots)` is identical.
-    /// - `needed_slots() <= self.slots` (floor never rises past settled slots).
-    /// - Total charged bank record bytes (`resident_charge(slots) + lent * granule`)
-    ///   never exceed the baseline's.
-    ///
-    /// On discrete hosts (`HostTier::Linked`) or when no spare lender records
-    /// exist, returns `self.clone()` unchanged (clean no-slack fallback).
-    pub fn with_capacity_neutral_uma_conveyor(&self) -> Self {
-        if !matches!(self.host(), HostTier::Unified(_)) {
-            return self.clone();
-        }
-        let base = self.conveyor_records();
-        let max_records = self.window_slots();
-        if base >= max_records {
-            return self.clone();
-        }
-        let slots = self.slots;
-        let lender = self.lender_group();
-        let committed_lender = self.records_at(lender, slots);
-        // Protect the lender group's full decode working-set & seed-destination
-        // entitlement (`decode_records(lender) = request_records(lender) + group_tier_reserve`)
-        // above `lent` (`Directory::seeded_from(lender) == lent`), so widening
-        // the UMA conveyor never starves `pe128` prompt-end seeding of lender-group
-        // layers at decode token 1.
-        let max_lent = committed_lender.saturating_sub(self.decode_records(lender));
-        // Never widen the UMA conveyor beyond the expected cold-expert count
-        // per layer (`E - V`), so high-residency UMA hosts (e.g. V=300/384)
-        // never over-lease lender bank records and evict hot decode residents.
-        let lender_layers = self.groups()[lender].layers.len() as u64;
-        let resident_per_layer = committed_lender
-            .saturating_sub(self.group_tier_reserve())
-            / lender_layers.max(1);
-        let cold_cap = self.widest().get().saturating_sub(resident_per_layer);
-        let max_records = max_records.min(cold_cap).max(base);
-        if base >= max_records {
-            return self.clone();
-        }
-        let total_charge = |plan: &Self| -> Option<u64> {
-            let pooled = plan.resident_charge(slots).ok()?;
-            let lent_bytes = plan.lent(lender).checked_mul(plan.group_granule(lender))?;
-            pooled.checked_add(lent_bytes)
-        };
-        let Some(base_charge) = total_charge(self) else {
-            return self.clone();
-        };
-        let base_committed: Vec<u64> = (0..self.groups().len())
-            .map(|g| self.records_at(g, slots))
-            .collect();
-        let admits = |cand: &Self| -> bool {
-            if cand.scratch().lender.records > max_lent || cand.needed_slots() > slots {
-                return false;
-            }
-            if !(0..self.groups().len()).all(|g| cand.records_at(g, slots) == base_committed[g]) {
-                return false;
-            }
-            total_charge(cand).is_some_and(|charge| charge <= base_charge)
-        };
+    /// Binary-search the widest `records` in `base..=max_records` whose
+    /// [`Self::with_conveyor_records`] candidate satisfies `admits`.
+    fn search_widened_conveyor(
+        &self,
+        base: u64,
+        max_records: u64,
+        admits: impl Fn(&Self) -> bool,
+    ) -> Self {
         let mut lo = base;
         let mut hi = max_records;
         let mut best: Option<Self> = None;
@@ -458,6 +405,143 @@ impl ExpertBankPlan {
             }
         }
         best.unwrap_or_else(|| self.clone())
+    }
+
+    /// Non-circular, capacity-neutral conveyor widening: given a bank whose
+    /// `slots` and `paths` have already been settled on the demand-only
+    /// baseline (`2 * round_records`), widen the conveyor strictly without
+    /// increasing VRAM charge or changing any group's resident bank slots:
+    ///
+    /// - On unified memory (`HostTier::Unified`), the conveyor shares the
+    ///   lender group's single store (`ConveyorCarrier::Bank`), so widening
+    ///   stays strictly within the lender's already-committed spare resident
+    ///   envelope above `decode_records(lender)` with zero extra charged bytes
+    ///   and keeps `seeded_from` at baseline `lent`.
+    /// - On discrete devices (`HostTier::Linked`), the conveyor lives in host
+    ///   RAM (`ConveyorCarrier::HostTier`), leaving VRAM `lent`,
+    ///   `records_at`, `resident_charge`, and `needed_slots` unchanged (zero
+    ///   extra VRAM cost). Widening is bounded by `window_slots`, per-layer
+    ///   cold experts (`cold_cap`), the storage plane's maximum streaming
+    ///   window (`4 * FULL_DEPTH * FULL_READ`), optional `host_slack_bytes`
+    ///   (so widening never displaces settled `HostTier` slots or exceeds host
+    ///   RAM), and optional `max_allocation_bytes` (so `largest_lent` never
+    ///   exceeds the device's single-allocation limit).
+    ///
+    /// When the bank is whole-resident or no spare envelope exists, returns
+    /// `self.clone()` unchanged (clean no-slack fallback).
+    pub fn with_capacity_neutral_conveyor(
+        &self,
+        host_slack_bytes: Option<u64>,
+        max_allocation_bytes: Option<u64>,
+    ) -> Self {
+        let base = self.conveyor_records();
+        let window_slots = self.window_slots();
+        if base >= window_slots || self.whole() {
+            return self.clone();
+        }
+        let slots = self.slots;
+        let lender = self.lender_group();
+        let committed_lender = self.records_at(lender, slots);
+        let lender_layers = self.groups()[lender].layers.len() as u64;
+        let base_committed: Vec<u64> = (0..self.groups().len())
+            .map(|g| self.records_at(g, slots))
+            .collect();
+        let alloc_ok = |cand: &Self| -> bool {
+            max_allocation_bytes
+                .is_none_or(|limit| matches!(cand.largest_lent(), Ok(bytes) if bytes <= limit))
+        };
+        match self.host() {
+            HostTier::Unified(_) => {
+                // Protect the lender group's full decode working-set & seed-destination
+                // entitlement (`decode_records(lender) = request_records(lender) + group_tier_reserve`)
+                // above `lent` (`Directory::seeded_from(lender) == lent`), so widening
+                // the UMA conveyor never starves `pe128` prompt-end seeding of lender-group
+                // layers at decode token 1.
+                let max_lent = committed_lender.saturating_sub(self.decode_records(lender));
+                // Never widen the UMA conveyor beyond the expected cold-expert count
+                // per layer (`E - V`), so high-residency UMA hosts (e.g. V=300/384)
+                // never over-lease lender bank records and evict hot decode residents.
+                let resident_per_layer = committed_lender
+                    .saturating_sub(self.group_tier_reserve())
+                    / lender_layers.max(1);
+                let cold_cap = self.widest().get().saturating_sub(resident_per_layer);
+                let max_records = window_slots.min(cold_cap).max(base);
+                if base >= max_records {
+                    return self.clone();
+                }
+                let total_charge = |plan: &Self| -> Option<u64> {
+                    let pooled = plan.resident_charge(slots).ok()?;
+                    let lent_bytes = plan.lent(lender).checked_mul(plan.group_granule(lender))?;
+                    pooled.checked_add(lent_bytes)
+                };
+                let Some(base_charge) = total_charge(self) else {
+                    return self.clone();
+                };
+                self.search_widened_conveyor(base, max_records, |cand| {
+                    if cand.scratch().lender.records > max_lent
+                        || cand.needed_slots() > slots
+                        || !alloc_ok(cand)
+                    {
+                        return false;
+                    }
+                    if !(0..self.groups().len()).all(|g| cand.records_at(g, slots) == base_committed[g]) {
+                        return false;
+                    }
+                    total_charge(cand).is_some_and(|charge| charge <= base_charge)
+                })
+            }
+            HostTier::Linked => {
+                let held_lender: u64 = self
+                    .member_layers(lender)
+                    .map(|layer| self.layer_vram_slots(layer, slots))
+                    .sum();
+                let resident_per_layer = held_lender / lender_layers.max(1);
+                let cold_cap = self.widest().get().saturating_sub(resident_per_layer);
+                // Cap pinned host-shared conveyor memory to the storage plane's
+                // maximum streaming window (`4 * FULL_DEPTH * FULL_READ = 256 MiB`)
+                // so discrete Plain loads saturate NVMe read-ahead + conversion
+                // without pinning multi-GiB host allocations on huge-expert models.
+                let granule = self.group_granule(lender).max(1);
+                let streaming_window_bytes =
+                    4 * seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ;
+                let pipeline_cap = streaming_window_bytes.div_ceil(granule);
+                let max_records = window_slots.min(cold_cap).min(pipeline_cap).max(base);
+                if base >= max_records {
+                    return self.clone();
+                }
+                let base_vram_lent = self.lent(lender);
+                let base_seeded_from = self.seeded_from(lender);
+                let base_host_lent = self.host_lent(lender);
+                let Ok(base_resident_charge) = self.resident_charge(slots) else {
+                    return self.clone();
+                };
+                self.search_widened_conveyor(base, max_records, |cand| {
+                    if cand.lent(lender) != base_vram_lent
+                        || cand.seeded_from(lender) != base_seeded_from
+                        || cand.needed_slots() > slots
+                        || !alloc_ok(cand)
+                    {
+                        return false;
+                    }
+                    if !(0..self.groups().len()).all(|g| cand.records_at(g, slots) == base_committed[g]) {
+                        return false;
+                    }
+                    if cand.resident_charge(slots).ok() != Some(base_resident_charge) {
+                        return false;
+                    }
+                    if let Some(slack) = host_slack_bytes {
+                        let extra_host_records = cand.host_lent(lender).saturating_sub(base_host_lent);
+                        let Some(extra_host_bytes) = extra_host_records.checked_mul(granule) else {
+                            return false;
+                        };
+                        if extra_host_bytes > slack {
+                            return false;
+                        }
+                    }
+                    true
+                })
+            }
+        }
     }
 
     /// Where the conveyor lies (`ConveyorPlan`): read for a prompt group's
@@ -546,9 +630,8 @@ impl BankStructure<'_> {
     /// Demand-only baseline records of each stored form's conveyor (`V` of
     /// `routed_round`, [`ExpertBankPlan::conveyor`]): two rounds' records,
     /// bounded by `window_slots`, uniformly across unified memory and discrete
-    /// hosts during settlement. Unified-memory banks may widen post-settlement
-    /// strictly inside their spare lender envelope via
-    /// [`ExpertBankPlan::with_capacity_neutral_uma_conveyor`].
+    /// hosts during settlement. Settled banks widen post-settlement
+    /// capacity-neutrally via [`ExpertBankPlan::with_capacity_neutral_conveyor`].
     pub(super) fn conveyor_records(self) -> u64 {
         (2 * self.round_records()).min(self.window_slots)
     }
