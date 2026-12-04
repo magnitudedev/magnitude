@@ -58,6 +58,7 @@ template <class Rows> struct GroupedRows {
     __device__ __forceinline__ const float2 *groups_of(u64 m) const { return rows.groups_of(at(m)); }
     __device__ __forceinline__ bool wide() const { return rows.wide(); }
     __host__ __device__ static constexpr bool entries() { return Rows::entries(); }
+    __host__ __device__ static constexpr bool group64() { return Rows::group64(); }
 };
 template <class Rows>
 __device__ __forceinline__ GroupedRows<Rows> grouped_rows(const Rows &rows, const int *order, u64 order_stride_0,
@@ -246,9 +247,20 @@ struct GatheredRows {
 // super-block of up to BM rows in `expert_grids`, while empty m16 tiles
 // in partial super-blocks are skipped by `live_tiles` inside `gemm_segment`
 // / `gemm_segment_s8`.
-template <u32 BM, int ROTATE = (BM == 128 ? 2 : 1)>
+template <u32 BM, int ROTATE = (BM == 128 ? 2 : 1), int STAGES = (BM >= 64 ? 2 : 3)>
 using RoutedShapeOf =
-    projection::GemmShape<BM, 1, 8, (BM >= 64 ? 2 : 3), false, ROTATE>;
+    projection::GemmShape<BM, 1, 8, STAGES, false, ROTATE>;
+
+template <u32 BM, bool S8, class WA, class WB = projection::NoWeight>
+__host__ __device__ constexpr int routed_stages() {
+    if constexpr (BM < 64u)
+        return 3;
+    else if constexpr (BM == 64u && S8 && element::Same<WB, projection::NoWeight>::value &&
+                       SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304) {
+        return RoutedShapeOf<64u, 1, 3>::template LAYOUT_BYTES<WA, WB, true, false, false> <= 49152 ? 3 : 2;
+    } else
+        return 2;
+}
 
 template <u32 BM, bool S8, class Operands, class WA, class WB = projection::NoWeight>
 __host__ __device__ constexpr bool routed_w4a16_fits_2cta() {
@@ -261,13 +273,25 @@ __host__ __device__ constexpr bool routed_w4a16_fits_2cta() {
         return false;
 }
 
+template <u32 BM, class WA, class WB = projection::NoWeight>
+__host__ __device__ constexpr bool routed_s8_fits_2cta() {
+    if constexpr (BM <= 64u && SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304) {
+        constexpr int STAGES = routed_stages<BM, true, WA, WB>();
+        return RoutedShapeOf<BM, 1, STAGES>::template LAYOUT_BYTES<WA, WB, true, false, false> <= 49152;
+    } else
+        return false;
+}
+
 // Minimum resident blocks/SM for grouped expert GEMM launches: 2 CTAs/SM for
-// FP4/MXFP8 and for unscaled W4A16/W8A16 weights whose shared layout fits two
-// CTAs within 100 KiB SMEM (`<= 48 KiB`), capping registers at <= 128/thread.
+// FP4/MXFP8, for BM <= 64 INT8 tiles whose shared layout fits two CTAs within
+// 100 KiB SMEM (`<= 48 KiB`, <= 64 acc regs/thread), and for unscaled
+// W4A16/W8A16 weights whose shared layout fits two CTAs (`<= 48 KiB`).
 template <unsigned BM, unsigned MAX_BM, bool S8, class Operands, class WA, class WB = projection::NoWeight>
 __host__ __device__ constexpr int routed_min_blocks() {
-    if constexpr (S8 || BM > MAX_BM)
+    if constexpr (BM > MAX_BM)
         return 1;
+    else if constexpr (S8)
+        return routed_s8_fits_2cta<BM, WA, WB>() ? 2 : 1;
     else if constexpr (Operands::FP4 || Operands::MXFP8 || routed_w4a16_fits_2cta<BM, S8, Operands, WA, WB>())
         return 2;
     else
@@ -287,7 +311,9 @@ __device__ __forceinline__ void routed_gemm(u8 *shared, const Rows &source, u32 
                                             u64 K, u64 nblock, u64 rows,
                                             const WA &wa, const WB &wb, const Epi &epi,
                                             const RowMaxT &row_max = RowMaxT{}) {
-    projection::gemm_rows<RoutedShapeOf<BM, routed_rotate<BM, S8, Operands, WA, WB>()>, S8, Operands>(
+    constexpr int ROTATE = routed_rotate<BM, S8, Operands, WA, WB>();
+    constexpr int STAGES = routed_stages<BM, S8, WA, WB>();
+    projection::gemm_rows<RoutedShapeOf<BM, ROTATE, STAGES>, S8, Operands>(
         shared, source, M, K, nblock, rows, wa, wb, epi, 0, 1, row_max);
 }
 

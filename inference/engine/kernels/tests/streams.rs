@@ -145,6 +145,29 @@ fn devices() -> Vec<seismic::Device> {
     seismic_native_tests::first_and_cpu(&[Cuda, Metal], &[Cuda, Metal, Vulkan, Cpu])
 }
 
+fn default_spec<E: seismic::Entry>(
+    device: &seismic::Device,
+    entry: &seismic::BoundEntry<E>,
+    statics: &[(&str, u64)],
+) -> seismic::NativeSpecialization {
+    declared::declared(device, entry, |name| {
+        statics
+            .iter()
+            .find(|(given, _)| *given == name)
+            .unwrap_or_else(|| panic!("static {name} is given"))
+            .1
+    }, &[])
+    .unwrap()
+}
+
+fn without_f16_operand(spec: seismic::NativeSpecialization) -> seismic::NativeSpecialization {
+    if spec.param("OPERAND").is_some() {
+        spec.with_param("OPERAND", 0)
+    } else {
+        spec
+    }
+}
+
 /// `entry` prepared at its declared defaults as its bound elements form it,
 /// each static it declares taken from `statics` (the CPU declares none).
 fn at_defaults<E: seismic::Entry>(
@@ -152,27 +175,36 @@ fn at_defaults<E: seismic::Entry>(
     entry: seismic::BoundEntry<E>,
     statics: &[(&str, u64)],
 ) -> Result<seismic::NativeKernel<E>, seismic::LoadError> {
-    let specialization = declared::declared(device, &entry, |name| {
-        statics
-            .iter()
-            .find(|(given, _)| *given == name)
-            .unwrap_or_else(|| panic!("static {name} is given"))
-            .1
-    }, &[]).unwrap();
+    let specialization = default_spec(device, &entry, statics);
     entry.prepare(device, &specialization)
+}
+
+/// Every value within `absolute + relative * |expected| (+ bounds[i])`:
+/// the projections reassociate their sums, and F16-operand or rounded-weight
+/// paths supply an additive per-element analytical bound.
+fn assert_within_bounds(
+    name: &str,
+    actual: &[f32],
+    expected: &[f64],
+    absolute: f64,
+    relative: f64,
+    bounds: Option<&[f64]>,
+) {
+    assert_eq!(actual.len(), expected.len(), "{name} length");
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        let extra = bounds.map_or(0.0, |b| b[index]);
+        let error = (f64::from(*actual) - expected).abs();
+        assert!(
+            actual.is_finite() && error <= absolute + relative * expected.abs() + extra,
+            "{name}[{index}]: native {actual}, portable {expected}"
+        );
+    }
 }
 
 /// Every value within `absolute + relative * |portable|` of the portable
 /// value: the projections reassociate their sums.
 fn assert_close(name: &str, actual: &[f32], expected: &[f64], absolute: f64, relative: f64) {
-    assert_eq!(actual.len(), expected.len(), "{name} length");
-    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-        let error = (f64::from(*actual) - expected).abs();
-        assert!(
-            error <= absolute + relative * expected.abs(),
-            "{name}[{index}]: native {actual}, portable {expected}"
-        );
-    }
+    assert_within_bounds(name, actual, expected, absolute, relative, None);
 }
 
 /// Small and Qwen3.8 Flash Next geometries (H, S, R), and the row counts of
@@ -222,6 +254,41 @@ impl Case {
         self.s * self.h
     }
 
+    fn scales(x: &[f32], s: usize, h: usize) -> Vec<f64> {
+        (0..s)
+            .map(|stream| {
+                let squares: f64 = x[stream * h..(stream + 1) * h]
+                    .iter()
+                    .map(|v| f64::from(*v).powi(2))
+                    .sum();
+                1.0 / (squares / h as f64 + f64::from(EPSILON)).sqrt()
+            })
+            .collect()
+    }
+
+    fn down_entry() -> seismic::BoundEntry<stream_mix_down::Entry> {
+        stream_mix_down::native_entry_with(stream_mix_down::Elements {
+            NW: seismic::Element::f32(),
+            DW: seismic::Element::bf16(),
+            IW: seismic::Element::f32(),
+            A: seismic::Element::bf16(),
+        })
+    }
+
+    fn up_entry() -> seismic::BoundEntry<stream_mix_up::Entry> {
+        stream_mix_up::native_entry_with(stream_mix_up::Elements {
+            UW: seismic::Element::bf16(),
+            NW: seismic::Element::f32(),
+            A: seismic::Element::bf16(),
+        })
+    }
+
+    /// Gamma for 64-element FP16 MMA blocks (`DENSE_F16_ACC`, `u_F16 = 2^-11`).
+    fn gamma_f16_block(k: usize) -> f64 {
+        let nu = (k.min(64) + 1) as f64 * 2f64.powi(-11);
+        nu / (1.0 - nu)
+    }
+
     /// Per inject value, the most a projection that rounds its F32 inject
     /// weights to the activation element (bf16, a relative 2^-8) moves it:
     /// `2 sigmoid(v / S)` changes by at most half of `v`'s change over S.
@@ -230,15 +297,7 @@ impl Case {
         let mut bounds = Vec::new();
         for row in 0..self.rows {
             let x = &self.hidden[row * width..(row + 1) * width];
-            let scales = (0..s)
-                .map(|stream| {
-                    let squares: f64 = x[stream * h..(stream + 1) * h]
-                        .iter()
-                        .map(|v| f64::from(*v).powi(2))
-                        .sum();
-                    1.0 / (squares / h as f64 + f64::from(EPSILON)).sqrt()
-                })
-                .collect::<Vec<_>>();
+            let scales = Self::scales(x, s, h);
             for output in 0..self.c * s {
                 let magnitude: f64 = (0..width)
                     .map(|at| {
@@ -248,6 +307,53 @@ impl Case {
                     })
                     .sum();
                 bounds.push(0.5 * magnitude * 2f64.powi(-8) / s as f64);
+            }
+        }
+        bounds
+    }
+
+    /// Per `stream_mix_down` `low` output, the worst-case bound from CUDA's
+    /// F16-operand / F16-accumulate GEMM (`OPERAND = 1` when `C = 0, M > 16`
+    /// on SM120): `|(v * sigmoid(v))'| <= 1.1` over `width` columns.
+    fn low_f16_bounds(&self) -> Vec<f64> {
+        let (s, h, r, width) = (self.s, self.h, self.r, self.width());
+        let gamma_f16 = Self::gamma_f16_block(width);
+        let subnormal = width as f64 * 2f64.powi(-24);
+        let mut bounds = Vec::with_capacity(self.rows * r);
+        for row in 0..self.rows {
+            let x = &self.hidden[row * width..(row + 1) * width];
+            let scales = Self::scales(x, s, h);
+            let normalized: Vec<f64> = (0..width)
+                .map(|at| f64::from(x[at]) * scales[at / h] * f64::from(self.norm[at]))
+                .collect();
+            for output in 0..r {
+                let abs_dot: f64 = (0..width)
+                    .map(|at| (normalized[at] * f64::from(self.down[output * width + at])).abs())
+                    .sum();
+                bounds.push(1.1 * (gamma_f16 * abs_dot + subnormal) / s as f64);
+            }
+        }
+        bounds
+    }
+
+    /// Per `stream_mix_up` partial, the worst-case bound from CUDA's F16-operand /
+    /// F16-accumulate GEMM (`OPERAND = 1` on SM120, `mma_f16_acc` widening every
+    /// 64 terms): `|sigmoid'(g)| <= 0.25`.
+    fn partials_f16_bounds(&self, low: &[f64]) -> Vec<f64> {
+        let (s, h, r, width) = (self.s, self.h, self.r, self.width());
+        let gamma_f16 = Self::gamma_f16_block(r);
+        let subnormal = r as f64 * 2f64.powi(-24);
+        let mut bounds = Vec::with_capacity(self.rows * width);
+        for row in 0..self.rows {
+            let x = &self.hidden[row * width..(row + 1) * width];
+            let scales = Self::scales(x, s, h);
+            let row_low = &low[row * r..(row + 1) * r];
+            for at in 0..width {
+                let abs_dot: f64 = (0..r)
+                    .map(|k| (row_low[k] * f64::from(self.up[at * r + k])).abs())
+                    .sum();
+                let normalized = f64::from(x[at]) * scales[at / h] * f64::from(self.norm[at]);
+                bounds.push(0.25 * (gamma_f16 * abs_dot + subnormal) * normalized.abs() / s as f64);
             }
         }
         bounds
@@ -304,15 +410,7 @@ impl Case {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for row in 0..rows {
             let x = &self.hidden[row * width..(row + 1) * width];
-            let scales = (0..s)
-                .map(|stream| {
-                    let squares: f64 = x[stream * h..(stream + 1) * h]
-                        .iter()
-                        .map(|v| f64::from(*v).powi(2))
-                        .sum();
-                    1.0 / (squares / h as f64 + f64::from(EPSILON)).sqrt()
-                })
-                .collect::<Vec<_>>();
+            let scales = Self::scales(x, s, h);
             inverse.extend(&scales);
             let normalized = (0..width)
                 .map(|at| round(f64::from(x[at]) * scales[at / h] * f64::from(self.norm[at])))
@@ -363,19 +461,8 @@ impl Case {
         let (s, h, r, rows, width) = (self.s, self.h, self.r, self.rows, self.width());
         let charges = seismic::Charges::tally(device);
         let statics = self.statics();
-        let entry = stream_mix_down::native_entry_with(stream_mix_down::Elements {
-            NW: seismic::Element::f32(),
-            DW: seismic::Element::bf16(),
-            IW: seismic::Element::f32(),
-            A: seismic::Element::bf16(),
-        });
-        let declared = declared::declared(device, &entry, |name| {
-            statics
-                .iter()
-                .find(|(given, _)| *given == name)
-                .unwrap_or_else(|| panic!("static {name} is given"))
-                .1
-        }, &[]).unwrap();
+        let entry = Self::down_entry();
+        let declared = default_spec(device, &entry, &statics);
         let mixed = entry
             .prepare(device, &specialize(declared))
             .unwrap()
@@ -390,35 +477,42 @@ impl Case {
         [read(&mixed.r0, DType::BF16), read(&mixed.r1, DType::F32), read(&mixed.r2, DType::F32)]
     }
 
-    /// The native entries on `device`: (low, inject, inverse) of the first
-    /// stage, and the second stage's partials over the expected first
-    /// stage's low rows and inverses.
-    fn native(&self, device: &seismic::Device, expected: &[Vec<f64>; 4]) -> [Vec<f32>; 4] {
-        let charges = seismic::Charges::tally(device);
+    /// `stream_mix_up` on `device` at its declared defaults as `specialize`
+    /// changes them, over `expected`'s first-stage low rows and inverses.
+    fn gated(
+        &self,
+        device: &seismic::Device,
+        expected: &[Vec<f64>; 4],
+        specialize: impl Fn(seismic::NativeSpecialization) -> seismic::NativeSpecialization,
+    ) -> Vec<f32> {
         let (s, h, r, rows, width) = (self.s, self.h, self.r, self.rows, self.width());
+        let charges = seismic::Charges::tally(device);
         let statics = self.statics();
-        let [low_rows, inject, inverse_rows] = self.mixed(device, |declared| declared);
+        let entry = Self::up_entry();
+        let declared = default_spec(device, &entry, &statics[..3]);
         let low = expected[0].iter().map(|v| *v as f32).collect::<Vec<_>>();
         let inverse = expected[2].iter().map(|v| *v as f32).collect::<Vec<_>>();
-        let gated = at_defaults(
-            device,
-            stream_mix_up::native_entry_with(stream_mix_up::Elements {
-                UW: seismic::Element::bf16(),
-                NW: seismic::Element::f32(),
-                A: seismic::Element::bf16(),
-            }),
-            &statics[..3],
-        )
-        .unwrap()
-        .call(&charges, stream_mix_up::Args {
-            low: &tensor(device, DType::BF16, &[rows, r], &low),
-            up_weight: &tensor(device, DType::BF16, &[width, r], &self.up),
-            hidden: &tensor(device, DType::F32, &[rows, s, h], &self.hidden),
-            inverse: &tensor(device, DType::F32, &[rows, s], &inverse),
-            norm: &tensor(device, DType::F32, &[s, h], &self.norm),
-        })
-        .unwrap();
-        [low_rows, inject, inverse_rows, read(&gated.value, DType::F32)]
+        let gated = entry
+            .prepare(device, &specialize(declared))
+            .unwrap()
+            .call(&charges, stream_mix_up::Args {
+                low: &tensor(device, DType::BF16, &[rows, r], &low),
+                up_weight: &tensor(device, DType::BF16, &[width, r], &self.up),
+                hidden: &tensor(device, DType::F32, &[rows, s, h], &self.hidden),
+                inverse: &tensor(device, DType::F32, &[rows, s], &inverse),
+                norm: &tensor(device, DType::F32, &[s, h], &self.norm),
+            })
+            .unwrap();
+        read(&gated.value, DType::F32)
+    }
+
+    /// The native entries on `device` with F32-accumulator MMA (`OPERAND = 0`
+    /// where declared): (low, inject, inverse) of `stream_mix_down`, and
+    /// `stream_mix_up`'s partials over `expected`'s low rows and inverses.
+    fn native(&self, device: &seismic::Device, expected: &[Vec<f64>; 4]) -> [Vec<f32>; 4] {
+        let [low_rows, inject, inverse_rows] = self.mixed(device, without_f16_operand);
+        let partials = self.gated(device, expected, without_f16_operand);
+        [low_rows, inject, inverse_rows, partials]
     }
 }
 
@@ -444,15 +538,14 @@ fn assert_stages(
             relative,
         );
     }
-    assert_eq!(actual[1].len(), expected[1].len(), "{label} inject length");
-    for (index, ((actual, expected), bound)) in
-        actual[1].iter().zip(&expected[1]).zip(inject_bounds).enumerate()
-    {
-        assert!(
-            (f64::from(*actual) - expected).abs() <= 1e-6 + bound,
-            "{label} inject[{index}]: native {actual}, expected {expected}, bound {bound}"
-        );
-    }
+    assert_within_bounds(
+        &format!("{label} inject"),
+        &actual[1],
+        &expected[1],
+        1e-6,
+        0.0,
+        Some(inject_bounds),
+    );
 }
 
 /// The host replica agrees with the portable bodies at the small geometry,
@@ -503,6 +596,34 @@ fn native_stream_mix_matches_portable_bodies() {
                     let label = format!("{:?} H {h} S {s} R {r} C {c} M {rows}", device.backend());
                     seismic_native_tests::progress(format_args!("stream mix {label}"));
                     assert_stages(&label, &case.native(device, &expected), &expected, &bounds);
+                    let statics = case.statics();
+                    if case.rows > common::bound::gemv_rows(device.backend())
+                        && default_spec(device, &Case::down_entry(), &statics).param("OPERAND") == Some(1)
+                    {
+                        let [low_f16, _, inverse_f16] = case.mixed(device, |s| s);
+                        assert_within_bounds(
+                            &format!("{label} OPERAND=1 low"),
+                            &low_f16,
+                            &expected[0],
+                            1e-4,
+                            1e-2,
+                            Some(&case.low_f16_bounds()),
+                        );
+                        assert_close(&format!("{label} OPERAND=1 inverse"), &inverse_f16, &expected[2], 0.0, 1e-5);
+                    }
+                    if case.rows > common::bound::gemv_rows(device.backend())
+                        && default_spec(device, &Case::up_entry(), &statics[..3]).param("OPERAND") == Some(1)
+                    {
+                        let partials_f16 = case.gated(device, &expected, |s| s);
+                        assert_within_bounds(
+                            &format!("{label} OPERAND=1 partials"),
+                            &partials_f16,
+                            &expected[3],
+                            1e-6,
+                            1e-4,
+                            Some(&case.partials_f16_bounds(&expected[0])),
+                        );
+                    }
                 }
             }
         }
@@ -1695,4 +1816,136 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
         },
     );
     assert_eq!(q2g64_spec.param("PACK"), Some(1), "routed_experts q2g64 retains PACK=1");
+}
+
+/// Verifies CUDA `stream_mix_up` coalesced `float4` epilogue and scalar tail
+/// share canonical `gate * (x * inverse * norm) / streams` evaluation order
+/// without intermediate overflow (`x = 2^60, inverse = 2^-60, norm = 2^70`,
+/// `gate = 0.5, streams = 4` -> exact finite `2^67`, never `+Inf`).
+#[test]
+fn cuda_stream_mix_up_coalesced_preserves_canonical_overflow_free_order() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == seismic::BackendName::Cuda)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (h, s, r, rows) = (130usize, 4usize, 64usize, 70usize);
+    let width = s * h;
+    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64)];
+    let low = vec![0.0f32; rows * r];
+    let up = vec![0.0f32; width * r];
+    let hidden = vec![2.0f32.powi(60); rows * width];
+    let inverse = vec![2.0f32.powi(-60); rows * s];
+    let norm = vec![2.0f32.powi(70); width];
+    let gated = at_defaults(
+        &device,
+        stream_mix_up::native_entry_with(stream_mix_up::Elements {
+            UW: seismic::Element::bf16(),
+            NW: seismic::Element::f32(),
+            A: seismic::Element::bf16(),
+        }),
+        &statics,
+    )
+    .unwrap()
+    .call(
+        &charges,
+        stream_mix_up::Args {
+            low: &tensor(&device, DType::BF16, &[rows, r], &low),
+            up_weight: &tensor(&device, DType::BF16, &[width, r], &up),
+            hidden: &tensor(&device, DType::F32, &[rows, s, h], &hidden),
+            inverse: &tensor(&device, DType::F32, &[rows, s], &inverse),
+            norm: &tensor(&device, DType::F32, &[s, h], &norm),
+        },
+    )
+    .unwrap();
+    let out = read(&gated.value, DType::F32);
+    let expected = 2.0f32.powi(67);
+    assert_eq!(out.len(), rows * width);
+    for (idx, &v) in out.iter().enumerate() {
+        assert!(
+            v.is_finite() && v.to_bits() == expected.to_bits(),
+            "mismatch at elem {idx} (col {}): got {v} (0x{:08x}), expected {expected} (0x{:08x})",
+            idx % width,
+            v.to_bits(),
+            expected.to_bits()
+        );
+    }
+}
+
+/// Mixed 16-bit `stream_mix_down` (`DW = F16`, `IW = BF16`, `A = BF16`) with
+/// non-128-aligned `LR = 64`, `C = 1`, `M = 70` must stay on the segmented
+/// path rather than packing `IW` through `F16` (`2^20` is finite in BF16 and
+/// would overflow F16 to `+Inf`).
+#[test]
+fn cuda_stream_mix_down_mixed_f16_bf16_inject_preserves_bf16_range() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == seismic::BackendName::Cuda)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (h, s, r, c, rows) = (256usize, 4usize, 64usize, 1usize, 70usize);
+    let width = s * h;
+    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64), ("C", c as u64)];
+    let hidden = vec![1.0f32; rows * width];
+    let norm = vec![1.0f32; width];
+    let down_w = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::f16(),
+        &[r as u64, width as u64],
+        &vec![0u8; r * width * 2],
+    )
+    .unwrap();
+    let mut inject_w = vec![0.0f32; (c * s) * width];
+    for row in 0..(c * s) {
+        // +2^20 and -2^20 are finite in BF16 (canceling to 0 -> 2*sigmoid(0) = 1.0),
+        // whereas converting through F16 overflows to +Inf and -Inf (-> NaN).
+        inject_w[row * width] = 2.0f32.powi(20);
+        inject_w[row * width + 1] = -2.0f32.powi(20);
+    }
+    let entry = stream_mix_down::native_entry_with(stream_mix_down::Elements {
+        NW: seismic::Element::f32(),
+        DW: seismic::Element::f16(),
+        IW: seismic::Element::bf16(),
+        A: seismic::Element::bf16(),
+    });
+    let spec = crate::declared::declared(
+        &device,
+        &entry,
+        |name| {
+            statics
+                .iter()
+                .find(|(given, _)| *given == name)
+                .unwrap_or_else(|| panic!("static {name} is given"))
+                .1
+        },
+        &[("OPERAND", 0)],
+    )
+    .unwrap();
+    let gated = entry
+        .prepare(&device, &spec)
+        .unwrap()
+        .call(
+            &charges,
+            stream_mix_down::Args {
+                hidden: &tensor(&device, DType::F32, &[rows, s, h], &hidden),
+                norm: &tensor(&device, DType::F32, &[s, h], &norm),
+                down_weight: &down_w,
+                inject_weight: &tensor(&device, DType::BF16, &[c * s, width], &inject_w),
+                epsilon: 0.0,
+            },
+        )
+        .unwrap();
+    let inject_out = read(&gated.r1, DType::F32);
+    let expected = 1.0f32; // 2 * sigmoid((+2^20 - 2^20) / S) = 2 * sigmoid(0) = 1.0
+    assert_eq!(inject_out.len(), rows * c * s);
+    for (idx, &v) in inject_out.iter().enumerate() {
+        assert!(
+            v.is_finite() && (v - expected).abs() <= 1e-5,
+            "mixed F16/BF16 stream_mix_down inject[{idx}]: got {v}, expected finite {expected}"
+        );
+    }
 }

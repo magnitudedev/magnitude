@@ -77,21 +77,57 @@ __device__ __forceinline__ void mix_gemv(const Stream streams, const projection:
         row, rows, partials, arrivals, M, segments);
 }
 
+struct MixPackedEpi {
+    Low low;
+    projection::MixInject inject;
+    projection::u64 rows0;
+    __device__ __forceinline__ void operator()(projection::u32 m, projection::u64 n, float a, float b) const {
+        if (n < rows0)
+            low(m, n, a, b);
+        else
+            inject(m, n - rows0, a, b);
+    }
+};
+
 // The projection's segmented GEMM of one row band over the staged rows,
 // splitting K across `gridDim.z` when the grid under-fills the device.
-template <class Shape>
+// When both weights are 16-bit dense, `down` and `inject` are packed into one
+// contiguous column space so `inject` shares `down`'s partial trailing tile.
+template <class Shape, class Operands>
 __device__ __forceinline__ void mix_gemm(const projection::u8 *staged, float *partials, unsigned M,
                                          const Segments &segments) {
     extern __shared__ uint4 dynamic_shared[];
-    projection::op::gemm_segmented_split<Shape, false, false, projection::SemanticGemmOperands>(
-        reinterpret_cast<projection::u8 *>(dynamic_shared), staged, nullptr, M, WIDTH, segments, partials, blockIdx.z,
-        gridDim.z, 0u);
+    if constexpr (projection::SameDense16<packets::W0, packets::W1>::value) {
+        seismic_dependency_start();
+        using PackedW = projection::ConcatDense16<packets::W0, packets::W1>;
+        using ActiveShape = projection::GemmActiveShape<Shape, PackedW, projection::NoWeight, false, Operands>;
+        const projection::u64 total_cols = segments.rows[0] + segments.rows[1];
+        const projection::u64 column = projection::gemm_column<ActiveShape>();
+        const PackedW w{projection::op::weight_of<0>(segments), projection::op::weight_of<1>(segments),
+                        segments.rows[0], total_cols};
+        if (gridDim.z > 1u) {
+            projection::gemm_run<ActiveShape, false, false, Operands>(
+                reinterpret_cast<projection::u8 *>(dynamic_shared), staged, WIDTH, nullptr, M, WIDTH, column,
+                total_cols, w, projection::NoWeight{},
+                projection::PartialStore<1>{partials, M, total_cols, 0ull, blockIdx.z}, blockIdx.z, gridDim.z);
+        } else {
+            projection::gemm_run<ActiveShape, false, false, Operands>(
+                reinterpret_cast<projection::u8 *>(dynamic_shared), staged, WIDTH, nullptr, M, WIDTH, column,
+                total_cols, w, projection::NoWeight{},
+                MixPackedEpi{projection::op::out_of<0>(segments), projection::op::out_of<1>(segments),
+                             segments.rows[0]});
+        }
+    } else {
+        projection::op::gemm_segmented_split<Shape, false, false, Operands>(
+            reinterpret_cast<projection::u8 *>(dynamic_shared), staged, nullptr, M, WIDTH, segments, partials, blockIdx.z,
+            gridDim.z, 0u);
+    }
 }
 
 // Past one row: one block per (row, stream) stages its normalized stream and
 // publishes its inverse.
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_STAGE
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void stream_mix_down_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
     const unsigned m = blockIdx.x / static_cast<unsigned>(SEISMIC_DIM_S);
@@ -132,16 +168,18 @@ __global__ void stream_mix_down_gemv16(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_GEMM_SMALL
-template <unsigned INT8, unsigned OPERAND, unsigned GEMM_SPLIT>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned GEMM_SPLIT>
 __global__ void stream_mix_down_gemm_small(SEISMIC_KERNEL_PARAMS) {
-    mix_gemm<projection::SmallGemm>(STAGED_ROWS, PARTIALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);
+    using Operands = typename projection::GemmOperands<OPERAND>::type;
+    mix_gemm<projection::SmallGemm, Operands>(STAGED_ROWS, PARTIALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);
 }
 #endif
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_GEMM
-template <unsigned INT8, unsigned OPERAND, unsigned GEMM_SPLIT, unsigned ROTATE, unsigned BLOCKS>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned GEMM_SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void stream_mix_down_gemm(SEISMIC_KERNEL_PARAMS) {
-    mix_gemm<projection::DenseModeShape<projection::LargeGemm<ROTATE, BLOCKS>, (INT8 == 0)>>(
+    using Operands = typename projection::GemmOperands<OPERAND>::type;
+    mix_gemm<projection::DenseModeShape<projection::LargeGemm<ROTATE, BLOCKS>, (INT8 == 0)>, Operands>(
         STAGED_ROWS, PARTIALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);
 }
 #endif

@@ -39,6 +39,8 @@ constexpr int DOWN_RECIPE = projection::OperandRecipe<packets::W1_OPERAND_RECIPE
 // weight, the down GEMM's of the down weight.
 #define UP_ENTRIES (projection::gemm_s8_entries<GROUPED_S8, packets::W0>())
 #define DOWN_ENTRIES (projection::gemm_s8_entries<GROUPED_S8, packets::W1>())
+#define UP_GROUP64 (K64 != 0u && projection::s8_group64<GROUPED_S8, packets::W0>())
+#define DOWN_GROUP64 (K64 != 0u && projection::s8_group64<GROUPED_S8, packets::W1>())
 
 #define ROUTED_EXPERTS_UP_GRIDS_BODY(CHUNK)                                                                \
     do {                                                                                                   \
@@ -83,7 +85,7 @@ __global__ void routed_experts_up_grids3(SEISMIC_KERNEL_PARAMS) {
 // Form each grouped normalized row (from row first[0]) once, as the up
 // GEMM's operands; all routed groups reuse it.
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_STAGE
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
     using Operands = projection::GemmOperandsOf<OPERAND, packets::W0>;
     using Raw = projection::Plain<Act, projection::AllRows>;
@@ -91,7 +93,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
         Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}};
     const unsigned first = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_FIRST))[0];
     if constexpr (GROUPED_S8)
-        projection::stage_row_s8<UP_ENTRIES>(
+        projection::stage_row_s8<UP_ENTRIES, UP_GROUP64>(
             source, first + blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
                                  reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
     else
@@ -127,7 +129,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
         const projection::u64 chunk_b = (SEISMIC_DIM_B + SEISMIC_STATIC_CD - 1) / SEISMIC_STATIC_CD;       \
         const projection::u64 b_start = (projection::u64)(CHUNK) * chunk_b;                                \
         const projection::u64 rows = (block - b_start) * SEISMIC_DIM_T;                                    \
-        projection::u8 *product_ptr = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT);                         \
+        projection::u8 *product_ptr = S8 ? nullptr : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT);          \
         const auto epi = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                 \
             projection::Activated<typename Operands::Storage, Act>{                                        \
                 element::out_over_scratch<typename Operands::Storage>(product_ptr)                         \
@@ -138,13 +140,25 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
             1.0f);                                                                                         \
         constexpr bool STAGED = S8 || (UP_RECIPE != 0);                                                      \
         const auto source = routed::grouped_rows(                                                          \
-            projection::gemm_source<S8, UP_ENTRIES>(                                                       \
+            projection::gemm_source<S8, UP_ENTRIES, UP_GROUP64>(                                           \
                 STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)                                        \
                        : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                           \
                 STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0,                                      \
                 SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), SEISMIC_DIM_H),                                \
             order, SEISMIC_ORDER_STRIDE_0, SEISMIC_ORDER_STRIDE_1, (projection::u32)SEISMIC_DIM_T);        \
-        if constexpr (FUSED_NVFP4_QUANTIZE) {                                                              \
+        if constexpr (S8) {                                                                                \
+            const projection::FusedS8Epi<Act, DOWN_ENTRIES, DOWN_GROUP64, decltype(epi)> fused_epi{        \
+                epi, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),                                    \
+                reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)), rows,      \
+                SEISMIC_DIM_F};                                                                            \
+            routed::routed_gemm<BM, true, Operands>(                                                       \
+                reinterpret_cast<projection::u8 *>(dynamic_shared), source, live, SEISMIC_DIM_H,           \
+                blockIdx.x, SEISMIC_DIM_F,                                                                 \
+                PACKETS_MATRIX(KERNEL_W0, (slab::Experts{SEISMIC_PTR(SEISMIC_BUFFER_RECORDS_UP),           \
+                                                         SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP)}            \
+                                               .matrix(slab::Source{slot}))),                              \
+                projection::NoWeight{}, fused_epi);                                                        \
+        } else if constexpr (FUSED_NVFP4_QUANTIZE) {                                                       \
             projection::u32 *row_amax =                                                                    \
                 reinterpret_cast<projection::u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ROW_AMAX));         \
             routed::routed_gemm<BM, S8, Operands>(                                                         \
@@ -180,7 +194,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
     defined(SEISMIC_FORMING_ROUTED_EXPERTS_UP_EXPAND1) ||                                                  \
     defined(SEISMIC_FORMING_ROUTED_EXPERTS_UP_EXPAND2) ||                                                  \
     defined(SEISMIC_FORMING_ROUTED_EXPERTS_UP_EXPAND3)
-template <unsigned INT8, unsigned OPERAND, unsigned BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM>
 __host__ __device__ constexpr int routed_experts_up_expand_min_blocks() {
     using Operands = projection::GemmOperandsOf<OPERAND, packets::W0>;
     return routed::routed_min_blocks<BM, 64u, GROUPED_S8, Operands, packets::W0>();
@@ -191,25 +205,25 @@ __host__ __device__ constexpr int routed_experts_up_expand_min_blocks() {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_EXPAND
-template <unsigned INT8, unsigned OPERAND, unsigned BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM>
 __device__ void routed_experts_up_expand_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_EXPAND_BODY(0);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_EXPAND1
-template <unsigned INT8, unsigned OPERAND, unsigned BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM>
 __device__ void routed_experts_up_expand1_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_EXPAND_BODY(1);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_EXPAND2
-template <unsigned INT8, unsigned OPERAND, unsigned BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM>
 __device__ void routed_experts_up_expand2_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_EXPAND_BODY(2);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_EXPAND3
-template <unsigned INT8, unsigned OPERAND, unsigned BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM>
 __device__ void routed_experts_up_expand3_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_EXPAND_BODY(3);
 }
@@ -234,7 +248,7 @@ __device__ void routed_experts_up_expand3_block(SEISMIC_KERNEL_PARAMS) {
             if (ROUTED_BLOCK_ORDER(block)[lane * SEISMIC_ORDER_STRIDE_1] < 0 ||                            \
                 EXPERT_SLOT(ROUTED_BLOCK_EXPERT(block)) == -1)                                             \
                 return;                                                                                    \
-            projection::stage_row_s8_warp<DOWN_ENTRIES>(                                                   \
+            projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_GROUP64>(                                     \
                 projection::Plain<Act, projection::AllRows>{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT),   \
                                                             SEISMIC_DIM_F, projection::AllRows{}},         \
                 (projection::u32)local_row, SEISMIC_DIM_F,                                                 \
@@ -270,25 +284,25 @@ __device__ void routed_experts_up_expand3_block(SEISMIC_KERNEL_PARAMS) {
     } while (0)
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_QUANTIZE
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __device__ void routed_experts_up_quantize_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_QUANTIZE_BODY(0);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_QUANTIZE1
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __device__ void routed_experts_up_quantize1_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_QUANTIZE_BODY(1);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_QUANTIZE2
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __device__ void routed_experts_up_quantize2_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_QUANTIZE_BODY(2);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_QUANTIZE3
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __device__ void routed_experts_up_quantize3_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_QUANTIZE_BODY(3);
 }
@@ -315,7 +329,7 @@ __device__ void routed_experts_up_quantize3_block(SEISMIC_KERNEL_PARAMS) {
         const routed::BlockStore<Act> epi{SEISMIC_RESULT_0_OUT.offset(block * SEISMIC_RESULT_0_STRIDE_0),  \
                                           SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,            \
                                           (projection::u32)SEISMIC_DIM_T};                                 \
-        const auto source = projection::gemm_source<S8, DOWN_ENTRIES>(                                     \
+        const auto source = projection::gemm_source<S8, DOWN_ENTRIES, DOWN_GROUP64>(                       \
             S8 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES) + rows * SEISMIC_DIM_F                  \
                : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT) + rows * SEISMIC_DIM_F * 2,                   \
             SEISMIC_DIM_F,                                                                                 \
@@ -332,7 +346,7 @@ __device__ void routed_experts_up_quantize3_block(SEISMIC_KERNEL_PARAMS) {
 
 #if defined(SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN) || defined(SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN1) || \
     defined(SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN2) || defined(SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN3)
-template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
 __host__ __device__ constexpr int routed_experts_up_down_min_blocks() {
     using Operands = projection::GemmOperandsOf<OPERAND, packets::W1>;
     return routed::routed_min_blocks<DOWN_BM, 128u, GROUPED_S8, Operands, packets::W1>();
@@ -343,25 +357,25 @@ __host__ __device__ constexpr int routed_experts_up_down_min_blocks() {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN
-template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
 __device__ void routed_experts_up_down_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_DOWN_BODY(0);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN1
-template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
 __device__ void routed_experts_up_down1_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_DOWN_BODY(1);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN2
-template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
 __device__ void routed_experts_up_down2_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_DOWN_BODY(2);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN3
-template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
 __device__ void routed_experts_up_down3_block(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPERTS_UP_DOWN_BODY(3);
 }

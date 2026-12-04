@@ -122,16 +122,18 @@ __device__ __forceinline__ void gemv(const Pro &pro, const u8 *staged, const voi
 // GEMV_ENTRIES, or the GEMM's, GEMM_ENTRIES). Under MIXED_S8 (segmented
 // projections with both INT8-admitted and 16-bit segments), both 16-bit and
 // s8 rows are staged in one pass.
-template <bool S8, bool GEMV_ENTRIES, bool GEMM_ENTRIES, class Operands, bool MIXED_S8 = false, class Pro>
+template <bool S8, bool GEMV_ENTRIES, bool GEMM_ENTRIES, class Operands, bool MIXED_S8 = false,
+          bool GROUP64 = false, class Pro>
 __device__ __forceinline__ void stage(const Pro &pro, u32 M, u64 K, u8 *staged, void *groups) {
     seismic_dependency_start();
-    stage_projection_row<S8, GEMV_ENTRIES, GEMM_ENTRIES, Operands, MIXED_S8>(pro, blockIdx.x, M, K, staged, groups);
+    stage_projection_row<S8, GEMV_ENTRIES, GEMM_ENTRIES, Operands, MIXED_S8, GROUP64>(pro, blockIdx.x, M, K, staged,
+                                                                                      groups);
 }
 
 // One GEMM block: K share `part` of `parts` of a single weight (published as
 // partials when split, which `finalize` sums), or both weights of a pair
 // whole.
-template <class Shape, bool S8, bool ENTRIES, class Operands, class WA, class WB, class Epi>
+template <class Shape, bool S8, bool ENTRIES, class Operands, bool GROUP64 = false, class WA, class WB, class Epi>
 __device__ __forceinline__ void gemm(u8 *shared, const u8 *rows, u64 stride, const void *groups, u32 M, u64 K, u64 N,
                                      const WA &wa, const WB &wb, const Epi &epi, float *partials, u64 part,
                                      u64 parts) {
@@ -140,10 +142,11 @@ __device__ __forceinline__ void gemm(u8 *shared, const u8 *rows, u64 stride, con
     const u64 column = gemm_column<ActiveShape>();
     if (column < gemm_columns(N)) {
         if constexpr (Same<WB, NoWeight>::value)
-            gemm_run_split<ActiveShape, S8, ENTRIES, Operands>(shared, rows, stride, groups, M, K, column, N, wa, epi,
-                                                               partials, part, parts);
+            gemm_run_split<ActiveShape, S8, ENTRIES, Operands, GROUP64>(shared, rows, stride, groups, M, K, column, N,
+                                                                        wa, epi, partials, part, parts);
         else
-            gemm_run<ActiveShape, S8, ENTRIES, Operands>(shared, rows, stride, groups, M, K, column, N, wa, wb, epi);
+            gemm_run<ActiveShape, S8, ENTRIES, Operands, GROUP64>(shared, rows, stride, groups, M, K, column, N, wa, wb,
+                                                                  epi);
     }
 }
 
@@ -459,34 +462,38 @@ template <class Segments, class Flags, int I = 0> __host__ __device__ constexpr 
 }
 
 // One segment's GEMM block, over its weight or served pair.
-template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, class Segments>
+template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, bool GROUP64 = false, class Segments>
 __device__ __forceinline__ void gemm_segment_of(u8 *shared, const u8 *rows, u64 row_stride, const u8 *s8_rows,
                                                 const void *groups, u32 M, u64 K, u64 column, const Segments &s) {
     constexpr int A = first_weight<Segments, I>();
     constexpr bool SEG_S8 = S8 && segment_int8<Segments, Flags, I>();
+    constexpr bool SEG_ENTRIES = SEG_S8 && ENTRIES;
+    constexpr bool SEG_GROUP64 = SEG_S8 && GROUP64;
     const u8 *src = SEG_S8 ? s8_rows : rows;
     const u64 stride = SEG_S8 ? K : row_stride;
     if constexpr (Segments::served(I) == 2)
-        gemm_run<Shape, SEG_S8, ENTRIES, Operands>(shared, src, stride, groups, M, K, column, s.rows[I],
-                                                   weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
+        gemm_run<Shape, SEG_S8, SEG_ENTRIES, Operands, SEG_GROUP64>(shared, src, stride, groups, M, K, column,
+                                                                    s.rows[I], weight_of<A>(s), weight_of<A + 1>(s),
+                                                                    out_of<I>(s));
     else
-        gemm_run<Shape, SEG_S8, ENTRIES, Operands>(shared, src, stride, groups, M, K, column, s.rows[I],
-                                                   weight_of<A>(s), NoWeight{}, out_of<I>(s));
+        gemm_run<Shape, SEG_S8, SEG_ENTRIES, Operands, SEG_GROUP64>(shared, src, stride, groups, M, K, column,
+                                                                    s.rows[I], weight_of<A>(s), NoWeight{},
+                                                                    out_of<I>(s));
 }
 
-template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, class Segments>
+template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, bool GROUP64 = false, class Segments>
 __device__ __forceinline__ void gemm_segmented_dispatch(u8 *shared, const u8 *rows, u64 row_stride, const u8 *s8_rows,
                                                         const void *groups, u32 M, u64 K, u64 column, int segment,
                                                         const Segments &s) {
     if constexpr (I < Segments::COUNT) {
         if (segment == I) {
             if constexpr (!Segments::empty(I))
-                gemm_segment_of<I, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, row_stride, s8_rows, groups, M, K,
-                                                                        column, s);
+                gemm_segment_of<I, Shape, S8, ENTRIES, Operands, Flags, GROUP64>(shared, rows, row_stride, s8_rows,
+                                                                                 groups, M, K, column, s);
             return;
         }
-        gemm_segmented_dispatch<I + 1, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, row_stride, s8_rows, groups,
-                                                                            M, K, column, segment, s);
+        gemm_segmented_dispatch<I + 1, Shape, S8, ENTRIES, Operands, Flags, GROUP64>(shared, rows, row_stride, s8_rows,
+                                                                                     groups, M, K, column, segment, s);
     }
 }
 
@@ -518,7 +525,8 @@ using SegmentedActiveShape = typename SegmentedActiveShapeHelper<Shape, S8, Oper
 
 // The segmented GEMM of one row band over the staged (or plain in-place) rows:
 // block column `gemm_column` of the segments in order.
-template <class Shape, bool S8, bool ENTRIES, class Operands, class Flags = AllInt8Flags, class Segments>
+template <class Shape, bool S8, bool ENTRIES, class Operands, class Flags = AllInt8Flags, bool GROUP64 = false,
+          class Segments>
 __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const void *groups, u32 M, u64 K,
                                                const Segments &s, unsigned zero, const u8 *s8_rows = nullptr,
                                                u64 row_stride = 0) {
@@ -537,8 +545,8 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
                      column * 128, 128, threadIdx.x, ActiveShape::THREADS);
         return;
     }
-    gemm_segmented_dispatch<0, ActiveShape, S8, ENTRIES, Operands, Flags>(shared, rows, stride, s8_src, groups, M, K,
-                                                                           column, segment, s);
+    gemm_segmented_dispatch<0, ActiveShape, S8, ENTRIES, Operands, Flags, GROUP64>(shared, rows, stride, s8_src, groups,
+                                                                                   M, K, column, segment, s);
 }
 
 // One unpaired segment's split-K GEMM block into `partials` at `offset` among
@@ -782,8 +790,8 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
 // where the rows are `staged` (formed from a source of their own).
 #define PROJECTION_STAGE_OF(ROWS)                                                                                  \
     projection::op::stage<PROJECTION_S8, PROJECTION_S8_ENTRIES, PROJECTION_GEMM_ENTRIES, PROJECTION_OPERANDS,      \
-                          PROJECTION_MIXED_S8>(ROWS, PROJECTION_M, PROJECTION_K, PROJECTION_STAGING,               \
-                                               PROJECTION_GROUPS)
+                          PROJECTION_MIXED_S8, (K64 != 0u)>(ROWS, PROJECTION_M, PROJECTION_K, PROJECTION_STAGING,  \
+                                                            PROJECTION_GROUPS)
 #define PROJECTION_STAGE PROJECTION_STAGE_OF(PROJECTION_ROWS(0u))
 
 // A GEMV launch over NB column blocks, group g at grid z (its kernel states
@@ -811,7 +819,7 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
         extern __shared__ uint4 dynamic_shared[];                                                                  \
         const unsigned splits_ = gridDim.z / PROJECTION_G;                                                         \
         const unsigned group_ = PROJECTION_GROUP(blockIdx.z / splits_);                                            \
-        projection::op::gemm<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_>(                                \
+        projection::op::gemm<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, (K64 != 0u)>(                   \
             reinterpret_cast<projection::u8 *>(dynamic_shared),                                                    \
             STAGED ? PROJECTION_STAGING : PROJECTION_PLACE(group_),                                                \
             STAGED ? PROJECTION_K : PROJECTION_PLACE_STRIDE, PROJECTION_GROUPS, (unsigned)PROJECTION_M,            \
@@ -856,7 +864,8 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
         const projection::u8 *staged_ = PROJECTION_STAGING;                                                        \
         const projection::u8 *s8_staged_ = MIXED ? staged_ + (projection::u64)PROJECTION_M * PROJECTION_K * 2      \
                                                  : staged_;                                                        \
-        projection::op::gemm_segmented<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>( \
+        projection::op::gemm_segmented<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_,                       \
+                                       PROJECTION_INT8_FLAGS, (K64 != 0u)>(                                        \
             reinterpret_cast<projection::u8 *>(dynamic_shared), staged_, PROJECTION_GROUPS,                        \
             (unsigned)PROJECTION_M, PROJECTION_K, PROJECTION_SEGMENTS, (unsigned)PROJECTION_ZERO, s8_staged_,      \
             PROJECTION_K);                                                                                         \
@@ -873,7 +882,8 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
         const projection::u64 stride_ = STAGED ? PROJECTION_K : PROJECTION_PLACE_STRIDE;                           \
         const projection::u8 *s8_staged_ = MIXED ? staged_ + (projection::u64)PROJECTION_M * PROJECTION_K * 2      \
                                                  : staged_;                                                        \
-        projection::op::gemm_segmented<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>( \
+        projection::op::gemm_segmented<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_,                       \
+                                       PROJECTION_INT8_FLAGS, (K64 != 0u)>(                                        \
             reinterpret_cast<projection::u8 *>(dynamic_shared), rows_, PROJECTION_GROUPS,                          \
             (unsigned)PROJECTION_M, PROJECTION_K, PROJECTION_SEGMENTS, (unsigned)PROJECTION_ZERO, s8_staged_,      \
             stride_);                                                                                              \
@@ -1170,9 +1180,11 @@ template <class WA, class Epi>
 __device__ __forceinline__ void ordered_gemm_block(u8 *shared_raw, const u8 *rows, u64 row_stride, u64 col_stride,
                                                    u32 M, u64 K, u64 N, u64 tile_m, u64 tile_n, const WA &wa,
                                                    const Epi &epi) {
-    // 32x32x32 double-buffered F32 outer-product microkernel (128 threads = 4 warps =
-    // 16 8-lane groups, 8x8 accumulators per group) preserving the exact 8-lane
+    // 32x32x32 double-buffered F32 outer-product microkernel (256 threads = 8 warps =
+    // 32 8-lane groups, 4x8 accumulators per group) preserving the exact 8-lane
     // reference reduction order (`((l0+l4)+(l2+l6))+((l1+l5)+(l3+l7))`).
+    // Warps 0..3 load x and warps 4..7 load w in parallel (8 floats/thread,
+    // 16B coalesced loads), halving per-thread staging and accumulator registers.
     // Transposed layout for vectorized float4 (LDS.128) loads in the inner loop:
     //   x_buf[2][32][36] (9,216 B, stride 36 -> 16B aligned for float4 loads)
     //   w_buf[2][32][36] (9,216 B, stride 36 -> 16B aligned for float4 loads)
@@ -1186,56 +1198,48 @@ __device__ __forceinline__ void ordered_gemm_block(u8 *shared_raw, const u8 *row
 
     const u32 tid = threadIdx.x;
     const u32 u = tid & 7u;
-    const u32 warp = tid >> 5u;
-    const u32 wm = warp & 1u;
-    const u32 wn = warp >> 1u;
-    const u32 sub = (tid >> 3u) & 3u;
-    const u32 r_group = wm * 2u + (sub & 1u);
-    const u32 c_group = wn * 2u + (sub >> 1u);
+    const u32 grp = tid >> 3u;
+    const u32 r_group = grp & 7u;
+    const u32 c_group = grp >> 3u;
 
-    const u32 x_r = tid >> 2u;
-    const u32 x_g = tid & 3u;
+    const bool loads_x = tid < 128u;
+    const u32 ltid = tid & 127u;
+    const u32 x_r = ltid >> 2u;
+    const u32 x_g = ltid & 3u;
     const u64 g_xrow = tile_m * 32ull + (u64)x_r;
 
-    const u32 w_r = tid >> 2u;
-    const u32 w_g = tid & 3u;
+    const u32 w_r = ltid >> 2u;
+    const u32 w_g = ltid & 3u;
     const u64 g_wrow = tile_n * 32ull + (u64)w_r;
+
+    const u32 pkt_r = ltid >> 3u;
+    const u32 pkt_u = ltid & 7u;
 
     const u64 packets = (K + 31ull) / 32ull;
     if (packets == 0ull)
         return;
 
-    auto load_x = [&](u64 p, float (&out)[8]) {
-        const u64 k0 = p * 32ull;
-        if (g_xrow < M) {
-            const u64 idx = g_xrow * row_stride + k0 + 8ull * (u64)x_g;
-            if (col_stride == 1ull && k0 + 32ull <= K &&
-                ((reinterpret_cast<u64>(rows + idx * Act::bytes) & 15u) == 0u)) {
-                element::span<Act, 8, true>(rows, idx, out);
+    auto load_tile = [&](u64 p, float (&out0)[8], float (&out1)[4]) {
+        if (loads_x) {
+            const u64 k0 = p * 32ull;
+            if (g_xrow < M) {
+                const u64 idx = g_xrow * row_stride + k0 + 8ull * (u64)x_g;
+                if (col_stride == 1ull && k0 + 32ull <= K &&
+                    ((reinterpret_cast<u64>(rows + idx * Act::bytes) & 15u) == 0u)) {
+                    element::span<Act, 8, true>(rows, idx, out0);
+                } else {
+#pragma unroll
+                    for (u32 i = 0u; i < 8u; ++i) {
+                        const u64 col = k0 + 8ull * (u64)x_g + (u64)i;
+                        out0[i] = col < K ? element::at<Act>(rows, g_xrow * row_stride + col * col_stride) : 0.0f;
+                    }
+                }
             } else {
 #pragma unroll
-                for (u32 i = 0u; i < 8u; ++i) {
-                    const u64 col = k0 + 8ull * (u64)x_g + (u64)i;
-                    out[i] = col < K ? element::at<Act>(rows, g_xrow * row_stride + col * col_stride) : 0.0f;
-                }
+                for (u32 i = 0u; i < 8u; ++i)
+                    out0[i] = 0.0f;
             }
-        } else {
-#pragma unroll
-            for (u32 i = 0u; i < 8u; ++i)
-                out[i] = 0.0f;
-        }
-    };
-    auto store_x = [&](u32 stage, const float (&vals)[8]) {
-        float *dst = x_buf + stage * X_STAGE + (8u * x_g) * X_STRIDE + x_r;
-#pragma unroll
-        for (u32 i = 0u; i < 8u; ++i)
-            dst[i * X_STRIDE] = vals[i];
-    };
-
-    const u32 pkt_r = tid >> 3u;
-    const u32 pkt_u = tid & 7u;
-    auto load_w = [&](u64 p, float (&out0)[8], float (&out1)[4]) {
-        if constexpr (WA::DENSE) {
+        } else if constexpr (WA::DENSE) {
             (void)out1;
             const u64 k0 = p * 32ull;
             if (g_wrow < N) {
@@ -1262,8 +1266,13 @@ __device__ __forceinline__ void ordered_gemm_block(u8 *shared_raw, const u8 *row
                 out0[s] = lo[s];
         }
     };
-    auto store_w = [&](u32 stage, const float (&vals0)[8], const float (&vals1)[4]) {
-        if constexpr (WA::DENSE) {
+    auto store_tile = [&](u32 stage, const float (&vals0)[8], const float (&vals1)[4]) {
+        if (loads_x) {
+            float *dst = x_buf + stage * X_STAGE + (8u * x_g) * X_STRIDE + x_r;
+#pragma unroll
+            for (u32 i = 0u; i < 8u; ++i)
+                dst[i * X_STRIDE] = vals0[i];
+        } else if constexpr (WA::DENSE) {
             (void)vals1;
             float *dst = w_buf + stage * W_STAGE + (8u * w_g) * W_STRIDE + w_r;
 #pragma unroll
@@ -1280,60 +1289,54 @@ __device__ __forceinline__ void ordered_gemm_block(u8 *shared_raw, const u8 *row
         }
     };
 
-    float acc[8][8];
+    float acc[4][8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 4; ++i)
 #pragma unroll
         for (int j = 0; j < 8; ++j)
             acc[i][j] = 0.0f;
 
     {
-        float xv[8], wv0[8], wv1[4];
-        load_x(0ull, xv);
-        load_w(0ull, wv0, wv1);
-        store_x(0u, xv);
-        store_w(0u, wv0, wv1);
+        float v0[8], v1[4];
+        load_tile(0ull, v0, v1);
+        store_tile(0u, v0, v1);
     }
     __syncthreads();
 
     for (u64 p = 0ull; p < packets; ++p) {
         const u32 cur = static_cast<u32>(p & 1ull);
         const u32 nxt = cur ^ 1u;
-        const float *cur_x = x_buf + cur * X_STAGE + u * X_STRIDE + 8u * r_group;
+        const float *cur_x = x_buf + cur * X_STAGE + u * X_STRIDE + 4u * r_group;
         const float *cur_w = w_buf + cur * W_STAGE + u * W_STRIDE + 8u * c_group;
 
-        float next_x[8], next_w0[8], next_w1[4];
+        float next_v0[8], next_v1[4];
         const bool has_next = (p + 1ull) < packets;
-        if (has_next) {
-            load_x(p + 1ull, next_x);
-            load_w(p + 1ull, next_w0, next_w1);
-        }
+        if (has_next)
+            load_tile(p + 1ull, next_v0, next_v1);
 
 #pragma unroll
         for (u32 s = 0u; s < 4u; ++s) {
             const float4 x0 = *reinterpret_cast<const float4 *>(cur_x + (8u * s) * X_STRIDE);
-            const float4 x1 = *reinterpret_cast<const float4 *>(cur_x + (8u * s) * X_STRIDE + 4u);
             const float4 w0 = *reinterpret_cast<const float4 *>(cur_w + (8u * s) * W_STRIDE);
             const float4 w1 = *reinterpret_cast<const float4 *>(cur_w + (8u * s) * W_STRIDE + 4u);
-            const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            const float xv[4] = {x0.x, x0.y, x0.z, x0.w};
             const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i)
+            for (u32 i = 0u; i < 4u; ++i)
 #pragma unroll
                 for (u32 j = 0u; j < 8u; ++j)
                     acc[i][j] = seismic_fma_rn(xv[i], wv[j], acc[i][j]);
         }
 
         if (has_next) {
-            store_x(nxt, next_x);
-            store_w(nxt, next_w0, next_w1);
+            store_tile(nxt, next_v0, next_v1);
             __syncthreads();
         }
     }
 
 #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) {
-        const u32 out_r = static_cast<u32>(tile_m * 32ull) + 8u * r_group + i;
+    for (u32 i = 0u; i < 4u; ++i) {
+        const u32 out_r = static_cast<u32>(tile_m * 32ull) + 4u * r_group + i;
 #pragma unroll
         for (u32 j = 0u; j < 8u; ++j) {
             const float sum = ordered_combine8(acc[i][j]);

@@ -357,27 +357,96 @@ template <class NORM, u64 WIDTH = 0> struct Mix {
         else
             return n / width;
     }
-    __device__ __forceinline__ void operator()(u32 m, u64 n, float projected, float) const {
-        const float normalized = x[m * x_stride + n] * inverse[m * inverse_stride + stream_of(n)]
-            * element::at<NORM>(norm, n);
+    __device__ __forceinline__ float eval_lane(float projected, float xv, float inv, float nv) const {
+        const float normalized = xv * inv * nv;
         const float gate = 1.0f / (1.0f + expf(-projected));
-        out.put(m * stride + n, gate * normalized / streams);
+        return gate * normalized / streams;
+    }
+    __device__ __forceinline__ void operator()(u32 m, u64 n, float projected, float) const {
+        const float inv = inverse[m * inverse_stride + stream_of(n)];
+        out.put(m * stride + n, eval_lane(projected, x[m * x_stride + n], inv, element::at<NORM>(norm, n)));
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float p0, float p1, float, float) const {
         const float inv = inverse[m * inverse_stride + stream_of(n)];
         const u64 x_at = m * x_stride + n;
-        const float x0 = x[x_at];
-        const float x1 = x[x_at + 1];
-        const float n0 = element::at<NORM>(norm, n);
-        const float n1 = element::at<NORM>(norm, n + 1);
-        const float g0 = 1.0f / (1.0f + expf(-p0));
-        const float g1 = 1.0f / (1.0f + expf(-p1));
-        out.put(m * stride + n, g0 * (x0 * inv * n0) / streams);
-        out.put(m * stride + n + 1, g1 * (x1 * inv * n1) / streams);
+        const float *x_ptr = x + x_at;
+        const float2 xv = ((reinterpret_cast<u64>(x_ptr) & 7u) == 0u)
+                              ? *reinterpret_cast<const float2 *>(x_ptr)
+                              : make_float2(x_ptr[0], x_ptr[1]);
+        float n0, n1;
+        if constexpr (NORM::bytes == 2) {
+            const u8 *n_ptr = norm + n * 2u;
+            if ((reinterpret_cast<u64>(n_ptr) & 3u) == 0u) {
+                const float2 nv = NORM::unpack2(*reinterpret_cast<const u32 *>(n_ptr));
+                n0 = nv.x;
+                n1 = nv.y;
+            } else {
+                n0 = element::at<NORM>(norm, n);
+                n1 = element::at<NORM>(norm, n + 1);
+            }
+        } else {
+            n0 = element::at<NORM>(norm, n);
+            n1 = element::at<NORM>(norm, n + 1);
+        }
+        const float y0 = eval_lane(p0, xv.x, inv, n0);
+        const float y1 = eval_lane(p1, xv.y, inv, n1);
+        const u64 out_at = m * stride + n;
+        if ((reinterpret_cast<u64>(out.stored(out_at)) & 7u) == 0u) {
+            out.put2(out_at, y0, y1);
+        } else {
+            out.put(out_at, y0);
+            out.put(out_at + 1, y1);
+        }
+    }
+    using CoalescedF32Stage = void;
+    template <int THREADS>
+    __device__ __forceinline__ void drain_f32_coalesced(const float *s_f32, u32 pitch, u64 m0, u64 n0,
+                                                        u32 pass_rows, u32 live_cols) const {
+        const u32 warp = threadIdx.x >> 5u;
+        const u32 lane = threadIdx.x & 31u;
+        constexpr u32 WARPS = THREADS >> 5u;
+        const u32 col = lane * 4u;
+        const u64 n = n0 + col;
+        const bool full4 = (col + 4u) <= live_cols;
+        const bool same_stream4 = full4 && (stream_of(n) == stream_of(n + 3u));
+        const bool norm_aligned = (reinterpret_cast<u64>(norm + n * NORM::bytes) & (4u * NORM::bytes - 1u)) == 0u;
+        float nv[4];
+        if (full4) {
+            if (norm_aligned) {
+                element::span<NORM, 4, true>(norm, n, nv);
+            } else {
+                nv[0] = element::at<NORM>(norm, n);
+                nv[1] = element::at<NORM>(norm, n + 1u);
+                nv[2] = element::at<NORM>(norm, n + 2u);
+                nv[3] = element::at<NORM>(norm, n + 3u);
+            }
+        }
+        for (u32 r = warp; r < pass_rows; r += WARPS) {
+            if (col >= live_cols)
+                continue;
+            const u32 m = static_cast<u32>(m0 + r);
+            const float *p_ptr = s_f32 + r * pitch + col;
+            const float *x_ptr = x + (u64)m * x_stride + n;
+            const u8 *out_ptr = out.stored((u64)m * stride + n);
+            if (same_stream4 && ((reinterpret_cast<u64>(x_ptr) | reinterpret_cast<u64>(out_ptr)) & 15ull) == 0ull) {
+                const float inv = inverse[(u64)m * inverse_stride + stream_of(n)];
+                const float4 p = *reinterpret_cast<const float4 *>(p_ptr);
+                const float4 xv = *reinterpret_cast<const float4 *>(x_ptr);
+                float4 y;
+                y.x = eval_lane(p.x, xv.x, inv, nv[0]);
+                y.y = eval_lane(p.y, xv.y, inv, nv[1]);
+                y.z = eval_lane(p.z, xv.z, inv, nv[2]);
+                y.w = eval_lane(p.w, xv.w, inv, nv[3]);
+                out.move_stored_aligned16((u64)m * stride + n,
+                                          element::stored<element::F32>(reinterpret_cast<const u8 *>(&y)));
+            } else {
+                const u32 rem = min(4u, live_cols - col);
+                for (u32 j = 0; j < rem; ++j)
+                    (*this)(m, n + j, p_ptr[j], 0.0f);
+            }
+        }
     }
 };
-
-// The F32 product of two projections of one input (paired), unrounded:
 // out[m, n] = gate * up.
 struct Mul {
     element::Out<element::F32> out;
@@ -2175,11 +2244,51 @@ template <class W, bool S8> __host__ __device__ constexpr int coefficient_words(
     return W::BIAS || staged_multiplier<W, S8>() ? 2 : 1;
 }
 
+// Two 16-bit dense weight matrices packed vertically into one contiguous row
+// space `[0..w0.rows)` followed by `[w0.rows..w0.rows + w1.rows)`, so a small
+// trailing segment (e.g. `stream_mix_down` `inject` of 4 rows) shares the
+// previous segment's partial 128-row tile instead of launching a nearly empty
+// block column.
+template <class W0, class W1> struct ConcatDense16 {
+    static_assert(Same<typename W0::Elem, typename W1::Elem>::value,
+                  "ConcatDense16 requires matching 16-bit weight element types");
+    static constexpr bool DENSE = true;
+    static constexpr int WORDS = 1;
+    static constexpr int GROUPS = 0;
+    static constexpr int CHUNKS = 0;
+    static constexpr int CHUNK_BYTES = 0;
+    static constexpr int SUPER_WORDS = 0;
+    static constexpr int GROUP = 0;
+    static constexpr bool LOCAL = false;
+    static constexpr bool BIAS = false;
+    using Elem = typename W0::Elem;
+    template <class Operand> __device__ static __forceinline__ void decode_staged(u32 (&r)[4]) {
+        W0::template decode_staged<Operand>(r);
+    }
+    W0 w0;
+    W1 w1;
+    u64 rows0;
+    u64 rows;
+};
+template <class W> struct IsConcatDense16 {
+    static constexpr bool value = false;
+};
+template <class W0, class W1> struct IsConcatDense16<ConcatDense16<W0, W1>> {
+    static constexpr bool value = true;
+};
+
 template <class W, bool DENSE = W::DENSE> struct IsDense16 {
     static constexpr bool value = false;
 };
 template <class W> struct IsDense16<W, true> {
     static constexpr bool value = W::WORDS == 1;
+};
+template <class W0, class W1, bool D0 = IsDense16<W0>::value, bool D1 = IsDense16<W1>::value>
+struct SameDense16 {
+    static constexpr bool value = false;
+};
+template <class W0, class W1> struct SameDense16<W0, W1, true, true> {
+    static constexpr bool value = Same<typename W0::Elem, typename W1::Elem>::value;
 };
 
 template <int BM_, int WM_, int WN_, int STAGES_, bool ORDERED_ = false, int ROTATE_ = 1, int SPAN_ = 1,
@@ -2656,6 +2765,118 @@ template <class T> struct EnableIf<true, T> { using type = T; };
 template <class Epi, class = void> struct CoalescedEpi {
     static constexpr bool SUPPORTED = false;
 };
+template <class Epi, class = void> struct HasEvalCoalesced {
+    static constexpr bool value = false;
+};
+template <class Epi>
+struct HasEvalCoalesced<Epi, decltype(void(static_cast<const Epi *>(nullptr)->eval_coalesced(0.0f, 0.0f)))> {
+    static constexpr bool value = true;
+};
+
+template <class Epi, class = void> struct CoalescedF32RowEpi {
+    static constexpr bool SUPPORTED = false;
+};
+template <class Epi>
+struct CoalescedF32RowEpi<Epi, decltype(void(static_cast<typename Epi::CoalescedF32Stage *>(nullptr)))> {
+    static constexpr bool SUPPORTED = true;
+};
+
+template <class Epi, class = void> struct CoalescedRowEpi {
+    static constexpr bool SUPPORTED = false;
+};
+template <class Epi>
+struct CoalescedRowEpi<Epi, decltype(void(sizeof(typename Epi::CoalescedStageElement)))> {
+    using E = typename Epi::CoalescedStageElement;
+    static constexpr bool SUPPORTED = (E::bytes == 2);
+    __device__ static __forceinline__ float eval(const Epi &epi, float a, float b) {
+        if constexpr (HasEvalCoalesced<Epi>::value)
+            return epi.eval_coalesced(a, b);
+        else
+            return a;
+    }
+};
+
+// Fused SMEM-coalesced S8 quantization epilogue (`CoalescedRowEpi`): stages
+// the inner epilogue's exact 16-bit rounded output (`Glu`/`Activated`/scaled)
+// into the shared `BM x 128` XOR-swizzled SMEM tile, then quantizes each
+// 32-code (or 64-code when GROUP64) group directly into `codes` + `groups`,
+// bit-identical to `expand -> product -> stage_row_s8_warp` with zero
+// intermediate BF16 global memory traffic and no separate quantize launch.
+template <class E, bool ENTRIES, bool GROUP64, class InnerEpi> struct FusedS8Epi {
+    using CoalescedStageElement = E;
+    InnerEpi inner;
+    u8 *codes;
+    float2 *groups;
+    u64 row_base;
+    u64 width;
+    __device__ __forceinline__ float eval_coalesced(float a, float b) const {
+        return CoalescedEpi<InnerEpi>::eval(inner, a, b);
+    }
+    template <int BM, int THREADS>
+    __device__ __forceinline__ void drain_coalesced(const u8 *s_out, u64 m0, u64 n0, u32 block_live_rows,
+                                                    u32 live_cols) const {
+        static_assert(THREADS % 4 == 0, "FusedS8Epi requires a multiple of 4 threads (4 groups per 128-col row)");
+        constexpr u32 ROWS_PER_STEP = THREADS / 4;
+        const u32 g_in_row = threadIdx.x & 3u;
+        const u32 local_m0 = threadIdx.x >> 2;
+        const u32 col_base = g_in_row * 32u;
+        const u32 col_chunk0 = g_in_row * 4u;
+#pragma unroll 1
+        for (u32 local_m = local_m0; local_m < (u32)BM; local_m += ROWS_PER_STEP) {
+            const bool active = local_m < block_live_rows && col_base < live_cols;
+            const u32 row_swiz = local_m & 7u;
+            const u8 *row_smem = s_out + local_m * 256u;
+            // Pass 1: compute group amax directly from SMEM (zero values[32] register array).
+            float maximum = 0.0f;
+            if (active) {
+#pragma unroll
+                for (u32 c = 0; c < 4u; ++c) {
+                    const u32 swiz_chunk = (col_chunk0 + c) ^ row_swiz;
+                    const uint4 raw = *reinterpret_cast<const uint4 *>(row_smem + swiz_chunk * 16u);
+                    const element::Stored<E> src = element::stored<E>(reinterpret_cast<const u8 *>(&raw));
+#pragma unroll
+                    for (u32 j = 0; j < 8u; ++j)
+                        maximum = packets::peak_with(maximum, src.at(j));
+                }
+            }
+            if constexpr (GROUP64)
+                maximum = packets::peak_with(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
+            const float d = packets::int8_scale_of(maximum);
+            // Pass 2: quantize and store 16 bytes (1 uint4) at a time directly from SMEM.
+            int total = 0;
+            if (active) {
+                const u64 global_row = row_base + m0 + local_m;
+                uint4 *out = reinterpret_cast<uint4 *>(codes + global_row * width + n0 + col_base);
+#pragma unroll
+                for (u32 half = 0; half < 2u; ++half) {
+                    u32 words[4];
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        u32 word = 0u;
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const int off = s8_real_offset<ENTRIES>(static_cast<int>(half * 16u) + 4 * w + b);
+                            const u32 swiz_chunk = (col_chunk0 + static_cast<u32>(off >> 3)) ^ row_swiz;
+                            const u16 bits =
+                                *reinterpret_cast<const u16 *>(row_smem + swiz_chunk * 16u + (off & 7) * 2);
+                            const float v = element::stored<E>(reinterpret_cast<const u8 *>(&bits)).at(0);
+                            const int code = packets::int8_code_of(v, d);
+                            total += code;
+                            word |= ((u32)code & 0xFFu) << (8 * b);
+                        }
+                        words[w] = word;
+                    }
+                    out[half] = make_uint4(words[0], words[1], words[2], words[3]);
+                }
+            }
+            if (active) {
+                const u64 global_row = row_base + m0 + local_m;
+                groups[global_row * (width / 32ull) + (n0 / 32ull) + g_in_row] =
+                    make_float2(d, d * static_cast<float>(total));
+            }
+        }
+    }
+};
 template <class Epi>
 struct CoalescedEpi<Epi, decltype(void(sizeof(typename Epi::TargetElement)))> {
     using E = typename Epi::TargetElement;
@@ -2818,24 +3039,15 @@ __device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4]
         }
 }
 
-// Coalesced SMEM-staged 16-bit epilogue publication: each warp converts and
-// stores its fragment pairs into a bank-conflict-free XOR-swizzled `BM x 128`
-// SMEM buffer (`256 B/row`, `chunk ^ (local_m & 7)`), then after one barrier
-// all threads write contiguous rows out via 128-bit (`uint4`) `move_stored`.
-template <class Shape, bool HAS_ROW_GLOBAL, class Epi, class RowMaxT = NoRowAmax>
-__device__ __forceinline__ void gemm_publish_coalesced(u8 *s_out, const float *s_row_global,
-                                                       const float (&acc)[2][Shape::NJ][Shape::MI][2][4], u64 m0,
-                                                       u64 tile0, u32 M, u64 rows, u32 block_live_rows,
-                                                       const Epi &epi, const RowMaxT &row_max = RowMaxT{}) {
-    using Trait = CoalescedEpi<Epi>;
-    using E = typename Trait::E;
-    static_assert(Trait::SUPPORTED && E::bytes == 2 && Shape::THREADS % 16 == 0,
-                  "coalesced SMEM publish requires 16-bit target element and multiple-of-16 threads");
-    const u64 n0 = tile0 * 16;
-    const u32 live_cols = n0 < rows ? (u32)min((u64)128, rows - n0) : 0u;
-    if (block_live_rows == 0u || live_cols == 0u)
-        return;
-
+// Shared SMEM tile writer for coalesced 16-bit epilogue publication: each warp
+// evaluates and stores its fragment pairs into a bank-conflict-free XOR-swizzled
+// `BM x 128` SMEM buffer (`256 B/row`, `chunk ^ (local_m & 7)`), preserving odd
+// trailing columns. Callers synchronize and specialize the drain.
+template <class Shape, bool HAS_ROW_GLOBAL, class E, class Eval>
+__device__ __forceinline__ void gemm_stage_tile_coalesced(u8 *s_out, const float *s_row_global,
+                                                          const float (&acc)[2][Shape::NJ][Shape::MI][2][4],
+                                                          u32 block_live_rows, u32 live_cols, const Eval &eval) {
+    static_assert(E::bytes == 2, "coalesced SMEM staging requires a 16-bit element");
     constexpr int MI = Shape::MI;
     constexpr int NJ = Shape::NJ;
     const u32 lane = threadIdx.x % 32;
@@ -2877,18 +3089,36 @@ __device__ __forceinline__ void gemm_publish_coalesced(u8 *s_out, const float *s
                             a1 = __fmul_rn(a1, row_g);
                             b1 = __fmul_rn(b1, row_g);
                         }
-                        const float v0 = Trait::eval(epi, a0, b0);
-                        const float v1 = Trait::eval(epi, a1, b1);
-                        *reinterpret_cast<u32 *>(s_out + smem_off) = E::pack2(v0, v1);
+                        *reinterpret_cast<u32 *>(s_out + smem_off) = E::pack2(eval(a0, b0), eval(a1, b1));
                     } else {
-                        const float v0 = Trait::eval(epi, a0, b0);
-                        *reinterpret_cast<u16 *>(s_out + smem_off) = E::store(v0);
+                        *reinterpret_cast<u16 *>(s_out + smem_off) = E::store(eval(a0, b0));
                     }
                 }
             }
         }
     }
+}
 
+// Coalesced SMEM-staged 16-bit epilogue publication: stages via
+// `gemm_stage_tile_coalesced`, then writes contiguous rows out via 128-bit
+// (`uint4`) `move_stored_aligned16` (with scalar fallback for trailing columns).
+template <class Shape, bool HAS_ROW_GLOBAL, class Epi, class RowMaxT = NoRowAmax>
+__device__ __forceinline__ void gemm_publish_coalesced(u8 *s_out, const float *s_row_global,
+                                                       const float (&acc)[2][Shape::NJ][Shape::MI][2][4], u64 m0,
+                                                       u64 tile0, u32 M, u64 rows, u32 block_live_rows,
+                                                       const Epi &epi, const RowMaxT &row_max = RowMaxT{}) {
+    using Trait = CoalescedEpi<Epi>;
+    using E = typename Trait::E;
+    static_assert(Trait::SUPPORTED && E::bytes == 2 && Shape::THREADS % 16 == 0,
+                  "coalesced SMEM publish requires 16-bit target element and multiple-of-16 threads");
+    const u64 n0 = tile0 * 16;
+    const u32 live_cols = n0 < rows ? (u32)min((u64)128, rows - n0) : 0u;
+    if (block_live_rows == 0u || live_cols == 0u)
+        return;
+
+    gemm_stage_tile_coalesced<Shape, HAS_ROW_GLOBAL, E>(
+        s_out, s_row_global, acc, block_live_rows, live_cols,
+        [&](float a, float b) { return Trait::eval(epi, a, b); });
     __syncthreads();
 
     constexpr u32 ROWS_PER_STEP = Shape::THREADS / 16;
@@ -2933,6 +3163,88 @@ __device__ __forceinline__ void gemm_publish_coalesced(u8 *s_out, const float *s
     }
 }
 
+template <class Shape, bool HAS_ROW_GLOBAL, class Epi>
+__device__ __forceinline__ void gemm_publish_row_coalesced(u8 *s_out, const float *s_row_global,
+                                                           const float (&acc)[2][Shape::NJ][Shape::MI][2][4], u64 m0,
+                                                           u64 tile0, u32 M, u64 rows, u32 block_live_rows,
+                                                           const Epi &epi) {
+    using E = typename CoalescedRowEpi<Epi>::E;
+    const u64 n0 = tile0 * 16;
+    const u32 live_cols = n0 < rows ? static_cast<u32>(min(128ull, rows - n0)) : 0u;
+    if (block_live_rows == 0u || live_cols == 0u)
+        return;
+
+    gemm_stage_tile_coalesced<Shape, HAS_ROW_GLOBAL, E>(
+        s_out, s_row_global, acc, block_live_rows, live_cols,
+        [&](float a, float b) { return CoalescedRowEpi<Epi>::eval(epi, a, b); });
+    __syncthreads();
+    epi.template drain_coalesced<Shape::BM, Shape::THREADS>(s_out, m0, n0, block_live_rows, live_cols);
+}
+
+template <class Shape, bool HAS_ROW_GLOBAL, class Epi>
+__device__ __forceinline__ void gemm_publish_f32_row_coalesced(u8 *s_out, const float *s_row_global,
+                                                               const float (&acc)[2][Shape::NJ][Shape::MI][2][4],
+                                                               u64 m0, u64 tile0, u32 M, u64 rows,
+                                                               u32 block_live_rows, const Epi &epi) {
+    constexpr int MI = Shape::MI;
+    constexpr int NJ = Shape::NJ;
+    constexpr u32 PASS_ROWS = 32u;
+    constexpr u32 PITCH = 132u;
+    const u64 n0 = tile0 * 16;
+    const u32 live_cols = n0 < rows ? static_cast<u32>(min(128ull, rows - n0)) : 0u;
+    if (block_live_rows == 0u || live_cols == 0u)
+        return;
+    const u32 lane = threadIdx.x % 32u;
+    const u32 warp = threadIdx.x / 32u;
+    const u32 wm = warp % Shape::WM;
+    const u32 wn = warp / Shape::WM;
+    const u32 g = lane / 4u;
+    const u32 t = lane % 4u;
+    float *s_f32 = reinterpret_cast<float *>(s_out);
+
+    for (u32 m_off = 0u; m_off < block_live_rows; m_off += PASS_ROWS) {
+        const u32 pass_rows = min(PASS_ROWS, block_live_rows - m_off);
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi) {
+            const u32 tile_m0 = wm * (MI * 16u) + static_cast<u32>(mi) * 16u;
+            if (tile_m0 + 16u <= m_off || tile_m0 >= m_off + pass_rows)
+                continue;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const u32 local_m = tile_m0 + g + 8u * r;
+                if (local_m < m_off || local_m >= m_off + pass_rows)
+                    continue;
+                float row_g = 1.0f;
+                if constexpr (HAS_ROW_GLOBAL)
+                    row_g = s_row_global[local_m];
+                float *dst_row = s_f32 + (local_m - m_off) * PITCH;
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const u32 local_n = (wn * NJ + j) * 16u + h * 8u + 2u * t;
+                        if (local_n >= live_cols)
+                            continue;
+                        float a0 = acc[0][j][mi][h][2 * r];
+                        if constexpr (HAS_ROW_GLOBAL)
+                            a0 = __fmul_rn(a0, row_g);
+                        dst_row[local_n] = a0;
+                        if (local_n + 1u < live_cols) {
+                            float a1 = acc[0][j][mi][h][2 * r + 1];
+                            if constexpr (HAS_ROW_GLOBAL)
+                                a1 = __fmul_rn(a1, row_g);
+                            dst_row[local_n + 1u] = a1;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        epi.template drain_f32_coalesced<Shape::THREADS>(s_f32, PITCH, m0 + m_off, n0, pass_rows, live_cols);
+        __syncthreads();
+    }
+}
+
 template <class Shape, int LAYOUT_BYTES, bool HAS_ROW_GLOBAL, class Epi, class RowMaxT = NoRowAmax>
 __device__ __forceinline__ void gemm_publish_block(u8 *shared, float fp4_row_global, u32 block_live_rows,
                                                    const float (&acc)[2][Shape::NJ][Shape::MI][2][4], u64 m0,
@@ -2942,15 +3254,22 @@ __device__ __forceinline__ void gemm_publish_block(u8 *shared, float fp4_row_glo
     const u32 wm = warp % Shape::WM;
     const u32 wn = warp / Shape::WM;
     constexpr int SMEM_GLOBAL_BYTES = HAS_ROW_GLOBAL ? Shape::BM * 4 : 0;
+    constexpr int F32_STAGE_BYTES = 32 * 132 * 4;
     constexpr bool USE_COALESCED =
         CoalescedEpi<Epi>::SUPPORTED && (Shape::THREADS % 16 == 0) && (SMEM_GLOBAL_BYTES + Shape::BM * 256 <= LAYOUT_BYTES);
+    constexpr bool USE_ROW_COALESCED =
+        !USE_COALESCED && CoalescedRowEpi<Epi>::SUPPORTED && (Shape::THREADS % 32 == 0) &&
+        (SMEM_GLOBAL_BYTES + Shape::BM * 256 <= LAYOUT_BYTES);
+    constexpr bool USE_F32_ROW_COALESCED =
+        !USE_COALESCED && !USE_ROW_COALESCED && CoalescedF32RowEpi<Epi>::SUPPORTED && (Shape::THREADS % 32 == 0) &&
+        (SMEM_GLOBAL_BYTES + F32_STAGE_BYTES <= LAYOUT_BYTES);
     const bool coalesced_aligned = [&] {
         if constexpr (USE_COALESCED)
             return CoalescedEpi<Epi>::is_aligned16(epi);
         else
             return false;
     }();
-    if constexpr (HAS_ROW_GLOBAL) {
+    if constexpr (HAS_ROW_GLOBAL || USE_ROW_COALESCED || USE_F32_ROW_COALESCED) {
         __syncthreads();
     } else if constexpr (USE_COALESCED) {
         if (coalesced_aligned)
@@ -2970,7 +3289,13 @@ __device__ __forceinline__ void gemm_publish_block(u8 *shared, float fp4_row_glo
             return;
         }
     }
-    if constexpr (HAS_ROW_GLOBAL) {
+    if constexpr (USE_ROW_COALESCED) {
+        gemm_publish_row_coalesced<Shape, HAS_ROW_GLOBAL>(shared + SMEM_GLOBAL_BYTES, s_row_global, acc, m0, tile0, M,
+                                                          rows, block_live_rows, epi);
+    } else if constexpr (USE_F32_ROW_COALESCED) {
+        gemm_publish_f32_row_coalesced<Shape, HAS_ROW_GLOBAL>(shared + SMEM_GLOBAL_BYTES, s_row_global, acc, m0, tile0,
+                                                              M, rows, block_live_rows, epi);
+    } else if constexpr (HAS_ROW_GLOBAL) {
         gemm_publish(acc, m0 + wm * (Shape::MI * 16), tile0 + wn * Shape::NJ, M, rows,
                      SmemRowGlobal<Epi>{s_row_global, (u32)m0, epi}, row_max);
     } else {
@@ -4137,44 +4462,98 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
     u64 b_row_step_bytes = 0;
     const u8 *b_ptr0 = nullptr;
     if constexpr (Weights::STAGE_DENSE) {
-        wide_b = wa.col_stride == 1 && wa.stride % 8 == 0 && ((u64)wa.base & 15) == 0;
-        b_row_step_bytes = b_row_step_rows * wa.stride * 2;
-        b_ptr0 = wa.base + ((u64)tile0 * 16 + b_local_row0) * wa.stride * 2 + b_col_bytes;
+        if constexpr (IsConcatDense16<WA>::value) {
+            wide_b = wa.w0.col_stride == 1 && wa.w0.stride % 8 == 0 && ((u64)wa.w0.base & 15) == 0 &&
+                     (wa.rows == wa.rows0 || (wa.w1.col_stride == 1 && wa.w1.stride % 8 == 0 &&
+                                              ((u64)wa.w1.base & 15) == 0));
+        } else {
+            wide_b = wa.col_stride == 1 && wa.stride % 8 == 0 && ((u64)wa.base & 15) == 0;
+            b_row_step_bytes = b_row_step_rows * wa.stride * 2;
+            b_ptr0 = wa.base + ((u64)tile0 * 16 + b_local_row0) * wa.stride * 2 + b_col_bytes;
+        }
     }
     auto load_dense_b = [&](u8 *b_base, u64 kb) {
         if constexpr (Weights::STAGE_DENSE) {
-            const u64 b_rows = rows < wa.rows ? rows : wa.rows;
-            if (wide_b) {
-                const u8 *src = b_ptr0 + kb * 128;
+            if constexpr (IsConcatDense16<WA>::value) {
+                const u64 b_rows = rows < wa.rows ? rows : wa.rows;
                 u64 row = (u64)tile0 * 16 + b_local_row0;
                 u8 *dst = b_base + b_local_row0 * Shape::DENSE_PITCH + b_swizzled_col_bytes;
+                if (wide_b) {
 #pragma unroll
-                for (int i = 0; i < B_CHUNKS; ++i) {
-                    const bool ok = row < b_rows;
-                    seismic_cp_async_16_zfill(dst, ok ? src : wa.base, ok ? 16u : 0u);
-                    src += b_row_step_bytes;
-                    dst += (LOADERS / 8) * Shape::DENSE_PITCH;
-                    row += b_row_step_rows;
+                    for (int i = 0; i < B_CHUNKS; ++i) {
+                        const bool ok = row < b_rows;
+                        const bool in0 = row < wa.rows0;
+                        const u8 *src = ok ? (in0 ? (wa.w0.base + row * wa.w0.stride * 2 + kb * 128 + b_col_bytes)
+                                                  : (wa.w1.base + (row - wa.rows0) * wa.w1.stride * 2 + kb * 128 + b_col_bytes))
+                                           : wa.w0.base;
+                        seismic_cp_async_16_zfill(dst, src, ok ? 16u : 0u);
+                        dst += (LOADERS / 8) * Shape::DENSE_PITCH;
+                        row += b_row_step_rows;
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < B_CHUNKS; ++i) {
+                        u32 w[4] = {0u, 0u, 0u, 0u};
+                        if (row < b_rows) {
+                            const u64 k0 = kb * 64 + (u32)(loader % 8) * 8;
+                            if (row < wa.rows0) {
+                                const u8 *line = wa.w0.base + row * wa.w0.stride * 2;
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) {
+                                    const u32 lo = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j) * wa.w0.col_stride * 2);
+                                    const u32 hi = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j + 1) * wa.w0.col_stride * 2);
+                                    w[j] = lo | (hi << 16);
+                                }
+                            } else {
+                                const u64 r1 = row - wa.rows0;
+                                const u8 *line = wa.w1.base + r1 * wa.w1.stride * 2;
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) {
+                                    const u32 lo = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j) * wa.w1.col_stride * 2);
+                                    const u32 hi = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j + 1) * wa.w1.col_stride * 2);
+                                    w[j] = lo | (hi << 16);
+                                }
+                            }
+                        }
+                        *reinterpret_cast<uint4 *>(dst) = make_uint4(w[0], w[1], w[2], w[3]);
+                        dst += (LOADERS / 8) * Shape::DENSE_PITCH;
+                        row += b_row_step_rows;
+                    }
                 }
             } else {
-                u64 row = (u64)tile0 * 16 + b_local_row0;
-                u8 *dst = b_base + b_local_row0 * Shape::DENSE_PITCH + b_swizzled_col_bytes;
+                const u64 b_rows = rows < wa.rows ? rows : wa.rows;
+                if (wide_b) {
+                    const u8 *src = b_ptr0 + kb * 128;
+                    u64 row = (u64)tile0 * 16 + b_local_row0;
+                    u8 *dst = b_base + b_local_row0 * Shape::DENSE_PITCH + b_swizzled_col_bytes;
 #pragma unroll
-                for (int i = 0; i < B_CHUNKS; ++i) {
-                    u32 w[4] = {0u, 0u, 0u, 0u};
-                    if (row < b_rows) {
-                        const u8 *line = wa.base + row * wa.stride * 2;
-                        const u64 k0 = kb * 64 + (u32)(loader % 8) * 8;
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const u32 lo = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j) * wa.col_stride * 2);
-                            const u32 hi = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j + 1) * wa.col_stride * 2);
-                            w[j] = lo | (hi << 16);
-                        }
+                    for (int i = 0; i < B_CHUNKS; ++i) {
+                        const bool ok = row < b_rows;
+                        seismic_cp_async_16_zfill(dst, ok ? src : wa.base, ok ? 16u : 0u);
+                        src += b_row_step_bytes;
+                        dst += (LOADERS / 8) * Shape::DENSE_PITCH;
+                        row += b_row_step_rows;
                     }
-                    *reinterpret_cast<uint4 *>(dst) = make_uint4(w[0], w[1], w[2], w[3]);
-                    dst += (LOADERS / 8) * Shape::DENSE_PITCH;
-                    row += b_row_step_rows;
+                } else {
+                    u64 row = (u64)tile0 * 16 + b_local_row0;
+                    u8 *dst = b_base + b_local_row0 * Shape::DENSE_PITCH + b_swizzled_col_bytes;
+#pragma unroll
+                    for (int i = 0; i < B_CHUNKS; ++i) {
+                        u32 w[4] = {0u, 0u, 0u, 0u};
+                        if (row < b_rows) {
+                            const u8 *line = wa.base + row * wa.stride * 2;
+                            const u64 k0 = kb * 64 + (u32)(loader % 8) * 8;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const u32 lo = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j) * wa.col_stride * 2);
+                                const u32 hi = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j + 1) * wa.col_stride * 2);
+                                w[j] = lo | (hi << 16);
+                            }
+                        }
+                        *reinterpret_cast<uint4 *>(dst) = make_uint4(w[0], w[1], w[2], w[3]);
+                        dst += (LOADERS / 8) * Shape::DENSE_PITCH;
+                        row += b_row_step_rows;
+                    }
                 }
             }
         }
@@ -4367,17 +4746,21 @@ __device__ __forceinline__ u32 pack_s8x4(float a, float b, float c, float d, flo
 // (`W::DENSE`, BF16/F16), each 32-column half is quantized on the fly per row
 // across its 4 lanes (2 warp shuffles for amax, 4 shuffles to distribute d_w)
 // with zero extra VRAM or SMEM.
-template <class Shape, bool ENTRIES, class W>
+template <class Shape, bool ENTRIES, bool STREAM_A = false, class W>
 __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], const W &w, const typename W::Raw &raw,
                                                   const float *coefficients, int j_tile, int h,
-                                                  const u32 a[Shape::MI][4], const float2 x[Shape::MI][2],
-                                                  const float (&sums)[2][Shape::MI][2], u32 live_tiles) {
+                                                  const u32 (*a)[4], const float2 (*x)[2],
+                                                  const float (*sums)[Shape::MI][2], u32 live_tiles,
+                                                  const u8 *base = nullptr, const float2 *staged_groups = nullptr,
+                                                  u32 wm = 0) {
+    constexpr int PITCH = Shape::template A_PITCH<true>;
     const u32 lane = threadIdx.x % 32;
+    const u32 g = lane / 4;
     const u32 t = lane % 4;
     // A biased 16-code group takes its part's d_x sum q_x (`gemm_s8_sums_half`);
     // a group of 32 codes or more the staged d_x sum q_x of each half.
     constexpr bool SUMS = gemm_s8_group_sums<W>();
-    auto fold_tile = [&](int mi, const int (&p)[2][4], const float2 (&k)[2][2], int part) {
+    auto fold_tile = [&](int mi, const int (&p)[2][4], const float2 (&k)[2][2], const float2 (&xm)[2], int part) {
 #pragma unroll
         for (int half = 0; half < 2; ++half)
 #pragma unroll
@@ -4385,12 +4768,26 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     float &value = acc[mi][half][2 * r + c];
-                    value = seismic_fma_rn(k[half][c].x, x[mi][r].x * gemm_s8_product(p[half][2 * r + c]), value);
+                    value = seismic_fma_rn(k[half][c].x, xm[r].x * gemm_s8_product(p[half][2 * r + c]), value);
                     if constexpr (SUMS)
                         value = seismic_fma_rn(k[half][c].y, sums[part][mi][r], value);
                     else if constexpr (W::BIAS)
-                        value = seismic_fma_rn(k[half][c].y, x[mi][r].y, value);
+                        value = seismic_fma_rn(k[half][c].y, xm[r].y, value);
                 }
+    };
+    auto load_mi = [&](int mi, u32 (&a_mi)[4], float2 (&x_mi)[2]) {
+        if constexpr (STREAM_A) {
+            const u32 row = wm * (Shape::MI * 16) + mi * 16;
+            seismic_ldmatrix_x4(a_mi, base + (row + lane % 16) * PITCH + h * 32 + (lane / 16) * 16);
+            x_mi[0] = staged_groups[(row + g) * 2 + h];
+            x_mi[1] = staged_groups[(row + g + 8) * 2 + h];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                a_mi[i] = a[mi][i];
+            x_mi[0] = x[mi][0];
+            x_mi[1] = x[mi][1];
+        }
     };
     if constexpr (W::DENSE) {
         static_assert(W::WORDS == 1, "the INT8 GEMM only admits 16-bit dense weights (BF16/F16)");
@@ -4424,13 +4821,16 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
         for (int mi = 0; mi < Shape::MI; ++mi) {
             if (mi > 0 && (u32)mi >= live_tiles)
                 continue;
+            u32 a_mi[4];
+            float2 x_mi[2];
+            load_mi(mi, a_mi, x_mi);
             int p[2][4];
 #pragma unroll
             for (int e = 0; e < 4; ++e)
                 p[0][e] = p[1][e] = GEMM_S8_BIAS;
-            seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
-            seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
-            fold_tile(mi, p, k, 0);
+            seismic_mma_m16n8k32_s8(p[0], a_mi, b0);
+            seismic_mma_m16n8k32_s8(p[1], a_mi, b1);
+            fold_tile(mi, p, k, x_mi, 0);
         }
     } else {
         constexpr bool LOCAL = staged_multiplier<W, true>();
@@ -4458,20 +4858,42 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
                     k[half][c] = gemm_coefficient<W, true>(coefficients, j_tile * 16 + half * 8 + 2 * t + c, group);
             const u32 b0[2] = {r[0], r[2]};
             const u32 b1[2] = {r[1], r[3]};
+            if constexpr (STREAM_A) {
+                // Software-pipelined double-buffered streaming of activation
+                // fragments + group scales (12 live regs vs 64, hiding ldmatrix latency).
+                u32 a_buf[2][4];
+                float2 x_buf[2][2];
+                load_mi(0, a_buf[0], x_buf[0]);
 #pragma unroll
-            for (int mi = 0; mi < Shape::MI; ++mi) {
-                if (mi > 0 && (u32)mi >= live_tiles)
-                    continue;
-                int p[2][4];
+                for (int mi = 0; mi < Shape::MI; ++mi) {
+                    if (mi > 0 && (u32)mi >= live_tiles)
+                        continue;
+                    if (mi + 1 < Shape::MI && (u32)(mi + 1) < live_tiles)
+                        load_mi(mi + 1, a_buf[(mi + 1) & 1], x_buf[(mi + 1) & 1]);
+                    int p[2][4];
 #pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    p[0][e] = p[1][e] = GEMM_S8_BIAS;
-                seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
-                seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
-                fold_tile(mi, p, k, 0);
+                    for (int e = 0; e < 4; ++e)
+                        p[0][e] = p[1][e] = GEMM_S8_BIAS;
+                    seismic_mma_m16n8k32_s8(p[0], a_buf[mi & 1], b0);
+                    seismic_mma_m16n8k32_s8(p[1], a_buf[mi & 1], b1);
+                    fold_tile(mi, p, k, x_buf[mi & 1], 0);
+                }
+            } else {
+#pragma unroll
+                for (int mi = 0; mi < Shape::MI; ++mi) {
+                    if (mi > 0 && (u32)mi >= live_tiles)
+                        continue;
+                    int p[2][4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        p[0][e] = p[1][e] = GEMM_S8_BIAS;
+                    seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
+                    seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
+                    fold_tile(mi, p, k, x[mi], 0);
+                }
             }
         } else {
-            static_assert(W::GROUP == 16, "groups of 16 codes, or of 32 or more");
+            static_assert(W::GROUP == 16 && !STREAM_A, "groups of 16 codes use preloaded activation fragments");
 #pragma unroll
             for (int part = 0; part < 2; ++part) {
                 const int group = 2 * h + part;
@@ -4499,7 +4921,7 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
                             p[0][e] = p[1][e] = GEMM_S8_BIAS;
                         seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
                         seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
-                        fold_tile(mi, p, k, part);
+                        fold_tile(mi, p, k, x[mi], part);
                     }
                 } else {
                     // In slot order the group is step 2h + part (registers
@@ -4518,10 +4940,151 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
                             p[0][e] = p[1][e] = GEMM_S8_BIAS;
                         seismic_mma_m16n8k16_s8(p[0], a0, a1, r[2 * part]);
                         seismic_mma_m16n8k16_s8(p[1], a0, a1, r[2 * part + 1]);
-                        fold_tile(mi, p, k, part);
+                        fold_tile(mi, p, k, x[mi], part);
                     }
                 }
             }
+        }
+    }
+}
+
+// Whether an INT8 GEMM weight has a single coefficient factor across the whole
+// 64-code k-block (either W::GROUP >= 64 without local multipliers, e.g. q2g64,
+// or unbiased local-multiplier superblocks where per-group local codes fold into
+// s8 registers via s8_times under a shared superblock factor, e.g. iq4xs/q3k/q6k).
+template <class W> __host__ __device__ constexpr bool s8_weight_group64() {
+    if constexpr (Same<W, NoWeight>::value)
+        return true;
+    else if constexpr (W::DENSE)
+        return false;
+    else
+        return (W::GROUP >= 64 && !staged_multiplier<W, true>()) || (staged_multiplier<W, true>() && !W::BIAS);
+}
+template <bool S8, class... Ws> __host__ __device__ constexpr bool s8_group64() {
+    return S8 && (s8_weight_group64<Ws>() && ...);
+}
+
+// One 64-code k-block of a group-64 INT8 weight tile `j_tile` (single or
+// paired): loads each `mi` activation fragment (`a0`, `a1`) and 64-code group
+// scale once, accumulates both k32 IMMA halves directly into INT32 `p[2][4]`
+// before a single FP32 fold, halving FP32 folding, coefficient loads, and
+// activation group loads (and halving `ldmatrix` for paired expand).
+template <class Shape, bool ENTRIES, bool PAIR, class WA, class WB>
+__device__ __forceinline__ void gemm_tile_s8_k64(float acc_a[Shape::MI][2][4], float acc_b[Shape::MI][2][4],
+                                                 const WA &wa, const typename WA::Raw &raw_a,
+                                                 const float *coefficients_a, const WB &wb,
+                                                 const typename WB::Raw &raw_b, const float *coefficients_b,
+                                                 int j_tile, const u8 *base, const float2 *staged_groups, u32 wm,
+                                                 u32 live_tiles) {
+    constexpr int PITCH = Shape::template A_PITCH<true>;
+    const u32 lane = threadIdx.x % 32;
+    const u32 g = lane / 4;
+    const u32 t = lane % 4;
+    u32 ra0[4], ra1[4];
+    wa.template s8_half<packets::points_of<>, ENTRIES>(raw_a, 0, ra0);
+    wa.template s8_half<packets::points_of<>, ENTRIES>(raw_a, 1, ra1);
+    if constexpr (staged_multiplier<WA, true>()) {
+        const u32 row = j_tile * 16 + g;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            ra0[i] = s8_times(ra0[i], gemm_multiplier<WA>(coefficients_a, row + 8 * (i % 2),
+                                                          s8_group<ENTRIES, WA::GROUP>(0, i, t)));
+            ra1[i] = s8_times(ra1[i], gemm_multiplier<WA>(coefficients_a, row + 8 * (i % 2),
+                                                          s8_group<ENTRIES, WA::GROUP>(1, i, t)));
+        }
+    }
+    const u32 ba0_h0[2] = {ra0[0], ra0[2]};
+    const u32 ba1_h0[2] = {ra0[1], ra0[3]};
+    const u32 ba0_h1[2] = {ra1[0], ra1[2]};
+    const u32 ba1_h1[2] = {ra1[1], ra1[3]};
+    float2 ka[2][2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half)
+#pragma unroll
+        for (int c = 0; c < 2; ++c)
+            ka[half][c] = gemm_coefficient<WA, true>(coefficients_a, j_tile * 16 + half * 8 + 2 * t + c, 0);
+
+    u32 rb0[4], rb1[4];
+    float2 kb[2][2];
+    if constexpr (PAIR) {
+        wb.template s8_half<packets::points_of<>, ENTRIES>(raw_b, 0, rb0);
+        wb.template s8_half<packets::points_of<>, ENTRIES>(raw_b, 1, rb1);
+        if constexpr (staged_multiplier<WB, true>()) {
+            const u32 row = j_tile * 16 + g;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                rb0[i] = s8_times(rb0[i], gemm_multiplier<WB>(coefficients_b, row + 8 * (i % 2),
+                                                              s8_group<ENTRIES, WB::GROUP>(0, i, t)));
+                rb1[i] = s8_times(rb1[i], gemm_multiplier<WB>(coefficients_b, row + 8 * (i % 2),
+                                                              s8_group<ENTRIES, WB::GROUP>(1, i, t)));
+            }
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+                kb[half][c] = gemm_coefficient<WB, true>(coefficients_b, j_tile * 16 + half * 8 + 2 * t + c, 0);
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < Shape::MI; ++mi) {
+        if (mi > 0 && (u32)mi >= live_tiles)
+            continue;
+        const u32 row = wm * (Shape::MI * 16) + mi * 16;
+        u32 a0[4], a1[4];
+        seismic_ldmatrix_x4(a0, base + (row + lane % 16) * PITCH + (lane / 16) * 16);
+        seismic_ldmatrix_x4(a1, base + (row + lane % 16) * PITCH + 32 + (lane / 16) * 16);
+        const float2 x[2] = {staged_groups[(row + g) * 2], staged_groups[(row + g + 8) * 2]};
+        float x_sum[2];
+        if constexpr (WA::BIAS || (PAIR && WB::BIAS)) {
+            x_sum[0] = x[0].y + staged_groups[(row + g) * 2 + 1].y;
+            x_sum[1] = x[1].y + staged_groups[(row + g + 8) * 2 + 1].y;
+        }
+        {
+            int p[2][4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                p[0][e] = p[1][e] = GEMM_S8_BIAS;
+            seismic_mma_m16n8k32_s8(p[0], a0, ba0_h0);
+            seismic_mma_m16n8k32_s8(p[1], a0, ba1_h0);
+            seismic_mma_m16n8k32_s8(p[0], a1, ba0_h1);
+            seismic_mma_m16n8k32_s8(p[1], a1, ba1_h1);
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        float &value = acc_a[mi][half][2 * r + c];
+                        value = seismic_fma_rn(ka[half][c].x, x[r].x * gemm_s8_product(p[half][2 * r + c]), value);
+                        if constexpr (WA::BIAS)
+                            value = seismic_fma_rn(ka[half][c].y, x_sum[r], value);
+                    }
+        }
+        if constexpr (PAIR) {
+            const u32 bb0_h0[2] = {rb0[0], rb0[2]};
+            const u32 bb1_h0[2] = {rb0[1], rb0[3]};
+            const u32 bb0_h1[2] = {rb1[0], rb1[2]};
+            const u32 bb1_h1[2] = {rb1[1], rb1[3]};
+            int p[2][4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                p[0][e] = p[1][e] = GEMM_S8_BIAS;
+            seismic_mma_m16n8k32_s8(p[0], a0, bb0_h0);
+            seismic_mma_m16n8k32_s8(p[1], a0, bb1_h0);
+            seismic_mma_m16n8k32_s8(p[0], a1, bb0_h1);
+            seismic_mma_m16n8k32_s8(p[1], a1, bb1_h1);
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        float &value = acc_b[mi][half][2 * r + c];
+                        value = seismic_fma_rn(kb[half][c].x, x[r].x * gemm_s8_product(p[half][2 * r + c]), value);
+                        if constexpr (WB::BIAS)
+                            value = seismic_fma_rn(kb[half][c].y, x_sum[r], value);
+                    }
         }
     }
 }
@@ -4653,30 +5216,49 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
                 raw_b[j] = gemm_raw<ENTRIES>(wb, weights.codes(stage, 1, tile_local), tile, kbegin + kb, lane);
         }
         const float2 *staged_groups = reinterpret_cast<const float2 *>(base + Shape::BM * PITCH);
+        constexpr bool K64_FOLD = Rows::group64() && s8_group64<true, WA, WB>();
+        constexpr bool STREAM_A =
+            (NJ == 1 && !PAIR && (WA::DENSE || WA::GROUP >= 32 || staged_multiplier<WA, true>()));
+        if constexpr (K64_FOLD) {
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            // Activation fragments and (d, d * sum q) of half h's 32-code group.
-            u32 a[MI][4];
-            float2 groups[MI][2];
+            for (int j = 0; j < NJ; ++j)
+                gemm_tile_s8_k64<Shape, ENTRIES, PAIR>(acc[0][j], acc[1][j], wa, raw_a[j], coefficients_a, wb, raw_b[j],
+                                                       coefficients_b, j, base, staged_groups, wm, live_tiles);
+        } else if constexpr (STREAM_A) {
+            // Single-stream NJ==1 tile (e.g. LargeGemm BM=128 MI=8): stream
+            // each `mi` activation fragment and group scale directly inside
+            // `gemm_tile_s8_half` instead of holding `a[MI][4]` + `groups[MI][2]`
+            // (64 live registers) across the half.
 #pragma unroll
-            for (int mi = 0; mi < MI; ++mi) {
-                if (mi > 0 && (u32)mi >= live_tiles)
-                    continue;
-                const u32 row = wm * (MI * 16) + mi * 16;
-                seismic_ldmatrix_x4(a[mi], base + (row + lane % 16) * PITCH + h * 32 + (lane / 16) * 16);
-                groups[mi][0] = staged_groups[(row + g) * 2 + h];
-                groups[mi][1] = staged_groups[(row + g + 8) * 2 + h];
-            }
-            float sums[2][MI][2];
-            if constexpr (gemm_s8_group_sums<WA>() || gemm_s8_group_sums<WB>())
-                gemm_s8_sums_half<Shape, ENTRIES>(sums, a, groups, live_tiles);
+            for (int h = 0; h < 2; ++h)
+                gemm_tile_s8_half<Shape, ENTRIES, true>(acc[0][0], wa, raw_a[0], coefficients_a, 0, h, nullptr, nullptr,
+                                                        nullptr, live_tiles, base, staged_groups, wm);
+        } else {
 #pragma unroll
-            for (int j = 0; j < NJ; ++j) {
-                gemm_tile_s8_half<Shape, ENTRIES>(acc[0][j], wa, raw_a[j], coefficients_a, j, h, a, groups, sums,
-                                                  live_tiles);
-                if constexpr (PAIR)
-                    gemm_tile_s8_half<Shape, ENTRIES>(acc[1][j], wb, raw_b[j], coefficients_b, j, h, a, groups, sums,
-                                                      live_tiles);
+            for (int h = 0; h < 2; ++h) {
+                // Activation fragments and (d, d * sum q) of half h's 32-code group.
+                u32 a[MI][4];
+                float2 groups[MI][2];
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    if (mi > 0 && (u32)mi >= live_tiles)
+                        continue;
+                    const u32 row = wm * (MI * 16) + mi * 16;
+                    seismic_ldmatrix_x4(a[mi], base + (row + lane % 16) * PITCH + h * 32 + (lane / 16) * 16);
+                    groups[mi][0] = staged_groups[(row + g) * 2 + h];
+                    groups[mi][1] = staged_groups[(row + g + 8) * 2 + h];
+                }
+                float sums[2][MI][2];
+                if constexpr (gemm_s8_group_sums<WA>() || gemm_s8_group_sums<WB>())
+                    gemm_s8_sums_half<Shape, ENTRIES>(sums, a, groups, live_tiles);
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+                    gemm_tile_s8_half<Shape, ENTRIES, false>(acc[0][j], wa, raw_a[j], coefficients_a, j, h, a, groups,
+                                                             sums, live_tiles);
+                    if constexpr (PAIR)
+                        gemm_tile_s8_half<Shape, ENTRIES, false>(acc[1][j], wb, raw_b[j], coefficients_b, j, h, a,
+                                                                 groups, sums, live_tiles);
+                }
             }
         }
     }
@@ -4760,7 +5342,8 @@ __device__ __forceinline__ void form_operands_in_place_warp(u8 *rows, u32 m) {
 // otherwise the GEMV retains semantic Act and either matrix tile band reads
 // the selected representation. Plain semantic
 // sources remain in place, while an owned physical view is always produced.
-template <bool S8, bool GEMV_ENTRIES, bool GEMM_ENTRIES, class Operands, bool MIXED_S8 = false, class Pro>
+template <bool S8, bool GEMV_ENTRIES, bool GEMM_ENTRIES, class Operands, bool MIXED_S8 = false,
+          bool GROUP64 = false, class Pro>
 __device__ __forceinline__ void stage_projection_row(const Pro &pro, u32 m, u32 rows, u64 K,
                                                      u8 *staged, void *groups) {
     static_assert(!S8 || Same<Operands, SemanticGemmOperands>::value,
@@ -4769,10 +5352,10 @@ __device__ __forceinline__ void stage_projection_row(const Pro &pro, u32 m, u32 
         if constexpr (Pro::STAGED)
             form_row(pro, m, K, staged);
     } else if constexpr (S8 && MIXED_S8) {
-        stage_row_s8_and_act<GEMM_ENTRIES, typename Operands::Storage>(
+        stage_row_s8_and_act<GEMM_ENTRIES, typename Operands::Storage, GROUP64>(
             pro, m, K, staged, staged + (u64)rows * K * 2, reinterpret_cast<float2 *>(groups));
     } else if constexpr (S8) {
-        stage_row_s8<GEMM_ENTRIES>(pro, m, K, staged, reinterpret_cast<float2 *>(groups));
+        stage_row_s8<GEMM_ENTRIES, GROUP64>(pro, m, K, staged, reinterpret_cast<float2 *>(groups));
     } else if constexpr (Pro::STAGED || Operands::MATERIALIZE) {
         materialize_operand_row<Operands>(pro, m, K, staged);
     }
@@ -4852,22 +5435,23 @@ __device__ __forceinline__ void gemm_rows(u8 *shared, const Rows &source, u32 M,
 // The rows a GEMM reads on either path: `act` is the A rows (row stride
 // `act_stride`) for the 16-bit path or the staged s8 rows (K wide, with
 // their `groups`, in entry order where ENTRIES) for S8.
-template <bool S8, bool ENTRIES>
+template <bool S8, bool ENTRIES, bool GROUP64 = false>
 __device__ __forceinline__ auto gemm_source(const u8 *act, u64 act_stride, const void *groups, u64 K) {
-    static_assert(S8 || !ENTRIES, "only int8 rows have a code order");
+    static_assert(S8 || (!ENTRIES && !GROUP64), "only int8 rows have a code order or group64");
     if constexpr (S8)
-        return QuantizedRows<ENTRIES>{act, K, reinterpret_cast<const float2 *>(groups)};
+        return QuantizedRows<ENTRIES, GROUP64>{act, K, reinterpret_cast<const float2 *>(groups)};
     else
         return ActivationRows{act, act_stride};
 }
 
 // One GEMM block on either path over `gemm_source`'s rows.
-template <class Shape, bool S8, bool ENTRIES, class Operands = SemanticGemmOperands, class WA, class WB, class Epi>
+template <class Shape, bool S8, bool ENTRIES, class Operands = SemanticGemmOperands, bool GROUP64 = false,
+          class WA, class WB, class Epi>
 __device__ __forceinline__ void gemm_run(u8 *shared, const u8 *act, u64 act_stride, const void *groups, u32 M,
                                          u64 K, u64 nblock, u64 rows, const WA &wa, const WB &wb, const Epi &epi,
                                          u64 part = 0, u64 parts = 1) {
-    gemm_rows<Shape, S8, Operands>(shared, gemm_source<S8, ENTRIES>(act, act_stride, groups, K), M, K, nblock, rows,
-                                   wa, wb, epi, part, parts);
+    gemm_rows<Shape, S8, Operands>(shared, gemm_source<S8, ENTRIES, GROUP64>(act, act_stride, groups, K), M, K, nblock,
+                                   rows, wa, wb, epi, part, parts);
 }
 
 // Block columns of a segment of `rows` rows.
@@ -4923,24 +5507,27 @@ __device__ __forceinline__ void split_finalize(const float *partials, u64 parts,
 // `part` of `parts`, its partials when the launch is split (SPLIT shares up
 // to SPLIT_ROWS rows, summed by the finalize launch), else published through
 // `epi`.
-template <class Shape, bool S8, bool ENTRIES, class Operands = SemanticGemmOperands, class W, class Epi>
+template <class Shape, bool S8, bool ENTRIES, class Operands = SemanticGemmOperands, bool GROUP64 = false,
+          class W, class Epi>
 __device__ __forceinline__ void gemm_run_split(u8 *shared, const u8 *act, u64 act_stride, const void *groups, u32 M,
                                                u64 K, u64 nblock, u64 rows, const W &w, const Epi &epi,
                                                float *partials, u64 part, u64 parts) {
     if (parts > 1)
-        gemm_run<Shape, S8, ENTRIES, Operands>(shared, act, act_stride, groups, M, K, nblock, rows, w, NoWeight{},
-                            PartialStore<1>{partials, M, rows, 0, part}, part, parts);
+        gemm_run<Shape, S8, ENTRIES, Operands, GROUP64>(shared, act, act_stride, groups, M, K, nblock, rows, w,
+                                                        NoWeight{}, PartialStore<1>{partials, M, rows, 0, part}, part,
+                                                        parts);
     else
-        gemm_run<Shape, S8, ENTRIES, Operands>(shared, act, act_stride, groups, M, K, nblock, rows, w, NoWeight{},
-                                               epi);
+        gemm_run<Shape, S8, ENTRIES, Operands, GROUP64>(shared, act, act_stride, groups, M, K, nblock, rows, w,
+                                                        NoWeight{}, epi);
 }
 // The split over grid z (z = the K share).
-template <class Shape, bool S8, bool ENTRIES, class Operands = SemanticGemmOperands, class W, class Epi>
+template <class Shape, bool S8, bool ENTRIES, class Operands = SemanticGemmOperands, bool GROUP64 = false,
+          class W, class Epi>
 __device__ __forceinline__ void gemm_run_split(u8 *shared, const u8 *act, u64 act_stride, const void *groups, u32 M,
                                                u64 K, u64 nblock, u64 rows, const W &w, const Epi &epi,
                                                float *partials) {
-    gemm_run_split<Shape, S8, ENTRIES, Operands>(shared, act, act_stride, groups, M, K, nblock, rows, w, epi,
-                                                 partials, blockIdx.z, gridDim.z);
+    gemm_run_split<Shape, S8, ENTRIES, Operands, GROUP64>(shared, act, act_stride, groups, M, K, nblock, rows, w, epi,
+                                                          partials, blockIdx.z, gridDim.z);
 }
 
 } // namespace projection

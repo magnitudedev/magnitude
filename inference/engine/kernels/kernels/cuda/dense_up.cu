@@ -39,7 +39,7 @@ using Scaling = projection::scaling<(SEISMIC_DIM_US != 0)>;
                   projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, 0, 0), 1.0f)
 
 #ifdef SEISMIC_FORMING_DENSE_UP_STAGE
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void dense_up_stage(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_STAGE;
 }
@@ -60,14 +60,14 @@ __global__ void dense_up_gemv16(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_DENSE_UP_GEMM_SMALL
-template <unsigned INT8, unsigned OPERAND, unsigned SPLIT>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT>
 __global__ void dense_up_gemm_small(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_GEMM(projection::SmallGemm, PROJECTION_OPERANDS);
 }
 #endif
 
 #ifdef SEISMIC_FORMING_DENSE_UP_GEMM
-template <unsigned INT8, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned BLOCKS>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void dense_up_gemm(SEISMIC_KERNEL_PARAMS) {
     using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
     PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);

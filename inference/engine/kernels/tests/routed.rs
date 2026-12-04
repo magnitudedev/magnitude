@@ -12789,6 +12789,197 @@ fn metal_routed_experts_int8_partial_k_block_admitted() {
     }
 }
 
+/// Verifies production qualification and admission (`routed_experts::native_tune_with`)
+/// for CUDA `q2g64` `K64` (`[0, 1]`) on an inter-half contrast fixture:
+/// - Under `q2g64`'s production `weight_noise` requirement, production admits
+///   both `K64=0` and `K64=1`.
+/// - Under the stricter BF16-floor `tuning_requirement()` (`weight_noise: None`),
+///   production rejects `K64=1` via `Exclusion::Validation`, admits `K64=0`
+///   (retaining 32-wide INT8), and never selects `K64=1`.
+#[test]
+fn cuda_routed_experts_q2g64_k64_fold_outlier_half_matches_reference() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == seismic::BackendName::Cuda)
+    else {
+        return;
+    };
+    let (h, f, e, k, m) = (256usize, 128usize, 4usize, 2usize, 33usize);
+    let blocks = (m * k + e * 31) / 32;
+    let charges = seismic::Charges::tally(&device);
+    let values: Vec<f32> = (0..m * h)
+        .map(|i| {
+            let col = i % h;
+            let base = (((i.wrapping_mul(2654435761) >> 16) as i16) as f32) / 32768.0;
+            if col % 64 < 32 {
+                base * 0.5
+            } else {
+                base * 2.0
+            }
+        })
+        .collect();
+    let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &values);
+    let routes: Vec<i32> = (0..m * k)
+        .map(|i| ((i / k + (i % k) * 3) % e) as i32)
+        .collect();
+    let fill = |shape: &[u64]| i32_tensor(&device, shape, &vec![0i32; shape.iter().product::<u64>() as usize]);
+    let first = i32_tensor(&device, &[1], &[0]);
+    let grouped = i32_tensor(&device, &[1], &[m as i32]);
+    let mut order = fill(&[blocks as u64, 32]);
+    let mut inverse = fill(&[m as u64, k as u64]);
+    let mut table = fill(&[blocks as u64]);
+    let mut used = fill(&[1]);
+    declared::prepared(
+        &device,
+        &routed_group::native_entry(),
+        &default_group_specialization(&device, e as u64, k as u64),
+    )
+    .unwrap()
+    .call(
+        &charges,
+        routed_group::Args {
+            first: &first,
+            rows: &grouped,
+            routes: &i32_tensor(&device, &[m as u64, k as u64], &routes),
+            counts: &mut fill(&[e as u64]),
+            order: &mut order,
+            inverse: &mut inverse,
+            blocks: &mut table,
+            used: &mut used,
+        },
+    )
+    .unwrap();
+    let map = absent_map(&device);
+    let step = absent_step(&device);
+    let no_scale = seismic::Tensor::from_host(&charges, seismic::Element::f32(), &[0], &[]).unwrap();
+    let glu_limit = no_limit(&device);
+    let chunk_div = no_chunk_div(&device);
+
+    let (gate, _) = packed_weight(&device, "q2g64", &[e as u64, f as u64, h as u64], 511);
+    let (up, _) = packed_weight(&device, "q2g64", &[e as u64, f as u64, h as u64], 512);
+    let (down, _) = packed_weight(&device, "q2g64", &[e as u64, h as u64, f as u64], 513);
+    // Pin non-(INT8, K64) parameters so production Search qualifies exactly
+    // the reference (INT8=0, K64=0), 32-wide INT8 (INT8=1, K64=0), and
+    // 64-wide INT8 (INT8=1, K64=1).
+    let configuration = specialize(
+        &[
+            ("H", h as u64),
+            ("F", f as u64),
+            ("GS", 0),
+            ("US", 0),
+            ("LB", 0),
+            ("CD", 1),
+        ],
+        &[("OPERAND", 0), ("BM", 64), ("DOWN_BM", 64)],
+    );
+    let q2g64_requirement = seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: seismic::MARGIN_BITS,
+        activation: Some(seismic::DType::BF16),
+        weight_noise: registry::representation_info(
+            registry::representation("q2g64").expect("q2g64 representation"),
+        )
+        .relative_rounding_noise(),
+    };
+    let qualify = |label: &str, requirement: seismic::NumericalRequirement| -> seismic::TuningResult {
+        routed_experts::native_tune_with(
+            &charges,
+            routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            },
+            &configuration,
+            vec![seismic::TuningPoint {
+                label: label.into(),
+                weight: 1.0,
+                class: None,
+                cost: 1.0,
+                workload: seismic::WorkloadRotation::All,
+                rotation: vec![routed_experts::Args {
+                    first: &first,
+                    rows: &grouped,
+                    normalized: &norm_t,
+                    order: &order,
+                    blocks: &table,
+                    used: &used,
+                    expert_gate: &gate,
+                    expert_up: &up,
+                    expert_down: &down,
+                    map: &map,
+                    step: &step,
+                    records_gate: &gate,
+                    records_up: &up,
+                    records_down: &down,
+                    gate_scale: &no_scale,
+                    up_scale: &no_scale,
+                    activation: 0,
+                    glu_limit: &glu_limit,
+                    chunk_div: &chunk_div,
+                }],
+                initialize: None,
+                written: Default::default(),
+            }],
+            requirement,
+            seismic::Strategy::Search(seismic::SearchPlan {
+                allowance: std::time::Duration::from_secs(30),
+                settings: seismic::SearchSettings { error_rate: 0.05 },
+                min_sample_seconds: 0.0001,
+                start: Vec::new(),
+            }),
+        )
+        .unwrap()
+    };
+    fn outcome_for(result: &seismic::TuningResult, int8: u64, k64: u64) -> &seismic::Outcome {
+        &result
+            .configurations
+            .iter()
+            .find(|r| {
+                r.configuration.params.get("INT8") == Some(&int8)
+                    && r.configuration.params.get("K64") == Some(&k64)
+            })
+            .unwrap_or_else(|| panic!("missing configuration (INT8={int8}, K64={k64})"))
+            .outcome
+    }
+
+    // 1. Production q2g64 requirement: production admits both K64=0 and K64=1.
+    let q2g64_res = qualify("q2g64_admitted", q2g64_requirement);
+    assert!(
+        matches!(outcome_for(&q2g64_res, 1, 0), seismic::Outcome::Measured { .. }),
+        "q2g64 requirement must admit K64=0, got {:?}",
+        outcome_for(&q2g64_res, 1, 0)
+    );
+    assert!(
+        matches!(outcome_for(&q2g64_res, 1, 1), seismic::Outcome::Measured { .. }),
+        "q2g64 requirement must admit K64=1, got {:?}",
+        outcome_for(&q2g64_res, 1, 1)
+    );
+
+    // 2. Stricter BF16-floor requirement: production rejects K64=1 via
+    // Exclusion::Validation, admits K64=0 (32-wide INT8 retention), and never
+    // selects K64=1.
+    let strict_res = qualify("strict_bf16_floor", tuning_requirement());
+    assert!(
+        matches!(outcome_for(&strict_res, 1, 0), seismic::Outcome::Measured { .. }),
+        "strict BF16-floor requirement must admit 32-wide INT8 (K64=0), got {:?}",
+        outcome_for(&strict_res, 1, 0)
+    );
+    assert!(
+        matches!(
+            outcome_for(&strict_res, 1, 1),
+            seismic::Outcome::Excluded(seismic::Exclusion::Validation { .. })
+        ),
+        "strict BF16-floor requirement must reject 64-wide INT8 (K64=1) via Validation, got {:?}",
+        outcome_for(&strict_res, 1, 1)
+    );
+    assert_eq!(
+        strict_res.overall.params.get("K64").copied(),
+        Some(0),
+        "production qualification must never select rejected K64=1 (selected {:?})",
+        strict_res.overall.params
+    );
+}
+
 /// Boundary test (`astra` `mpppad` #3 & #4):
 /// Splitting `routed_down_project` across `DecodeHits` (`mode=1`, VRAM hits
 /// from `front_sources`, zeroing misses) and `DecodeBack` (`mode=2`, misses
