@@ -2389,18 +2389,20 @@ fn check_native(
     }
 
     // `alike (LAUNCH)` names the native's one-row launch by its kernel.
-    for (ordinal, declared) in native.launches.iter().enumerate() {
-        let Some(alike) = &declared.alike else { continue };
-        match launches.iter().position(|other| other.kernel == alike.name) {
-            None => errors.push((alike.span, format!("`alike` names `{}`, which is not a launch of this native", alike.name))),
-            Some(target) if target == ordinal => {
-                errors.push((alike.span, "a launch is not `alike` itself; the one-row launch declares none".to_owned()));
+    if launches.len() == native.launches.len() {
+        for (ordinal, declared) in native.launches.iter().enumerate() {
+            let Some(alike) = &declared.alike else { continue };
+            match launches.iter().position(|other| other.kernel == alike.name) {
+                None => errors.push((alike.span, format!("`alike` names `{}`, which is not a launch of this native", alike.name))),
+                Some(target) if target == ordinal => {
+                    errors.push((alike.span, "a launch is not `alike` itself; the one-row launch declares none".to_owned()));
+                }
+                Some(target) if native.launches[target].alike.is_some() => errors.push((
+                    alike.span,
+                    format!("`alike` names `{}`, which is itself `alike` another launch; name the one-row launch", alike.name),
+                )),
+                Some(target) => launches[ordinal].alike = Some(target),
             }
-            Some(target) if native.launches[target].alike.is_some() => errors.push((
-                alike.span,
-                format!("`alike` names `{}`, which is itself `alike` another launch; name the one-row launch", alike.name),
-            )),
-            Some(target) => launches[ordinal].alike = Some(target),
         }
     }
 
@@ -2720,7 +2722,20 @@ fn nat_expr(
                 ExprKind::Name(name) if name.name == "max" => N::Max,
                 _ => unreachable!("the guard admits only `ceil_div`, `min` and `max`"),
             };
-            binary(&args[0].value, &args[1].value, make)
+            let left = nat_expr(&args[0].value, read)?;
+            let right = nat_expr(&args[1].value, read)?;
+            if matches!(&callee.kind, ExprKind::Name(name) if name.name == "max")
+                && matches!(
+                    (&left, &right),
+                    (N::Constant(0), N::Sub(..)) | (N::Sub(..), N::Constant(0))
+                )
+            {
+                return Err(
+                    "native expressions are unsigned; `max(0, a - b)` cannot clamp `-` underflow (use `min(1, x / k)` or `max(a, b) - b`)"
+                        .to_owned(),
+                );
+            }
+            Ok(make(Box::new(left), Box::new(right)))
         }
         _ => read(expression),
     }
@@ -3755,6 +3770,30 @@ mod tests {
 
         let widened_must_dual = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s0 = f32(0.0)\n                if c:\n                    s0 = f32(a[m, k])\n                let mut s1 = f32(0.0)\n                if c:\n                    s1 = f32(a[m, k])\n                let mut s2 = f32(0.0)\n                if c:\n                    s2 = f32(a[m, k])\n                let mut s3 = f32(0.0)\n                if c:\n                    s3 = f32(a[m, k])\n                let mut s4 = f32(0.0)\n                if c:\n                    s4 = f32(a[m, k])\n                let mut s5 = f32(0.0)\n                if c:\n                    s5 = f32(a[m, k])\n                let mut s6 = f32(0.0)\n                if c:\n                    s6 = f32(a[m, k])\n                let pa = f32(a[m, k])\n                let pb = f32(b[o, k])\n                acc = fma(pa, pb, acc)\n                acc = fma(s0 + s1 + s2 + s3 + s4 + s5 + s6, f32(0.0), acc)\n            out[m, o] = acc\n    return out\n";
         assert!(matrix_weights_for(widened_must_dual, "g").is_empty());
+    }
+
+    #[test]
+    fn native_max_with_zero_is_rejected() {
+        let base = "fn f[M, G](x: &tensor[M, G] f32) -> tensor[M, G] f32:\n    let mut out = tensor[M, G] f32\n    parallel for m in 0..M:\n        parallel for g in 0..G:\n            out[m, g] = x[m, g]\n    return out\n\nnative f for metal from \"f.metal\":\n    static (G)\n    launch f:\n        threadgroups (M, EXPR, 1)\n        threads_per_threadgroup (32, 1, 1)\n";
+        for bad in ["max(0, G - 8) + 1", "max(G - 8, 0) + 1"] {
+            let err = check_source(SourceSet::new(vec![SourceFile {
+                path: "bad.seismic".into(),
+                text: base.replace("EXPR", bad),
+            }]))
+            .expect_err(&format!("`{bad}` must be rejected in unsigned native expressions"));
+            let rendered = format!("{err:?}");
+            assert!(
+                rendered.contains("unsigned"),
+                "expected unsigned diagnostic for `{bad}`, got: {rendered}"
+            );
+        }
+        for good in ["min(1, G / 9) + 1", "max(G, 8) - 8 + 1"] {
+            check_source(SourceSet::new(vec![SourceFile {
+                path: "good.seismic".into(),
+                text: base.replace("EXPR", good),
+            }]))
+            .unwrap_or_else(|e| panic!("`{good}` must be accepted, got: {e:?}"));
+        }
     }
 }
 

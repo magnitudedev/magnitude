@@ -1538,4 +1538,108 @@ mod tests {
             "G=16 width=512 32 KiB fallback should widen SIMDS=8 to keep TOKENS=1"
         );
     }
+
+    #[test]
+    fn metal_attention_decode_k8v4_launch_conditions_and_geometry_never_underflow() {
+        let bf16 = Element::bf16();
+        let entry = magnitude_kernels::attention_decode_k8v4::native_entry_with(
+            magnitude_kernels::attention_decode_k8v4::Elements { A: bf16 },
+        );
+        let metal_k8v4 = seismic::generated::native_implementation_at::<
+            magnitude_kernels::attention_decode_k8v4::Entry,
+        >(seismic::BackendName::Metal, entry.elements())
+        .unwrap()
+        .unwrap()
+        .at_device(&seismic::device::BackendFloor(seismic::BackendName::Metal));
+
+        // Cover G < 8 (e.g. Gemma 4 E4B / Qwen3.5-4B with G = 4), G == 8, and G > 8
+        // across supported widths and multi-row decode counts M >= 2.
+        for g in [1u64, 2, 4, 8, 12, 16] {
+            for width in [64u64, 128, 256, 512] {
+                let p = width / 2;
+                let statics = NativeSpecialization::new()
+                    .with_static("KV", 4)
+                    .with_static("G", g)
+                    .with_static("P", p)
+                    .with_static("S", 0)
+                    .with_static("I", 0)
+                    .with_static("U", 0)
+                    .with_static("F", 1)
+                    .with_static("NQ", 0)
+                    .with_static("N", 0)
+                    .with_static("NV", 0)
+                    .with_static("KC", width / 4)
+                    .with_static("KP", width / 16)
+                    .with_static("VC", width / 8)
+                    .with_static("VP", width / 16)
+                    .with_static("SK", 0)
+                    .with_static("RA", 0)
+                    .with_static("RT", 0)
+                    .with_static("RO", 0)
+                    .with_static("VK", 0);
+
+                for m in [1u64, 2, 4, 5, 8] {
+                    let dim = |name: &str| match name {
+                        "M" => Some(m),
+                        _ => statics.static_value(name),
+                    };
+                    let param = |name: &str| match name {
+                        "MATRIX" => Some(1),
+                        "TOKENS" => Some(1),
+                        "HEAD_BAND" => Some(0),
+                        "KEYS" => Some(16),
+                        "PARTS" => Some(16),
+                        "SIMDS" => Some(4),
+                        "SLICES" => Some(1),
+                        "SPAN" => Some(32),
+                        _ => None,
+                    };
+
+                    let l0 = metal_k8v4.launches[0]
+                        .when
+                        .as_ref()
+                        .expect("partial launch has a condition")
+                        .holds(&dim, &param)
+                        .unwrap_or_else(|e| {
+                            panic!("launch 0 condition failed for G={g}, W={width}, M={m}: {e:?}")
+                        });
+                    let l1 = metal_k8v4.launches[1]
+                        .when
+                        .as_ref()
+                        .expect("partial_multi launch has a condition")
+                        .holds(&dim, &param)
+                        .unwrap_or_else(|e| {
+                            panic!("launch 1 condition failed for G={g}, W={width}, M={m}: {e:?}")
+                        });
+                    assert_ne!(
+                        l0, l1,
+                        "partial and partial_multi must partition cleanly for G={g}, W={width}, M={m}"
+                    );
+
+                    if l1 {
+                        let wide_banded = u64::from(g > 8 && width == 256);
+                        let expected_shared = (4 * 8 * width * 2)
+                            .max(16 * width * 4 + wide_banded * 2 * 8 * 8 * 16 * 4)
+                            + 64;
+                        let expected_z = m.div_ceil(if wide_banded == 1 { 4 } else { 8 });
+                        let actual_z = metal_k8v4.launches[1].groups[2]
+                            .evaluate(&dim, &param)
+                            .unwrap_or_else(|e| {
+                                panic!("launch 1 groups[2] failed for G={g}, W={width}, M={m}: {e:?}")
+                            });
+                        let actual_shared = metal_k8v4.launches[1]
+                            .shared_bytes
+                            .evaluate(&dim, &param)
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "launch 1 shared_bytes failed for G={g}, W={width}, M={m}: {e:?}"
+                                )
+                            });
+                        assert_eq!(actual_z, expected_z, "G={g}, W={width}, M={m}");
+                        assert_eq!(actual_shared, expected_shared, "G={g}, W={width}, M={m}");
+                    }
+                }
+            }
+        }
+    }
 }
