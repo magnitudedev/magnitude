@@ -1078,7 +1078,7 @@ fn kernel_misc_reclaimable_counts_as_clean_cache_outside_cma() {
     // (`NR_KERNEL_MISC_RECLAIMABLE = KReclaimable - SReclaimable`). Even when
     // `cma_used` exceeds file cache (wiping movable file cache to 0), non-CMA
     // kernel misc reclaimable pools must remain counted in `clean_cache`.
-    let mut machine = FakeSys::new();
+    let machine = Machine::new("kernel-misc-reclaimable");
     machine.file(
         "/proc/meminfo",
         "MemTotal:       65758800 kB\n\
@@ -1105,7 +1105,7 @@ fn kernel_misc_reclaimable_counts_as_clean_cache_outside_cma() {
                  cma      1213952\n\
                nr_free_cma  8158\n",
     );
-    let s = sample(&machine);
+    let s = sample(&*machine);
     let expected_misc = (15_093_416u64 - 360_096u64) * 1024;
     assert_eq!(
         s.supply.clean_cache, expected_misc,
