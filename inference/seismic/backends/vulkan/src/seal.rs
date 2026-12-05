@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 13;
+pub const SEAL_VERSION: u32 = 14;
 
 /// The execution modes a sealed module declares beyond the fixed ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,10 +66,11 @@ pub struct Environment {
     pub merge_maximal_reconvergence_returns: bool,
     /// Helper function calls are inlined into `main` in shipped SPIR-V
     /// (`InlineExhaustive` + `EliminateDeadFunctions` + `DeadBranchElim` +
-    /// `AggressiveDCE`). Scoped to `vk::DriverId::MESA_RADV`, where Mesa
-    /// 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits
-    /// exponential compile time and multi-gigabyte RAM blowup on deeply
-    /// nested SPIR-V call graphs.
+    /// `AggressiveDCE`, preceded by `DeadBranchElim` + `MergeReturn` whenever a
+    /// called helper has an early return). Scoped to `vk::DriverId::MESA_RADV`,
+    /// where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
+    /// exhibits exponential compile time and multi-gigabyte RAM blowup on
+    /// deeply nested SPIR-V call graphs.
     pub inline_calls: bool,
 }
 

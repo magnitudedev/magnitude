@@ -1217,7 +1217,8 @@ fn shipped(
         shipped[1..3].copy_from_slice(&module[1..3]);
         shipped
     };
-    if merges_returns && inline_calls {
+    let merge_for_inline = inline_calls && (merges_returns || has_called_early_return_helper(&shipped)?);
+    if merge_for_inline {
         shipped = optimized(
             &shipped,
             &[
@@ -1253,6 +1254,58 @@ fn shipped(
         validate(&shipped).map_err(NativeCompilationError::MalformedToolchainOutput)?;
     }
     Ok(shipped)
+}
+
+/// Whether `module` contains any inlinable function targeted by an
+/// `OpFunctionCall` whose `OpReturn` / `OpReturnValue` appears before its tail
+/// basic block (which also covers returns inside loops).
+///
+/// SPIRV-Tools' `InlineExhaustive` refuses to inline such functions unless
+/// `MergeReturn` runs first, and on every call site to an early-return callee
+/// calls `DefInst().PrettyPrint()`, re-parsing the entire SPIR-V binary per
+/// call site (`inline_pass.cpp`). Detecting this up front lets `shipped()` run
+/// `DeadBranchElim` + `MergeReturn` before `InlineExhaustive` only when needed.
+fn has_called_early_return_helper(module: &[u32]) -> Result<bool, NativeCompilationError> {
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_FUNCTION_CALL: u32 = 57;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    const OP_RETURN_VALUE: u32 = 254;
+    let instructions = seal::instructions(module).map_err(malformed)?;
+    let mut called = std::collections::HashSet::new();
+    for instruction in &instructions {
+        if instruction.opcode == OP_FUNCTION_CALL {
+            called.insert(module[instruction.start + 3]);
+        }
+    }
+    if called.is_empty() {
+        return Ok(false);
+    }
+    let mut in_called_inlinable = false;
+    let mut saw_return = false;
+    for instruction in &instructions {
+        match instruction.opcode {
+            OP_FUNCTION => {
+                let id = module[instruction.start + 2];
+                let control = module[instruction.start + 3];
+                in_called_inlinable = called.contains(&id) && (control & uniformity::DONT_INLINE) == 0;
+                saw_return = false;
+            }
+            OP_FUNCTION_END => {
+                in_called_inlinable = false;
+                saw_return = false;
+            }
+            OP_RETURN | OP_RETURN_VALUE if in_called_inlinable => {
+                saw_return = true;
+            }
+            OP_LABEL if in_called_inlinable && saw_return => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The ids a line of SPIR-V assembly without friendly names names outside
@@ -2304,6 +2357,76 @@ mod tests {
         assert_eq!(
             unmerged, sealed,
             "expected bit-for-bit identical SPIR-V when merge_maximal_reconvergence_returns is false"
+        );
+    }
+
+    /// Under `inline_calls` (`vk::DriverId::MESA_RADV`) with
+    /// `merge_maximal_reconvergence_returns: false`, helper functions containing
+    /// early returns (or returns inside loops) must still be inlined cleanly
+    /// without hitting SPIRV-Tools' `InlinePass` early-return failure/warning
+    /// path, while modules whose called helpers have no early returns avoid
+    /// running `MergeReturn`.
+    #[test]
+    fn a_module_inlines_early_return_helpers_when_inline_calls_is_enabled() {
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_LOOP_MERGE: u32 = 246;
+        let count_op = |module: &[u32], opcode: u32| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == opcode)
+                .count()
+        };
+
+        // 1. Called helpers with early return and return-in-loop: must inline
+        // completely (0 OpFunctionCall) when inline_calls is enabled, even with
+        // merge_maximal_reconvergence_returns: false.
+        let helpers = "\
+            uint64_t early_helper(uint x) { if (x == 0u) return 0ul; return uint64_t(x) + 1ul; }\n\
+            uint64_t loop_helper(uint n) { for (uint i = 0u; i < n; ++i) { if (i == 3u) return uint64_t(i); } return uint64_t(n); }";
+        let glsl = source(
+            helpers,
+            "uint x = gl_WorkGroupID.x; data.x[x] = early_helper(x) + loop_helper(x);",
+        );
+        let radv_env = seal::Environment {
+            inline_calls: true,
+            merge_maximal_reconvergence_returns: false,
+            ..ENVIRONMENT
+        };
+        let inlined = compile(&glsl, "probe", radv_env).expect("compiles");
+        assert_eq!(
+            count_op(&inlined, OP_FUNCTION_CALL),
+            0,
+            "expected early-return and loop-return helper calls to be inlined when inline_calls is true"
+        );
+        // Without inline_calls (e.g. NVIDIA / AMD_OPEN_SOURCE), SPIR-V stays
+        // bit-for-bit identical to the sealed module.
+        let plain = compile(&glsl, "probe", ENVIRONMENT).expect("compiles");
+        let cleaned_plain = cleaned(&glsl, "probe").expect("cleaned");
+        let sealed_plain = seal::seal(&cleaned_plain, ENVIRONMENT, false, false).expect("sealed");
+        assert_eq!(
+            plain, sealed_plain,
+            "expected bit-for-bit identical SPIR-V when inline_calls and merge_maximal_reconvergence_returns are false"
+        );
+
+        // 2. Module with single-return helper and no loops: inline_calls must
+        // inline without running MergeReturn (so no synthetic OpLoopMerge is
+        // introduced).
+        let simple_helper = "uint64_t simple(uint x) { uint64_t r = 0ul; if (x != 0u) { r = uint64_t(x) + 1ul; } return r; }";
+        let simple_glsl = source(
+            simple_helper,
+            "data.x[gl_WorkGroupID.x] = simple(gl_WorkGroupID.x);",
+        );
+        let simple_inlined = compile(&simple_glsl, "probe", radv_env).expect("compiles");
+        assert_eq!(
+            count_op(&simple_inlined, OP_FUNCTION_CALL),
+            0,
+            "expected simple helper calls to be inlined when inline_calls is true"
+        );
+        assert_eq!(
+            count_op(&simple_inlined, OP_LOOP_MERGE),
+            0,
+            "expected no synthetic OpLoopMerge when no called helper has an early return"
         );
     }
 }
