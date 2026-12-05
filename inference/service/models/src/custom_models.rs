@@ -38,7 +38,7 @@ use crate::developers::DeveloperEvidence;
 use crate::gguf::{GgufBaseModel, GgufRole};
 use crate::inventory::{
     InstalledPackageRecord, InstalledPackageSnapshot, InstalledPackagesObserver, ManagedModelStore,
-    UNSUPPORTED_FORMAT_CODE, UnreadableDirectory, catalog_target, hf_repo_dir, origin_precedence,
+    UNSUPPORTED_FORMAT_CODE, UnreadableDirectory, catalog_target, origin_precedence,
 };
 use crate::local_watch::{RootWatcher, watch_targets};
 use crate::model_domains::{ModelDomainResolver, domain_changes};
@@ -784,26 +784,7 @@ impl Occurrence<'_> {
 }
 
 fn record_base(managed_root: &Path, record: &InstalledPackageRecord) -> Option<PathBuf> {
-    match (&record.model.location, &record.model.source) {
-        (
-            ModelLocation::MagnitudeCache { .. },
-            ModelSource::HuggingFace {
-                repository, commit, ..
-            },
-        ) => Some(
-            managed_root
-                .join("hub")
-                .join(hf_repo_dir(repository))
-                .join("snapshots")
-                .join(commit),
-        ),
-        (ModelLocation::HuggingFaceCache { cache_root, .. }, _) => Some(cache_root.clone()),
-        (ModelLocation::External { root, .. } | ModelLocation::Directory { root, .. }, _) => {
-            Some(root.clone())
-        }
-        (ModelLocation::File { path, .. }, _) => path.parent().map(Path::to_path_buf),
-        (ModelLocation::MagnitudeCache { .. }, ModelSource::Local { .. }) => None,
-    }
+    crate::service::location_base_path(managed_root, &record.model.location, &record.model.source)
 }
 
 fn hub_file(repository: &str, selector: &str) -> Option<HubFile> {
@@ -2223,7 +2204,7 @@ mod tests {
 
     use super::*;
     use crate::download::blob_key;
-    use crate::inventory::InventoryConfig;
+    use crate::inventory::{InventoryConfig, hf_repo_dir};
     use crate::test_gguf::{
         Meta, gguf_bytes, write_dflash_drafter, write_model, write_mtp_model, write_projector,
     };
