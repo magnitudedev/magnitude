@@ -62,15 +62,14 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     const projection::packing_bounds<BOUNDS> bounds{{}}
 
 #ifdef SEISMIC_FORMING_PER_LAYER_GATE_STAGE
-kernel void per_layer_gate_stage(PROJECTION_ARGUMENTS,
-    uint item [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]]) {
-    if constexpr (OPERAND_RECIPE != 0) {
-        PROJECTION_NORMALIZE_SHARED(maxima);
+template <int RECIPE>
+static inline void per_layer_gate_stage_row(device const float *hidden, device uchar *rounded,
+    uint item, uint thread_index, threadgroup float *maxima, constant ulong *seismic_words) {
+    if constexpr (RECIPE != 0) {
         // The hidden rows rounded to A (one part, no norm).
         const projection::Summed<activation_element, activation_element, projection::AllRows, 1> source{hidden,
             SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, nullptr, 0, 0.0f, uint(SEISMIC_DIM_D), {}};
-        projection::operands<OPERAND_RECIPE>::form<256>(source, item, rounded, uint(SEISMIC_DIM_D), maxima, thread_index);
+        projection::operands<RECIPE>::template form<256>(source, item, rounded, uint(SEISMIC_DIM_D), maxima, thread_index);
         return;
     }
     const uint width = uint(SEISMIC_DIM_D);
@@ -89,6 +88,13 @@ kernel void per_layer_gate_stage(PROJECTION_ARGUMENTS,
     }
     for (uint i = thread_index; i < width; i += 256u)
         dst.put(dst_row + i, src[ulong(i) * SEISMIC_HIDDEN_STRIDE_1]);
+}
+
+kernel void per_layer_gate_stage(PROJECTION_ARGUMENTS,
+    uint item [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+    threadgroup float maxima[OPERAND_RECIPE != 0 ? 32 : 1];
+    per_layer_gate_stage_row<OPERAND_RECIPE>(hidden, rounded, item, thread_index, maxima, seismic_words);
 }
 #endif
 
