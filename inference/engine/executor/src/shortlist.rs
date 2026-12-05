@@ -16,7 +16,14 @@
 //! target output distribution while preserving near-exact draft proposals and
 //! exact proposal confidence on the shortlist.
 
-use seismic::{DType, Element};
+use magnitude_family_contracts::ScaledActivations;
+use seismic::{BackendName, DType, Element};
+
+/// Rows of one block a source without a fast decoder is converted into its
+/// CPU-resident element and decoded in (rounded up to whole tiles): enough
+/// rows to amortise a conversion, few enough to keep each worker's scratch
+/// small.
+const NATIVE_BLOCK_ROWS: usize = 64;
 
 /// Number of top coarse candidates refined against the exact target LM head.
 pub(crate) const SHORTLIST_K: u64 = 64;
@@ -232,7 +239,24 @@ fn quantize_rows(
         .unwrap_or(1)
         .min(rows.max(1));
     let rows_per_thread = rows.div_ceil(threads);
-    let fallback_packet = if FastDecoder::of(source).is_some() {
+    let fast = FastDecoder::of(source);
+    // A source without a fast decoder reads through the CPU components' own
+    // decode of its resident rows (what the CPU backend's projections read),
+    // converted a block of whole tiles at a time. The reference interpreter
+    // decodes one value at a time, which takes hours over a vocabulary-wide
+    // output head (an IQ4_XS `output.weight`); it remains only for a source
+    // no CPU component reads.
+    let resident = match fast {
+        Some(_) => None,
+        None => crate::planning::resident_storage(
+            source,
+            ScaledActivations::Rounded,
+            DType::F32,
+            BackendName::Cpu.resident_layout(),
+        )
+        .and_then(|element| element.host_row_decoder(columns).map(|decoder| (element, decoder))),
+    };
+    let fallback_packet = if fast.is_some() || resident.is_some() {
         None
     } else {
         Some(
@@ -240,7 +264,9 @@ fn quantize_rows(
                 .ok_or_else(|| format!("{} has no packet representation", source.name()))?,
         )
     };
-    let fast = FastDecoder::of(source);
+    let block_rows = resident.map_or(1, |(element, _)| {
+        NATIVE_BLOCK_ROWS.next_multiple_of(usize::try_from(element.tile_rows()).expect("tile rows fit usize"))
+    });
 
     std::thread::scope(|scope| -> Result<(), String> {
         let mut handles = Vec::with_capacity(threads);
@@ -253,6 +279,25 @@ fn quantize_rows(
             let src_chunk = &bytes[start_row * src_row_bytes..(start_row + chunk_rows) * src_row_bytes];
             handles.push(
                 seismic::threads::spawn_scoped(scope, "draft-quantize", move || -> Result<(), String> {
+                    if let Some((element, decoder)) = resident {
+                        let mut block = vec![0.0f32; block_rows * columns];
+                        for start in (0..chunk_rows).step_by(block_rows) {
+                            let n = block_rows.min(chunk_rows - start);
+                            let src = &src_chunk[start * src_row_bytes..(start + n) * src_row_bytes];
+                            let canonical = element
+                                .repack_host(source, &[n as u64, columns as u64], src)
+                                .ok_or_else(|| {
+                                    format!("{} has no conversion into {}", source.name(), element.name())
+                                })?;
+                            let values = &mut block[..n * columns];
+                            decoder.decode_rows(&canonical, n, values);
+                            for (r, row) in values.chunks_exact(columns).enumerate() {
+                                let at = (start + r) * dst_row_bytes;
+                                encode_row(row, &mut dst_chunk[at..at + dst_row_bytes]);
+                            }
+                        }
+                        return Ok(());
+                    }
                     let mut row_f32 = vec![0.0f32; columns];
                     for r in 0..chunk_rows {
                         let src_row = &src_chunk[r * src_row_bytes..(r + 1) * src_row_bytes];
@@ -635,6 +680,63 @@ mod tests {
                     "{name} col {i}: fast={a} ref={b}"
                 );
             }
+        }
+    }
+
+    /// Sources without a fast decoder decode their CPU-resident rows through
+    /// the host's native components, matching the registry's reference
+    /// `import_transforms::dequantize` on random blocks, and the shortlist
+    /// quantizes exactly those rows.
+    #[test]
+    fn native_resident_decoder_matches_reference_dequantize() {
+        // (element, block bytes, f16 scale offsets within a block)
+        let cases: &[(&str, usize, &[usize])] = &[("gguf_iq4_xs", 136, &[0]), ("gguf_q3_k", 110, &[108])];
+        let cols = 512usize;
+        for &(name, block_bytes, f16_offsets) in cases {
+            let source = Element::named(name).unwrap();
+            assert!(FastDecoder::of(source).is_none(), "{name} takes the packet path");
+            let blocks = cols / 256;
+            let mut bytes = random_bytes(blocks * block_bytes, 0x0bad_cafe);
+            let scale_bits = seismic::f16_bits(0.03125).to_le_bytes();
+            for b in 0..blocks {
+                for &off in f16_offsets {
+                    bytes[b * block_bytes + off..b * block_bytes + off + 2].copy_from_slice(&scale_bits);
+                }
+            }
+            // A whole `rows8` tile and a partial one.
+            let rows = 10usize;
+            let row = bytes.clone();
+            let bytes: Vec<u8> = (0..rows).flat_map(|_| row.iter().copied()).collect();
+            let shape = [rows as u64, cols as u64];
+            let ref_vals: Vec<f32> = crate::import_transforms::dequantize(source, &shape, &bytes)
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let element = crate::planning::resident_storage(
+                source,
+                ScaledActivations::Rounded,
+                DType::F32,
+                BackendName::Cpu.resident_layout(),
+            )
+            .unwrap();
+            let decoder = element
+                .host_row_decoder(cols)
+                .unwrap_or_else(|| panic!("{} has a native host decoder", element.name()));
+            let canonical = element.repack_host(source, &shape, &bytes).unwrap();
+            let mut native_vals = vec![0.0f32; rows * cols];
+            decoder.decode_rows(&canonical, rows, &mut native_vals);
+            for (i, (&a, &b)) in native_vals.iter().zip(&ref_vals).enumerate() {
+                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{name} value {i}: native={a} ref={b}");
+            }
+            // The shortlist quantizes exactly those rows, in order, across its
+            // blocks and workers.
+            let shortlist = quantize(source, &shape, &bytes).unwrap();
+            let mut expected = vec![0u8; shortlist.len()];
+            for (src, dst) in native_vals.chunks_exact(cols).zip(expected.chunks_exact_mut(shortlist.len() / rows)) {
+                quantize_row_q2_0(src, dst);
+            }
+            assert_eq!(shortlist, expected, "{name}: shortlist from the native decode");
         }
     }
 
