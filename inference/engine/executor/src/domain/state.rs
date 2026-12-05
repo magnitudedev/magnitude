@@ -951,6 +951,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// group's own mandatory `GroupClass` into evictable `CacheKind::GraphSlots`
     /// and livelock allocate -> close -> async-free -> retry).
     pub(super) fn yield_state(&mut self, unchained: &mut Unchained<'_>) -> Result<StateYield, DomainError> {
+        let target_next = self.shrink_next_steps(false);
+        let head_next = self.head_store.is_some().then(|| self.shrink_next_steps(true));
+        let has_shrink = unchained.bindings().store(false).has_shrinkable(&target_next)?
+            || head_next
+                .as_ref()
+                .map_or(Ok(false), |next| unchained.bindings().store(true).has_shrinkable(next))?;
+        let has_pool = self.state_pools().any(seismic::Pool::can_return_freed);
+        if !has_shrink && !has_pool {
+            return Ok(StateYield { released: 0, returned: 0 });
+        }
         let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
         self.queue.conclude(&mut self.requests, experts, self.family.expert_bank())?;
         let bindings = unchained.bindings();
@@ -1667,11 +1677,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
-    /// Release one store's slabs beyond the room its live requests'
-    /// reservations and next steps claim
-    /// (`magnitude_state::StoreBindings::shrink_by_pool`), moving no row or bank:
-    /// the bytes of the granules released in each state pool.
-    fn shrink_store(&mut self, bindings: &mut StateBindings, head: bool) -> Result<magnitude_state::ShrinkRelease, DomainError> {
+    fn shrink_next_steps(&self, head: bool) -> magnitude_state::NextSteps {
         // A live request's steps in flight (its next, and the one queued
         // behind it where the load pipelines or chains) each append a row
         // and take a successor bank, and every row its reservation holds is
@@ -1686,7 +1692,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 count += 1;
             }
         }
-        let next = magnitude_state::NextSteps { rows, banks: steps * count };
+        magnitude_state::NextSteps { rows, banks: steps * count }
+    }
+
+    /// Release one store's slabs beyond the room its live requests'
+    /// reservations and next steps claim
+    /// (`magnitude_state::StoreBindings::shrink_by_pool`), moving no row or bank:
+    /// the bytes of the granules released in each state pool.
+    fn shrink_store(&mut self, bindings: &mut StateBindings, head: bool) -> Result<magnitude_state::ShrinkRelease, DomainError> {
+        let next = self.shrink_next_steps(head);
         Ok(bindings.store(head).shrink_by_pool(&next)?)
     }
 

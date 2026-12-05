@@ -646,6 +646,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(Followed::Holds);
         };
+        // Clear any prior gap request before re-deriving; `grow_expert_bank`
+        // sets it again only if this flight boundary still needs a quiet gap
+        // to release `IdleClass` (`CacheKind::GraphSlots`).
+        self.wants_idle_class_gap = false;
         match self.next_bank_move(bank)? {
             None => Ok(Followed::Holds),
             Some((holding, BankMove::Shrink { to })) => self.shrink_expert_bank_to(bindings, holding, to, wake).map(Followed::Shrank),
@@ -698,34 +702,50 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(BankStep::Deferred);
         }
         let bank = self.family.expert_bank().expect("invariant violated: a growth of a load without a bank");
-        // If the ledger derived this device-tier `Experts` growth by pricing
+        // If the ledger derived this bank/host growth by pricing
         // `CacheKind::GraphSlots` below `CacheKind::Bank`, release `IdleClass`
         // and wait for its buffers to finish dropping on the release thread
-        // before calling `bank.grow` so Metal never holds both the idle graph
-        // slots and the newly allocated bank blocks simultaneously against
-        // `recommendedMaxWorkingSetSize`. Auxiliary `Table` holdings never
-        // evict warm `GraphSlots` (only `CacheKind::Bank` is valued against it).
-        if holding == BankHolding::Experts && bank.holding_storage(holding)? == crate::planning::BankTier::Bank {
+        // before calling `bank.grow` so device VRAM or pinned host RAM never
+        // holds both the idle graph slots and the newly allocated bank blocks
+        // simultaneously. Auxiliary `Table` holdings never evict warm
+        // `GraphSlots` (only `CacheKind::Bank` is valued against it).
+        let bank_tier = match (holding, bank.holding_storage(holding)?) {
+            (BankHolding::Experts, crate::planning::BankTier::Bank) => Some(crate::planning::BankTier::Bank),
+            (BankHolding::Host, crate::planning::BankTier::Host) => Some(crate::planning::BankTier::Host),
+            _ => None,
+        };
+        if let Some(tier) = bank_tier {
             // Wait for any in-flight async `IdleClass` slot/buffer release to
-            // finish before beginning a device-tier bank growth, even if
-            // current free headroom would cover a partial growth: otherwise
-            // `bank.grow` races the release worker, overlaps peak VRAM with
-            // retiring prompt-group buffers, and fragments growth into a
-            // smaller step that can strand slots below `block_bytes`.
+            // finish before beginning a bank/host growth, even if current free
+            // headroom would cover a partial growth: otherwise `bank.grow`
+            // races the release worker, overlaps peak memory with retiring
+            // prompt-group buffers, and fragments growth into a smaller step
+            // that can strand slots below `block_bytes`.
             if self.resources.releasing_slots() {
                 return Ok(BankStep::Deferred);
             }
-            let est = self.resources.ledgers().device().estimate();
+            let est = self.resources.ledgers().of(tier).estimate();
             let target_bytes = bank
                 .targets()?
                 .into_iter()
                 .find(|t| t.holding == holding)
                 .map_or(0, |t| (t.charge)(to).saturating_sub((t.charge)(t.at)));
-            if target_bytes > est.free().saturating_sub(est.guarantee()).saturating_add(est.cache_of(CacheKind::Spare)) {
-                if self.idle_class.bytes() > 0 && est.graph_slots_yield_to_bank() {
+            let free_headroom = match tier {
+                crate::planning::BankTier::Host => est.pinned_free(),
+                crate::planning::BankTier::Bank => est.free(),
+            }
+            .saturating_sub(est.guarantee())
+            .saturating_add(est.cache_of(CacheKind::Spare));
+            if target_bytes > free_headroom {
+                if est.cache_of(CacheKind::GraphSlots) > 0
+                    && self.idle_class.bytes() > 0
+                    && est.graph_slots_yield_to_bank()
+                {
                     let Some(quiet) = self.quiet() else {
+                        self.wants_idle_class_gap = true;
                         return Ok(BankStep::Deferred);
                     };
+                    self.wants_idle_class_gap = false;
                     let detach_began = std::time::Instant::now();
                     let retired = if self.idle_class.held_places().is_some() {
                         let changes = self.resources.ledgers().changes().clone();
@@ -981,6 +1001,66 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 (None, None)
             };
             device_ledger.set_bank_marginal_values(gs_marginal, prefix_marginal);
+            let host_ledger = self.resources.ledgers().host();
+            if host_ledger.store() != device_ledger.store() {
+                let host_gs_marginal = if let Some(plan) = self.expert_bank_plan() {
+                    if let Some(host_ceiling) = plan.host_ceiling().filter(|&c| c > 0) {
+                        let host_charge = |slots| {
+                            plan.host_charge(slots)
+                                .expect("invariant violated: a bank plan charges every host size within its ceiling")
+                        };
+                        let host_est = host_ledger.estimate();
+                        let base_room = host_est.pinned_bank_growth_room(0);
+                        let current_host = bank.host_slots();
+                        let free_base = crate::experts::derived::slots_within(
+                            base_room,
+                            (current_host, host_ceiling),
+                            &|s| Ok::<_, std::convert::Infallible>(host_charge(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        if free_base >= host_ceiling {
+                            Some(Value::NONE)
+                        } else if let Some(price) = self.decode_price()? {
+                            let releasable_gs = self.idle_class.bytes().min(host_est.cache_of(CacheKind::GraphSlots));
+                            let total_gs = self.idle_class.bytes();
+                            let value = if releasable_gs == 0 {
+                                Value::NONE
+                            } else {
+                                let with_victim_room = host_est.pinned_bank_growth_room(releasable_gs);
+                                let with_victim = crate::experts::derived::slots_within(
+                                    with_victim_room,
+                                    (current_host, host_ceiling),
+                                    &|s| Ok::<_, std::convert::Infallible>(host_charge(s)),
+                                )
+                                .unwrap_or_else(|never| match never {});
+                                if with_victim <= free_base {
+                                    Value::NONE
+                                } else if let Some(bytes) = std::num::NonZeroU64::new(total_gs) {
+                                    let base_held = plan.held_slots_runtime(bank.slots(), free_base);
+                                    let at_base = if free_base == current_host {
+                                        held_step_seconds.unwrap_or_else(|| price.step(&base_held).total_seconds)
+                                    } else {
+                                        price.step(&base_held).total_seconds
+                                    };
+                                    let victim_held = plan.held_slots_runtime(bank.slots(), with_victim);
+                                    let saved = (at_base - price.step(&victim_held).total_seconds).max(0.0);
+                                    Value::recompute(saved, bank_uses.max(1), bytes)
+                                } else {
+                                    Value::NONE
+                                }
+                            };
+                            Some(value)
+                        } else {
+                            Some(Value::NONE)
+                        }
+                    } else {
+                        Some(Value::NONE)
+                    }
+                } else {
+                    None
+                };
+                host_ledger.set_bank_marginal_values(host_gs_marginal, None);
+            }
         }
         self.value_idle_class();
         if let (Some((tokens, hits)), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
@@ -1082,6 +1162,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     self.conclude_chain()?;
                 }
                 let Some(quiet) = self.quiet() else {
+                    self.wants_idle_class_gap = true;
                     return Ok(Yielded::Nothing);
                 };
                 let changes = self.resources.ledgers().changes().clone();
@@ -1089,6 +1170,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             } else {
                 None
             };
+            self.wants_idle_class_gap = false;
             if retired.is_some() {
                 tracing::info!(
                     detach_micros = detach_began.elapsed().as_micros() as u64,
@@ -1252,6 +1334,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         } else {
             None
         };
+        self.wants_idle_class_gap = false;
         let cache = self.idle_class.release();
         self.resources.release_idle_slots_now(cache, retired);
         Ok(())

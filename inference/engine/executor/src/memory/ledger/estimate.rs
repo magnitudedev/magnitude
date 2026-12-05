@@ -400,6 +400,12 @@ impl Estimate {
         self.budget().saturating_sub(self.held().saturating_add(self.shed))
     }
 
+    /// Room a new pinned host holding may take: `pinned_budget` less everything
+    /// held and what cache shed to a shortage still releases.
+    pub fn pinned_free(&self) -> u64 {
+        self.pinned_budget().saturating_sub(self.held().saturating_add(self.shed))
+    }
+
     /// The one bound on an allocation (Seismic's, through an entry): the
     /// bytes the budget leaves beside what the process has allocated,
     /// releasing bytes included. A claim that took cache in process
@@ -868,6 +874,19 @@ impl Estimate {
             self.room_for_growth_with(rise, wired_rise, reclaimed_cache)
         };
         total.saturating_sub(held)
+    }
+
+    /// Additional admissible bytes available to pinned host-tier bank growth
+    /// above current bank/table/bank-spare holdings if `reclaimed_cache` bytes
+    /// of non-bank cache (`GraphSlots`) were evicted, matching
+    /// [`Self::pinned_grow_room`].
+    pub fn pinned_bank_growth_room(&self, reclaimed_cache: u64) -> u64 {
+        if !self.read.grows {
+            return 0;
+        }
+        let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let rise = self.read.rise.max(self.read.peak_rise);
+        self.room_in_with(self.pinned_budget(), rise, reclaimed_cache).saturating_sub(held)
     }
 
     /// Least physical release (whole multiples of `release_unit`, capped at

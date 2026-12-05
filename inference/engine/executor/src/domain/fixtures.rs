@@ -1204,7 +1204,7 @@ pub struct FakeBank {
     slots: Arc<seismic::SlabTensor>,
     resize: std::sync::Mutex<FakeResize>,
     pub(crate) decode: Option<magnitude_cost_model::LiveDecode>,
-    steps: std::sync::atomic::AtomicUsize,
+    pub(crate) steps: std::sync::atomic::AtomicUsize,
     /// A host tier's slots and the most it holds (none without a tier),
     /// each a byte of upload storage, and its growth's outcome until an
     /// advance reports it.

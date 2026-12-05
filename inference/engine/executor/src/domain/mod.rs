@@ -972,6 +972,10 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// class takes the slots again ([`Self::open_group`]). What claims took
     /// of it in process releases until then ([`state::IdleClass::taken`]).
     idle_class: state::IdleClass,
+    /// Set by [`Self::grow_expert_bank`] when `IdleClass` (`CacheKind::GraphSlots`)
+    /// should yield to a pending bank growth but a pipelined flight prevented
+    /// `self.quiet()`; cleared once `IdleClass` releases or becomes empty.
+    wants_idle_class_gap: bool,
 
     /// Identity of the next target flight.
     next_flight: u64,
@@ -3739,6 +3743,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             measurement_claim: None,
             group_class: None,
             idle_class: state::IdleClass::default(),
+            wants_idle_class_gap: false,
             answered: RefCell::default(),
             next_flight: 0,
             host_turn: None,

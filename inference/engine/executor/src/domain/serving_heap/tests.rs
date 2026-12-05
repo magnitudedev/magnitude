@@ -1400,6 +1400,96 @@ fn device_bank_growth_defers_while_async_slot_release_is_in_flight() {
     }
 }
 
+/// Host-tier `BankHolding::Host` growth must evict yielding `IdleClass`
+/// (`CacheKind::GraphSlots`) on the host ledger just like device-tier
+/// `BankHolding::Experts` does on the device ledger: setting
+/// `wants_idle_class_gap` when not quiet and releasing `IdleClass` when quiet.
+#[test]
+fn host_bank_growth_evicts_yielding_idle_graph_slots() {
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    let (mut domain, mut bindings) = banked(seismic::BackendName::Cuda, 4, 4);
+    let host_ledger = domain.resources.ledgers().host().clone();
+    let device_ledger = domain.resources.ledgers().device().clone();
+    if host_ledger.store() == device_ledger.store() {
+        return;
+    }
+
+    // Configure a host tier at 0 slots (ceiling = 3 GiB, 1 byte/slot in FakeBank)
+    // inside a 4 GiB host budget and hold 2 GiB of yielding `IdleClass`
+    // (`CacheKind::GraphSlots`) so growing Host 0 -> 3 GiB cannot fit without
+    // evicting `GraphSlots`.
+    let gib = 1u64 << 30;
+    super::super::fixtures::host_tier(&mut domain, 3 * gib);
+    let start = Instant::now();
+    // Give device ample room so Experts holds at 4/4, and give host 4 GiB total
+    // budget so growing Host 0 -> 3 GiB requires releasing the 2 GiB
+    // `GraphSlots` held in `IdleClass`.
+    read(&device_ledger, start + Duration::from_millis(100));
+    read(&device_ledger, start + Duration::from_millis(200));
+    let read_host = |at: Instant| {
+        let available = (4 * gib).saturating_sub(host_ledger.estimate().allocated());
+        host_ledger.read(host_ledger.sampled(at), Reading::device(4 * gib, available, NO_LAG));
+    };
+    read_host(start + Duration::from_millis(100));
+    read_host(start + Duration::from_millis(200));
+
+    let idle_bytes = 2 * gib;
+    let claim = host_ledger
+        .change(|keeping| host_ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+        .expect("claim host idle graph slots");
+    let entry = claim.entry();
+    host_ledger
+        .change(|_| entry.take(&entry.change(), idle_bytes, seismic::memory::Wiring::Pageable))
+        .expect("allocate host idle graph slots");
+    host_ledger.change(|_| domain.idle_class.idle(None, [claim]));
+    read_host(start + Duration::from_millis(300));
+    assert_eq!(host_ledger.estimate().cache_of(CacheKind::GraphSlots), idle_bytes);
+    assert!(host_ledger.estimate().graph_slots_yield_to_bank(), "unvalued GraphSlots yields to host Bank");
+
+    // 1. While the bank is NOT in a gap (`quiet() == None`), growing the host
+    //    tier defers and requests a quiet gap (`wants_idle_class_gap == true`).
+    super::super::fixtures::fake_bank_mut(&mut domain)
+        .steps
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let step = domain
+        .follow_cache_targets(
+            &mut bindings,
+            crate::CompletionWake::new(|| {}),
+            crate::CompletionWake::new(|| {}),
+        )
+        .unwrap();
+    assert_eq!(step, Followed::Grew(BankStep::Deferred));
+    assert!(
+        domain.wants_idle_class_gap,
+        "host-tier growth blocked on non-quiet bank must set wants_idle_class_gap"
+    );
+    assert_eq!(domain.idle_class.bytes(), idle_bytes, "IdleClass must remain intact while not quiet");
+
+    // 2. Once the bank is quiet (`steps == 0`), `follow_cache_targets` clears
+    //    `wants_idle_class_gap`, releases `IdleClass` (synchronously when no
+    //    recorded graph slots or retired group buffers exist), and immediately
+    //    begins growing `BankHolding::Host` into the freed host room.
+    host_ledger.change(|_| entry.freed(&entry.change(), idle_bytes, seismic::memory::Wiring::Pageable));
+    super::super::fixtures::fake_bank_mut(&mut domain)
+        .steps
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let step = domain
+        .follow_cache_targets(
+            &mut bindings,
+            crate::CompletionWake::new(|| {}),
+            crate::CompletionWake::new(|| {}),
+        )
+        .unwrap();
+    assert_eq!(
+        step,
+        Followed::Grew(BankStep::Begun(crate::planning::BankTier::Host)),
+        "host-tier bank growth begins immediately after synchronous IdleClass release"
+    );
+    assert!(!domain.wants_idle_class_gap, "wants_idle_class_gap must clear once IdleClass detaches");
+    assert_eq!(domain.idle_class.bytes(), 0, "IdleClass must be released");
+}
+
 /// WholeForm::Bank + MTP width selection with high acceptance (~95%):
 /// 1. With clean unobserved `fresh = [None; ...]` (no corrupt `0.0` prefix from
 ///    empty whole-bank route reads), `TwoRowPricing::regime()` extrapolates
