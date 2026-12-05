@@ -1,5 +1,35 @@
 # @magnitudedev/cli
 
+## 0.3.18
+
+### Patch Changes
+
+- [`f5d75aa`](https://github.com/magnitudedev/magnitude/commit/f5d75aa4f259f6e83859dfcc6cba96c7cdd4a19d) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Gate standing `ConvertForm::reference` measurement and `StreamedFigures.convert` on unified-memory executors so discrete GPUs (which place through their host tier and never execute `routed_land`'s device convert at runtime) neither run `routed_land` during standing assessment nor fail streamed MoE load preview on an unobtainable convert record ([#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`42d8db2`](https://github.com/magnitudedev/magnitude/commit/42d8db237decf505e74766261bc00b3bc8328b08) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix cold-start drafter reloads and UMA partial-lease deadlocks:
+
+  - Settle automatic drafter admission against measured standing records before locking the load target, and keep in-flight and ready instances stable across background `Auto` drafter transitions without triggering unnecessary replacement reloads.
+  - Bound partial host-record leases to `seeded_from` and scope extension membership to `lent_claimed` so released or seeding bulk-extension records cannot deadlock subsequent passes on unified-memory devices.
+
+- [#366](https://github.com/magnitudedev/magnitude/pull/366) [`92f86b1`](https://github.com/magnitudedev/magnitude/commit/92f86b1934f8a322e1ef95cf53d94860b85d2559) Thanks [@RishabhChangwani](https://github.com/RishabhChangwani)! - Give the DSpark draft block graph's `dense_output` an empty inject with one row per block row, so RNN DSpark drafters no longer fail the first draft with "parameter `product` axis 0 does not satisfy the call schema".
+
+- [#366](https://github.com/magnitudedev/magnitude/pull/366) [`07dac3c`](https://github.com/magnitudedev/magnitude/commit/07dac3c1ef2c40a88833f6b05e1265ab1234f68b) Thanks [@RishabhChangwani](https://github.com/RishabhChangwani)! - Prepare each DSpark draft kernel once per draft instead of again for every new inject/block graph, removing multi-second draft stalls on the first draft steps and as the context grows.
+
+- [`7db23d3`](https://github.com/magnitudedev/magnitude/commit/7db23d3ed71d6afe8af3308df6fa482047f1c371) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a Metal shader compilation failure in `per_layer_gate_stage` (`no member named 'form' in 'projection::operands<0>'`) that prevented Gemma 4 E2B/E4B models with non-NVFP4/MXFP8 weights (such as `q4g32s@rows32`) from loading on Apple Silicon Macs ([#367](https://github.com/magnitudedev/magnitude/issues/367)).
+
+- [`650c041`](https://github.com/magnitudedev/magnitude/commit/650c0416d67d8a0305e0dbd2af41a344a00e0159) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve tight-VRAM and older-GPU support across CUDA and Vulkan:
+
+  - Phase-accurate `Vision` XOR `Head` auxiliary residency and runtime `vision_idle` release so multimodal models with `mmproj` and `DFlash 2` fit together in 6 GB VRAM.
+  - Speed-aware drafter admission with `ModelAssessor::adopt` re-evaluation, plus CLI/ACN/OpenAPI single-source-of-truth wiring for `DrafterWithheldReason` and Explore storage sizing.
+  - `settle_bank` PCIe/chunk_div pricing and capacity-neutral conveyor widening on discrete GPUs to fix plain prefill regressions.
+  - Vulkan VRAM overcharge fixes (`recorded_graph_upload_bytes`, `VULKAN_BLOCK_SLACK`, driver-aware `VkDriverId` costs), `hard_least_object` allocator floor separation, Pascal SPIR-V workgroup reconvergence in `reduce_group_exclusive_add`, and Linux `KReclaimable` host-RAM accounting.
+
+- [`448476f`](https://github.com/magnitudedev/magnitude/commit/448476f4dddcc48afe96cae9c91ea91b64071367) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate early returns in Vulkan `attention_span`, separate static `ATTENTION_FRESH` guards across Vulkan attention shaders, and prune unreachable functions and dead instructions on `AMD_PROPRIETARY` Vulkan (`SEAL_VERSION` 13) so history-only (`F=0`) attention pipelines (such as Gemma 4 12B) do not ship dead fresh-row barriers or synthetic `MergeReturn` switches into `amdvlk64.dll` LLPC ([#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`01cbe55`](https://github.com/magnitudedev/magnitude/commit/01cbe55c2c469c333e8b0be81e6e3f68ee995fc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a deterministic Vulkan warm-up and decode deadlock on fused streamed MoE models (such as Qwen4-35B-A3B) when CPU sites are admitted and host RAM backs all routed experts (`POLICY_RESOLVED == 1 && POLICY_WHOLE == 0`):
+  - Add conditional `TimelineNode::Publish` (`publish_under`) to `seismic` with exact planned host-heap accounting so `Publish` nodes evaluate explicit launch conditions instead of inheriting an omitted `routed_land` launch.
+  - Emit mutually exclusive early (`WhileClear(POLICY_WHOLE) && WhileSet(POLICY_RESOLVED)` right after `routed_route_streamed`) and post-land (`WhileClear(POLICY_WHOLE) && WhileClear(POLICY_RESOLVED)`) site publications on Vulkan fused streamed MoE layers, unblocking `ParkKind::Site` and improving CPU/GPU overlap.
+
 ## 0.3.17
 
 ### Patch Changes
