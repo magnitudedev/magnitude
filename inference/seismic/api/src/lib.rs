@@ -3621,6 +3621,25 @@ impl NativeGraphMetadata {
         self.inner.timeline(node)
     }
 
+    /// A conditional publication node after every node enqueued so far
+    /// (`NativeGraph::publish_under`).
+    pub fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<timeline::Parks>, NativeGraphMetadataError> {
+        let conditions: Vec<_> = conditions
+            .iter()
+            .map(|&(port, index, encoded)| seismic_runtime::native::graph::NodeCondition {
+                port: port.inner,
+                index,
+                encoded,
+            })
+            .collect();
+        self.inner
+            .publish_under(&conditions)
+            .map_err(NativeGraphMetadataError::Workflow)
+    }
+
     /// A span mark after every node enqueued so far, its ordinal returned
     /// (`NativeGraph::span_mark`).
     pub fn span_mark(&mut self) -> usize {
@@ -4331,6 +4350,24 @@ impl NativeGraph {
     /// `set_park` or `set_answered`).
     pub fn timeline<N: timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role> {
         self.inner.timeline(node)
+    }
+
+    /// A publication node (`timeline::Publish`) after every node enqueued so
+    /// far, gated on the conjunction of `conditions` rather than the
+    /// immediately preceding node's encoding.
+    pub fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<timeline::Parks>, WorkflowError> {
+        let conditions: Vec<_> = conditions
+            .iter()
+            .map(|&(port, index, encoded)| seismic_runtime::native::graph::NodeCondition {
+                port: port.inner,
+                index,
+                encoded,
+            })
+            .collect();
+        self.inner.publish_under(&conditions)
     }
 
     /// A span mark after every node enqueued so far, its ordinal returned: a

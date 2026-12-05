@@ -145,6 +145,13 @@ pub(crate) trait GraphDraft: Sized {
     /// A timeline node after every node enqueued so far: a host gate or a
     /// signal to the host (`seismic::Timeline`).
     fn timeline<N: seismic::timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role>;
+    /// A publication node (`seismic::timeline::Publish`) after every node
+    /// enqueued so far, gated on the conjunction of `conditions` rather than
+    /// the immediately preceding node's encoding.
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError>;
     /// A span mark after every node enqueued so far, its ordinal returned:
     /// where a sampled run stamps the device's time (`seismic::NativeSpans`),
     /// dividing no graph. Marked alike on a graph and its metadata, so every
@@ -274,6 +281,12 @@ impl GraphDraft for NativeGraph {
     fn timeline<N: seismic::timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role> {
         self.timeline(node)
     }
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        self.publish_under(conditions).map_err(invalid)
+    }
     fn span_mark(&mut self) -> usize {
         self.span_mark()
     }
@@ -374,6 +387,12 @@ impl GraphDraft for NativeGraphMetadata {
     }
     fn timeline<N: seismic::timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role> {
         self.timeline(node)
+    }
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        Ok(self.publish_under(conditions)?)
     }
     fn span_mark(&mut self) -> usize {
         self.span_mark()

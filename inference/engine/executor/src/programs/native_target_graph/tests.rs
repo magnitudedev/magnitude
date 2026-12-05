@@ -2482,4 +2482,133 @@ mod sinkhorn_graph_tests {
             "certified, prepared, and bound BlockAttnRes scratch must price the exact same multi-span control region"
         );
     }
+
+    /// A Vulkan fused streamed MoE block (`qwen4exp`) with CPU sites admitted
+    /// (`LayerSite::Served`, `HostTier::Linked`) places two conditional
+    /// `TimelineNode::Publish` nodes per layer (early right after
+    /// `routed_route_streamed` under `!POLICY_WHOLE && POLICY_RESOLVED`, and
+    /// post-land right after `routed_land` under `!POLICY_WHOLE && !POLICY_RESOLVED`)
+    /// so `POLICY_RESOLVED == 1 && POLICY_WHOLE == 0` always publishes the CPU
+    /// site request; `NativeGraphLayout` and `SizingOutline` agree on exact
+    /// plan and topology host heaps.
+    #[test]
+    fn vulkan_fused_streamed_moe_sited_block_places_mutually_exclusive_early_and_post_land_publishes() {
+        use super::super::{GraphPark, GraphTimeline};
+        use crate::planning::{HostTier, fixtures};
+        use crate::programs::graph::sizing::SizingOutline;
+
+        let definition = fixtures::qwen4exp_fixture_definition_of(1, 64);
+        let manifest = fixtures::streamed_experts_manifest(&definition);
+        let backend = BackendName::Vulkan;
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let selection = ComponentSelection { head: false, vision: false };
+        let layout = resident_layout(ExecutionPath::Native, backend);
+        let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits)
+            .expect("derive fused MoE load");
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(HostTier::Linked),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .expect("Vulkan linked bank substrate");
+        let load = resident
+            .with_expert_bank_at_floor(&definition, substrate)
+            .expect("partial bank");
+        assert!(
+            load.expert_bank().expect("bank").sited(0),
+            "layer 0 must have CPU site admitted"
+        );
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity)
+            .expect("state plan");
+        let plan = load.program_plan(&definition, codec).expect("program plan");
+
+        let meta_certified = certify_target_family::<NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .expect("NativeGraphLayout certification succeeds");
+        let sizing_certified = certify_target_family::<SizingOutline>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .expect("SizingOutline certification succeeds");
+
+        let whole_key = meta_certified.blocks[0]
+            .keys()
+            .copied()
+            .find(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole))
+            .expect("decode Whole stage must be certified");
+        let meta_layout = &meta_certified.blocks[0][&whole_key].layout;
+        let sizing_outline = &sizing_certified.blocks[0][&whole_key].layout;
+        assert_eq!(
+            sizing_outline.plan_heap(),
+            meta_layout.plan_heap(),
+            "SizingOutline and NativeGraphLayout must agree on plan_heap with conditional publishes"
+        );
+        assert_eq!(
+            sizing_outline.topology_heap(),
+            meta_layout.topology_heap(),
+            "SizingOutline and NativeGraphLayout must agree on topology_heap with conditional publishes"
+        );
+        // Whole decode of a sited Vulkan fused MoE layer has 6 timeline nodes:
+        // 2 landing-import timelines (`Wait` + `Signal`) plus 4 park/publish
+        // timelines (early Publish `!WHOLE && RESOLVED`, Land Park, post-land
+        // Publish `!WHOLE && !RESOLVED`, and Site Park).
+        assert_eq!(
+            sizing_outline.timeline_count(),
+            6,
+            "sited Vulkan fused decode block must have 6 timeline nodes (2 landing-import + 4 park/publish)"
+        );
+
+        let inputs = BlockGraphInputs::of_class(
+            &load,
+            &definition.decoder,
+            &state,
+            0,
+            ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+            1,
+            BlockCarries::default(),
+            meta_certified.outline.served(0),
+        );
+        let (draft, parks) = super::super::block::checked_block_graph_audit_ports_and_parks(
+            backend,
+            plan.target().blocks()[0],
+            None,
+            inputs,
+        )
+        .expect("Vulkan fused sited decode port audit succeeds");
+        assert_eq!(draft.entry_count("routed_route_streamed"), 1);
+        assert_eq!(draft.entry_count("routed_land"), 1);
+        assert_eq!(draft.entry_count("routed_output_sited"), 1);
+        let scope = load.expert_bank().expect("bank").layers()[0].scope;
+        assert_eq!(
+            parks,
+            vec![
+                GraphTimeline::Publish(scope),
+                GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Land }),
+                GraphTimeline::Publish(scope),
+                GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Site }),
+            ],
+            "sited Vulkan fused decode must emit early Publish, Land Park, post-land Publish, and Site Park in order"
+        );
+    }
 }
