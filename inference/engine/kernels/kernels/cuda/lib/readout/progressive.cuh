@@ -122,6 +122,38 @@ template <bool SIGN> __device__ __forceinline__ void decode(u32 even, u32 odd, u
     codes.value[8 * q + 7] = byte<3>(odd, bias);
 }
 
+// Quarter q's 8 exact signed codes c = u - 128 into `out[8]`.
+__device__ __forceinline__ void exact_quarter(const Group &group, u32 q, float (&out)[8]) {
+    const u32 h = q == 0u ? group.high.x : (q == 1u ? group.high.y : (q == 2u ? group.high.z : group.high.w));
+    const u32 low = (quarter(group.bit3, q) << PROGRESSIVE_LOW_PLANES) | (quarter(group.rest0, q) << (PROGRESSIVE_LOW_PLANES - 1u)) |
+                    (quarter(group.rest1, q) << 1) | quarter(group.rest2, q);
+    const u32 even = ((h & 0x0f0f0f0fu) << PROGRESSIVE_HALF_BITS) | (low & 0x0f0f0f0fu);
+    const u32 odd = ((h & 0xf0f0f0f0u) >> (4u - PROGRESSIVE_HALF_BITS)) | ((low >> 4) & 0x0f0f0f0fu);
+    out[0] = byte<0>(even, SIGNED);
+    out[1] = byte<0>(odd, SIGNED);
+    out[2] = byte<1>(even, SIGNED);
+    out[3] = byte<1>(odd, SIGNED);
+    out[4] = byte<2>(even, SIGNED);
+    out[5] = byte<2>(odd, SIGNED);
+    out[6] = byte<3>(even, SIGNED);
+    out[7] = byte<3>(odd, SIGNED);
+}
+
+// Quarter q's 8 top nibbles H (0..15) into `out[8]`.
+__device__ __forceinline__ void top_quarter(const uint4 &words, u32 q, float (&out)[8]) {
+    const u32 w = q == 0u ? words.x : (q == 1u ? words.y : (q == 2u ? words.z : words.w));
+    const u32 even = w & 0x0f0f0f0fu;
+    const u32 odd = (w >> 4) & 0x0f0f0f0fu;
+    out[0] = byte<0>(even, UNSIGNED);
+    out[1] = byte<0>(odd, UNSIGNED);
+    out[2] = byte<1>(even, UNSIGNED);
+    out[3] = byte<1>(odd, UNSIGNED);
+    out[4] = byte<2>(even, UNSIGNED);
+    out[5] = byte<2>(odd, UNSIGNED);
+    out[6] = byte<3>(even, UNSIGNED);
+    out[7] = byte<3>(odd, UNSIGNED);
+}
+
 // The group's exact signed codes c = u - 128.
 __device__ __forceinline__ Codes exact_codes(const Group &group) {
     const u32 high[4] = {group.high.x, group.high.y, group.high.z, group.high.w};
@@ -303,6 +335,12 @@ struct Exact {
     __device__ __forceinline__ void stage(u32, u32, u32, u32, u32) const {}
     __device__ __forceinline__ Group load(u32 v, u32 g) const { return planes.group(v, g); }
     __device__ __forceinline__ Codes decode(const Group &group) const { return exact_codes(group); }
+    __device__ __forceinline__ void decode_quarter(const Group &group, u32 q, float (&out)[8]) const {
+        exact_quarter(group, q, out);
+    }
+    __device__ __forceinline__ float finish_dot(float acc, const Group &group, float dot, u32, u32) const {
+        return __fadd_rn(acc, __fmul_rn(group.scale, dot));
+    }
     __device__ __forceinline__ float add(float acc, const Group &group, const Codes &codes, const X &x, u32,
                                          u32) const {
         return __fadd_rn(acc, exact(group.scale, codes, x));
@@ -328,6 +366,14 @@ struct Top {
     }
     __device__ __forceinline__ Group load(u32 v, u32 g) const { return Group{planes.high(v, g), planes.scale(v, g)}; }
     __device__ __forceinline__ Codes decode(const Group &group) const { return top_codes(group.high); }
+    __device__ __forceinline__ void decode_quarter(const Group &group, u32 q, float (&out)[8]) const {
+        top_quarter(group.high, q, out);
+    }
+    __device__ __forceinline__ float finish_dot(float acc, const Group &group, float dot, u32 m, u32 lane) const {
+        const float view = seismic_fma_rn(float(PROGRESSIVE_COARSE_SCALE), dot,
+                                          __fmul_rn(PROGRESSIVE_COARSE_BIAS, sums[m * 32 + lane]));
+        return seismic_fma_rn(group.scale, view, acc);
+    }
     __device__ __forceinline__ float add(float acc, const Group &group, const Codes &codes, const X &x, u32 m,
                                          u32 lane) const {
         const float view = seismic_fma_rn(float(PROGRESSIVE_COARSE_SCALE), codes_dot(codes, x),

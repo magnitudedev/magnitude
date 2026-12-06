@@ -3123,12 +3123,14 @@ impl NativeHeadProgram {
                         (Some(index), true) => {
                             active.write_input(&index.block_visible, &blocks.visible).map_err(device)?;
                             active.write_input(&index.complete, &i32_bytes(blocks.seen.iter().copied())).map_err(device)?;
-                            active
-                                .write_input(
-                                    &index.units,
-                                    &i32_bytes(blocks.seen.iter().flat_map(|&complete| [0, complete])),
-                                )
-                                .map_err(device)?;
+                            if let Some(units) = &index.units {
+                                active
+                                    .write_input(
+                                        units,
+                                        &i32_bytes(blocks.seen.iter().flat_map(|&complete| [0, complete])),
+                                    )
+                                    .map_err(device)?;
+                            }
                         }
                         (None, false) => {}
                         _ => return Err(invalid("a head graph's scoring differs from its launch's")),

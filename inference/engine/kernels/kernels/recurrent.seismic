@@ -7,7 +7,7 @@
 # or CUDA_CHUNK_PIECE rows (CUDA, before its stop row). Vulkan has
 # no WY piece: its chunk advances every row sequentially, staging its inputs
 # in spans of rows.
-const SEQUENTIAL_ROWS = 7
+const SEQUENTIAL_ROWS = 8
 const METAL_CHUNK_PIECE = 16
 const CUDA_CHUNK_PIECE = 16
 const VULKAN_CHUNK_PIECE = 16

@@ -1798,3 +1798,185 @@ fn vulkan_ordered_gemm_admitted_on_16kib_matrix_target() {
     assert_eq!(param_value(&wide, "SUB_M"), 64);
     assert_eq!(param_value(&wide, "SUB_N"), 32);
 }
+
+#[test]
+fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
+    let bf16 = seismic::Element::bf16();
+    let cuda_100k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 170),
+            ("shared_bytes_per_group", 101376),
+            ("max_group_threads", 1024),
+        ],
+    };
+    let cuda_48k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 24),
+            ("shared_bytes_per_group", 49152),
+            ("max_group_threads", 1024),
+        ],
+    };
+    let k8v4_statics = &[
+        ("KV", 2),
+        ("G", 8),
+        ("P", 32),
+        ("S", 192),
+        ("I", 256),
+        ("U", 0),
+        ("F", 1),
+        ("NQ", 1),
+        ("N", 1),
+        ("NV", 0),
+        ("KC", 64),
+        ("KP", 16),
+        ("VC", 32),
+        ("VP", 16),
+        ("SK", 0),
+        ("RA", 0),
+        ("RT", 0),
+        ("RO", 0),
+        ("VK", 0),
+    ];
+
+    // CUDA k8v4 (G=8, W=256): high-SMEM GPUs use WARPS=2, COLUMNS=4, QREG=0,
+    // PARTS=96 (no 255-reg spill); 48 KiB GPUs still fall back to WARPS=1.
+    let cuda_k8v4 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_100k),
+        &[("A", bf16)],
+        k8v4_statics,
+    )
+    .expect("CUDA 100 KiB attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&cuda_k8v4, "MATRIX"), 1);
+    assert_eq!(param_value(&cuda_k8v4, "WARPS"), 2);
+    assert_eq!(param_value(&cuda_k8v4, "COLUMNS"), 4);
+    assert_eq!(param_value(&cuda_k8v4, "QREG"), 0);
+    assert_eq!(param_value(&cuda_k8v4, "PARTS"), 96);
+
+    let floor_k8v4 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_48k),
+        &[("A", bf16)],
+        k8v4_statics,
+    )
+    .expect("CUDA 48 KiB attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&floor_k8v4, "MATRIX"), 1);
+    assert_eq!(param_value(&floor_k8v4, "WARPS"), 1);
+    assert_eq!(param_value(&floor_k8v4, "COLUMNS"), 4);
+    assert_eq!(param_value(&floor_k8v4, "QREG"), 0);
+
+    // CUDA dense attention_decode (W=128 DFlash2): uses MATRIX=0 vector form
+    // with 4x-narrower PARTS rather than register-spilling MATRIX=1 defaults;
+    // W=256 dense uses MATRIX=1 with WARPS=2, COLUMNS=4, QREG=0.
+    let dflash_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_100k),
+        &[("A", bf16)],
+        &[
+            ("KV", 2),
+            ("G", 8),
+            ("P", 64),
+            ("S", 0),
+            ("I", 128),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 1),
+            ("N", 1),
+            ("NV", 0),
+            ("SK", 0),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", 0),
+            ("VK", 0),
+            ("KR", 0),
+            ("AB", 0),
+            ("KS", 0),
+        ],
+    )
+    .expect("CUDA W=128 attention_decode defaults resolve");
+    assert_eq!(param_value(&dflash_dense, "MATRIX"), 0);
+    assert_eq!(param_value(&dflash_dense, "WARPS"), 4);
+    assert_eq!(param_value(&dflash_dense, "PARTS"), 24);
+
+    let wide_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_100k),
+        &[("A", bf16)],
+        &[
+            ("KV", 2),
+            ("G", 8),
+            ("P", 32),
+            ("S", 192),
+            ("I", 256),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 1),
+            ("N", 1),
+            ("NV", 0),
+            ("SK", 0),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", 0),
+            ("VK", 0),
+            ("KR", 0),
+            ("AB", 0),
+            ("KS", 0),
+        ],
+    )
+    .expect("CUDA W=256 attention_decode defaults resolve");
+    assert_eq!(param_value(&wide_dense, "MATRIX"), 1);
+    assert_eq!(param_value(&wide_dense, "WARPS"), 2);
+    assert_eq!(param_value(&wide_dense, "COLUMNS"), 4);
+    assert_eq!(param_value(&wide_dense, "QREG"), 0);
+    assert_eq!(param_value(&wide_dense, "PARTS"), 96);
+
+    // Metal k8v4 (G=8, W=256): defaults TOKENS=2 with MATRIX=1 so M>=2 verify
+    // skips `partial_multi` and packs 2 rows per TG; wide G=16 keeps TOKENS=1.
+    let metal_20u = OverrideDevice {
+        backend: BackendName::Metal,
+        overrides: &[("units", 20), ("shared_bytes_per_group", 32768), ("max_group_threads", 1024)],
+    };
+    let metal_k8v4 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Metal,
+        Some(&metal_20u),
+        &[("A", bf16)],
+        k8v4_statics,
+    )
+    .expect("Metal G=8 W=256 attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&metal_k8v4, "MATRIX"), 1);
+    assert_eq!(param_value(&metal_k8v4, "TOKENS"), 2);
+    assert_eq!(param_value(&metal_k8v4, "HEAD_BAND"), 0);
+
+    let metal_k8v4_g16 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Metal,
+        Some(&metal_20u),
+        &[("A", bf16)],
+        &[
+            ("KV", 4),
+            ("G", 16),
+            ("P", 64),
+            ("S", 0),
+            ("I", 0),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 0),
+            ("N", 0),
+            ("NV", 0),
+            ("KC", 32),
+            ("KP", 8),
+            ("VC", 16),
+            ("VP", 8),
+            ("SK", 0),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", 0),
+            ("VK", 0),
+        ],
+    )
+    .expect("Metal G=16 W=128 attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&metal_k8v4_g16, "MATRIX"), 1);
+    assert_eq!(param_value(&metal_k8v4_g16, "TOKENS"), 1);
+    assert_eq!(param_value(&metal_k8v4_g16, "HEAD_BAND"), 0);
+}

@@ -938,8 +938,8 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
             keys: &mut index_keys,
             spans: &spans_view,
             complete: &complete_view,
-            picks: selection::Picks::Rows,
         },
+        selection::Picks::Rows,
         constants,
     )?;
     // A producing indexer's candidate pool, from its scores over the

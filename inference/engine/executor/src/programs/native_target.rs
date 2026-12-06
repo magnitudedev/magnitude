@@ -4133,10 +4133,15 @@ impl NativeTargetProgram {
                     let read = |read| LaunchControl::Visible { read };
                     let index_tables = tables.index.iter().flat_map(|index| {
                         [
-                            (&index.block_visible, read(block_read)),
-                            (&index.complete, LaunchControl::Complete { read: block_read }),
-                            (&index.units, LaunchControl::Units { read: block_read }),
+                            Some((&index.block_visible, read(block_read))),
+                            Some((&index.complete, LaunchControl::Complete { read: block_read })),
+                            index
+                                .units
+                                .as_ref()
+                                .map(|units| (units, LaunchControl::Units { read: block_read })),
                         ]
+                        .into_iter()
+                        .flatten()
                     });
                     for (port, control) in [
                         (&tables.window_visible, read(window_read)),

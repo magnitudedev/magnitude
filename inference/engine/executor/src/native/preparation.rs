@@ -62,7 +62,7 @@ use magnitude_kernels::{
     draft_convolve_input,
     draft_convolve_residual, draft_gated_rows, draft_select_chain, draft_top_k, feature_copy,
     feature_rows, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
-    ngram_inject, ngram_rows, pool_rows, rows_topk, unit_reads,
+    ngram_inject, ngram_rows, pool_rows, rows_topk, select_unit_segments, unit_reads,
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
     select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, tap_rows,
@@ -2105,6 +2105,15 @@ impl<'a> Preparation<'a> {
         )?;
         let reads = fixed!(self.spec, unit_reads, format!("{selection:?}"));
         let rows = fixed!(self.spec, candidate_rows, format!("{selection:?}"));
+        let unit_segments = if <select_unit_segments::Entry as seismic::EntryContract>::contract_node_shape(
+            self.spec.backend(),
+        )
+        .is_ok()
+        {
+            fixed!(self.spec, select_unit_segments, format!("{selection:?}"))
+        } else {
+            None
+        };
         Ok(match (project, pool, indexer, reads, rows, prefill) {
             (Some(project), Some(pool), Some(indexer), Some(reads), Some(rows), Some(prefill)) => {
                 Some(SelectionKernels {
@@ -2112,6 +2121,7 @@ impl<'a> Preparation<'a> {
                     indexer,
                     reads,
                     rows,
+                    unit_segments,
                     prefill,
                 })
             }

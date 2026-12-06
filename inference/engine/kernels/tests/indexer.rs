@@ -28,7 +28,9 @@ mod rounding_model;
 mod versions_common;
 
 use common::bound::{self, Float, Library, assert_within, gamma};
-use magnitude_kernels::{candidate_rows, indexer_score, pool_rows, rows_topk, unit_reads};
+use magnitude_kernels::{
+    candidate_rows, indexer_score, pool_rows, rows_topk, select_unit_segments, unit_reads,
+};
 use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
 use versions_common::*;
 
@@ -974,4 +976,194 @@ fn glm_rows_select_through_the_portable_chain() {
     // rows selecting 4 of 10 units.
     check(&first_robust(|seed| Case::of(Form::Glm, Element::bf16(), 4, 2, 41, 4, 16, true, seed), 3), "glm small decode");
     check(&first_robust(|seed| Case::of(Form::Glm, Element::bf16(), 4, 8, 37, 4, 16, false, seed), 11), "glm small prefill");
+}
+
+#[test]
+fn select_unit_segments_matches_three_stage_chain_and_portable() {
+    use indexer_common::{Input, interpret};
+    let Some(device) = seismic_native_tests::devices(&[BackendName::Cuda]).into_iter().next() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let fused = kernel!(&device, select_unit_segments::native_entry(), &[]);
+    let topk = kernel!(&device, rows_topk::native_entry(), &[]);
+    let reads = kernel!(&device, unit_reads::native_entry(), &[]);
+    let rows_kernel = kernel!(&device, candidate_rows::native_entry(), &[]);
+
+    let run_case = |label: &str,
+                    m: usize,
+                    n: usize,
+                    r: usize,
+                    k: usize,
+                    bu: usize,
+                    scores_vec: &[f32],
+                    complete_vec: &[i32],
+                    spans_vec: &[i32],
+                    check_portable: bool| {
+        let scores_bytes: Vec<u8> = scores_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let complete_bytes: Vec<u8> = complete_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let spans_bytes: Vec<u8> = spans_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let scores_t = Tensor::from_host(&charges, Element::f32(), &[m as u64, n as u64], &scores_bytes).unwrap();
+        let complete_t = Tensor::from_host(&charges, Element::i32(), &[m as u64], &complete_bytes).unwrap();
+        let spans_t = Tensor::from_host(&charges, Element::i32(), &[m as u64, r as u64, 2], &spans_bytes).unwrap();
+        let form_fused = Tensor::from_host(&charges, Element::i32(), &[0, k as u64, bu as u64], &[]).unwrap();
+
+        let fused_i32 = words(
+            &fused
+                .call(
+                    &charges,
+                    select_unit_segments::Args {
+                        scores: &scores_t,
+                        complete: &complete_t,
+                        spans: &spans_t,
+                        form: &form_fused,
+                    },
+                )
+                .unwrap()
+                .value,
+        );
+
+        // Reference 1: 3-stage CUDA chain (rows_topk -> unit_reads -> candidate_rows).
+        let unit_spans_bytes: Vec<u8> = complete_vec
+            .iter()
+            .flat_map(|&c| [0i32, c])
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let unit_spans_t = Tensor::from_host(&charges, Element::i32(), &[m as u64, 1, 2], &unit_spans_bytes).unwrap();
+        let top_slots = Tensor::from_host(&charges, Element::i32(), &[0, k as u64], &[]).unwrap();
+        let picks = topk
+            .call(
+                &charges,
+                rows_topk::Args {
+                    scores: &scores_t,
+                    complete: &complete_t,
+                    spans: &unit_spans_t,
+                    top_slots: &top_slots,
+                },
+            )
+            .unwrap()
+            .value;
+        let bitmap_words = Tensor::from_host(&charges, Element::u32(), &[0, 0], &[]).unwrap();
+        let units = reads
+            .call(
+                &charges,
+                unit_reads::Args {
+                    picks: &picks,
+                    complete: &complete_t,
+                    bitmap_words: &bitmap_words,
+                },
+            )
+            .unwrap()
+            .r1;
+        let form_cand = Tensor::from_host(&charges, Element::i32(), &[0, bu as u64, 0], &[]).unwrap();
+        let chain_i32 = words(
+            &rows_kernel
+                .call(
+                    &charges,
+                    candidate_rows::Args {
+                        blocks: &units,
+                        spans: &spans_t,
+                        form: &form_cand,
+                    },
+                )
+                .unwrap()
+                .value,
+        );
+        assert_eq!(fused_i32, chain_i32, "{label}: fused CUDA != 3-stage CUDA chain");
+
+        if check_portable {
+            let (table, _) = interpret(
+                "select_unit_segments",
+                false,
+                vec![
+                    Input::F32(vec![m, n], scores_vec.to_vec()),
+                    Input::I32(vec![m], complete_vec.to_vec()),
+                    Input::I32(vec![m, r, 2], spans_vec.to_vec()),
+                    Input::I32(vec![0, k, bu], Vec::new()),
+                ],
+            );
+            let portable_i32: Vec<i32> = table[0].iter().map(|&v| v as i32).collect();
+            assert_eq!(fused_i32, portable_i32, "{label}: fused CUDA != portable");
+        }
+    };
+
+    // 1. Small mixed edge cases vs BOTH portable and 3-stage CUDA chain:
+    //    row 0: selecting with ties + -0.0/0.0 + multi-span cut
+    //    row 1: dense (complete <= K)
+    //    row 2: complete == 0 (tail unit 0 only)
+    //    row 3: complete < 0 (empty)
+    //    row 4: empty spans
+    let m = 5;
+    let n = 16;
+    let r = 3;
+    let mut scores = vec![0.0f32; m * n];
+    for i in 0..n {
+        scores[i] = match i % 4 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => 1.5,
+            _ => -2.0 + (i as f32) * 0.1,
+        };
+    }
+    for row in 1..m {
+        for i in 0..n {
+            scores[row * n + i] = ((row * 17 + i * 13) % 19) as f32 - 9.0;
+        }
+    }
+    let complete = vec![12, 3, 0, -1, 6];
+    let spans = vec![
+        // row 0: 50 tokens across 3 non-contiguous spans
+        0, 17, 100, 120, 200, 213,
+        // row 1: 15 tokens across 2 spans + empty
+        10, 20, 40, 45, 0, 0,
+        // row 2: 3 tokens in 1 span
+        5, 8, 0, 0, 0, 0,
+        // row 3: 10 tokens
+        0, 10, 0, 0, 0, 0,
+        // row 4: all empty
+        0, 0, 0, 0, 0, 0,
+    ];
+    run_case("small-mixed-K4", m, n, r, 4, 4, &scores, &complete, &spans, true);
+    run_case("small-K0-tail-only", m, n, r, 0, 4, &scores, &complete, &spans, true);
+
+    // 2. Qwen4 4k verify shape (single-chunk scored <= 2048): M=8, N=1248, R=16, K=512, BU=4, complete=958..960
+    let (m, n, r, k, bu) = (8, 1248, 16, 512, 4);
+    let mut q_scores = vec![0.0f32; m * n];
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    for v in &mut q_scores {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *v = (((rng >> 40) as i32) % 200 - 100) as f32 * 0.25;
+    }
+    let q_complete: Vec<i32> = (0..m).map(|row| (3834 + row) as i32 / bu as i32).collect();
+    let mut q_spans = vec![0i32; m * r * 2];
+    for row in 0..m {
+        for s in 0..14 {
+            q_spans[(row * r + s) * 2] = (s * 256) as i32;
+            q_spans[(row * r + s) * 2 + 1] = ((s + 1) * 256) as i32;
+        }
+        q_spans[(row * r + 14) * 2] = 3584;
+        q_spans[(row * r + 14) * 2 + 1] = 3834;
+        if row > 0 {
+            q_spans[(row * r + 15) * 2] = 3834;
+            q_spans[(row * r + 15) * 2 + 1] = (3834 + row) as i32;
+        }
+    }
+    run_case("qwen4-4k-verify", m, n, r, k, bu, &q_scores, &q_complete, &q_spans, false);
+
+    // 3. Multi-chunk shape (scored > 2048): M=4, N=3000, R=16, K=256, BU=4, complete=2600
+    let (m, n, r, k, bu) = (4, 3000, 16, 256, 4);
+    let mut mc_scores = vec![0.0f32; m * n];
+    for v in &mut mc_scores {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *v = (((rng >> 40) as i32) % 500 - 250) as f32 * 0.125;
+    }
+    let mc_complete = vec![2600, 2601, 200, 2599];
+    let mut mc_spans = vec![0i32; m * r * 2];
+    for row in 0..m {
+        for s in 0..16 {
+            mc_spans[(row * r + s) * 2] = (s * 700) as i32;
+            mc_spans[(row * r + s) * 2 + 1] = (s * 700 + 651) as i32;
+        }
+    }
+    run_case("multi-chunk-2600", m, n, r, k, bu, &mc_scores, &mc_complete, &mc_spans, false);
 }

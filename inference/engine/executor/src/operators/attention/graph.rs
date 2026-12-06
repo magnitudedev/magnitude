@@ -46,7 +46,7 @@ use magnitude_family_contracts::{Rotary, WeightKind, WeightScope};
 use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
     attention_output, attention_prefill, attention_prefill_k8v4, attention_project, candidate_rows,
-    pool_rows, project_rows, unit_reads, widen_rows,
+    pool_rows, project_rows, select_unit_segments, unit_reads, widen_rows,
 };
 use magnitude_state::{CodecSpec, HistoryEncoding, HistoryValue};
 use seismic::{
@@ -100,6 +100,7 @@ pub(crate) struct SelectionGraphEntries<'a, G: GraphDraft + 'a> {
     pub indexer: IndexerEntries<'a, G>,
     pub reads: G::Binding<'a, unit_reads::Entry>,
     pub rows: G::Binding<'a, candidate_rows::Entry>,
+    pub unit_segments: Option<G::Binding<'a, select_unit_segments::Entry>>,
     pub prefill: SelectedPrefillEntries<'a, G>,
 }
 
@@ -248,6 +249,7 @@ impl<'a> From<&'a AttentionKernels> for AttentionGraphEntries<'a, NativeGraph> {
                     indexer: (&selection.indexer).into(),
                     reads: &selection.reads,
                     rows: &selection.rows,
+                    unit_segments: selection.unit_segments.as_ref(),
                     prefill: match &selection.prefill {
                         SelectedPrefillKernel::Dense(kernel) => {
                             SelectedPrefillEntries::Dense(kernel)
@@ -418,12 +420,20 @@ struct CheckedSelectionEntries {
     project: Option<[(&'static str, Element); 10]>,
     pool: [(&'static str, Element); 2],
     indexer: CheckedIndexerEntries,
+    unit_segments: bool,
 }
 
 impl CheckedSelectionEntries {
-    fn new(binding: AttentionBinding, selection: crate::SelectionBinding) -> Self {
+    fn new(
+        binding: AttentionBinding,
+        selection: crate::SelectionBinding,
+        backend: seismic::BackendName,
+    ) -> Self {
         let activation = binding.activation;
         let fused = binding.fuses_selection_projections();
+        let unit_segments =
+            <select_unit_segments::Entry as seismic::EntryContract>::contract_node_shape(backend)
+                .is_ok();
         Self {
             project: (!fused).then(|| {
                 super::pooled::tokens_project(
@@ -439,6 +449,7 @@ impl CheckedSelectionEntries {
                 IndexerElements::of(binding, selection.indexer, fused && !binding.key_value_only),
                 activation,
             ),
+            unit_segments,
         }
     }
 
@@ -455,6 +466,7 @@ impl CheckedSelectionEntries {
             indexer: self.indexer.entries(),
             reads: G::bind(&[]),
             rows: G::bind(&[]),
+            unit_segments: self.unit_segments.then(|| G::bind(&[])),
             prefill,
         }
     }
@@ -531,7 +543,7 @@ impl CheckedAttentionEntries {
             }),
             selection: binding
                 .selection
-                .map(|selection| CheckedSelectionEntries::new(binding, selection)),
+                .map(|selection| CheckedSelectionEntries::new(binding, selection, backend)),
             project: [
                 ("NW", binding.norm),
                 ("QW", binding.query_segment()),
@@ -846,11 +858,10 @@ pub(crate) struct SelectionInputs<'n, 'v, 'a, G: GraphDraft + 'a> {
 }
 
 /// What a selected read's attention reads: a prefill row's WorkList bitmap
-/// `[rows, B]` and, for the decode entry, a decode row's segments
-/// `[rows, top + 1 + R, 2]`.
-struct Selected {
-    bitmap: WorkflowTensor,
-    segments: Option<WorkflowTensor>,
+/// `[rows, B]`, or a decode row's segments `[rows, top + 1 + R, 2]`.
+enum Selected {
+    Prefill { bitmap: WorkflowTensor },
+    Decode { segments: WorkflowTensor },
 }
 
 /// A selected read over the class's rows (`SelectedRead`): its keys
@@ -1068,6 +1079,7 @@ fn select<'a, G: GraphDraft + 'a>(
         rotary_pairs: pairs.clone(),
     };
     let top = &source.top;
+    let fused_unit_segments = segments.then_some(entries.unit_segments).flatten();
     let list_dimensions = [
         ("M", rows.clone()),
         ("N", source.scores.clone()),
@@ -1087,14 +1099,16 @@ fn select<'a, G: GraphDraft + 'a>(
             ),
         )?,
         complete: graph.control_for(topology.controls, entries.indexer.topk, "complete", &list_dimensions)?,
-        units: graph.control_for(topology.controls, entries.indexer.topk, "spans", &list_dimensions)?,
+        units: fused_unit_segments
+            .is_none()
+            .then(|| graph.control_for(topology.controls, entries.indexer.topk, "spans", &list_dimensions))
+            .transpose()?,
     };
     let spans = index
         .block_visible
         .tensor()
         .reshape(&[rows.clone(), source.spans.clone(), Dim::from(2)]);
     let complete = index.complete.tensor().reshape(&[rows.clone()]);
-    let units = index.units.tensor().reshape(&[rows.clone(), Dim::from(1), Dim::from(2)]);
     let coordinates = controls.coordinates.tensor().reshape(&[rows.clone(), Dim::from(4)]);
     let query_norm = indexer_weights
         .query_norm
@@ -1115,61 +1129,97 @@ fn select<'a, G: GraphDraft + 'a>(
             },
         )
     });
-    let indexed = selection::indexer(
-        graph,
-        &class,
-        entries.indexer,
-        IndexerInputs {
-            query_input: ProjectionInput {
-                rows: query_input.rows,
-                width: query_input.width.clone(),
-                form: query_input.form,
-            },
-            query: Projection {
-                weight: &indexer_weights.query.weight,
-                operands: &indexer_weights.query.operands,
-                norm: query_norm_input,
-                epsilon: query_epsilon,
-            },
-            preprojected_query: selection.preprojected_query.clone(),
-            query_norm: query_norm.as_ref(),
-            head_weights,
-            write: None,
-            coordinates: &coordinates,
-            rotary,
-            rotary_adjacent: form.rotary_adjacent,
-            rotary_trailing: form.rotary_trailing,
-            keys: &mut planes.block_keys,
-            spans: &spans,
-            complete: &complete,
-            picks: selection::Picks::Units(&units),
+    let indexer_inputs = IndexerInputs {
+        query_input: ProjectionInput {
+            rows: query_input.rows,
+            width: query_input.width.clone(),
+            form: query_input.form,
         },
-        constants,
-    )?;
-    // Its reads: the bitmap and the units, then a decode row's segments.
-    let words = &read.words;
-    let bitmap_words = GraphConstant::u32_zeros(graph, 0, words.clone())?;
-    let reads = graph.enqueue(
-        entries.reads,
-        &[("M", rows.clone()), ("K", top.clone()), ("B", words.clone())],
-        unit_reads::WorkflowArgs {
-            picks: (&indexed.picks).into(),
-            complete: (&complete).into(),
-            bitmap_words: bitmap_words.port().tensor().into(),
+        query: Projection {
+            weight: &indexer_weights.query.weight,
+            operands: &indexer_weights.query.operands,
+            norm: query_norm_input,
+            epsilon: query_epsilon,
         },
-    )?;
-    constants.push(bitmap_words);
-    let segments = match segments {
-        false => None,
-        true => {
-            let visible = &controls
-                .read
-                .as_ref()
-                .ok_or("attention read controls are absent")?
-                .visible;
-            let picked = top.clone() + 1;
-            Some(
-                graph
+        preprojected_query: selection.preprojected_query.clone(),
+        query_norm: query_norm.as_ref(),
+        head_weights,
+        write: None,
+        coordinates: &coordinates,
+        rotary,
+        rotary_adjacent: form.rotary_adjacent,
+        rotary_trailing: form.rotary_trailing,
+        keys: &mut planes.block_keys,
+        spans: &spans,
+        complete: &complete,
+    };
+    let selected = if let Some(unit_segments) = fused_unit_segments {
+        let scores = selection::score(graph, &class, entries.indexer, indexer_inputs, constants)?;
+        let visible = &controls
+            .read
+            .as_ref()
+            .ok_or("attention read controls are absent")?
+            .visible;
+        let segments = graph
+            .enqueue(
+                unit_segments,
+                &[
+                    ("M", rows.clone()),
+                    ("N", source.scores.clone()),
+                    ("R", numbers.segments.clone()),
+                    ("K", top.clone()),
+                    ("BU", read.block.clone()),
+                ],
+                select_unit_segments::WorkflowArgs {
+                    scores: (&scores).into(),
+                    complete: (&complete).into(),
+                    spans: (&visible
+                        .tensor()
+                        .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]))
+                        .into(),
+                    form: (&table.reshape(&[Dim::from(0), top.clone(), read.block.clone()])).into(),
+                },
+            )?
+            .value;
+        Selected::Decode { segments }
+    } else {
+        let units = index
+            .units
+            .as_ref()
+            .ok_or("unfused selected read is missing unit list control")?
+            .tensor()
+            .reshape(&[rows.clone(), Dim::from(1), Dim::from(2)]);
+        let indexed = selection::indexer(
+            graph,
+            &class,
+            entries.indexer,
+            indexer_inputs,
+            selection::Picks::Units(&units),
+            constants,
+        )?;
+        // Its reads: the bitmap and the units, then a decode row's segments.
+        let words = &read.words;
+        let bitmap_words = GraphConstant::u32_zeros(graph, 0, words.clone())?;
+        let reads = graph.enqueue(
+            entries.reads,
+            &[("M", rows.clone()), ("K", top.clone()), ("B", words.clone())],
+            unit_reads::WorkflowArgs {
+                picks: (&indexed.picks).into(),
+                complete: (&complete).into(),
+                bitmap_words: bitmap_words.port().tensor().into(),
+            },
+        )?;
+        constants.push(bitmap_words);
+        match segments {
+            false => Selected::Prefill { bitmap: reads.r0 },
+            true => {
+                let visible = &controls
+                    .read
+                    .as_ref()
+                    .ok_or("attention read controls are absent")?
+                    .visible;
+                let picked = top.clone() + 1;
+                let segments = graph
                     .enqueue(
                         entries.rows,
                         &[
@@ -1188,8 +1238,9 @@ fn select<'a, G: GraphDraft + 'a>(
                             form: (&table.reshape(&[Dim::from(0), read.block.clone(), Dim::from(0)])).into(),
                         },
                     )?
-                    .value,
-            )
+                    .value;
+                Selected::Decode { segments }
+            }
         }
     };
     let tables = IndexerControlPorts {
@@ -1199,7 +1250,7 @@ fn select<'a, G: GraphDraft + 'a>(
         index: Some(index),
     };
     Ok((
-        Some(Selected { bitmap: reads.r0, segments }),
+        Some(selected),
         IndexerHistoryPorts { planes, tables },
     ))
 }
@@ -1252,7 +1303,7 @@ pub(crate) struct IndexerControlPorts {
 pub(crate) struct IndexControlPorts {
     pub block_visible: NativePort,
     pub complete: NativePort,
-    pub units: NativePort,
+    pub units: Option<NativePort>,
 }
 
 /// Per-run read tables of an attending (non-`inject_only`) attention graph:
@@ -2540,7 +2591,7 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
     // A selected decode row reads its units' segments of its visible spans
     // (its launch's earlier rows among them, `cached_causal_domain`) and its
     // own row fresh, as a dense decode row does.
-    if let Some(Selected { segments: Some(read_segments), .. }) = &selected {
+    if let Some(Selected::Decode { segments: read_segments }) = &selected {
         let top = &selection
             .as_ref()
             .ok_or("selected segments without a selection")?
@@ -2699,7 +2750,8 @@ fn prefill_selection<G: GraphDraft>(
     constants: &mut Vec<GraphConstant>,
 ) -> Result<WorkflowTensor, GraphError> {
     match selected {
-        Some(selected) => Ok(selected.bitmap.clone()),
+        Some(Selected::Prefill { bitmap }) => Ok(bitmap.clone()),
+        Some(Selected::Decode { .. }) => Err("prefill selection requires a prefill bitmap".into()),
         None => no_selection(graph, rows, row_class, constants),
     }
 }

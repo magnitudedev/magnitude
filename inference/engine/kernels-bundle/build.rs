@@ -68,6 +68,11 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         &[BackendName::Cuda, BackendName::Vulkan],
         "unified device-classified 3-tier decode staging and host/device gate publication",
     ),
+    (
+        "select_unit_segments",
+        &[BackendName::Cuda],
+        "single-launch fused decode unit top-k, tail append, and visible-span segment emission for pooled-key attention",
+    ),
 ];
 
 /// Expert streaming's entries (routed.seismic's streaming section), on the
