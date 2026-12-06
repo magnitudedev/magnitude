@@ -35,7 +35,10 @@ kernel void routed_scatter(
     device const float *w_row = weights + ulong(m) * SEISMIC_WEIGHTS_STRIDE_0;
     float4 selected_even = float4(0.0f), selected_odd = float4(0.0f);
     for (uint k = 0; k < k_dim; ++k) {
-        const uint position = uint(inv_row[ulong(k) * SEISMIC_INVERSE_STRIDE_1]);
+        const int pos = inv_row[ulong(k) * SEISMIC_INVERSE_STRIDE_1];
+        if (pos < 0)
+            continue;
+        const uint position = uint(pos);
         const float weight = w_row[ulong(k) * SEISMIC_WEIGHTS_STRIDE_1];
         const uint bucket = position / t_dim;
         const uint slot = position - bucket * t_dim;

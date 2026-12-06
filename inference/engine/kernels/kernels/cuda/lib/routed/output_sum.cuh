@@ -19,7 +19,8 @@
         float selected = 0.0f;                                                                             \
         for (projection::u64 k = 0; k < join_k; ++k)                                                       \
             selected = __fmaf_rn(join_scores[(row) * SEISMIC_SCORES_STRIDE_0 + k * SEISMIC_SCORES_STRIDE_1], \
-                                 activation::Act::load(__ldcg((row_published) + k * join_h + (n))), selected); \
+                                 routed::load_published<activation::Act>((row_published) + k * join_h + (n)), \
+                                 selected);                                                                \
         ROUTED_SITE_ADD(row, n, selected)                                                                  \
         projection::routed_join<SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0)>(                                    \
             SEISMIC_RESULT_0_OUT.offset((row) * SEISMIC_RESULT_0_STRIDE_0),                                \
@@ -27,7 +28,7 @@
                 (row) * SEISMIC_RESIDUAL_STRIDE_0,                                                         \
             reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)) + (row) * SEISMIC_INJECT_STRIDE_0, \
             join_h, (n), selected,                                                                         \
-            activation::Act::load(__ldcg((row_published) + join_k * join_h + (n))) *                                             \
+            routed::load_published<activation::Act>((row_published) + join_k * join_h + (n)) *             \
                 reinterpret_cast<const float *>(                                                           \
                     SEISMIC_PTR(SEISMIC_BUFFER_COEFFICIENT))[(row) * SEISMIC_COEFFICIENT_STRIDE_0]);       \
     } while (0)
@@ -57,21 +58,8 @@
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;                                                      \
         for (projection::u64 k = 0; k < join_k; ++k) {                                                         \
             const float score = join_scores[k * SEISMIC_SCORES_STRIDE_1];                                      \
-            const activation::Act::storage *slot_ptr = join_pub + k * join_h + join_n;                         \
             float vals[4];                                                                                     \
-            if constexpr (activation::Act::bytes == 4) {                                                       \
-                const float4 raw = __ldcg(reinterpret_cast<const float4 *>(slot_ptr));                         \
-                vals[0] = raw.x;                                                                               \
-                vals[1] = raw.y;                                                                               \
-                vals[2] = raw.z;                                                                               \
-                vals[3] = raw.w;                                                                               \
-            } else {                                                                                           \
-                const uint2 raw = __ldcg(reinterpret_cast<const uint2 *>(slot_ptr));                           \
-                vals[0] = activation::Act::load(static_cast<activation::Act::storage>(raw.x & 0xffffu));       \
-                vals[1] = activation::Act::load(static_cast<activation::Act::storage>(raw.x >> 16));           \
-                vals[2] = activation::Act::load(static_cast<activation::Act::storage>(raw.y & 0xffffu));       \
-                vals[3] = activation::Act::load(static_cast<activation::Act::storage>(raw.y >> 16));           \
-            }                                                                                                  \
+            routed::load_published4<activation::Act>(join_pub + k * join_h + join_n, vals);                    \
             s0 = __fmaf_rn(score, vals[0], s0);                                                                \
             s1 = __fmaf_rn(score, vals[1], s1);                                                                \
             s2 = __fmaf_rn(score, vals[2], s2);                                                                \
@@ -86,21 +74,8 @@
                 SEISMIC_PTR(SEISMIC_BUFFER_COEFFICIENT))[join_row * SEISMIC_COEFFICIENT_STRIDE_0];             \
         float sh0, sh1, sh2, sh3;                                                                              \
         {                                                                                                      \
-            const activation::Act::storage *shared_ptr = join_pub + join_k * join_h + join_n;                  \
             float svals[4];                                                                                    \
-            if constexpr (activation::Act::bytes == 4) {                                                       \
-                const float4 raw = __ldcg(reinterpret_cast<const float4 *>(shared_ptr));                       \
-                svals[0] = raw.x;                                                                              \
-                svals[1] = raw.y;                                                                              \
-                svals[2] = raw.z;                                                                              \
-                svals[3] = raw.w;                                                                              \
-            } else {                                                                                           \
-                const uint2 raw = __ldcg(reinterpret_cast<const uint2 *>(shared_ptr));                         \
-                svals[0] = activation::Act::load(static_cast<activation::Act::storage>(raw.x & 0xffffu));      \
-                svals[1] = activation::Act::load(static_cast<activation::Act::storage>(raw.x >> 16));          \
-                svals[2] = activation::Act::load(static_cast<activation::Act::storage>(raw.y & 0xffffu));      \
-                svals[3] = activation::Act::load(static_cast<activation::Act::storage>(raw.y >> 16));          \
-            }                                                                                                  \
+            routed::load_published4<activation::Act>(join_pub + join_k * join_h + join_n, svals);              \
             sh0 = svals[0] * join_coeff;                                                                       \
             sh1 = svals[1] * join_coeff;                                                                       \
             sh2 = svals[2] * join_coeff;                                                                       \

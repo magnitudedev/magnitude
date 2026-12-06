@@ -111,7 +111,10 @@ void routed_combine() {
     vec4 selected_even = vec4(0.0), selected_odd = vec4(0.0);
     // A 32-bit counter: see `streaming/contract.hpp`.
     for (uint k = 0u; k < uint(SEISMIC_DIM_K); ++k) {
-        const uint position = uint(element_i32_at(inverse_row + uint64_t(k) * inverse_step));
+        const int pos = element_i32_at(inverse_row + uint64_t(k) * inverse_step);
+        if (pos < 0)
+            continue;
+        const uint position = uint(pos);
         const float score = element_f32_at(scores_row + uint64_t(k) * scores_step);
         // Positions are 32-bit: the expert-ordered rows' count.
         uint tile_at, lane_at;

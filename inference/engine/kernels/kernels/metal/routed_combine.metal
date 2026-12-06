@@ -350,7 +350,10 @@ kernel void routed_combine(COMBINE_ARGUMENTS,
     device const S *expert_base = reinterpret_cast<device const S *>(expert_output);
     float4 selected_even = float4(0.0f), selected_odd = float4(0.0f);
     for (uint k = 0; k < SEISMIC_DIM_K; ++k) {
-        const uint position = uint(inv_row[k * SEISMIC_INVERSE_STRIDE_1]);
+        const int pos = inv_row[k * SEISMIC_INVERSE_STRIDE_1];
+        if (pos < 0)
+            continue;
+        const uint position = uint(pos);
         const float score = score_row[k * SEISMIC_SCORES_STRIDE_1];
         uint bucket, slot;
         tile_div.divmod(position, bucket, slot);

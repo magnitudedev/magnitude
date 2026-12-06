@@ -48,15 +48,22 @@ extern "C" __global__ void routed_scatter(SEISMIC_KERNEL_PARAMS) {
     const float *w_row =
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHTS)) + static_cast<u64>(m) * SEISMIC_WEIGHTS_STRIDE_0;
 
+    constexpr u64 INVALID_ROW = ~u64(0);
     const u32 k_cached = k_dim < CACHED_K ? k_dim : CACHED_K;
     for (u32 k = threadIdx.x; k < k_cached; k += blockDim.x) {
-        const u32 position = static_cast<u32>(inv_row[static_cast<u64>(k) * SEISMIC_INVERSE_STRIDE_1]);
-        const u32 bucket =
-            ((t_dim & (t_dim - 1u)) == 0u) ? (position >> (__ffs(t_dim) - 1)) : (position / t_dim);
-        const u32 slot = position - bucket * t_dim;
-        s_row_base[k] = static_cast<u64>(bucket) * SEISMIC_EXPERT_OUTPUT_STRIDE_0
-                        + static_cast<u64>(slot) * SEISMIC_EXPERT_OUTPUT_STRIDE_1;
-        s_w[k] = w_row[static_cast<u64>(k) * SEISMIC_WEIGHTS_STRIDE_1];
+        const int pos = inv_row[static_cast<u64>(k) * SEISMIC_INVERSE_STRIDE_1];
+        if (pos < 0) {
+            s_row_base[k] = INVALID_ROW;
+            s_w[k] = 0.0f;
+        } else {
+            const u32 position = static_cast<u32>(pos);
+            const u32 bucket =
+                ((t_dim & (t_dim - 1u)) == 0u) ? (position >> (__ffs(t_dim) - 1)) : (position / t_dim);
+            const u32 slot = position - bucket * t_dim;
+            s_row_base[k] = static_cast<u64>(bucket) * SEISMIC_EXPERT_OUTPUT_STRIDE_0
+                            + static_cast<u64>(slot) * SEISMIC_EXPERT_OUTPUT_STRIDE_1;
+            s_w[k] = w_row[static_cast<u64>(k) * SEISMIC_WEIGHTS_STRIDE_1];
+        }
     }
     __syncthreads();
 
@@ -79,7 +86,9 @@ extern "C" __global__ void routed_scatter(SEISMIC_KERNEL_PARAMS) {
                            ((reinterpret_cast<u64>(base_row + n) & 15u) == 0u);
 
     float selected[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (k_dim == 8u && fast_expert && fast_base) {
+    if (k_dim == 8u && fast_expert && fast_base &&
+        (((s_row_base[0] | s_row_base[1] | s_row_base[2] | s_row_base[3] |
+           s_row_base[4] | s_row_base[5] | s_row_base[6] | s_row_base[7]) >> 63u) == 0u)) {
         // Double-buffered non-allocating L1 streaming loads (`4 + 4` expert rows,
         // then `base`) to minimize live registers while preserving exact k=0..7 order.
         uint4 raw0[4], raw1[4];
@@ -121,9 +130,14 @@ extern "C" __global__ void routed_scatter(SEISMIC_KERNEL_PARAMS) {
         float w;
         if (k < CACHED_K) {
             row_base = s_row_base[k];
+            if (row_base == INVALID_ROW)
+                continue;
             w = s_w[k];
         } else {
-            const u32 position = static_cast<u32>(inv_row[static_cast<u64>(k) * SEISMIC_INVERSE_STRIDE_1]);
+            const int pos = inv_row[static_cast<u64>(k) * SEISMIC_INVERSE_STRIDE_1];
+            if (pos < 0)
+                continue;
+            const u32 position = static_cast<u32>(pos);
             const u32 bucket = pow2_t ? (position >> pow2_shift) : (position / t_dim);
             const u32 slot = position - bucket * t_dim;
             w = w_row[static_cast<u64>(k) * SEISMIC_WEIGHTS_STRIDE_1];

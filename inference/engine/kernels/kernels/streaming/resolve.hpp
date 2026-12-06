@@ -77,6 +77,12 @@ STREAMING_FN int streaming_request_choice(int expert, bool absent) {
     return absent ? expert : -1 - expert;
 }
 
+// Whether `expert` belongs to this rank's static EP ownership interval
+// `[own_start, own_end)` (always true when `own_masked == 0`).
+STREAMING_FN bool streaming_owned_expert(int expert, int own_masked, int own_start, int own_end) {
+    return own_masked == 0 || (expert >= own_start && expert < own_end);
+}
+
 // Step q's slot of a table of a slot for each step in flight (`table`, its
 // slots `table0` words apart): its row q mod `flight`.
 STREAMING_FN STREAMING_SYSTEM_WORDS streaming_slot_of(STREAMING_SYSTEM_WORDS table, u64 table0, u64 q, u32 flight) {
@@ -185,24 +191,48 @@ STREAMING_FN u32 streaming_standing(u32 c, u32 choices, int front_rows, STREAMIN
 #define STREAMING_WEIGHT_WORD(weights, index) streaming_device_load(STREAMING_AT(weights, index))
 #endif
 
-STREAMING_FN void streaming_publish_front(u32 choices, int front_rows, STREAMING_DEVICE_READ step, u64 step0,
-    STREAMING_SYSTEM_WORDS ring, u64 ring0, STREAMING_WEIGHTS_READ weights, u64 weights0, u64 weights1,
-    STREAMING_GROUP_PARAM, u32 tid, u32 threads) {
+STREAMING_FN void streaming_publish_front(u32 choices, int front_rows, int own_masked, int own_start, int own_end,
+    STREAMING_DEVICE_READ step, u64 step0, STREAMING_SYSTEM_WORDS ring, u64 ring0, STREAMING_WEIGHTS_READ weights,
+    u64 weights0, u64 weights1, STREAMING_GROUP_PARAM, u32 tid, u32 threads) {
     const u32 K = u32(SEISMIC_DIM_K);
     const u32 rows = choices / K;
-    if (tid == 0)
+    if (tid == 0) {
         streaming_ring_open(ring, ring0);
+        if (own_masked != 0) {
+            u32 total = 0;
+            for (u32 rank = 0; rank < K; ++rank) {
+                const u32 choice = K - 1 - rank;
+                for (u32 row = 0; row < rows; ++row) {
+                    if (!streaming_front_row(front_rows, row))
+                        continue;
+                    const int expert = STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(row * K + choice));
+                    if (!streaming_owned_expert(expert, own_masked, own_start, own_end))
+                        continue;
+                    STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(choices, total)) = int(rank);
+                    STREAMING_GROUP(STREAMING_RESOLVE_SITE(choices, total)) = int(row);
+                    ++total;
+                }
+            }
+            STREAMING_GROUP(0) = int(total);
+        }
+    }
     streaming_barrier();
     u32 front_count = 0;
-    for (u32 r = 0; r < rows; ++r)
-        if (streaming_front_row(front_rows, r))
-            ++front_count;
-    const u32 total = front_count * K;
-    if (front_count > 0) {
-        for (u32 idx = tid; idx < total; idx += threads) {
-            const u32 rank = idx / front_count;
+    u32 total;
+    if (own_masked == 0) {
+        for (u32 r = 0; r < rows; ++r)
+            if (streaming_front_row(front_rows, r))
+                ++front_count;
+        total = front_count * K;
+    } else {
+        total = u32(STREAMING_GROUP(0));
+    }
+    for (u32 idx = tid; idx < total; idx += threads) {
+        u32 rank = 0;
+        u32 row = 0;
+        if (own_masked == 0) {
+            rank = idx / front_count;
             const u32 target = idx % front_count;
-            u32 row = 0;
             u32 seen = 0;
             for (u32 r = 0; r < rows; ++r) {
                 if (streaming_front_row(front_rows, r)) {
@@ -213,10 +243,13 @@ STREAMING_FN void streaming_publish_front(u32 choices, int front_rows, STREAMING
                     ++seen;
                 }
             }
-            const u32 choice = K - 1 - rank;
-            streaming_ring_entry(ring, ring0, int(idx), STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(row * K + choice)),
-                int(rank), int(row), STREAMING_WEIGHT_WORD(weights, u64(row) * weights0 + u64(choice) * weights1));
+        } else {
+            rank = u32(STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(choices, idx)));
+            row = u32(STREAMING_GROUP(STREAMING_RESOLVE_SITE(choices, idx)));
         }
+        const u32 choice = K - 1 - rank;
+        streaming_ring_entry(ring, ring0, int(idx), STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(row * K + choice)),
+            int(rank), int(row), STREAMING_WEIGHT_WORD(weights, u64(row) * weights0 + u64(choice) * weights1));
     }
     streaming_publish_barrier();
     if (tid == 0)
@@ -356,6 +389,9 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
     const int home = STREAMING_GROUP(STREAMING_RESOLVE_POLICY(active_choices, SEISMIC_CONST_POLICY_HOME));
     const bool is_whole = whole || STREAMING_GROUP(STREAMING_RESOLVE_POLICY(active_choices, SEISMIC_CONST_POLICY_WHOLE)) != 0;
     const bool priced = STREAMING_GROUP(STREAMING_RESOLVE_POLICY(active_choices, SEISMIC_CONST_POLICY_PRICED)) != 0;
+    const int own_masked = STREAMING_GROUP(STREAMING_RESOLVE_POLICY(active_choices, SEISMIC_CONST_POLICY_OWN_MASKED));
+    const int own_start = STREAMING_GROUP(STREAMING_RESOLVE_POLICY(active_choices, SEISMIC_CONST_POLICY_OWN_START));
+    const int own_end = STREAMING_GROUP(STREAMING_RESOLVE_POLICY(active_choices, SEISMIC_CONST_POLICY_OWN_END));
     if (!whole)
         streaming_barrier();
     const u64 q = streaming_step(step, step0);
@@ -365,12 +401,15 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
             const u64 at = u64(c / K) * sources1 + u64(c % K) * sources2;
             if (c < active_choices) {
                 const int expert = STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(c));
-                const bool computes = front_rows == 0 || streaming_computes(c, active_choices, home + expert, front_rows, streaming_group);
+                const bool owned = streaming_owned_expert(expert, own_masked, own_start, own_end);
+                const bool computes = owned
+                    && (front_rows == 0 || streaming_computes(c, active_choices, home + expert, front_rows, streaming_group));
                 streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_RECORD * sources0 + at),
                     computes ? home + expert : -1);
                 streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_SITE * sources0 + at), -1);
                 streaming_store(STREAMING_AT(record, SEISMIC_CONST_ROUTING_EXPERT(c) * routing1), expert);
-                streaming_store(STREAMING_AT(record, SEISMIC_CONST_ROUTING_SOURCE(width, c) * routing1), home + expert);
+                streaming_store(STREAMING_AT(record, SEISMIC_CONST_ROUTING_SOURCE(width, c) * routing1),
+                    owned ? home + expert : -1);
             } else {
                 streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_RECORD * sources0 + at), -1);
                 streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_SITE * sources0 + at), -1);
@@ -399,6 +438,11 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
         if (first != c)
             continue;
         const int expert = STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(c));
+        if (!streaming_owned_expert(expert, own_masked, own_start, own_end)) {
+            STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) = -1;
+            STREAMING_GROUP(STREAMING_RESOLVE_SITE(active_choices, c)) = 0;
+            continue;
+        }
         STREAMING_SYSTEM_READ map_row = STREAMING_AT(map, u64(home + expert) * map0);
         const u64 until = streaming_load_u64(STREAMING_AT(map_row, SEISMIC_CONST_MAP_UNTIL * map1));
         const u32 staged = u32(streaming_load(STREAMING_AT(map_row, SEISMIC_CONST_MAP_STAGE * map1)));
@@ -443,15 +487,16 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
     const bool assigns = tiered != 0 && sited != 0 && priced;
     for (u32 c = tid; c < active_choices; c += threads) {
         const int expert = STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(c));
+        const bool owned = streaming_owned_expert(expert, own_masked, own_start, own_end);
         const u32 first = u32(STREAMING_GROUP(STREAMING_RESOLVE_ROWS(active_choices, c)));
-        const int source = STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, first));
-        if (source == -1 && (front_rows == 0 || streaming_computes(c, active_choices, source, front_rows, streaming_group)))
+        const int source = owned ? STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, first)) : -1;
+        if (owned && source == -1 && (front_rows == 0 || streaming_computes(c, active_choices, source, front_rows, streaming_group)))
             STREAMING_GROUP(0) = 1;
-        if (first != c)
+        if (first != c || !owned)
             STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) = source;
         STREAMING_GROUP(STREAMING_RESOLVE_SITE(active_choices, c)) = -1;
         if (assigns) {
-            const bool stands = front_rows == 0 ? (first == c) : streaming_stands(c, front_rows, streaming_group);
+            const bool stands = owned && (front_rows == 0 ? (first == c) : streaming_stands(c, front_rows, streaming_group));
             int rows = 0;
             if (stands) {
                 for (u32 other = c; other < active_choices; ++other)
@@ -481,8 +526,11 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
     for (u32 c = tid; c < choices; c += threads) {
         const u64 at = u64(c / K) * sources1 + u64(c % K) * sources2;
         if (c < active_choices) {
-            const int source = STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c));
-            const bool computes = front_rows == 0 || streaming_computes(c, active_choices, source, front_rows, streaming_group);
+            const int expert = STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(c));
+            const bool owned = streaming_owned_expert(expert, own_masked, own_start, own_end);
+            const int source = owned ? STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) : -1;
+            const bool computes = owned
+                && (front_rows == 0 || streaming_computes(c, active_choices, source, front_rows, streaming_group));
             int site = -1;
             if (assigns && computes) {
                 const u32 stand = front_rows == 0
@@ -496,7 +544,7 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
             if (missing != 0) {
                 streaming_store(STREAMING_AT(file_slot,
                                     (SEISMIC_CONST_FILE_ENTRY(c) + SEISMIC_CONST_FILE_CHOICE) * file1),
-                    streaming_request_choice(STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(c)), source == -1 && computes));
+                    streaming_request_choice(expert, source == -1 && computes));
             }
         } else {
             streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_RECORD * sources0 + at), -1);
@@ -520,6 +568,6 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
         }
     }
     if (front_rows != 0)
-        streaming_publish_front(active_choices, front_rows, step, step0, front, front0, weights, weights0, weights1,
-            streaming_group, tid, threads);
+        streaming_publish_front(active_choices, front_rows, own_masked, own_start, own_end, step, step0, front, front0,
+            weights, weights0, weights1, streaming_group, tid, threads);
 }

@@ -167,7 +167,17 @@ const POLICY_LINK_CONTENDED_NS = 12
 # on-device coalesced SM staging (`routed_stage_host`). Written by
 # `TierServicePrices::ce_min_experts()`; 0 disables SM staging.
 const POLICY_CE_MIN_EXPERTS = 13
-const POLICY_WORDS = 14
+# Disjoint EP ownership interval `[POLICY_OWN_START, POLICY_OWN_END)` enforced
+# by `streaming_resolve` (`resolve` in `routed.seismic`): when
+# `POLICY_OWN_MASKED != 0`, only experts in `[POLICY_OWN_START, POLICY_OWN_END)`
+# resolve, compute, request, offload, or publish front hints on this rank;
+# unowned experts write `SOURCE_RECORD = -1`, `SOURCE_SITE = -1`, and
+# `ROUTING_SOURCE = -1`. Zero by default (`unmasked`) for `P = 1` and
+# un-sharded draft layers.
+const POLICY_OWN_MASKED = 14
+const POLICY_OWN_START = 15
+const POLICY_OWN_END = 16
+const POLICY_WORDS = 17
 
 # Shared-memory ABI upper bound (in expert slots) for coalesced on-device
 # SM staging (`routed_stage_host`); runtime per-group VRAM scratch size is

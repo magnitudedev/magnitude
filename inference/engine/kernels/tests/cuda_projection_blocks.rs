@@ -352,6 +352,7 @@ fn attention_output_matches_host_model(format: Format) {
                     inject: &no_inject(&device, hidden.extents()[0]),
                     gated: &gated_tensor,
                     output_weight: &output.tensor,
+                    unrounded: 0,
                     output_scale: &f32_tensor(&device, &[0], &[]),
                     output_bound: &f32_tensor(&device, &[0], &[]),
                 })
@@ -519,6 +520,7 @@ fn cuda_scaled_projections_match_host_model() {
                         inject: &no_inject(&device, hidden.extents()[0]),
                         gated: &gated,
                         output_weight: &output.tensor,
+                        unrounded: 0,
                         output_scale: &scale,
                         output_bound: &none,
                     })

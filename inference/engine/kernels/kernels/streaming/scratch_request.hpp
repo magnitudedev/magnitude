@@ -19,10 +19,12 @@ STREAMING_FN void streaming_scratch_request(STREAMING_DEVICE_READ routes, STREAM
     for (u32 e = tid; e < experts; e += threads)
         STREAMING_GROUP(e) = 0;
     streaming_barrier();
-    for (u32 c = tid; c < choices; c += threads)
-        STREAMING_GROUP_ADD(streaming_device_load(STREAMING_AT(routes,
-                                u64(c / K) * SEISMIC_ROUTES_STRIDE_0 + u64(c % K) * SEISMIC_ROUTES_STRIDE_1)),
-            1);
+    for (u32 c = tid; c < choices; c += threads) {
+        const int expert = streaming_device_load(STREAMING_AT(routes,
+            u64(c / K) * SEISMIC_ROUTES_STRIDE_0 + u64(c % K) * SEISMIC_ROUTES_STRIDE_1));
+        if (expert >= 0 && u32(expert) < experts)
+            STREAMING_GROUP_ADD(expert, 1);
+    }
     streaming_barrier();
     for (u32 e = tid; e < experts; e += threads)
         streaming_store(STREAMING_AT(flags, u64(e) * SEISMIC_FLAGS_STRIDE_0), STREAMING_GROUP(e));

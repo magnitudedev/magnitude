@@ -425,6 +425,20 @@ struct Scaled {
     auto row(uint m) const { return Row<decltype(row_of(out, m))>{row_of(out, m), first}; }
 };
 
+template <typename Out>
+struct EpilogueRound<Scaled<Out>> {
+    static constant constexpr bool CONDITIONAL = EpilogueRound<Out>::CONDITIONAL;
+    static bool is_unrounded(thread const Scaled<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
+    static auto static_rounded(thread const Scaled<Out> &s) {
+        auto inner = EpilogueRound<Out>::static_rounded(s.out);
+        return Scaled<decltype(inner)>{inner, s.first, s.second};
+    }
+    static auto unrounded(thread const Scaled<Out> &s) {
+        auto inner = EpilogueRound<Out>::unrounded(s.out);
+        return Scaled<decltype(inner)>{inner, s.first, s.second};
+    }
+};
+
 // The epilogue of a projection with scale ports of static extents: the
 // epilogue itself when every extent is 0 (no scale, no load), else wrapped.
 template <bool SCALED>
@@ -810,9 +824,11 @@ struct operands<3> {
 // they are not a dependent round trip after the lane-group sum. The same
 // values in the same arithmetic as the epilogue's own store. An epilogue
 // that declares none (every one but `Mix`) stores as `emit` does.
+struct no_early_values {};
+
 template <typename Out>
 struct early {
-    struct values {};
+    typedef no_early_values values;
     static values load(thread const Out &, uint, uint) { return values{}; }
     static void store(thread const Out &out, uint m, uint n, float value, thread const values &) {
         out.store(m, n, value);
@@ -1495,6 +1511,20 @@ struct gemm_store {
 };
 
 template <typename Out>
+struct EpilogueRound<gemm_store<Out>> {
+    static constant constexpr bool CONDITIONAL = EpilogueRound<Out>::CONDITIONAL;
+    static bool is_unrounded(thread const gemm_store<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
+    static auto static_rounded(thread const gemm_store<Out> &s) {
+        auto inner = EpilogueRound<Out>::static_rounded(s.out);
+        return gemm_store<decltype(inner)>{inner, s.m0, s.m_rows, s.first, s.rows};
+    }
+    static auto unrounded(thread const gemm_store<Out> &s) {
+        auto inner = EpilogueRound<Out>::unrounded(s.out);
+        return gemm_store<decltype(inner)>{inner, s.m0, s.m_rows, s.first, s.rows};
+    }
+};
+
+template <typename Out>
 struct gemm_store_pair {
     Out out;
     uint m0, m_rows, first, rows;
@@ -1968,14 +1998,14 @@ inline void gemm_run(thread const In &in, thread const Weights<W> &w, thread con
     typename T::destination acc = T::zero();
     gemm_accumulate<W, U, PAIRED, TM, TN>(in, w, u, first, rows, m0, m_rows, k, step_begin, step_end,
         shared, sg, lane, acc);
-    T::emit(acc, emit, shared, sg * 32u + lane);
+    with_static_round(emit, [&](auto resolved) { T::emit(acc, resolved, shared, sg * 32u + lane); });
 #else
     typedef gemm_fragment_engine<TM, TN, E, PAIRED> Engine;
     Engine engine;
     Engine::zero(engine, sg, lane, m0, min(m_rows, live_rows));
     gemm_accumulate<W, U, PAIRED, TM, TN>(in, w, u, first, rows, m0, m_rows, k, step_begin, step_end,
         shared, sg, lane, engine);
-    Engine::emit(engine, emit);
+    with_static_round(emit, [&](auto resolved) { Engine::emit(engine, resolved); });
 #endif
 }
 
@@ -2015,7 +2045,7 @@ inline void gemm_reduce(thread const Out &out, device const float *partials, uin
     float total = 0.0f;
     for (uint part = 0; part < split; ++part)
         total += partials[ulong(part) * m_rows * rows + index];
-    out.store(index / rows, index % rows, total);
+    with_static_round(out, [&](auto resolved) { resolved.store(index / rows, index % rows, total); });
 }
 
 // One GEMM tile of a paired projection: TN / 2 features of gate and up, the
@@ -2467,20 +2497,22 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     }
     if (!live)
         return;
-    PROJECTION_UNROLL
-    for (uint i = 0; i < TI; ++i) {
+    with_static_round(emit, [&](auto resolved) {
         PROJECTION_UNROLL
-        for (uint j = 0; j < TJ; ++j) {
-            float2 c = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            uint m = local * 64u + 8u * i + at.y, n = 16u * side + 8u * j + at.x;
-            if (PAIRED) {
-                emit(m, n / 2u, c.x, c.y);
-            } else {
-                emit(m, n, c.x, 0.0f);
-                emit(m, n + 1u, c.y, 0.0f);
+        for (uint i = 0; i < TI; ++i) {
+            PROJECTION_UNROLL
+            for (uint j = 0; j < TJ; ++j) {
+                float2 c = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+                uint m = local * 64u + 8u * i + at.y, n = 16u * side + 8u * j + at.x;
+                if (PAIRED) {
+                    resolved(m, n / 2u, c.x, c.y);
+                } else {
+                    resolved(m, n, c.x, 0.0f);
+                    resolved(m, n + 1u, c.y, 0.0f);
+                }
             }
         }
-    }
+    });
 }
 #endif
 
@@ -3561,13 +3593,15 @@ inline void gemv_matrix_runs_body(thread const In &in, thread const Out &out,
     }
     if (!matrix_exchange<NB, PARTS>(y, parts, part, sg, lane) || n >= rows)
         return;
-    PROJECTION_UNROLL
-    for (uint f = 0; f < NB; ++f) {
-        if (8u * f + at.x < m_rows)
-            out.store(8u * f + at.x, n, y[f].x);
-        if (8u * f + at.x + 1u < m_rows)
-            out.store(8u * f + at.x + 1u, n, y[f].y);
-    }
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL
+        for (uint f = 0; f < NB; ++f) {
+            if (8u * f + at.x < m_rows)
+                resolved.store(8u * f + at.x, n, y[f].x);
+            if (8u * f + at.x + 1u < m_rows)
+                resolved.store(8u * f + at.x + 1u, n, y[f].y);
+        }
+    });
 }
 
 // The biases of blocks b, b + 1 of a biased 32-column weight's row whose
@@ -3729,12 +3763,14 @@ inline void gemv_matrix_symmetric_body(thread const In &in, thread const Out &ou
         if (!owner) return;
     } else if (!matrix_exchange<NB, PARTS>(y, parts, part, sg, lane)) return;
     if (n >= rows) return;
-    PROJECTION_UNROLL for (uint f = 0; f < NB; ++f) {
-        if (8u * f + at.x < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
-        if (8u * f + at.x + 1u < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
-    }
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL for (uint f = 0; f < NB; ++f) {
+            if (8u * f + at.x < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
+            if (8u * f + at.x + 1u < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
+        }
+    });
 }
 
 // NB activation fragments (8 rows each) against the eight weight rows of
@@ -4001,13 +4037,15 @@ inline void gemv_matrix_products(thread const In &in, thread const Out &out, thr
     }
     if (n >= rows)
         return;
-    PROJECTION_UNROLL
-    for (uint f = 0; f < NB; ++f) {
-        if (8u * f + at.x < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
-        if (8u * f + at.x + 1u < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
-    }
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL
+        for (uint f = 0; f < NB; ++f) {
+            if (8u * f + at.x < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
+            if (8u * f + at.x + 1u < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
+        }
+    });
 }
 
 template <typename W, uint NB, uint PARTS, bool UNIT, bool STAGED, bool PREPARED = false, typename In, typename Out>
@@ -4911,20 +4949,22 @@ inline void gemm_int8(thread const In &in, thread const Out &out, thread const W
         // A lane holds eight operand rows (elements e with the same
         // (e & 3) + 4 (e >> 3)), four weight rows of each: a row's result
         // and residual rows are resolved once.
-        PROJECTION_UNROLL
-        for (uint column = 0; column < 8; ++column) {
-            const uint e0 = (column & 3u) + 8u * (column >> 2);
-            const uint m = m0 + int8_operand_row(at, e0);
-            if (m < m_rows) {
-                const auto row = row_of(out, m);
-                PROJECTION_UNROLL
-                for (uint i = 0; i < 2; ++i) {
+        with_static_round(out, [&](auto resolved) {
+            PROJECTION_UNROLL
+            for (uint column = 0; column < 8; ++column) {
+                const uint e0 = (column & 3u) + 8u * (column >> 2);
+                const uint m = m0 + int8_operand_row(at, e0);
+                if (m < m_rows) {
+                    const auto row = row_of(resolved, m);
                     PROJECTION_UNROLL
-                    for (uint h = 0; h < 2; ++h)
-                        row.store(n0 + int8_weight_row(at, i, e0 + 4u * h), f[i][e0 + 4u * h]);
+                    for (uint i = 0; i < 2; ++i) {
+                        PROJECTION_UNROLL
+                        for (uint h = 0; h < 2; ++h)
+                            row.store(n0 + int8_weight_row(at, i, e0 + 4u * h), f[i][e0 + 4u * h]);
+                    }
                 }
             }
-        }
+        });
         return;
     }
 #endif

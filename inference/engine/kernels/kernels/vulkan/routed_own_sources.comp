@@ -1,0 +1,20 @@
+#include <seismic/element.glsl>
+
+void routed_own_sources() {
+    const uint64_t routes = SEISMIC_PTR(SEISMIC_BUFFER_ROUTES);
+    const uint64_t sources = SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER);
+    const int e_start = int(SEISMIC_PARAM_E_START);
+    const int e_end = int(SEISMIC_PARAM_E_END);
+    const uint64_t total = SEISMIC_DIM_M * SEISMIC_DIM_K;
+    for (seismic_walk at = seismic_walk_grid(total, u64vec3(1ul, 1ul, SEISMIC_DIM_K));
+         at.index < total; seismic_walk_next(at)) {
+        const uint64_t row = at.axes.x, choice = at.axes.w;
+        const int e = element_i32_at(routes + (row * SEISMIC_ROUTES_STRIDE_0 + choice * SEISMIC_ROUTES_STRIDE_1) * 4ul);
+        const int record = (e >= e_start && e < e_end) ? (e - e_start) : -1;
+        const uint64_t offset = row * SEISMIC_RESULT_0_STRIDE_1 + choice * SEISMIC_RESULT_0_STRIDE_2;
+        element_i32_put(sources + (uint64_t(SEISMIC_CONST_SOURCE_RECORD) * SEISMIC_RESULT_0_STRIDE_0 + offset) * 4ul,
+            record);
+        element_i32_put(sources + (uint64_t(SEISMIC_CONST_SOURCE_SITE) * SEISMIC_RESULT_0_STRIDE_0 + offset) * 4ul,
+            -1);
+    }
+}

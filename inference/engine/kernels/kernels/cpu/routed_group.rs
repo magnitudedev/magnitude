@@ -21,8 +21,10 @@ fn routed_group<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, _group: [u64; 3
         counts.fill(0);
         for row in row_range.clone() {
             for &route in routes.row([row, 0]) {
-                let expert = usize::try_from(route).expect("a route is an expert index");
-                counts[expert] += 1;
+                if route < 0 {
+                    continue;
+                }
+                counts[route as usize] += 1;
             }
         }
         let blocks = blocks.row_mut([0]);
@@ -54,7 +56,11 @@ fn routed_group<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, _group: [u64; 3
         for row in row_range {
             let row_i32 = row as i32;
             for (&route, inv) in routes.row([row, 0]).iter().zip(inverse.row_mut([row, 0])) {
-                let expert = usize::try_from(route).expect("a route is an expert index");
+                if route < 0 {
+                    *inv = -1;
+                    continue;
+                }
+                let expert = route as usize;
                 let (tile, slot) = &mut next[expert];
                 let (cur_tile, cur_slot) = (*tile, *slot);
                 *slot += 1;

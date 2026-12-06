@@ -2355,6 +2355,7 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                 inject: &no_inject(&device, rows as u64),
                 gated: &act_tensor(&device, act, &[rows, heads, width], &gated),
                 output_weight: &out_weight.tensor(&device),
+                unrounded: 0,
                 output_scale: &no_scale(&device),
                 output_bound: &absent_bound(&device),
             })
@@ -3500,6 +3501,7 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
                     inject: &no_inject(&device, rows as u64),
                     gated: &act_tensor(&device, act, &[rows, heads, width], &gated),
                     output_weight: &weight.tensor(&device),
+                    unrounded: 0,
                     output_scale: &no_scale(&device),
                     output_bound: &bound,
                 })
@@ -4919,6 +4921,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                         inject: &no_inject(&device, rows as u64),
                         gated: &act_tensor(&device, act, &[rows, nv, w], gated),
                         output_weight: &out_weight.tensor(&device),
+                        unrounded: 0,
                         output_scale: &no_scale(&device),
                         output_bound: &absent_bound(&device),
                     })
@@ -5299,6 +5302,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                         inject: &no_inject(&device, rows as u64),
                         gated: &act_tensor(&device, act, &[rows, q, w], gated),
                         output_weight: &out_weight.tensor(&device),
+                        unrounded: 0,
                         output_scale: &no_scale(&device),
                         output_bound: &absent_bound(&device),
                     })
@@ -5525,6 +5529,7 @@ fn scaled_projections_on(device: &Device) {
                     inject: &no_inject(device, rows as u64),
                     gated: &act_tensor(device, act, &[rows, heads, width], gated),
                     output_weight: &output.tensor(device),
+                    unrounded: 0,
                     output_scale: &f32_tensor(device, &[1], &[SCALE]),
                     output_bound: &absent_bound(device),
                 })
@@ -6569,6 +6574,7 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
             inject: &inject,
             gated: &gated,
             output_weight: &output_weight,
+            unrounded: 0,
             output_scale: &scale,
             output_bound: &bound,
         }],
@@ -7409,6 +7415,7 @@ fn metal_attention_output_matrix_matches_host() {
                             inject: &no_inject(&device, rows as u64),
                             gated: &act_tensor(&device, act, &[rows, q, w], &gated),
                             output_weight: &weights.tensor(&device),
+                            unrounded: 0,
                             output_scale: &no_scale(&device),
                             output_bound: &absent_bound(&device),
                         })

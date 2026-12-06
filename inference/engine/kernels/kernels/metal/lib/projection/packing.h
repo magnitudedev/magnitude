@@ -1358,19 +1358,21 @@ inline void gemm_packed_tile(thread const Out &out, thread const Weights<W> &w, 
     // A lane holds 4 tokens of each operand fragment, a weight row of
     // each weight fragment: a token's result and residual rows are resolved
     // once.
-    PROJECTION_UNROLL
-    for (uint i = 0; i < tile::ti; ++i) {
+    with_static_round(out, [&](auto resolved) {
         PROJECTION_UNROLL
-        for (uint t = 0; t < tile::held; ++t) {
-            const uint m = m0 + packing_gemm_lanes * (8u * i + at.x) + t;
-            if (m < m_rows) {
-                const auto row = row_of(out, m);
-                PROJECTION_UNROLL
-                for (uint j = 0; j < tile::tj; ++j)
-                    row.store(n0 + 8u * j + at.y, y[i][j][t]);
+        for (uint i = 0; i < tile::ti; ++i) {
+            PROJECTION_UNROLL
+            for (uint t = 0; t < tile::held; ++t) {
+                const uint m = m0 + packing_gemm_lanes * (8u * i + at.x) + t;
+                if (m < m_rows) {
+                    const auto row = row_of(resolved, m);
+                    PROJECTION_UNROLL
+                    for (uint j = 0; j < tile::tj; ++j)
+                        row.store(n0 + 8u * j + at.y, y[i][j][t]);
+                }
             }
         }
-    }
+    });
 }
 
 // The PACK launch: every simdgroup one `packing_tile<TOKENS>`, tile

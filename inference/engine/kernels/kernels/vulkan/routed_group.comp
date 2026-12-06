@@ -83,9 +83,17 @@ void routed_group_count() {
         seismic_shared_u32[e] = 0u;
     barrier();
     for (uint index = tid; index < choices; index += GROUP_THREADS) {
-        const int route = group_route(base + first + uint64_t(index));
-        if (route >= 0 && uint(route) < experts)
+        const uint64_t flat_index = base + first + uint64_t(index);
+        const int route = group_route(flat_index);
+        if (route >= 0 && uint(route) < experts) {
             atomicAdd(seismic_shared_u32[uint(route)], 1u);
+        } else if (route < 0) {
+            uint64_t row, choice;
+            group_split(flat_index, row, choice);
+            element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)
+                    + (row * SEISMIC_INVERSE_STRIDE_0 + choice * SEISMIC_INVERSE_STRIDE_1) * 4ul,
+                -1);
+        }
     }
     barrier();
     for (uint e = tid; e < experts; e += GROUP_THREADS)
