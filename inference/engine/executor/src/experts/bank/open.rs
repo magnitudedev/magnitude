@@ -279,11 +279,15 @@ impl ExpertBank {
         // writes the rest): a list's whole grid, until a tier copy's over the
         // link are measured (`Self::tier_copy_blocks`).
         for grid in [&layout.load.tier_grid, &layout.load.seed_grid] {
-            write_blocks(grid, magnitude_kernels::LIST_BLOCKS)?;
+            write_blocks(grid, magnitude_kernels::LIST_BLOCKS)
+                .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))?;
         }
         for (w, tensor) in layout.load.window.iter().enumerate() {
             let word = i32::try_from(w).map_err(|_| "window index exceeds i32")?.to_le_bytes();
-            tensor.clone().write_from_host(&word).map_err(|error| format!("a window index: {error}"))?;
+            tensor
+                .clone()
+                .write_from_host(&word)
+                .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))?;
         }
         let (staging_pools, pool_of) = plan.staging_pools();
         let staging_views = if plan.placer() == Placer::Bank {

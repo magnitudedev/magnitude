@@ -140,7 +140,9 @@ pub use buffer::Buffer;
 pub use capability::CudaIntrinsic;
 pub use command::{CompiledKernel, OccupancyRelation};
 pub use compile::NativeCandidate;
-pub use executor::{CudaStores, Device, Executor, MemoryInfo, NativeStream};
+pub use executor::{
+    wddm_non_local_headroom, CudaStores, Device, Executor, MemoryInfo, NativeStream,
+};
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 pub use open::{open, open_analytical, usable_memory_bytes, OpenedCuda};
 pub use profile::{

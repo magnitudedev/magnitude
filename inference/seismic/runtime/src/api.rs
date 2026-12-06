@@ -816,13 +816,27 @@ pub mod device {
             self.info.is_wddm()
         }
         /// Live headroom for additional host-tier pool blocks on a discrete
-        /// device's non-device-local (GTT) heap (Vulkan), keeping
-        /// command-submission headroom free; `None` on backends without a
-        /// separate driver-bounded GTT heap.
+        /// device's non-device-local / shared system heap (Vulkan GTT or
+        /// Windows WDDM CUDA `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping
+        /// command-submission headroom free; `None` on backends or platforms
+        /// without a separate driver-bounded host-tier heap.
         pub fn host_tier_headroom(&self) -> Option<u64> {
             match &self.kind {
                 #[cfg(not(target_os = "macos"))]
                 OpenedKind::Vulkan(opened) => opened.service().host_tier_headroom(),
+                OpenedKind::Cuda(opened) => {
+                    let service = opened.service();
+                    if service.memory_is_host() {
+                        return None;
+                    }
+                    let luid = service.luid()?;
+                    let info = seismic_discovery::dxgi_non_local_video_memory(luid)?;
+                    seismic_cuda::wddm_non_local_headroom(
+                        info.budget,
+                        info.current_usage,
+                        service.registered_host_bytes(),
+                    )
+                }
                 _ => None,
             }
         }

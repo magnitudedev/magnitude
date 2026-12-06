@@ -304,6 +304,9 @@ pub struct Device {
     /// Whether this device prefers direct stream-ordered launches over CUDA
     /// graph replay for large compute-heavy prefill runs.
     prefers_direct_prefill: bool,
+    /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM;
+    /// `None` on Linux and Windows TCC.
+    luid: Option<[u8; 8]>,
 }
 
 /// One `cuMemGetInfo` sample.
@@ -364,6 +367,7 @@ impl Device {
         let descriptor = crate::profile::describe(context.ordinal() as u32)?;
         let memory_is_host = descriptor.memory_is_host();
         let prefers_direct_prefill = descriptor.prefers_direct_prefill();
+        let luid = descriptor.luid;
         context.charge_own_to(stores.device.own());
         Ok(Self {
             context,
@@ -377,6 +381,7 @@ impl Device {
             launch_limits,
             memory_is_host,
             prefers_direct_prefill,
+            luid,
         })
     }
 
@@ -390,6 +395,18 @@ impl Device {
     /// graph replay for large compute-heavy prefill runs (`sm_121` / GB10).
     pub fn prefers_direct_prefill(&self) -> bool {
         self.prefers_direct_prefill
+    }
+
+    /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM, or
+    /// `None` on Linux and Windows TCC.
+    pub fn luid(&self) -> Option<[u8; 8]> {
+        self.luid
+    }
+
+    /// Live host bytes currently registered with `cuMemHostRegister` on this
+    /// device's context.
+    pub fn registered_host_bytes(&self) -> u64 {
+        self.context.registered_host_bytes()
     }
 
     pub(crate) fn event_pool(&self) -> &Arc<EventPool> {
@@ -562,12 +579,16 @@ impl DeviceService<Cuda> for Device {
     fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
         let offset = usize::try_from(offset)
             .unwrap_or_else(|_| panic!("prepared CUDA upload offset exceeds usize"));
-        buffer.upload_at(offset, bytes).map_err(submission_error)
+        buffer
+            .upload_at(offset, bytes)
+            .map_err(|error| transfer_error(error, bytes.len() as u64, || device_free(&self.context)))
     }
     fn read(&self, buffer: &Buffer, offset: u64, into: &mut [u8]) -> Result<(), ExecutionError> {
         let offset = usize::try_from(offset)
             .unwrap_or_else(|_| panic!("prepared CUDA download offset exceeds usize"));
-        buffer.download_at(offset, into).map_err(submission_error)
+        buffer
+            .download_at(offset, into)
+            .map_err(|error| transfer_error(error, into.len() as u64, || device_free(&self.context)))
     }
     fn buffer_len(&self, buffer: &Buffer) -> u64 {
         buffer.len()
@@ -1289,6 +1310,53 @@ fn opening_error(error: DriverError) -> TargetError {
     }
 }
 
+/// Available headroom for additional `cuMemHostRegister(..., DEVICEMAP)` host-tier
+/// pool blocks on a Windows WDDM discrete CUDA adapter, derived from DXGI's
+/// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL` (`Budget`, `CurrentUsage`) and live
+/// tracked registered host bytes (`tracked_registered`).
+///
+/// Reserves `(budget / 16).clamp(256 MiB, 1024 MiB).min(budget)` below `budget`
+/// for CUDA command-submission staging, pinned control words, upload buffers,
+/// and WDDM VidMm non-local overhead (continuous and strictly monotone in
+/// `budget`), and floors usage at `tracked_registered` to guard against DXGI
+/// `CurrentUsage` counter lag right after `cuMemHostRegister`.
+///
+/// Returns `None` when `budget == 0` (no non-local cap reported).
+pub fn wddm_non_local_headroom(
+    budget: u64,
+    current_usage: u64,
+    tracked_registered: u64,
+) -> Option<u64> {
+    if budget == 0 {
+        return None;
+    }
+    const MIB: u64 = 1 << 20;
+    let reserve = (budget / 16).clamp(256 * MIB, 1024 * MIB).min(budget);
+    let effective_usage = current_usage.max(tracked_registered);
+    Some(
+        budget
+            .saturating_sub(reserve)
+            .saturating_sub(effective_usage),
+    )
+}
+
+fn transfer_error(
+    error: DriverError,
+    bytes: u64,
+    reading: impl FnOnce() -> RefusalReading,
+) -> ExecutionError {
+    if error.is_device_loss() {
+        ExecutionError::DeviceLost(error.to_string())
+    } else if error.code == OUT_OF_MEMORY {
+        ExecutionError::DeviceRefused {
+            required: bytes.max(1),
+            reading: reading(),
+        }
+    } else {
+        ExecutionError::SubmissionFailed(error.to_string())
+    }
+}
+
 fn submission_error(error: DriverError) -> ExecutionError {
     if error.is_device_loss() {
         ExecutionError::DeviceLost(error.to_string())
@@ -1407,5 +1475,102 @@ mod tests {
         drop(in_flight);
         assert_eq!(stream.syncs.load(Ordering::SeqCst), 2);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wddm_non_local_headroom_reserves_submission_margin_and_guards_dxgi_lag() {
+        use super::wddm_non_local_headroom;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Zero budget means DXGI reported no non-local cap.
+        assert_eq!(wddm_non_local_headroom(0, 0, 0), None);
+
+        // 8 GiB shared GPU budget (16 GB RAM laptop): reserve = 512 MiB.
+        assert_eq!(
+            wddm_non_local_headroom(8 * GIB, 512 * MIB, 0),
+            Some(8 * GIB - 512 * MIB - 512 * MIB)
+        );
+        // 16 GiB shared GPU budget (32 GB RAM laptop): reserve = 1 GiB.
+        assert_eq!(
+            wddm_non_local_headroom(16 * GIB, 2 * GIB, 0),
+            Some(16 * GIB - GIB - 2 * GIB)
+        );
+        // 32 GiB shared GPU budget (64 GB RAM workstation): reserve capped at 1 GiB.
+        assert_eq!(
+            wddm_non_local_headroom(32 * GIB, 0, 0),
+            Some(32 * GIB - GIB)
+        );
+        // Tracked registered host bytes guard against lagging DXGI CurrentUsage.
+        assert_eq!(
+            wddm_non_local_headroom(16 * GIB, GIB, 12 * GIB),
+            Some(16 * GIB - GIB - 12 * GIB)
+        );
+        // Exhaustion clamps cleanly to 0 without underflow.
+        assert_eq!(wddm_non_local_headroom(16 * GIB, 15 * GIB + 512 * MIB, 0), Some(0));
+        assert_eq!(wddm_non_local_headroom(16 * GIB, 0, 16 * GIB), Some(0));
+        assert_eq!(wddm_non_local_headroom(128 * MIB, 0, 0), Some(0));
+
+        // Continuous and strictly monotone across the 4 GiB and 16 GiB clamp boundaries.
+        for &(lo, hi) in &[
+            (4 * GIB - 1, 4 * GIB),
+            (4 * GIB, 4 * GIB + 1),
+            (16 * GIB - 1, 16 * GIB),
+            (16 * GIB, 16 * GIB + 1),
+        ] {
+            let lo_room = wddm_non_local_headroom(lo, 0, 0).unwrap();
+            let hi_room = wddm_non_local_headroom(hi, 0, 0).unwrap();
+            assert!(
+                lo_room <= hi_room && hi_room - lo_room <= 1,
+                "wddm_non_local_headroom must be continuous and monotone across {lo} -> {hi}: {lo_room} vs {hi_room}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_error_preserves_oom_as_device_refused_and_device_loss() {
+        use super::{transfer_error, OUT_OF_MEMORY};
+        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+
+        let oom = DriverError {
+            operation: "upload",
+            code: OUT_OF_MEMORY,
+            description: "out of memory".into(),
+        };
+        let mapped = transfer_error(oom, 12, || RefusalReading::DeviceFree {
+            free: 4096,
+            total: 8 << 30,
+        });
+        assert!(
+            mapped.capacity_refusal().is_some(),
+            "CUDA upload OOM must produce a typed capacity refusal, got {mapped:?}"
+        );
+        assert!(matches!(
+            mapped,
+            ExecutionError::DeviceRefused {
+                required: 12,
+                reading: RefusalReading::DeviceFree { free: 4096, total },
+            } if total == (8 << 30)
+        ));
+
+        let generic = DriverError {
+            operation: "upload",
+            code: 1, // CUDA_ERROR_INVALID_VALUE
+            description: "invalid argument".into(),
+        };
+        assert!(matches!(
+            transfer_error(generic, 12, || RefusalReading::Unread),
+            ExecutionError::SubmissionFailed(_)
+        ));
+    }
+
+    #[test]
+    fn small_sync_upload_threshold_covers_grid_and_window_writes() {
+        use crate::driver::{use_sync_small_upload, SMALL_SYNC_UPLOAD_BYTES};
+        assert!(!use_sync_small_upload(0));
+        assert!(use_sync_small_upload(4)); // window index
+        assert!(use_sync_small_upload(12)); // write_blocks [blocks, 0, 1]
+        assert!(use_sync_small_upload(SMALL_SYNC_UPLOAD_BYTES));
+        assert!(!use_sync_small_upload(SMALL_SYNC_UPLOAD_BYTES + 1));
     }
 }

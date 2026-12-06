@@ -41,3 +41,34 @@ pub use processors::{
 pub use seismic_topology::{FormFactor, HardwareIdentity, SystemIdentity};
 pub use status::{ObservationError, RuntimeStatus, Sample, Status};
 pub use volume::{identify as volume_identity, volume_available};
+
+/// WDDM per-process video memory budget and current usage for one DXGI memory
+/// segment group (`IDXGIAdapter3::QueryVideoMemoryInfo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DxgiVideoMemory {
+    pub budget: u64,
+    pub current_usage: u64,
+}
+
+impl DxgiVideoMemory {
+    /// Headroom remaining under WDDM's segment budget (`budget - current_usage`).
+    pub fn headroom(self) -> u64 {
+        self.budget.saturating_sub(self.current_usage)
+    }
+}
+
+/// Query live WDDM non-local (shared GPU / system) video memory budget and
+/// current usage for the DXGI adapter matching `luid`
+/// (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`). Returns `None` outside Windows or
+/// when the adapter cannot be queried.
+pub fn dxgi_non_local_video_memory(luid: [u8; 8]) -> Option<DxgiVideoMemory> {
+    #[cfg(windows)]
+    {
+        adapters::non_local_video_memory(luid).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = luid;
+        None
+    }
+}

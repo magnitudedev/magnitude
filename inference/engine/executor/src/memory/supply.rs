@@ -168,16 +168,19 @@ pub(crate) fn cuda_primary_ctx_reserve(
     }
 }
 
-/// Elastic VRAM cache reserve for discrete Vulkan devices evaluated at
+/// Elastic VRAM cache reserve for discrete devices whose memory manager needs
+/// projected-occupancy eviction / residency headroom (discrete Vulkan under
+/// AMDGPU/RADV TTM and Windows WDDM discrete CUDA under VidMm), evaluated at
 /// `projected_used` (live heap usage plus proposed elastic cache growth).
 ///
 /// Below the 75% spill point (`projected_used <= 3 * capacity / 4`), reserves
 /// only the baseline `(capacity / 32).min(512 MiB)` (256 MiB at 8 GiB), so
 /// banks that fit comfortably below the spill point are never shrunk. Above
 /// the spill point, ramps smoothly at `2 * (projected_used - 3 * capacity / 4)`
-/// (capped at `2560 MiB`) so saturating elastic bank import leaves AMDGPU/RADV
-/// TTM eviction headroom before one-shot import fills VRAM. Both the reserve
-/// and `capacity - reserve` are continuous and strictly monotone in `capacity`.
+/// (capped at `2560 MiB`) so saturating elastic bank import leaves TTM / WDDM
+/// VidMm residency, page-table, and submission headroom before one-shot import
+/// or post-startup settle fills VRAM. Both the reserve and `capacity - reserve`
+/// are continuous and strictly monotone in `capacity`.
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
@@ -520,8 +523,9 @@ impl Reading {
         self
     }
 
-    /// Mark this discrete device reading as using projected-occupancy Vulkan
-    /// TTM headroom (`discrete_device_cache_reserve` / `discrete_device_safe_occupancy`).
+    /// Mark this discrete device reading as using projected-occupancy TTM /
+    /// WDDM VidMm headroom (`discrete_device_cache_reserve` /
+    /// `discrete_device_safe_occupancy`).
     pub fn with_pressure_cache_reserve(mut self) -> Self {
         self.pressure_cache_reserve = true;
         self
