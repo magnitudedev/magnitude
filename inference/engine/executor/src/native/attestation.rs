@@ -497,7 +497,6 @@ impl AttestedPrograms {
         limits: crate::ResourceLimits,
         method: crate::PlannedMethod,
     ) -> Result<(), String> {
-        let proposals = method.draft_rows();
         let vision_plan = programs.vision();
         let (target_state, head_state) = (state.target_state(), state.head_state());
         let row_classes = magnitude_batching::row_classes(limits.max_launch_rows)
@@ -515,6 +514,42 @@ impl AttestedPrograms {
         {
             return Err("attested vision, program plan and model definition disagree".into());
         }
+        self.prepare_drafter_graphs(device, load, definition, programs, state, limits, method)?;
+        if vision_plan.is_some() {
+            self.prepare_vision_graphs(device, load, definition, limits.max_image_cells)?;
+        }
+        let state_classes = crate::programs::native_state::state_copy_classes(
+            target_state,
+            head_state,
+            &row_classes,
+        )?;
+        self.state_graphs = Some(Rc::new(
+            crate::programs::native_state::PreparedStateCopyGraphs::prepare(
+                device,
+                &self.state,
+                state_classes,
+            )
+            .map_err(|error| error.to_string())?,
+        ));
+        Ok(())
+    }
+
+    /// Prepare the sealed native drafter graph family (`Head`, `SharedHead`, or
+    /// `Draft`) for `definition` and `method`. Used by both single-device
+    /// [`Self::prepare_graphs`] and sharded rank-0 drafter loading.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_drafter_graphs(
+        &mut self,
+        device: &Device,
+        load: &crate::ModelLoadPlan,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        programs: &ProgramPlan,
+        state: &crate::StateResourcePlan,
+        limits: crate::ResourceLimits,
+        method: crate::PlannedMethod,
+    ) -> Result<(), String> {
+        let proposals = method.draft_rows();
+        let head_state = state.head_state();
         self.drafter_graphs = match (&self.drafter, programs.drafter()) {
             (None, None) => None,
             (
@@ -617,33 +652,6 @@ impl AttestedPrograms {
                 return Err("attested and planned drafters disagree".into());
             }
         };
-        if let (Some(handles), Some(vision), Some(_)) =
-            (&self.vision, definition.vision.as_deref(), vision_plan)
-        {
-            let patch_rows = crate::programs::native_vision::image_patch_classes(
-                limits.max_image_cells,
-                vision,
-            )?;
-            self.vision_graphs = Some(Rc::new(
-                crate::programs::native_vision::PreparedVisionGraphs::prepare_classes(
-                    device, handles, load, vision, patch_rows,
-                )
-                .map_err(|error| error.to_string())?,
-            ));
-        }
-        let state_classes = crate::programs::native_state::state_copy_classes(
-            target_state,
-            head_state,
-            &row_classes,
-        )?;
-        self.state_graphs = Some(Rc::new(
-            crate::programs::native_state::PreparedStateCopyGraphs::prepare(
-                device,
-                &self.state,
-                state_classes,
-            )
-            .map_err(|error| error.to_string())?,
-        ));
         Ok(())
     }
 
@@ -656,6 +664,35 @@ impl AttestedPrograms {
         &self,
     ) -> Option<&Rc<crate::programs::native_vision::PreparedVisionGraphs>> {
         self.vision_graphs.as_ref()
+    }
+
+    /// Prepare the sealed native vision graph family for `definition.vision`
+    /// across the cell-class ladder up to `max_image_cells`. Used by both
+    /// single-device [`Self::prepare_graphs`] and sharded rank-0 vision loading.
+    pub fn prepare_vision_graphs(
+        &mut self,
+        device: &Device,
+        load: &crate::ModelLoadPlan,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        max_image_cells: usize,
+    ) -> Result<(), String> {
+        if let (Some(handles), Some(vision)) = (&self.vision, definition.vision.as_deref()) {
+            let patch_rows =
+                crate::programs::native_vision::image_patch_classes(max_image_cells, vision)?;
+            self.vision_graphs = Some(Rc::new(
+                crate::programs::native_vision::PreparedVisionGraphs::prepare_classes(
+                    device, handles, load, vision, patch_rows,
+                )
+                .map_err(|error| error.to_string())?,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn conditioning_kernel(
+        &self,
+    ) -> Option<&NativeKernel<magnitude_kernels::conditioning_overlay::Entry>> {
+        self.state.conditioning.as_ref()
     }
 
     pub fn state_graphs(
@@ -843,6 +880,19 @@ impl AttestedPrograms {
         tuning: TuningContext<'_>,
         room: Option<&'_ dyn super::tuning::TuningRoom>,
     ) -> Result<Vec<TunedEntry>, CatalogError> {
+        Self::search_draft_with_cutoff(plan, charges, tuning, room, None)
+    }
+
+    /// Like [`Self::search_draft`], with an optional absolute wall-clock `cutoff`
+    /// independent of `tuning.settings.budget` (which remains part of cache-key
+    /// identity) so multi-rank search enforces one shared allowance across ranks.
+    pub fn search_draft_with_cutoff(
+        plan: &ExecutionPlanDraft,
+        charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+        room: Option<&'_ dyn super::tuning::TuningRoom>,
+        cutoff: Option<std::time::Instant>,
+    ) -> Result<Vec<TunedEntry>, CatalogError> {
         let limits = TuningLimits::of(plan.policy().limits(), plan.load(), tuning.definition);
         Self::preparation_inputs(
             plan.policy().path(),
@@ -856,6 +906,10 @@ impl AttestedPrograms {
             tuning,
             room,
         )
+        .map(|mut inputs| {
+            inputs.cutoff = cutoff;
+            inputs
+        })
         .and_then(NativePreparationCache::search_programs)
         .map_err(|failure| CatalogError::native(charges.device().backend(), failure))
     }
@@ -909,6 +963,7 @@ impl AttestedPrograms {
                 limits.max_rows,
                 limits.max_pass_rows,
             ),
+            cutoff: None,
         })
     }
 

@@ -282,6 +282,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                         inject: (&inject).into(),
                         gated: (&gated).into(),
                         output_weight: (&output.weight).into(),
+                        unrounded: join.unrounded_arg(),
                         output_scale: (&output.operands.scale.tensor).into(),
                         output_bound: (&output.operands.bound.tensor).into(),
                     },

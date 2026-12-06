@@ -1464,6 +1464,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
         streams: Dim::from(stream_count),
         width: Dim::from(streams.as_ref().map_or(0, |streams| streams.streams)),
         class: (pass == 0).then_some("head_entry_rows"),
+        unrounded: false,
     };
     let (attended, state, controls) = attention_graph::attention(
         graph,
@@ -1805,6 +1806,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 streams: Dim::from(context.stream_count),
                 width: Dim::from(numbers.streams.as_ref().map_or(0, |streams| streams.streams)),
                 class: (pass == 0).then_some("head_entry_rows"),
+                unrounded: false,
             };
             crate::operators::dense_ffn::graph::dense(
                 graph,
@@ -1837,6 +1839,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 streams: Dim::from(context.stream_count),
                 width: Dim::from(numbers.streams.as_ref().map_or(0, |streams| streams.streams)),
                 class: (pass == 0).then_some("head_entry_rows"),
+                unrounded: false,
             };
             let (output, step) = routed::routed(
                 graph,

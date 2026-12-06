@@ -1230,6 +1230,7 @@ mod tests {
         let binding = RoutedBinding {
             hidden: HIDDEN,
             experts: EXPERTS,
+            local_experts: EXPERTS,
             selected: SELECTED,
             features: FEATURES,
             shared: FEATURES,
@@ -1350,6 +1351,7 @@ mod tests {
             shape: GeneralRoutedShape {
                 hidden: HIDDEN,
                 experts: EXPERTS,
+                local_experts: EXPERTS,
                 selected: SELECTED,
                 intermediate: FEATURES,
                 expert_hidden: HIDDEN,

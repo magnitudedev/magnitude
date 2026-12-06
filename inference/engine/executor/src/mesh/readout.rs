@@ -1,88 +1,63 @@
-//! Vocab-sharded readout, zero-traffic grammar bitmask slicing, exact
-//! online-softmax / top-k reduction on rank 0, and certified progressive
-//! readout merge.
-//!
-//! Because every rank's vocabulary slice `[v_start, v_end)` is aligned to
-//! `VOCAB_BITMASK_ALIGN` (`32`), the host grammar bitmask `&[u32]` of length
-//! `ceil(V / 32)` slices contiguously into `[v_start / 32 .. ceil(v_end / 32)]`
-//! with **zero cross-GPU grammar traffic**.
+//! Vocab-sharded readout and exact online-softmax / top-k reduction on rank 0.
 //!
 //! Each rank computes a compact [`LocalLogitSummary`] (< 1 KB: `max_logit`,
 //! `sum_exp`, and local top-k candidates) over its local shard and sends only
 //! that summary to rank 0, which combines all ranks via exact online softmax
-//! to match unsharded logits, greedy argmax, top-k/top-p sampling, and
-//! certified progressive readout.
+//! to match unsharded logits, greedy argmax, and top-k/top-p sampling.
+
+use std::cmp::Ordering;
 
 use crate::mesh::plan::VocabShard;
-use magnitude_cost_model::VOCAB_BITMASK_ALIGN;
-
-/// Contiguous slice of the host grammar bitmask `[ceil(V / 32)]` for one rank.
-#[derive(Clone, Copy, Debug)]
-pub struct GrammarMaskSlice<'a> {
-    pub v_start: u64,
-    pub v_end: u64,
-    pub words: &'a [u32],
-}
-
-impl<'a> GrammarMaskSlice<'a> {
-    /// Slice the full host grammar bitmask `&[u32]` for `shard` with zero
-    /// allocation and zero cross-GPU communication.
-    pub fn slice_for(full_mask: &'a [u32], shard: &VocabShard) -> Result<Self, String> {
-        if !shard.range.start.is_multiple_of(VOCAB_BITMASK_ALIGN) {
-            return Err(format!(
-                "vocab shard start {} is not aligned to {VOCAB_BITMASK_ALIGN}",
-                shard.range.start
-            ));
-        }
-        let (start_word, end_word) = shard.grammar_word_range();
-        if end_word > full_mask.len() {
-            return Err(format!(
-                "grammar mask len {} too short for shard words [{start_word}..{end_word})",
-                full_mask.len()
-            ));
-        }
-        Ok(Self {
-            v_start: shard.range.start,
-            v_end: shard.range.end,
-            words: &full_mask[start_word..end_word],
-        })
-    }
-
-    /// True iff `local_index` (`0 .. v_end - v_start`) is permitted by the
-    /// grammar bitmask.
-    #[inline]
-    pub fn is_allowed(&self, local_index: usize) -> bool {
-        let word = local_index / 32;
-        let bit = local_index % 32;
-        self.words
-            .get(word)
-            .is_some_and(|&w| ((w >> bit) & 1) != 0)
-    }
-
-    /// Apply this grammar mask slice in place to a rank's local logits, setting
-    /// disallowed tokens to `f32::NEG_INFINITY`.
-    pub fn mask_logits_in_place(&self, local_logits: &mut [f32]) -> Result<(), String> {
-        let expected = (self.v_end - self.v_start) as usize;
-        if local_logits.len() != expected {
-            return Err(format!(
-                "local logits len {} != shard width {expected}",
-                local_logits.len()
-            ));
-        }
-        for (i, logit) in local_logits.iter_mut().enumerate() {
-            if !self.is_allowed(i) {
-                *logit = f32::NEG_INFINITY;
-            }
-        }
-        Ok(())
-    }
-}
 
 /// One candidate `(global_token_id, logit)` in a compact per-rank summary.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LogitCandidate {
     pub token_id: u32,
     pub logit: f32,
+}
+
+/// Canonical descending order for [`LogitCandidate`] matching GPU
+/// `seismic_argmax_f32` tie-breaking and non-finite semantics:
+///
+/// - Any non-NaN value beats `NaN`.
+/// - Larger IEEE `f32` value wins (`a.logit > b.logit`).
+/// - Equal values — including `-0.0 == +0.0` — break ties by lower `token_id`.
+///
+/// Unlike `f32::total_cmp` (which orders `+0.0 > -0.0`), this treats `-0.0` and
+/// `+0.0` as equal so full-logit readout and greedy-only reduction agree on
+/// signed-zero ties.
+pub fn cmp_logit_candidate(a: &LogitCandidate, b: &LogitCandidate) -> Ordering {
+    match (a.logit.is_nan(), b.logit.is_nan()) {
+        (true, true) => a.token_id.cmp(&b.token_id),
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            if a.logit > b.logit {
+                Ordering::Less
+            } else if a.logit < b.logit {
+                Ordering::Greater
+            } else {
+                a.token_id.cmp(&b.token_id)
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `(cand_val, cand_idx)` strictly beats `(best_val, best_idx)`
+/// under [`cmp_logit_candidate`]: non-NaN beats NaN, `cand_val > best_val` wins,
+/// and ties (including `-0.0 == +0.0`) keep the lower token index.
+#[inline]
+pub fn better_logit(cand_val: f32, cand_idx: u32, best_val: f32, best_idx: u32) -> bool {
+    cmp_logit_candidate(
+        &LogitCandidate {
+            token_id: cand_idx,
+            logit: cand_val,
+        },
+        &LogitCandidate {
+            token_id: best_idx,
+            logit: best_val,
+        },
+    ) == Ordering::Less
 }
 
 /// Compact per-rank logit summary (< 1 KB for typical `top_k <= 64`) sent to
@@ -125,7 +100,10 @@ impl LocalLogitSummary {
             1.0
         };
         let mut max_logit = f32::NEG_INFINITY;
-        for &l in local_logits {
+        for (i, &l) in local_logits.iter().enumerate() {
+            if l.is_nan() || l == f32::INFINITY {
+                return Err(format!("rank {rank} local logit[{i}] is non-finite ({l})"));
+            }
             if l > max_logit {
                 max_logit = l;
             }
@@ -151,11 +129,7 @@ impl LocalLogitSummary {
                 logit,
             })
             .collect();
-        candidates.sort_by(|a, b| {
-            b.logit
-                .total_cmp(&a.logit)
-                .then_with(|| a.token_id.cmp(&b.token_id))
-        });
+        candidates.sort_by(cmp_logit_candidate);
         candidates.truncate(k);
         Ok(Self {
             rank,
@@ -195,6 +169,14 @@ impl GlobalLogitReduction {
         if summaries.is_empty() {
             return Err("GlobalLogitReduction requires at least one rank summary".into());
         }
+        for s in summaries {
+            if s.max_logit.is_nan() || s.max_logit == f32::INFINITY {
+                return Err(format!(
+                    "rank {} summary max_logit is non-finite ({})",
+                    s.rank, s.max_logit
+                ));
+            }
+        }
         let inv_temp = if temperature > 0.0 {
             1.0 / f64::from(temperature)
         } else {
@@ -220,11 +202,7 @@ impl GlobalLogitReduction {
             .iter()
             .flat_map(|s| s.top_k.iter().copied())
             .collect();
-        merged.sort_by(|a, b| {
-            b.logit
-                .total_cmp(&a.logit)
-                .then_with(|| a.token_id.cmp(&b.token_id))
-        });
+        merged.sort_by(cmp_logit_candidate);
         merged.truncate(top_k.max(1));
         Ok(Self {
             global_max,
@@ -254,55 +232,139 @@ impl GlobalLogitReduction {
     }
 }
 
-/// Per-rank certified progressive readout result over one N-sliced vocab shard.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProgressiveShardCertification {
-    pub rank: usize,
-    /// Exact logits for tokens that survived progressive refinement on this
-    /// rank (`exact_candidates` contains every token whose upper bound could
-    /// exceed the rank's local cutoff).
-    pub exact_candidates: Vec<LogitCandidate>,
-    /// Certified upper bound on every pruned (non-refined) token in this rank's
-    /// shard.
-    pub pruned_upper_bound: f32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::sharded::{local_argmax_f32, reduce_shard_argmax};
+    use magnitude_cost_model::IndexRange;
 
-/// Merge certified progressive readout shards on rank 0, verifying that the
-/// global top-1 (or top-k) token strictly exceeds every rank's pruned upper
-/// bound (exact certification invariant).
-pub fn merge_certified_progressive(
-    shards: &[ProgressiveShardCertification],
-) -> Result<LogitCandidate, String> {
-    if shards.is_empty() {
-        return Err("certified progressive merge requires at least one shard".into());
+    fn f32_slice_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
     }
-    let global_pruned_upper = shards
-        .iter()
-        .map(|s| s.pruned_upper_bound)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut best: Option<LogitCandidate> = None;
-    for shard in shards {
-        for &cand in &shard.exact_candidates {
-            best = Some(match best {
-                None => cand,
-                Some(cur) => {
-                    if cand.logit > cur.logit
-                        || (cand.logit == cur.logit && cand.token_id < cur.token_id)
-                    {
-                        cand
-                    } else {
-                        cur
-                    }
-                }
-            });
+
+    fn shard(start: u64, end: u64, total_vocab: u64) -> VocabShard {
+        VocabShard {
+            range: IndexRange::new(start, end),
+            alignment: 1,
+            total_vocab,
         }
     }
-    let winner = best.ok_or("no exact candidates produced by progressive readout")?;
-    if winner.logit < global_pruned_upper {
-        return Err(format!(
-            "progressive readout certification violated: winner logit {} < global pruned upper bound {}",
-            winner.logit, global_pruned_upper
-        ));
+
+    fn run_full_logit_argmax(shards: &[(u64, &[f32])]) -> Result<u32, String> {
+        let total_vocab: u64 = shards.iter().map(|(s, v)| s + v.len() as u64).max().unwrap_or(0);
+        let mut summaries = Vec::with_capacity(shards.len());
+        for (rank, (start, vals)) in shards.iter().enumerate() {
+            let s = shard(*start, *start + vals.len() as u64, total_vocab);
+            summaries.push(LocalLogitSummary::from_local_logits(rank, &s, vals, 1.0, 8)?);
+        }
+        GlobalLogitReduction::reduce(&summaries, 1.0, 8)?
+            .argmax_token()
+            .ok_or_else(|| "GlobalLogitReduction produced no argmax token".to_string())
     }
-    Ok(winner)
+
+    fn run_greedy_only_argmax(shards: &[(u64, &[f32])]) -> Result<u32, String> {
+        let reduced: Vec<(usize, u64, f32, u32)> = shards
+            .iter()
+            .enumerate()
+            .map(|(rank, (start, vals))| {
+                let bytes = f32_slice_to_le_bytes(vals);
+                let (v, idx) = local_argmax_f32(&bytes);
+                (rank, *start, v, idx)
+            })
+            .collect();
+        reduce_shard_argmax(&reduced)
+    }
+
+    #[test]
+    fn signed_zero_ties_match_across_full_and_greedy_paths() {
+        // [-0.0, +0.0]: IEEE -0.0 == +0.0, so lower index (0) wins on both paths.
+        assert!(!better_logit(0.0, 1, -0.0, 0));
+        assert!(better_logit(-0.0, 0, 0.0, 1));
+        assert_eq!(run_full_logit_argmax(&[(0, &[-0.0, 0.0])]).unwrap(), 0);
+        assert_eq!(run_greedy_only_argmax(&[(0, &[-0.0, 0.0])]).unwrap(), 0);
+
+        // [+0.0, -0.0]: lower index (0) wins on both paths.
+        assert!(!better_logit(-0.0, 1, 0.0, 0));
+        assert!(better_logit(0.0, 0, -0.0, 1));
+        assert_eq!(run_full_logit_argmax(&[(0, &[0.0, -0.0])]).unwrap(), 0);
+        assert_eq!(run_greedy_only_argmax(&[(0, &[0.0, -0.0])]).unwrap(), 0);
+    }
+
+    #[test]
+    fn non_finite_nan_and_neg_inf_semantics() {
+        // Direct comparator: non-NaN beats NaN regardless of index order.
+        assert!(better_logit(f32::NEG_INFINITY, 1, f32::NAN, 0));
+        assert!(!better_logit(f32::NAN, 0, f32::NEG_INFINITY, 1));
+        assert!(!better_logit(f32::NAN, 1, f32::NEG_INFINITY, 0));
+        assert!(better_logit(f32::NEG_INFINITY, 0, f32::NAN, 1));
+
+        // Partial-NaN, all-NaN, +inf, and all-`-inf`: BOTH full readout and
+        // greedy-only fail closed (matching GPU `seismic_argmax_f32`).
+        for bad in [
+            &[1.0f32, f32::NAN][..],
+            &[f32::NAN, 1.0][..],
+            &[f32::NAN, f32::NAN][..],
+            &[f32::NAN, f32::NEG_INFINITY][..],
+            &[f32::NEG_INFINITY, f32::NAN][..],
+            &[f32::NEG_INFINITY, f32::NEG_INFINITY][..],
+            &[1.0, f32::INFINITY][..],
+            &[f32::INFINITY, 1.0][..],
+        ] {
+            assert!(
+                run_full_logit_argmax(&[(0, bad)]).is_err(),
+                "full readout must reject {bad:?}"
+            );
+            assert!(
+                run_greedy_only_argmax(&[(0, bad)]).is_err(),
+                "greedy-only must reject {bad:?}"
+            );
+        }
+
+        // Cross-rank partial-NaN on rank 1 must fail closed on BOTH paths.
+        assert!(run_full_logit_argmax(&[(0, &[1.0, 2.0]), (2, &[3.0, f32::NAN])]).is_err());
+        assert!(run_greedy_only_argmax(&[(0, &[1.0, 2.0]), (2, &[3.0, f32::NAN])]).is_err());
+
+        // Masked `-inf` alongside a finite logit picks the finite token on BOTH paths.
+        assert_eq!(
+            run_full_logit_argmax(&[(0, &[1.0, f32::NEG_INFINITY])]).unwrap(),
+            0
+        );
+        assert_eq!(
+            run_greedy_only_argmax(&[(0, &[1.0, f32::NEG_INFINITY])]).unwrap(),
+            0
+        );
+        assert_eq!(
+            run_full_logit_argmax(&[(0, &[f32::NEG_INFINITY, 1.0])]).unwrap(),
+            1
+        );
+        assert_eq!(
+            run_greedy_only_argmax(&[(0, &[f32::NEG_INFINITY, 1.0])]).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn cross_rank_ties_match_across_full_and_greedy_paths() {
+        // Cross-rank signed-zero tie: rank 0 has -0.0 at global token 1,
+        // rank 1 has +0.0 at global token 4. Lower global token (1) must win.
+        let r0 = [-1.0f32, -0.0, -2.0, -3.0];
+        let r1 = [0.0f32, -1.0, -2.0, -3.0];
+        assert_eq!(run_full_logit_argmax(&[(0, &r0), (4, &r1)]).unwrap(), 1);
+        assert_eq!(run_greedy_only_argmax(&[(0, &r0), (4, &r1)]).unwrap(), 1);
+        // Reversed rank submission order must produce the same lowest global token.
+        assert_eq!(run_full_logit_argmax(&[(4, &r1), (0, &r0)]).unwrap(), 1);
+        assert_eq!(run_greedy_only_argmax(&[(4, &r1), (0, &r0)]).unwrap(), 1);
+
+        // Cross-rank finite value tie: rank 0 token 2 == rank 1 token 4 == 3.5.
+        let f0 = [1.0f32, 2.0, 3.5, 0.5];
+        let f1 = [3.5f32, 1.0, 3.5, 0.0];
+        assert_eq!(run_full_logit_argmax(&[(0, &f0), (4, &f1)]).unwrap(), 2);
+        assert_eq!(run_greedy_only_argmax(&[(0, &f0), (4, &f1)]).unwrap(), 2);
+        assert_eq!(run_full_logit_argmax(&[(4, &f1), (0, &f0)]).unwrap(), 2);
+        assert_eq!(run_greedy_only_argmax(&[(4, &f1), (0, &f0)]).unwrap(), 2);
+    }
 }

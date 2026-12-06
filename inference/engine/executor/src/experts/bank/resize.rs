@@ -846,9 +846,91 @@ impl ExpertBank {
         })
     }
 
+    /// Whether this bank has a linked host tier with planned load-time host
+    /// slots awaiting post-startup backing ([`Self::begin_host_backing`]).
+    pub(crate) fn has_planned_host_tier(&self) -> bool {
+        self.plan.host_slots > 0 && self.host_tier().is_some()
+    }
+
+    /// Most host slots in `[0, limit]` that fit within the host tier's current
+    /// charged bytes plus `device_room` additional bytes on the device's
+    /// host-tier heap.
+    pub(super) fn device_host_slots(&self, limit: u64, device_room: u64) -> u64 {
+        let above_floor = self
+            .host_charged()
+            .saturating_add(device_room)
+            .saturating_sub(self.counts.host_charge(0));
+        let shape = crate::experts::derived::BankShape::new(
+            self.plan.tier_block_bytes(BankTier::Host),
+            0,
+            limit,
+            limit,
+        );
+        crate::experts::derived::target_slots(above_floor, &shape, &|s| self.counts.host_charge(s))
+    }
+
+    /// Start background backing of the linked host tier after startup/domain
+    /// allocation, clamped to what the fresh `HostRam` reading and any
+    /// device-side host-tier heap budget (such as Vulkan's GTT heap) admit.
+    /// Shared single owner for both `P = 1` (`ServedBank`) and `P >= 2`
+    /// (`ShardedMeshExecutor`). Idempotent and a no-op when no host tier is
+    /// planned.
+    pub(crate) fn begin_host_backing(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+    ) -> Result<(), DomainError> {
+        if !self.has_planned_host_tier() || self.host_backing_started.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let trimmed = seismic::return_freed_pages();
+        if trimmed > 0 {
+            tracing::info!("returned {trimmed} freed host bytes before host tier backing");
+        }
+        let host_estimate = ledgers.host().estimate();
+        let planned = self.plan.host_slots;
+        let device_room = self.device.host_tier_headroom();
+        let mut clamped = crate::experts::derived::clamped_host_slots(&host_estimate, &self.plan);
+        if let Some(device_room) = device_room {
+            clamped = clamped.min(self.device_host_slots(planned, device_room));
+        }
+        if self.cache.host_opened() {
+            self.cache.fit(BankHolding::Host, self.above_floor(BankTier::Host, clamped));
+        } else if clamped > 0 {
+            let _owner = ledgers.changes().own();
+            let ledger = ledgers.host();
+            while clamped > 0 {
+                let bytes = self.above_floor(BankTier::Host, clamped);
+                match ledger.change(|keeping| {
+                    ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)
+                }) {
+                    Ok(claim) => {
+                        self.cache.open_host(clamped, Some(claim));
+                        break;
+                    }
+                    Err(_) => clamped -= 1,
+                }
+            }
+        }
+        if clamped < planned {
+            tracing::info!(
+                "host tier backing clamped from {planned} to {clamped} host slots after domain allocation \
+                 (live pinned host import room {} bytes, device host-tier headroom {:?} bytes)",
+                host_estimate.pinned_import_room(),
+                device_room,
+            );
+        }
+        if clamped > 0 {
+            if let Err(error) = self.back_host_to(clamped, ledgers.host().clone()) {
+                self.cache.fit(BankHolding::Host, 0);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Back the host tier from the floor it opens at up to `to` host slots
     /// (at most `self.plan.host_slots`, clamped to live post-domain `HostRam`
-    /// pinned room by `ServedBank::begin_host_backing`), on its thread: each
+    /// pinned room by `ExpertBank::begin_host_backing`), on its thread: each
     /// host slot joins the tier as soon as every group holds it, so the load
     /// waits for none of it (backing tens of gigabytes of pinned host storage
     /// before the bank opened held a 6.89 GB load of the 3090 18-26 s, its
@@ -873,7 +955,16 @@ impl ExpertBank {
         if tier.commitment.resizing() {
             return Ok(false);
         }
-        let growing = self.growing(&tier.stores, (&tier.commitment.slots, to), BankTier::Host, Joining::Landed, Some(host_ledger), &tier.thread, wake);
+        let growing = self.growing(
+            &tier.stores,
+            (&tier.commitment.slots, to),
+            BankTier::Host,
+            Joining::Landed,
+            Some(host_ledger),
+            &tier.thread,
+            wake,
+            backing,
+        );
         tier.commitment.resize = Resize::Growing { growing, backing };
         Ok(true)
     }
@@ -893,6 +984,7 @@ impl ExpertBank {
         tier_ledger: Option<Ledger>,
         thread: &StorageThread,
         wake: CompletionWake,
+        yield_active_steps: bool,
     ) -> Growing {
         let (decided, from, charged) = (Instant::now(), slots.load(Ordering::Acquire), stores.charged());
         let (shared, slots, stop) = (self.watcher.shared().clone(), slots.clone(), Arc::new(AtomicBool::new(false)));
@@ -903,7 +995,7 @@ impl ExpertBank {
         let device = self.device.clone();
         let prefill_idle_class_bytes = self.plan.prefill_idle_class_bytes;
         let done = thread.run(wake, move || {
-            let slot = || shared.backing_slot(&stopping);
+            let slot = || shared.backing_slot(&stopping, yield_active_steps);
             // For `BankTier::Host`, check live pinned HostRam headroom through
             // the single `Estimate::live_pinned_headroom` owner (and any
             // device-side host-tier heap budget such as Vulkan GTT) before each
@@ -1208,7 +1300,7 @@ impl ExpertBank {
             Placer::Tier => Joining::Bank,
             Placer::Bank => Joining::Landed,
         };
-        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake);
+        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake, false);
         commitment.resize = Resize::Growing { growing, backing: false };
         Ok(BankStep::Begun(BankTier::Bank))
     }

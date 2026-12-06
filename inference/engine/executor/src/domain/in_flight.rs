@@ -493,7 +493,7 @@ impl<F: ProgramFamily> TargetFlight<F> {
     }
 }
 
-pub(super) fn decode_selected(bytes: &[u8]) -> Result<Vec<Selected>, String> {
+pub(crate) fn decode_selected(bytes: &[u8]) -> Result<Vec<Selected>, String> {
     if !bytes.len().is_multiple_of(8) {
         return Err("selection byte count is not a row multiple".into());
     }

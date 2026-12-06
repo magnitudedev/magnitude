@@ -2875,6 +2875,9 @@ impl TuningInputs<'_, '_> {
             return Err(format!("{slots} slots cannot share {rows} rows"));
         }
         let spans = histories.iter().map(Vec::len).max().unwrap_or(0);
+        let vocabulary = usize::try_from(self.definition.decoder.active_vocabulary())
+            .map_err(|_| "vocabulary exceeds usize")?;
+        let token_mod = i32::try_from(vocabulary.min(1024)).unwrap_or(1024).max(1);
         let mut row_index = 0i32;
         let packed = histories
             .iter()
@@ -2888,7 +2891,7 @@ impl TuningInputs<'_, '_> {
                             let destination = appends + row_index;
                             row_index += 1;
                             Row {
-                                token: (offset as i32 * 7919 + slot as i32) % 1024,
+                                token: (offset as i32 * 7919 + slot as i32) % token_mod,
                                 coordinates: [position, position, position, 0],
                                 // One Token history domain.
                                 histories: vec![RowHistory {
@@ -2910,8 +2913,6 @@ impl TuningInputs<'_, '_> {
                 }
             })
             .collect::<Vec<_>>();
-        let vocabulary = usize::try_from(self.definition.decoder.active_vocabulary())
-            .map_err(|_| "vocabulary exceeds usize")?;
         // The span class a store seals for the most spans a row sees.
         let limits = ClassLimits {
             rows,
@@ -4133,6 +4134,12 @@ pub(crate) struct Tuner<'a> {
     /// When the search under way ends on the tuning clock: the tuning
     /// budget from when it began, extended by mandatory formation (`census`).
     deadline: Duration,
+    /// Optional absolute wall-clock cutoff (independent of `settings.budget`
+    /// cache identity) used by multi-rank search so optional work takes the
+    /// earlier of the local deadline and this outer cutoff, advanced by
+    /// mandatory `census_elapsed` so mandatory formation never starves optional
+    /// search.
+    cutoff: Option<Instant>,
     /// Wall-clock time spent in mandatory formation (`census`) across rounds,
     /// excluded from the optional search budget and progress clock.
     census_elapsed: Duration,
@@ -4500,6 +4507,7 @@ impl<'a> Tuner<'a> {
             first_load_search: false,
             searches: 1,
             deadline: context.settings.budget,
+            cutoff: None,
             census_elapsed: Duration::ZERO,
             spent: None,
             tuned: Vec::new(),
@@ -4553,6 +4561,16 @@ impl<'a> Tuner<'a> {
     /// Hold the search to `room`.
     pub fn held_to(mut self, room: Option<&'a dyn TuningRoom>) -> Self {
         self.room = room;
+        self
+    }
+
+    /// Cap optional search admission at the absolute wall-clock `cutoff`
+    /// independently of `settings.budget` (which remains part of cache-key
+    /// identity). Mandatory census still finishes and excludes `census_elapsed`
+    /// from both `self.deadline` and `cutoff`; optional work takes the earlier
+    /// of the shifted `self.deadline` and shifted `cutoff`.
+    pub(crate) fn with_cutoff(mut self, cutoff: Instant) -> Self {
+        self.cutoff = Some(cutoff);
         self
     }
 
@@ -4820,7 +4838,7 @@ impl<'a> Tuner<'a> {
         };
         let census_elapsed = census_started.elapsed();
         self.census_elapsed += census_elapsed;
-        self.deadline += census_elapsed;
+        advance_budgets_by_census(&mut self.deadline, &mut self.cutoff, census_elapsed);
         if searches {
             self.report_progress();
         }
@@ -4837,7 +4855,7 @@ impl<'a> Tuner<'a> {
             unreachable!("a search follows the census");
         };
         let clock = Elapsed(self.started);
-        let budget = self.deadline;
+        let budget = optional_search_budget(self.started, self.deadline, self.cutoff);
         let indices = units
             .iter()
             .enumerate()
@@ -6622,6 +6640,78 @@ mod estimated_times_tests {
         let (ssm_bytes_128, ssm_flops_128) = estimated_point_work(&ssm_128, &shape(1));
         assert!(ssm_bytes_128 > ssm_bytes_64 * 1.9);
         assert!(ssm_flops_128 > ssm_flops_64 * 1.9);
+    }
+}
+
+/// Shift local `deadline` and any outer `cutoff` by mandatory `census_elapsed`
+/// so mandatory canonical formation never starves optional challenger search.
+fn advance_budgets_by_census(
+    deadline: &mut Duration,
+    cutoff: &mut Option<Instant>,
+    census_elapsed: Duration,
+) {
+    *deadline += census_elapsed;
+    if let Some(cutoff) = cutoff {
+        *cutoff += census_elapsed;
+    }
+}
+
+/// Effective optional-search budget on `started`'s clock: takes the earlier of
+/// the local `deadline` (extended by `census_elapsed`) and any outer `cutoff`
+/// shared across ranks (likewise shifted by `census_elapsed`).
+fn optional_search_budget(
+    started: Instant,
+    deadline: Duration,
+    cutoff: Option<Instant>,
+) -> Duration {
+    match cutoff {
+        Some(cutoff) => deadline.min(cutoff.saturating_duration_since(started)),
+        None => deadline,
+    }
+}
+
+#[cfg(test)]
+mod cutoff_tests {
+    use super::*;
+
+    #[test]
+    fn expired_outer_cutoff_after_census_yields_zero_remaining_optional_budget() {
+        use allocation::Clock;
+        let now = Instant::now();
+        // Started 12s ago: 5s mandatory census + 7s post-census search already elapsed.
+        let started = now - Duration::from_secs(12);
+        let census_elapsed = Duration::from_secs(5);
+        let mut deadline = Duration::from_secs(60);
+        let mut cutoff = Some(started + Duration::from_secs(6));
+        advance_budgets_by_census(&mut deadline, &mut cutoff, census_elapsed);
+        assert_eq!(deadline, Duration::from_secs(65));
+        assert_eq!(cutoff, Some(started + Duration::from_secs(11)));
+        let budget = optional_search_budget(started, deadline, cutoff);
+        let clock = Elapsed(started);
+        assert_eq!(
+            budget.saturating_sub(clock.now()),
+            Duration::ZERO,
+            "expired shifted outer cutoff after post-census search must leave zero optional budget"
+        );
+    }
+
+    #[test]
+    fn census_elapsed_is_excluded_from_cutoff_preserving_optional_budget() {
+        use allocation::Clock;
+        let now = Instant::now();
+        // Started 10s ago and spent the entire 10s in mandatory census, with a 4s outer cutoff.
+        let started = now - Duration::from_secs(10);
+        let census_elapsed = Duration::from_secs(10);
+        let mut deadline = Duration::from_secs(60);
+        let mut cutoff = Some(started + Duration::from_secs(4));
+        advance_budgets_by_census(&mut deadline, &mut cutoff, census_elapsed);
+        let budget = optional_search_budget(started, deadline, cutoff);
+        let clock = Elapsed(started);
+        let remaining = budget.saturating_sub(clock.now());
+        assert!(
+            remaining > Duration::from_secs(3) && remaining <= Duration::from_secs(4),
+            "census_elapsed must be excluded from cutoff so optional search retains ~4s (got {remaining:?})"
+        );
     }
 }
 

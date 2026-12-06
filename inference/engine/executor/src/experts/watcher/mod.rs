@@ -264,6 +264,13 @@ struct Policy {
 /// The write of policy words a run's encoding reads ([`Shared::stage_policy`]).
 pub(super) type PolicyWrite = Box<dyn FnOnce(&residency::PolicyWords) + Send>;
 
+/// How long the load must stay continuously idle after a step ends before
+/// background host-tier backing (`yield_active_steps == true`) acquires a
+/// slot for `cuMemHostRegister` / `Context::changing_memory`. Bridges the
+/// sub-millisecond gap between consecutive synchronous decode steps so a
+/// decode burst never stalls on a host-memory registration.
+const BACKING_IDLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// A growth's slot being backed ([`Shared::backing_slot`]), until it drops:
 /// then the load is told, as a hold waits on it.
 pub(in crate::experts) struct BackingSlot<'s>(&'s Shared);
@@ -386,17 +393,48 @@ impl Shared {
     /// its slots, until the hold ends, a step begins (serving never waits
     /// on a measurement) or `stop` ends the growth (a shrink's, or the
     /// measurement's claim, `ExpertBank::stop_growth`); none where it
-    /// stopped. The slot is marked backing first, so no hold reads it
-    /// quiet while it begins.
-    pub(in crate::experts) fn backing_slot(&self, stop: &std::sync::atomic::AtomicBool) -> Option<BackingSlot<'_>> {
-        let holds = || self.traffic_held() && self.steps.idle();
+    /// stopped. When `yield_active_steps` is set (background initial
+    /// host-tier backing), the growth also yields between slots while any
+    /// step is active or within [`BACKING_IDLE_DEBOUNCE`] after the last
+    /// step ended, so `Registered::new` (`Context::changing_memory`) does
+    /// not stall an in-flight or back-to-back host-gated decode step. The
+    /// slot is marked backing first, so no hold reads it quiet while it
+    /// begins.
+    pub(in crate::experts) fn backing_slot(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        yield_active_steps: bool,
+    ) -> Option<BackingSlot<'_>> {
+        enum Wait {
+            Ready,
+            UntilEvent,
+            Debounce(std::time::Duration),
+        }
+        let wait_state = || {
+            if yield_active_steps {
+                if self.traffic_held() {
+                    return Wait::UntilEvent;
+                }
+                match self.steps.idle_since_end() {
+                    None => Wait::UntilEvent,
+                    Some(elapsed) => match BACKING_IDLE_DEBOUNCE.checked_sub(elapsed) {
+                        Some(remaining) if !remaining.is_zero() => Wait::Debounce(remaining),
+                        _ => Wait::Ready,
+                    },
+                }
+            } else if self.traffic_held() && self.steps.idle() {
+                Wait::UntilEvent
+            } else {
+                Wait::Ready
+            }
+        };
         loop {
             self.backing.store(true, std::sync::atomic::Ordering::Release);
             let slot = BackingSlot(self);
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
-            if !holds() {
+            if matches!(wait_state(), Wait::Ready) {
                 return Some(slot);
             }
             // Unmarked (an event), then waited past what is seen once
@@ -404,8 +442,13 @@ impl Shared {
             // after is missed, and a stop landing before is never waited past.
             drop(slot);
             let seen = self.events().seen();
-            if holds() && !stop.load(std::sync::atomic::Ordering::Acquire) {
-                self.events().wait(seen);
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            match wait_state() {
+                Wait::Ready => {}
+                Wait::UntilEvent => self.events().wait(seen),
+                Wait::Debounce(remaining) => self.events().wait_at_most(seen, remaining),
             }
         }
     }
@@ -1293,6 +1336,61 @@ impl Watcher {
         &self.shared
     }
 
+    /// Configure static Expert-Parallelism ownership `[start, end)` on every
+    /// target streamed layer (`!layer.draft`) so `streaming_resolve` serves only
+    /// `[start, end)` on this rank, or clear masking (`None`) for unsharded `P = 1`.
+    pub(crate) fn configure_owned_experts(&self, owned: Option<(u64, u64)>) -> Result<(), String> {
+        let (start_i32, end_i32, end_u64) = match owned {
+            Some((start, end)) => {
+                if start > end {
+                    return Err(format!("invalid EP expert range [{start}, {end})"));
+                }
+                let start_i32 =
+                    i32::try_from(start).map_err(|_| format!("EP own_start {start} overflows i32"))?;
+                let end_i32 =
+                    i32::try_from(end).map_err(|_| format!("EP own_end {end} overflows i32"))?;
+                (start_i32, end_i32, end)
+            }
+            None => (0, 0, 0),
+        };
+        let held = residency::lock(&self.state);
+        if let Some((start, _)) = owned {
+            for (index, layer) in held.core.layers.iter().enumerate() {
+                if !layer.draft && end_u64 > layer.experts as u64 {
+                    return Err(format!(
+                        "streamed layer {index} EP range [{start}, {end_u64}) exceeds layer experts {}",
+                        layer.experts
+                    ));
+                }
+            }
+        }
+        let written = held.shared.steps.while_idle(|| {
+            for (index, layer) in held.core.layers.iter().enumerate() {
+                let (masked, start, end) = if owned.is_some() && !layer.draft {
+                    (1, start_i32, end_i32)
+                } else {
+                    (0, 0, 0)
+                };
+                layer
+                    .policy
+                    .store(magnitude_kernels::constants::POLICY_OWN_MASKED as usize, masked);
+                layer
+                    .policy
+                    .store(magnitude_kernels::constants::POLICY_OWN_START as usize, start);
+                layer
+                    .policy
+                    .store(magnitude_kernels::constants::POLICY_OWN_END as usize, end);
+                if let Some(mirror) = &held.shared.mirror {
+                    mirror.mark_policy_dirty(index);
+                }
+            }
+        });
+        if written.is_none() {
+            return Err("cannot configure EP ownership while steps are in flight".to_owned());
+        }
+        Ok(())
+    }
+
     /// Whether bank record `record` of group `group` is lent to a prompt
     /// group.
     #[cfg(test)]
@@ -1302,51 +1400,12 @@ impl Watcher {
 
     /// Claim unified VRAM slots in `group` for a phase's on-demand decode DMA
     /// misses in a single `residency::lock_deferred` hold, synchronously
-    /// updating `m_active`, draining completed `Staging`/`Releasing`/deferred
-    /// demand slots, finishing previous layer(s)' completed `DemandLanding`
-    /// slots first, reclaiming already-served `Record::Held` victims if
-    /// `Free + StageIdle` are exhausted, and replenishing `Free` headroom at
-    /// the end of the same lock hold.
+    /// claim, retiring `finish` first while updating `m_active`, draining
+    /// completed `Staging`/`Releasing`/deferred demand slots, finishing
+    /// previous layer(s)' completed `DemandLanding` slots first, reclaiming
+    /// already-served `Record::Held` victims if `Free + StageIdle` are
+    /// exhausted, and replenishing `Free` headroom at the end of the same lock hold.
     #[allow(clippy::too_many_arguments)]
-    /// Resolve a `front_sources` / `back_sources` word (`>= 0` VRAM slot or
-    /// `<= -2` host-tier record) to its expert index in `group`.
-    pub(in crate::experts) fn decode_source_expert(
-        &self,
-        group: usize,
-        raw_word: i32,
-    ) -> Option<u32> {
-        let held = residency::lock_deferred(&self.state);
-        held.core
-            .directory
-            .decode_source_expert(group, raw_word)
-            .map(|(_, e)| e)
-    }
-
-    /// Return the actual host-tier record slot holding `(layer, expert)` in
-    /// `group`, or `None` if not currently resident in host RAM.
-    pub(in crate::experts) fn host_tier_slot(
-        &self,
-        group: usize,
-        layer: usize,
-        expert: u32,
-    ) -> Option<u32> {
-        let held = residency::lock_deferred(&self.state);
-        held.core.directory.host_tier_slot(group, layer, expert)
-    }
-
-    /// Synchronously retire completed prefill seed commits through
-    /// `steps.frontier()` and snapshot strictly `Record::Held` GPU Tier-0
-    /// slots, returning `None` if any seed, `LinkMover` promotion, or
-    /// `DemandLanding` commitment is still pending settlement.
-    pub(in crate::experts) fn snapshot_settled_gpu_tier0_slots(
-        &self,
-        stacks: &[(u32, u32, u32)],
-    ) -> Option<Vec<(u32, u32, u32, u32)>> {
-        let mut held = residency::lock_deferred(&self.state);
-        let _ = held.retire();
-        held.core.directory.snapshot_settled_gpu_tier0_slots(stacks)
-    }
-
     pub(in crate::experts) fn claim_demand_slots(
         &self,
         group: usize,

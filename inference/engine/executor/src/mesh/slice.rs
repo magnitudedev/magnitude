@@ -38,6 +38,10 @@ pub enum AxisSlice {
     Cols { start: u64, len: u64 },
     /// Disjoint N-axis row slices `(start, len)` concatenated in order.
     MultiRows(Vec<(u64, u64)>),
+    /// Contiguous leading-axis (axis 0) slice `[start, start + len)` for 3D
+    /// expert stacks `[E, N, K]` (or 1D per-expert scales `[E]`) under Expert
+    /// Ownership (E-split). Zero K/N alignment constraints.
+    Leading { start: u64, len: u64 },
 }
 
 impl AxisSlice {
@@ -58,7 +62,7 @@ impl AxisSlice {
         if full_shape.len() == 1 {
             return match self {
                 Self::Full => Ok(full_shape.to_vec()),
-                Self::Rows { start, len } => {
+                Self::Rows { start, len } | Self::Leading { start, len } => {
                     let end = start
                         .checked_add(*len)
                         .ok_or_else(|| "1D row slice range overflow".to_owned())?;
@@ -123,6 +127,23 @@ impl AxisSlice {
                         .ok_or_else(|| "MultiRows total length overflow".to_owned())?;
                 }
                 out[n_axis] = total;
+            }
+            Self::Leading { start, len } => {
+                if full_shape.len() < 3 {
+                    return Err(format!(
+                        "Leading slice requires >=3D tensor (or 1D), got {full_shape:?}"
+                    ));
+                }
+                let end = start
+                    .checked_add(*len)
+                    .ok_or_else(|| "Leading slice range overflow".to_owned())?;
+                if *len == 0 || end > full_shape[0] {
+                    return Err(format!(
+                        "Leading slice [{start}..{end}) out of bounds for axis0={}",
+                        full_shape[0]
+                    ));
+                }
+                out[0] = *len;
             }
         }
         Ok(out)
@@ -227,6 +248,8 @@ pub fn validate_slice(
             | WeightKind::KeyShortConvDynamic
             | WeightKind::ValueShortConvDynamic
             | WeightKind::AttentionOutputGrouped
+            | WeightKind::RecurrentAlpha
+            | WeightKind::RecurrentBeta
     );
     let n_align = if per_head_rows || full_shape.len() == 1 {
         grid.map_or(1, |g| g.tile[0].max(1))
@@ -272,6 +295,7 @@ pub fn validate_slice(
                 }
             }
         }
+        AxisSlice::Leading { .. } => {}
     }
     Ok(sliced)
 }
@@ -317,7 +341,7 @@ pub fn slice_raw_bytes(
             ));
         }
         return match slice {
-            AxisSlice::Rows { start, len } => {
+            AxisSlice::Rows { start, len } | AxisSlice::Leading { start, len } => {
                 let s = usize::try_from(*start).map_err(|_| "start overflow")?;
                 let l = usize::try_from(*len).map_err(|_| "len overflow")?;
                 let end = s.checked_add(l).ok_or("1D slice overflow")?;
@@ -427,6 +451,36 @@ pub fn slice_raw_bytes(
             }
             Ok(out)
         }
+        AxisSlice::Leading { start, len } => {
+            if full_shape.len() < 3 {
+                return Err(format!(
+                    "Leading raw slice requires >=3D tensor, got {full_shape:?}"
+                ));
+            }
+            let axis0 = full_shape[0];
+            let end = start
+                .checked_add(*len)
+                .ok_or("Leading slice overflow")?;
+            if *len == 0 || end > axis0 {
+                return Err(format!(
+                    "Leading slice [{start}..{end}) exceeds axis0={axis0}"
+                ));
+            }
+            let inner_batches: u64 = full_shape[1..n_axis].iter().copied().product::<u64>().max(1);
+            let unit_bytes = usize::try_from(inner_batches)
+                .ok()
+                .and_then(|b| b.checked_mul(matrix_bytes))
+                .ok_or("Leading unit byte size overflow")?;
+            let byte_start = usize::try_from(*start)
+                .ok()
+                .and_then(|s| s.checked_mul(unit_bytes))
+                .ok_or("Leading byte_start overflow")?;
+            let byte_len = usize::try_from(*len)
+                .ok()
+                .and_then(|l| l.checked_mul(unit_bytes))
+                .ok_or("Leading byte_len overflow")?;
+            Ok(full_bytes[byte_start..byte_start + byte_len].to_vec())
+        }
     }
 }
 
@@ -531,6 +585,36 @@ pub fn slice_grid_bytes(
                 }
             }
             Ok(out)
+        }
+        AxisSlice::Leading { start, len } => {
+            if full_shape.len() < 3 {
+                return Err(format!(
+                    "Leading grid slice requires >=3D tensor, got {full_shape:?}"
+                ));
+            }
+            let axis0 = full_shape[0];
+            let end = start
+                .checked_add(*len)
+                .ok_or("Leading grid slice overflow")?;
+            if *len == 0 || end > axis0 {
+                return Err(format!(
+                    "Leading grid slice [{start}..{end}) exceeds axis0={axis0}"
+                ));
+            }
+            let inner_batches: u64 = full_shape[1..n_axis].iter().copied().product::<u64>().max(1);
+            let unit_bytes = usize::try_from(inner_batches)
+                .ok()
+                .and_then(|b| b.checked_mul(grid_mat_bytes))
+                .ok_or("Leading grid unit bytes overflow")?;
+            let byte_start = usize::try_from(*start)
+                .ok()
+                .and_then(|s| s.checked_mul(unit_bytes))
+                .ok_or("Leading grid byte_start overflow")?;
+            let byte_len = usize::try_from(*len)
+                .ok()
+                .and_then(|l| l.checked_mul(unit_bytes))
+                .ok_or("Leading grid byte_len overflow")?;
+            Ok(full_grid_bytes[byte_start..byte_start + byte_len].to_vec())
         }
     }
 }

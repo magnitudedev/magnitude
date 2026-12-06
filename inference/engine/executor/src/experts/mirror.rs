@@ -264,7 +264,7 @@ pub(in crate::experts) struct DeviceTableMirror {
 }
 
 impl DeviceTableMirror {
-    fn from_parts(
+    pub(in crate::experts) fn from_parts(
         charges: &Charges,
         policy_host: Vec<Tensor>,
         policy_dev: Vec<Tensor>,

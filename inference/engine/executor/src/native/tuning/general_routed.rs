@@ -27,12 +27,13 @@ use magnitude_kernels::{
 };
 use seismic::{BuildError, Element, Tensor};
 
-/// The fused cases' routing shape for the synthetic tables.
+/// The fused cases' routing shape for the synthetic tables (local expert-stack
+/// extent, equal to `shape.experts` when all experts live on one rank).
 pub(crate) fn routing_shape(binding: &GeneralRoutedBinding) -> RoutedShape {
     let shape = binding.shape;
     RoutedShape {
         hidden: shape.expert_hidden,
-        experts: shape.experts,
+        experts: shape.local_experts,
         selected: shape.selected,
         features: shape.intermediate,
         shared: 0,
@@ -387,7 +388,8 @@ impl RoutedExpandDecodeTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let shape = self.binding.shape;
-        let [_, statics @ ..] = shape.expert_dimensions(0);
+        let [_, mut statics @ ..] = shape.expert_dimensions(0);
+        statics[1] = ("E", self.experts);
         let scales = ExpansionScales::statics(inputs, &self.scopes, shape.experts_expansion.gated)?;
         Ok([statics.as_slice(), &scales].concat())
     }
@@ -427,7 +429,7 @@ impl EntryTuning for RoutedGateUpTuning {
             b.expert_gate.unwrap_or(b.expert_up).name(),
             b.expert_up.name(),
             b.activation.name(),
-            experts_text(self.0.experts, b.shape.experts)
+            experts_text(self.0.experts, b.shape.local_experts)
         )
     }
 
@@ -518,7 +520,7 @@ impl EntryTuning for RoutedUpTuning {
             "EUW={},A={}{}",
             b.expert_up.name(),
             b.activation.name(),
-            experts_text(self.0.experts, b.shape.experts)
+            experts_text(self.0.experts, b.shape.local_experts)
         )
     }
 
@@ -605,12 +607,13 @@ impl EntryTuning for RoutedDownTuning {
             b.expert_down.name(),
             b.activation.name(),
             sum_element(&b).name(),
-            experts_text(self.experts, b.shape.experts)
+            experts_text(self.experts, b.shape.local_experts)
         )
     }
 
     fn statics(&self, _: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
-        let [_, statics @ ..] = self.binding.shape.expert_dimensions(0);
+        let [_, mut statics @ ..] = self.binding.shape.expert_dimensions(0);
+        statics[1] = ("E", self.experts);
         Ok(statics.to_vec())
     }
 
@@ -871,7 +874,7 @@ impl RoutedExpertTilesTuning {
         let shape = self.binding.shape;
         let mut statics = vec![
             ("H", shape.expert_hidden),
-            ("E", shape.experts),
+            ("E", shape.local_experts),
             ("F", shape.intermediate),
             ("T", TILE_ROWS),
             ("CD", self.chunk_div.max(1)),
@@ -887,7 +890,7 @@ impl RoutedExpertTilesTuning {
     fn routed_work(&self, projections: u64) -> RoutedWork {
         let shape = self.binding.shape;
         RoutedWork {
-            experts: shape.experts,
+            experts: shape.local_experts,
             selected: shape.selected,
             projections,
             hidden: shape.expert_hidden,

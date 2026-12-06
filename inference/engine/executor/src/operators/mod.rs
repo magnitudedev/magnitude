@@ -112,6 +112,10 @@ pub(crate) struct Join {
     pub width: Dim,
     /// The class dimension the joined rows follow in their graph, if any.
     pub class: Option<&'static str>,
+    /// Whether `attention_output` skips `round_A` to emit an unrounded F32
+    /// partial for a sharded `ExactF32` AllReduce that applies one `round_A`
+    /// after summing across ranks and before adding the residual.
+    pub unrounded: bool,
 }
 
 impl Join {
@@ -123,6 +127,7 @@ impl Join {
             streams: Dim::from(1),
             width: Dim::from(0),
             class,
+            unrounded: false,
         }
     }
 
@@ -138,7 +143,20 @@ impl Join {
             streams: Dim::from(geometry.streams),
             width: Dim::from(geometry.join_width()),
             class,
+            unrounded: false,
         }
+    }
+
+    /// Emit unrounded F32 partials (skipping `round_A` in `attention_output`)
+    /// so a sharded `ExactF32` AllReduce applies one `round_A` after summing.
+    pub(crate) fn unrounded(mut self) -> Self {
+        self.unrounded = true;
+        self
+    }
+
+    /// The `unrounded` scalar argument for `attention_output`.
+    pub(crate) fn unrounded_arg(&self) -> Argument<i32> {
+        i32::from(self.unrounded).into()
     }
 
     /// The inject port an output entry over `rows` rows binds: the mix

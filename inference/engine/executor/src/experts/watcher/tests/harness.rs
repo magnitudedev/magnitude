@@ -280,6 +280,29 @@ pub(super) fn hosted(name: &str, records: u64, tier: u32) -> Harness {
     hosted_layers(name, records, 1, tier)
 }
 
+/// [`hosted`] with a [`crate::experts::mirror::DeviceTableMirror`] attached to
+/// the watcher's `policy` tables so tests can verify discrete-VRAM policy sync.
+pub(super) fn hosted_mirrored(name: &str, records: u64, tier: u32) -> Harness {
+    lending_windowed_passes_with_stacks_and_transport_and_mirror(
+        name,
+        EXPERTS,
+        records,
+        1,
+        1,
+        STAGING,
+        DECODE,
+        tier,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        PLACES as usize,
+        PLACES as usize,
+        None,
+        true,
+    )
+}
+
 /// [`hosted`] of `layers` layers, one group.
 pub(super) fn hosted_layers(name: &str, records: u64, layers: usize, tier: u32) -> Harness {
     lending(name, EXPERTS, records, layers, STAGING, DECODE, tier, Placer::Tier, false)
@@ -518,6 +541,45 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
     window_slots: usize,
     pass_launches: usize,
     transport_override: Option<Arc<crate::experts::transport::ExpertTransport>>,
+) -> Harness {
+    lending_windowed_passes_with_stacks_and_transport_and_mirror(
+        name,
+        stored,
+        records,
+        layers,
+        stacks,
+        staging_records,
+        conveying,
+        tier,
+        placer,
+        promotes,
+        bank_lent,
+        whole,
+        window_slots,
+        pass_launches,
+        transport_override,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
+    name: &str,
+    stored: usize,
+    records: u64,
+    layers: usize,
+    stacks: usize,
+    staging_records: u32,
+    conveying: Conveying,
+    tier: u32,
+    placer: Placer,
+    promotes: bool,
+    bank_lent: usize,
+    whole: bool,
+    window_slots: usize,
+    pass_launches: usize,
+    transport_override: Option<Arc<crate::experts::transport::ExpertTransport>>,
+    attach_mirror: bool,
 ) -> Harness {
     let layer_window = EXPERTS.min(window_slots);
     let window_count = EXPERTS.div_ceil(window_slots) as u64;
@@ -785,7 +847,33 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
         line: None,
         transport,
         prefill_converter: None,
-        mirror: None,
+        mirror: attach_mirror.then(|| {
+            let policy_host: Vec<_> = all.iter().map(|layer| layer.5.tensor().clone()).collect();
+            let policy_dev: Vec<_> = policy_host
+                .iter()
+                .map(|host| seismic::Tensor::mirrored(&charges, host).unwrap())
+                .collect();
+            let policy_dirty = (0..policy_host.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(true))
+                .collect();
+            let tier_none: Vec<Option<seismic::Tensor>> = vec![None; policy_host.len()];
+            let tier_dirty = (0..policy_host.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect();
+            crate::experts::mirror::DeviceTableMirror::from_parts(
+                &charges,
+                policy_host,
+                policy_dev,
+                policy_dirty,
+                tier_none.clone(),
+                tier_none,
+                tier_dirty,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+        }),
         trip: Box::new(move |report: String| *tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report)),
     }, Box::new(|| crate::experts::exchange::Bounds {
         // Synthetic 48-byte fixture reads complete in nanoseconds from page

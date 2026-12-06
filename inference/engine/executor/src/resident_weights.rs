@@ -188,6 +188,9 @@ pub struct ResidentTarget {
     /// The expert bank of a load that streams its routed experts: it holds
     /// the banked expert stacks, which `sublayers` does not.
     pub(crate) bank: Option<std::sync::Arc<crate::experts::ExpertBank>>,
+    /// Ledgers captured when this target opened on `ResidencyStore::for_target`
+    /// or `prepare_target_bank`, enabling deferred/post-load host-tier backing.
+    pub(crate) ledgers: Option<crate::memory::ledger::DeviceLedgers>,
     /// The residency cache that imported the target: its target imports'
     /// bytes, as imported, are the target's resident imports' (a streamed
     /// table's stagings at the floor's class; those it holds beyond it for
@@ -315,7 +318,6 @@ pub(crate) fn import_target(
     open_bank: bool,
     place_process: bool,
 ) -> Result<ResidentTarget, ResidencyError> {
-    validate_definition_package(definition, package)?;
     let decoder = &definition.decoder;
     let activation = activation_dtype(decoder.activation_dtype);
     let target = package.target();
@@ -449,6 +451,7 @@ pub(crate) fn import_target(
         } else {
             None
         },
+        ledgers: residency.ledgers().cloned(),
         imports: residency.imports(),
     })
 }
@@ -539,7 +542,6 @@ pub(crate) fn import_optional_head(
     residency: &mut ResidencyStore,
     charges: &seismic::Charges,
 ) -> Result<Option<ResidentHead>, ResidencyError> {
-    validate_definition_package(definition, package)?;
     let decoder = &definition.decoder;
     let activation = activation_dtype(decoder.activation_dtype);
     if let Some(draft) = &definition.draft {
@@ -707,7 +709,6 @@ pub(crate) fn import_optional_vision(
     residency: &mut ResidencyStore,
     charges: &seismic::Charges,
 ) -> Result<Option<ResidentVision>, ResidencyError> {
-    validate_definition_package(definition, package)?;
     definition
         .vision
         .as_ref()
@@ -720,8 +721,15 @@ pub(crate) fn validate_definition_package(
     definition: &ModelDefinition,
     package: &Package,
 ) -> Result<(), ResidencyError> {
-    definition
-        .validate()
+    validate_definition_package_for_owned(definition, package, None)
+}
+
+pub(crate) fn validate_definition_package_for_owned(
+    definition: &ModelDefinition,
+    package: &Package,
+    owned_experts: Option<u64>,
+) -> Result<(), ResidencyError> {
+    crate::mesh::plan::validate_sharded_definition(definition, owned_experts)
         .map_err(|error| invalid(format!("invalid model definition: {error}")))?;
     validate_projector_binding(definition.vision.is_some(), package.projector().is_some())?;
     // A package may carry a draft the definition leaves unselected; a bound
@@ -811,5 +819,269 @@ mod tests {
                 .to_string(),
             "model definition requires a projector component, but the package has none"
         );
+    }
+
+    #[test]
+    fn load_target_without_bank_for_owned_experts_validates_and_imports_expert_owned() {
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use magnitude_artifacts::gguf::Encoding;
+        use magnitude_cost_model::{
+            solve_placement, DeviceCapability, ExpertPlacement, IndexRange, InterconnectKind,
+            LinkCurve, ModelGeometry, PlacementInput, WorkloadPrior,
+        };
+        use magnitude_state::KvCodec;
+        use seismic::{BackendName, Charges, Devices, Grid};
+
+        use crate::memory::ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape};
+        use crate::memory::ClaimDemand;
+        use crate::mesh::{plan_sharded_state, shard_model_definition, MeshShardPlan};
+        use crate::planning::fixtures::{
+            fixture_manifest, routed_fixture_definition, RoutedShape,
+        };
+        use crate::planning::{ComponentSelection, ExecutionPlanner, PlannedMethod, ResourcePlanner};
+        use crate::platform::{DeviceRequest, ReleaseRate};
+        use crate::{
+            AttestedPrograms, DeviceReader, ExecutionPath, LoadPools, MachineReading,
+            ResolvedNumericalProfile, ResourceDomainId, TuningContext, TuningSettings,
+            UnpreparedUnits, UnreportedTuning,
+        };
+
+        let (dir, definition, package) = crate::domain::fixtures::loaded::fixture_with(
+            "expert_owned_import",
+            routed_fixture_definition(RoutedShape {
+                layers: 1,
+                experts: 4,
+                selected: 2,
+                hidden: 64,
+                intermediate: 64,
+            }),
+            fixture_manifest,
+        );
+
+        let catalog = Devices::discover(&[]).expect("discover devices");
+        let release = ReleaseRate::of_machine(None);
+        let selected_cpu = crate::platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            DeviceRequest::Backend(BackendName::Cpu),
+            &release,
+        )
+        .expect("select CPU device");
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+            .expect("open CPU backend");
+
+        // Build a 2-rank ExpertOwned placement: rank 0 owns experts [0, 2), rank 1 owns [2, 4).
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let link = LinkCurve::single_regime(InterconnectKind::PcieP2p, 10e-6, 24e9, 12e-6);
+        let gpu = DeviceCapability::measured(1792e9, 419e12, 30 * GIB, 10e-6);
+        let mut geom = ModelGeometry::dense(
+            definition.decoder.hidden,
+            64,
+            1,
+            8,
+            2,
+            definition.decoder.vocabulary,
+            0.5625,
+            32,
+        );
+        geom.head_dim = Some(128);
+        let input = PlacementInput::two_device(
+            [gpu.clone(), gpu],
+            link,
+            geom,
+            256 << 20,
+            WorkloadPrior::default(),
+        );
+        let mut placement = solve_placement(&input).expect("solve 2-rank placement");
+        placement.active_devices = vec![0, 1];
+        placement.decode_active_devices = vec![0, 1];
+        placement.prefill_active_devices = vec![0, 1];
+        if placement.sublayers.ffn.residency.len() < 2 {
+            let tmpl = placement.sublayers.ffn.residency[0];
+            placement.sublayers.ffn.residency = vec![tmpl; 2];
+            for d in &mut placement.sublayers.ffn.dispatch_by_row_class {
+                let mid = 32;
+                d.ranges = vec![IndexRange::new(0, mid), IndexRange::new(mid, 64)];
+                d.cuts = vec![mid];
+            }
+        }
+        placement.sublayers.attention.q_head_ranges =
+            vec![IndexRange::new(0, 4), IndexRange::new(4, 8)];
+        placement.sublayers.attention.kv_head_ranges =
+            vec![IndexRange::new(0, 1), IndexRange::new(1, 2)];
+        placement.sublayers.attention.kv_replicated = false;
+        let vocab = definition.decoder.vocabulary;
+        placement.sublayers.vocab.ranges = vec![
+            IndexRange::new(0, vocab),
+            IndexRange::new(0, vocab),
+        ];
+        placement.expert_placement = ExpertPlacement::ExpertOwned {
+            expert_ranges: vec![IndexRange::new(0, 2), IndexRange::new(2, 4)],
+            shared_owner: None,
+        };
+
+        let shard_plan =
+            MeshShardPlan::from_definition(&definition, &placement).expect("ExpertOwned plan");
+        let sharded_def =
+            shard_model_definition(&definition, &shard_plan, 0).expect("shard_model_definition");
+
+        let limits = crate::domain::fixtures::loaded::limits(16, false, 1, 1);
+        let base_draft = ExecutionPlanner::prepare(
+            &selected_cpu,
+            &package.manifest(),
+            &definition,
+            ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .expect("prepare base draft");
+        let target_artifact = package.target();
+        let resolve_encoding =
+            |w: &crate::WeightPlan| -> Result<(Encoding, Option<Grid>), crate::PlanError> {
+                let info = target_artifact
+                    .tensor(&w.descriptor.name)
+                    .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+                Ok((info.encoding, None))
+            };
+        let sharded_load = base_draft
+            .load()
+            .sliced_for_rank(&shard_plan, 0, &resolve_encoding)
+            .expect("sliced_for_rank");
+        let state_plan =
+            plan_sharded_state(&sharded_def, &sharded_load, KvCodec::Dense, 32, 1u64 << 30)
+                .expect("plan_sharded_state");
+        let draft = base_draft
+            .with_sharded_load(&sharded_def, sharded_load)
+            .expect("with_sharded_load");
+        let charges = Charges::tally(&device);
+        let numerical_profile = ResolvedNumericalProfile::standard();
+        let attested = AttestedPrograms::prepare_draft(
+            &draft,
+            &charges,
+            TuningContext {
+                definition: &sharded_def,
+                weights: package.as_ref(),
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile: &numerical_profile,
+                settings: TuningSettings::STANDARD,
+            },
+            UnpreparedUnits::ServeDefaults,
+        )
+        .expect("prepare_draft");
+        let resources = ResourcePlanner::plan_sharded(state_plan).expect("plan_sharded");
+        let execution_plan = draft.admit(resources).expect("admit");
+
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(Rc::new(
+                Devices::discover(&[]).expect("discover"),
+            ))),
+            ReleaseRate::of_machine(None),
+            Rc::new(device.clone()),
+        )
+        .expect("DeviceReader");
+        let ledgers_scope = Ledgers::for_mesh_rank();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            &ledgers_scope,
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        ));
+        let _owner = ledgers.changes().own();
+        let pools =
+            LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan).expect("pools");
+        let host_tables = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &reading,
+                    &device,
+                    CommittedKind::Component,
+                    ClaimDemand::default(),
+                )
+            })
+            .expect("host_tables");
+        let mut store = ResidencyStore::for_component(
+            Rc::new(device.clone()),
+            Rc::new(attested),
+            execution_plan,
+            ResourceDomainId::new("test-expert-owned-rank-0").expect("domain_id"),
+            ledgers.changes().clone(),
+            pools,
+        )
+        .expect("ResidencyStore");
+
+        // 1. `None` must be rejected by validation before import starts.
+        let observer_called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&observer_called);
+        let err_none = store
+            .load_target_without_bank_for_owned_experts(
+                &charges,
+                &sharded_def,
+                package.as_ref(),
+                &host_tables,
+                Box::new(move |_, _| flag.store(true, Ordering::SeqCst)),
+                None,
+            )
+            .err()
+            .expect("ExpertOwned definition must be rejected when owned_experts is None");
+        assert!(
+            matches!(err_none, ResidencyError::Invalid(_)),
+            "expected ResidencyError::Invalid, got {err_none:?}"
+        );
+        assert!(
+            !observer_called.load(Ordering::SeqCst),
+            "rejected None load must fail before import starts"
+        );
+
+        // 2. `Some(wrong_len)` must be rejected by validation before import starts.
+        let flag = Arc::clone(&observer_called);
+        let err_wrong = store
+            .load_target_without_bank_for_owned_experts(
+                &charges,
+                &sharded_def,
+                package.as_ref(),
+                &host_tables,
+                Box::new(move |_, _| flag.store(true, Ordering::SeqCst)),
+                Some(3),
+            )
+            .err()
+            .expect("ExpertOwned definition must be rejected when owned_experts mismatches");
+        assert!(
+            matches!(err_wrong, ResidencyError::Invalid(_)),
+            "expected ResidencyError::Invalid, got {err_wrong:?}"
+        );
+        assert!(
+            !observer_called.load(Ordering::SeqCst),
+            "rejected mismatched load must fail before import starts"
+        );
+
+        // 3. `Some(owned_len)` (2) passes validation and imports through `import_target`.
+        let flag = Arc::clone(&observer_called);
+        let target = store
+            .load_target_without_bank_for_owned_experts(
+                &charges,
+                &sharded_def,
+                package.as_ref(),
+                &host_tables,
+                Box::new(move |_, _| flag.store(true, Ordering::SeqCst)),
+                Some(2),
+            )
+            .expect("matching owned_experts must pass validation and import");
+        assert!(
+            observer_called.load(Ordering::SeqCst),
+            "accepted load must reach import"
+        );
+        assert!(target.bank.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

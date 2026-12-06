@@ -822,6 +822,8 @@ pub struct MeshBudget {
     pub unified_host_ram: Option<StoreBudget>,
     /// Live immediate-supply wired headroom on unified Metal (`P == 1` only).
     wired_immediate_available: Option<u64>,
+    /// Per-rank maximum single device allocation bytes (`len == devices.len()`).
+    pub max_allocation_bytes: Vec<u64>,
 }
 
 impl MeshBudget {
@@ -833,6 +835,7 @@ impl MeshBudget {
             host: budget.host,
             unified_host_ram: budget.unified_host_ram,
             wired_immediate_available: budget.wired_immediate_available,
+            max_allocation_bytes: vec![budget.max_allocation_bytes],
         }
     }
 
@@ -847,6 +850,7 @@ impl MeshBudget {
             ));
         }
         let devices = budgets.iter().map(|b| b.device).collect();
+        let max_allocation_bytes = budgets.iter().map(|b| b.max_allocation_bytes).collect();
         let host = budgets.iter().filter_map(|b| b.host).reduce(|a, b| StoreBudget {
             store: a.store.or(b.store),
             role: a.role,
@@ -868,6 +872,7 @@ impl MeshBudget {
             host,
             unified_host_ram,
             wired_immediate_available,
+            max_allocation_bytes,
         })
     }
 
@@ -879,6 +884,7 @@ impl MeshBudget {
                 "mesh budget requires at least one device".into(),
             ));
         }
+        let max_allocation_bytes = devices.clone();
         Ok(Self {
             devices: devices
                 .into_iter()
@@ -897,6 +903,7 @@ impl MeshBudget {
             }),
             unified_host_ram: None,
             wired_immediate_available: None,
+            max_allocation_bytes,
         })
     }
 
@@ -919,6 +926,11 @@ impl MeshBudget {
     /// Per-rank [`MemoryBudget`] for `rank`, sharing the mesh's host budget.
     pub fn rank_budget(&self, rank: usize) -> Option<MemoryBudget> {
         let device = *self.devices.get(rank)?;
+        let max_allocation_bytes = self
+            .max_allocation_bytes
+            .get(rank)
+            .copied()
+            .unwrap_or(device.capacity);
         Some(MemoryBudget {
             device,
             host: self.host,
@@ -928,6 +940,7 @@ impl MeshBudget {
             wired_immediate_available: (self.devices.len() == 1)
                 .then_some(self.wired_immediate_available)
                 .flatten(),
+            max_allocation_bytes,
         })
     }
 

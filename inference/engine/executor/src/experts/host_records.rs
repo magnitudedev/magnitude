@@ -2630,11 +2630,6 @@ impl HostRecords {
         }
     }
 
-    /// The host-tier record currently holding `staged` as `Host::Kept`, if any.
-    pub fn record_of(&self, staged: Staged) -> Option<u32> {
-        self.kept.get(&staged).copied()
-    }
-
     /// Whether the prompt group's lease holds `record` claimed.
     pub fn is_claimed(&self, record: u32) -> bool {
         self.records[record as usize] == Host::Claimed

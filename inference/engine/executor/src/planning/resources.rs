@@ -1591,6 +1591,89 @@ impl ResourcePlan {
         })
     }
 
+    /// Recorded-graph [`seismic::GraphCensus`] budget for one rank of a sharded
+    /// multi-GPU load across all layers of `decoder`: concurrent row-class
+    /// `SlotGraphs`, whole-step decode `WholeStepGraphHold`s, and one
+    /// `CachedWholePrefill` multi-lane DAG (`1×M` or `2×M/2`).
+    pub fn sharded_recorded_graph_census(
+        decoder: &magnitude_family_contracts::Decoder,
+    ) -> Result<seismic::GraphCensus, String> {
+        const ROW_CLASSES: u64 = 3;
+        const DECODE_WHOLE_STEP_CLASSES: u64 = 2;
+        const DECODE_WHOLE_STEP_VARIANTS: u64 = 2;
+        const ARGUMENT_BYTES_PER_LAUNCH: u64 = 128;
+        const LARGEST_ARGUMENT_BYTES: u64 = 256;
+
+        let sublayers: u64 = decoder
+            .blocks
+            .iter()
+            .map(|b| u64::try_from(b.sublayers.len().max(1)).unwrap_or(u64::MAX))
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| "sharded sublayer count overflows".to_owned())?
+            .max(1);
+
+        let slot_graphs = sublayers
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(8))
+            .and_then(|per_class| per_class.checked_mul(ROW_CLASSES))
+            .ok_or_else(|| "sharded slot graph count overflows".to_owned())?;
+        let slot_launches = sublayers
+            .checked_mul(20)
+            .and_then(|n| n.checked_add(16))
+            .and_then(|per_class| per_class.checked_mul(ROW_CLASSES))
+            .ok_or_else(|| "sharded slot launch count overflows".to_owned())?;
+
+        let decode_ws_graphs = DECODE_WHOLE_STEP_CLASSES * DECODE_WHOLE_STEP_VARIANTS;
+        let decode_ws_launches = sublayers
+            .checked_mul(24)
+            .and_then(|n| n.checked_add(16))
+            .and_then(|per_graph| per_graph.checked_mul(decode_ws_graphs))
+            .ok_or_else(|| "sharded whole-step decode launch count overflows".to_owned())?;
+
+        let prefill_dag_graphs = 1u64;
+        let prefill_dag_launches = sublayers
+            .checked_mul(68)
+            .and_then(|n| n.checked_add(64))
+            .ok_or_else(|| "sharded whole-step prefill launch count overflows".to_owned())?;
+
+        let graphs = slot_graphs
+            .checked_add(decode_ws_graphs)
+            .and_then(|n| n.checked_add(prefill_dag_graphs))
+            .ok_or_else(|| "sharded total graph count overflows".to_owned())?;
+        let launches = slot_launches
+            .checked_add(decode_ws_launches)
+            .and_then(|n| n.checked_add(prefill_dag_launches))
+            .ok_or_else(|| "sharded total launch count overflows".to_owned())?;
+        let arguments = launches
+            .checked_mul(ARGUMENT_BYTES_PER_LAUNCH)
+            .ok_or_else(|| "sharded graph argument bytes overflow".to_owned())?;
+
+        Ok(seismic::GraphCensus {
+            graphs,
+            launches,
+            arguments,
+            largest: LARGEST_ARGUMENT_BYTES,
+        })
+    }
+
+    /// Recorded-graph VRAM/upload demand on a sharded rank of `graph_cost`
+    /// (`0` for [`seismic::GraphCost::None`]), reserved before elastic
+    /// `ExpertBank` sizing so bank slots never starve CUDA/Vulkan graphs.
+    pub fn sharded_recorded_graph_demand(
+        decoder: &magnitude_family_contracts::Decoder,
+        graph_cost: seismic::GraphCost,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let census = Self::sharded_recorded_graph_census(decoder)?;
+        let bytes = graph_cost
+            .bytes(census)
+            .ok_or_else(|| "the sharded rank graphs' memory overflows".to_owned())?;
+        Ok(crate::memory::ClaimDemand {
+            device: bytes.device,
+            upload: bytes.upload,
+            ..crate::memory::ClaimDemand::default()
+        })
+    }
+
     /// The plan, its pooled charge checked against Seismic's footprints. Whether the load fits
     /// is decided once, by assessment before the load, and each allocation is then admitted before
     /// it is made (the engine's startup admissions), whose refusal is the typed memory shortage: the plan
@@ -1814,6 +1897,36 @@ impl StateResourcePlan {
 
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Clamp `target_state.bank_capacity` element-wise down to `min_capacity`
+    /// and invalidate cached slab layout derived under a larger capacity so
+    /// heterogeneous/asymmetric sharded ranks construct `MeshStateStore` with
+    /// matching `BankCapacity`.
+    pub fn clamp_bank_capacity(&mut self, min_capacity: BankCapacity) -> Result<(), String> {
+        let current = self.target_state.bank_capacity;
+        let clamped = BankCapacity {
+            active: current.active.min(min_capacity.active),
+            in_flight: current.in_flight.min(min_capacity.in_flight),
+            retained: current.retained.min(min_capacity.retained),
+        }
+        .validated()
+        .map_err(|error| format!("invalid clamped BankCapacity: {error}"))?;
+        if clamped != current {
+            self.target_state.bank_capacity = clamped;
+            self.target_state.cached_bank_slab = BankSlabCache::default();
+            let bank_count = clamped.storage_total().map_err(|error| error.to_string())?;
+            self.target_state.recurrent_pool_bytes = self
+                .target_state
+                .recurrent_bank_bytes
+                .checked_mul(
+                    u64::try_from(bank_count).map_err(|_| "bank capacity exceeds u64".to_owned())?,
+                )
+                .ok_or_else(|| "recurrent bank allocation byte count overflow".to_owned())?;
+            self.recurrent_banks_bytes = self.target_state.startup_bank_slab_bytes()?;
+            self.capacity.live_requests = clamped.active;
+        }
+        Ok(())
     }
 
     /// Consume this plan into its context-invariant layout parts for sizing
@@ -3271,6 +3384,39 @@ mod slab_plan_tests {
             "expected >100 MB CUDA graph reserve, got {}",
             demand.device
         );
+    }
+
+    #[test]
+    fn sharded_recorded_graph_demand_scales_through_96_layers_for_cuda_and_vulkan() {
+        let mut decoder_48 = crate::fixtures::tiny_definition().decoder;
+        let sample_block = decoder_48.blocks[0].clone();
+        decoder_48.blocks = vec![sample_block.clone(); 48];
+
+        let mut decoder_96 = decoder_48.clone();
+        decoder_96.blocks = vec![sample_block; 96];
+
+        assert_eq!(
+            ResourcePlan::sharded_recorded_graph_demand(&decoder_96, seismic::GraphCost::None)
+                .unwrap(),
+            crate::memory::ClaimDemand::default()
+        );
+
+        let cuda_cost = seismic::GraphCost::Pooled {
+            graph: 114_200,
+            launch: 2_514,
+            granule: 2 << 20,
+        };
+        let d48 = ResourcePlan::sharded_recorded_graph_demand(&decoder_48, cuda_cost).unwrap();
+        let d96 = ResourcePlan::sharded_recorded_graph_demand(&decoder_96, cuda_cost).unwrap();
+        assert!(d48.device > 100_000_000 && d48.upload == 0, "48L reserve={d48:?}");
+        assert!(d96.device > d48.device && d96.upload == 0, "96L={d96:?} <= 48L={d48:?}");
+
+        let vulkan_cost = seismic::GraphCost::Chunked {
+            launch: 64,
+            chunk: 256 << 10,
+        };
+        let v48 = ResourcePlan::sharded_recorded_graph_demand(&decoder_48, vulkan_cost).unwrap();
+        assert!(v48.device > 0 && v48.upload > 0, "Vulkan reserve={v48:?}");
     }
 
     #[test]

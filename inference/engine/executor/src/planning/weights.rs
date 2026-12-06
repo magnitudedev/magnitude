@@ -652,7 +652,25 @@ impl WeightPlan {
         out.shape = sliced_shape;
         out.source_bytes = source_bytes;
         out.resident_bytes = resident_bytes;
-        // Second-level scale (e.g. NVFP4) is replicated identically to every shard.
+        // Per-expert second-level expansion scale (`ExpertGate` / `ExpertUp`, e.g.
+        // NVFP4) narrows along axis 0 under `AxisSlice::Leading` to match the
+        // rank's physically sliced `[local_e, F, H]` stacks. `ExpertDown`'s
+        // scale is folded at router selection before E-split route filtering,
+        // so it remains replicated across `[global_E]` on every rank.
+        if let crate::mesh::AxisSlice::Leading { len, .. } = slice {
+            if self.role.kind != magnitude_family_contracts::WeightKind::ExpertDown {
+                if let Some(ref mut scale) = out.scale {
+                    if self.shape.first().copied() == Some(scale.extent) {
+                        scale.extent = len;
+                        scale.resident_bytes = len
+                            .checked_mul(size_of::<f32>() as u64)
+                            .ok_or_else(|| {
+                                PlanError::ResourcePlanning("scale resident_bytes overflow".into())
+                            })?;
+                    }
+                }
+            }
+        }
         out.bound = bound;
         out.slice = slice;
         Ok(out)
@@ -1929,6 +1947,11 @@ pub struct DenseBranchBinding {
 pub struct RoutedBinding {
     pub hidden: u64,
     pub experts: u64,
+    /// Physical local expert stack extent (`routed.expert_down.shape[0]`, equal
+    /// to `experts` on `P=1` / `FeatureSplit`, or `owned.len()` on `ExpertOwned`).
+    /// Included in `Eq`/`Hash` so preparation and kernel caches distinguish
+    /// asymmetric expert ownership ranges.
+    pub local_experts: u64,
     pub selected: u64,
     pub features: u64,
     pub shared: u64,
@@ -2213,7 +2236,7 @@ impl ModelLoadPlan {
                 continue;
             };
             // Banked (streamed EP) experts keep full intermediate width on each
-            // rank so `MeshExpertBank` owns disjoint full-width expert records.
+            // rank so static disjoint EP owns disjoint full-width expert records.
             if matches!(weight.holding, Holding::Banked { .. })
                 && matches!(
                     weight.role.kind,
@@ -2961,7 +2984,7 @@ impl ModelLoadPlan {
         method: super::PlannedMethod,
         limits: super::ResourceLimits,
     ) -> Result<Self, String> {
-        definition.validate().map_err(|error| error.to_string())?;
+        definition.validate().map_err(|e| e.to_string())?;
         if identity != definition.artifact_identity {
             return Err("load plan package identity mismatch".into());
         }

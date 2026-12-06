@@ -59,25 +59,37 @@ pub(super) struct FrontHeadSlot<'a> {
     pub selects: &'a [SelectSpec],
 }
 
+/// Bytes of one head conditioning row for `definition`.
+pub(crate) fn head_conditioning_bytes_for(definition: &ModelDefinition) -> usize {
+    let decoder = &definition.decoder;
+    if let Some(draft) = &definition.draft {
+        if matches!(
+            draft.fusion,
+            magnitude_family_contracts::DraftFusion::SoftmaxMix { .. }
+        ) {
+            return draft.taps.len()
+                * decoder.hidden as usize
+                * decoder.activation_dtype.bytes();
+        }
+    }
+    definition.head.as_ref().map_or(
+        decoder.hidden as usize * decoder.activation_dtype.bytes(),
+        |head| {
+            head.conditioning_width(decoder) as usize
+                * if head.residual_conditioning() {
+                    4
+                } else {
+                    decoder.activation_dtype.bytes()
+                }
+        },
+    )
+}
+
 impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Bytes of one head conditioning row: the target's normalized output
     /// feature in the activation representation.
     pub(super) fn head_conditioning_bytes(&self) -> usize {
-        let decoder = &self.definition.decoder;
-        if let Some(draft) = &self.definition.draft {
-            if matches!(
-                draft.fusion,
-                magnitude_family_contracts::DraftFusion::SoftmaxMix { .. }
-            ) {
-                return draft.taps.len()
-                    * decoder.hidden as usize
-                    * decoder.activation_dtype.bytes();
-            }
-        }
-        self.definition.head.as_ref().map_or(
-            decoder.hidden as usize * decoder.activation_dtype.bytes(),
-            |head| head.conditioning_width(decoder) as usize * if head.residual_conditioning() { 4 } else { decoder.activation_dtype.bytes() },
-        )
+        head_conditioning_bytes_for(&self.definition)
     }
 
     /// Submit one batch of head transactions. Each commits its entry rows to
@@ -726,92 +738,109 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         advance: &TentativeAdvance,
         steps: usize,
     ) -> Result<HeadSlot, String> {
-        let binding = advance.bindings();
-        let i32_of = |value: usize, what: &str| {
-            i32::try_from(value).map_err(|_| format!("head {what} exceeds i32"))
-        };
         let store = self
             .head_store
             .as_ref()
             .ok_or("a head operation without a head store")?;
-        // The entry rows are one launch; each chained row is a launch of its
-        // own, reading every earlier row of the advance as stored history.
-        let appends = super::target::SlotAppends::every_domain(store, advance);
-        let reads = vec![false; store.history_reads().len()];
-        let written = advance.rows();
-        let last_written = written
-            .checked_sub(1)
-            .expect("a head advance carries its entry rows");
         let chained = steps.saturating_sub(1);
         let coordinates = self.input_coordinates(request, position, tokens.len() + chained)?;
-        let row = |index: usize, token: i32, pass_start: usize| -> Result<Row, String> {
-            // A chained row past the request's own proposals appends nowhere
-            // and its selection is discarded: it reads as the last written
-            // row does, appending nothing.
-            let unwritten = index >= written;
-            let at = index.min(last_written);
-            let mut histories = super::target::row_histories(
-                store,
-                advance,
-                &appends,
-                at,
-                pass_start.min(at),
-                None,
-                &reads,
-            )?;
-            for history in &mut histories {
-                // Adjacent spans read as one, as the accepted rows' are.
-                history.visible = crate::batching::coalesce_spans(&history.visible);
-                if unwritten {
-                    history.destination = -1;
-                }
-            }
-            Ok(Row {
-                token,
-                coordinates: *coordinates
-                    .get(index)
-                    .ok_or("prepared input coordinate count differs from head rows")?,
-                histories,
-                demand: crate::batching::Demand::NONE,
-                select: None,
-            })
-        };
-        let entry = tokens
-            .iter()
-            .enumerate()
-            .map(|(index, token)| {
-                row(index, i32::try_from(token.0).map_err(|_| "head token exceeds i32")?, 0)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let chain = (1..steps)
-            .map(|step| {
-                let index = tokens.len() + step - 1;
-                row(index, 0, index)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let last = proposals.last();
-        let selections = (0..steps)
-            .map(|step| {
-                let spec = proposals
-                    .get(step)
-                    .or(last)
-                    .ok_or("a causal head in a drafting batch has no selection")?;
-                Ok(super::target::select_row(spec))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(HeadSlot {
-            entry: Slot {
-                rows: entry,
-                bank: i32_of(binding.previous_bank, "bank")?,
-                previous_tape: i32_of(binding.previous_tape, "tape rows")?,
-                following_bank: i32_of(binding.following_bank, "successor bank")?,
-                stop: i32_of(binding.stop, "committed rows")?,
-                front: 0,
-            },
-            chain,
-            proposals: selections,
-        })
+        build_head_slot(store, tokens, proposals, advance, steps, &coordinates)
     }
+}
+
+/// Build one chained-MTP [`HeadSlot`] for `tokens` + `steps` chained proposals
+/// over `store` and `advance`. Shared by single-device [`ExecutorDomain`] and
+/// rank-0 [`crate::mesh::ShardedDrafterRuntime`].
+pub(crate) fn build_head_slot(
+    store: &StateStore,
+    tokens: &[TokenId],
+    proposals: &[SelectSpec],
+    advance: &TentativeAdvance,
+    steps: usize,
+    coordinates: &[[i32; 4]],
+) -> Result<HeadSlot, String> {
+    let binding = advance.bindings();
+    let i32_of = |value: usize, what: &str| {
+        i32::try_from(value).map_err(|_| format!("head {what} exceeds i32"))
+    };
+    // The entry rows are one launch; each chained row is a launch of its
+    // own, reading every earlier row of the advance as stored history.
+    let appends = super::target::SlotAppends::every_domain(store, advance);
+    let reads = vec![false; store.history_reads().len()];
+    let written = advance.rows();
+    let last_written = written
+        .checked_sub(1)
+        .expect("a head advance carries its entry rows");
+    let row = |index: usize, token: i32, pass_start: usize| -> Result<Row, String> {
+        // A chained row past the request's own proposals appends nowhere
+        // and its selection is discarded: it reads as the last written
+        // row does, appending nothing.
+        let unwritten = index >= written;
+        let at = index.min(last_written);
+        let mut histories = super::target::row_histories(
+            store,
+            advance,
+            &appends,
+            at,
+            pass_start.min(at),
+            None,
+            &reads,
+        )?;
+        for history in &mut histories {
+            // Adjacent spans read as one, as the accepted rows' are.
+            history.visible = crate::batching::coalesce_spans(&history.visible);
+            if unwritten {
+                history.destination = -1;
+            }
+        }
+        Ok(Row {
+            token,
+            coordinates: *coordinates
+                .get(index)
+                .ok_or("prepared input coordinate count differs from head rows")?,
+            histories,
+            demand: crate::batching::Demand::NONE,
+            select: None,
+        })
+    };
+    let entry = tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            row(index, i32::try_from(token.0).map_err(|_| "head token exceeds i32")?, 0)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let chain = (1..steps)
+        .map(|step| {
+            let index = tokens.len() + step - 1;
+            row(index, 0, index)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let last = proposals.last();
+    let selections = (0..steps)
+        .map(|step| {
+            let spec = proposals
+                .get(step)
+                .or(last)
+                .ok_or("a causal head in a drafting batch has no selection")?;
+            Ok(super::target::select_row(spec))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(HeadSlot {
+        entry: Slot {
+            rows: entry,
+            bank: i32_of(binding.previous_bank, "bank")?,
+            previous_tape: i32_of(binding.previous_tape, "tape rows")?,
+            following_bank: i32_of(binding.following_bank, "successor bank")?,
+            stop: i32_of(binding.stop, "committed rows")?,
+            front: 0,
+        },
+        chain,
+        proposals: selections,
+    })
+}
+
+impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// Complete a head batch: read every drafted selection once, then hold
     /// each transaction for its owner's reconciliation. Returns the bindings

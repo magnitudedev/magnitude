@@ -1,18 +1,13 @@
 //! Comprehensive unit & witness tests for Wave 2C multi-device execution:
-//! 1. Astra #3 K-split numerical contract (unequal shard maxima + nonzero
-//!    residual + bias + post-RMSNorm + dynamic int8 whole-row scales) matching
-//!    unsharded FP32 reference.
-//! 2. Sliced GGUF import across Q4_0, Q4_K, Q8_0, IQ2_XXS, NVFP4 (replicated
+//! 1. Sliced GGUF import across Q4_0, Q4_K, Q8_0, IQ2_XXS, NVFP4 (replicated
 //!    second-level scale), FP8-Grid (lockstep StoredGrid slicing), MultiRows
 //!    (fused SSM/GatedDelta), progressive Q8_0 N-slicing allowed vs K-slicing
 //!    rejected, and per-shard packing_bound recomputation.
-//! 3. Vocab-sharded readout + grammar bitmask slicing + exact online-softmax /
-//!    top-k / argmax parity + certified progressive readout merge.
-//! 4. Zero-slack (overlap == 0) sharded prefill -> sharded 1-token decode
+//! 2. Vocab-sharded readout + exact online-softmax / top-k / argmax parity.
+//! 3. Zero-slack (overlap == 0) sharded prefill -> sharded 1-token decode
 //!    witness AND its funded mirror (sharded prefill -> rank-0 1-token decode
 //!    with replicated KV on rank 0).
-//! 5. P = 1 zero-overhead check: 0 pinned buffers, 0 waits, 0 host submission
-//!    threads, 0 AllReduce graph nodes.
+//! 4. P = 1 zero-overhead check: 0 pinned buffers, 0 waits, 0 AllReduce graph nodes.
 
 use super::*;
 use crate::planning::MeshBudget;
@@ -34,150 +29,10 @@ fn p1_zero_overhead_invariants() {
     assert_eq!(graph.nodes_per_rank(), 0);
     assert_eq!(graph.steps_per_graph(), 0);
 
-    let submitter = MeshSubmitter::inline();
-    assert!(submitter.is_inline());
-    assert_eq!(submitter.thread_count(), 0);
-
-    let caller_tid = std::thread::current().id();
-    let res = submitter.run_per_rank(move |rank| (rank, std::thread::current().id()));
-    assert_eq!(res, vec![(0, caller_tid)]);
-
     let budget = MeshBudget::single(crate::MemoryBudget::fixed(16 << 30, Some(32 << 30)));
     assert!(budget.is_single());
     assert_eq!(budget.rank_count(), 1);
     assert_eq!(budget.total_device_available(), 16 << 30);
-}
-
-#[test]
-fn mesh_submitter_multi_rank_runs_persistent_pool_in_order() {
-    let submitter = MeshSubmitter::new(2).expect("spawn 2-rank submitter");
-    assert!(!submitter.is_inline());
-    assert_eq!(submitter.thread_count(), 2);
-
-    let r1 = submitter.run_per_rank(|rank| (rank, std::thread::current().id()));
-    let r2 = submitter.run_per_rank(|rank| (rank, std::thread::current().id()));
-    assert_eq!(r1.len(), 2);
-    assert_eq!(r1[0].0, 0);
-    assert_eq!(r1[1].0, 1);
-    // Persistent threads: rank 0 and rank 1 keep their dedicated thread IDs.
-    assert_eq!(r1[0].1, r2[0].1);
-    assert_eq!(r1[1].1, r2[1].1);
-    assert_ne!(r1[0].1, r1[1].1);
-}
-
-#[test]
-fn ksplit_unequal_shard_maxima_nonzero_residual_bias_and_post_norm_witness() {
-    let rows = 3;
-    let d = 8;
-    let k0 = 64;
-    let k1 = 64;
-    let k_total = k0 + k1;
-
-    // Construct X with deliberately extreme unequal shard maxima:
-    // Shard 0 has small values (~0.1), Shard 1 has large values (~100.0).
-    let mut x_full = vec![0.0f32; rows * k_total];
-    for m in 0..rows {
-        for k in 0..k0 {
-            x_full[m * k_total + k] = 0.05 * ((m + 1) as f32) * (((k % 7) as f32) - 3.0);
-        }
-        for k in k0..k_total {
-            x_full[m * k_total + k] = 15.0 * ((m + 1) as f32) * (((k % 11) as f32) - 5.0);
-        }
-    }
-
-    let mut w_full = vec![0.0f32; d * k_total];
-    for o in 0..d {
-        for k in 0..k_total {
-            w_full[o * k_total + k] = (((o * 13 + k * 7) % 19) as f32 - 9.0) * 0.01;
-        }
-    }
-
-    let residual: Vec<f32> = (0..rows * d).map(|i| 2.5 + (i as f32) * 0.125).collect();
-    let bias: Vec<f32> = (0..d).map(|o| -0.75 + (o as f32) * 0.25).collect();
-    let norm_w: Vec<f32> = (0..d).map(|o| 0.8 + (o as f32) * 0.05).collect();
-
-    let epilogue = PostAllReduceEpilogue {
-        residual: Some(&residual),
-        bias: Some(&bias),
-        post_rms_norm: Some((&norm_w, 1e-5)),
-    };
-
-    // Split X and W along K into 2 shards.
-    let mut x0 = Vec::with_capacity(rows * k0);
-    let mut x1 = Vec::with_capacity(rows * k1);
-    for m in 0..rows {
-        x0.extend_from_slice(&x_full[m * k_total..m * k_total + k0]);
-        x1.extend_from_slice(&x_full[m * k_total + k0..(m + 1) * k_total]);
-    }
-    let mut w0 = Vec::with_capacity(d * k0);
-    let mut w1 = Vec::with_capacity(d * k1);
-    for o in 0..d {
-        w0.extend_from_slice(&w_full[o * k_total..o * k_total + k0]);
-        w1.extend_from_slice(&w_full[o * k_total + k0..(o + 1) * k_total]);
-    }
-
-    // 1. Dense FP32 K-split vs unsharded reference.
-    let ref_dense = execute_ksplit_row_parallel(
-        &[&x_full],
-        &[&w_full],
-        &[k_total],
-        rows,
-        d,
-        ActivationQuantMode::Dense,
-        CollectiveDType::F32,
-        &epilogue,
-    )
-    .expect("unsharded dense");
-    let sharded_dense = execute_ksplit_row_parallel(
-        &[&x0, &x1],
-        &[&w0, &w1],
-        &[k0, k1],
-        rows,
-        d,
-        ActivationQuantMode::Dense,
-        CollectiveDType::F32,
-        &epilogue,
-    )
-    .expect("sharded dense");
-    for (a, b) in ref_dense.iter().zip(&sharded_dense) {
-        assert!(
-            (a - b).abs() < 1e-4,
-            "dense K-split mismatch: ref={a}, sharded={b}"
-        );
-    }
-
-    // 2. Dynamic int8 whole-row scale K-split vs unsharded dynamic int8 reference.
-    // Because whole-row max_abs is globally reduced before quantizing each shard,
-    // sharded output matches unsharded dynamic int8 bit-closely even with 300x
-    // unequal shard maxima.
-    let ref_i8 = execute_ksplit_row_parallel(
-        &[&x_full],
-        &[&w_full],
-        &[k_total],
-        rows,
-        d,
-        ActivationQuantMode::DynamicInt8WholeRow,
-        CollectiveDType::F32,
-        &epilogue,
-    )
-    .expect("unsharded int8");
-    let sharded_i8 = execute_ksplit_row_parallel(
-        &[&x0, &x1],
-        &[&w0, &w1],
-        &[k0, k1],
-        rows,
-        d,
-        ActivationQuantMode::DynamicInt8WholeRow,
-        CollectiveDType::F32,
-        &epilogue,
-    )
-    .expect("sharded int8");
-    for (a, b) in ref_i8.iter().zip(&sharded_i8) {
-        assert!(
-            (a - b).abs() < 1e-4,
-            "dynamic int8 K-split mismatch: ref={a}, sharded={b}"
-        );
-    }
 }
 
 #[test]
@@ -300,7 +155,7 @@ fn sliced_gguf_all_key_formats_fp8_grid_multirows_and_progressive_guard() {
 }
 
 #[test]
-fn vocab_sharded_readout_grammar_and_progressive_parity() {
+fn vocab_sharded_readout_parity() {
     let vocab = 128u64;
     let shard0 = VocabShard {
         range: magnitude_cost_model::IndexRange::new(0, 64),
@@ -313,18 +168,7 @@ fn vocab_sharded_readout_grammar_and_progressive_parity() {
         total_vocab: vocab,
     };
 
-    // Host grammar bitmask: allow only even tokens in [0..64) and token 99 in [64..128).
-    let full_mask: [u32; 4] = [0x5555_5555, 0x5555_5555, 0, 1 << (99 - 96)];
     let full_logits: Vec<f32> = (0..128).map(|i| (i as f32) * 0.1 - 3.0).collect();
-
-    // Unsharded reference.
-    let mut ref_masked = full_logits.clone();
-    for (i, l) in ref_masked.iter_mut().enumerate() {
-        let allowed = ((full_mask[i / 32] >> (i % 32)) & 1) != 0;
-        if !allowed {
-            *l = f32::NEG_INFINITY;
-        }
-    }
     let temp = 0.7f32;
     let full_shard = VocabShard {
         range: magnitude_cost_model::IndexRange::new(0, vocab),
@@ -332,54 +176,20 @@ fn vocab_sharded_readout_grammar_and_progressive_parity() {
         total_vocab: vocab,
     };
     let ref_summary =
-        LocalLogitSummary::from_local_logits(0, &full_shard, &ref_masked, temp, 8).unwrap();
+        LocalLogitSummary::from_local_logits(0, &full_shard, &full_logits, temp, 8).unwrap();
     let ref_global = GlobalLogitReduction::reduce(&[ref_summary], temp, 8).unwrap();
 
-    // Sharded ranks 0 and 1 with zero cross-GPU grammar traffic.
-    let mut l0 = full_logits[0..64].to_vec();
-    let mut l1 = full_logits[64..128].to_vec();
-    GrammarMaskSlice::slice_for(&full_mask, &shard0)
-        .unwrap()
-        .mask_logits_in_place(&mut l0)
-        .unwrap();
-    GrammarMaskSlice::slice_for(&full_mask, &shard1)
-        .unwrap()
-        .mask_logits_in_place(&mut l1)
-        .unwrap();
-
-    let s0 = LocalLogitSummary::from_local_logits(0, &shard0, &l0, temp, 8).unwrap();
-    let s1 = LocalLogitSummary::from_local_logits(1, &shard1, &l1, temp, 8).unwrap();
+    let s0 = LocalLogitSummary::from_local_logits(0, &shard0, &full_logits[0..64], temp, 8).unwrap();
+    let s1 = LocalLogitSummary::from_local_logits(1, &shard1, &full_logits[64..128], temp, 8).unwrap();
     assert!(s0.wire_bytes() < 1024);
     assert!(s1.wire_bytes() < 1024);
 
     let sharded_global = GlobalLogitReduction::reduce(&[s0, s1], temp, 8).unwrap();
-    assert_eq!(sharded_global.argmax_token(), Some(99));
+    assert_eq!(sharded_global.argmax_token(), Some(127));
     assert_eq!(sharded_global.argmax_token(), ref_global.argmax_token());
     assert!((sharded_global.global_max - ref_global.global_max).abs() < 1e-6);
     assert!((sharded_global.global_sum_exp - ref_global.global_sum_exp).abs() < 1e-9);
     assert_eq!(sharded_global.top_k, ref_global.top_k);
-
-    // Certified progressive readout merge.
-    let winner = merge_certified_progressive(&[
-        ProgressiveShardCertification {
-            rank: 0,
-            exact_candidates: vec![LogitCandidate {
-                token_id: 62,
-                logit: 3.2,
-            }],
-            pruned_upper_bound: 3.1,
-        },
-        ProgressiveShardCertification {
-            rank: 1,
-            exact_candidates: vec![LogitCandidate {
-                token_id: 99,
-                logit: 6.9,
-            }],
-            pruned_upper_bound: 4.0,
-        },
-    ])
-    .unwrap();
-    assert_eq!(winner.token_id, 99);
 }
 
 #[test]
@@ -636,6 +446,10 @@ fn moe_shard_plan_aligned_asymmetric_and_unaligned_fallback() {
     ))
     .expect("2x 5090 symmetric placement");
     sym_placement.full_model_overlap_funded = false;
+    sym_placement.expert_placement = magnitude_cost_model::ExpertPlacement::FeatureSplit {
+        ranges: Vec::new(),
+        shared_ranges: Vec::new(),
+    };
     assert_eq!(sym_placement.active_devices.len(), 2);
 
     // 1. Qwen3.6-35B-A3B geometry: F=512, S=512, Q2_K k_align=256 -> [0..256), [256..512).
@@ -746,4 +560,2521 @@ fn moe_shard_plan_aligned_asymmetric_and_unaligned_fallback() {
         plan_q20.ranks[1].expert.as_ref().unwrap().intermediate,
         IndexRange::new(128, 256)
     );
+}
+
+fn synthetic_gated_delta_definition(
+    hidden: u64,
+    nk: u64,
+    nv: u64,
+    width: u64,
+    head_mapping: magnitude_family_contracts::RecurrentHeadMapping,
+    per_channel_decay: bool,
+    low_rank_gate: bool,
+    vocab: u64,
+) -> magnitude_family_contracts::ModelDefinition {
+    use magnitude_family_contracts::*;
+    let w = |name: &str, shape: Vec<u64>| WeightDescriptor {
+        name: name.to_string(),
+        shape,
+        transforms: Vec::new(),
+    };
+    let channels = (2 * nk + nv) * width;
+    let decay = if per_channel_decay {
+        RecurrentDecay::PerChannel {
+            projection: LowRank {
+                down: w("blk.0.ssm_a_down.weight", vec![128, hidden]),
+                up: w("blk.0.ssm_a_up.weight", vec![nv * width, 128]),
+            },
+            bias: w("blk.0.ssm_dt.bias", vec![nv * width]),
+            decay: w("blk.0.ssm_a", vec![nv]),
+            gate: DecayGate::BoundedSigmoid { lower: -10.0 },
+        }
+    } else {
+        RecurrentDecay::PerHead {
+            alpha: w("blk.0.ssm_alpha.weight", vec![nv, hidden]),
+            time_bias: w("blk.0.ssm_dt.bias", vec![nv]),
+            decay: w("blk.0.ssm_a", vec![nv]),
+        }
+    };
+    let output_gate = RecurrentGate {
+        projection: if low_rank_gate {
+            GateProjection::LowRank(LowRank {
+                down: w("blk.0.ssm_g_down.weight", vec![128, hidden]),
+                up: w("blk.0.ssm_g_up.weight", vec![nv * width, 128]),
+            })
+        } else {
+            GateProjection::Full(w("blk.0.ssm_ba.weight", vec![nv * width, hidden]))
+        },
+        function: GateFunction::Silu,
+    };
+    let delta = GatedDelta {
+        convolution_width: 4,
+        key_heads: nk,
+        value_heads: nv,
+        width,
+        head_mapping,
+        query_key_value: w("blk.0.attn_qkv.weight", vec![channels, hidden]),
+        convolution: w("blk.0.ssm_conv1d.weight", vec![channels, 4]),
+        beta: w("blk.0.ssm_beta.weight", vec![nv, hidden]),
+        decay,
+        key_norm_epsilon: 1e-6,
+        norm: RmsNorm {
+            weight: w("blk.0.ssm_norm.weight", vec![width]),
+            epsilon: 1e-6,
+        },
+        output_gate,
+        output: w("blk.0.ssm_out.weight", vec![hidden, nv * width]),
+    };
+    let ffn_inter = hidden * 2;
+    let dense = DenseFfn {
+        intermediate: ffn_inter,
+        up: FeedForwardUp::Gated {
+            gate: w("blk.0.ffn_gate.weight", vec![ffn_inter, hidden]),
+            up: w("blk.0.ffn_up.weight", vec![ffn_inter, hidden]),
+            activation: ActivationFunction::Silu,
+            limit: None,
+        },
+        down: w("blk.0.ffn_down.weight", vec![hidden, ffn_inter]),
+    };
+    let block = Block {
+        transition: None,
+        sublayers: vec![
+            Sublayer {
+                input: InputNorm::Rms(RmsNorm {
+                    weight: w("blk.0.attn_norm.weight", vec![hidden]),
+                    epsilon: 1e-6,
+                }),
+                op: Operator::GatedDelta(Box::new(delta)),
+                post_conv: None,
+                output: OutputForm::Residual,
+            },
+            Sublayer {
+                input: InputNorm::Rms(RmsNorm {
+                    weight: w("blk.0.ffn_norm.weight", vec![hidden]),
+                    epsilon: 1e-6,
+                }),
+                op: Operator::DenseFfn(Box::new(dense)),
+                post_conv: None,
+                output: OutputForm::Residual,
+            },
+        ],
+    };
+    ModelDefinition {
+        family: FamilyId("test-gated-delta".to_owned()),
+        artifact_identity: PackageIdentity {
+            target: ArtifactIdentity([0; 32]),
+            projector: None,
+        },
+        inputs: InputSemantics { coordinate_axes: 1 },
+        decoder: Decoder {
+            hidden,
+            vocabulary: vocab,
+            context_limit: 4096,
+            activation_dtype: ActivationDType::BF16,
+            residual: ResidualForm::Single,
+            entry: EntryForm {
+                embedding: w("token_embd.weight", vec![vocab, hidden]),
+                scale: EmbeddingScale::Unit,
+                norm: None,
+                per_layer: None,
+            },
+            blocks: vec![block],
+            exit: ExitForm {
+                norm: ExitNorm::Rms(RmsNorm {
+                    weight: w("output_norm.weight", vec![hidden]),
+                    epsilon: 1e-6,
+                }),
+                output: w("output.weight", vec![vocab, hidden]),
+                softcap: None,
+                unpadded_vocabulary: Some(vocab),
+            },
+        },
+        head: None,
+        draft: None,
+        vision: None,
+    }
+}
+
+#[test]
+fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
+    use magnitude_cost_model::{
+        partition_recurrent_heads, IndexRange, RecurrentGeometry, RecurrentPlacement,
+    };
+    use magnitude_family_contracts::{RecurrentHeadMapping, SublayerIndex};
+
+    let scope = WeightScope::TargetSublayer(SublayerIndex {
+        block: 0,
+        sublayer: 0,
+    });
+    let role = |kind| WeightRole { scope, kind };
+
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 14.56e9, 15e-6);
+    let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 6 << 30, 12e-6);
+    let mut geom = ModelGeometry::dense(2048, 24576, 2, 16, 40, 248320, 1.0, 256);
+    geom.recurrent = Some(RecurrentGeometry {
+        layers: 30,
+        key_heads: 16,
+        value_heads: 32,
+        width: 128,
+        tiled: true,
+        uniform: true,
+        total_sharded_weight_bytes: 30 * 25 * 1024 * 1024,
+        total_sharded_state_bytes: 30 * 2 * 1024 * 1024,
+        total_state_flops_per_row: 30 * 2 * 32 * 128 * 128,
+    });
+
+    // 0. Solver on slow HostStaged PCIe chooses RecurrentPlacement::Replicated -> loader keeps replicated.
+    let def_tiled = synthetic_gated_delta_definition(
+        2048,
+        16,
+        32,
+        128,
+        RecurrentHeadMapping::Tiled,
+        false,
+        false,
+        248320,
+    );
+    let mut p2_repl = solve_placement(&PlacementInput::two_device(
+        [rtx5090.clone(), rtx5090.clone()],
+        link,
+        geom.clone(),
+        2 << 30,
+        WorkloadPrior::default(),
+    ))
+    .expect("2x 5090 HostStaged placement");
+    p2_repl.sublayers.attention.q_head_ranges =
+        vec![IndexRange::new(0, 1), IndexRange::new(1, 1)];
+    p2_repl.sublayers.attention.kv_head_ranges =
+        vec![IndexRange::new(0, 1), IndexRange::new(0, 1)];
+    p2_repl.sublayers.attention.kv_replicated = true;
+    assert_eq!(p2_repl.recurrent_mixers, RecurrentPlacement::Replicated);
+    let plan_replicated = MeshShardPlan::from_definition(&def_tiled, &p2_repl)
+        .expect("replicated default plan");
+    for r in 0..2 {
+        assert!(!plan_replicated.ranks[r].recurrent.as_ref().unwrap().is_sharded());
+    }
+
+    // 1. End-to-end solver -> loader on NVLink (Qwen3.6 geometry: NK=16, NV=32, W=128, P=2).
+    let nvlink = LinkCurve::single_regime(InterconnectKind::NvLink, 2e-6, 200e9, 5e-6);
+    let mut p2_nvlink = solve_placement(&PlacementInput::two_device(
+        [rtx5090.clone(), rtx5090],
+        nvlink,
+        geom,
+        2 << 30,
+        WorkloadPrior::default(),
+    ))
+    .expect("2x 5090 NVLink placement");
+    p2_nvlink.sublayers.attention.q_head_ranges =
+        vec![IndexRange::new(0, 1), IndexRange::new(1, 1)];
+    p2_nvlink.sublayers.attention.kv_head_ranges =
+        vec![IndexRange::new(0, 1), IndexRange::new(0, 1)];
+    p2_nvlink.sublayers.attention.kv_replicated = true;
+    assert!(p2_nvlink.recurrent_mixers.is_sharded());
+    let solved_ranges = p2_nvlink.recurrent_mixers.ranges().unwrap().to_vec();
+
+    let plan_tiled = MeshShardPlan::from_definition(&def_tiled, &p2_nvlink)
+        .expect("solver -> loader Tiled P=2 shard plan");
+    for r in 0..2 {
+        let rec = plan_tiled.ranks[r].recurrent.as_ref().expect("recurrent shard");
+        assert!(rec.is_sharded());
+        // Loader must match exact solver-certified ranges.
+        assert_eq!(rec.key_heads, solved_ranges[r].0);
+        assert_eq!(rec.value_heads, solved_ranges[r].1);
+        assert_eq!(rec.key_heads, IndexRange::new(0, 16));
+        assert_eq!(
+            rec.value_heads,
+            IndexRange::new(r as u64 * 16, (r as u64 + 1) * 16)
+        );
+        let beta_slice = plan_tiled
+            .weight_slice_for(role(WeightKind::RecurrentBeta), r)
+            .unwrap();
+        assert_eq!(beta_slice, AxisSlice::Rows { start: r as u64 * 16, len: 16 });
+        validate_slice(
+            WeightKind::RecurrentBeta,
+            Encoding::F32,
+            None,
+            &[32, 2048],
+            &beta_slice,
+        )
+        .expect("RecurrentBeta per-head row slice valid");
+        let alpha_slice = plan_tiled
+            .weight_slice_for(role(WeightKind::RecurrentAlpha), r)
+            .unwrap();
+        assert_eq!(alpha_slice, AxisSlice::Rows { start: r as u64 * 16, len: 16 });
+        validate_slice(
+            WeightKind::RecurrentAlpha,
+            Encoding::F32,
+            None,
+            &[32, 2048],
+            &alpha_slice,
+        )
+        .expect("RecurrentAlpha per-head row slice valid");
+        assert_eq!(
+            plan_tiled.weight_slice_for(role(WeightKind::RecurrentOutput), r),
+            Some(AxisSlice::Cols {
+                start: r as u64 * 2048,
+                len: 2048
+            })
+        );
+        assert_eq!(
+            plan_tiled.weight_slice_for(role(WeightKind::RecurrentNorm), r),
+            Some(AxisSlice::Full)
+        );
+        let sharded_def = shard_model_definition(&def_tiled, &plan_tiled, r)
+            .expect("shard_model_definition for Tiled GatedDelta");
+        match &sharded_def.decoder.blocks[0].sublayers[0].op {
+            magnitude_family_contracts::Operator::GatedDelta(gd) => {
+                assert_eq!(gd.key_heads, 16);
+                assert_eq!(gd.value_heads, 16);
+                assert_eq!(gd.query_key_value.shape, vec![6144, 2048]);
+                assert_eq!(gd.convolution.shape, vec![6144, 4]);
+                assert_eq!(gd.beta.shape, vec![16, 2048]);
+                assert_eq!(gd.output.shape, vec![2048, 2048]);
+            }
+            other => panic!("expected GatedDelta, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        plan_tiled.weight_slice_for(role(WeightKind::RecurrentQueryKeyValue), 0),
+        Some(AxisSlice::Rows { start: 0, len: 6144 })
+    );
+    assert_eq!(
+        plan_tiled.weight_slice_for(role(WeightKind::RecurrentQueryKeyValue), 1),
+        Some(AxisSlice::MultiRows(vec![(0, 4096), (6144, 2048)]))
+    );
+
+    // 2. Grouped + PerChannel decay + LowRank gate (KDA / GLM-5-Next geometry: NK=8, NV=32, P=2).
+    let def_grouped = synthetic_gated_delta_definition(
+        2048,
+        8,
+        32,
+        128,
+        RecurrentHeadMapping::Grouped,
+        true,
+        true,
+        248320,
+    );
+    let mut p2_grouped = p2_nvlink.clone();
+    p2_grouped.recurrent_mixers = RecurrentPlacement::Sharded {
+        ranges: partition_recurrent_heads(8, 32, 128, false, &[1, 1], 256).unwrap(),
+    };
+    let plan_grouped = MeshShardPlan::from_definition(&def_grouped, &p2_grouped)
+        .expect("Grouped KDA P=2 shard plan");
+    for r in 0..2 {
+        let rec = plan_grouped.ranks[r].recurrent.as_ref().unwrap();
+        assert!(rec.is_sharded());
+        assert_eq!(
+            rec.key_heads,
+            IndexRange::new(r as u64 * 4, (r as u64 + 1) * 4)
+        );
+        assert_eq!(
+            rec.value_heads,
+            IndexRange::new(r as u64 * 16, (r as u64 + 1) * 16)
+        );
+        assert_eq!(
+            plan_grouped.weight_slice_for(role(WeightKind::RecurrentAlpha), r),
+            Some(AxisSlice::Full)
+        );
+        assert_eq!(
+            plan_grouped.weight_slice_for(role(WeightKind::RecurrentGate), r),
+            Some(AxisSlice::Full)
+        );
+        assert_eq!(
+            plan_grouped.weight_slice_for(role(WeightKind::RecurrentAlphaUp), r),
+            Some(AxisSlice::Rows {
+                start: r as u64 * 2048,
+                len: 2048
+            })
+        );
+        assert_eq!(
+            plan_grouped.weight_slice_for(role(WeightKind::RecurrentGateUp), r),
+            Some(AxisSlice::Rows {
+                start: r as u64 * 2048,
+                len: 2048
+            })
+        );
+        let sharded_def = shard_model_definition(&def_grouped, &plan_grouped, r)
+            .expect("shard_model_definition for Grouped KDA");
+        match &sharded_def.decoder.blocks[0].sublayers[0].op {
+            magnitude_family_contracts::Operator::GatedDelta(gd) => {
+                assert_eq!(gd.key_heads, 4);
+                assert_eq!(gd.value_heads, 16);
+                assert_eq!(gd.query_key_value.shape, vec![3072, 2048]);
+                assert_eq!(gd.output.shape, vec![2048, 2048]);
+            }
+            other => panic!("expected GatedDelta, got {other:?}"),
+        }
+    }
+
+    // 3. Stale / invalid sharded plans must be explicitly rejected (never silently replicated):
+    // 3a. Overlapping V ranges `[0..16), [0..16)` on Tiled NV=32.
+    let mut overlapping = p2_nvlink.clone();
+    overlapping.recurrent_mixers = RecurrentPlacement::Sharded {
+        ranges: vec![
+            (IndexRange::new(0, 16), IndexRange::new(0, 16)),
+            (IndexRange::new(0, 16), IndexRange::new(0, 16)),
+        ],
+    };
+    assert!(
+        MeshShardPlan::from_definition(&def_tiled, &overlapping).is_err(),
+        "overlapping recurrent value_heads must be rejected"
+    );
+
+    // 3b. Stale incompatible alignment: plan with `[0..6), [6..12)` for W=64 (384 elems, valid
+    //     at k_align=32) rejected when artifact requires recurrent_k_align=256.
+    let def_12 = synthetic_gated_delta_definition(
+        2048,
+        12,
+        12,
+        64,
+        RecurrentHeadMapping::Grouped,
+        false,
+        false,
+        248320,
+    );
+    let mut stale_align = p2_nvlink;
+    stale_align.recurrent_mixers = RecurrentPlacement::Sharded {
+        ranges: vec![
+            (IndexRange::new(0, 6), IndexRange::new(0, 6)),
+            (IndexRange::new(6, 12), IndexRange::new(6, 12)),
+        ],
+    };
+    assert!(
+        MeshShardPlan::from_definition_with_k_align(&def_12, &stale_align, 256, 256, 256).is_err(),
+        "stale k_align=32 recurrent plan must be rejected when load requires recurrent_k_align=256"
+    );
+    assert!(
+        MeshShardPlan::from_definition_with_k_align(&def_12, &stale_align, 256, 256, 32).is_ok(),
+        "exact matching recurrent_k_align=32 must succeed"
+    );
+
+    // 3c. Stale sharded recurrent placement supplied for a model with NO GatedDelta sublayers
+    //     must be rejected explicitly (`(None, RecurrentPlacement::Sharded)` -> `Err`).
+    let def_no_recurrent =
+        synthetic_routed_definition(2048, 16, 2, 128, 128, 8, 512, None, 248320);
+    assert!(
+        MeshShardPlan::from_definition(&def_no_recurrent, &stale_align).is_err(),
+        "sharded recurrent placement on a model with no GatedDelta sublayers must be rejected"
+    );
+}
+
+#[test]
+fn device_group_from_devices_p1_non_cuda_and_mixed_backend() {
+    use seismic::{BackendName, Charges, Element, Tensor};
+    use seismic_collectives::{CollectiveError, HostStagedConfig};
+
+    let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+    let cpu0 = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+        .expect("open CPU rank 0");
+    let cpu1 = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+        .expect("open CPU rank 1");
+
+    // 1. P = 1 collapses to zero-overhead Local.
+    let g1 = DeviceGroup::from_devices(vec![cpu0.clone()]).expect("P=1 DeviceGroup");
+    assert!(g1.is_single());
+    assert_eq!(g1.rank_count(), 1);
+    assert!(g1.collectives().is_local());
+
+    // 2. P = 2 non-CUDA uses HostStagedCrossBackend.
+    let g2 = DeviceGroup::from_devices(vec![cpu0.clone(), cpu1.clone()])
+        .expect("P=2 non-CUDA DeviceGroup");
+    assert!(!g2.is_single());
+    assert_eq!(g2.rank_count(), 2);
+    assert!(g2.collectives().as_cuda().is_none());
+    let hs = g2
+        .collectives()
+        .as_host_staged()
+        .expect("non-CUDA group must use HostStagedCrossBackend");
+    assert!(!hs.is_mixed_backend());
+
+    // 3. Mixed-backend (Metal + CPU when Metal is available on host).
+    if let Ok(metal) = crate::test_support::open_backend(&catalog, BackendName::Metal) {
+        let mixed = DeviceGroup::from_devices(vec![metal.clone(), cpu0.clone()])
+            .expect("mixed Metal + CPU DeviceGroup");
+        assert_eq!(mixed.rank_count(), 2);
+        assert!(mixed
+            .collectives()
+            .as_host_staged()
+            .expect("mixed group uses HostStagedCrossBackend")
+            .is_mixed_backend());
+
+        // Duplicate physical GPU is rejected as DuplicateParticipant.
+        let dup = DeviceGroup::from_devices(vec![metal.clone(), metal]);
+        assert!(matches!(
+            dup,
+            Err(CollectiveError::DuplicateParticipant {
+                backend: BackendName::Metal,
+                ..
+            })
+        ));
+    }
+
+    // 4. DeviceHostStagedEndpoint executes real Tensor all_reduce_sum via read_to_host / write_from_host.
+    let c0 = Charges::tally(&cpu0);
+    let c1 = Charges::tally(&cpu1);
+    let mut t0 = Tensor::zeros(&c0, Element::f32(), &[4]).expect("alloc rank 0 tensor");
+    let mut t1 = Tensor::zeros(&c1, Element::f32(), &[4]).expect("alloc rank 1 tensor");
+    let v0: Vec<u8> = [1.5f32, -2.0, 0.25, 10.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let v1: Vec<u8> = [2.5f32, 7.0, -0.25, -4.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    t0.write_from_host(&v0).expect("write t0");
+    t1.write_from_host(&v1).expect("write t1");
+
+    let ep0 = DeviceHostStagedEndpoint::new(0, cpu0);
+    let ep1 = DeviceHostStagedEndpoint::new(1, cpu1);
+    let h0 = ep0.register_tensor(t0.clone());
+    let h1 = ep1.register_tensor(t1.clone());
+
+    let mut group = CollectiveGroup::host_staged_cross_backend(
+        HostStagedConfig::new(),
+        vec![Box::new(ep0), Box::new(ep1)],
+    )
+    .expect("host-staged group");
+    let ticket = group
+        .all_reduce_sum(CollectiveDType::F32, 4, &[h0, h1])
+        .expect("all_reduce_sum");
+    group.drain(ticket).expect("drain");
+
+    let expected = [4.0f32, 5.0, 0.0, 6.0];
+    for (rank, t) in [&t0, &t1].iter().enumerate() {
+        let got: Vec<f32> = t
+            .read_to_host()
+            .expect("read reduced tensor")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got, expected, "rank {rank} reduced tensor mismatch");
+    }
+}
+
+#[test]
+fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
+    use crate::domain::fixtures::loaded::{fixture_with, limits, load, Banked};
+    use crate::memory::ledger::{CommittedKind, DeviceLedgers, LoadShape};
+    use crate::memory::ClaimDemand;
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+    use crate::{
+        AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+        ExecutorDomain, LoadPools, MachineReading, Operation, Outcome, PhysicalDecision,
+        PlannedMethod, RequestId, ReservedResources, ResidencyStore, ResourceDomainId,
+        ResourcePlanner, TokenId, TuningContext, TuningSettings, UnpreparedUnits,
+        UnreportedTuning, WorkKind,
+    };
+    use magnitude_family_contracts::PreparedModelInput;
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Charges};
+    use std::rc::Rc;
+
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let f32_manifest = |def: &magnitude_family_contracts::ModelDefinition| {
+        let mut m = fixture_manifest(def);
+        let mut offset = 0u64;
+        for t in &mut m.target.tensors {
+            t.encoding = Encoding::F32;
+            t.nbytes = t.shape.iter().product::<u64>() * 4;
+            t.offset = offset;
+            offset += t.nbytes;
+        }
+        m
+    };
+    let mut def_f16 = fixture_definition();
+    def_f16.decoder.activation_dtype = magnitude_family_contracts::ActivationDType::F16;
+    let (directory, definition, package) =
+        fixture_with("non-cuda-p2-e2e", def_f16, f32_manifest);
+    let _cleanup = CleanupDir(directory);
+
+    let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+    let prefill_tokens: [u32; 3] = [1, 5, 12];
+
+    let run_p1_step = |domain: &mut ExecutorDomain,
+                       mut bindings: crate::StateBindings,
+                       req: RequestId,
+                       kind: WorkKind,
+                       tokens: &[u32],
+                       position: usize|
+     -> (Vec<f32>, crate::StateBindings) {
+        let op = Operation::Forward {
+            request: req,
+            kind,
+            tokens: tokens.iter().map(|&t| TokenId(t)).collect(),
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::LOGITS,
+            select: Vec::new(),
+            committed: tokens.len(),
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let ops = vec![op];
+        let reserved = domain
+            .reserve(&mut bindings, &ops)
+            .expect("P=1 reserve")
+            .into_resources();
+        let ReservedResources::Target(reservation) = reserved else {
+            panic!("expected Target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, &ops, reservation)
+            .unwrap_or_else(|f| panic!("P=1 submit_target failed: {}", f.error()));
+        let (pending, bindings) = domain.finish_target(flight).expect("P=1 finish_target");
+        let outcome = pending[0].outcome().clone();
+        for p in pending {
+            domain
+                .reconcile(p, PhysicalDecision::rows(tokens.len()))
+                .expect("P=1 reconcile");
+        }
+        let Outcome::Forward { rows, .. } = outcome else {
+            panic!("expected Forward outcome");
+        };
+        let logits: Vec<f32> = rows
+            .last()
+            .expect("at least one row")
+            .logits
+            .as_ref()
+            .expect("scored row logits")
+            .read_to_host()
+            .expect("read P=1 logits");
+        (logits, bindings)
+    };
+
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+
+    // 1. P = 1 CPU reference: prefill 3 tokens, then 2 decode steps.
+    let (p1_prefill_logits, p1_decode1_logits, p1_decode2_argmax) = {
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            BackendName::Cpu,
+            limits(8, false, 1, 8),
+            Banked::Resident,
+        );
+        let req = RequestId(1);
+        domain
+            .install_input(req, PreparedModelInput::continuation_only())
+            .expect("install input");
+        domain.open_served(&mut bindings, req, None).expect("open served");
+
+        let (prefill_logits, b1) =
+            run_p1_step(&mut domain, bindings, req, WorkKind::Prefill, &prefill_tokens, 0);
+        let tok1 = argmax(&prefill_logits);
+
+        let (decode1_logits, b2) = run_p1_step(
+            &mut domain,
+            b1,
+            req,
+            WorkKind::Decode,
+            &[tok1],
+            prefill_tokens.len(),
+        );
+        let tok2 = argmax(&decode1_logits);
+
+        let (decode2_logits, _) = run_p1_step(
+            &mut domain,
+            b2,
+            req,
+            WorkKind::Decode,
+            &[tok2],
+            prefill_tokens.len() + 1,
+        );
+        let tok3 = argmax(&decode2_logits);
+        (prefill_logits, decode1_logits, tok3)
+    };
+
+    // 2. P = 2 non-CUDA ShardedMeshExecutor via DeviceGroup::from_devices (HostStagedCrossBackend).
+    let cpu0 = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+        .expect("open CPU rank 0");
+    let cpu1 = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+        .expect("open CPU rank 1");
+    let devices = vec![cpu0.clone(), cpu1.clone()];
+    let device_group =
+        DeviceGroup::from_devices(devices.clone()).expect("DeviceGroup::from_devices P=2 CPU");
+    assert!(device_group.collectives().as_host_staged().is_some());
+    assert!(device_group.collectives().as_cuda().is_none());
+
+    let vocab = definition.decoder.vocabulary;
+    let hidden = definition.decoder.hidden;
+    let layers = definition.decoder.blocks.len() as u64;
+    let q_heads = 2u64;
+    let kv_heads = 1u64;
+    let head_dim = 64u64;
+    let intermediate = 128u64;
+
+    let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+    let geom = ModelGeometry::dense(
+        hidden,
+        intermediate,
+        kv_heads,
+        q_heads,
+        layers,
+        vocab,
+        4.0,
+        head_dim,
+    );
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let mut placement = solve_placement(&PlacementInput::two_device(
+        [dev_cap.clone(), dev_cap],
+        link,
+        geom,
+        64 << 20,
+        WorkloadPrior::default(),
+    ))
+    .expect("solve P=2 placement");
+    // Exercise sharded attention (Q heads split, KV replicated since kv_heads=1),
+    // sharded FFN (solver-partitioned), and vocab-sharded readout through
+    // HostStagedCrossBackend AllReduce + host-staged argmax!
+    placement.sublayers.attention.q_head_ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, 1),
+        magnitude_cost_model::IndexRange::new(1, 2),
+    ];
+    placement.sublayers.attention.kv_head_ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, 1),
+        magnitude_cost_model::IndexRange::new(0, 1),
+    ];
+    placement.sublayers.attention.kv_replicated = true;
+    placement.sublayers.vocab.ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, vocab / 2),
+        magnitude_cost_model::IndexRange::new(vocab / 2, vocab),
+    ];
+
+    let mut shard_plan =
+        MeshShardPlan::from_definition(&definition, &placement).expect("MeshShardPlan");
+
+    let target_artifact = package.target();
+    let resolve_encoding =
+        |w: &crate::WeightPlan| -> Result<(Encoding, Option<Grid>), crate::PlanError> {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            Ok((info.encoding, None))
+        };
+
+    let release = crate::platform::ReleaseRate::of_machine(None);
+    let selected_cpu = crate::platform::select_device(
+        &catalog,
+        ExecutionPath::Native,
+        crate::platform::DeviceRequest::Backend(BackendName::Cpu),
+        &release,
+    )
+    .expect("select CPU device");
+    let pkg_manifest = package.manifest();
+
+    let max_rows = definition.decoder.context_limit;
+    let mut staged = Vec::with_capacity(2);
+    for (rank, device) in devices.iter().enumerate() {
+        let base_draft = ExecutionPlanner::prepare(
+            &selected_cpu,
+            &pkg_manifest,
+            &definition,
+            ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            default_sharded_limits(max_rows),
+        )
+        .expect("prepare base draft");
+        let sharded_def =
+            shard_model_definition(&definition, &shard_plan, rank).expect("shard_model_definition");
+        let sharded_load = base_draft
+            .load()
+            .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+            .expect("sliced_for_rank");
+        staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load));
+    }
+
+    let output_role = WeightRole {
+        scope: WeightScope::Target,
+        kind: WeightKind::Output,
+    };
+    let output_plans: Vec<&crate::WeightPlan> = staged
+        .iter()
+        .map(|(_, _, _, _, load)| {
+            load.weights()
+                .find(|w| w.role == output_role)
+                .expect("output weight plan")
+        })
+        .collect();
+    let (_, readout_vocabs) =
+        resolve_readout_vocab(&mut shard_plan, &output_plans, |r, start, end| {
+            output_plans[r]
+                .resident
+                .can_slice_leading(&output_plans[r].shape, start, end)
+        })
+        .expect("resolve_readout_vocab");
+
+    let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let mut rank_inits = Vec::with_capacity(2);
+    for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+        staged.into_iter().zip(readout_vocabs)
+    {
+        let state_plan =
+            plan_sharded_state(&sharded_def, &sharded_load, KvCodec::Dense, max_rows, 1u64 << 30)
+                .expect("plan_sharded_state");
+        let draft = base_draft
+            .with_sharded_load(&sharded_def, sharded_load.clone())
+            .expect("with_sharded_load");
+        let charges = Charges::tally(&device);
+        let prepare_def =
+            definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def");
+        let attested = AttestedPrograms::prepare_draft(
+            &draft,
+            &charges,
+            TuningContext {
+                definition: &prepare_def,
+                weights: package.as_ref(),
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile: &numerical_profile,
+                settings: TuningSettings::STANDARD,
+            },
+            UnpreparedUnits::ServeDefaults,
+        )
+        .expect("prepare_draft");
+        let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+        let execution_plan = draft.admit(resources).expect("admit");
+        let attested_rc = Rc::new(attested);
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(Rc::new(
+                seismic::Devices::discover(&[]).expect("discover"),
+            ))),
+            crate::platform::ReleaseRate::of_machine(None),
+            Rc::new(device.clone()),
+        )
+        .expect("DeviceReader");
+        let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            &ledgers_scope,
+            &device,
+            std::sync::Arc::new(LoadShape { stores: Vec::new() }),
+        ));
+        let _owner = ledgers.changes().own();
+        let pools =
+            LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan).expect("pools");
+        let domain_id = ResourceDomainId::new(format!("test-rank-{rank}")).expect("domain_id");
+        let host_tables = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &reading,
+                    &device,
+                    CommittedKind::Component,
+                    ClaimDemand::default(),
+                )
+            })
+            .expect("host_tables");
+        let mut store = ResidencyStore::for_component(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan,
+            domain_id,
+            ledgers.changes().clone(),
+            pools,
+        )
+        .expect("ResidencyStore");
+        let resident = store
+            .load_target_without_bank(
+                &charges,
+                &sharded_def,
+                package.as_ref(),
+                &host_tables,
+                Box::new(|_, _| {}),
+            )
+            .expect("load_target_without_bank");
+        rank_inits.push(ShardedRankInit {
+            rank,
+            device,
+            definition: sharded_def,
+            load_plan: sharded_load,
+            resident,
+            attested: attested_rc,
+            state_plan,
+            readout_vocab,
+            vision: None,
+            drafter: None,
+        });
+    }
+
+    let max_seq_len = 256usize;
+    let mut mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_seq_len)
+        .expect("ShardedMeshExecutor::load P=2 non-CUDA");
+    assert!(!mesh.uses_whole_step_graph());
+    assert!(!mesh.supports_vision());
+
+    let seq = mesh.create_sequence().expect("create_sequence");
+    let prefill_i32: Vec<i32> = prefill_tokens.iter().map(|&t| t as i32).collect();
+    // Step 1: Prefill 3 tokens with collect_full_logits = true.
+    let (seq, prefill_out) = mesh
+        .step_tokens(seq, &prefill_i32, true)
+        .expect("P=2 prefill");
+    let p2_prefill_logits = prefill_out.full_logits.expect("full prefill logits");
+    assert_eq!(p2_prefill_logits.len(), p1_prefill_logits.len());
+    let max_prefill_diff = p1_prefill_logits
+        .iter()
+        .zip(&p2_prefill_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        prefill_out.argmax_token,
+        argmax(&p1_prefill_logits),
+        "P=2 non-CUDA prefill argmax mismatch"
+    );
+    // CPU matmul uses per-row activation quantization, so splitting K across
+    // ranks shifts row scales by ~1e-4 while preserving exact argmax parity.
+    assert!(
+        max_prefill_diff < 5e-4,
+        "P=2 non-CUDA prefill max logit diff {max_prefill_diff} >= 5e-4"
+    );
+
+    // Step 2: Decode 1 token with collect_full_logits = true.
+    let (seq, decode1_out) = mesh
+        .step_tokens(seq, &[prefill_out.argmax_token as i32], true)
+        .expect("P=2 decode 1");
+    let p2_decode1_logits = decode1_out.full_logits.expect("full decode1 logits");
+    assert_eq!(p2_decode1_logits.len(), p1_decode1_logits.len());
+    let max_decode1_diff = p1_decode1_logits
+        .iter()
+        .zip(&p2_decode1_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        decode1_out.argmax_token,
+        argmax(&p1_decode1_logits),
+        "P=2 non-CUDA decode 1 argmax mismatch"
+    );
+    assert!(
+        max_decode1_diff < 5e-4,
+        "P=2 non-CUDA decode 1 max logit diff {max_decode1_diff} >= 5e-4"
+    );
+
+    // Step 3: Decode 1 token with collect_full_logits = false (fallback host-staged argmax path!).
+    let (seq, decode2_out) = mesh
+        .step_tokens(seq, &[decode1_out.argmax_token as i32], false)
+        .expect("P=2 decode 2");
+    assert!(decode2_out.full_logits.is_none());
+    assert_eq!(
+        decode2_out.argmax_token, p1_decode2_argmax,
+        "P=2 non-CUDA fallback argmax mismatch"
+    );
+    mesh.release_sequence(seq).expect("release_sequence");
+}
+
+/// Real CPU `P = 2` multimodal parity test:
+/// - Verifies `ShardedMeshExecutor::supports_vision() == true` for a vision-equipped model.
+/// - Verifies `encode_vision` on rank 0 produces F32 features matching `P = 1`.
+/// - Verifies `ConditioningOverlay` injection modifies Layer-0 residual on all `P = 2`
+///   ranks (changing logits vs unconditioned text-only prefill) and matches `P = 1`
+///   multimodal prefill + decode logits to `< 1e-4` with exact argmax parity.
+#[test]
+fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
+    use crate::domain::fixtures::loaded::{limits, load, write_gguf, Banked};
+    use crate::memory::ledger::{CommittedKind, DeviceLedgers, LoadShape};
+    use crate::memory::ClaimDemand;
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+    use crate::{
+        AttestedPrograms, ComponentLoader, ComponentSelection, ConditioningOverlay, DeviceReader,
+        ExecutionPath, ExecutionPlanner, LoadPools, MachineReading, Operation, Outcome,
+        PhysicalDecision, PlannedMethod, RequestId, ReservedResources, ResidencyStore,
+        ResourceDomainId, ResourcePlanner, ShardedVisionRuntime, TokenId, TuningContext,
+        TuningSettings, UnpreparedUnits, UnreportedTuning, WorkKind,
+    };
+    use magnitude_artifacts::{
+        media::{DType, PreparedTensor},
+        ArtifactIdentity, BoundaryRule, InputLayout, InputSpan, Package,
+    };
+    use magnitude_family_contracts::{
+        ActivationDType, CellReduction, MergerStage, PositionSampling, PreparedModelInput,
+        PreparedVisionInput, TokenPlan, VisionDescription, VisionLinear, VisionMerger,
+        VisionPositionBlend, VisionPositions, VisionPreprocessing, VisionResampling, VisionResize,
+        VisionSpatialControls, VisionStem, WeightDescriptor,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Charges};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Build a vision-equipped F32 synthetic model:
+    // decoder.hidden = 128; vision.hidden = 32, merge = 2 (2x2 = 4 patches concatenated -> 128).
+    let mut def = fixture_definition();
+    def.decoder.activation_dtype = ActivationDType::F16;
+    let stored = |name: &str, shape: &[u64]| WeightDescriptor::stored(name, shape);
+    def.vision = Some(Box::new(VisionDescription {
+        activation_dtype: ActivationDType::F16,
+        hidden: 32,
+        output_hidden: def.decoder.hidden,
+        preprocessing: VisionPreprocessing {
+            resize: VisionResize::PixelBounds {
+                min_pixels: 16,
+                max_pixels: 64,
+            },
+            resampling: VisionResampling::Bicubic,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            channels: 3,
+            patch: 2,
+            merge: 2,
+        },
+        stem: VisionStem::Patch {
+            frames: vec![
+                stored("patch.0", &[32, 3, 2, 2]),
+                stored("patch.1", &[32, 3, 2, 2]),
+            ],
+            bias: None,
+            positions: Some(VisionPositions {
+                table: stored("position", &[16, 32]),
+                sampling: PositionSampling::AlignedCorners { side: 4 },
+            }),
+            norm: None,
+            registers: None,
+            register_positions: None,
+        },
+        window: None,
+        blocks: Vec::new(),
+        merger: VisionMerger {
+            norm: None,
+            reduction: CellReduction::Concatenate,
+            standardize: None,
+            projection_norm: None,
+            stages: vec![MergerStage {
+                linear: VisionLinear {
+                    weight: stored("merger.weight", &[def.decoder.hidden, def.decoder.hidden]),
+                    bias: None,
+                    clamp: None,
+                },
+                norm: None,
+                activation: None,
+            }],
+            feed_forward: None,
+            output_norm: None,
+        },
+    }));
+
+    let mut target_manifest = fixture_manifest(&def);
+    let mut offset = 0u64;
+    for t in &mut target_manifest.target.tensors {
+        t.encoding = Encoding::F32;
+        t.nbytes = t.shape.iter().product::<u64>() * 4;
+        t.offset = offset;
+        offset += t.nbytes;
+    }
+
+    let mut projector_manifest = target_manifest.clone();
+    let proto_tensor = target_manifest.target.tensors[0].clone();
+    projector_manifest.target.identity = ArtifactIdentity([7u8; 32]);
+    projector_manifest.target.tensors.clear();
+    let mut voff = 0u64;
+    for (_, desc) in def.vision.as_ref().unwrap().weights() {
+        let nbytes = desc.shape.iter().product::<u64>() * 4;
+        let mut t = proto_tensor.clone();
+        t.name = desc.name.clone();
+        t.shape = desc.shape.clone();
+        t.encoding = Encoding::F32;
+        t.offset = voff;
+        t.nbytes = nbytes;
+        projector_manifest.target.tensors.push(t);
+        voff += nbytes;
+    }
+    projector_manifest.projector = None;
+    projector_manifest.draft = None;
+
+    let dir = std::env::temp_dir().join(format!(
+        "magnitude-p2-vision-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = CleanupDir(dir.clone());
+    let target_path = dir.join("model.gguf");
+    let projector_path = dir.join("mmproj.gguf");
+    write_gguf(&target_manifest, &target_path, &|_| None);
+    // Use realistic non-zero vision weights so vision conditioning clearly moves logits
+    // without saturating CPU per-row activation quantization.
+    write_gguf(&projector_manifest, &projector_path, &|name| {
+        if name == "patch.0" {
+            Some(0.08)
+        } else if name == "patch.1" {
+            Some(-0.05)
+        } else {
+            Some(0.04)
+        }
+    });
+    let package = Arc::new(
+        Package::open_with_projector(&target_path, &projector_path)
+            .expect("open target + projector package"),
+    );
+    def.artifact_identity = package.manifest().identity;
+    let definition = Rc::new(def);
+
+    // Non-zero prepared image: 1 cell = 4 patches x 24 F32 pixel values.
+    let pixel_floats: Vec<f32> = (0..(4 * 24))
+        .map(|i| ((i as f32) * 0.13).sin() * 1.5 + 0.5)
+        .collect();
+    let pixel_bytes: Vec<u8> = pixel_floats
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let pixels = PreparedTensor::new("pixel_values".into(), DType::F32, vec![4, 24], pixel_bytes)
+        .expect("pixels");
+    let spatial = VisionSpatialControls::new(
+        (0..4).collect(),
+        vec![[0, 0], [0, 1], [1, 0], [1, 1]],
+        Some(VisionPositionBlend {
+            indices: std::array::from_fn(|k| vec![k as i32; 4]),
+            coefficients: std::array::from_fn(|_| vec![0.25; 4]),
+        }),
+        Vec::new(),
+    )
+    .expect("spatial");
+    let prepared_image =
+        PreparedVisionInput::new(&definition, [1, 2, 2], pixels, spatial).expect("prepared image");
+
+    let prefill_tokens: [u32; 3] = [1, 5, 12];
+    let image_id = "img-0".to_owned();
+    let mut vision_map = std::collections::BTreeMap::new();
+    vision_map.insert(image_id.clone(), prepared_image.clone());
+    let layout = InputLayout::new(
+        prefill_tokens.len(),
+        vec![InputSpan {
+            start: 1,
+            end: 2,
+            identity: image_id.clone(),
+            boundaries: BoundaryRule::Causal,
+            language_history: false,
+        }],
+    )
+    .expect("layout");
+    let token_plan = TokenPlan::new(
+        prefill_tokens.iter().map(|&t| TokenId(t)).collect(),
+        layout,
+    )
+    .expect("token plan");
+    let multimodal_input = PreparedModelInput::new(
+        &definition,
+        token_plan,
+        vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]],
+        prefill_tokens.len(),
+        vec![0, 1, 2, 3],
+        vision_map,
+    )
+    .expect("PreparedModelInput");
+
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+
+    let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+
+    // 1. P = 1 CPU reference: real Operation::Encode -> Operation::Forward with ConditioningRef -> Decode.
+    let (p1_vision_bytes, p1_prefill_logits, p1_decode_logits) = {
+        let mut lim = limits(8, false, 1, 8);
+        lim.max_image_cells = 4;
+        lim.max_images_per_request = 4;
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            BackendName::Cpu,
+            lim,
+            Banked::Resident,
+        );
+        let req = RequestId(1);
+        domain
+            .install_input(req, multimodal_input.clone())
+            .expect("install multimodal input");
+        let encode_ops = domain
+            .open_served(&mut bindings, req, None)
+            .expect("open served");
+        assert_eq!(encode_ops.len(), 1);
+
+        // Encode image on P = 1.
+        let res = domain
+            .reserve(&mut bindings, &encode_ops)
+            .expect("P=1 reserve encode")
+            .into_resources();
+        let ReservedResources::Vision(vision_ws, vision_out) = res else {
+            panic!("expected Vision reservation");
+        };
+        let vflight = domain
+            .submit_vision(bindings, &encode_ops[0], vision_ws, vision_out)
+            .unwrap_or_else(|f| panic!("P=1 submit_vision failed: {}", f.error()));
+        let (vpending, mut bindings) = domain.finish_vision(vflight).expect("P=1 finish_vision");
+        let Outcome::Encode { features } = vpending.outcome().clone() else {
+            panic!("expected Encode outcome");
+        };
+        let p1_floats = features
+            .read_to_host()
+            .expect("read P=1 vision features");
+        let p1_bytes: Vec<u8> = p1_floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        domain
+            .reconcile(vpending, PhysicalDecision::rows(0))
+            .expect("P=1 reconcile encode");
+
+        let prefill_ops = vec![Operation::Forward {
+            request: req,
+            kind: WorkKind::Prefill,
+            tokens: prefill_tokens.iter().map(|&t| TokenId(t)).collect(),
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::LOGITS,
+            select: Vec::new(),
+            committed: prefill_tokens.len(),
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        }];
+        let reserved = domain
+            .reserve(&mut bindings, &prefill_ops)
+            .expect("P=1 reserve prefill")
+            .into_resources();
+        let ReservedResources::Target(reservation) = reserved else {
+            panic!("expected Target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, &prefill_ops, reservation)
+            .unwrap_or_else(|f| panic!("P=1 submit_target prefill failed: {}", f.error()));
+        let (pending, mut bindings) = domain.finish_target(flight).expect("P=1 finish_target");
+        let Outcome::Forward { rows, .. } = pending[0].outcome().clone() else {
+            panic!("expected Forward outcome");
+        };
+        for p in pending {
+            domain
+                .reconcile(p, PhysicalDecision::rows(prefill_tokens.len()))
+                .expect("P=1 reconcile prefill");
+        }
+        let prefill_logits: Vec<f32> = rows
+            .last()
+            .unwrap()
+            .logits
+            .as_ref()
+            .unwrap()
+            .read_to_host()
+            .unwrap();
+        let tok1 = argmax(&prefill_logits);
+
+        let decode_ops = vec![Operation::Forward {
+            request: req,
+            kind: WorkKind::Decode,
+            tokens: vec![TokenId(tok1)],
+            position: prefill_tokens.len(),
+            conditioning: None,
+            demand: crate::batching::Demand::LOGITS,
+            select: Vec::new(),
+            committed: 1,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        }];
+        let reserved = domain
+            .reserve(&mut bindings, &decode_ops)
+            .expect("P=1 reserve decode")
+            .into_resources();
+        let ReservedResources::Target(reservation) = reserved else {
+            panic!("expected Target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, &decode_ops, reservation)
+            .unwrap_or_else(|f| panic!("P=1 submit_target decode failed: {}", f.error()));
+        let (pending, _bindings) = domain.finish_target(flight).expect("P=1 finish_target");
+        let Outcome::Forward { rows, .. } = pending[0].outcome().clone() else {
+            panic!("expected Forward outcome");
+        };
+        for p in pending {
+            domain
+                .reconcile(p, PhysicalDecision::rows(1))
+                .expect("P=1 reconcile decode");
+        }
+        let decode_logits: Vec<f32> = rows
+            .last()
+            .unwrap()
+            .logits
+            .as_ref()
+            .unwrap()
+            .read_to_host()
+            .unwrap();
+        (p1_bytes, prefill_logits, decode_logits)
+    };
+
+    // 2. P = 2 CPU ShardedMeshExecutor with Rank-0 ShardedVisionRuntime.
+    let release = crate::platform::ReleaseRate::of_machine(None);
+    let selected_cpu = crate::platform::select_device(
+        &catalog,
+        ExecutionPath::Native,
+        crate::platform::DeviceRequest::Backend(BackendName::Cpu),
+        &release,
+    )
+    .expect("select CPU device");
+    let dev0 = catalog.open(selected_cpu.info.id()).expect("open CPU rank 0");
+    let dev1 = catalog.open(selected_cpu.info.id()).expect("open CPU rank 1");
+    let devices = vec![dev0, dev1];
+    let device_group = DeviceGroup::from_devices(devices.clone()).expect("P=2 CPU DeviceGroup");
+
+    let vocab = definition.decoder.vocabulary;
+    let hidden = definition.decoder.hidden;
+    let layers = definition.decoder.blocks.len() as u64;
+    let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+    let geom = ModelGeometry::dense(hidden, 128, 1, 2, layers, vocab, 4.0, 64);
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let mut placement = solve_placement(&PlacementInput::two_device(
+        [dev_cap.clone(), dev_cap],
+        link,
+        geom,
+        64 << 20,
+        WorkloadPrior::default(),
+    ))
+    .expect("solve P=2 placement");
+    placement.sublayers.attention.q_head_ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, 1),
+        magnitude_cost_model::IndexRange::new(1, 2),
+    ];
+    placement.sublayers.attention.kv_head_ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, 1),
+        magnitude_cost_model::IndexRange::new(0, 1),
+    ];
+    placement.sublayers.attention.kv_replicated = true;
+    placement.sublayers.vocab.ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, vocab / 2),
+        magnitude_cost_model::IndexRange::new(vocab / 2, vocab),
+    ];
+    let mut shard_plan =
+        MeshShardPlan::from_definition(&definition, &placement).expect("shard_plan");
+    let max_rows = 64u64;
+    let base_limits = default_sharded_limits(max_rows);
+    let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let resolve_encoding = |w: &crate::WeightPlan| -> Result<(Encoding, Option<seismic::Grid>), crate::PlanError> {
+        let info = package
+            .target()
+            .tensor(&w.descriptor.name)
+            .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+        Ok((info.encoding, None))
+    };
+
+    let mut staged = Vec::with_capacity(2);
+    for (rank, device) in devices.into_iter().enumerate() {
+        let selected = crate::platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            crate::platform::DeviceRequest::Selector(device.info().selector()),
+            &crate::platform::ReleaseRate::of_machine(None),
+        )
+        .expect("select CPU");
+        let vision = rank == 0 && definition.vision.is_some();
+        let mut rank_def = (*definition).clone();
+        if !vision {
+            rank_def.vision = None;
+        }
+        let mut rank_limits = base_limits;
+        if vision {
+            rank_limits.max_image_cells = 4;
+            rank_limits.max_images_per_request = 4;
+        }
+        let base_draft = ExecutionPlanner::prepare(
+            &selected,
+            &package.manifest(),
+            &rank_def,
+            ComponentSelection {
+                head: false,
+                vision,
+            },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            rank_limits,
+        )
+        .expect("prepare draft");
+        let sharded_def =
+            shard_model_definition(&definition, &shard_plan, rank).expect("shard_def");
+        let sharded_load = base_draft
+            .load()
+            .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+            .expect("sliced_for_rank");
+        staged.push((rank, device, base_draft, sharded_def, sharded_load));
+    }
+
+    let output_role = magnitude_family_contracts::WeightRole {
+        scope: magnitude_family_contracts::WeightScope::Target,
+        kind: magnitude_family_contracts::WeightKind::Output,
+    };
+    let output_plan_refs: Vec<&crate::WeightPlan> = staged
+        .iter()
+        .map(|(_, _, _, _, load)| load.weights().find(|w| w.role == output_role).unwrap())
+        .collect();
+    let (_, readout_vocabs) = resolve_readout_vocab(
+        &mut shard_plan,
+        &output_plan_refs,
+        |r, start, end| {
+            output_plan_refs[r]
+                .resident
+                .can_slice_leading(&output_plan_refs[r].shape, start, end)
+        },
+    )
+    .expect("resolve_readout_vocab");
+
+    let mut rank_inits = Vec::with_capacity(2);
+    for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+        staged.into_iter().zip(readout_vocabs)
+    {
+        let state_plan =
+            plan_sharded_state(&sharded_def, &sharded_load, KvCodec::Dense, max_rows, 1u64 << 28)
+                .expect("state_plan");
+        let draft = base_draft
+            .with_sharded_load(&sharded_def, sharded_load.clone())
+            .expect("with_sharded_load");
+        let charges = Charges::tally(&device);
+        let prepare_def =
+            definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def");
+        let mut attested = AttestedPrograms::prepare_draft(
+            &draft,
+            &charges,
+            TuningContext {
+                definition: &prepare_def,
+                weights: package.as_ref(),
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile: &numerical_profile,
+                settings: TuningSettings::STANDARD,
+            },
+            UnpreparedUnits::ServeDefaults,
+        )
+        .expect("prepare_draft");
+        let max_image_cells = draft.policy().limits().max_image_cells;
+        if rank == 0 && sharded_def.vision.is_some() {
+            attested
+                .prepare_vision_graphs(&device, draft.load(), &sharded_def, max_image_cells)
+                .expect("prepare_vision_graphs");
+        }
+        let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+        let execution_plan = draft.admit(resources).expect("admit");
+        let attested_rc = Rc::new(attested);
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(Rc::new(
+                seismic::Devices::discover(&[]).expect("discover"),
+            ))),
+            crate::platform::ReleaseRate::of_machine(None),
+            Rc::new(device.clone()),
+        )
+        .expect("DeviceReader");
+        let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            &ledgers_scope,
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        ));
+        let _owner = ledgers.changes().own();
+        let pools =
+            LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan).expect("pools");
+        let domain_id = ResourceDomainId::new(format!("vision-rank-{rank}")).expect("domain_id");
+        let vision = if rank == 0 && sharded_def.vision.is_some() {
+            let vision_store = ResidencyStore::for_component(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan.clone(),
+                domain_id.clone(),
+                ledgers.changes().clone(),
+                pools.clone(),
+            )
+            .expect("vision ResidencyStore");
+            let loader = ComponentLoader::vision(
+                vision_store,
+                Rc::new(sharded_def.clone()),
+                Arc::clone(&package),
+            )
+            .expect("ComponentLoader::vision");
+            Some(
+                ShardedVisionRuntime::new(
+                    loader,
+                    &attested_rc,
+                    &sharded_def,
+                    domain_id.clone(),
+                    max_image_cells,
+                )
+                .expect("ShardedVisionRuntime::new"),
+            )
+        } else {
+            None
+        };
+        let host_tables = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &reading,
+                    &device,
+                    CommittedKind::Component,
+                    ClaimDemand::default(),
+                )
+            })
+            .expect("host_tables");
+        let mut store = ResidencyStore::for_component(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan,
+            domain_id,
+            ledgers.changes().clone(),
+            pools,
+        )
+        .expect("ResidencyStore");
+        let resident = store
+            .load_target_without_bank(
+                &charges,
+                &sharded_def,
+                package.as_ref(),
+                &host_tables,
+                Box::new(|_, _| {}),
+            )
+            .expect("load_target_without_bank");
+        rank_inits.push(ShardedRankInit {
+            rank,
+            device,
+            definition: sharded_def,
+            load_plan: sharded_load,
+            resident,
+            attested: attested_rc,
+            state_plan,
+            readout_vocab,
+            vision,
+            drafter: None,
+        });
+    }
+
+    let mut mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256)
+        .expect("ShardedMeshExecutor::load P=2 vision");
+    assert!(
+        mesh.supports_vision(),
+        "P=2 vision-equipped executor must report supports_vision() == true"
+    );
+
+    // Encode image on Rank 0 and verify bit-exact match with P = 1 vision output.
+    let p2_vision_bytes = mesh
+        .encode_vision(&prepared_image)
+        .expect("P=2 encode_vision");
+    assert_eq!(p2_vision_bytes.len(), p1_vision_bytes.len());
+    let max_vis_diff = p1_vision_bytes
+        .chunks_exact(4)
+        .zip(p2_vision_bytes.chunks_exact(4))
+        .map(|(a, b)| {
+            let fa = f32::from_le_bytes(a.try_into().unwrap());
+            let fb = f32::from_le_bytes(b.try_into().unwrap());
+            (fa - fb).abs()
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_vis_diff < 1e-6,
+        "P=2 encode_vision max feature diff {max_vis_diff} >= 1e-6"
+    );
+
+    let prefill_i32: Vec<i32> = prefill_tokens.iter().map(|&t| t as i32).collect();
+
+    // Baseline unconditioned P = 2 prefill to prove overlay actually alters Layer-0 residual.
+    let seq_text = mesh.create_sequence().expect("create_sequence text");
+    let (seq_text, text_out) = mesh
+        .step_tokens(seq_text, &prefill_i32, true)
+        .expect("P=2 unconditioned prefill");
+    let text_logits = text_out.full_logits.expect("text logits");
+    mesh.release_sequence(seq_text).expect("release text seq");
+
+    // Multimodal P = 2 prefill with ConditioningOverlay broadcast to all ranks.
+    let seq = mesh.create_sequence().expect("create_sequence mm");
+    let overlays = [ConditioningOverlay {
+        row_start: 1,
+        row_end: 2,
+        f32_bytes: &p2_vision_bytes,
+    }];
+    let (seq, prefill_out) = mesh
+        .step_tokens_with_work_recoverable(
+            seq,
+            &prefill_i32,
+            None,
+            Some(&overlays),
+            true,
+            crate::operation::LaunchWork::Prompt,
+        )
+        .map_err(|(_, e)| e)
+        .expect("P=2 multimodal prefill");
+    let p2_prefill_logits = prefill_out.full_logits.expect("P=2 mm prefill logits");
+    let overlay_effect = p2_prefill_logits
+        .iter()
+        .zip(&text_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        overlay_effect > 1e-3,
+        "ConditioningOverlay must materially modify Layer-0 residual logits (diff={overlay_effect})"
+    );
+
+    let max_prefill_diff = p1_prefill_logits
+        .iter()
+        .zip(&p2_prefill_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        prefill_out.argmax_token,
+        argmax(&p1_prefill_logits),
+        "P=2 multimodal prefill argmax mismatch"
+    );
+    // CPU matmul uses per-row activation quantization, so splitting K across
+    // ranks shifts row scales by ~2.5e-4 while preserving exact argmax parity
+    // (matching `non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1`).
+    assert!(
+        max_prefill_diff < 5e-4,
+        "P=2 multimodal prefill max logit diff {max_prefill_diff} >= 5e-4"
+    );
+
+    // Decode 1 token (text-only M=1 decode path, conditioning = None).
+    let (seq, decode_out) = mesh
+        .step_tokens(seq, &[prefill_out.argmax_token as i32], true)
+        .expect("P=2 multimodal decode");
+    let p2_decode_logits = decode_out.full_logits.expect("P=2 mm decode logits");
+    let max_decode_diff = p1_decode_logits
+        .iter()
+        .zip(&p2_decode_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        decode_out.argmax_token,
+        argmax(&p1_decode_logits),
+        "P=2 multimodal decode argmax mismatch"
+    );
+    assert!(
+        max_decode_diff < 5e-4,
+        "P=2 multimodal decode max logit diff {max_decode_diff} >= 5e-4"
+    );
+    mesh.release_sequence(seq).expect("release mm seq");
+}
+
+struct CpuVerifyCleanupDir(std::path::PathBuf);
+impl Drop for CpuVerifyCleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_p1_verify_ref_step(
+    domain: &mut crate::ExecutorDomain,
+    mut bindings: crate::StateBindings,
+    req: crate::RequestId,
+    kind: crate::WorkKind,
+    tokens: &[u32],
+    position: usize,
+) -> (Vec<f32>, crate::StateBindings) {
+    let op = crate::Operation::Forward {
+        request: req,
+        kind,
+        tokens: tokens.iter().map(|&t| crate::TokenId(t)).collect(),
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::LOGITS,
+        select: Vec::new(),
+        committed: tokens.len(),
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let ops = vec![op];
+    let reserved = domain
+        .reserve(&mut bindings, &ops)
+        .expect("P=1 reserve")
+        .into_resources();
+    let crate::ReservedResources::Target(reservation) = reserved else {
+        panic!("expected Target reservation");
+    };
+    let flight = domain
+        .submit_target(bindings, &ops, reservation)
+        .unwrap_or_else(|f| panic!("P=1 submit_target failed: {}", f.error()));
+    let (pending, bindings) = domain.finish_target(flight).expect("P=1 finish_target");
+    let outcome = pending[0].outcome().clone();
+    for p in pending {
+        domain
+            .reconcile(p, crate::PhysicalDecision::rows(tokens.len()))
+            .expect("P=1 reconcile");
+    }
+    let crate::Outcome::Forward { rows, .. } = outcome else {
+        panic!("expected Forward outcome");
+    };
+    let logits: Vec<f32> = rows
+        .last()
+        .expect("at least one row")
+        .logits
+        .as_ref()
+        .expect("scored row logits")
+        .read_to_host()
+        .expect("read P=1 logits");
+    (logits, bindings)
+}
+
+fn build_p2_cpu_sharded_executor(
+    catalog: &seismic::Devices,
+    definition: &magnitude_family_contracts::ModelDefinition,
+    package: &std::sync::Arc<magnitude_artifacts::Package>,
+    placement: &magnitude_cost_model::PlacementPlan,
+    max_seq_len: usize,
+    label: &str,
+) -> ShardedMeshExecutor {
+    use crate::memory::{
+        ledger::{CommittedKind, DeviceLedgers, LoadShape},
+        ClaimDemand,
+    };
+    use crate::{
+        AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+        LoadPools, MachineReading, PlannedMethod, ResidencyStore, ResourceDomainId,
+        ResourcePlanner, TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Charges};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let dev0 = crate::test_support::open_backend(catalog, BackendName::Cpu)
+        .expect("open CPU rank 0");
+    let dev1 = crate::test_support::open_backend(catalog, BackendName::Cpu)
+        .expect("open CPU rank 1");
+    let device_group = DeviceGroup::from_devices(vec![dev0.clone(), dev1.clone()])
+        .expect("DeviceGroup P=2 CPU");
+    let mut shard_plan =
+        MeshShardPlan::from_definition(definition, placement).expect("MeshShardPlan P=2");
+
+    let release = crate::platform::ReleaseRate::of_machine(None);
+    let selected_cpu = crate::platform::select_device(
+        catalog,
+        ExecutionPath::Native,
+        crate::platform::DeviceRequest::Backend(BackendName::Cpu),
+        &release,
+    )
+    .expect("select CPU device");
+    let pkg_manifest = package.manifest();
+    let max_rows = definition.decoder.context_limit;
+    let rank_limits = super::sharded::default_sharded_limits(max_rows);
+    let mut base_drafts = Vec::with_capacity(2);
+    for dev in [dev0, dev1] {
+        let base_draft = ExecutionPlanner::prepare(
+            &selected_cpu,
+            &pkg_manifest,
+            definition,
+            ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            rank_limits,
+        )
+        .expect("ExecutionPlanner::prepare");
+        base_drafts.push((dev, base_draft));
+    }
+
+    let output_role = WeightRole {
+        scope: WeightScope::Target,
+        kind: WeightKind::Output,
+    };
+    if let Some(ow) = base_drafts[0]
+        .1
+        .load()
+        .weights()
+        .find(|w| w.role == output_role)
+    {
+        if let Some(&actual_v) = ow.shape.first() {
+            shard_plan.clamp_vocab(actual_v);
+        }
+    }
+
+    let target_artifact = package.target();
+    let resolve_encoding = |w: &crate::WeightPlan| -> Result<
+        (magnitude_artifacts::gguf::Encoding, Option<seismic::Grid>),
+        crate::PlanError,
+    > {
+        let info = target_artifact
+            .tensor(&w.descriptor.name)
+            .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+        Ok((info.encoding, None))
+    };
+
+    let mut staged = Vec::with_capacity(2);
+    for (rank, (dev, base_draft)) in base_drafts.into_iter().enumerate() {
+        let sharded_def =
+            shard_model_definition(definition, &shard_plan, rank).expect("shard_model_definition");
+        let sharded_load = base_draft
+            .load()
+            .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+            .expect("sliced_for_rank");
+        staged.push((rank, dev, base_draft, sharded_def, sharded_load));
+    }
+    let out_refs: Vec<&crate::WeightPlan> = staged
+        .iter()
+        .map(|(_, _, _, _, sl)| {
+            sl.weights()
+                .find(|w| w.role == output_role)
+                .expect("Target Output weight plan")
+        })
+        .collect();
+    let (_, readout_vocabs) =
+        resolve_readout_vocab(&mut shard_plan, &out_refs, |r, start, end| {
+            out_refs[r]
+                .resident
+                .can_slice_leading(&out_refs[r].shape, start, end)
+        })
+        .expect("resolve_readout_vocab");
+
+    let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let mut rank_inits = Vec::with_capacity(2);
+    for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+        staged.into_iter().zip(readout_vocabs)
+    {
+        let state_plan = super::sharded::plan_sharded_state(
+            &sharded_def,
+            &sharded_load,
+            KvCodec::Dense,
+            max_rows,
+            1u64 << 30,
+        )
+        .expect("plan_sharded_state");
+        let draft = base_draft
+            .with_sharded_load(&sharded_def, sharded_load.clone())
+            .expect("with_sharded_load");
+        let charges = Charges::tally(&device);
+        let prepare_def =
+            definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def");
+        let attested = AttestedPrograms::prepare_draft(
+            &draft,
+            &charges,
+            TuningContext {
+                definition: &prepare_def,
+                weights: package.as_ref(),
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile: &numerical_profile,
+                settings: TuningSettings::STANDARD,
+            },
+            UnpreparedUnits::ServeDefaults,
+        )
+        .expect("AttestedPrograms::prepare_draft");
+        let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+        let execution_plan = draft.admit(resources).expect("admit");
+        let attested_rc = Rc::new(attested);
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(Rc::new(
+                seismic::Devices::discover(&[]).expect("discover"),
+            ))),
+            crate::platform::ReleaseRate::of_machine(None),
+            Rc::new(device.clone()),
+        )
+        .expect("DeviceReader");
+        let scope = crate::memory::ledger::Ledgers::for_mesh_rank();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            &scope,
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        ));
+        let _owner = ledgers.changes().own();
+        let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
+            .expect("LoadPools");
+        let domain_id = ResourceDomainId::new(format!("{label}-rank-{rank}")).expect("domain id");
+        let host_tables = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &reading,
+                    &device,
+                    CommittedKind::Component,
+                    ClaimDemand::default(),
+                )
+            })
+            .expect("host_tables");
+        let mut store = ResidencyStore::for_component(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan,
+            domain_id,
+            ledgers.changes().clone(),
+            pools,
+        )
+        .expect("ResidencyStore");
+        let resident = store
+            .load_target_without_bank(
+                &charges,
+                &sharded_def,
+                package.as_ref(),
+                &host_tables,
+                Box::new(|_, _| {}),
+            )
+            .expect("load_target_without_bank");
+        rank_inits.push(ShardedRankInit {
+            rank,
+            device,
+            definition: sharded_def,
+            load_plan: sharded_load,
+            resident,
+            attested: attested_rc,
+            state_plan,
+            readout_vocab,
+            vision: None,
+            drafter: None,
+        });
+    }
+
+    ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, max_seq_len)
+        .expect("ShardedMeshExecutor::load P=2")
+}
+
+#[test]
+fn cpu_p2_speculative_verify_and_partial_rollback_matches_p1_reference() {
+    use crate::domain::fixtures::loaded::{fixture_with, limits, load, Banked};
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+    use crate::{RequestId, WorkKind};
+    use magnitude_family_contracts::PreparedModelInput;
+    use seismic::BackendName;
+
+    let f32_manifest = |def: &magnitude_family_contracts::ModelDefinition| {
+        let mut m = fixture_manifest(def);
+        let mut offset = 0u64;
+        for t in &mut m.target.tensors {
+            t.encoding = Encoding::F32;
+            t.nbytes = t.shape.iter().product::<u64>() * 4;
+            t.offset = offset;
+            offset += t.nbytes;
+        }
+        m
+    };
+    let mut def = fixture_definition();
+    def.decoder.activation_dtype = magnitude_family_contracts::ActivationDType::F16;
+    let (directory, definition, package) = fixture_with("cpu-p2-verify-rollback", def, f32_manifest);
+    let _cleanup = CpuVerifyCleanupDir(directory);
+
+    let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+    let prefill_tokens: [u32; 3] = [1, 5, 12];
+    let verify_tokens: [u32; 4] = [7, 3, 9, 11];
+    let post_rollback_tok: u32 = 4;
+    let post_abort_tok: u32 = 6;
+
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+
+    // 1. P = 1 reference A: prefill [1, 5, 12], then step each of the 4 verify
+    //    tokens [7, 3, 9, 11] one-by-one to capture exact per-row teacher-forced logits.
+    let p1_verify_row_logits: Vec<Vec<f32>> = {
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            BackendName::Cpu,
+            limits(8, false, 1, 8),
+            Banked::Resident,
+        );
+        let req = RequestId(1);
+        domain
+            .install_input(req, PreparedModelInput::continuation_only())
+            .expect("P=1 install input A");
+        domain.open_served(&mut bindings, req, None).expect("P=1 open served A");
+        let (_, b) =
+            run_p1_verify_ref_step(&mut domain, bindings, req, WorkKind::Prefill, &prefill_tokens, 0);
+        bindings = b;
+        let mut rows_out = Vec::with_capacity(verify_tokens.len());
+        for (i, &tok) in verify_tokens.iter().enumerate() {
+            let (logits, b) = run_p1_verify_ref_step(
+                &mut domain,
+                bindings,
+                req,
+                WorkKind::Decode,
+                &[tok],
+                prefill_tokens.len() + i,
+            );
+            bindings = b;
+            rows_out.push(logits);
+        }
+        rows_out
+    };
+
+    // 2. P = 1 reference B (unspeculated): prefill [1, 5, 12], commit ONLY the
+    //    first 2 verify tokens [7, 3] (never seeing rejected [9, 11]), then
+    //    decode post_rollback_tok (pos=5) and post_abort_tok (pos=6).
+    let (p1_post_rollback_logits, p1_post_abort_logits) = {
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            BackendName::Cpu,
+            limits(8, false, 1, 8),
+            Banked::Resident,
+        );
+        let req = RequestId(2);
+        domain
+            .install_input(req, PreparedModelInput::continuation_only())
+            .expect("P=1 install input B");
+        domain.open_served(&mut bindings, req, None).expect("P=1 open served B");
+        let (_, b) =
+            run_p1_verify_ref_step(&mut domain, bindings, req, WorkKind::Prefill, &prefill_tokens, 0);
+        bindings = b;
+        let (_, b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[verify_tokens[0]],
+            3,
+        );
+        bindings = b;
+        let (_, b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[verify_tokens[1]],
+            4,
+        );
+        bindings = b;
+        let (rollback_logits, b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[post_rollback_tok],
+            5,
+        );
+        bindings = b;
+        let (abort_logits, _b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[post_abort_tok],
+            6,
+        );
+        (rollback_logits, abort_logits)
+    };
+
+    // 3. Build real P = 2 CPU ShardedMeshExecutor.
+    let vocab = definition.decoder.vocabulary;
+    let hidden = definition.decoder.hidden;
+    let layers = definition.decoder.blocks.len() as u64;
+    let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+    let geom = ModelGeometry::dense(hidden, 128, 1, 2, layers, vocab, 4.0, 64);
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let mut placement = solve_placement(&PlacementInput::two_device(
+        [dev_cap.clone(), dev_cap],
+        link,
+        geom,
+        64 << 20,
+        WorkloadPrior::default(),
+    ))
+    .expect("solve P=2 placement");
+    placement.sublayers.attention.q_head_ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, 1),
+        magnitude_cost_model::IndexRange::new(1, 2),
+    ];
+    placement.sublayers.attention.kv_head_ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, 1),
+        magnitude_cost_model::IndexRange::new(0, 1),
+    ];
+    placement.sublayers.attention.kv_replicated = true;
+    placement.sublayers.vocab.ranges = vec![
+        magnitude_cost_model::IndexRange::new(0, vocab / 2),
+        magnitude_cost_model::IndexRange::new(vocab / 2, vocab),
+    ];
+
+    let mut mesh = build_p2_cpu_sharded_executor(
+        &catalog,
+        &definition,
+        &package,
+        &placement,
+        256,
+        "verify",
+    );
+    let seq = mesh.create_sequence().expect("create_sequence");
+
+    // Step 1: Prefill [1, 5, 12] on P = 2.
+    let prefill_i32: Vec<i32> = prefill_tokens.iter().map(|&t| t as i32).collect();
+    let (seq, _) = mesh
+        .step_tokens(seq, &prefill_i32, false)
+        .expect("P=2 prefill");
+    assert_eq!(seq.position(), 3);
+
+    // Step 2: Multi-row verify M = K + 1 = 4 (committed = 1, acceptable = 3)
+    //         with collect_full_logits = true AND capture_features = true.
+    let verify_i32: Vec<i32> = verify_tokens.iter().map(|&t| t as i32).collect();
+    let (advance, verify_out) = mesh
+        .step_verify(seq, &verify_i32, None, 1, 3, true, true)
+        .map_err(|(_, e)| e)
+        .expect("P=2 step_verify M=4");
+    assert_eq!(verify_out.argmax_tokens.len(), 4);
+    let full_rows = verify_out.full_logits.expect("full verify logits");
+    assert_eq!(full_rows.len(), 4);
+    assert_eq!(
+        verify_out.reductions.as_ref().expect("verify reductions").len(),
+        4
+    );
+    let feats = verify_out.features.expect("rank-0 captured features");
+    assert_eq!(feats.rows(), 4);
+    assert_eq!(feats.row_bytes(), (definition.decoder.hidden as usize) * 4);
+
+    for (row_idx, (p1_row, p2_row)) in p1_verify_row_logits.iter().zip(&full_rows).enumerate() {
+        let max_diff = p1_row
+            .iter()
+            .zip(p2_row)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            verify_out.argmax_tokens[row_idx],
+            argmax(p1_row),
+            "P=2 verify row {row_idx} argmax mismatch"
+        );
+        assert!(
+            max_diff < 5e-4,
+            "P=2 verify row {row_idx} max logit diff {max_diff} >= 5e-4"
+        );
+    }
+
+    // Step 3: Partial acceptance (accepted = 2 out of 4) rolls back rejected
+    //         rows 2 and 3 across BOTH ranks in lockstep.
+    let seq = mesh
+        .commit_verify(advance, 2)
+        .expect("commit_verify accepted=2");
+    assert_eq!(seq.position(), 5, "position must advance by accepted=2 only");
+
+    // Step 4: Next step at position = 5 MUST match unspeculated P = 1 reference
+    //         that never saw rejected tokens [9, 11].
+    let (seq, post_rollback_out) = mesh
+        .step_tokens(seq, &[post_rollback_tok as i32], true)
+        .expect("P=2 step after partial rollback");
+    let p2_rollback_logits = post_rollback_out
+        .full_logits
+        .expect("post-rollback full logits");
+    let rollback_diff = p1_post_rollback_logits
+        .iter()
+        .zip(&p2_rollback_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        post_rollback_out.argmax_token,
+        argmax(&p1_post_rollback_logits),
+        "P=2 post-rollback argmax mismatch"
+    );
+    assert!(
+        rollback_diff < 5e-4,
+        "P=2 post-rollback max logit diff {rollback_diff} >= 5e-4"
+    );
+
+    // Step 5: Full abort_verify with collect_full_logits = false leaves KV at
+    //         position = 6 untouched so the following decode matches P = 1.
+    let (abort_adv, abort_verify_out) = mesh
+        .step_verify(seq, &[9, 11], None, 1, 1, false, false)
+        .map_err(|(_, e)| e)
+        .expect("P=2 step_verify for abort");
+    assert_eq!(abort_verify_out.argmax_tokens.len(), 2);
+    assert!(abort_verify_out.full_logits.is_none());
+    let seq = mesh.abort_verify(abort_adv);
+    assert_eq!(seq.position(), 6, "abort_verify must restore position=6");
+
+    let (seq, post_abort_out) = mesh
+        .step_tokens(seq, &[post_abort_tok as i32], true)
+        .expect("P=2 step after abort_verify");
+    let p2_abort_logits = post_abort_out.full_logits.expect("post-abort full logits");
+    let abort_diff = p1_post_abort_logits
+        .iter()
+        .zip(&p2_abort_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        post_abort_out.argmax_token,
+        argmax(&p1_post_abort_logits),
+        "P=2 post-abort argmax mismatch"
+    );
+    assert!(
+        abort_diff < 5e-4,
+        "P=2 post-abort max logit diff {abort_diff} >= 5e-4"
+    );
+
+    mesh.release_sequence(seq).expect("release verify seq");
+}
+
+#[test]
+fn cpu_p2_ngram_step_verify_commit_prefix_and_abort_history_matches_p1_reference() {
+    use crate::domain::fixtures::loaded::{fixture_with, limits, load, Banked};
+    use crate::planning::fixtures::{engram_fixture_definition, stored_table_manifest};
+    use crate::{RequestId, WorkKind};
+    use magnitude_cost_model::{ExpertPlacement, IndexRange};
+    use magnitude_family_contracts::PreparedModelInput;
+    use seismic::BackendName;
+
+    let mut def = engram_fixture_definition();
+    def.decoder.activation_dtype = magnitude_family_contracts::ActivationDType::F16;
+    let f32_except_ngram_manifest = |d: &magnitude_family_contracts::ModelDefinition| {
+        let mut m = stored_table_manifest(d);
+        let mut offset = 0u64;
+        for t in &mut m.target.tensors {
+            if t.encoding != Encoding::Iq4Nl {
+                t.encoding = Encoding::F32;
+                t.nbytes = t.shape.iter().product::<u64>() * 4;
+            }
+            t.offset = offset;
+            offset += t.nbytes;
+        }
+        m.target.files[0].size = offset;
+        m
+    };
+    let (directory, definition, package) =
+        fixture_with("cpu-p2-ngram-verify", def, f32_except_ngram_manifest);
+    let _cleanup = CpuVerifyCleanupDir(directory);
+
+    let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+    let prefill_tokens: [u32; 3] = [1, 5, 12];
+    let verify_tokens: [u32; 4] = [7, 3, 9, 11];
+    let abort_tokens: [i32; 2] = [19, 23];
+    let post_rollback_tok: u32 = 4;
+    let post_abort_tok: u32 = 6;
+
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+
+    // 1. P = 1 reference A: prefill [1, 5, 12], then step [7, 3, 9, 11] one-by-one.
+    let p1_verify_row_logits: Vec<Vec<f32>> = {
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            BackendName::Cpu,
+            limits(8, false, 1, 8),
+            Banked::Resident,
+        );
+        let req = RequestId(1);
+        domain
+            .install_input(req, PreparedModelInput::continuation_only())
+            .expect("P=1 install input A");
+        domain.open_served(&mut bindings, req, None).expect("P=1 open served A");
+        let (_, b) =
+            run_p1_verify_ref_step(&mut domain, bindings, req, WorkKind::Prefill, &prefill_tokens, 0);
+        bindings = b;
+        let mut rows_out = Vec::with_capacity(verify_tokens.len());
+        for (i, &tok) in verify_tokens.iter().enumerate() {
+            let (logits, b) = run_p1_verify_ref_step(
+                &mut domain,
+                bindings,
+                req,
+                WorkKind::Decode,
+                &[tok],
+                prefill_tokens.len() + i,
+            );
+            bindings = b;
+            rows_out.push(logits);
+        }
+        rows_out
+    };
+
+    // 2. P = 1 reference B (unspeculated): prefill [1, 5, 12], commit ONLY [7, 3]
+    //    (never seeing rejected [9, 11] or aborted [19, 23]), then decode
+    //    post_rollback_tok (pos=5) and post_abort_tok (pos=6).
+    let (p1_post_rollback_logits, p1_post_abort_logits) = {
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            BackendName::Cpu,
+            limits(8, false, 1, 8),
+            Banked::Resident,
+        );
+        let req = RequestId(2);
+        domain
+            .install_input(req, PreparedModelInput::continuation_only())
+            .expect("P=1 install input B");
+        domain.open_served(&mut bindings, req, None).expect("P=1 open served B");
+        let (_, b) =
+            run_p1_verify_ref_step(&mut domain, bindings, req, WorkKind::Prefill, &prefill_tokens, 0);
+        bindings = b;
+        let (_, b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[verify_tokens[0]],
+            3,
+        );
+        bindings = b;
+        let (_, b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[verify_tokens[1]],
+            4,
+        );
+        bindings = b;
+        let (rollback_logits, b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[post_rollback_tok],
+            5,
+        );
+        bindings = b;
+        let (abort_logits, _b) = run_p1_verify_ref_step(
+            &mut domain,
+            bindings,
+            req,
+            WorkKind::Decode,
+            &[post_abort_tok],
+            6,
+        );
+        (rollback_logits, abort_logits)
+    };
+
+    // 3. Build P = 2 CPU ShardedMeshExecutor over the NGramInput model.
+    let vocab = definition.decoder.vocabulary;
+    let hidden = definition.decoder.hidden;
+    let layers = definition.decoder.blocks.len() as u64;
+    let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+    let geom = ModelGeometry::dense(hidden, 64, 1, 2, layers, vocab, 4.0, 64);
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let mut placement = solve_placement(&PlacementInput::two_device(
+        [dev_cap.clone(), dev_cap],
+        link,
+        geom,
+        64 << 20,
+        WorkloadPrior::default(),
+    ))
+    .expect("solve P=2 placement");
+    placement.sublayers.attention.q_head_ranges = vec![IndexRange::new(0, 1), IndexRange::new(1, 2)];
+    placement.sublayers.attention.kv_head_ranges = vec![IndexRange::new(0, 1), IndexRange::new(0, 1)];
+    placement.sublayers.attention.kv_replicated = true;
+    placement.sublayers.vocab.ranges =
+        vec![IndexRange::new(0, vocab / 2), IndexRange::new(vocab / 2, vocab)];
+    placement.expert_placement = ExpertPlacement::ExpertOwned {
+        expert_ranges: vec![IndexRange::new(0, 16), IndexRange::new(16, 32)],
+        shared_owner: None,
+    };
+
+    let mut mesh = build_p2_cpu_sharded_executor(
+        &catalog,
+        &definition,
+        &package,
+        &placement,
+        256,
+        "ngram-verify",
+    );
+    assert!(!mesh.is_quarantined());
+    let seq = mesh.create_sequence().expect("create_sequence");
+
+    // Step 1: Prefill [1, 5, 12] on P = 2 -> NGram history records [1, 5, 12].
+    let prefill_i32: Vec<i32> = prefill_tokens.iter().map(|&t| t as i32).collect();
+    let (seq, _) = mesh
+        .step_tokens(seq, &prefill_i32, false)
+        .expect("P=2 NGram prefill");
+    assert_eq!(seq.position(), 3);
+    assert_eq!(seq.committed_tokens(), &[1, 5, 12]);
+
+    // Step 2: Multi-row verify M = K + 1 = 4 (committed = 1, acceptable = 3).
+    let verify_i32: Vec<i32> = verify_tokens.iter().map(|&t| t as i32).collect();
+    let (advance, verify_out) = mesh
+        .step_verify(seq, &verify_i32, None, 1, 3, true, false)
+        .map_err(|(_, e)| e)
+        .expect("P=2 NGram step_verify M=4");
+    let full_rows = verify_out.full_logits.expect("full NGram verify logits");
+    assert_eq!(full_rows.len(), 4);
+    for (row_idx, (p1_row, p2_row)) in p1_verify_row_logits.iter().zip(&full_rows).enumerate() {
+        let max_diff = p1_row
+            .iter()
+            .zip(p2_row)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            verify_out.argmax_tokens[row_idx],
+            argmax(p1_row),
+            "P=2 NGram verify row {row_idx} argmax mismatch"
+        );
+        assert!(
+            max_diff < 1e-3,
+            "P=2 NGram verify row {row_idx} max logit diff {max_diff} >= 1e-3"
+        );
+    }
+
+    // Step 3: Commit accepted = k = 2 (< M = 4): KV advances by 2 AND NGram
+    //         history appends strictly the first 2 proposed tokens [7, 3]
+    //         (not 0, not K+1 = 4).
+    let seq = mesh
+        .commit_verify(advance, 2)
+        .expect("commit_verify accepted=2");
+    assert_eq!(seq.position(), 5, "position must advance by accepted=2 only");
+    assert_eq!(
+        seq.committed_tokens(),
+        &[1, 5, 12, 7, 3],
+        "commit_verify(accepted=2) must append strictly first 2 proposed tokens to NGram history"
+    );
+
+    // Step 4: Next decode hashes NGram context [12, 7, 3] + token 4, matching
+    //         unspeculated P = 1 reference B (which never saw rejected [9, 11]).
+    let (seq, post_rollback_out) = mesh
+        .step_tokens(seq, &[post_rollback_tok as i32], true)
+        .expect("P=2 NGram step after partial rollback");
+    assert_eq!(seq.position(), 6);
+    assert_eq!(seq.committed_tokens(), &[1, 5, 12, 7, 3, 4]);
+    let p2_rollback_logits = post_rollback_out
+        .full_logits
+        .expect("post-rollback full logits");
+    let rollback_diff = p1_post_rollback_logits
+        .iter()
+        .zip(&p2_rollback_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        post_rollback_out.argmax_token,
+        argmax(&p1_post_rollback_logits),
+        "P=2 NGram post-rollback argmax mismatch"
+    );
+    assert!(
+        rollback_diff < 1e-3,
+        "P=2 NGram post-rollback max logit diff {rollback_diff} >= 1e-3"
+    );
+
+    // Checkpoint position=6 state before Step 5 so both explicit `abort_verify`
+    // and `commit_verify(advance, 0)` run from identical state and history.
+    let ckpt_pos6 = seq.checkpoint();
+
+    // Step 5: step_verify + abort_verify() leaves KV position=6 and appends 0
+    //         tokens to NGram history, so the following decode matches P = 1.
+    let (abort_adv, abort_verify_out) = mesh
+        .step_verify(seq, &abort_tokens, None, 1, 1, false, false)
+        .map_err(|(_, e)| e)
+        .expect("P=2 NGram step_verify for abort");
+    assert_eq!(abort_verify_out.argmax_tokens.len(), 2);
+    let seq = mesh.abort_verify(abort_adv);
+    assert_eq!(seq.position(), 6, "abort_verify must restore position=6");
+    assert_eq!(
+        seq.committed_tokens(),
+        &[1, 5, 12, 7, 3, 4],
+        "abort_verify must append 0 tokens to NGram history"
+    );
+
+    let (seq, post_abort_out) = mesh
+        .step_tokens(seq, &[post_abort_tok as i32], true)
+        .expect("P=2 NGram step after abort_verify");
+    assert_eq!(seq.position(), 7);
+    assert_eq!(seq.committed_tokens(), &[1, 5, 12, 7, 3, 4, 6]);
+    let p2_abort_logits = post_abort_out.full_logits.expect("post-abort full logits");
+    let abort_diff = p1_post_abort_logits
+        .iter()
+        .zip(&p2_abort_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        post_abort_out.argmax_token,
+        argmax(&p1_post_abort_logits),
+        "P=2 NGram post-abort argmax mismatch"
+    );
+    assert!(
+        abort_diff < 1e-3,
+        "P=2 NGram post-abort max logit diff {abort_diff} >= 1e-3"
+    );
+
+    mesh.release_sequence(seq).expect("release NGram verify seq");
+
+    // Step 6: step_verify + commit_verify(advance, 0) must resolve Aborted(seq)
+    //         as Ok(seq) unchanged (position=6, 0 NGram tokens appended) and
+    //         produce identical next-token decode to abort_verify and P = 1.
+    let seq_commit_zero = ckpt_pos6.fork();
+    let (zero_adv, zero_verify_out) = mesh
+        .step_verify(seq_commit_zero, &abort_tokens, None, 1, 1, false, false)
+        .map_err(|(_, e)| e)
+        .expect("P=2 NGram step_verify for commit_verify(0)");
+    assert_eq!(zero_verify_out.argmax_tokens.len(), 2);
+    let seq_commit_zero = mesh
+        .commit_verify(zero_adv, 0)
+        .expect("commit_verify(0) must return Ok(seq) unchanged");
+    assert_eq!(
+        seq_commit_zero.position(),
+        6,
+        "commit_verify(0) must restore position=6"
+    );
+    assert_eq!(
+        seq_commit_zero.committed_tokens(),
+        &[1, 5, 12, 7, 3, 4],
+        "commit_verify(0) must append 0 tokens to NGram history"
+    );
+
+    let (seq_commit_zero, post_commit_zero_out) = mesh
+        .step_tokens(seq_commit_zero, &[post_abort_tok as i32], true)
+        .expect("P=2 NGram step after commit_verify(0)");
+    assert_eq!(seq_commit_zero.position(), 7);
+    assert_eq!(seq_commit_zero.committed_tokens(), &[1, 5, 12, 7, 3, 4, 6]);
+    let p2_commit_zero_logits = post_commit_zero_out
+        .full_logits
+        .expect("post-commit_verify(0) full logits");
+    let commit_zero_vs_abort_diff = p2_commit_zero_logits
+        .iter()
+        .zip(&p2_abort_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let commit_zero_diff = p1_post_abort_logits
+        .iter()
+        .zip(&p2_commit_zero_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        post_commit_zero_out.argmax_token,
+        post_abort_out.argmax_token,
+        "P=2 NGram post-commit_verify(0) argmax mismatch vs abort_verify"
+    );
+    assert_eq!(
+        post_commit_zero_out.argmax_token,
+        argmax(&p1_post_abort_logits),
+        "P=2 NGram post-commit_verify(0) argmax mismatch vs P=1"
+    );
+    assert!(
+        commit_zero_vs_abort_diff < 1e-6,
+        "P=2 NGram post-commit_verify(0) max logit diff vs abort_verify {commit_zero_vs_abort_diff} >= 1e-6"
+    );
+    assert!(
+        commit_zero_diff < 1e-3,
+        "P=2 NGram post-commit_verify(0) max logit diff vs P=1 {commit_zero_diff} >= 1e-3"
+    );
+
+    mesh.release_sequence(seq_commit_zero)
+        .expect("release NGram commit_verify(0) seq");
 }

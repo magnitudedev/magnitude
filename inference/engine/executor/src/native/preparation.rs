@@ -121,6 +121,11 @@ pub(super) struct PreparationInputs<'a> {
     pub selection_limits: crate::ResourceLimits,
     pub method: crate::PlannedMethod,
     pub graph_demand: GraphInvocationDemand,
+    /// Optional absolute wall-clock search cutoff independent of
+    /// `tuning.settings.budget` (which remains part of cache-key identity).
+    /// Used by multi-rank search to enforce one shared allowance across ranks
+    /// even across census time, without altering record keys.
+    pub cutoff: Option<std::time::Instant>,
 }
 
 /// Prepare one entry without tuning parameters ([`seismic::Untuned`]).
@@ -212,6 +217,7 @@ impl NativePreparationCache {
             selection_limits,
             method,
             graph_demand,
+            cutoff: _,
         } = inputs;
         let device = &charges.device();
         let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
@@ -342,6 +348,7 @@ impl NativePreparationCache {
             selection_limits,
             method,
             graph_demand,
+            cutoff,
         } = inputs;
         let device = &charges.device();
         let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
@@ -383,7 +390,7 @@ impl NativePreparationCache {
         // model that sees images, each within the tuning budget from when it
         // begins, on one clock whose progress is over both.
         let searches = if plan.vision().is_some() { 2 } else { 1 };
-        let tuner = Tuner::count(
+        let mut tuner = Tuner::count(
             charges,
             tuning,
             limits,
@@ -392,6 +399,9 @@ impl NativePreparationCache {
         )
         .held_to(room)
         .searches(searches);
+        if let Some(cutoff) = cutoff {
+            tuner = tuner.with_cutoff(cutoff);
+        }
         let mut searched = rounds(tuner, Search::Text)?;
         if plan.vision().is_some() {
             searched = rounds(searched.next_search(), Search::Vision)?;
@@ -3404,7 +3414,13 @@ impl<'a> Preparation<'a> {
                             );
                         }
                         if let Some(w) = wo {
-                            let out_elem = if sublayer.post_conv.is_some() {
+                            let wo_sharded = load
+                                .weight_by_role(WeightRole {
+                                    scope,
+                                    kind: WeightKind::AttentionOutput,
+                                })
+                                .is_some_and(|wp| wp.slice != crate::mesh::AxisSlice::Full);
+                            let out_elem = if sublayer.post_conv.is_some() && !wo_sharded {
                                 activation
                             } else {
                                 Element::f32()
@@ -3581,7 +3597,7 @@ impl<'a> Preparation<'a> {
         };
         let select = self.spec.tuned(&mut self.tuning, &resident_select)?;
         self.resident_selects.insert(binding, resident_select);
-        let (up_experts, down_experts) = self.decode_reads(&scopes, shape.experts);
+        let (up_experts, down_experts) = self.decode_reads(&scopes, shape.local_experts);
         let decode = || RoutedExpandDecodeTuning {
             binding,
             scopes: scopes.clone(),
@@ -4104,8 +4120,9 @@ impl<'a> Preparation<'a> {
         b: RoutedBinding,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<RoutedKernels>, CatalogFailure> {
-        let shape = RoutedShape::of(&b);
-        let (up_experts, down_experts) = self.decode_reads(&scopes, b.experts);
+        let route_shape = RoutedShape::of(&b);
+        let local_shape = RoutedShape::local_of(&b);
+        let (up_experts, down_experts) = self.decode_reads(&scopes, b.local_experts);
         let form =
             DecodeForm::of(self.spec.backend()).map_err(|outcome| CatalogFailure::Preparation {
                 entry: "routed_route_shared",
@@ -4116,7 +4133,7 @@ impl<'a> Preparation<'a> {
             norm: b.norm,
             router: b.router,
             activation: b.activation,
-            shape,
+            shape: route_shape,
             scopes: scopes.clone(),
             epsilon: self.epsilon,
             decode: form == DecodeForm::Expand,
@@ -4125,7 +4142,7 @@ impl<'a> Preparation<'a> {
         let group = self.spec.tuned(
             &mut self.tuning,
             &RoutedGroupTuning {
-                shape,
+                shape: local_shape,
                 layers: scopes.len(),
             },
         )?;
@@ -4139,7 +4156,7 @@ impl<'a> Preparation<'a> {
                         shared_gate: b.shared_gate,
                         shared_up: b.shared_up,
                         activation: b.activation,
-                        shape,
+                        shape: local_shape,
                         scopes: scopes.clone(),
                         experts: up_experts,
                     },
@@ -4157,7 +4174,7 @@ impl<'a> Preparation<'a> {
                     expert_gate: b.expert_gate,
                     expert_up: b.expert_up,
                     activation: b.activation,
-                    shape,
+                    shape: local_shape,
                     scopes: scopes.clone(),
                     experts: up_experts,
                 };
@@ -4173,7 +4190,7 @@ impl<'a> Preparation<'a> {
             shared_down: b.shared_down,
             norm: b.norm,
             activation: b.activation,
-            shape,
+            shape: local_shape,
             scopes: scopes.clone(),
             experts: down_experts,
         };
@@ -4187,7 +4204,7 @@ impl<'a> Preparation<'a> {
                 expert_up: b.expert_up,
                 expert_down: b.expert_down,
                 activation: b.activation,
-                shape,
+                shape: local_shape,
                 scopes: scopes.clone(),
                 chunk_div: self.tuning.model().load.pass_chunk_div(),
             },
@@ -4199,7 +4216,7 @@ impl<'a> Preparation<'a> {
                 shared_up: b.shared_up,
                 shared_down: b.shared_down,
                 activation: b.activation,
-                shape,
+                shape: local_shape,
                 scopes,
             },
         )?;

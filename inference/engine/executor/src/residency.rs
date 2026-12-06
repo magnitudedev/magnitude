@@ -976,6 +976,10 @@ pub struct ResidencyStore {
     /// holds each memory change of with its record from its open
     /// (`memory::ledger::Changing`).
     changes: std::sync::Arc<crate::memory::ledger::Changes>,
+    /// The device ledgers captured for target bank creation so callers like
+    /// `ShardedMeshExecutor` can start deferred/planned host-tier backing on
+    /// the rank's `ExpertBank` without re-opening ledgers.
+    ledgers: Option<crate::memory::ledger::DeviceLedgers>,
     /// The claim to a linked host tier's load-time slots, which the bank
     /// allocates as each backs from its open: held exactly where the plan's
     /// bank has host slots ([`crate::memory::ledger::DeviceLedgers::host_backing`]),
@@ -1015,7 +1019,16 @@ impl ResidencyStore {
     ) -> Result<Self, WeightImportError> {
         let backing = ledgers.host_backing(weights, execution.load()).map_err(invalid)?;
         ledgers.split_records(weights, execution.load()).map_err(invalid)?;
-        Self::make(device, programs, execution, domain, ledgers.changes().clone(), backing, pools)
+        Self::make(
+            device,
+            programs,
+            execution,
+            domain,
+            ledgers.changes().clone(),
+            Some(ledgers.clone()),
+            backing,
+            pools,
+        )
     }
 
     /// Construct a target residency store for the two-phase streamed-bank
@@ -1031,7 +1044,16 @@ impl ResidencyStore {
         ledgers: &crate::memory::ledger::DeviceLedgers,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
-        Self::make(device, programs, execution, domain, ledgers.changes().clone(), None, pools)
+        Self::make(
+            device,
+            programs,
+            execution,
+            domain,
+            ledgers.changes().clone(),
+            Some(ledgers.clone()),
+            None,
+            pools,
+        )
     }
 
     /// Charge temporary import workspaces to `upload` while importing weights.
@@ -1057,15 +1079,17 @@ impl ResidencyStore {
         changes: std::sync::Arc<crate::memory::ledger::Changes>,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
-        Self::make(device, programs, execution.without_expert_bank(), domain, changes, None, pools)
+        Self::make(device, programs, execution.without_expert_bank(), domain, changes, None, None, pools)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make(
         device: Rc<Device>,
         programs: Rc<crate::native::AttestedPrograms>,
         execution: ExecutionPlan,
         domain: ResourceDomainId,
         changes: std::sync::Arc<crate::memory::ledger::Changes>,
+        ledgers: Option<crate::memory::ledger::DeviceLedgers>,
         host_backing: Option<crate::memory::ledger::Claim>,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
@@ -1089,6 +1113,7 @@ impl ResidencyStore {
             kept_table_rows: None,
             cpu_site: Default::default(),
             changes,
+            ledgers,
             host_backing,
             upload: RefCell::new(None),
             pools,
@@ -1136,6 +1161,11 @@ impl ResidencyStore {
     /// The cache this store imports into.
     pub(crate) fn imports(&self) -> Imports {
         self.resident.clone()
+    }
+
+    /// Device ledgers captured when this store was opened for a target bank.
+    pub(crate) fn ledgers(&self) -> Option<&crate::memory::ledger::DeviceLedgers> {
+        self.ledgers.as_ref()
     }
 
     pub fn import_report(&self) -> ImportReport {
@@ -1692,7 +1722,10 @@ impl ResidencyStore {
         }
         let key = ResidencyKey::for_plan(&planned, false);
         if let Some(weight) = self.resident.get(&key) {
-            if weight.descriptor() != descriptor {
+            let matches_sliced_preload = !planned.slice.is_full()
+                && weight.descriptor() == &planned.descriptor
+                && matches_planned_descriptor(&planned, descriptor);
+            if weight.descriptor() != descriptor && !matches_sliced_preload {
                 return Err(invalid(
                     "resident tensor has a conflicting logical descriptor",
                 ));
@@ -1735,7 +1768,7 @@ impl ResidencyStore {
         let scale = planned
             .scale
             .as_ref()
-            .map(|scale| import_scale(charges, artifact, scale))
+            .map(|scale| import_scale_sliced(charges, artifact, scale, &planned.slice))
             .transpose()?;
         Ok(ImportPreparation::Pending {
             key,
@@ -1930,7 +1963,7 @@ impl ResidencyStore {
         host_tables: &crate::memory::ledger::Held,
         observer: ImportObserver,
     ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
-        self.load_target_inner(charges, definition, package, host_tables, observer, true, true)
+        self.load_target_inner(charges, definition, package, host_tables, observer, true, true, None)
     }
 
     /// Multi-GPU variant of [`Self::load_target`] allowing secondary ranks
@@ -1945,7 +1978,7 @@ impl ResidencyStore {
         observer: ImportObserver,
         place_process: bool,
     ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
-        self.load_target_inner(charges, definition, package, host_tables, observer, true, place_process)
+        self.load_target_inner(charges, definition, package, host_tables, observer, true, place_process, None)
     }
 
     /// Import the target's non-banked weights without opening its expert bank.
@@ -1959,7 +1992,30 @@ impl ResidencyStore {
         host_tables: &crate::memory::ledger::Held,
         observer: ImportObserver,
     ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
-        self.load_target_inner(charges, definition, package, host_tables, observer, false, true)
+        self.load_target_inner(charges, definition, package, host_tables, observer, false, true, None)
+    }
+
+    /// Same as [`Self::load_target_without_bank`], authorizing `ExpertOwned`
+    /// local expert stack dimensions when `owned_experts` is `Some(owned.len())`.
+    pub fn load_target_without_bank_for_owned_experts(
+        &mut self,
+        charges: &seismic::Charges,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        package: &magnitude_artifacts::Package,
+        host_tables: &crate::memory::ledger::Held,
+        observer: ImportObserver,
+        owned_experts: Option<u64>,
+    ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
+        self.load_target_inner(
+            charges,
+            definition,
+            package,
+            host_tables,
+            observer,
+            false,
+            true,
+            owned_experts,
+        )
     }
 
     fn load_target_inner(
@@ -1971,8 +2027,13 @@ impl ResidencyStore {
         mut observer: ImportObserver,
         open_bank: bool,
         place_process: bool,
+        owned_experts: Option<u64>,
     ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
-        crate::resident_weights::validate_definition_package(definition, package)?;
+        crate::resident_weights::validate_definition_package_for_owned(
+            definition,
+            package,
+            owned_experts,
+        )?;
         let weights = self.execution.load().target().to_vec();
         let mut storage = HashSet::new();
         let bank = if open_bank {
@@ -2055,6 +2116,7 @@ impl ResidencyStore {
                 .split_bank_growth_records(bank_claim, execution.load())
                 .map_err(crate::ResidencyError::Invalid)?;
         }
+        self.ledgers = Some(ledgers.clone());
         self.execution = execution;
         Ok(())
     }
@@ -2079,7 +2141,21 @@ impl ResidencyStore {
         definition: &magnitude_family_contracts::ModelDefinition,
         package: &magnitude_artifacts::Package,
     ) -> Result<Option<crate::ResidentHead>, crate::ResidencyError> {
-        crate::resident_weights::validate_definition_package(definition, package)?;
+        self.load_head_for_owned(charges, definition, package, None)
+    }
+
+    pub fn load_head_for_owned(
+        &mut self,
+        charges: &seismic::Charges,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        package: &magnitude_artifacts::Package,
+        owned_experts: Option<u64>,
+    ) -> Result<Option<crate::ResidentHead>, crate::ResidencyError> {
+        crate::resident_weights::validate_definition_package_for_owned(
+            definition,
+            package,
+            owned_experts,
+        )?;
         if let Some(weights) = self.execution.load().head().map(|weights| weights.to_vec()) {
             // A draft head's weights are the target's; a separate draft's
             // are its own component's, beside the target's tied ones.
@@ -2099,7 +2175,21 @@ impl ResidencyStore {
         definition: &magnitude_family_contracts::ModelDefinition,
         package: &magnitude_artifacts::Package,
     ) -> Result<Option<crate::ResidentVision>, crate::ResidencyError> {
-        crate::resident_weights::validate_definition_package(definition, package)?;
+        self.load_vision_for_owned(charges, definition, package, None)
+    }
+
+    pub fn load_vision_for_owned(
+        &mut self,
+        charges: &seismic::Charges,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        package: &magnitude_artifacts::Package,
+        owned_experts: Option<u64>,
+    ) -> Result<Option<crate::ResidentVision>, crate::ResidencyError> {
+        crate::resident_weights::validate_definition_package_for_owned(
+            definition,
+            package,
+            owned_experts,
+        )?;
         if let (Some(weights), Some(projector)) = (
             self.execution
                 .load()
@@ -2113,6 +2203,46 @@ impl ResidencyStore {
     }
 }
 
+/// Extract the resident F32 byte slice of a second-level scale (`WeightScalePlan`)
+/// for `slice`. A single stored value repeats `scale.extent` times; per-expert
+/// scales sliced with `AxisSlice::Leading { start, len }` take `[start..start+len)`.
+fn slice_scale_bytes(
+    values: &[u8],
+    scale: &crate::WeightScalePlan,
+    slice: &crate::mesh::AxisSlice,
+) -> Result<Vec<u8>, WeightImportError> {
+    let extent = usize::try_from(scale.extent)
+        .map_err(|_| invalid("scale extent exceeds the host address range"))?;
+    let elem = size_of::<f32>();
+    if scale.stored == 1 {
+        return Ok(values.repeat(extent));
+    }
+    let start = match *slice {
+        crate::mesh::AxisSlice::Leading { start, len } if scale.extent == len => {
+            usize::try_from(start)
+                .map_err(|_| invalid("scale slice start exceeds the host address range"))?
+        }
+        _ => 0,
+    };
+    let byte_start = start
+        .checked_mul(elem)
+        .ok_or_else(|| invalid("scale slice byte start overflow"))?;
+    let byte_end = start
+        .checked_add(extent)
+        .and_then(|end| end.checked_mul(elem))
+        .ok_or_else(|| invalid("scale slice byte end overflow"))?;
+    if byte_end > values.len() {
+        return Err(invalid(format!(
+            "second-level scale {:?} slice [{}..{}) exceeds stored extent {}",
+            scale.tensor,
+            start,
+            start + extent,
+            scale.stored
+        )));
+    }
+    Ok(values[byte_start..byte_end].to_vec())
+}
+
 /// A weight's resident second-level scale (`WeightPlan::scale`) on `device`:
 /// its stored F32 values, one per matrix (a stored single value repeated per
 /// matrix of a stack), uploaded as they are. A banked expert stack's is its
@@ -2121,6 +2251,15 @@ pub(crate) fn import_scale(
     charges: &seismic::Charges,
     artifact: &GgufArtifact,
     scale: &crate::WeightScalePlan,
+) -> Result<Tensor, WeightImportError> {
+    import_scale_sliced(charges, artifact, scale, &crate::mesh::AxisSlice::Full)
+}
+
+pub(crate) fn import_scale_sliced(
+    charges: &seismic::Charges,
+    artifact: &GgufArtifact,
+    scale: &crate::WeightScalePlan,
+    slice: &crate::mesh::AxisSlice,
 ) -> Result<Tensor, WeightImportError> {
     let descriptor = WeightDescriptor::stored(scale.tensor.as_str(), [scale.stored]);
     let Stored::Dense { tensor: stored, .. } = Stored::from_gguf(artifact, &descriptor)? else {
@@ -2136,15 +2275,7 @@ pub(crate) fn import_scale(
         )));
     }
     let values = stored.read()?;
-    let extent = usize::try_from(scale.extent)
-        .map_err(|_| invalid("scale extent exceeds the host address range"))?;
-    // One stored value serves every matrix; else one per matrix, of which a
-    // plan of an expert stack's first experts (`WeightPlan::leading`) takes
-    // the leading `extent`.
-    let bytes = match scale.stored {
-        1 => values.repeat(extent),
-        _ => values[..extent * size_of::<f32>()].to_vec(),
-    };
+    let bytes = slice_scale_bytes(&values, scale, slice)?;
     Tensor::from_host(charges, Element::f32(), &[scale.extent], &bytes)
         .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))
 }
@@ -2199,6 +2330,7 @@ type ComponentImport<T> = fn(
     &seismic::Charges,
     &magnitude_family_contracts::ModelDefinition,
     &magnitude_artifacts::Package,
+    Option<u64>,
 ) -> Result<Option<T>, crate::ResidencyError>;
 
 /// A one-shot optional component authority. Numerical stages receive this
@@ -2210,6 +2342,7 @@ pub struct ComponentLoader<T: Clone> {
     definition: Rc<magnitude_family_contracts::ModelDefinition>,
     package: std::sync::Arc<magnitude_artifacts::Package>,
     import: ComponentImport<T>,
+    owned_experts: Option<u64>,
     cached: RefCell<Option<Result<T, Rc<crate::ResidencyError>>>>,
     /// The claims of the imports the component brought into its cache,
     /// released as they are ([`Self::unload`]).
@@ -2336,6 +2469,7 @@ impl<T: Clone> ComponentLoader<T> {
         package: std::sync::Arc<magnitude_artifacts::Package>,
         import: ComponentImport<T>,
         importer: Importer,
+        owned_experts: Option<u64>,
     ) -> Self {
         store.importer = importer;
         Self {
@@ -2343,6 +2477,7 @@ impl<T: Clone> ComponentLoader<T> {
             definition,
             package,
             import,
+            owned_experts,
             cached: RefCell::new(None),
             claims: RefCell::new(Vec::new()),
         }
@@ -2410,6 +2545,7 @@ impl<T: Clone> ComponentLoader<T> {
             charges,
             &self.definition,
             &self.package,
+            self.owned_experts,
         )
         .and_then(|component| {
             component.ok_or_else(|| {
@@ -2448,6 +2584,15 @@ impl ComponentLoader<crate::ResidentHead> {
         definition: Rc<magnitude_family_contracts::ModelDefinition>,
         package: std::sync::Arc<magnitude_artifacts::Package>,
     ) -> Result<Self, WeightImportError> {
+        Self::head_for_owned(store, definition, package, None)
+    }
+
+    pub fn head_for_owned(
+        store: ResidencyStore,
+        definition: Rc<magnitude_family_contracts::ModelDefinition>,
+        package: std::sync::Arc<magnitude_artifacts::Package>,
+        owned_experts: Option<u64>,
+    ) -> Result<Self, WeightImportError> {
         if definition.head.is_none() && definition.draft.is_none() {
             return Err(invalid("the model definition enables no drafter"));
         }
@@ -2455,8 +2600,9 @@ impl ComponentLoader<crate::ResidentHead> {
             store,
             definition,
             package,
-            ResidencyStore::load_head,
+            ResidencyStore::load_head_for_owned,
             Importer::Head,
+            owned_experts,
         ))
     }
 }
@@ -2485,6 +2631,15 @@ impl ComponentLoader<crate::ResidentVision> {
         definition: Rc<magnitude_family_contracts::ModelDefinition>,
         package: std::sync::Arc<magnitude_artifacts::Package>,
     ) -> Result<Self, WeightImportError> {
+        Self::vision_for_owned(store, definition, package, None)
+    }
+
+    pub fn vision_for_owned(
+        store: ResidencyStore,
+        definition: Rc<magnitude_family_contracts::ModelDefinition>,
+        package: std::sync::Arc<magnitude_artifacts::Package>,
+        owned_experts: Option<u64>,
+    ) -> Result<Self, WeightImportError> {
         if definition.vision.is_none() {
             return Err(invalid(
                 "vision component is not enabled by the model definition",
@@ -2494,8 +2649,9 @@ impl ComponentLoader<crate::ResidentVision> {
             store,
             definition,
             package,
-            ResidencyStore::load_vision,
+            ResidencyStore::load_vision_for_owned,
             Importer::Vision,
+            owned_experts,
         ))
     }
 }
@@ -3024,5 +3180,81 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn leading_axis_slice_narrows_per_expert_scale_and_reads_offset_range() {
+        use crate::mesh::AxisSlice;
+        use crate::planning::{ArtifactComponent, ArtifactComponentKind, Holding, WeightScalePlan};
+        use magnitude_family_contracts::{SublayerIndex, WeightKind, WeightRole, WeightScope};
+
+        let full_shape = vec![4u64, 64, 128];
+        let full_bytes = 4 * 64 * 128 * 2;
+        let full_plan = WeightPlan {
+            role: WeightRole {
+                scope: WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 }),
+                kind: WeightKind::ExpertUp,
+            },
+            component: ArtifactComponent {
+                kind: ArtifactComponentKind::Target,
+                identity: magnitude_family_contracts::ArtifactIdentity([0; 32]),
+            },
+            source: Element::f16(),
+            upload: Element::f16(),
+            resident: Element::f16(),
+            shape: full_shape.clone(),
+            descriptor: WeightDescriptor::stored("blk.0.ffn_up_exps.weight", full_shape),
+            source_bytes: full_bytes,
+            resident_bytes: full_bytes,
+            scale: Some(WeightScalePlan {
+                tensor: "blk.0.ffn_up_exps.scale".into(),
+                stored: 4,
+                extent: 4,
+                resident_bytes: 4 * size_of::<f32>() as u64,
+            }),
+            bound: 0,
+            holding: Holding::Whole,
+            slice: AxisSlice::Full,
+        };
+
+        let slice = AxisSlice::Leading { start: 2, len: 2 };
+        let sliced = full_plan
+            .sliced(slice.clone(), magnitude_artifacts::gguf::Encoding::F16, None)
+            .expect("Leading slice on per-expert weight");
+        let sliced_scale = sliced.scale.as_ref().expect("scale preserved");
+        assert_eq!(sliced_scale.stored, 4);
+        assert_eq!(sliced_scale.extent, 2);
+        assert_eq!(sliced_scale.resident_bytes, 2 * size_of::<f32>() as u64);
+
+        // Verify `slice_scale_bytes` reads elements [2..4), not [0..2).
+        let stored_f32s: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+        let raw_bytes: Vec<u8> = stored_f32s.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sliced_bytes =
+            slice_scale_bytes(&raw_bytes, sliced_scale, &sliced.slice).expect("slice_scale_bytes");
+        let decoded: Vec<f32> = sliced_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(decoded, vec![3.0, 4.0]);
+
+        // `WeightKind::ExpertDown` scale (`expert_scale`) is folded at router
+        // selection before E-split route filtering, so `Leading` slice preserves
+        // full `[global_E]` scale extent and reads `[0..global_E)`.
+        let mut down_plan = full_plan;
+        down_plan.role.kind = WeightKind::ExpertDown;
+        let sliced_down = down_plan
+            .sliced(slice, magnitude_artifacts::gguf::Encoding::F16, None)
+            .expect("Leading slice on ExpertDown");
+        let down_scale = sliced_down.scale.as_ref().expect("ExpertDown scale preserved");
+        assert_eq!(down_scale.stored, 4);
+        assert_eq!(down_scale.extent, 4);
+        assert_eq!(down_scale.resident_bytes, 4 * size_of::<f32>() as u64);
+        let down_bytes =
+            slice_scale_bytes(&raw_bytes, down_scale, &sliced_down.slice).expect("ExpertDown scale bytes");
+        let down_decoded: Vec<f32> = down_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(down_decoded, vec![1.0, 2.0, 3.0, 4.0]);
     }
 }

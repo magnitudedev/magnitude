@@ -1075,7 +1075,20 @@ fn bind_domain(
         .change(|keeping| resources.ledgers().claim(&keeping.claims(), &device, crate::memory::ledger::CommittedKind::Load, constants))
         .unwrap();
     let request_slot = crate::domain::fixtures::request_slot(resources.ledgers(), &device, &execution, 0);
-    let reader = crate::DeviceReader::open(reading.clone(), release, device).unwrap();
+    let reader = crate::DeviceReader::open(reading.clone(), release, device.clone()).unwrap();
+    let vision_loader = definition.vision.as_ref().map(|_| {
+        let store = ResidencyStore::for_component(
+            device.clone(),
+            programs.clone(),
+            (*execution).clone(),
+            ResourceDomainId::new("loaded-vision").unwrap(),
+            resources.ledgers().changes().clone(),
+            pools.clone(),
+        )
+        .unwrap();
+        crate::ComponentLoader::vision(store, definition.clone(), package.clone())
+            .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
+    });
     let (domain, bindings) = ExecutorDomain::new(
         execution,
         definition.clone(),
