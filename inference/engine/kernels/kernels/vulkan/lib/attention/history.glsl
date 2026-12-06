@@ -343,46 +343,106 @@ void history_append_fresh(attention_history h, uint64_t row, uint64_t existing, 
 // as `element_pack8` packs them: dense rows converted, affine rows decoded as
 // code * scale + zero rounded to f16 directly (a rounding to a BF16 A first
 // would cost the 8-bit keys up to a code step).
-uvec4 history_piece(attention_history h, const bool is_key, int t, uint kv_head, uint c) {
 #ifndef ATTENTION_AFFINE_HISTORY
-    const uint64_t head_elements = uint64_t(ATTENTION_W);
-    uvec4 bits = stored_uvec4_at(out_stored(history_out(is_key ? h.key : h.value, uint64_t(t), h.slab_rows,
-        uint64_t(ATTENTION_KV) * head_elements, head_elements, kv_head), uint64_t(c)), 0ul);
+uvec4 history_piece_dense(Stored row_stored, uint c) {
+    uvec4 bits = stored_uvec4_at(stored_offset(row_stored, uint64_t(c)), 0ul);
     if (ACTIVATION_A == ELEMENT_BF16) {
         vec4 even, odd;
         element_split8(ELEMENT_BF16, bits, even, odd);
         bits = element_pack8(ELEMENT_F16, even, odd);
     }
     return bits;
+}
+#else
+uvec4 history_piece_affine(const uint b, uint64_t code_row, Stored pair_row, uint c) {
+    const vec2 sz = stored_at2(pair_row, 2ul * uint64_t(c / HISTORY_GROUP));
+    const uint64_t word = code_row + uint64_t((c * b) / 32u) * 4ul;
+    if (b == HISTORY_KEY_BITS) {
+        const uvec2 pair = element_uvec2_at(word);
+        const vec4 lo = vec4(unpack8(pair.x));
+        const vec4 hi = vec4(unpack8(pair.y));
+        vec4 even = vec4(lo.x, lo.z, hi.x, hi.z);
+        vec4 odd = vec4(lo.y, lo.w, hi.y, hi.w);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            even[i] = seismic_fma_rn(even[i], sz.x, sz.y);
+            odd[i] = seismic_fma_rn(odd[i], sz.x, sz.y);
+        }
+        return element_pack8(ELEMENT_F16, even, odd);
+    } else {
+        const uint w0 = element_u32_at(word);
+        vec4 even = vec4(unpack8(w0 & 0x0f0f0f0fu));
+        vec4 odd = vec4(unpack8((w0 >> 4u) & 0x0f0f0f0fu));
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            even[i] = seismic_fma_rn(even[i], sz.x, sz.y);
+            odd[i] = seismic_fma_rn(odd[i], sz.x, sz.y);
+        }
+        return element_pack8(ELEMENT_F16, even, odd);
+    }
+}
+#endif
+
+uvec4 history_piece(attention_history h, const bool is_key, int t, uint kv_head, uint c) {
+#ifndef ATTENTION_AFFINE_HISTORY
+    const uint64_t head_elements = uint64_t(ATTENTION_W);
+    return history_piece_dense(out_stored(history_out(is_key ? h.key : h.value, uint64_t(t), h.slab_rows,
+        uint64_t(ATTENTION_KV) * head_elements, head_elements, kv_head), 0ul), c);
 #else
     const uint b = is_key ? HISTORY_KEY_BITS : HISTORY_VALUE_BITS;
     const uint64_t code_bytes = uint64_t(history_row_words(b)) * 4ul;
     const uint64_t pair_elements = 2ul * uint64_t(HISTORY_PAIRS);
-    const Out pair_row = history_out(is_key ? h.key_coefficients : h.value_coefficients, uint64_t(t), h.slab_rows,
-        uint64_t(ATTENTION_KV) * pair_elements, pair_elements, kv_head);
-    const vec2 sz = stored_at2(out_stored(pair_row, 0ul), 2ul * uint64_t(c / HISTORY_GROUP));
-    const uint64_t word = history_address(is_key ? h.key_codes : h.value_codes, uint64_t(t), h.slab_rows,
-        uint64_t(ATTENTION_KV) * code_bytes, code_bytes, kv_head) + uint64_t((c * b) / 32u) * 4ul;
-    // Eight codes: two key words or one value word.
-    uint w[HISTORY_LANE_WORDS];
-    [[unroll]] for (uint j = 0u; j < HISTORY_LANE_WORDS; ++j)
-        w[j] = 0u;
-    w[0] = element_u32_at(word);
-    w[1] = b == HISTORY_KEY_BITS ? element_u32_at(word + 4ul) : 0u;
-    float v[8];
-    [[unroll]] for (uint i = 0u; i < 8u; ++i)
-        v[i] = history_decoded(b, w, sz, i);
-    return element_pack8(ELEMENT_F16, vec4(v[0], v[2], v[4], v[6]), vec4(v[1], v[3], v[5], v[7]));
+    const Stored pair_row = out_stored(history_out(is_key ? h.key_coefficients : h.value_coefficients, uint64_t(t),
+        h.slab_rows, uint64_t(ATTENTION_KV) * pair_elements, pair_elements, kv_head), 0ul);
+    const uint64_t code_row = history_address(is_key ? h.key_codes : h.value_codes, uint64_t(t), h.slab_rows,
+        uint64_t(ATTENTION_KV) * code_bytes, code_bytes, kv_head);
+    return history_piece_affine(b, code_row, pair_row, c);
 #endif
 }
 
 // Staging columns [column, column + w) of history rows [first, first +
 // FLASH_KEYS) of one kv head as the f16 tile at shared half `base` (row pitch
 // w + 8; `history_piece`); rows at or past `end` are zero. Every invocation
-// of the workgroup takes part.
+// of the workgroup takes part. When the tile's valid rows lie in one slab
+// (the common case), the slab lookup is hoisted once outside the loop.
 void history_stage(attention_history h, const bool is_key, int first, int end, uint kv_head, uint column,
     const uint w, uint base) {
     const uint pieces = w / 8u;
+    const int tile_end = min(end, first + int(FLASH_KEYS));
+    const bool single_slab = first >= 0 && tile_end > first
+        && uint(first) / uint(h.slab_rows) == uint(tile_end - 1) / uint(h.slab_rows);
+    if (single_slab) {
+#ifndef ATTENTION_AFFINE_HISTORY
+        const uint64_t head_elements = uint64_t(ATTENTION_W);
+        const uint64_t row_elements = uint64_t(ATTENTION_KV) * head_elements;
+        const Stored base_row = out_stored(history_out(is_key ? h.key : h.value, uint64_t(first), h.slab_rows,
+            row_elements, head_elements, kv_head), 0ul);
+        for (uint item = SEISMIC_THREAD; item < FLASH_KEYS * pieces; item += gl_WorkGroupSize.x) {
+            const uint k = item / pieces;
+            const uint staged = (item % pieces) * 8u;
+            seismic_shared_uvec4[(base + k * flash_pitch(w) + staged) / 8u] = first + int(k) < tile_end
+                ? history_piece_dense(stored_offset(base_row, uint64_t(k) * row_elements), column + staged)
+                : uvec4(0u);
+        }
+#else
+        const uint b = is_key ? HISTORY_KEY_BITS : HISTORY_VALUE_BITS;
+        const uint64_t code_bytes = uint64_t(history_row_words(b)) * 4ul;
+        const uint64_t row_code_bytes = uint64_t(ATTENTION_KV) * code_bytes;
+        const uint64_t pair_elements = 2ul * uint64_t(HISTORY_PAIRS);
+        const uint64_t row_pair_elements = uint64_t(ATTENTION_KV) * pair_elements;
+        const Stored base_pairs = out_stored(history_out(is_key ? h.key_coefficients : h.value_coefficients,
+            uint64_t(first), h.slab_rows, row_pair_elements, pair_elements, kv_head), 0ul);
+        const uint64_t base_codes = history_address(is_key ? h.key_codes : h.value_codes, uint64_t(first),
+            h.slab_rows, row_code_bytes, code_bytes, kv_head);
+        for (uint item = SEISMIC_THREAD; item < FLASH_KEYS * pieces; item += gl_WorkGroupSize.x) {
+            const uint k = item / pieces;
+            const uint staged = (item % pieces) * 8u;
+            seismic_shared_uvec4[(base + k * flash_pitch(w) + staged) / 8u] = first + int(k) < tile_end
+                ? history_piece_affine(b, base_codes + uint64_t(k) * row_code_bytes,
+                      stored_offset(base_pairs, uint64_t(k) * row_pair_elements), column + staged)
+                : uvec4(0u);
+        }
+#endif
+        return;
+    }
     for (uint item = SEISMIC_THREAD; item < FLASH_KEYS * pieces; item += gl_WorkGroupSize.x) {
         const uint k = item / pieces;
         const uint staged = (item % pieces) * 8u;
@@ -452,9 +512,7 @@ void history_keywise_group(uint group, uvec4 low, uvec4 high, vec2 sz, uint quer
         const uvec4 words = piece == 0u ? low : high;
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             const uint column = group * HISTORY_GROUP + piece * 16u + j * 4u;
-            vec4 k;
-            [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                k[i] = history_code_at(HISTORY_KEY_BITS, words[j], 8u * i);
+            const vec4 k = vec4(unpack8(words[j]));
             [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
                 const vec4 q = attention_keywise_query(queries, head0 + g, column);
                 float d = dot[g];

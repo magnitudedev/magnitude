@@ -1,0 +1,70 @@
+// draft_convolve_residual_norm: DFlash2's half-1 grouped dynamic causal
+// convolution plus residual, fused with the next sublayer's RMSNorm; one
+// 256-invocation workgroup per row.
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/core/activation.glsl"
+#include "lib/core/reduce.glsl"
+
+#define CONVOLVE_NORM ELEMENT_OF(SEISMIC_NORM)
+
+void draft_convolve_residual_norm() {
+    const uint64_t residual = SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL);
+    const uint64_t sublayer = SEISMIC_PTR(SEISMIC_BUFFER_OUTPUT);
+    const uint64_t dynamic = SEISMIC_PTR(SEISMIC_BUFFER_DYNAMIC);
+    const uint64_t base = SEISMIC_PTR(SEISMIC_BUFFER_BASE);
+    const uint64_t norm = SEISMIC_PTR(SEISMIC_BUFFER_NORM);
+    const Out next_out = SEISMIC_RESULT_0_OUT;
+    const Out normed_out = SEISMIC_RESULT_1_OUT;
+
+    const uint row32 = gl_WorkGroupID.x;
+    const uint64_t row = uint64_t(row32);
+    const uint thread = SEISMIC_THREAD;
+    const uint channels32 = uint(SEISMIC_DIM_C);
+    const uint width32 = uint(SEISMIC_DIM_G) * channels32;
+    const uint position = row32 % uint(SEISMIC_PARAM_BLOCK);
+    const uint taps = min(uint(SEISMIC_DIM_K), position + 1u);
+    const float epsilon = element_word_f32(SEISMIC_PARAM_EPSILON);
+
+    const uint64_t base1 = base + SEISMIC_BASE_STRIDE_0 * 4ul;
+    const uint64_t dyn_row_off = row * SEISMIC_DYNAMIC_STRIDE_0 + SEISMIC_DYNAMIC_STRIDE_1;
+    const uint64_t res_row_off = row * SEISMIC_RESIDUAL_STRIDE_0;
+    const uint64_t next_row_off = row * SEISMIC_RESULT_0_STRIDE_0;
+    const uint64_t normed_row_off = row * SEISMIC_RESULT_1_STRIDE_0;
+
+    float squares = 0.0;
+    for (uint col_base = 0u; col_base < width32; col_base += gl_WorkGroupSize.x) {
+        const uint col32 = col_base + thread;
+        if (col32 < width32) {
+            const uint64_t col = uint64_t(col32);
+            const uint64_t group = uint64_t(col32 / channels32);
+            const uint64_t dyn_rg = dyn_row_off + group * SEISMIC_DYNAMIC_STRIDE_3;
+            const uint64_t base_c = col * SEISMIC_BASE_STRIDE_2;
+            const uint64_t out_c = col * SEISMIC_OUTPUT_STRIDE_1;
+            float sum = 0.0;
+            for (uint offset = 0u; offset < taps; ++offset) {
+                const uint64_t off64 = uint64_t(offset);
+                const float coefficient =
+                    element_f32_at(base1 + (off64 * SEISMIC_BASE_STRIDE_1 + base_c) * 4ul)
+                    + element_f32_at(dynamic + (dyn_rg + off64 * SEISMIC_DYNAMIC_STRIDE_2) * 4ul);
+                sum = seismic_fma_rn(coefficient,
+                    element_f32_at(sublayer + ((row - off64) * SEISMIC_OUTPUT_STRIDE_0 + out_c) * 4ul),
+                    sum);
+            }
+            const float v = element_f32_at(residual + (res_row_off + col * SEISMIC_RESIDUAL_STRIDE_1) * 4ul) + sum;
+            out_put(next_out, next_row_off + col * SEISMIC_RESULT_0_STRIDE_1, v);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    }
+    const float total = reduce_group_sum(squares, 0u);
+    const float inverse = inversesqrt(total / float(width32) + epsilon);
+    const Stored next_view = out_stored(next_out, next_row_off);
+    for (uint col_base = 0u; col_base < width32; col_base += gl_WorkGroupSize.x) {
+        const uint col32 = col_base + thread;
+        if (col32 < width32) {
+            const uint64_t col = uint64_t(col32);
+            const float v = stored_at(next_view, col * SEISMIC_RESULT_0_STRIDE_1);
+            const float nw = element_at(CONVOLVE_NORM, norm, col * SEISMIC_NORM_STRIDE_0);
+            out_put(normed_out, normed_row_off + col * SEISMIC_RESULT_1_STRIDE_1, (v * inverse) * nw);
+        }
+    }
+}

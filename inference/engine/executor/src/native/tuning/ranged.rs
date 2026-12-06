@@ -1642,4 +1642,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cuda_routed_gate_up_cuts_decode_at_m5() {
+        let nvfp4 = Element::stored("nvfp4g16a4", seismic::BackendName::Cuda.resident_layout())
+            .expect("nvfp4g16a4@mma16");
+        let entry = magnitude_kernels::routed_gate_up::native_entry_with(
+            magnitude_kernels::routed_gate_up::Elements {
+                EGW: nvfp4,
+                EUW: nvfp4,
+                A: Element::bf16(),
+            },
+        );
+        let cuda = seismic::generated::native_implementation_at::<
+            magnitude_kernels::routed_gate_up::Entry,
+        >(seismic::BackendName::Cuda, entry.elements())
+        .expect("CUDA routed_gate_up resolves")
+        .expect("CUDA implements routed_gate_up")
+        .at_device(&seismic::device::BackendFloor(seismic::BackendName::Cuda));
+        let statics = NativeSpecialization::new()
+            .with_static("H", 2048)
+            .with_static("K", 8)
+            .with_static("F", 512)
+            .with_static("GS", 256)
+            .with_static("US", 256)
+            .with_static("LB", 0);
+        let cuts = row_cuts(&cuda, &statics, "M", &(1..17), &[1, 2, 4, 8, 16]);
+        assert!(
+            cuts.contains(&2) && cuts.contains(&5),
+            "CUDA routed_gate_up must split M=1..2, M=2..5, M=5..9; got cuts={cuts:?}"
+        );
+    }
 }

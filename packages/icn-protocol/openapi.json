@@ -3318,8 +3318,7 @@
           },
           "seed": {
             "type": "integer",
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "n": {
             "type": "integer",
@@ -3343,8 +3342,14 @@
           "store": {
             "type": "boolean"
           },
+          "reasoning": {
+            "$ref": "#/components/schemas/ChatReasoningRequest"
+          },
           "reasoning_effort": {
             "$ref": "#/components/schemas/ReasoningEffortRequest"
+          },
+          "enable_thinking": {
+            "type": "boolean"
           },
           "thinking_budget_tokens": {
             "type": "integer",
@@ -3467,6 +3472,24 @@
           {
             "type": "object",
             "required": [
+              "refusal",
+              "type"
+            ],
+            "properties": {
+              "refusal": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "refusal"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "image_url",
               "type"
             ],
@@ -3507,7 +3530,7 @@
             ],
             "properties": {
               "content": {
-                "type": "string"
+                "$ref": "#/components/schemas/ChatContentRequest"
               },
               "role": {
                 "type": "string",
@@ -3525,7 +3548,7 @@
             ],
             "properties": {
               "content": {
-                "type": "string"
+                "$ref": "#/components/schemas/ChatContentRequest"
               },
               "role": {
                 "type": "string",
@@ -3560,9 +3583,13 @@
             ],
             "properties": {
               "content": {
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatContentRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "reasoning_content": {
@@ -3586,7 +3613,6 @@
             "type": "object",
             "required": [
               "tool_call_id",
-              "content",
               "role"
             ],
             "properties": {
@@ -3594,7 +3620,14 @@
                 "type": "string"
               },
               "content": {
-                "$ref": "#/components/schemas/ChatContentRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatContentRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "name": {
                 "type": "string"
@@ -3608,6 +3641,23 @@
             }
           }
         ]
+      },
+      "ChatReasoningRequest": {
+        "type": "object",
+        "properties": {
+          "effort": {
+            "$ref": "#/components/schemas/ReasoningEffortRequest"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ChatToolCallRequest": {
         "type": "object",
@@ -5222,8 +5272,7 @@
       "FunctionDefinitionRequest": {
         "type": "object",
         "required": [
-          "name",
-          "parameters"
+          "name"
         ],
         "properties": {
           "name": {
@@ -7580,8 +7629,7 @@
               "integer",
               "null"
             ],
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "tools": {
             "type": "array",
@@ -10214,8 +10262,7 @@
               "integer",
               "null"
             ],
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "tools": {
             "type": [
@@ -10490,8 +10537,7 @@
         "type": "object",
         "required": [
           "type",
-          "name",
-          "parameters"
+          "name"
         ],
         "properties": {
           "type": {
@@ -10506,13 +10552,7 @@
               "null"
             ]
           },
-          "parameters": {
-            "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
-          },
+          "parameters": {},
           "strict": {
             "type": [
               "boolean",
@@ -11097,9 +11137,6 @@
       },
       "ResponseText": {
         "type": "object",
-        "required": [
-          "format"
-        ],
         "properties": {
           "format": {
             "$ref": "#/components/schemas/ResponseTextFormat"

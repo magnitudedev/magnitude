@@ -61,12 +61,22 @@ pub struct IdleResident {
     pub room: Arc<dyn ResidentRoom>,
 }
 
+/// Outcome published when a [`DeviceJob`] releases the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct JobRelease {
+    sequence: u64,
+    /// Whether the finished job recorded measurement progress without failing.
+    progressed: bool,
+}
+
 /// The device exclusion, shared by residency and the jobs. `released` counts the holds that
 /// ended, shares and jobs alike, so a job waiting for the device tries again after each.
+/// `job_released` counts [`DeviceJob`] releases with whether the job recorded progress.
 #[derive(Clone)]
 pub struct DeviceLock {
     lock: Arc<RwLock<()>>,
     released: Arc<watch::Sender<u64>>,
+    job_released: Arc<watch::Sender<JobRelease>>,
     /// Counts the point requests stored by loads that hold no share ([`Self::requested`]).
     requested: Arc<watch::Sender<u64>>,
     /// The shares held, shares waiting to preempt a job, the idle resident model, and whether a
@@ -157,6 +167,7 @@ impl Default for DeviceLock {
         Self {
             lock: Arc::default(),
             released: Arc::new(watch::Sender::new(0)),
+            job_released: Arc::new(watch::Sender::new(JobRelease::default())),
             requested: Arc::new(watch::Sender::new(0)),
             sharing: Arc::new(watch::Sender::new(Sharing::default())),
             quiet: Arc::default(),
@@ -214,12 +225,15 @@ pub struct DeviceJob {
     hold: JobHold,
     sharing: Arc<watch::Sender<Sharing>>,
     released: Arc<watch::Sender<u64>>,
+    job_released: Arc<watch::Sender<JobRelease>>,
     preemption: Preemption,
     /// The quiet periods of a measurement job beside the idle resident model, which its end
     /// moves ([`Quiet::ended_job`]); none for a job with the device to itself.
     quiet: Option<Arc<Mutex<Quiet>>>,
     /// The job ran to its end without being killed ([`Self::finished`]).
     finished: bool,
+    /// The job recorded at least one new measurement without failing ([`Self::progressed`]).
+    progressed: bool,
 }
 
 enum JobHold {
@@ -247,6 +261,10 @@ impl Drop for DeviceJob {
                 self.sharing.send_modify(|sharing| sharing.job = false);
             }
         }
+        self.job_released.send_modify(|release| {
+            release.sequence = release.sequence.wrapping_add(1);
+            release.progressed = self.progressed;
+        });
         self.released
             .send_modify(|released| *released = released.wrapping_add(1));
     }
@@ -263,6 +281,12 @@ impl DeviceJob {
     /// with its hold ([`Quiet::ended_job`]).
     pub fn finished(&mut self) {
         self.finished = true;
+    }
+
+    /// The job stored at least one new measurement record without failing, so a load waiting
+    /// on pending prices should re-preview and continue waiting if more points remain.
+    pub fn progressed(&mut self) {
+        self.progressed = true;
     }
 
     /// The job's preemption apart from its hold, for a hold its worker keeps until retired.
@@ -383,14 +407,18 @@ impl DeviceChanges {
     }
 }
 
-/// The holds' ends, shares and jobs alike, that a waiter holding nothing of the device waits
-/// for: a job ending has stored what it measured. What ended in between is never missed.
-pub struct Releases(watch::Receiver<u64>);
+/// The job holds' ends that a waiter holding nothing of the device waits for:
+/// a measurement job ending has stored what it measured and reports whether it
+/// recorded progress. Unrelated [`DeviceShare`] releases do not wake this
+/// waiter; what ended in between is never missed.
+pub struct Releases(watch::Receiver<JobRelease>);
 
 impl Releases {
-    /// Return at the next hold's end since the last; never once the lock is gone.
-    pub async fn released(&mut self) {
+    /// Return at the next job's end since the last, reporting whether that job
+    /// recorded measurement progress; never returns once the lock is gone.
+    pub async fn released(&mut self) -> bool {
         changed(&mut self.0).await;
+        self.0.borrow().progressed
     }
 }
 
@@ -513,9 +541,9 @@ impl DeviceLock {
         self.requested.send_modify(|requested| *requested = requested.wrapping_add(1));
     }
 
-    /// The holds' ends from now on ([`Releases`]).
+    /// The job holds' ends from now on ([`Releases`]).
     pub fn releases(&self) -> Releases {
-        Releases(self.released.subscribe())
+        Releases(self.job_released.subscribe())
     }
 
     /// Take the device for a job, without waiting: `None` while residency shares it, a share is
@@ -539,9 +567,11 @@ impl DeviceLock {
             hold: JobHold::Exclusive(Some(guard)),
             sharing: Arc::clone(&self.sharing),
             released: Arc::clone(&self.released),
+            job_released: Arc::clone(&self.job_released),
             preemption: Preemption::new(self.sharing.subscribe(), None),
             quiet: None,
             finished: false,
+            progressed: false,
         })
     }
 
@@ -577,9 +607,11 @@ impl DeviceLock {
             hold: JobHold::Beside { resident },
             sharing: Arc::clone(&self.sharing),
             released: Arc::clone(&self.released),
+            job_released: Arc::clone(&self.job_released),
             preemption: Preemption::new(self.sharing.subscribe(), Some(idleness)),
             quiet: Some(Arc::clone(&self.quiet)),
             finished: false,
+            progressed: false,
         })
     }
 

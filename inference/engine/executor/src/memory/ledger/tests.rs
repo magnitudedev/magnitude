@@ -1657,6 +1657,74 @@ fn a_change_keeps_cache_whole_or_not_at_all() {
     assert_eq!(cached[0].bytes(), 4 * GB, "the weights kept their value as they came back");
 }
 
+/// `Relief::CacheExcluding` skips excluded cache kinds even when they have
+/// lower value than remaining cache, taking the remaining cache instead, and
+/// returns `None` if only excluded cache exists.
+#[test]
+fn relief_cache_excluding_skips_required_optional_components() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let drafter = ledger.cached_with(CacheKind::Drafter, 4 * GB, Reclaim::Deferred).expect("drafter fits");
+    drafter.value(Value::per_byte(0.1, NonZeroU64::new(4 * GB).unwrap()));
+    let bank = ledger.cached_with(CacheKind::Bank, 8 * GB, Reclaim::Deferred).expect("bank fits");
+    bank.value(Value::per_byte(10.0, NonZeroU64::new(8 * GB).unwrap()));
+
+    let plan = ledger
+        .plan_relief(2 * GB, Relief::CacheExcluding(&[CacheKind::Drafter]), crate::memory::ledger::Frees::Room)
+        .expect("bank covers 2 GB while drafter is excluded");
+    assert_eq!(ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle)).yielded, 2 * GB);
+    assert_eq!(drafter.bytes(), 4 * GB, "excluded drafter is untouched");
+    assert_eq!(bank.bytes(), 6 * GB, "bank yields instead of excluded drafter");
+
+    let none = ledger.plan_relief(10 * GB, Relief::CacheExcluding(&[CacheKind::Drafter]), crate::memory::ledger::Frees::Room);
+    assert!(none.is_none(), "excluded drafter cannot cover shortfall beyond remaining bank");
+}
+
+/// `Relief::CacheAndRequestsExcluding` skips excluded cache kinds (such as a
+/// mandatory 1-place `CacheKind::GraphSlots` arena) while still taking
+/// non-excluded cache and evictable requests to cover the shortfall.
+#[test]
+fn relief_cache_and_requests_excluding_skips_excluded_kind_and_preempts_requests() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let slot = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::RequestSlot, GB))
+        .expect("slot");
+    let first = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &slot, RequestId(1), 1))
+        .expect("first");
+    let second = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &slot, RequestId(2), 1))
+        .expect("second");
+    let evictable = std::collections::BTreeSet::from([RequestId(1), RequestId(2)]);
+    let page = second.bytes();
+    assert!(page > 0);
+    let graph_slots = ledger
+        .cached_with(CacheKind::GraphSlots, 4 * GB, Reclaim::Deferred)
+        .expect("graph slots");
+    graph_slots.value(Value::NONE);
+
+    // Excluding `GraphSlots` must skip the 4 GB GraphSlots entry and preempt
+    // `RequestId(2)` instead (never `RequestId(1)`, the earliest admitted).
+    let plan = ledger
+        .plan_relief(
+            page,
+            Relief::CacheAndRequestsExcluding {
+                requests: &evictable,
+                excluded: &[CacheKind::GraphSlots],
+            },
+            crate::memory::ledger::Frees::RequestState,
+        )
+        .expect("evictable request covers shortfall when GraphSlots is excluded");
+    assert_eq!(plan.preempt(), &[RequestId(2)]);
+    let owed = ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+    assert_eq!(owed.yielded, 0, "excluded GraphSlots must not yield");
+    assert_eq!(graph_slots.bytes(), 4 * GB, "excluded GraphSlots remains untouched");
+    drop((first, second, slot));
+}
+
 /// A change keeps nothing once it claims: a change joined to one that
 /// claims already panics at a keep, so no claim of a change takes the cache
 /// it keeps.
@@ -3560,10 +3628,88 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
     assert_eq!(cuda_primary_ctx_reserve(Some(VRAM), VRAM - RESERVE, VRAM), RESERVE);
     assert_eq!(cuda_primary_ctx_reserve(Some(12 * GB), 12 * GB - 280 * MIB, 12 * GB), 280 * MIB);
     assert_eq!(cuda_primary_ctx_reserve(None, 32 * GB - 410 * MIB, 32 * GB), 410 * MIB);
-    assert_eq!(discrete_device_cache_reserve(VRAM), 512 * MIB);
-    assert_eq!(discrete_device_cache_reserve(16 * GB), 512 * MIB);
-    assert_eq!(discrete_device_cache_reserve(12 * GB), 384 * MIB);
-    assert_eq!(discrete_device_cache_reserve(8 * GB), 384 * MIB);
+    use crate::memory::supply::discrete_device_safe_occupancy;
+    // Below 75% spill point: keeps only the baseline (capacity / 32).min(512 MiB).
+    assert_eq!(discrete_device_cache_reserve(8 * GB, 0), (8 * GB) / 32);
+    assert_eq!(discrete_device_cache_reserve(8 * GB, 6 * GB), (8 * GB) / 32);
+    assert_eq!(discrete_device_cache_reserve(VRAM, 12 * GB), 512 * MIB);
+    // Above 75% spill point: ramps smoothly at 2x excess up to 2560 MiB extra.
+    assert!(
+        discrete_device_cache_reserve(8 * GB, 7 * GB) > discrete_device_cache_reserve(8 * GB, 6 * GB),
+        "projected occupancy above 75% spill point must reserve more headroom"
+    );
+    // Monotonicity around 4 GiB for both unpressured reserve and safe-occupancy ceiling.
+    let below_4g = 4 * GB - 1;
+    let at_4g = 4 * GB;
+    let above_4g = 4 * GB + 1;
+    for &(lo, hi) in &[(below_4g, at_4g), (at_4g, above_4g), (8 * GB, 12 * GB)] {
+        assert!(
+            lo - discrete_device_cache_reserve(lo, 0) <= hi - discrete_device_cache_reserve(hi, 0),
+            "unpressured usable cache must be monotone across {lo} -> {hi}"
+        );
+        assert!(
+            discrete_device_safe_occupancy(lo, 0, lo) <= discrete_device_safe_occupancy(hi, 0, hi),
+            "safe occupancy ceiling must be monotone across {lo} -> {hi}"
+        );
+    }
+
+    // Same 8 GiB Vulkan grant (`2 GiB` committed):
+    // - Shared ceiling between `import_room` and `hold_room`: a fitting 3 GiB
+    //   bank fits unshrunk (`<= import_room`), while saturating growth stops at
+    //   `discrete_device_safe_occupancy(8 GiB, 0, 8 GiB)` without reducing
+    //   resident admission (`budget()`, `room()`).
+    // - External occupancy (`2 GiB` held by another process, `budget = 6 GiB`):
+    //   `u + reserve(8 GiB, 2 GiB + u) <= 6 GiB` leaves full TTM headroom
+    //   (`external + owned <= safe_occupancy(8 GiB, 0, 8 GiB)`), never 0.25 GiB.
+    let (_vk_scope, vk_ledger, _vk_pool) = host();
+    let mut vk_clock = Clock::new();
+    let vk_t0 = vk_clock.next();
+    let vk_cap = 8 * GB;
+    let vk_committed = 2 * GB;
+    vk_ledger.read(
+        vk_ledger.sampled(vk_t0),
+        Reading::device(vk_cap, vk_cap, NOW)
+            .with_cache_reserve(discrete_device_cache_reserve(vk_cap, 0))
+            .with_pressure_cache_reserve(),
+    );
+    let _vk_weights = commit(&vk_ledger, vk_committed);
+    let vk_est = vk_ledger.estimate();
+    assert_eq!(vk_est.budget(), vk_cap, "resident admission budget unaffected");
+    assert_eq!(vk_est.room(), vk_cap - vk_committed, "resident admission room unaffected");
+    let solo_ceiling = discrete_device_safe_occupancy(vk_cap, 0, vk_cap);
+    assert_eq!(vk_est.import_room(), solo_ceiling - vk_committed);
+    assert_eq!(vk_est.hold_room(), solo_ceiling - vk_committed);
+    assert!(vk_est.import_room() >= 4 * GB, "fitting 4 GiB bank fits unshrunk on 8 GiB Vulkan GPU");
+
+    // Same 8 GiB Vulkan grant with 2 GiB already held by another process
+    // (`free = 6 GiB` at open => `others = 2 GiB`, `budget = 6 GiB`): owned
+    // ceiling solves `u + reserve(8 GiB, 2 GiB + u) <= 6 GiB` for both import
+    // and later growth.
+    let vk_external = 2 * GB;
+    let (_ext_scope, ext_ledger, _ext_pool) = host();
+    let mut ext_clock = Clock::new();
+    let ext_t0 = ext_clock.next();
+    ext_ledger.read(
+        ext_ledger.sampled(ext_t0),
+        Reading::device(vk_cap, vk_cap - vk_external, NOW)
+            .with_cache_reserve(discrete_device_cache_reserve(vk_cap, vk_external))
+            .with_pressure_cache_reserve(),
+    );
+    let _ext_weights = commit(&ext_ledger, vk_committed);
+    let vk_ext_est = ext_ledger.estimate();
+    let ext_budget = vk_cap - vk_external;
+    let ext_ceiling = discrete_device_safe_occupancy(vk_cap, vk_external, ext_budget);
+    assert_eq!(vk_ext_est.budget(), ext_budget);
+    assert_eq!(vk_ext_est.import_room(), ext_ceiling - vk_committed);
+    assert_eq!(vk_ext_est.hold_room(), ext_ceiling - vk_committed);
+    assert!(
+        ext_ceiling + discrete_device_cache_reserve(vk_cap, vk_external + ext_ceiling) <= ext_budget,
+        "owned + reserve(cap, external + owned) must stay within process budget"
+    );
+    assert!(
+        vk_cap - (vk_external + ext_ceiling) >= 1 * GB,
+        "external 2 GiB occupancy must preserve full TTM headroom, not 0.25 GiB"
+    );
 
     let (_scope, ledger, _pool) = host();
     let mut clock = Clock::new();

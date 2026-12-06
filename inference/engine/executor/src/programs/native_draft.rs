@@ -76,7 +76,7 @@ use crate::{
             PlannedWeights, RowDirectory, WeightOperands, WeightPart, WeightPort, WeightView,
         },
     },
-    DeviceError, DraftProgramPlan, HeadLaunchCore, InvariantError,
+    DraftProgramPlan, HeadLaunchCore, InvariantError,
     ModelLoadPlan, NativeGraphOutputLease, NativeGraphWorkspaceLease, ResidentHead, ResidentOutput,
     ResidentWeight, ResourceLimits, StateStorePlan, SubmitError, ValidatedHeadLaunch,
 };
@@ -88,10 +88,11 @@ use magnitude_family_contracts::{
 };
 use magnitude_kernels::{
     corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
-    corrector_rows, dense_output, draft_convolve_input, draft_convolve_residual, draft_gated_rows,
-    draft_select_chain, draft_top_k, embedding_rows, place_logits_rows, post_norm_residual,
-    project_rows, project_segments, readout_features_rows, readout_project_rows, repeat_rows,
-    sample_rows, shape_rows, shortlist_token_rows, token_confidence, widen_rows,
+    corrector_rows, dense_expand, dense_output, draft_convolve_input, draft_convolve_residual,
+    draft_convolve_residual_norm, draft_gated_rows, draft_select_chain, draft_top_k,
+    embedding_rows, place_logits_rows, post_norm_residual, project_rows, project_segments,
+    readout_features_rows, readout_project_rows, repeat_rows, sample_rows, shape_rows,
+    shortlist_token_rows, token_confidence, widen_rows,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -106,9 +107,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
         context: "native draft program",
         detail: detail.into(),
     })
-}
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 fn i32_bytes(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
     values
@@ -373,10 +371,11 @@ pub(crate) enum MethodEntries<'a, G: GraphDraft + 'a> {
     LiLiCorr(CorrectorEntries<'a, G>),
 }
 
-/// A convolved backbone's unfused layer entries.
+/// A convolved backbone's layer entries.
 pub(crate) struct ConvolvedEntries<'a, G: GraphDraft + 'a> {
     pub layers: Vec<ConvolvedLayerEntries<'a, G>>,
     pub convolve_input: G::Binding<'a, draft_convolve_input::Entry>,
+    pub convolve_input_f32: G::Binding<'a, draft_convolve_input::Entry>,
     pub convolve_residual: G::Binding<'a, draft_convolve_residual::Entry>,
     pub gated: G::Binding<'a, draft_gated_rows::Entry>,
 }
@@ -438,7 +437,7 @@ pub(crate) enum ConvolvedQkvEntries<'a, G: GraphDraft + 'a> {
 }
 
 pub(crate) enum ConvolvedGateUpEntries<'a, G: GraphDraft + 'a> {
-    Fused(G::Ranged<'a, project_segments::Entry>),
+    Expanded(G::Ranged<'a, dense_expand::Entry>),
     Separate {
         gate: G::Ranged<'a, project_rows::Entry>,
         up: G::Ranged<'a, project_rows::Entry>,
@@ -450,10 +449,12 @@ pub(crate) struct ConvolvedLayerEntries<'a, G: GraphDraft + 'a> {
     pub attention_coefficients: G::Ranged<'a, project_rows::Entry>,
     pub qkv: ConvolvedQkvEntries<'a, G>,
     pub output: G::Ranged<'a, project_rows::Entry>,
+    pub attention_residual_norm: G::Binding<'a, draft_convolve_residual_norm::Entry>,
     pub feed_forward_norm: G::Binding<'a, readout_features_rows::Entry>,
     pub feed_forward_coefficients: G::Ranged<'a, project_rows::Entry>,
     pub gate_up: ConvolvedGateUpEntries<'a, G>,
     pub down: G::Ranged<'a, project_rows::Entry>,
+    pub feed_forward_residual_norm: Option<G::Binding<'a, draft_convolve_residual_norm::Entry>>,
 }
 
 pub(crate) struct DraftLayerEntries<'a, G: GraphDraft + 'a> {
@@ -592,20 +593,23 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
                             } => ConvolvedQkvEntries::Separate { query, key, value },
                         },
                         output: &layer.output,
+                        attention_residual_norm: &layer.attention_residual_norm,
                         feed_forward_norm: &layer.feed_forward_norm,
                         feed_forward_coefficients: &layer.feed_forward_coefficients,
                         gate_up: match &layer.gate_up {
-                            crate::native::ConvolvedGateUpKernels::Fused(fused) => {
-                                ConvolvedGateUpEntries::Fused(fused)
+                            crate::native::ConvolvedGateUpKernels::Expanded(expand) => {
+                                ConvolvedGateUpEntries::Expanded(expand)
                             }
                             crate::native::ConvolvedGateUpKernels::Separate { gate, up } => {
                                 ConvolvedGateUpEntries::Separate { gate, up }
                             }
                         },
                         down: &layer.down,
+                        feed_forward_residual_norm: layer.feed_forward_residual_norm.as_ref(),
                     })
                     .collect(),
                 convolve_input: &convolved.convolve_input,
+                convolve_input_f32: &convolved.convolve_input_f32,
                 convolve_residual: &convolved.convolve_residual,
                 gated: &convolved.gated,
             }),
@@ -689,7 +693,7 @@ enum CheckedConvolvedQkv {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CheckedConvolvedGateUp {
-    Fused(Assignments<6>),
+    Expanded(Assignments<4>),
     Separate {
         gate: Assignments<3>,
         up: Assignments<3>,
@@ -699,6 +703,8 @@ enum CheckedConvolvedGateUp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedConvolvedEntries {
     layers: Vec<CheckedConvolvedLayer>,
+    convolve_input: Assignments<2>,
+    convolve_input_f32: Assignments<2>,
     activation: Assignments<1>,
     none: Assignments<0>,
 }
@@ -710,7 +716,8 @@ impl CheckedConvolvedEntries {
             layers: binding
                 .layers
                 .iter()
-                .map(|layer| {
+                .enumerate()
+                .map(|(index, layer)| {
                     let qkv = if layer.query.element == layer.key.element
                         && layer.key.element == layer.value.element
                     {
@@ -723,13 +730,22 @@ impl CheckedConvolvedEntries {
                         }
                     };
                     let gate_up = if layer.gate.element == layer.up.element {
-                        CheckedConvolvedGateUp::Fused(segmented(a, layer.gate.element, a))
+                        CheckedConvolvedGateUp::Expanded([
+                            ("NW", f32),
+                            ("GW", layer.gate.element),
+                            ("UW", layer.up.element),
+                            ("A", a),
+                        ])
                     } else {
                         CheckedConvolvedGateUp::Separate {
                             gate: projected(a, layer.gate.element, a),
                             up: projected(a, layer.up.element, a),
                         }
                     };
+                    let feed_forward_residual_norm = binding
+                        .layers
+                        .get(index + 1)
+                        .map(|next| normed(next.attention_norm, a));
                     CheckedConvolvedLayer {
                         attention_norm: normed(layer.attention_norm, a),
                         attention_coefficients: projected(
@@ -739,6 +755,7 @@ impl CheckedConvolvedEntries {
                         ),
                         qkv,
                         output: projected(a, layer.output.element, f32),
+                        attention_residual_norm: normed(layer.feed_forward_norm, a),
                         feed_forward_norm: normed(layer.feed_forward_norm, a),
                         feed_forward_coefficients: projected(
                             a,
@@ -747,9 +764,12 @@ impl CheckedConvolvedEntries {
                         ),
                         gate_up,
                         down: projected(a, layer.down.element, f32),
+                        feed_forward_residual_norm,
                     }
                 })
                 .collect(),
+            convolve_input: [("A", a), ("Y", a)],
+            convolve_input_f32: [("A", a), ("Y", f32)],
             activation: [("A", a)],
             none: [],
         }
@@ -776,11 +796,12 @@ impl CheckedConvolvedEntries {
                         }
                     },
                     output: G::bind_ranged(&layer.output[..]),
+                    attention_residual_norm: G::bind(&layer.attention_residual_norm[..]),
                     feed_forward_norm: G::bind(&layer.feed_forward_norm[..]),
                     feed_forward_coefficients: G::bind_ranged(&layer.feed_forward_coefficients[..]),
                     gate_up: match &layer.gate_up {
-                        CheckedConvolvedGateUp::Fused(seg) => {
-                            ConvolvedGateUpEntries::Fused(G::bind_ranged(&seg[..]))
+                        CheckedConvolvedGateUp::Expanded(expand) => {
+                            ConvolvedGateUpEntries::Expanded(G::bind_ranged(&expand[..]))
                         }
                         CheckedConvolvedGateUp::Separate { gate, up } => {
                             ConvolvedGateUpEntries::Separate {
@@ -790,9 +811,14 @@ impl CheckedConvolvedEntries {
                         }
                     },
                     down: G::bind_ranged(&layer.down[..]),
+                    feed_forward_residual_norm: layer
+                        .feed_forward_residual_norm
+                        .as_ref()
+                        .map(|norm| G::bind(&norm[..])),
                 })
                 .collect(),
-            convolve_input: G::bind(&self.activation[..]),
+            convolve_input: G::bind(&self.convolve_input[..]),
+            convolve_input_f32: G::bind(&self.convolve_input_f32[..]),
             convolve_residual: G::bind(&self.none[..]),
             gated: G::bind(&self.activation[..]),
         }
@@ -946,10 +972,12 @@ struct CheckedConvolvedLayer {
     attention_coefficients: Assignments<3>,
     qkv: CheckedConvolvedQkv,
     output: Assignments<3>,
+    attention_residual_norm: Assignments<2>,
     feed_forward_norm: Assignments<2>,
     feed_forward_coefficients: Assignments<3>,
     gate_up: CheckedConvolvedGateUp,
     down: Assignments<3>,
+    feed_forward_residual_norm: Option<Assignments<2>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1968,11 +1996,64 @@ impl DraftFamilyComposition {
         let census = crate::programs::graph::sizing::DraftFamilySizingCensus {
             widths: widths.into_values().map(|(_, width)| width).collect(),
         };
-        Ok((family.finish()?, kernels, census))
+        let mut resources = family.finish()?;
+        include_conditioning_scratch(&mut resources, split, numbers.hidden.fixed(), classes)?;
+        Ok((resources, kernels, census))
     }
 }
 
 /// The family's storage and each class's layout. Every class field but
+/// Fixed device conditioning scratch `[rows, hidden]` for CUDA proposing
+/// flights so `DraftConditioning::Features` binds a single invariant
+/// allocation instead of rotating Target's `GraphOutputTensor` slots.
+fn conditioning_scratch_spec(
+    backend: BackendName,
+    activation: Element,
+    hidden: u64,
+    classes: &[DraftGraphClass],
+) -> Option<(Element, u64, u64)> {
+    if backend != BackendName::Cuda {
+        return None;
+    }
+    let rows = classes
+        .iter()
+        .filter(|class| class.device && class.slots > 0)
+        .map(|class| class.entry_rows)
+        .max()?;
+    (rows > 0 && hidden > 0).then_some((activation, rows, hidden))
+}
+
+fn conditioning_scratch_bytes(spec: Option<(Element, u64, u64)>) -> Result<u64, String> {
+    let Some((element, rows, hidden)) = spec else {
+        return Ok(0);
+    };
+    element
+        .canonical_byte_len(&[rows, hidden])
+        .map_err(|error| format!("draft conditioning scratch charge: {error}"))
+}
+
+fn include_conditioning_scratch(
+    resources: &mut CheckedGraphResources,
+    split: &DraftSplit<'_>,
+    hidden: u64,
+    classes: &[DraftGraphClass],
+) -> Result<(), GraphError> {
+    let scratch_bytes = conditioning_scratch_bytes(conditioning_scratch_spec(
+        split.model.topology.backend,
+        split.model.topology.activation,
+        hidden,
+        classes,
+    ))?;
+    if scratch_bytes > 0 {
+        resources.binding_constant_allocations.push(scratch_bytes);
+        resources.binding_constant_bytes = resources
+            .binding_constant_bytes
+            .checked_add(scratch_bytes)
+            .ok_or("draft binding constant charge overflows")?;
+    }
+    Ok(())
+}
+
 /// `entry_rows` and `slots` fixes a graph's topology ([`ClassTopology`]), as do
 /// the attention forms (`RowForm`) of its injection and block passes. Each
 /// topology group is certified directly over all of its concrete classes.
@@ -1997,7 +2078,9 @@ fn certify_draft_family<L: Certified>(
             layouts.insert(class, layout.clone());
         }
     }
-    Ok((family.finish()?, layouts))
+    let mut resources = family.finish()?;
+    include_conditioning_scratch(&mut resources, split, numbers.hidden.fixed(), classes)?;
+    Ok((resources, layouts))
 }
 
 /// The draft family over `classes` as `L` certifies it
@@ -2040,7 +2123,8 @@ pub(crate) fn verify_draft_family_certificates(
         }
         exact.include(seismic::NativeGraphStorageBytes::default(), parts.constants);
     }
-    let exact = exact.finish()?;
+    let mut exact = exact.finish()?;
+    include_conditioning_scratch(&mut exact, &split, numbers.hidden.fixed(), classes)?;
     if exact.binding_constant_bytes != resources.binding_constant_bytes {
         return Err(format!(
             "the draft family charges {} constant bytes, its classes hold {}",
@@ -2263,6 +2347,7 @@ fn draft_graph<'a, G: GraphDraft + 'a>(
     let (block, output) = pass.build(
         &mut graph,
         &layer_weights,
+        &injection,
         drafting,
         &mut weights,
         &mut constants,
@@ -2362,6 +2447,7 @@ fn inject<'a, G: GraphDraft + 'a>(
             SublayerInput::single(conditioning),
             conditioning,
             &Join::single(None),
+            None,
         )?;
         injection.push(Some(LayerPorts { controls, planes: state.planes }));
         injected = Some(mixed);
@@ -2553,6 +2639,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         &self,
         graph: &mut G,
         layer_weights: &[Option<AttentionWeights>],
+        injection: &[Option<LayerPorts>],
         drafting: &[DraftingLayer<AttentionPass<Dim, AttentionTopology>>],
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
@@ -2570,6 +2657,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             graph,
             (&table, &direct),
             layer_weights,
+            injection,
             drafting,
             weights,
             constants,
@@ -2608,6 +2696,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         graph: &mut G,
         (table, direct): (&GatheredTable, &RowDirectory),
         layer_weights: &[Option<AttentionWeights>],
+        injection: &[Option<LayerPorts>],
         drafting: &[DraftingLayer<AttentionPass<Dim, AttentionTopology>>],
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
@@ -2687,27 +2776,34 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             (None, None) => None,
             _ => return Err("draft convolutions and entries disagree".into()),
         };
+        let mut convolved_normed: Option<WorkflowTensor> = None;
         for (index, ((layer_weight, layer), drafting)) in
             layer_weights.iter().zip(&entries.layers).zip(drafting).enumerate()
         {
             let Some(injection_weights) = layer_weight.as_ref() else {
                 continue;
             };
+            let shared_planes = injection
+                .get(index)
+                .and_then(|ports| ports.as_ref())
+                .map(|ports| ports.planes.as_slice());
             let (topology, block) = (&drafting.block.topology, &drafting.block.numbers);
             if let Some((stages, kernel, group, rows_map)) = &convolved {
                 let FeedForwardNumbers::Dense(dense_numbers) = &numbers.feed_forward[index] else {
                     return Err("convolved draft layers require a dense feed-forward".into());
                 };
-                let (next, ports) = convolved_layer(
+                let (next, next_normed, ports) = convolved_layer(
                     graph,
                     ConvolvedLayer {
                         entries: &stages.layers[index],
                         convolve_input: stages.convolve_input,
+                        convolve_input_f32: stages.convolve_input_f32,
                         convolve_residual: stages.convolve_residual,
                         gated: stages.gated,
                         mix: layer.attention.history,
                         topology,
                         block,
+                        shared_planes,
                         epsilon,
                         index,
                         attention_weights: injection_weights,
@@ -2722,8 +2818,10 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     weights,
                     constants,
                     &carry.rows,
+                    convolved_normed.take(),
                 )?;
                 carry = ResidualCarry::rows(next);
+                convolved_normed = next_normed;
                 layers.push(ports);
                 continue;
             }
@@ -2757,6 +2855,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 SublayerInput::single(&attn_input),
                 &carry.rows,
                 &attn_join,
+                shared_planes,
             )?;
             layers.push(LayerPorts { controls, planes: state.planes });
             carry = ResidualCarry { rows: mixed, pre: attn_pre };
@@ -3517,6 +3616,7 @@ fn project_role<'a, G: GraphDraft + 'a>(
 struct ConvolvedLayer<'a, 'o, G: GraphDraft + 'a> {
     entries: &'o ConvolvedLayerEntries<'a, G>,
     convolve_input: G::Binding<'a, draft_convolve_input::Entry>,
+    convolve_input_f32: G::Binding<'a, draft_convolve_input::Entry>,
     convolve_residual: G::Binding<'a, draft_convolve_residual::Entry>,
     gated: G::Binding<'a, draft_gated_rows::Entry>,
     /// The layer's attention entry of its history codec.
@@ -3525,6 +3625,10 @@ struct ConvolvedLayer<'a, 'o, G: GraphDraft + 'a> {
     /// numbers (its rows the block rows).
     topology: &'o AttentionTopology,
     block: &'o AttentionBlock,
+    /// Shared history plane ports from this layer's injection pass so injection
+    /// writes and block reads share one port per plane (preserving DAG edges
+    /// without cross-port aliasing).
+    shared_planes: Option<&'o [NativePort]>,
     /// Its norms' epsilon.
     epsilon: Argument<f32>,
     index: usize,
@@ -3557,7 +3661,8 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
     residual: &WorkflowTensor,
-) -> Result<(WorkflowTensor, LayerPorts), GraphError> {
+    pre_normed: Option<WorkflowTensor>,
+) -> Result<(WorkflowTensor, Option<WorkflowTensor>, LayerPorts), GraphError> {
     let ConvolvedLayer { entries, hidden, kernel, group, .. } = layer;
     let rows = &layer.block.rows;
     let epsilon = layer.epsilon;
@@ -3584,36 +3689,44 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                    (inputs, outputs): (Dim, Dim)| {
         project_role(graph, entry, planned, weights, constants, role, source, (rows.clone(), inputs, outputs))
     };
-    // One sublayer's prologue: its normed rows, their coefficients and the
+    // One sublayer's prologue: its normed rows (reused when already formed by
+    // the previous sublayer's fused residual+norm), their coefficients and the
     // half-0 convolution the operator reads.
     let prologue = |graph: &mut G,
                     weights: &mut Vec<(WeightPort, NativePort)>,
                     constants: &mut Vec<GraphConstant>,
                     residual: &WorkflowTensor,
+                    pre_normed: Option<WorkflowTensor>,
                     sublayer: u32,
                     norm_entry: G::Binding<'a, readout_features_rows::Entry>,
-                    coefficient_entry: G::Ranged<'a, project_rows::Entry>| {
+                    coefficient_entry: G::Ranged<'a, project_rows::Entry>,
+                    convolve_entry: G::Binding<'a, draft_convolve_input::Entry>| {
         let scope = draft_sublayer(layer.index, sublayer)?;
-        let norm = weight(graph, planned, scope, WeightKind::InputNorm, weights)?;
         let base = weight(graph, planned, scope, WeightKind::ConvolutionBase, weights)?;
-        let normed = graph
-            .enqueue(
-                norm_entry,
-                &[
-                    ("M", rows.clone()),
-                    ("O", rows.clone()),
-                    ("D", hidden.clone()),
-                    ("PT", Dim::from(1)),
-                    ("NM", hidden.clone()),
-                ],
-                readout_features_rows::WorkflowArgs {
-                    hidden: (&residual.reshape(&[rows, &Dim::from(1), hidden])).into(),
-                    norm: (&norm).into(),
-                    out_rows: layer.rows_map.into(),
-                    epsilon,
-                },
-            )?
-            .value;
+        let normed = match pre_normed {
+            Some(normed) => normed,
+            None => {
+                let norm = weight(graph, planned, scope, WeightKind::InputNorm, weights)?;
+                graph
+                    .enqueue(
+                        norm_entry,
+                        &[
+                            ("M", rows.clone()),
+                            ("O", rows.clone()),
+                            ("D", hidden.clone()),
+                            ("PT", Dim::from(1)),
+                            ("NM", hidden.clone()),
+                        ],
+                        readout_features_rows::WorkflowArgs {
+                            hidden: (&residual.reshape(&[rows, &Dim::from(1), hidden])).into(),
+                            norm: (&norm).into(),
+                            out_rows: layer.rows_map.into(),
+                            epsilon,
+                        },
+                    )?
+                    .value
+            }
+        };
         let dynamic = project(
             graph,
             weights,
@@ -3626,7 +3739,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         let dynamic = dynamic.reshape(&[rows, &Dim::from(2), kernel, &groups]);
         let convolved = graph
             .enqueue(
-                layer.convolve_input,
+                convolve_entry,
                 &convolution_dims,
                 draft_convolve_input::WorkflowArgs {
                     input: (&normed).into(),
@@ -3657,6 +3770,29 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 )
                 .map(|finished| finished.value)
         };
+    let finish_and_norm =
+        |graph: &mut G,
+         residual: &WorkflowTensor,
+         output: &WorkflowTensor,
+         (dynamic, base): (&seismic::WorkflowTensorView, &WorkflowTensor),
+         next_norm: &WorkflowTensor,
+         entry: G::Binding<'a, draft_convolve_residual_norm::Entry>| {
+            graph
+                .enqueue(
+                    entry,
+                    &convolution_dims,
+                    draft_convolve_residual_norm::WorkflowArgs {
+                        residual: residual.into(),
+                        output: output.into(),
+                        dynamic: dynamic.into(),
+                        base: base.into(),
+                        norm: next_norm.into(),
+                        block: block.into(),
+                        epsilon,
+                    },
+                )
+                .map(|finished| (finished.r0, finished.r1))
+        };
 
     // Attention: plain query, key and value projections of the convolved
     // rows, the history codec's attention, and the output projection.
@@ -3665,9 +3801,11 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         weights,
         constants,
         residual,
+        pre_normed,
         0,
         entries.attention_norm,
         entries.attention_coefficients,
+        layer.convolve_input,
     )?;
     let numbers = layer.block;
     let (heads, width) = (numbers.widths.heads(), &numbers.widths.width);
@@ -3768,6 +3906,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         None,
         None,
         None,
+        layer.shared_planes,
     )?;
     let attended = attended.ok_or("draft block attention result is absent")?;
     let output = project_attention(
@@ -3777,23 +3916,38 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         (&attended.reshape(&[rows, &(&heads * width)])).into(),
         (&heads * width, hidden.clone()),
     )?;
-    let residual = finish(graph, residual, &output, (&dynamic, &base))?;
+    let ffn_scope = draft_sublayer(layer.index, 1)?;
+    let ffn_norm = weight(graph, planned, ffn_scope, WeightKind::InputNorm, weights)?;
+    let (residual, ffn_normed) = finish_and_norm(
+        graph,
+        residual,
+        &output,
+        (&dynamic, &base),
+        &ffn_norm,
+        entries.attention_residual_norm,
+    )?;
 
-    // Feed-forward: gate and up projections of the convolved rows, their
-    // gated product and the down projection.
+    // Feed-forward: fused `dense_expand` (over F32 convolved input) when gate
+    // and up share an element, else separate projections + `draft_gated_rows`.
+    let ffn_convolve = match entries.gate_up {
+        ConvolvedGateUpEntries::Expanded(_) => layer.convolve_input_f32,
+        ConvolvedGateUpEntries::Separate { .. } => layer.convolve_input,
+    };
     let (convolved, dynamic, base) = prologue(
         graph,
         weights,
         constants,
         &residual,
+        Some(ffn_normed),
         1,
         entries.feed_forward_norm,
         entries.feed_forward_coefficients,
+        ffn_convolve,
     )?;
-    let scope = draft_sublayer(layer.index, 1)?;
+    let scope = ffn_scope;
     let features = layer.intermediate;
-    let (gate, up) = match entries.gate_up {
-        ConvolvedGateUpEntries::Fused(gate_up_entry) => {
+    let product = match entries.gate_up {
+        ConvolvedGateUpEntries::Expanded(expand_entry) => {
             let gate_w = weight(graph, planned, scope, WeightKind::DenseGate, weights)?;
             let gate_ops = WeightOperands::planned(
                 graph,
@@ -3810,48 +3964,42 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 weights,
                 constants,
             )?;
-            let empty_w = gate_w.slice_leading(0, 0);
-            let empty_s = gate_ops.scale.tensor.slice_leading(0, 0);
-            let empty_b = gate_ops.bound.tensor.slice_leading(0, 0);
-            let zero = Dim::from(0);
-            let out = graph.enqueue(
-                G::pick(gate_up_entry, rows),
-                &[
-                    ("M", rows.clone()),
-                    ("K", hidden.clone()),
-                    ("N0", features.clone()),
-                    ("N1", features.clone()),
-                    ("N2", zero.clone()),
-                    ("N3", zero.clone()),
-                    ("WS0", gate_ops.scale.extent.clone()),
-                    ("WS1", up_ops.scale.extent.clone()),
-                    ("WS2", zero.clone()),
-                    ("WS3", zero.clone()),
-                    ("WB0", gate_ops.bound.extent.clone()),
-                    ("WB1", up_ops.bound.extent.clone()),
-                    ("WB2", zero.clone()),
-                    ("WB3", zero),
-                ],
-                project_segments::WorkflowArgs {
-                    source: (&convolved).into(),
-                    w0: (&gate_w).into(),
-                    w1: (&up_w).into(),
-                    w2: (&empty_w).into(),
-                    w3: (&empty_w).into(),
-                    w0_scale: (&gate_ops.scale.tensor).into(),
-                    w1_scale: (&up_ops.scale.tensor).into(),
-                    w2_scale: (&empty_s).into(),
-                    w3_scale: (&empty_s).into(),
-                    w0_bound: (&gate_ops.bound.tensor).into(),
-                    w1_bound: (&up_ops.bound.tensor).into(),
-                    w2_bound: (&empty_b).into(),
-                    w3_bound: (&empty_b).into(),
-                },
-            )?;
-            (out.r0, out.r1)
+            let absent_norm = GraphConstant::absent(graph, constants)?.tensor().clone();
+            graph
+                .enqueue(
+                    G::pick(expand_entry, rows),
+                    &[
+                        ("M", rows.clone()),
+                        ("O", rows.clone()),
+                        ("H", hidden.clone()),
+                        ("F", features.clone()),
+                        ("PT", Dim::from(1)),
+                        ("NM", Dim::from(0)),
+                        ("GS", gate_ops.scale.extent.clone()),
+                        ("US", up_ops.scale.extent.clone()),
+                        ("GB", gate_ops.bound.extent.clone()),
+                        ("UB", up_ops.bound.extent.clone()),
+                        ("LB", Dim::from(0)),
+                    ],
+                    dense_expand::WorkflowArgs {
+                        residual: (&convolved).into(),
+                        norm: (&absent_norm).into(),
+                        gate_weight: (&gate_w).into(),
+                        up_weight: (&up_w).into(),
+                        out_rows: layer.rows_map.into(),
+                        eps: epsilon,
+                        activation: Argument::from(0i32),
+                        gate_scale: (&gate_ops.scale.tensor).into(),
+                        up_scale: (&up_ops.scale.tensor).into(),
+                        gate_bound: (&gate_ops.bound.tensor).into(),
+                        up_bound: (&up_ops.bound.tensor).into(),
+                        glu_limit: (&crate::operators::glu_limit(layer.rows_map, None)).into(),
+                    },
+                )?
+                .value
         }
-        ConvolvedGateUpEntries::Separate { gate, up } => (
-            project(
+        ConvolvedGateUpEntries::Separate { gate, up } => {
+            let gate = project(
                 graph,
                 weights,
                 constants,
@@ -3859,8 +4007,8 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 (scope, WeightKind::DenseGate),
                 (&convolved).into(),
                 (hidden.clone(), features.clone()),
-            )?,
-            project(
+            )?;
+            let up = project(
                 graph,
                 weights,
                 constants,
@@ -3868,16 +4016,16 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 (scope, WeightKind::DenseUp),
                 (&convolved).into(),
                 (hidden.clone(), features.clone()),
-            )?,
-        ),
+            )?;
+            graph
+                .enqueue(
+                    layer.gated,
+                    &[("M", rows.clone()), ("F", features.clone())],
+                    draft_gated_rows::WorkflowArgs { gate: (&gate).into(), up: (&up).into() },
+                )?
+                .value
+        }
     };
-    let product = graph
-        .enqueue(
-            layer.gated,
-            &[("M", rows.clone()), ("F", features.clone())],
-            draft_gated_rows::WorkflowArgs { gate: (&gate).into(), up: (&up).into() },
-        )?
-        .value;
     let down = project(
         graph,
         weights,
@@ -3887,8 +4035,23 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         (&product).into(),
         (features.clone(), hidden.clone()),
     )?;
-    let residual = finish(graph, &residual, &down, (&dynamic, &base))?;
-    Ok((residual, LayerPorts { controls, planes: state.planes }))
+    let (residual, next_normed) = match entries.feed_forward_residual_norm {
+        Some(next_entry) => {
+            let next_scope = draft_sublayer(layer.index + 1, 0)?;
+            let next_norm = weight(graph, planned, next_scope, WeightKind::InputNorm, weights)?;
+            let (next_res, normed) = finish_and_norm(
+                graph,
+                &residual,
+                &down,
+                (&dynamic, &base),
+                &next_norm,
+                next_entry,
+            )?;
+            (next_res, Some(normed))
+        }
+        None => (finish(graph, &residual, &down, (&dynamic, &base))?, None),
+    };
+    Ok((residual, next_normed, LayerPorts { controls, planes: state.planes }))
 }
 
 /// The block pass's rows DFlash2's candidate path reads.
@@ -4708,6 +4871,10 @@ pub struct PreparedDraftGraphs {
     family: NativeGraphFamily,
     /// The block pass's visible spans.
     segments: u64,
+    /// Fixed device conditioning scratch `(element, rows, hidden)` for CUDA
+    /// proposing flights so `DraftConditioning::Features` binds one invariant
+    /// allocation.
+    conditioning_scratch: Option<(Element, u64, u64)>,
     dspark_rnn: Option<PreparedRnnDraft>,
 }
 
@@ -4715,6 +4882,8 @@ pub(crate) struct BoundDraftGraphs {
     prepared: Rc<PreparedDraftGraphs>,
     bound: BTreeMap<DraftGraphClass, BoundNativeGraphPlan>,
     constants: Vec<Tensor>,
+    /// Fixed device conditioning scratch on CUDA.
+    conditioning_scratch: Option<Tensor>,
     /// The block embedding as the block's tokens gather it.
     embedding: crate::device_table::ResidentTable,
     dspark_rnn: Option<BoundRnnDraft>,
@@ -4725,22 +4894,30 @@ impl PreparedDraftGraphs {
         if let Some(rnn) = &self.dspark_rnn {
             return Ok(rnn.binding_constant_allocations());
         }
-        crate::programs::native_constants::distinct_storage_allocations(
+        let mut allocations = crate::programs::native_constants::distinct_storage_allocations(
             self.classes
                 .values()
                 .flat_map(|graph| graph.constants.iter()),
-        )
+        )?;
+        let scratch = conditioning_scratch_bytes(self.conditioning_scratch)?;
+        if scratch > 0 {
+            allocations.push(scratch);
+        }
+        Ok(allocations)
     }
 
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         if let Some(rnn) = &self.dspark_rnn {
             return rnn.binding_constant_bytes();
         }
-        distinct_storage_bytes(
+        let base = distinct_storage_bytes(
             self.classes
                 .values()
                 .flat_map(|graph| graph.constants.iter()),
-        )
+        )?;
+        let scratch = conditioning_scratch_bytes(self.conditioning_scratch)?;
+        base.checked_add(scratch)
+            .ok_or_else(|| "draft binding constant charge overflows".to_owned())
     }
 
     /// Every class's graph, sealed into the layout its topology is certified
@@ -4782,6 +4959,7 @@ impl PreparedDraftGraphs {
                 classes: BTreeMap::new(),
                 family,
                 segments: geometry.segments,
+                conditioning_scratch: None,
                 dspark_rnn: Some(PreparedRnnDraft::new(
                     target_device,
                     geometry.draft.clone(),
@@ -4797,6 +4975,12 @@ impl PreparedDraftGraphs {
         let (resources, layouts) = certify_draft_family::<NativeGraphLayout>(&split, &classes)
             .map_err(|error| invalid(error.to_string()))?;
         let numbers = split.numbers();
+        let conditioning_scratch = conditioning_scratch_spec(
+            split.model.topology.backend,
+            split.model.topology.activation,
+            numbers.hidden.fixed(),
+            &classes,
+        );
         let mut prepared = BTreeMap::new();
         for class in classes {
             let class_error =
@@ -4829,12 +5013,13 @@ impl PreparedDraftGraphs {
         let plans = prepared
             .iter()
             .map(|(class, graph)| (class.slots > 0, graph.plan.clone()));
-        let family = super::graph::serial_family("drafter", plans, &resources.graphs).map_err(device)?;
+        let family = super::graph::serial_family("drafter", plans, &resources.graphs).map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("drafter", &family, resources.storage);
         Ok(Self {
             classes: prepared,
             family,
             segments: geometry.segments,
+            conditioning_scratch,
             dspark_rnn: None,
         })
     }
@@ -4859,6 +5044,7 @@ impl PreparedDraftGraphs {
                 prepared: self.clone(),
                 bound: BTreeMap::new(),
                 constants: Vec::new(),
+                conditioning_scratch: None,
                 embedding: resident.embedding.table().clone(),
                 dspark_rnn: Some(bound_rnn),
             });
@@ -4869,7 +5055,7 @@ impl PreparedDraftGraphs {
             let constants = graph
                 .constants
                 .iter()
-                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(device)?)))
+                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(SubmitError::execution)?)))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
             // Readout-vocabulary weights bind their leading rows.
             let leading = graph
@@ -4880,7 +5066,7 @@ impl PreparedDraftGraphs {
                         let tensor = resident_draft_weight(resident, *role)?
                             .tensor()
                             .slice_leading(0, block.readout_vocabulary.fixed())
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                         Ok((port, tensor))
                     })
                 })
@@ -4925,12 +5111,26 @@ impl PreparedDraftGraphs {
                 .chain(constants.iter().map(|(port, tensor)| Ok((*port, tensor))))
                 .chain(leading.iter().map(|(port, tensor)| Ok((*port, tensor))))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
-            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(device)?);
+            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
+        let conditioning_scratch = if let Some((element, rows, hidden)) = self.conditioning_scratch {
+            let bytes = element
+                .canonical_byte_len(&[rows, hidden])
+                .map_err(|error| invalid(format!("draft conditioning scratch: {error}")))?;
+            let bytes_usize = usize::try_from(bytes)
+                .map_err(|_| invalid("draft conditioning scratch exceeds usize"))?;
+            let zeros = vec![0u8; bytes_usize];
+            let tensor =
+                Tensor::from_host(charges, element, &[rows, hidden], &zeros).map_err(SubmitError::from)?;
+            Some(tensor)
+        } else {
+            None
+        };
         Ok(BoundDraftGraphs {
             prepared: self.clone(),
             bound,
             constants: uploaded.into_tensors(),
+            conditioning_scratch,
             embedding: resident.embedding.table().clone(),
             dspark_rnn: None,
         })
@@ -4942,11 +5142,17 @@ impl BoundDraftGraphs {
         if let Some(rnn) = &self.dspark_rnn {
             return rnn.constant_bytes();
         }
-        self.constants.iter().try_fold(0u64, |bytes, tensor| {
+        let base = self.constants.iter().try_fold(0u64, |bytes, tensor| {
             bytes
                 .checked_add(tensor.storage_bytes())
                 .ok_or("draft graph constant charge overflows")
-        })
+        })?;
+        let scratch = self
+            .conditioning_scratch
+            .as_ref()
+            .map_or(0, |tensor| tensor.storage_bytes());
+        base.checked_add(scratch)
+            .ok_or("draft graph constant charge overflows")
     }
 
     fn runtime_scratch_bytes(&self) -> u64 {
@@ -5176,7 +5382,7 @@ impl NativeDraftProgram {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let waiter = CompletionWaiter::spawn().map_err(device)?;
+        let waiter = CompletionWaiter::spawn().map_err(SubmitError::execution)?;
         Ok(Self {
             definition,
             windows,
@@ -5219,7 +5425,6 @@ impl NativeDraftProgram {
         let block = batch.chain().next();
         let steps = batch.steps();
         let actual_slots = batch.actual_slots();
-        let entry_rows = entry.class.rows();
         let (slots, shaped) = match &block {
             Some(block) => (
                 row_class(actual_slots).ok_or_else(|| invalid("draft slots have no class"))?,
@@ -5234,6 +5439,42 @@ impl NativeDraftProgram {
         } = core.state()
         else {
             return Err(invalid("draft batch has no state advance"));
+        };
+        let use_conditioning_scratch = block.is_some()
+            && matches!(
+                conditioning,
+                crate::HeadConditioning::Features { previous: None, .. }
+            )
+            && self
+                .graphs
+                .conditioning_scratch
+                .as_ref()
+                .is_some_and(|scratch| entry.actual_rows as u64 <= scratch.extents()[0]);
+        let entry_rows = if block.is_some()
+            && slots == 1
+            && self.graphs.conditioning_scratch.is_some()
+        {
+            let pinned = self
+                .graphs
+                .conditioning_scratch
+                .as_ref()
+                .expect("conditioning scratch verified above")
+                .extents()[0] as usize;
+            let pinned_class = DraftGraphClass {
+                entry_rows: pinned as u64,
+                slots: slots as u64,
+                proposals: steps as u64,
+                shaped,
+                windowed: true,
+                device: matches!(conditioning, crate::HeadConditioning::Features { .. }),
+            };
+            if pinned >= entry.class.rows() && self.graphs.bound.contains_key(&pinned_class) {
+                pinned
+            } else {
+                entry.class.rows()
+            }
+        } else {
+            entry.class.rows()
         };
         let class = DraftGraphClass {
             entry_rows: entry_rows as u64,
@@ -5267,21 +5508,25 @@ impl NativeDraftProgram {
                 .domain
                 .0;
             layer_domains.push(domain);
-            let passes = graph.injection[layer]
-                .iter()
-                .chain(graph.block.iter().map(|block| &block.layers[layer]));
-            for ports in passes {
+            // Injection and block passes share the same history plane ports per
+            // layer when both exist, so binding the first present pass binds
+            // every consumer in the layer without duplicate ports.
+            let ports = graph.injection[layer]
+                .as_ref()
+                .or_else(|| graph.block.as_ref().map(|block| &block.layers[layer]));
+            if let Some(ports) = ports {
                 if ports.planes.len() != layer_planes.len() {
                     return Err(invalid(
                         "draft history planes differ from the attention entry",
                     ));
                 }
                 for (port, plane) in ports.planes.iter().zip(&layer_planes) {
-                    bindings.set(&self.unallocating, port, &plane.buffer).map_err(device)?;
+                    bindings.set(&self.unallocating, port, &plane.buffer).map_err(SubmitError::from)?;
                 }
             }
         }
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
+        let mut conditioning_copy: Option<(&Tensor, &Tensor, u64)> = None;
         match (&graph.conditioning, conditioning) {
             // Host rows in entry-row order, widened to F32 and padded.
             (DraftConditioning::Rows(port), crate::HeadConditioning::Rows(rows)) => {
@@ -5296,7 +5541,7 @@ impl NativeDraftProgram {
                     ));
                 }
                 conditioning.resize(entry_rows * row_bytes, 0);
-                active.write_input(port, &conditioning).map_err(device)?;
+                active.write_input(port, &conditioning).map_err(SubmitError::from)?;
             }
             // The target features' leading class rows; rows past the entry
             // rows condition padding rows, whose injection writes nothing.
@@ -5307,11 +5552,32 @@ impl NativeDraftProgram {
                     previous: None,
                 },
             ) => {
-                let features = features
-                    .tensor()
-                    .slice_leading(0, entry_rows as u64)
-                    .map_err(|error| invalid(format!("draft conditioning features: {error}")))?;
-                bindings.set(&self.unallocating, port, &features).map_err(device)?;
+                if use_conditioning_scratch {
+                    let scratch = self
+                        .graphs
+                        .conditioning_scratch
+                        .as_ref()
+                        .expect("conditioning scratch verified above");
+                    let copy_bytes = scratch
+                        .element()
+                        .canonical_byte_len(&[entry.actual_rows as u64, decoder.hidden])
+                        .map_err(|error| invalid(format!("draft conditioning copy size: {error}")))?;
+                    if copy_bytes > 0 {
+                        conditioning_copy = Some((features.tensor(), scratch, copy_bytes));
+                    }
+                    let pinned_features = scratch
+                        .slice_leading(0, entry_rows as u64)
+                        .map_err(|error| invalid(format!("draft conditioning scratch: {error}")))?;
+                    bindings
+                        .set(&self.unallocating, port, &pinned_features)
+                        .map_err(SubmitError::from)?;
+                } else {
+                    let features = features
+                        .tensor()
+                        .slice_leading(0, entry_rows as u64)
+                        .map_err(|error| invalid(format!("draft conditioning features: {error}")))?;
+                    bindings.set(&self.unallocating, port, &features).map_err(SubmitError::from)?;
+                }
             }
             _ => return Err(invalid("draft conditioning differs from its graph class")),
         }
@@ -5342,7 +5608,7 @@ impl NativeDraftProgram {
                     &ports.tokens,
                     &i32_bytes(rows.iter().flat_map(|row| [*row, 0])),
                 )
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let native_block_size = usize::try_from(draft.block_size).ok();
             for (index, ((layer, &domain), &attention)) in ports
                 .layers
@@ -5402,7 +5668,7 @@ impl NativeDraftProgram {
             };
             active
                 .write_input(&ports.head_rows, &i32_bytes(rows))
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let write_anchors = |active: &mut seismic::NativeGraphFamilyActive<'_>,
                                  anchors: &NativePort|
              -> Result<(), SubmitError> {
@@ -5420,7 +5686,7 @@ impl NativeDraftProgram {
                 });
                 active
                     .write_input(anchors, &i32_bytes(anchors_of))
-                    .map_err(device)
+                    .map_err(SubmitError::from)
             };
             let words = ports.readout_vocabulary.fixed().div_ceil(32) as usize;
             match &ports.method {
@@ -5457,7 +5723,7 @@ impl NativeDraftProgram {
                     }
                     active
                         .write_input(anchor_rows, &i32_bytes(last))
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
             }
         }
@@ -5489,18 +5755,18 @@ impl NativeDraftProgram {
                         .iter()
                         .flat_map(|word| word.to_le_bytes())
                         .collect();
-                    active.write_input(&inputs.sequence, &bytes).map_err(device)?;
+                    active.write_input(&inputs.sequence, &bytes).map_err(SubmitError::from)?;
                 }
                 for (bank_port, port) in graph.banks.iter().filter(|(b, _)| b.part.placed()) {
                     let words = bank
                         .placed(bank_port.scope, bank_port.part, 0)
                         .map_err(invalid)?;
-                    bindings.set(&self.unallocating, port, &words).map_err(device)?;
+                    bindings.set(&self.unallocating, port, &words).map_err(SubmitError::from)?;
                 }
                 for &(_, port) in &graph.parks {
                     bindings
                         .set_park(port, bank.parks().timeline())
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 Ok(())
             })();
@@ -5530,13 +5796,18 @@ impl NativeDraftProgram {
         let mut registered = Ok(());
         let (active_output, completion) = match active_output.run(|outputs| {
             let ready = active.attach(bindings, outputs)?;
-            if let Some((bank, sequence)) = &step_ref {
+            if step_ref.is_some() || conditioning_copy.is_some() {
                 let mut seq = self
                     .unallocating
                     .device()
                     .native_sequence(NativeQueue::Compute);
+                if let Some((source, destination, bytes)) = conditioning_copy.take() {
+                    seq.copy_device(source, destination, bytes)?;
+                }
                 let graph_outputs = ready.queue(&mut seq)?;
-                registered = register_draft_parks(bank, *sequence, &graph.parks, &graph_outputs);
+                if let Some((bank, sequence)) = &step_ref {
+                    registered = register_draft_parks(bank, *sequence, &graph.parks, &graph_outputs);
+                }
                 let completion = seq.submit()?;
                 Ok((graph_outputs, completion))
             } else {
@@ -5548,7 +5819,7 @@ impl NativeDraftProgram {
                 if let Some((_, step)) = expert_step {
                     let _ = step.refuse();
                 }
-                return Err(device(error));
+                return Err(SubmitError::from(error));
             }
         };
         if let Err(error) = registered {
@@ -5626,18 +5897,18 @@ fn write_controls(
 ) -> Result<(), SubmitError> {
     active
         .write_input(&ports.coordinates, &controls.coordinates)
-        .map_err(device)?;
+        .map_err(SubmitError::from)?;
     if let Some(read) = &ports.read {
         active
             .write_input(&read.visible, &controls.visible)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         active
             .write_input(&read.fresh, &controls.fresh)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
     }
     active
         .write_input(&ports.destinations, &controls.destinations)
-        .map_err(device)
+        .map_err(SubmitError::from)
 }
 
 impl HeadProgram for NativeDraftProgram {

@@ -187,8 +187,14 @@ void flash_scores(uint64_t q, uint64_t q_stride, const uint w, uint k_base, uint
 // The lane's 16 raw scores of the last `flash_scores`.
 void flash_lane_scores(uint scratch, out float s[16]) {
     const uint lane = SEISMIC_LANE;
-    [[unroll]] for (uint j = 0u; j < 16u; ++j)
-        s[j] = seismic_shared_f32[scratch + (lane % 16u) * 32u + 16u * (lane / 16u) + j];
+    const uint base = (scratch + (lane % 16u) * 32u + 16u * (lane / 16u)) / 4u;
+    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+        const uvec4 v = seismic_shared_uvec4[base + g];
+        s[4u * g + 0u] = uintBitsToFloat(v.x);
+        s[4u * g + 1u] = uintBitsToFloat(v.y);
+        s[4u * g + 2u] = uintBitsToFloat(v.z);
+        s[4u * g + 3u] = uintBitsToFloat(v.w);
+    }
 }
 
 // Publishes the lane's 16 probabilities (f16) as the block's 16 x 32 P
@@ -197,9 +203,12 @@ void flash_lane_scores(uint scratch, out float s[16]) {
 uint flash_publish_probabilities(uint scratch, float p[16]) {
     const uint lane = SEISMIC_LANE;
     const uint p_half = 2u * scratch;
+    const uint base = (p_half + (lane % 16u) * 32u + 16u * (lane / 16u)) / 8u;
     subgroupBarrier();
-    [[unroll]] for (uint j = 0u; j < 16u; ++j)
-        seismic_shared_u16[p_half + (lane % 16u) * 32u + 16u * (lane / 16u) + j] = seismic_f32_to_f16(p[j]);
+    seismic_shared_uvec4[base] = element_pack8(ELEMENT_F16,
+        vec4(p[0], p[2], p[4], p[6]), vec4(p[1], p[3], p[5], p[7]));
+    seismic_shared_uvec4[base + 1u] = element_pack8(ELEMENT_F16,
+        vec4(p[8], p[10], p[12], p[14]), vec4(p[9], p[11], p[13], p[15]));
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     return p_half;
@@ -279,9 +288,12 @@ void flash_rescale(uint scratch, float alpha, const uint w, const uint window, i
     // The factors as a 16 x 16 accumulator fragment, row r all alpha_r: each
     // lane writes half of its row.
     const uint lane = SEISMIC_LANE;
-    if (grew)
-        [[unroll]] for (uint i = 0u; i < 8u; ++i)
-            seismic_shared_f32[scratch + FLASH_FACTORS + (lane % 16u) * 16u + 8u * (lane / 16u) + i] = alpha;
+    if (grew) {
+        const uvec4 a4 = uvec4(floatBitsToUint(alpha));
+        const uint base = (scratch + FLASH_FACTORS + (lane % 16u) * 16u + 8u * (lane / 16u)) / 4u;
+        seismic_shared_uvec4[base] = a4;
+        seismic_shared_uvec4[base + 1u] = a4;
+    }
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     if (grew) {

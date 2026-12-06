@@ -48,8 +48,9 @@
 //! Word layouts and failure rules are `streaming_words.seismic`'s.
 
 /// Whether M7 on-demand async DMA decode landing (`DecodeFront -> DMA -> DecodeBack`)
-/// is enabled (default `true` on CUDA `Placer::Tier` partial banks; set
-/// `MAGNITUDE_DECODE_DMA=0` to measure Part A `LinkMover` lookahead alone).
+/// is enabled (default `true` on `Placer::Tier` partial banks whose backend
+/// supports async tier DMA, i.e. CUDA and Vulkan with a side transfer queue;
+/// set `MAGNITUDE_DECODE_DMA=0` to measure Part A `LinkMover` lookahead alone).
 pub(crate) fn decode_dma_enabled(backend: seismic::BackendName) -> bool {
     backend.supports_async_tier_dma()
         && std::env::var_os("MAGNITUDE_DECODE_DMA").is_none_or(|v| v != "0")
@@ -72,6 +73,7 @@ mod landing;
 #[cfg(test)]
 pub(crate) use landing::LandingList;
 mod map;
+mod mirror;
 pub(crate) mod pool;
 mod records;
 mod reuse;

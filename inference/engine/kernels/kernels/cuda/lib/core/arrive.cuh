@@ -1,3 +1,4 @@
+#pragma once
 // Arrival counting across the blocks of one launch, over `sync` scratch (zero
 // whenever a launch starts; see the `sync` scratch contract); the CUDA form
 // of `metal/lib/core/arrive.h`. A block that has finished its device stores

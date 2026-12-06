@@ -153,6 +153,14 @@ pub(super) fn header(features: VulkanFeatures) -> String {
     {
         header.push_str(&format!("#extension {extension} : require\n"));
     }
+    // Every floor device enables `vulkanMemoryModel` and
+    // `vulkanMemoryModelDeviceScope` (`seismic_vulkan::device`). Opting into
+    // the Vulkan memory model here makes `OpMemoryModel ... Vulkan` active for
+    // every shader so `coherent` accesses emit `NonPrivatePointer` +
+    // `MakePointerAvailable`/`MakePointerVisible` and device-scope barriers
+    // flush/invalidate per-Shader-Array GL1 caches (e.g. RDNA2) rather than
+    // bypassing L0 alone.
+    header.push_str("#pragma use_vulkan_memory_model\n");
     header.push_str(&format!(
         "#define SEISMIC_SUBGROUP_LANES {}\n",
         features.subgroup_lanes

@@ -239,11 +239,12 @@ pub fn in_process_priced<T>(
         || {
             std::future::ready((|| {
                 let Some(jobs) = jobs.as_mut() else {
-                    return Ok(());
+                    return Ok(crate::worker::SettleProgress::Unchanged);
                 };
                 manifest.request_prices(&catalog).map_err(internal)?;
                 match jobs.run() {
-                    Ok(_) | Err(JobsStopped::Stalled { .. }) => Ok(()),
+                    Ok(_) => Ok(crate::worker::SettleProgress::Progressed),
+                    Err(JobsStopped::Stalled { .. }) => Ok(crate::worker::SettleProgress::Unchanged),
                     Err(stopped) => {
                         Err(internal(format!("the plan's prices are pending, and {stopped}")))
                     }

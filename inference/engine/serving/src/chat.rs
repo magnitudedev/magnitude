@@ -28,7 +28,7 @@ use serde_json::{Map, Value as JsonValue};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use utoipa::openapi::Ref;
-use utoipa::openapi::schema::AnyOfBuilder;
+use utoipa::openapi::schema::{AnyOfBuilder, ObjectBuilder, SchemaType, Type};
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
@@ -37,7 +37,7 @@ use crate::source::{
     GenerationEvent, GenerationStream, LoadProgress, ModelLoadDetails, ModelLoadProgress, ModelLoadStage,
 };
 use magnitude_engine::chat::AppliedTemplate;
-use crate::{Serving, include_progress, media, unix_timestamp, with_request_id};
+use crate::{Serving, include_progress, media, unix_timestamp, wire, with_request_id};
 
 fn deserialize_bool_or_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
@@ -48,21 +48,13 @@ where
         .unwrap_or(false))
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-const fn one() -> u32 {
-    1
-}
-
 pub use schema::{
     AllowedToolRequest, AllowedToolsChoiceRequest, AllowedToolsModeRequest, AllowedToolsRequest,
     AllowedToolsType, ApplyTemplateRequest, ApplyTemplateResponse, ChatCompletionChoice,
     ChatCompletionChunk, ChatCompletionMessage, ChatCompletionProgress, ChatCompletionRequest,
     ChatCompletionResponse, ChatContentPartRequest, ChatContentRequest, ChatMessageRequest,
-    ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta, ChunkFunctionDelta,
-    ChunkToolCall, CompletionFunctionCall, CompletionToolCall, CountResponse,
+    ChatReasoningRequest, ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta,
+    ChunkFunctionDelta, ChunkToolCall, CompletionFunctionCall, CompletionToolCall, CountResponse,
     FunctionDefinitionRequest, FunctionNameRequest, FunctionToolChoiceRequest, FunctionType,
     GrammarTriggerResponse, ImageUrlRequest, JsonSchemaRequest, NamedFunctionCallRequest,
     PromptTokensDetails, ReasoningEffortRequest, ResponseFormatRequest, StopRequest, StreamOptions,
@@ -153,9 +145,9 @@ mod schema {
         #[schema(nullable = false)]
         pub frequency_penalty: Option<f32>,
         #[schema(nullable = false)]
-        pub seed: Option<u32>,
+        pub seed: Option<i64>,
         /// Only one choice is generated.
-        #[serde(default = "one")]
+        #[serde(default = "wire::one", deserialize_with = "wire::null_as_one")]
         #[schema(default = 1)]
         pub n: u32,
         #[schema(nullable = false)]
@@ -167,7 +159,11 @@ mod schema {
         #[schema(nullable = false)]
         pub store: Option<bool>,
         #[schema(nullable = false)]
+        pub reasoning: Option<ChatReasoningRequest>,
+        #[schema(nullable = false)]
         pub reasoning_effort: Option<ReasoningEffortRequest>,
+        #[schema(nullable = false)]
+        pub enable_thinking: Option<bool>,
         #[schema(nullable = false)]
         pub thinking_budget_tokens: Option<u32>,
         #[schema(nullable = false)]
@@ -176,11 +172,11 @@ mod schema {
         pub chat_template_kwargs: Option<BTreeMap<String, JsonValue>>,
         #[schema(nullable = false)]
         pub stop: Option<StopRequest>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub stream: bool,
         #[schema(nullable = false)]
         pub stream_options: Option<StreamOptions>,
-        #[serde(default = "default_true")]
+        #[serde(default = "wire::default_true", deserialize_with = "wire::null_as_true")]
         #[schema(default = true)]
         pub cache_prompt: bool,
         /// Confines prefix-cache sharing to requests with the same salt, as
@@ -200,26 +196,29 @@ mod schema {
     #[serde(tag = "role", rename_all = "lowercase")]
     pub enum ChatMessageRequest {
         System {
-            content: String,
+            content: ChatContentRequest,
         },
         Developer {
-            content: String,
+            content: ChatContentRequest,
         },
         User {
             content: ChatContentRequest,
         },
         Assistant {
-            #[schema(nullable = true)]
-            content: Option<String>,
+            #[serde(default)]
+            #[schema(schema_with = nullable_chat_content)]
+            content: Option<ChatContentRequest>,
             #[serde(default)]
             #[schema(nullable = false)]
             reasoning_content: Option<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             tool_calls: Vec<ChatToolCallRequest>,
         },
         Tool {
             tool_call_id: String,
-            content: ChatContentRequest,
+            #[serde(default)]
+            #[schema(schema_with = nullable_chat_content)]
+            content: Option<ChatContentRequest>,
             #[schema(nullable = false)]
             #[allow(dead_code)]
             name: Option<String>,
@@ -233,10 +232,18 @@ mod schema {
         Parts(Vec<ChatContentPartRequest>),
     }
 
+    fn nullable_chat_content() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        AnyOfBuilder::new()
+            .item(Ref::from_schema_name(ChatContentRequest::name()))
+            .item(ObjectBuilder::new().schema_type(SchemaType::Type(Type::Null)))
+            .into()
+    }
+
     #[derive(Debug, Deserialize, ToSchema)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ChatContentPartRequest {
         Text { text: String },
+        Refusal { refusal: String },
         ImageUrl { image_url: ImageUrlRequest },
     }
 
@@ -271,7 +278,9 @@ mod schema {
         pub name: String,
         #[schema(nullable = false)]
         pub description: Option<String>,
-        pub parameters: JsonValue,
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub parameters: Option<JsonValue>,
         #[schema(nullable = false)]
         #[allow(dead_code)]
         pub strict: Option<bool>,
@@ -349,6 +358,16 @@ mod schema {
     pub struct ReasoningEffortRequest(pub String);
 
     #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ChatReasoningRequest {
+        #[schema(nullable = false)]
+        pub effort: Option<ReasoningEffortRequest>,
+        #[schema(nullable = false)]
+        pub enabled: Option<bool>,
+        #[schema(nullable = false)]
+        pub max_tokens: Option<u32>,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ResponseFormatRequest {
         Text,
@@ -361,7 +380,7 @@ mod schema {
     pub struct JsonSchemaRequest {
         pub name: String,
         pub schema: JsonValue,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub strict: bool,
     }
 
@@ -911,7 +930,9 @@ pub(crate) fn validate_apply_template_request(
         tool_choice: request.tool_choice,
         parallel_tool_calls: request.parallel_tool_calls,
         store: None,
+        reasoning: None,
         reasoning_effort: None,
+        enable_thinking: None,
         thinking_budget_tokens: None,
         response_format: request.response_format,
         chat_template_kwargs: request.chat_template_kwargs,
@@ -973,7 +994,9 @@ pub(crate) struct ValidatedChatRequest {
     tools: Vec<ToolDefinition>,
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
+    reasoning: Option<ChatReasoningRequest>,
     reasoning_effort: Option<ReasoningEffortRequest>,
+    enable_thinking: Option<bool>,
     thinking_budget_tokens: Option<u32>,
     response_format: OutputFormat,
     template_args: BTreeMap<String, JsonValue>,
@@ -1089,7 +1112,9 @@ pub(crate) fn validate_request(
         tools,
         tool_choice,
         parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
+        reasoning: request.reasoning,
         reasoning_effort: request.reasoning_effort,
+        enable_thinking: request.enable_thinking,
         thinking_budget_tokens: request.thinking_budget_tokens,
         response_format,
         template_args,
@@ -1107,6 +1132,8 @@ pub(crate) fn finalize_request(
 ) -> Result<GenerationRequest, ApiError> {
     let (reasoning, budget) = reasoning_intent(
         validated.reasoning_effort,
+        validated.reasoning,
+        validated.enable_thinking,
         validated.thinking_budget_tokens,
         &validated.template_args,
     )?;
@@ -1142,7 +1169,9 @@ pub(crate) fn finalize_request(
     })
 }
 
-fn take_leading_instruction(messages: &mut VecDeque<ChatMessageRequest>) -> Option<String> {
+fn take_leading_instruction(
+    messages: &mut VecDeque<ChatMessageRequest>,
+) -> Option<ChatContentRequest> {
     match messages.pop_front()? {
         ChatMessageRequest::System { content } | ChatMessageRequest::Developer { content } => {
             Some(content)
@@ -1156,7 +1185,7 @@ fn take_leading_instruction(messages: &mut VecDeque<ChatMessageRequest>) -> Opti
 
 fn take_tool_result(
     messages: &mut VecDeque<ChatMessageRequest>,
-) -> Option<(String, ChatContentRequest)> {
+) -> Option<(String, Option<ChatContentRequest>)> {
     match messages.pop_front()? {
         ChatMessageRequest::Tool {
             tool_call_id,
@@ -1174,18 +1203,23 @@ fn chat_context(messages: Vec<ChatMessageRequest>) -> Result<Conversation, ApiEr
     let mut messages = VecDeque::from(messages);
     let mut instructions = Vec::new();
     while let Some(content) = take_leading_instruction(&mut messages) {
-        if !content.is_empty() {
-            instructions.push(content);
+        let text = text_content(content, false)?;
+        if !text.is_empty() {
+            instructions.push(text);
         }
     }
     let system = (!instructions.is_empty()).then(|| instructions.join("\n"));
     let mut entries = Vec::new();
     while let Some(message) = messages.pop_front() {
         match message {
-            ChatMessageRequest::System { .. } | ChatMessageRequest::Developer { .. } => {
-                return Err(ApiError::invalid(
-                    "system and developer messages must precede conversation entries",
-                ));
+            // Mid-conversation system/developer messages cannot live in the
+            // single leading system prompt, so project them into user entries
+            // at their original position (matching Anthropic and Responses).
+            ChatMessageRequest::System { content } | ChatMessageRequest::Developer { content } => {
+                let text = text_content(content, false)?;
+                if !text.is_empty() {
+                    entries.push(Entry::User(vec![UserPart::Text(text)]));
+                }
             }
             ChatMessageRequest::User { content } => {
                 entries.push(Entry::User(user_content(content)?));
@@ -1201,7 +1235,10 @@ fn chat_context(messages: Vec<ChatMessageRequest>) -> Result<Conversation, ApiEr
                 tool_calls,
             } => {
                 let reasoning = reasoning_content.filter(|value| !value.is_empty());
-                let text = content.filter(|value| !value.is_empty());
+                let text = content
+                    .map(|content| text_content(content, true))
+                    .transpose()?
+                    .filter(|value| !value.is_empty());
                 // An assistant turn with nothing in it (a client's record of a
                 // step that failed before any output) contributes nothing.
                 if text.is_none() && reasoning.is_none() && tool_calls.is_empty() {
@@ -1279,6 +1316,34 @@ fn canonical_tool_calls(calls: Vec<ChatToolCallRequest>) -> Result<Vec<ToolCall>
         .collect()
 }
 
+fn text_content(content: ChatContentRequest, allow_refusal: bool) -> Result<String, ApiError> {
+    match content {
+        ChatContentRequest::Text(text) => Ok(text),
+        ChatContentRequest::Parts(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    ChatContentPartRequest::Text { text: part } => text.push_str(&part),
+                    ChatContentPartRequest::Refusal { refusal } if allow_refusal => {
+                        text.push_str(&refusal);
+                    }
+                    ChatContentPartRequest::Refusal { .. } => {
+                        return Err(ApiError::invalid(
+                            "refusal parts are only valid in assistant messages",
+                        ));
+                    }
+                    ChatContentPartRequest::ImageUrl { .. } => {
+                        return Err(ApiError::invalid(
+                            "images are not valid in system, developer, or assistant message content",
+                        ));
+                    }
+                }
+            }
+            Ok(text)
+        }
+    }
+}
+
 fn user_content(content: ChatContentRequest) -> Result<Vec<UserPart>, ApiError> {
     let mut values = Vec::new();
     match content {
@@ -1298,6 +1363,11 @@ fn user_content(content: ChatContentRequest) -> Result<Vec<UserPart>, ApiError> 
                     ChatContentPartRequest::ImageUrl { image_url } => {
                         values.push(UserPart::Image(decoded_image(image_url)?));
                     }
+                    ChatContentPartRequest::Refusal { .. } => {
+                        return Err(ApiError::invalid(
+                            "refusal parts are only valid in assistant messages",
+                        ));
+                    }
                 }
             }
         }
@@ -1305,7 +1375,10 @@ fn user_content(content: ChatContentRequest) -> Result<Vec<UserPart>, ApiError> 
     Ok(values)
 }
 
-fn tool_result(content: ChatContentRequest) -> Result<Vec<ToolResultPart>, ApiError> {
+fn tool_result(content: Option<ChatContentRequest>) -> Result<Vec<ToolResultPart>, ApiError> {
+    let Some(content) = content else {
+        return Ok(Vec::new());
+    };
     let mut values = Vec::new();
     match content {
         ChatContentRequest::Text(text) => {
@@ -1323,6 +1396,11 @@ fn tool_result(content: ChatContentRequest) -> Result<Vec<ToolResultPart>, ApiEr
                     }
                     ChatContentPartRequest::ImageUrl { image_url } => {
                         values.push(ToolResultPart::Image(decoded_image(image_url)?));
+                    }
+                    ChatContentPartRequest::Refusal { .. } => {
+                        return Err(ApiError::invalid(
+                            "refusal parts are only valid in assistant messages",
+                        ));
                     }
                 }
             }
@@ -1354,10 +1432,14 @@ fn tools(requests: Vec<ChatToolRequest>) -> Result<(Vec<ToolDefinition>, BTreeSe
                     function.name
                 )));
             }
-            let JsonValue::Object(parameters) = function.parameters else {
-                return Err(ApiError::invalid(
-                    "tool function parameters must be a JSON Schema object",
-                ));
+            let parameters = match function.parameters {
+                None | Some(JsonValue::Null) => Map::new(),
+                Some(JsonValue::Object(parameters)) => parameters,
+                Some(_) => {
+                    return Err(ApiError::invalid(
+                        "tool function parameters must be a JSON Schema object",
+                    ));
+                }
             };
             Ok(ToolDefinition {
                 name: function.name,
@@ -1433,41 +1515,99 @@ const RAW_REASONING_CONTROLS: &[&str] = &[
 ];
 
 fn reasoning_intent(
-    effort: Option<ReasoningEffortRequest>,
-    budget_tokens: Option<u32>,
+    reasoning_effort: Option<ReasoningEffortRequest>,
+    reasoning: Option<ChatReasoningRequest>,
+    enable_thinking: Option<bool>,
+    thinking_budget_tokens: Option<u32>,
     template_args: &BTreeMap<String, JsonValue>,
 ) -> Result<(ReasoningIntent, Option<NonZeroU32>), ApiError> {
+    if reasoning_effort.is_some() && reasoning.is_some() {
+        return Err(ApiError::invalid(
+            "reasoning_effort and reasoning cannot both be set",
+        ));
+    }
+    if enable_thinking.is_some() && (reasoning.is_some() || reasoning_effort.is_some()) {
+        return Err(ApiError::invalid(
+            "enable_thinking cannot be combined with reasoning or reasoning_effort",
+        ));
+    }
     let raw_reasoning_controls = template_args
         .keys()
         .any(|key| RAW_REASONING_CONTROLS.contains(&key.as_str()));
-    let budget = budget_tokens
-        .map(|value| {
-            NonZeroU32::new(value)
-                .ok_or_else(|| ApiError::invalid("thinking_budget_tokens must be positive"))
-        })
-        .transpose()?;
-    match effort {
-        Some(effort) => {
-            if raw_reasoning_controls {
-                return Err(ApiError::invalid(
-                    "reasoning_effort conflicts with reasoning controls in chat_template_kwargs",
-                ));
-            }
-            let effort = effort.normalize()?;
-            if budget.is_some() && effort == "none" {
-                return Err(ApiError::invalid(
-                    "thinking_budget_tokens cannot be used when reasoning is disabled (reasoning_effort none)",
-                ));
-            }
-            Ok((
-                ReasoningIntent::Effort {
-                    effort: effort.into(),
-                },
-                budget,
-            ))
+    if raw_reasoning_controls {
+        if reasoning_effort.is_some() {
+            return Err(ApiError::invalid(
+                "reasoning_effort conflicts with reasoning controls in chat_template_kwargs",
+            ));
         }
-        None => {
-            let explicitly_disabled = matches!(
+        if reasoning.is_some() {
+            return Err(ApiError::invalid(
+                "reasoning conflicts with reasoning controls in chat_template_kwargs",
+            ));
+        }
+        if enable_thinking.is_some() {
+            return Err(ApiError::invalid(
+                "enable_thinking conflicts with reasoning controls in chat_template_kwargs",
+            ));
+        }
+    }
+    let (reasoning_obj_effort, reasoning_obj_enabled, reasoning_obj_max_tokens) = match reasoning {
+        Some(ChatReasoningRequest {
+            effort,
+            enabled,
+            max_tokens,
+        }) => (effort, enabled, max_tokens),
+        None => (None, None, None),
+    };
+    if thinking_budget_tokens.is_some() && reasoning_obj_max_tokens.is_some() {
+        return Err(ApiError::invalid(
+            "thinking_budget_tokens and reasoning.max_tokens cannot both be set",
+        ));
+    }
+    let budget = match (thinking_budget_tokens, reasoning_obj_max_tokens) {
+        (Some(value), None) => Some(
+            NonZeroU32::new(value)
+                .ok_or_else(|| ApiError::invalid("thinking_budget_tokens must be positive"))?,
+        ),
+        (None, Some(value)) => Some(
+            NonZeroU32::new(value)
+                .ok_or_else(|| ApiError::invalid("reasoning.max_tokens must be positive"))?,
+        ),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!("checked above"),
+    };
+    let effort = reasoning_effort
+        .or(reasoning_obj_effort)
+        .map(|value| value.normalize())
+        .transpose()?;
+    let enabled = enable_thinking.or(reasoning_obj_enabled);
+    match (enabled, effort) {
+        (Some(false), Some(e)) if e != "none" => {
+            return Err(ApiError::invalid(
+                "reasoning.enabled false conflicts with reasoning.effort",
+            ));
+        }
+        (Some(true), Some("none")) => {
+            return Err(ApiError::invalid(
+                "reasoning.enabled true conflicts with reasoning.effort none",
+            ));
+        }
+        _ => {}
+    }
+    let explicitly_disabled_by_api = enabled == Some(false) || effort == Some("none");
+    if budget.is_some() && explicitly_disabled_by_api {
+        return Err(ApiError::invalid(
+            "reasoning budget cannot be used when reasoning is disabled",
+        ));
+    }
+    let intent = match (effort, enabled) {
+        (Some(effort), _) => ReasoningIntent::Effort {
+            effort: effort.into(),
+        },
+        (None, Some(false)) => ReasoningIntent::Disabled,
+        (None, Some(true)) => ReasoningIntent::Enabled,
+        (None, None) => {
+            let raw_disabled = matches!(
                 template_args
                     .get("enable_thinking")
                     .or_else(|| template_args.get("thinking")),
@@ -1482,14 +1622,15 @@ fn reasoning_intent(
                 .and_then(JsonValue::as_str)
                 .and_then(normalize_effort)
                 == Some("none");
-            if budget.is_some() && explicitly_disabled {
+            if budget.is_some() && raw_disabled {
                 return Err(ApiError::invalid(
                     "thinking_budget_tokens cannot be used when raw template controls disable reasoning",
                 ));
             }
-            Ok((ReasoningIntent::ModelDefault, budget))
+            ReasoningIntent::ModelDefault
         }
-    }
+    };
+    Ok((intent, budget))
 }
 
 fn response_format(request: Option<ResponseFormatRequest>) -> Result<OutputFormat, ApiError> {

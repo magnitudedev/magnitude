@@ -505,6 +505,51 @@ impl AllocatedResources {
         Some(SlotsReleased { slots, bytes, began, released })
     }
 
+    /// Enable `decode_copies = 2` on pools after all mandatory startup capacity
+    /// (weights, KV floor, expert bank, drafter) is allocated and claimed on
+    /// `self.ledgers`, only when remaining ledger room covers the extra pinned
+    /// decode graphs without displacing resident capacity.
+    pub fn enable_decode_copies_if_headroom(&self, device: &seismic::Device) {
+        let unified = self.ledgers.host().store() == self.ledgers.device().store();
+        let mut device_free = self.ledgers.device().estimate().free();
+        let mut upload_free = self.ledgers.host().estimate().free();
+        for pool in [
+            Some(&self.target_graph),
+            Some(&self.target_readout_graph),
+            Some(&self.target_readout_chunk_graph),
+            self.head_graph.as_ref(),
+            Some(&self.state_graph),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(extra_census) = pool.decode_extra_census() else {
+                continue;
+            };
+            let Ok(extra) = crate::planning::graph_demand(device.graph_cost(), device.graph_budget(), extra_census)
+            else {
+                continue;
+            };
+            let fits = if unified {
+                extra
+                    .device
+                    .checked_add(extra.upload)
+                    .is_some_and(|total| total <= device_free)
+            } else {
+                extra.device <= device_free && extra.upload <= upload_free
+            };
+            if fits && pool.try_enable_decode_copies(2) {
+                if unified {
+                    device_free = device_free.saturating_sub(extra.device.saturating_add(extra.upload));
+                    upload_free = device_free;
+                } else {
+                    device_free = device_free.saturating_sub(extra.device);
+                    upload_free = upload_free.saturating_sub(extra.upload);
+                }
+            }
+        }
+    }
+
     /// Synchronously drain any in-flight async slot release and immediately
     /// free every pool's idle slots and `retired` group buffers on the owner's
     /// thread so their device VRAM is physically available before the next
@@ -631,8 +676,10 @@ impl ResourceAllocator {
                     == charge.upload_regions
         };
         let arena = seismic::NativeExecutionArena::new(charges, plan.arena_bytes()).map_err(AllocationError::Tensor)?;
-        // The target's charge is the prepared graphs' footprint
-        // (`NativeGraphCharge::from_prepared`).
+        // Start all pools with `decode_copies = 1` so optional 2nd decode
+        // copies never precede mandatory startup allocations (weights, KV
+        // floor, expert bank); `enable_decode_copies_if_headroom` upgrades
+        // pools post-load when remaining ledger room covers them.
         let target_graph = NativeGraphPool::new(
             domain.clone(),
             target_graphs.family(),
@@ -640,6 +687,7 @@ impl ResourceAllocator {
             &arena,
             charges,
             Outputs::Device,
+            1,
         )?;
         let readout_charge = plan.target_readout_graph();
         let chunk_charge = plan.target_readout_chunk_graph();
@@ -659,6 +707,7 @@ impl ResourceAllocator {
             &arena,
             charges,
             Outputs::Host,
+            1,
         )?;
         let target_readout_chunk_graph = NativeGraphPool::new(
             domain.clone(),
@@ -667,11 +716,18 @@ impl ResourceAllocator {
             &arena,
             charges,
             Outputs::Host,
+            1,
         )?;
         let head_graph = match (head_graphs, plan.head_graph()) {
-            (Some(graphs), Some(charge)) if admitted(graphs.family(), charge) => Some(
-                NativeGraphPool::new(domain.clone(), graphs.family(), charge, &arena, charges, Outputs::Host)?,
-            ),
+            (Some(graphs), Some(charge)) if admitted(graphs.family(), charge) => Some(NativeGraphPool::new(
+                domain.clone(),
+                graphs.family(),
+                charge,
+                &arena,
+                charges,
+                Outputs::Host,
+                1,
+            )?),
             (None, None) => None,
             _ => {
                 return Err(AllocationError::Plan(InvariantError {
@@ -699,8 +755,15 @@ impl ResourceAllocator {
                 detail: "prepared state graph differs from admitted Seismic footprint".into(),
             }));
         }
-        let state_graph =
-            NativeGraphPool::new(domain.clone(), state_graphs.family(), state_charge, &arena, charges, Outputs::Device)?;
+        let state_graph = NativeGraphPool::new(
+            domain.clone(),
+            state_graphs.family(),
+            state_charge,
+            &arena,
+            charges,
+            Outputs::Device,
+            1,
+        )?;
         let allocated = AllocatedResources {
             domain: domain.clone(),
             arena,

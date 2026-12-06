@@ -3318,9 +3318,19 @@ impl Telemetry {
                 // Its exact rows' choices: a front row's are the next
                 // step's, which its exact row routes again.
                 let front = decoded.launch.map_or(0, |launch| launch.front());
+                let draft = decoded.domain == DecodeDomain::DraftDecode;
                 // Its rows' keys, which placement ranks by and a recording
-                // load traces.
-                let keys = decoded.launch.map(|launch| std::sync::Arc::new(self.keys.read(steps, sequence, launch)));
+                // load traces. When no route trace is active and every layer
+                // of this domain is whole (resident), the device writes no
+                // keys and `records` skips every layer.
+                let needs_keys = self.routes.is_some()
+                    || self.routing.draft.iter().enumerate().any(|(layer, &is_draft)| {
+                        is_draft == draft && !self.whole[layer].load(Ordering::Acquire)
+                    });
+                let keys = decoded
+                    .launch
+                    .filter(|_| needs_keys)
+                    .map(|launch| std::sync::Arc::new(self.keys.read(steps, sequence, launch)));
                 if decoded.domain == DecodeDomain::TargetDecode {
                     if let Some(routes) = &self.routes {
                         let launch = decoded.launch.expect("a recording load's decode step has its launch");
@@ -3328,7 +3338,7 @@ impl Telemetry {
                     }
                 }
                 let selected = self.routing.selected;
-                let records = self.records(steps, sequence, decoded.domain == DecodeDomain::DraftDecode);
+                let records = self.records(steps, sequence, draft);
                 // Actual physical row count dispatched for this step (including
                 // front rows), used to train the matching narrow/wide DMA gate lane.
                 let physical_rows = decoded

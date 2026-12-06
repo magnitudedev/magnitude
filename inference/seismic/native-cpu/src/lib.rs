@@ -29,8 +29,10 @@
 )]
 
 pub mod abi;
+pub mod amx;
 pub(crate) mod components;
 pub mod element;
+pub mod gemm;
 pub mod isa;
 pub mod math;
 pub mod quant;
@@ -341,6 +343,31 @@ impl<'a> Weights<'a> {
         }
     }
 
+    /// Decodes `cols` (`<= 16`) rows from `first` directly into an AMX-INT8 B-panel
+    /// (`b_panel`: `[k.div_ceil(64) * 16][16]` dwords = `[step][col 0..16][4 i8 codes]`)
+    /// and per-256-value-group `f32` scales (`b_scales`: `[k.div_ceil(256)][16]`).
+    #[inline(always)]
+    pub fn decode_b_panel_i8_256(
+        &self,
+        first: usize,
+        cols: usize,
+        b_panel: &mut [[u32; 16]],
+        b_scales: &mut [[f32; 16]],
+    ) {
+        assert!(cols <= 16 && first + cols <= self.rows, "rows {first}..{} of {}", first + cols, self.rows);
+        // SAFETY: the rows lie inside the operand (`from_raw`).
+        unsafe {
+            self.kernels.decode_b_panel_i8_256(
+                self.base.add(first * self.geometry.stride),
+                &self.geometry,
+                cols,
+                self.k,
+                b_panel,
+                b_scales,
+            )
+        }
+    }
+
     /// `out[r] = (row first + r) · x` for a block of `out.len()` rows (an
     /// entry of `components::ROW_BLOCKS`): one component call across the
     /// whole row.
@@ -380,9 +407,13 @@ impl<'a> Weights<'a> {
         // SAFETY: the rows lie inside the operand (`from_raw`).
         let whole = unsafe { self.kernels.dot_q8_tiles(self.base.add(first * self.geometry.stride), &self.geometry, x, self.k, out) };
         if !whole {
-            let block = self.row_block();
-            for (index, out) in out.chunks_exact_mut(block).enumerate() {
-                self.dot_q8(first + block * index, x, out);
+            if self.spans() {
+                self.dot_q8(first, x, out);
+            } else {
+                let block = self.row_block();
+                for (index, out) in out.chunks_exact_mut(block).enumerate() {
+                    self.dot_q8(first + block * index, x, out);
+                }
             }
         }
     }

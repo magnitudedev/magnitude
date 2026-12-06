@@ -182,7 +182,7 @@ pub mod memory {
         enter_no_blocking_allocation,
     };
 }
-pub use seismic_runtime::probes::{carry as carry_probe_results, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_LIMIT};
+pub use seismic_runtime::probes::{carry as carry_probe_results, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
 /// What a native declaration reads of the device it runs on, `device.NAME`,
 /// and how each backend establishes it.
 pub use seismic_lang::device;
@@ -2214,6 +2214,16 @@ impl Tensor {
         extents: &[u64],
     ) -> Result<Tensor, TensorError> {
         seismic_runtime::api::tensor::TensorInner::zeros(charges.inner(), element.id(), extents).map(
+            |inner| Tensor {
+                inner: Arc::new(inner),
+            },
+        )
+    }
+    /// A zero-filled device-local mirror paired with an authoritative
+    /// host-addressed `host` tensor of identical layout. GPU kernels read the
+    /// device allocation while host-evaluated launch conditions read `host`.
+    pub fn mirrored(charges: &Charges, host: &Tensor) -> Result<Tensor, TensorError> {
+        seismic_runtime::api::tensor::TensorInner::mirrored(charges.inner(), &host.inner).map(
             |inner| Tensor {
                 inner: Arc::new(inner),
             },
@@ -4801,6 +4811,11 @@ impl NativeGraphFamily {
     pub fn cap_decode_flights(&self, flights: usize) -> Result<(), TensorError> {
         self.inner.cap_decode_flights(flights)
     }
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// flight on CUDA when multiple decode plans share a layout.
+    pub fn try_set_decode_copies(&self, copies: usize) -> bool {
+        self.inner.try_set_decode_copies(copies)
+    }
     /// Record, ahead of it, every graph its decode launch replays that is
     /// not kept, once the device's queued work has drained (CUDA's; other
     /// backends record at a shape's first use, with no wait): a step of it
@@ -5205,6 +5220,17 @@ impl NativeGraphSequence {
     /// (delegates to [`Self::wait_fence`]).
     pub fn follow_transfer(&mut self, sync: TransferSync) -> Result<(), CallError> {
         self.wait_fence(sync)
+    }
+    /// Issue a same-stream device-to-device copy (`cuMemcpyDtoDAsync` on CUDA)
+    /// from `source` to `destination` immediately before this sequence's graph
+    /// launches.
+    pub fn copy_device(
+        &mut self,
+        source: &Tensor,
+        destination: &Tensor,
+        bytes: u64,
+    ) -> Result<(), CallError> {
+        self.inner.copy_device(source.inner(), destination.inner(), bytes)
     }
     /// Insert a `Timeline<Gate>` wait at the current point in the sequence
     /// (before the next queued run), enabling non-blocking submission ahead of

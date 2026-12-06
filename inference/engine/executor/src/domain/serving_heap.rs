@@ -405,10 +405,60 @@ pub(super) struct Served {
     decode_steps: u64,
     /// Multi-place prompt groups opened: warm `GraphSlots` save their rebuild.
     pub(super) prompt_groups: u64,
+    /// Exposed host wall `(observed_device_bytes, observed_seconds)` spent
+    /// detaching/surrendering `GraphSlots` on the last release (`None` until
+    /// measured at runtime). Discrete CUDA scales proportionally by
+    /// `bytes / observed_device_bytes`; other backends preserve raw
+    /// `observed_seconds`.
+    graph_slots_surrender: Option<(u64, f64)>,
     /// Requests since the drafter was imported: each would load it again.
     drafter: u64,
     /// Requests with images since the projector was imported.
     vision: u64,
+    /// Measured wall-clock seconds to import and bind the drafter from cold.
+    pub(super) drafter_import_seconds: f64,
+    /// Measured wall-clock seconds to import and bind the vision projector from cold.
+    pub(super) vision_import_seconds: f64,
+}
+
+impl Served {
+    /// Record an observed `GraphSlots` detach with its detached device
+    /// `IdleClass` byte size (`detached_bytes`) and exposed wall time
+    /// (`detach_seconds`).
+    pub(super) fn record_graph_slots_surrender(&mut self, detach_seconds: f64, detached_bytes: u64) {
+        if detach_seconds.is_finite() && detach_seconds >= 0.0 {
+            self.graph_slots_surrender = Some((detached_bytes, detach_seconds));
+        }
+    }
+
+    /// Measured surrender rate (seconds / device byte) when
+    /// `observed_device_bytes > 0`, so discrete CUDA scales later valuations
+    /// proportionally across class sizes.
+    pub(super) fn graph_slots_surrender_s_per_byte(&self) -> Option<f64> {
+        self.graph_slots_surrender
+            .and_then(|(bytes, seconds)| (bytes > 0).then(|| seconds / bytes as f64))
+    }
+
+    /// Raw measured surrender seconds from the last release.
+    pub(super) fn graph_slots_surrender_raw_seconds(&self) -> Option<f64> {
+        self.graph_slots_surrender.map(|(_, seconds)| seconds)
+    }
+
+    /// Measured surrender seconds for `bytes`: byte-normalized proportional
+    /// scaling when `scale_by_bytes` (discrete CUDA), or raw `observed_seconds`
+    /// on linked Vulkan / UMA. Returns `None` until measured at runtime.
+    pub(super) fn graph_slots_surrender_seconds_for(
+        &self,
+        bytes: u64,
+        scale_by_bytes: bool,
+    ) -> Option<f64> {
+        if scale_by_bytes {
+            self.graph_slots_surrender_s_per_byte()
+                .map(|rate| bytes as f64 * rate)
+        } else {
+            self.graph_slots_surrender_raw_seconds()
+        }
+    }
 }
 
 impl IdleCache {
@@ -746,20 +796,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         return Ok(BankStep::Deferred);
                     };
                     self.wants_idle_class_gap = false;
-                    let detach_began = std::time::Instant::now();
-                    let retired = if self.idle_class.held_places().is_some() {
-                        let changes = self.resources.ledgers().changes().clone();
-                        changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?
-                    } else {
-                        None
-                    };
-                    if retired.is_some() {
-                        tracing::info!(
-                            detach_micros = detach_began.elapsed().as_micros() as u64,
-                            "detached retired prompt group buffers for async release worker"
-                        );
-                    }
-                    if self.resources.release_idle_slots(self.idle_class.release(), retired, slot_wake) {
+                    if Self::release_idle_class_slots(
+                        &self.family,
+                        &mut self.resources,
+                        &mut self.idle_class,
+                        &mut self.served,
+                        Some(quiet),
+                        slot_wake,
+                    )? {
                         return Ok(BankStep::Deferred);
                     }
                 }
@@ -1073,15 +1117,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), bytes));
             }
         }
-        if let Some(read) = self.expert_measures().and_then(|measures| measures.read.measured().copied()) {
-            let served = self.served;
-            for (cache, uses) in [
-                (self.head_component.idle_cache(), served.drafter),
-                (self.vision_component.idle_cache(), served.vision),
-            ] {
-                let Some(cache) = cache else { continue };
-                let Some(bytes) = std::num::NonZeroU64::new(cache.bytes()) else { continue };
-                cache.value(Value::recompute(read.seconds(bytes.get()), uses, bytes));
+        let read = self.expert_measures().and_then(|measures| measures.read.measured().copied());
+        let served = self.served;
+        for (cache, uses, measured_import) in [
+            (self.head_component.idle_cache(), served.drafter, served.drafter_import_seconds),
+            (self.vision_component.idle_cache(), served.vision, served.vision_import_seconds),
+        ] {
+            let Some(cache) = cache else { continue };
+            let Some(bytes) = std::num::NonZeroU64::new(cache.bytes()) else { continue };
+            let read_seconds = read.map_or(0.0, |line| line.seconds(bytes.get()));
+            let reload_seconds = measured_import.max(read_seconds);
+            if reload_seconds > 0.0 {
+                cache.value(Value::recompute(reload_seconds, uses.max(1), bytes));
             }
         }
         Ok(())
@@ -1091,12 +1138,83 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// rebuild time over prompt groups served, in the same seconds-per-byte
     /// units as `CacheKind::Bank`.
     pub(super) fn value_idle_class(&self) {
-        if let Some(bytes) = std::num::NonZeroU64::new(self.idle_class.bytes()) {
-            let rebuild = self.idle_class.rebuild_seconds();
-            if rebuild > 0.0 {
-                self.idle_class.value(Value::recompute(rebuild, self.served.prompt_groups.max(1), bytes));
+        let linked_host =
+            self.execution.device().host_tier() == Some(crate::planning::HostTier::Linked);
+        let graphs_update_in_flight =
+            self.execution.device().backend().graphs_update_in_flight();
+        let scale_by_bytes = !graphs_update_in_flight && linked_host;
+        let ledgers = self.resources.ledgers();
+        let device_store = ledgers.device().store();
+        let host_store = ledgers.host().store();
+        let device_bytes = self.idle_class.bytes_in(&device_store);
+        let total_cost = self.idle_class.rebuild_seconds()
+            + self
+                .served
+                .graph_slots_surrender_seconds_for(device_bytes, scale_by_bytes)
+                .unwrap_or(0.0);
+        if total_cost <= 0.0 {
+            return;
+        }
+        let uses = self.served.prompt_groups.max(1);
+        if let Some(bytes) = std::num::NonZeroU64::new(device_bytes) {
+            self.idle_class.value_in(&device_store, Value::recompute(total_cost, uses, bytes));
+        }
+        if host_store != device_store {
+            if let Some(host_bytes) = std::num::NonZeroU64::new(self.idle_class.bytes_in(&host_store)) {
+                self.idle_class.value_in(&host_store, Value::recompute(total_cost, uses, host_bytes));
             }
         }
+    }
+
+    /// Detach any held prompt-group graph-slot buffers, record the observed
+    /// detach wall time for idle valuation, and start async release of
+    /// `idle_class`'s claims (`true` if the async release worker started).
+    ///
+    /// Takes disjoint field references so callers holding an immutable borrow of
+    /// `self.family` (such as `grow_expert_bank_to`) can release idle slots
+    /// without conflicting with `bank`.
+    fn detach_idle_class_group(
+        family: &F,
+        resources: &super::AllocatedResources,
+        idle_class: &super::state::IdleClass,
+        served: &mut Served,
+        quiet: super::Quiet,
+    ) -> Result<Option<Box<dyn FnOnce() + Send>>, DomainError> {
+        let detach_began = std::time::Instant::now();
+        let changes = resources.ledgers().changes().clone();
+        let retired =
+            changes.change(|_| family.release_group(quiet).map_err(DomainError::invariant))?;
+        if retired.is_some() {
+            let detach_s = detach_began.elapsed().as_secs_f64();
+            let device_store = resources.ledgers().device().store();
+            let detached_bytes = idle_class.detached_bytes_in(&device_store);
+            if detached_bytes > 0 {
+                served.record_graph_slots_surrender(detach_s, detached_bytes);
+                tracing::info!(
+                    detach_micros = (detach_s * 1e6) as u64,
+                    detached_bytes,
+                    "detached retired prompt group buffers"
+                );
+            }
+        }
+        Ok(retired)
+    }
+
+    fn release_idle_class_slots(
+        family: &F,
+        resources: &mut super::AllocatedResources,
+        idle_class: &mut super::state::IdleClass,
+        served: &mut Served,
+        quiet: Option<super::Quiet>,
+        wake: crate::CompletionWake,
+    ) -> Result<bool, DomainError> {
+        let retired = if idle_class.held_places().is_some() {
+            let quiet = quiet.expect("invariant violated: detaching held graph-slot places requires a quiet bank gap");
+            Self::detach_idle_class_group(family, resources, idle_class, served, quiet)?
+        } else {
+            None
+        };
+        Ok(resources.release_idle_slots(idle_class.release(), retired, wake))
     }
 
     /// Free what the ledger took of the load's cache other than the bank's
@@ -1123,7 +1241,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             freed = true;
         }
         let (mut released, mut returned) = (0, 0);
-        if let Some(mut unchained) = self.unchained(bindings).filter(|_| self.state_slabs.spare_owed() > 0) {
+        let state_pool_releasing = self
+            .resources
+            .ledgers()
+            .device()
+            .pool_releasing(crate::memory::ledger::PoolClass::State);
+        if let Some(mut unchained) = self
+            .unchained(bindings)
+            .filter(|_| self.state_slabs.spare_owed() > 0 || state_pool_releasing > 0)
+        {
             // The stores release the slabs beyond the live requests' next
             // steps, moving no row, and each state pool returns what they freed.
             let state = self.yield_state(&mut unchained)?;
@@ -1141,6 +1267,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.watch_state_pool_release(wake);
             return Ok(Yielded::Pending);
         }
+        // Once unchained with all owed prefixes evicted and no async state-pool
+        // block drop in flight, any residual `PoolClass::State` `releasing`
+        // bytes sit in partially-occupied blocks (or unshrinkable live slabs)
+        // for which no `entry_freed` callback will arrive. Reconcile them back
+        // into `state_pool.allocated` (`own_spare`) so `shed` never leaks
+        // across turns.
+        if self.unchained(bindings).is_some() && self.state_slabs.prefix_owed() == 0 {
+            self.resources
+                .ledgers()
+                .device()
+                .reconcile_pool_releasing(crate::memory::ledger::PoolClass::State);
+        }
         if freed {
             return Ok(Yielded::Released { released, returned });
         }
@@ -1156,8 +1294,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // background release or wakeup was started) so `owner.relieve()`
             // can continue to remaining cache tiers (e.g. `CacheKind::Bank`)
             // without parking an idle owner in an unwakeable `WaitsOn::Memory`.
-            let detach_began = std::time::Instant::now();
-            let retired = if self.idle_class.held_places().is_some() {
+            let quiet = if self.idle_class.held_places().is_some() {
                 if self.quiet().is_none() && self.unchained(bindings).is_some() {
                     self.conclude_chain()?;
                 }
@@ -1165,19 +1302,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     self.wants_idle_class_gap = true;
                     return Ok(Yielded::Nothing);
                 };
-                let changes = self.resources.ledgers().changes().clone();
-                changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?
+                Some(quiet)
             } else {
                 None
             };
             self.wants_idle_class_gap = false;
-            if retired.is_some() {
-                tracing::info!(
-                    detach_micros = detach_began.elapsed().as_micros() as u64,
-                    "detached retired prompt group buffers for async release worker"
-                );
-            }
-            return Ok(match self.resources.release_idle_slots(self.idle_class.release(), retired, wake) {
+            return Ok(match Self::release_idle_class_slots(
+                &self.family,
+                &mut self.resources,
+                &mut self.idle_class,
+                &mut self.served,
+                quiet,
+                wake,
+            )? {
                 true => Yielded::Pending,
                 false => Yielded::Released { released: 0, returned: 0 },
             });
@@ -1329,8 +1466,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let Some(quiet) = self.quiet() else {
                 return Ok(());
             };
-            let changes = self.resources.ledgers().changes().clone();
-            changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?
+            Self::detach_idle_class_group(
+                &self.family,
+                &self.resources,
+                &self.idle_class,
+                &mut self.served,
+                quiet,
+            )?
         } else {
             None
         };
@@ -1433,6 +1575,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(None);
         };
+        if self
+            .expert_bank_plan()
+            .is_some_and(|plan| plan.whole_at(bank.slots()))
+        {
+            return Ok(None);
+        }
         let Some(pricing) = self.two_row_pricing()? else {
             return Ok(None);
         };

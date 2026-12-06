@@ -49,7 +49,7 @@ pub fn expand<A: Dense>(
     scales: (f32, f32),
     out: &mut [f32],
 ) {
-    let mut up_sums = [0.0f32; projection::MAX_BLOCK];
+    let mut up_sums = [0.0f32; projection::MAX_ROWS];
     let up_sums = &mut up_sums[..out.len()];
     projection::project_arithmetic(gate, first, x, q8, out);
     projection::project_arithmetic(up, first, x, q8, up_sums);

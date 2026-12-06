@@ -183,6 +183,14 @@ impl Ledger {
         self.state().holdings
     }
 
+    /// Moves only when held or allocated bytes or attached process grants
+    /// change, never on ranking-only `value()` updates. Used by flight
+    /// boundaries to avoid synchronous OS/driver memory probes during
+    /// steady-state decode.
+    pub fn byte_holdings_generation(&self) -> u64 {
+        self.state().byte_holdings
+    }
+
     /// Readings folded into the store so far.
     pub fn readings(&self) -> u64 {
         self.state().readings
@@ -191,6 +199,21 @@ impl Ledger {
     /// Bytes the process currently wires in the store.
     pub fn wired(&self) -> u64 {
         self.state().wired
+    }
+
+    /// Bytes currently releasing on `class`'s granule pool entry (0 before the
+    /// pool opens or once all yielded pool granules are freed or reconciled).
+    pub fn pool_releasing(&self, class: PoolClass) -> u64 {
+        self.state().pool_releasing(class)
+    }
+
+    /// Reconcile any unreleasable residual `releasing` bytes on `class`'s
+    /// granule pool entry back into `allocated` (and spare pool granules) once
+    /// its holder has finished shrinking and no asynchronous pool block drop is
+    /// in flight, preventing permanent `shed` leakage for granules sitting in
+    /// partially-occupied blocks.
+    pub fn reconcile_pool_releasing(&self, class: PoolClass) -> u64 {
+        self.state().reconcile_pool_releasing(class)
     }
 
     /// The shortest interval measured so far between two readings of the

@@ -58,6 +58,7 @@ template <class Rows> struct GroupedRows {
     __device__ __forceinline__ const float2 *groups_of(u64 m) const { return rows.groups_of(at(m)); }
     __device__ __forceinline__ bool wide() const { return rows.wide(); }
     __host__ __device__ static constexpr bool entries() { return Rows::entries(); }
+    __host__ __device__ static constexpr bool group64() { return Rows::group64(); }
 };
 template <class Rows>
 __device__ __forceinline__ GroupedRows<Rows> grouped_rows(const Rows &rows, const int *order, u64 order_stride_0,
@@ -234,7 +235,91 @@ struct GatheredRows {
     __device__ __forceinline__ uint4 octet(const float *, u32 m, u64 k) const {
         return *reinterpret_cast<const uint4 *>(x + (offsets[m] + k) * 2);
     }
+    __device__ __forceinline__ const u8 *packed_row(u32 m) const { return x + offsets[m] * 2; }
 };
+
+// Packed NVFP4 operand row size (16-byte aligned) and compile-time eligibility
+// for in-block shared-memory operand packing in gathered M = 2..8 decode.
+__host__ __device__ constexpr u64 inblock_packed_row_bytes(u64 K) {
+    return (K / 2ull + K / 16ull + 4ull + 15ull) & ~15ull;
+}
+
+template <int RECIPE> __host__ __device__ constexpr bool gathered_inblock_op(u64 K) {
+    if constexpr (projection::FP4_MMA && (RECIPE == 1 || RECIPE == 2)) {
+        constexpr u64 group_limit =
+            SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP < 49152ull ? SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP : 49152ull;
+        constexpr u64 limit = group_limit > 4096ull ? group_limit - 4096ull : 0ull;
+        return 8ull * inblock_packed_row_bytes(K) <= limit;
+    } else {
+        return false;
+    }
+}
+
+// Pack `count <= max_rows` NVFP4 operand rows from `src` at element offsets
+// `offset_of(r)` into dynamic shared memory, returning `PackedPlain`.
+template <int RECIPE, class RowOffset>
+__device__ __forceinline__ projection::PackedPlain pack_inblock_rows(const u8 *src, RowOffset offset_of, u32 count,
+                                                                     u32 max_rows, u64 K) {
+    static_assert(RECIPE == 1 || RECIPE == 2, "in-block packing requires NVFP4 operands");
+    const u64 row_bytes = inblock_packed_row_bytes(K);
+    if (count > max_rows)
+        __trap();
+    projection::require_dynamic_shared((u64)max_rows * row_bytes);
+    extern __shared__ uint4 dynamic_shared[];
+    u8 *const buf = reinterpret_cast<u8 *>(dynamic_shared);
+    using Raw = projection::Plain<projection::Act, projection::AllRows>;
+    if ((K & 15ull) == 0ull && (blockDim.x & 31u) == 0u && blockDim.x >= 32u) {
+        const u32 warp = threadIdx.x >> 5;
+        const u32 warps = blockDim.x >> 5;
+        for (u32 r = warp; r < count; r += warps) {
+            const Raw row{src + offset_of(r) * 2ull, 0ull, projection::AllRows{}};
+            projection::form_packed_row_warp_unbuffered(projection::Operands<RECIPE, Raw>{row}, 0u, K,
+                                                        buf + (u64)r * row_bytes);
+        }
+        __syncthreads();
+    } else {
+        for (u32 r = 0u; r < count; ++r) {
+            const Raw row{src + offset_of(r) * 2ull, 0ull, projection::AllRows{}};
+            projection::form_packed_row(projection::Operands<RECIPE, Raw>{row}, 0u, K, buf + (u64)r * row_bytes);
+            __syncthreads();
+        }
+    }
+    return projection::PackedPlain{buf, row_bytes / 2ull};
+}
+
+// Run a segment GEMV using `pack_inblock_rows<RECIPE>` over dynamic SMEM,
+// optionally bracketing the packing with `seismic_dependency_start()`.
+template <class Shape, int RECIPE, bool WAIT_DEP, class Shared, class RowOffset, class W0, class W1, class Epi>
+__device__ __forceinline__ void gemv_inblock(Shared &shared, const u8 *raw_src, RowOffset offset_of, u32 count,
+                                             u32 max_rows, u64 K, u64 group, u64 N, W0 w0, W1 w1, const Epi &epi) {
+    const auto ready = [&]() {
+        if constexpr (WAIT_DEP)
+            seismic_dependency_start();
+        return pack_inblock_rows<RECIPE>(raw_src, offset_of, count, max_rows, K);
+    };
+    projection::gemv_segment_ready<Shape>(shared, ready, count, K / 64, group, N, w0, w1, epi);
+}
+
+// Run a gathered segment GEMV either by packing rows in-block (`INBLOCK`) or
+// by reading pre-staged `GatheredRows` from `staged_src`.
+template <class Shape, bool INBLOCK, int RECIPE, bool WAIT_DEP, class Shared, class W0, class W1, class Epi>
+__device__ __forceinline__ void gemv_gathered_or_inblock(Shared &shared, const Gathered &table, const u8 *raw_src,
+                                                           const u8 *staged_src, u32 max_rows, u64 K, u64 group,
+                                                           u64 N, W0 w0, W1 w1, const Epi &epi) {
+    if constexpr (INBLOCK) {
+        gemv_inblock<Shape, RECIPE, WAIT_DEP>(
+            shared, raw_src, [&](unsigned r) { return table.rows[r]; }, table.count, max_rows, K, group, N, w0, w1,
+            epi);
+    } else {
+        const GatheredRows rows{staged_src, table.rows};
+        if constexpr (WAIT_DEP) {
+            projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(rows), table.count, K / 64,
+                                                  group, N, w0, w1, epi);
+        } else {
+            projection::gemv_segment<Shape>(shared, rows, table.count, K / 64, group, N, w0, w1, epi);
+        }
+    }
+}
 
 // The grouped expert GEMMs (`routed_experts`, `routed_experts_up`): block
 // tiles of BM rows (32, 64, or 128, derived from problem shape/occupancy via
@@ -246,9 +331,20 @@ struct GatheredRows {
 // super-block of up to BM rows in `expert_grids`, while empty m16 tiles
 // in partial super-blocks are skipped by `live_tiles` inside `gemm_segment`
 // / `gemm_segment_s8`.
-template <u32 BM, int ROTATE = (BM == 128 ? 2 : 1)>
+template <u32 BM, int ROTATE = (BM == 128 ? 2 : 1), int STAGES = (BM >= 64 ? 2 : 3)>
 using RoutedShapeOf =
-    projection::GemmShape<BM, 1, 8, (BM >= 64 ? 2 : 3), false, ROTATE>;
+    projection::GemmShape<BM, 1, 8, STAGES, false, ROTATE>;
+
+template <u32 BM, bool S8, class WA, class WB = projection::NoWeight>
+__host__ __device__ constexpr int routed_stages() {
+    if constexpr (BM < 64u)
+        return 3;
+    else if constexpr (BM == 64u && S8 && element::Same<WB, projection::NoWeight>::value &&
+                       SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304) {
+        return RoutedShapeOf<64u, 1, 3>::template LAYOUT_BYTES<WA, WB, true, false, false> <= 49152 ? 3 : 2;
+    } else
+        return 2;
+}
 
 template <u32 BM, bool S8, class Operands, class WA, class WB = projection::NoWeight>
 __host__ __device__ constexpr bool routed_w4a16_fits_2cta() {
@@ -261,13 +357,25 @@ __host__ __device__ constexpr bool routed_w4a16_fits_2cta() {
         return false;
 }
 
+template <u32 BM, class WA, class WB = projection::NoWeight>
+__host__ __device__ constexpr bool routed_s8_fits_2cta() {
+    if constexpr (BM <= 64u && SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP >= 98304) {
+        constexpr int STAGES = routed_stages<BM, true, WA, WB>();
+        return RoutedShapeOf<BM, 1, STAGES>::template LAYOUT_BYTES<WA, WB, true, false, false> <= 49152;
+    } else
+        return false;
+}
+
 // Minimum resident blocks/SM for grouped expert GEMM launches: 2 CTAs/SM for
-// FP4/MXFP8 and for unscaled W4A16/W8A16 weights whose shared layout fits two
-// CTAs within 100 KiB SMEM (`<= 48 KiB`), capping registers at <= 128/thread.
+// FP4/MXFP8, for BM <= 64 INT8 tiles whose shared layout fits two CTAs within
+// 100 KiB SMEM (`<= 48 KiB`, <= 64 acc regs/thread), and for unscaled
+// W4A16/W8A16 weights whose shared layout fits two CTAs (`<= 48 KiB`).
 template <unsigned BM, unsigned MAX_BM, bool S8, class Operands, class WA, class WB = projection::NoWeight>
 __host__ __device__ constexpr int routed_min_blocks() {
-    if constexpr (S8 || BM > MAX_BM)
+    if constexpr (BM > MAX_BM)
         return 1;
+    else if constexpr (S8)
+        return routed_s8_fits_2cta<BM, WA, WB>() ? 2 : 1;
     else if constexpr (Operands::FP4 || Operands::MXFP8 || routed_w4a16_fits_2cta<BM, S8, Operands, WA, WB>())
         return 2;
     else
@@ -287,7 +395,9 @@ __device__ __forceinline__ void routed_gemm(u8 *shared, const Rows &source, u32 
                                             u64 K, u64 nblock, u64 rows,
                                             const WA &wa, const WB &wb, const Epi &epi,
                                             const RowMaxT &row_max = RowMaxT{}) {
-    projection::gemm_rows<RoutedShapeOf<BM, routed_rotate<BM, S8, Operands, WA, WB>()>, S8, Operands>(
+    constexpr int ROTATE = routed_rotate<BM, S8, Operands, WA, WB>();
+    constexpr int STAGES = routed_stages<BM, S8, WA, WB>();
+    projection::gemm_rows<RoutedShapeOf<BM, ROTATE, STAGES>, S8, Operands>(
         shared, source, M, K, nblock, rows, wa, wb, epi, 0, 1, row_max);
 }
 

@@ -65,12 +65,12 @@ use magnitude_serving::chat::{
     AllowedToolsType, ApplyTemplateRequest, ApplyTemplateResponse, ChatCompletionChoice,
     ChatCompletionChunk, ChatCompletionMessage, ChatCompletionRequest, ChatCompletionResponse,
     ChatCompletionStreamEvent, ChatContentPartRequest, ChatContentRequest, ChatMessageRequest,
-    ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta, ChunkFunctionDelta,
-    ChunkToolCall, CompletionFunctionCall, CompletionToolCall, FunctionDefinitionRequest,
-    FunctionNameRequest, FunctionToolChoiceRequest, FunctionType, GrammarTriggerResponse,
-    ImageUrlRequest, JsonSchemaRequest, NamedFunctionCallRequest, ReasoningEffortRequest,
-    ResponseFormatRequest, StopRequest, StreamOptions, Timings, ToolChoiceModeRequest,
-    ToolChoiceRequest, Usage,
+    ChatReasoningRequest, ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta,
+    ChunkFunctionDelta, ChunkToolCall, CompletionFunctionCall, CompletionToolCall,
+    FunctionDefinitionRequest, FunctionNameRequest, FunctionToolChoiceRequest, FunctionType,
+    GrammarTriggerResponse, ImageUrlRequest, JsonSchemaRequest, NamedFunctionCallRequest,
+    ReasoningEffortRequest, ResponseFormatRequest, StopRequest, StreamOptions, Timings,
+    ToolChoiceModeRequest, ToolChoiceRequest, Usage,
 };
 use magnitude_serving::properties::{
     DefaultGenerationSettings, Modalities, PropsResponse, TemplateCapabilitiesResponse,
@@ -1656,7 +1656,7 @@ fn open_ai_model(
     ) {
         (false, _) => None,
         (true, Some(default_effort)) => {
-            supported_parameters.push("reasoning");
+            supported_parameters.extend(["reasoning", "reasoning_effort"]);
             Some(OpenAiModelReasoning {
                 default_enabled: default_effort != "none",
                 mandatory: !capabilities
@@ -1805,6 +1805,7 @@ mod document {
             ChatMessageRequest,
             ChatContentRequest,
             ChatContentPartRequest,
+            ChatReasoningRequest,
             ImageUrlRequest,
             ChatToolCallRequest,
             NamedFunctionCallRequest,
@@ -2056,11 +2057,12 @@ fn build_openapi() -> Result<OpenApiDocument, OpenApiExportError> {
 }
 
 fn preserve_typed_request_client_contract(document: &mut OpenApiDocument) {
-    const TYPED_REQUEST_SCHEMAS: [&str; 25] = [
+    const TYPED_REQUEST_SCHEMAS: [&str; 26] = [
         "AllowedToolRequest",
         "AllowedToolsChoiceRequest",
         "AllowedToolsRequest",
         "ChatCompletionRequest",
+        "ChatReasoningRequest",
         "ChatToolCallRequest",
         "ChatToolRequest",
         "CountTokensRequest",
@@ -2238,12 +2240,9 @@ mod tests {
         );
         assert_eq!(value["reasoning"]["default_effort"], "high");
         assert_eq!(value["reasoning"]["mandatory"], false);
-        assert!(
-            value["supported_parameters"]
-                .as_array()
-                .expect("parameters")
-                .contains(&json!("reasoning"))
-        );
+        let params = value["supported_parameters"].as_array().expect("parameters");
+        assert!(params.contains(&json!("reasoning")));
+        assert!(params.contains(&json!("reasoning_effort")));
     }
 
     #[tokio::test]
@@ -2689,6 +2688,9 @@ mod tests {
         );
         let schemas = &value["components"]["schemas"];
         assert!(schemas["ChatCompletionRequest"]["properties"]["tools"].is_object());
+        assert!(schemas["ChatCompletionRequest"]["properties"]["reasoning"].is_object());
+        assert!(schemas["ChatCompletionRequest"]["properties"]["enable_thinking"].is_object());
+        assert!(schemas["ChatReasoningRequest"].is_object());
         assert!(schemas["ChunkDelta"]["properties"]["reasoning_content"].is_object());
         assert!(schemas["ChunkDelta"]["properties"]["tool_calls"].is_object());
         assert!(

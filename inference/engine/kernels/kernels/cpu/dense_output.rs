@@ -19,7 +19,7 @@ fn dense_output_rows<L: Isa, E: Elements>(
         cx.dim_h() as usize,
         cx.dim_f() as usize,
     );
-    let rows = projection::item_rows(group[0], cx.param_rows(), h);
+    let rows = seismic::cpu::quant::panel_part_rows(group[0], cx.groups()[0], h);
     let (down_weight, residual, inject, out_rows, result) = (
         cx.arg_down_weight(),
         cx.arg_residual(),

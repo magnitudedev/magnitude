@@ -1954,7 +1954,11 @@ impl Directory {
     /// outside VRAM: whether a refill may unmap anything.
     pub fn refill_short(&self) -> bool {
         self.host.iter().enumerate().any(|(group, records)| {
-            let file_lacked = records.lacked().saturating_sub(self.vram_lacked_in_group(group));
+            let lacked = records.lacked();
+            if lacked == 0 || !records.short_of_lacked(0, lacked) {
+                return false;
+            }
+            let file_lacked = lacked.saturating_sub(self.vram_lacked_in_group(group));
             records.short_of_lacked(0, file_lacked)
         })
     }
@@ -2010,7 +2014,8 @@ impl Directory {
                     read.is_some_and(|step| is_future_read(last_visit, step, at) && reuse.lead_of(layer, step).is_some())
                 };
                 let protected = |staged: Staged, read: Option<Step>| (is_protected(staged, read), rank(staged, read));
-                let vram_lacked = if placer != crate::planning::Placer::Tier {
+                let lacked = records.lacked();
+                let vram_lacked = if lacked == 0 || placer != crate::planning::Placer::Tier {
                     0
                 } else {
                     bank.records(group)
@@ -2018,7 +2023,7 @@ impl Directory {
                         .filter(|record| matches!(**record, Record::Held(staged) if records.located(staged) == Located::Lacked))
                         .count()
                 };
-                let file_lacked = records.lacked().saturating_sub(vram_lacked);
+                let file_lacked = lacked.saturating_sub(vram_lacked);
                 records.refill_victims_cached_for_lacked(protected, is_protected, lending, file_lacked)
             })
             .collect()

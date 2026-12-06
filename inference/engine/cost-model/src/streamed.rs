@@ -241,6 +241,11 @@ impl StreamedLayers {
         Self { runs, lines }
     }
 
+    /// Per-layer expert lines in decoder order.
+    pub fn lines(&self) -> &[ExpertLines] {
+        &self.lines
+    }
+
     /// Whether any streamed layer belongs to a banked drafter.
     pub fn has_draft(&self) -> bool {
         self.runs.iter().any(|run| run.draft)

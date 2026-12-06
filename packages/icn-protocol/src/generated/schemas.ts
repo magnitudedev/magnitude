@@ -430,6 +430,7 @@ export const ChatCompletionRequest = S.Struct({
     S.extend(S.Struct({}), S.Record({ key: S.String, value: S.suspend((): S.Schema<Value, ValueEncoded> => Value) })),
     { exact: true, as: "Option" },
   ),
+  enable_thinking: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   frequency_penalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
   ignore_eos: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   max_completion_tokens: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), {
@@ -443,6 +444,10 @@ export const ChatCompletionRequest = S.Struct({
   n: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
   parallel_tool_calls: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   presence_penalty: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  reasoning: S.optionalWith(
+    S.suspend((): S.Schema<ChatReasoningRequest, ChatReasoningRequestEncoded> => ChatReasoningRequest),
+    { exact: true, as: "Option" },
+  ),
   reasoning_effort: S.optionalWith(
     S.suspend((): S.Schema<ReasoningEffortRequest, ReasoningEffortRequestEncoded> => ReasoningEffortRequest),
     { exact: true, as: "Option" },
@@ -452,7 +457,7 @@ export const ChatCompletionRequest = S.Struct({
     S.suspend((): S.Schema<ResponseFormatRequest, ResponseFormatRequestEncoded> => ResponseFormatRequest),
     { exact: true, as: "Option" },
   ),
-  seed: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  seed: S.optionalWith(S.Number.pipe(S.int()), { exact: true, as: "Option" }),
   stop: S.optionalWith(
     S.suspend((): S.Schema<StopRequest, StopRequestEncoded> => StopRequest),
     { exact: true, as: "Option" },
@@ -512,6 +517,13 @@ export const ChatContentPartRequest = S.Union(
   ),
   S.extend(
     S.Struct({
+      refusal: S.String,
+      type: S.Literal("refusal"),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.Struct({
       image_url: S.suspend((): S.Schema<ImageUrlRequest, ImageUrlRequestEncoded> => ImageUrlRequest),
       type: S.Literal("image_url"),
     }),
@@ -531,14 +543,14 @@ export type ChatContentRequestEncoded = S.Schema.Encoded<typeof ChatContentReque
 export const ChatMessageRequest = S.Union(
   S.extend(
     S.Struct({
-      content: S.String,
+      content: S.suspend((): S.Schema<ChatContentRequest, ChatContentRequestEncoded> => ChatContentRequest),
       role: S.Literal("system"),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
   S.extend(
     S.Struct({
-      content: S.String,
+      content: S.suspend((): S.Schema<ChatContentRequest, ChatContentRequestEncoded> => ChatContentRequest),
       role: S.Literal("developer"),
     }),
     S.Record({ key: S.String, value: JsonValue }),
@@ -552,7 +564,13 @@ export const ChatMessageRequest = S.Union(
   ),
   S.extend(
     S.Struct({
-      content: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
+      content: S.optionalWith(
+        S.Union(
+          S.suspend((): S.Schema<ChatContentRequest, ChatContentRequestEncoded> => ChatContentRequest),
+          S.Null,
+        ),
+        { exact: true, as: "Option" },
+      ),
       reasoning_content: S.optionalWith(S.String, { exact: true, as: "Option" }),
       role: S.Literal("assistant"),
       tool_calls: S.optionalWith(
@@ -564,7 +582,13 @@ export const ChatMessageRequest = S.Union(
   ),
   S.extend(
     S.Struct({
-      content: S.suspend((): S.Schema<ChatContentRequest, ChatContentRequestEncoded> => ChatContentRequest),
+      content: S.optionalWith(
+        S.Union(
+          S.suspend((): S.Schema<ChatContentRequest, ChatContentRequestEncoded> => ChatContentRequest),
+          S.Null,
+        ),
+        { exact: true, as: "Option" },
+      ),
       name: S.optionalWith(S.String, { exact: true, as: "Option" }),
       role: S.Literal("tool"),
       tool_call_id: S.String,
@@ -574,6 +598,17 @@ export const ChatMessageRequest = S.Union(
 )
 export type ChatMessageRequest = S.Schema.Type<typeof ChatMessageRequest>
 export type ChatMessageRequestEncoded = S.Schema.Encoded<typeof ChatMessageRequest>
+
+export const ChatReasoningRequest = S.Struct({
+  effort: S.optionalWith(
+    S.suspend((): S.Schema<ReasoningEffortRequest, ReasoningEffortRequestEncoded> => ReasoningEffortRequest),
+    { exact: true, as: "Option" },
+  ),
+  enabled: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
+  max_tokens: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+})
+export type ChatReasoningRequest = S.Schema.Type<typeof ChatReasoningRequest>
+export type ChatReasoningRequestEncoded = S.Schema.Encoded<typeof ChatReasoningRequest>
 
 export const ChatToolCallRequest = S.Struct({
   function: S.suspend(
@@ -1233,7 +1268,10 @@ export type FunctionCallOutputPartEncoded = S.Schema.Encoded<typeof FunctionCall
 export const FunctionDefinitionRequest = S.Struct({
   description: S.optionalWith(S.String, { exact: true, as: "Option" }),
   name: S.String,
-  parameters: S.suspend((): S.Schema<Value, ValueEncoded> => Value),
+  parameters: S.optionalWith(
+    S.suspend((): S.Schema<Value, ValueEncoded> => Value),
+    { exact: true, as: "Option" },
+  ),
   strict: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
 })
 export type FunctionDefinitionRequest = S.Schema.Type<typeof FunctionDefinitionRequest>
@@ -2185,10 +2223,7 @@ export const MessagesRequest = S.Struct({
     ),
     { exact: true, as: "Option" },
   ),
-  seed: S.optionalWith(S.Union(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), S.Null), {
-    exact: true,
-    as: "Option",
-  }),
+  seed: S.optionalWith(S.Union(S.Number.pipe(S.int()), S.Null), { exact: true, as: "Option" }),
   stop_sequences: S.optionalWith(S.Array(S.String), { exact: true, as: "Option" }),
   stream: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   system: S.optionalWith(
@@ -3295,10 +3330,7 @@ export const ResponseCreateRequest = S.Struct({
     ),
     { exact: true, as: "Option" },
   ),
-  seed: S.optionalWith(S.Union(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), S.Null), {
-    exact: true,
-    as: "Option",
-  }),
+  seed: S.optionalWith(S.Union(S.Number.pipe(S.int()), S.Null), { exact: true, as: "Option" }),
   store: S.optionalWith(S.Union(S.Boolean, S.Null), { exact: true, as: "Option" }),
   stream: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   temperature: S.optionalWith(S.Union(S.Number, S.Null), { exact: true, as: "Option" }),
@@ -3397,7 +3429,7 @@ export type ResponseFunctionCallTypeEncoded = S.Schema.Encoded<typeof ResponseFu
 export const ResponseFunctionTool = S.Struct({
   description: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
   name: S.String,
-  parameters: S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
+  parameters: S.optionalWith(JsonValue, { exact: true, as: "Option" }),
   strict: S.optionalWith(S.Union(S.Boolean, S.Null), { exact: true, as: "Option" }),
   type: S.suspend((): S.Schema<ResponseFunctionType, ResponseFunctionTypeEncoded> => ResponseFunctionType),
 })
@@ -3683,7 +3715,10 @@ export type ResponseSummaryPart = S.Schema.Type<typeof ResponseSummaryPart>
 export type ResponseSummaryPartEncoded = S.Schema.Encoded<typeof ResponseSummaryPart>
 
 export const ResponseText = S.Struct({
-  format: S.suspend((): S.Schema<ResponseTextFormat, ResponseTextFormatEncoded> => ResponseTextFormat),
+  format: S.optionalWith(
+    S.suspend((): S.Schema<ResponseTextFormat, ResponseTextFormatEncoded> => ResponseTextFormat),
+    { exact: true, as: "Option" },
+  ),
 })
 export type ResponseText = S.Schema.Type<typeof ResponseText>
 export type ResponseTextEncoded = S.Schema.Encoded<typeof ResponseText>

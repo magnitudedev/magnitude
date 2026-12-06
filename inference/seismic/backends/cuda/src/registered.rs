@@ -89,6 +89,7 @@ impl RegisteredBlock {
                 let _changing = context.changing_memory();
                 unsafe { driver.check((driver.host_register)(base, whole_usize, HOST_REGISTER), "host register") }.map_err(failed)?;
             }
+            context.record_registered_host_bytes(whole);
             // Owned from here: if the device-pointer query fails, `Registered::drop`
             // unregisters before dropping `block`, or leaks `block` on unregistration failure.
             let mut registered = Registered {
@@ -165,7 +166,11 @@ impl Drop for Registered {
     /// Unregistered before its block unmaps; on unregistration failure,
     /// `self.block` is intentionally leaked without panicking.
     fn drop(&mut self) {
+        let bytes = self.block.bytes() as u64;
         let unregistered = try_unregister(&self.context, self.block.base().as_ptr().cast());
+        if unregistered {
+            self.context.release_registered_host_bytes(bytes);
+        }
         unsafe {
             drop_block_if_unregistered(&mut self.block, unregistered);
         }

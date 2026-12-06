@@ -134,6 +134,8 @@ pub(crate) struct DenseExpandTuning {
     /// Every layer prepared with this specialization.
     pub scopes: Vec<WeightScope>,
     pub epsilon: f32,
+    /// When true, inputs are already normalized (`PT = 1, NM = 0`).
+    pub pre_normed: bool,
 }
 
 pub(crate) struct DenseExpandCase {
@@ -190,7 +192,9 @@ impl EntryTuning for DenseExpandTuning {
         if projection_shape(inputs, &self.scopes, self.up_kind)? != (features, hidden) {
             return Err("dense gate and up shapes differ".into());
         }
-        let (parts, norm_extent) = if self.gate_kind == WeightKind::DenseGate {
+        let (parts, norm_extent) = if self.pre_normed {
+            (1, 0)
+        } else if self.gate_kind == WeightKind::DenseGate {
             inputs.input_form(&self.scopes, hidden)?
         } else {
             (1, hidden)
@@ -225,7 +229,9 @@ impl EntryTuning for DenseExpandTuning {
         inputs: &mut TuningInputs<'_, '_>,
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, seismic::BuildError> {
-        let (parts, norm_extent) = if self.gate_kind == WeightKind::DenseGate {
+        let (parts, norm_extent) = if self.pre_normed {
+            (1, 0)
+        } else if self.gate_kind == WeightKind::DenseGate {
             inputs.input_form(&self.scopes, self.hidden)?
         } else {
             (1, self.hidden)

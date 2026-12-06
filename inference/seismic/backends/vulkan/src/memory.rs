@@ -423,6 +423,8 @@ pub(crate) struct Memory {
     host_tier_heap: Option<u32>,
     block_cap: u64,
     max_allocation: u64,
+    /// Whether `VK_EXT_memory_priority` is enabled on the logical device.
+    memory_priority: bool,
     /// Where heap budgets are read.
     instance: Arc<Instance>,
     physical: vk::PhysicalDevice,
@@ -510,6 +512,10 @@ struct DriverMemory {
     /// The usage beyond the blocks at the last reading that showed every
     /// block: what a deferred reading takes as it ([`settle`]).
     beyond: AtomicU64,
+    /// Peak reconciled driver overhead (`settled.driver`) observed when
+    /// `usage >= held`, so silent TTM eviction (`usage < held`) never zeroes
+    /// the driver submission reserve.
+    peak_driver: AtomicU64,
 }
 
 /// One reading of the device heaps, settled ([`settle`]).
@@ -674,6 +680,7 @@ impl Memory {
             host_tier_heap,
             block_cap,
             max_allocation: info.limits.max_allocation_bytes,
+            memory_priority: info.memory_priority,
             instance,
             physical,
             device_blocks: AtomicU64::new(0),
@@ -689,6 +696,7 @@ impl Memory {
             driver: DriverMemory {
                 baseline,
                 beyond: AtomicU64::new(baseline),
+                peak_driver: AtomicU64::new(0),
             },
         };
         tracing::info!(
@@ -758,21 +766,93 @@ impl Memory {
     /// anywhere but inside a transition.
     pub(crate) fn reconcile(&self, driver: &Arc<dyn Entry>, driver_charge: &Mutex<Option<Charge>>) -> u64 {
         assert_eq!(OPEN.with(std::cell::Cell::get), 0, "a reconciliation inside a block transition");
-        let (budgets, settled) = self.unheld();
+        let snap = self.unheld_snapshot();
         let mut charge = driver_charge.lock().expect("driver charge lock poisoned");
-        if charge.as_ref().map_or(0, Charge::bytes) != settled.driver {
+        if charge.as_ref().map_or(0, Charge::bytes) != snap.settled.driver {
             // Memory the driver took that no call of ours made: a change of
             // its own, with no effect of ours beside it, ended before the
             // sample is stamped.
             let change = driver.change();
-            *charge = (settled.driver > 0).then(|| Charge::took(&change, driver, settled.driver, Wiring::Pageable));
+            *charge = (snap.settled.driver > 0).then(|| Charge::took(&change, driver, snap.settled.driver, Wiring::Pageable));
         }
-        self.device_heaps
+        let room = self
+            .device_heaps
             .iter()
-            .map(|&heap| budgets[heap as usize])
-            .map(|heap| heap.budget.saturating_sub(heap.usage))
-            .sum::<u64>()
-            .saturating_sub(settled.unshown)
+            .map(|&heap| {
+                let idx = heap as usize;
+                device_local_heap_room(
+                    self.layout.heaps[idx].bytes,
+                    snap.budgets[idx].budget,
+                    snap.budgets[idx].usage,
+                    snap.heap_held[idx],
+                )
+            })
+            .sum::<u64>();
+        let usage = self.device_heaps.iter().map(|&heap| snap.budgets[heap as usize].usage).sum::<u64>();
+        // `device_local_heap_room` already floors `usage` at `tracked_usage`
+        // (`snap.device_held`), so only the non-block portion (`snap.settled.beyond`)
+        // of `snap.settled.unshown` remains to deduct when `usage < snap.device_held`.
+        // Reading `snap.heap_held` and `snap.device_held` from the same
+        // transition-quiet epoch as `snap.budgets`/`snap.settled` prevents a
+        // concurrent block release from double-subtracting freed bytes.
+        let unshown_beyond = unshown_beyond_bytes(snap.settled, snap.device_held, usage);
+        room.saturating_sub(unshown_beyond)
+            .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver))
+    }
+
+    /// Additional reconciled driver headroom (`peak_driver - live_driver`) kept
+    /// free on discrete `DEVICE_LOCAL` heaps so elastic caches do not expand
+    /// into transient driver-overhead dips and trigger silent TTM eviction.
+    /// Live driver usage is already accounted for in `max(heap_usage, tracked)`
+    /// (or `unshown_beyond`), and host staging/upload lives on the separate
+    /// non-device-local heap (`non_device_local_block_room`), so neither is
+    /// double-counted here.
+    fn device_local_additional_driver_reserve(&self, live_driver: u64) -> u64 {
+        if self.host_tier_heap.is_none() {
+            return 0;
+        }
+        self.driver
+            .peak_driver
+            .load(Ordering::SeqCst)
+            .saturating_sub(live_driver)
+    }
+
+    /// Admissible headroom on `candidate`'s heap for a new block of `pool`,
+    /// derived from one coherent transition-quiet [`ReconcileSnapshot`] so
+    /// physical hard admission never mixes `heap_budgets` with mismatched live
+    /// per-heap or aggregate counters. Mandatory submission staging
+    /// (`Charged::Staging`) may draw from the heap's submission reserve;
+    /// storage pools (`Charged::Kind`) respect the physical heap reserve on
+    /// both `passable` and `last` candidates.
+    fn candidate_block_room(
+        &self,
+        pool: &Pool,
+        candidate: &PoolType,
+        snap: &ReconcileSnapshot,
+    ) -> u64 {
+        let heap_index = candidate.heap as usize;
+        let heap = snap.budgets[heap_index];
+        if matches!(pool.charged, Charged::Staging) {
+            return heap.budget.saturating_sub(heap.usage);
+        }
+        self.non_device_local_block_room_in(candidate.heap, snap)
+            .unwrap_or_else(|| {
+                let device_usage = self
+                    .device_heaps
+                    .iter()
+                    .map(|&h| snap.budgets[h as usize].usage)
+                    .sum::<u64>();
+                let base_room = device_local_heap_room(
+                    self.layout.heaps[heap_index].bytes,
+                    heap.budget,
+                    heap.usage,
+                    snap.heap_held[heap_index],
+                );
+                let unshown_beyond = unshown_beyond_bytes(snap.settled, snap.device_held, device_usage);
+                base_room
+                    .saturating_sub(unshown_beyond)
+                    .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver))
+            })
     }
 
     /// The heaps' budgets, and the reading of the device heaps' usage
@@ -780,6 +860,13 @@ impl Memory {
     /// transition. A transition in flight, or one begun across the reading,
     /// parks it until transitions end and it reads again.
     pub(crate) fn unheld(&self) -> (Vec<crate::HeapBudget>, Settled) {
+        let snap = self.unheld_snapshot();
+        (snap.budgets, snap.settled)
+    }
+
+    /// Coherent transition-quiet snapshot of `heap_budgets`, `device_blocks`,
+    /// per-heap `heap_blocks`, and `Settled` from one `transitions_begun` epoch.
+    fn unheld_snapshot(&self) -> ReconcileSnapshot {
         loop {
             {
                 let mut quiet = self.quiet.lock().expect("transitions lock is never poisoned");
@@ -791,15 +878,26 @@ impl Memory {
             if begun != self.transitions_ended.load(Ordering::SeqCst) {
                 continue;
             }
-            let held = self.device_blocks.load(Ordering::SeqCst);
+            let device_held = self.device_blocks.load(Ordering::SeqCst);
+            let heap_held: Vec<u64> = self
+                .heap_blocks
+                .iter()
+                .map(|b| b.load(Ordering::SeqCst))
+                .collect();
             let budgets = crate::device::heap_budgets(&self.instance, self.physical);
             if self.transitions_begun.load(Ordering::SeqCst) == begun {
                 let usage = self.device_heaps.iter().map(|&heap| budgets[heap as usize].usage).sum::<u64>();
-                let settled = settle(usage, held, self.driver.baseline, self.driver.beyond.load(Ordering::SeqCst));
+                let settled = settle(usage, device_held, self.driver.baseline, self.driver.beyond.load(Ordering::SeqCst));
                 if settled.unshown == 0 {
                     self.driver.beyond.store(settled.beyond, Ordering::SeqCst);
+                    self.driver.peak_driver.fetch_max(settled.driver, Ordering::SeqCst);
                 }
-                return (budgets, settled);
+                return ReconcileSnapshot {
+                    budgets,
+                    settled,
+                    device_held,
+                    heap_held,
+                };
             }
         }
     }
@@ -909,10 +1007,12 @@ impl Memory {
         stores: &MemoryStores,
         entry: Option<&Arc<dyn Entry>>,
     ) -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
+        // Take the coherent transition-quiet snapshot BEFORE acquiring `change`
+        // so `unheld_snapshot()` never blocks while holding a ledger `Change`.
+        let snap = self.unheld_snapshot();
         // Each charge, the memory its block takes and the record of it are
         // one change.
         let change = stores.pool(pool, &pool.last).own().change();
-        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
         let dedicated = takes_own_block(bytes, self.block_cap);
         let shader_addressable = pool.charged.shader_addressable();
         // The hard minimum a new block of the allocation must hold.
@@ -947,8 +1047,9 @@ impl Memory {
                 }
             }
         };
+        let mandatory_submission = matches!(pool.charged, Charged::Staging);
         for candidate in &pool.passable {
-            let room = self.passable_heap_room(candidate.heap, &budgets);
+            let room = self.candidate_block_room(pool, candidate, &snap);
             if least > room {
                 continue;
             }
@@ -971,13 +1072,16 @@ impl Memory {
                 Err(error) => return Err(error),
             }
         }
-        let heap = budgets[pool.last.heap as usize];
-        let room = heap.budget.saturating_sub(heap.usage);
+        let room = self.candidate_block_room(pool, &pool.last, &snap);
+        if let Err(error) = admit_last_pool_candidate(least, room, mandatory_submission) {
+            self.log_terminal_refusal("pool_block", pool.last, least, &snap.budgets, &error);
+            return Err(error);
+        }
         let holding = match charge(&pool.last, room) {
             Ok(holding) => holding,
             Err(error) => {
                 if error.capacity_refusal().is_some() {
-                    self.log_terminal_refusal("pool_block", pool.last, least, &budgets, &error);
+                    self.log_terminal_refusal("pool_block", pool.last, least, &snap.budgets, &error);
                 }
                 return Err(error);
             }
@@ -1078,6 +1182,24 @@ impl Memory {
         }
         let reported = budgets[heap_index];
         let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+        self.non_device_local_room_at(heap_index, reported, tracked)
+    }
+
+    fn non_device_local_block_room_in(&self, heap: u32, snap: &ReconcileSnapshot) -> Option<u64> {
+        let heap_index = heap as usize;
+        if self.layout.heaps[heap_index].device_local {
+            return None;
+        }
+        self.non_device_local_room_at(heap_index, snap.budgets[heap_index], snap.heap_held[heap_index])
+            .map(|room| room.available)
+    }
+
+    fn non_device_local_room_at(
+        &self,
+        heap_index: usize,
+        reported: crate::HeapBudget,
+        tracked: u64,
+    ) -> Option<NonDeviceLocalRoom> {
         // Reserve only *unallocated future* submission headroom: double-buffered
         // H2D/D2H staging, one upload/argument slab, and bounded command-buffer
         // / descriptor-pool margin. Do NOT include reconciled `driver.beyond -
@@ -1390,6 +1512,86 @@ fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, command_bytes: u6
         .saturating_add(command_bytes)
 }
 
+/// Gate opening a new block on `pool.last`: non-staging storage pools enforce
+/// `least <= room` consistently with `pool.passable` (so a single-type pool
+/// never bypasses the physical heap reserve), while mandatory submission
+/// staging (`mandatory_submission == true`) may proceed to the driver.
+fn admit_last_pool_candidate(
+    least: u64,
+    room: u64,
+    mandatory_submission: bool,
+) -> Result<(), ExecutionError> {
+    if !mandatory_submission && least > room {
+        return Err(ExecutionError::AllocationCapacity {
+            required: least.into(),
+            available: room,
+        });
+    }
+    Ok(())
+}
+
+/// Non-block portion of `settled.unshown` remaining after flooring reported
+/// usage at tracked blocks (`device_held`): when `device_usage < device_held`
+/// (e.g. silent TTM eviction), `settled.unshown = (device_held - device_usage)
+/// + settled.beyond`, so subtracting `device_held - device_usage` leaves
+/// `settled.beyond` without double-counting the unshown block bytes.
+fn unshown_beyond_bytes(settled: Settled, device_held: u64, device_usage: u64) -> u64 {
+    settled
+        .unshown
+        .saturating_sub(device_held.saturating_sub(device_usage))
+}
+
+struct ReconcileSnapshot {
+    budgets: Vec<crate::HeapBudget>,
+    settled: Settled,
+    device_held: u64,
+    heap_held: Vec<u64>,
+}
+
+/// Admissible `DEVICE_LOCAL` headroom computed from a single coherent
+/// `VK_EXT_memory_budget` sample: derives live driver usage (`settle`),
+/// `unshown_beyond`, and heap room from the same `budgets` snapshot so neither
+/// a transient driver-memory dip nor `usage < held` (silent TTM eviction)
+/// inflates admissible room relative to `reconcile`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn coherent_device_local_block_room(
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    tracked_usage: u64,
+    device_usage: u64,
+    device_held: u64,
+    driver_baseline: u64,
+    driver_last_beyond: u64,
+    peak_driver: u64,
+) -> u64 {
+    let settled = settle(device_usage, device_held, driver_baseline, driver_last_beyond);
+    let unshown_beyond = unshown_beyond_bytes(settled, device_held, device_usage);
+    let additional_driver = peak_driver.saturating_sub(settled.driver);
+    device_local_heap_room(heap_size, heap_budget, heap_usage, tracked_usage)
+        .saturating_sub(unshown_beyond)
+        .saturating_sub(additional_driver)
+}
+
+/// Available bytes on a `DEVICE_LOCAL` heap: respects the live `heap_budget`
+/// (recovering immediately when a competing process exits) and floors usage at
+/// our tracked blocks so silent GTT eviction never reads back as free VRAM.
+fn device_local_heap_room(
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    tracked_usage: u64,
+) -> u64 {
+    let effective_budget = if heap_budget > 0 {
+        heap_budget.min(heap_size)
+    } else {
+        heap_size
+    };
+    let effective_usage = heap_usage.max(tracked_usage);
+    effective_budget.saturating_sub(effective_usage)
+}
+
 /// Available bytes for a new dedicated pool block on a non-device-local
 /// (GTT / Windows shared) heap, keeping `submit_reserve` free and guarding
 /// against lagging `VK_EXT_memory_budget` usage counters via `tracked_usage`.
@@ -1545,11 +1747,21 @@ fn create_block(
     let _transition = memory_owner.transition();
     let mut flags =
         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut priority_info = vk::MemoryPriorityAllocateInfoEXT::default();
     let mut allocate = vk::MemoryAllocateInfo::default()
         .allocation_size(allocated_bytes)
         .memory_type_index(pool.memory_type);
     if shader_addressable {
         allocate = allocate.push_next(&mut flags);
+    }
+    if memory_owner.memory_priority {
+        let priority = owner
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0.5, |entry| entry.residency_priority())
+            .clamp(0.0, 1.0);
+        priority_info = priority_info.priority(priority);
+        allocate = allocate.push_next(&mut priority_info);
     }
     let memory = match crate::device::memory_call(
         unsafe { device.allocate_memory(&allocate, None) },
@@ -1920,6 +2132,163 @@ mod tests {
         let blk = block(256);
         let sub = range(&blk, 64);
         sub.check_span(65, 0);
+    }
+
+    #[test]
+    fn device_local_heap_room_tracks_live_budget_recovery_and_tracked_usage_floor() {
+        const GIB: u64 = 1 << 30;
+        let heap_size = 13 * GIB;
+        // When a competing process exits and live `heap_budget` rises back to
+        // `heap_size`, room recovers immediately without a permanent opening
+        // budget freeze.
+        assert_eq!(
+            device_local_heap_room(heap_size, heap_size, 11 * GIB, 11 * GIB),
+            2 * GIB,
+        );
+        // When silent TTM eviction drops reported `heap_usage` below our
+        // tracked `DEVICE_LOCAL` blocks, `tracked_usage` floors usage so
+        // evicted blocks never read back as free VRAM.
+        assert_eq!(
+            device_local_heap_room(heap_size, heap_size, 5 * GIB, 12 * GIB),
+            GIB,
+        );
+        // A falling live `heap_budget` tightens room immediately.
+        assert_eq!(
+            device_local_heap_room(heap_size, 12 * GIB, 11 * GIB, 11 * GIB),
+            GIB,
+        );
+    }
+
+    #[test]
+    fn single_type_pool_last_candidate_enforces_admissible_room_over_raw_headroom() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let heap_size = 13 * GIB;
+        let tracked = 12 * GIB + 800 * MIB;
+        let evicted_usage = 5 * GIB;
+        let least = 256 * MIB;
+        // Raw `heap_budget - evicted_usage` looks like 8 GiB (>= 256 MiB least),
+        // because silent TTM eviction dropped reported `heap_usage`.
+        let raw_room = heap_size.saturating_sub(evicted_usage);
+        assert!(raw_room >= least);
+        // Admissible room floors usage at `tracked`, leaving only 224 MiB (< least).
+        let admissible_room =
+            device_local_heap_room(heap_size, heap_size, evicted_usage, tracked);
+        assert_eq!(admissible_room, 224 * MIB);
+        assert!(admissible_room < least);
+        // A one-type storage pool (`passable` empty, hits `pool.last` directly)
+        // must refuse rather than bypass the tracked-usage floor.
+        let err = admit_last_pool_candidate(least, admissible_room, false)
+            .expect_err("non-staging single-type pool must refuse when admissible room < least");
+        assert!(matches!(
+            err,
+            ExecutionError::AllocationCapacity { available, .. } if available == admissible_room
+        ));
+        // Mandatory submission staging is permitted to draw from the reserve.
+        assert!(admit_last_pool_candidate(least, admissible_room, true).is_ok());
+    }
+
+    #[test]
+    fn peak_to_dip_coherent_sample_holds_driver_reserve_on_final_candidate() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let heap_size = 13 * GIB;
+        let held = 12 * GIB + 750 * MIB;
+        let baseline = 0;
+        let peak_driver = 100 * MIB;
+        // Cached `driver.beyond` is still at the 100 MiB peak from the last
+        // reconciliation, while the live `budgets` sample dipped to 20 MiB
+        // driver usage (`usage = held + 20 MiB`), making raw free rise by
+        // +80 MiB.
+        let cached_beyond = peak_driver;
+        let dipped_usage = held + 20 * MIB;
+        let least = 200 * MIB;
+        // Without coherent live-driver settlement, `device_local_heap_room`
+        // alone sees +80 MiB of transient dip (254 MiB >= 200 MiB least).
+        let unreserved_dip_room =
+            device_local_heap_room(heap_size, heap_size, dipped_usage, held);
+        assert!(unreserved_dip_room >= least);
+        // Deriving `live_driver` (20 MiB) from the same `budgets` sample
+        // deducts `peak_driver - live_driver` (80 MiB), holding admissible
+        // room at the true 174 MiB (< 200 MiB least) so `pool.last` refuses.
+        let coherent_room = coherent_device_local_block_room(
+            heap_size,
+            heap_size,
+            dipped_usage,
+            held,
+            dipped_usage,
+            held,
+            baseline,
+            cached_beyond,
+            peak_driver,
+        );
+        assert_eq!(coherent_room, unreserved_dip_room - 80 * MIB);
+        assert!(coherent_room < least);
+        let err = admit_last_pool_candidate(least, coherent_room, false)
+            .expect_err("peak-to-dip transient free bytes must not admit final storage candidate");
+        assert!(matches!(
+            err,
+            ExecutionError::AllocationCapacity { available, .. } if available == coherent_room
+        ));
+    }
+
+    #[test]
+    fn usage_below_held_deducts_unshown_beyond_on_final_candidate() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let heap_size = 13 * GIB;
+        let held = 12 * GIB + 750 * MIB;
+        let baseline = 0;
+        let prior_beyond = 100 * MIB;
+        let peak_driver = 100 * MIB;
+        // `usage = held - 1 MiB`: `settle` carries `last_beyond = 100 MiB`
+        // (`settled.driver == peak_driver`, so `additional_driver == 0`), and
+        // `device_local_heap_room` alone floors usage to `held` (274 MiB),
+        // omitting `unshown_beyond = 100 MiB`.
+        let usage = held - MIB;
+        let least = 200 * MIB;
+        let floor_only_room =
+            device_local_heap_room(heap_size, heap_size, usage, held);
+        assert!(floor_only_room >= least);
+        // Sharing `unshown_beyond_bytes` with `reconcile` deducts the carried
+        // 100 MiB `beyond`, leaving 174 MiB (< 200 MiB least) so `pool.last`
+        // refuses consistently with `reconcile`.
+        let coherent_room = coherent_device_local_block_room(
+            heap_size,
+            heap_size,
+            usage,
+            held,
+            usage,
+            held,
+            baseline,
+            prior_beyond,
+            peak_driver,
+        );
+        assert_eq!(coherent_room, floor_only_room - prior_beyond);
+        assert!(coherent_room < least);
+        let err = admit_last_pool_candidate(least, coherent_room, false)
+            .expect_err("usage < held must deduct carried unshown_beyond before admitting pool.last");
+        assert!(matches!(
+            err,
+            ExecutionError::AllocationCapacity { available, .. } if available == coherent_room
+        ));
+    }
+
+    #[test]
+    fn coherent_snapshot_prevents_double_subtract_when_blocks_free_after_epoch() {
+        // Epoch snapshot had `usage = 6`, `held = 10`, `beyond = 0`:
+        // `settled.unshown = 4` (entirely unshown blocks, `settled.beyond = 0`).
+        // With coherent `device_held = 10` from the same epoch, `unshown_beyond`
+        // is `0` (already floored by `heap_held = 10`), whereas re-reading a
+        // post-release `device_held = 6` would falsely treat all 4 as unshown
+        // beyond and double-subtract them.
+        let settled = settle(6, 10, 0, 0);
+        assert_eq!(settled.unshown, 4);
+        assert_eq!(unshown_beyond_bytes(settled, 10, 6), 0);
+        assert_eq!(
+            coherent_device_local_block_room(16, 16, 6, 10, 6, 10, 0, 0, 0),
+            6,
+        );
     }
 
     #[test]

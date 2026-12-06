@@ -80,26 +80,42 @@ __device__ __forceinline__ Ranked<K> rank_row(Logit logit, unsigned lane, Keys k
         if (i < held)
             keys(lane + 32 * i, probability[i]);
 
+    float best = -__int_as_float(0x7f800000);
+    int best_expert = -1;
+    unsigned best_i = 0;
+#pragma unroll
+    for (unsigned i = 0; i < per_lane; ++i) {
+        if (precedes(probability[i], static_cast<int>(lane + 32 * i), best, best_expert)) {
+            best = probability[i];
+            best_expert = static_cast<int>(lane + 32 * i);
+            best_i = i;
+        }
+    }
+
     Ranked<K> result;
 #pragma unroll
     for (unsigned rank = 0; rank < K; ++rank) {
-        float best = -__int_as_float(0x7f800000);
-        int best_expert = -1;
-#pragma unroll
-        for (unsigned i = 0; i < per_lane; ++i) {
-            if (precedes(probability[i], static_cast<int>(lane + 32 * i), best, best_expert)) {
-                best = probability[i];
-                best_expert = static_cast<int>(lane + 32 * i);
-            }
-        }
         float winner_probability;
         const int winner = reduce::argmax<reduce::HigherIndex>(best, best_expert, winner_probability);
-#pragma unroll
-        for (unsigned i = 0; i < per_lane; ++i)
-            if (winner == static_cast<int>(lane + 32 * i))
-                probability[i] = out();
         result.chosen[rank] = winner_probability;
         result.winners[rank] = winner;
+        if (rank + 1u < K && winner == best_expert) {
+#pragma unroll
+            for (unsigned i = 0; i < per_lane; ++i)
+                if (i == best_i)
+                    probability[i] = out();
+            best = -__int_as_float(0x7f800000);
+            best_expert = -1;
+            best_i = 0;
+#pragma unroll
+            for (unsigned i = 0; i < per_lane; ++i) {
+                if (precedes(probability[i], static_cast<int>(lane + 32 * i), best, best_expert)) {
+                    best = probability[i];
+                    best_expert = static_cast<int>(lane + 32 * i);
+                    best_i = i;
+                }
+            }
+        }
     }
     return result;
 }

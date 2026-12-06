@@ -2342,7 +2342,8 @@ struct prefill_direct {
         device const Operand *keys, device const Operand *values, device float *partials, device float *statistics,
         ulong M, ulong R, float scale, bool softplus, threadgroup const prefill_interval *intervals,
         threadgroup const prefill_run *runs, uint kv_head, uint partition, device const Operand *query_rows,
-        uint head, ulong first_token, device const float *sinks) {
+        uint head, ulong first_token, uint tiles_lo, uint tiles_hi, prefill_selection selection, uint tile,
+        device const float *sinks) {
         constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
         constexpr uint KV = SEISMIC_DIM_KV;
         score_op score;
@@ -2421,9 +2422,50 @@ struct prefill_direct {
                 product.run(p, v, output);
             };
 
+            // A WorkList (B > 0) walks its query tile's listed key tiles, every
+            // key masked per row against both its span bounds and the selection
+            // bitmap, clamped to the current decoded-history round's interval.
+            for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
+                const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
+                const ulong span = ulong(entry.x);
+                const int tile_first = entry.y;
+                const prefill_interval interval = intervals[span];
+                const int lo = metal::max(tile_first, interval.lo);
+                const int hi = metal::min(tile_first + int(TILE), interval.hi);
+                if (lo >= hi)
+                    continue;
+                const bool historical = span < R;
+                const prefill_rows rows{visible, fresh, R, span, historical, 0, 0, selection};
+                const auto rows_at = [&](int at) {
+                    return historical ? history.direct(at, kv_head)
+                        : direct_rows<Operand>{keys + kv_head * W, values + kv_head * W, 0, int(M) + int(KEYS)};
+                };
+                for (int first = lo; first < hi;) {
+                    const direct_rows<Operand> operands = rows_at(first);
+                    const int start = operands.start(first, KEYS);
+                    const int next = metal::min(metal::min(first + int(KEYS), operands.limit()), hi);
+                    k_tensor k(const_cast<device Operand *>(operands.keys + operands.offset(start)), k_extents(),
+                        metal::array<int32_t, 2>{1, int32_t(KV * W)});
+                    score.run(q, k, scores);
+                    float x[ELEMENTS];
+                    ATTENTION_UNROLL
+                    for (uint16_t i = 0; i < ELEMENTS; ++i) {
+                        const auto at = scores.get_multidimensional_index(i);
+                        const uint token = uint(first_token) + uint(at[1]);
+                        const int2 bounds = token < rows_total ? rows.at(token) : int2(0);
+                        const int rlo = metal::max(first, bounds.x);
+                        const int rhi = metal::min(next, bounds.y);
+                        const int t = start + int(at[0]);
+                        x[i] = t >= rlo && t < rhi && rows.reads(token, t) ? scores[i] * scale : -INFINITY;
+                    }
+                    absorb(x, operands.values + operands.offset(start));
+                    first = next;
+                }
+            }
+
             // The threadgroup's runs (`schedule`), so the loop over a run's
             // steps keeps nothing of the span walk in registers.
-            const uint count = uint(runs[0].first);
+            const uint count = selection.words == 0 ? uint(runs[0].first) : 0u;
             for (uint entry = 1; entry <= count; ++entry) {
                 const prefill_run run = runs[entry];
                 const bool historical = run.span < uint(R);
@@ -2562,23 +2604,26 @@ inline void prefill_windows(History history, device const Scalar *query, device 
         for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
             const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
             const ulong index = ulong(entry.x);
-            const int first = entry.y;
             const prefill_interval interval = intervals[index];
+            const int first = metal::max(entry.y, interval.lo);
+            const int hi = metal::min(entry.y + int(KEYS), interval.hi);
+            if (first >= hi)
+                continue;
             const bool historical = index < R;
             const prefill_rows rows{visible, fresh, R, index, historical, 0, 0, selection};
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                history.template stage_key<THREADS>(staged, first, hi, kv_head, thread_index);
             else
-                prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, keys, first, hi, kv_head, thread_index);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::scores(query_rows, staged, Form::PITCH, first, false, rows, first_token, M, scale, state);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                history.template stage_value<THREADS>(staged, first, hi, kv_head, thread_index);
             else
-                prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, values, first, hi, kv_head, thread_index);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::accumulate(staged, Form::PITCH, window_first, state);
@@ -2698,7 +2743,7 @@ inline void prefill_owned_direct(PREFILL_OWNED_PARAMETERS) {
     Form::windows(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M, R, scale,
         softplus, intervals, reinterpret_cast<threadgroup const prefill_run *>(intervals + R + 1), kv_head,
         partition, queries + (own.first_token * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP + own.head) * ATTENTION_W, own.head,
-        own.first_token, sinks);
+        own.first_token, tiles_lo, tiles_hi, selection, tile, sinks);
 }
 #endif
 
@@ -3576,10 +3621,15 @@ inline void prefill_attend(History history, device const Scalar *query, device c
     } else {
 #if SEISMIC_HAS_TENSOR_OPS
         if constexpr (PREFILL_DIRECT != 0) {
-            if (thread_index == 0)
-                prefill_direct<QT, History>::schedule(history, intervals,
-                    reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1), M, R, kv_head, stored, tiles_lo,
-                    tiles_hi);
+            if (thread_index == 0) {
+                if (selection.words == 0) {
+                    prefill_direct<QT, History>::schedule(history, intervals,
+                        reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1), M, R, kv_head, stored, tiles_lo,
+                        tiles_hi);
+                } else {
+                    reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1)[0] = prefill_run{0, int(stored), 0u, 0u};
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             prefill_owned_direct<QT, History>(PREFILL_OWNED_ARGUMENTS);
         } else if constexpr (prefill_tensors_fit(QT)) {
@@ -4706,8 +4756,9 @@ inline void decode_matrix(History history, device const Scalar *query, device co
 constexpr uint shared_columns() {
     return ATTENTION_W > 128 ? ATTENTION_W / 128 : 1;
 }
+template <uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
 constexpr uint shared_simdgroups() {
-    return (ATTENTION_QUERY_GROUP + 7) / 8 * shared_columns();
+    return (GROUP_HEADS + 7) / 8 * shared_columns();
 }
 
 // Where a single-partition shared-tile row publishes its finished output
@@ -4725,7 +4776,8 @@ struct shared_result {
 // `shared_result`.
 struct no_shared_result {};
 
-template <uint KEYS, uint PICKS, uint SPAN, bool DIRECT = false, bool ROTATED = false>
+template <uint KEYS, uint PICKS, uint SPAN, bool DIRECT = false, bool ROTATED = false,
+    uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
 inline void decode_shared(dense_history history, device const Scalar *query, device const Scalar *key,
     device const Scalar *value, device const float *query_norm, device const float *key_norm,
     device const float *value_norm, device const int *rotary_components, device const float *rotary_frequencies,
@@ -4733,19 +4785,20 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
     device const int *fresh, device float *partials, device float *statistics, threadgroup uchar *shared,
     ulong R, float epsilon, float scale, uint kv_head, uint partition, uint eff_parts, ulong row,
     uint thread_index, uint simd, uint lane, decode_picks picks, rounding::Rounding key_rounding,
-    typename metal::conditional<DIRECT, shared_result, no_shared_result>::type direct = {}) {
+    typename metal::conditional<DIRECT, shared_result, no_shared_result>::type direct = {},
+    uint head_base = 0u) {
     typedef dense_history::KeyOperand KeyOperand;
     constexpr uint W = ATTENTION_W;
     constexpr uint E = ATTENTION_E;
     constexpr uint KV = SEISMIC_DIM_KV;
     constexpr uint G = ATTENTION_QUERY_GROUP;
-    constexpr uint RB = (G + 7) / 8;
+    constexpr uint RB = (GROUP_HEADS + 7) / 8;
     constexpr uint ROWS = RB * 8;
     constexpr uint COLS = shared_columns();
     constexpr uint WC = W / COLS;
     constexpr uint DB = WC / 8;
     constexpr uint KB = KEYS / 8;
-    constexpr uint SIMDGROUPS = shared_simdgroups();
+    constexpr uint SIMDGROUPS = shared_simdgroups<GROUP_HEADS>();
     constexpr uint THREADS = SIMDGROUPS * 32;
     constexpr uint PITCH = W + 8;
     // A tile row's 16-byte pieces, and each thread's share of a tile's.
@@ -4766,6 +4819,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
     const uint block = simd / COLS;
     const uint slice = simd % COLS;
     const uint col0 = slice * WC;
+    const uint head_limit = metal::min(head_base + GROUP_HEADS, G);
 
     // The row's key sequence: its visible keys, then its picks.
     const uint total = form_total(visible, fresh, row, R, lane);
@@ -4794,9 +4848,9 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         threadgroup KeyOperand *staged = keys;
         for (uint chunk = 0; chunk < ROWS; chunk += CHUNK) {
             for (uint g = simd; g < CHUNK && chunk + g < ROWS; g += SIMDGROUPS) {
-                const uint head = chunk + g;
+                const uint head = head_base + chunk + g;
                 float x[E];
-                if (head < G) {
+                if (head < head_limit) {
                     head_rotary<ATTENTION_QUERY_NORM>(
                         query + (row * KV * G + kv_head * G + head) * ATTENTION_QUERY_STRIDE, query_norm, table,
                         epsilon, lane, x);
@@ -5007,7 +5061,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         current = following;
     }
 
-    const uint head = block * 8 + fm;
+    const uint head = head_base + block * 8 + fm;
     if constexpr (DIRECT) {
         // The row's one partition is its whole key sequence: each row block
         // in turn stores its finished rows (divided by `divisor`, with the
@@ -5016,7 +5070,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         // gated, as `decode_output` publishes a merged row.
         threadgroup float *finished = reinterpret_cast<threadgroup float *>(shared);
         for (uint b = 0; b < RB; ++b) {
-            if (block == b && head < G) {
+            if (block == b && head < head_limit) {
                 const float d = divisor(direct.sinks, kv_head * G + head, maximum, denominator);
                 ATTENTION_UNROLL
                 for (uint o = 0; o < DB; ++o) {
@@ -5027,9 +5081,9 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint e = thread_index; e < 8 * W; e += THREADS) {
-                const uint h = b * 8 + e / W;
+                const uint h = head_base + b * 8 + e / W;
                 const uint column = e % W;
-                if (h >= G)
+                if (h >= head_limit)
                     continue;
                 float attended = finished[e];
                 if (ROTATED && head_layout::rotated(column))
@@ -5044,9 +5098,9 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         }
         return;
     }
-    // The block's rows below G publish their partition result: each lane its
+    // The block's rows below head_limit publish their partition result: each lane its
     // two columns of each fragment, the first slice the statistics.
-    if (head < G) {
+    if (head < head_limit) {
         const ulong slot = (row * KV + kv_head) * G * eff_parts + head * eff_parts + partition;
         ATTENTION_UNROLL
         for (uint d = 0; d < DB; ++d) {

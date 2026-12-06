@@ -18,6 +18,7 @@ use common::{
     bound::Float,
     recurrent_bound::{
         Bounds, Native, RowTrace, Shape, SlotTrace, StateRow, Trace, CUDA_CHUNK_PIECE, METAL_CHUNK_PIECE,
+        VULKAN_CHUNK_PIECE,
         SEQUENTIAL_ROWS,
     },
 };
@@ -1131,11 +1132,16 @@ impl Case {
 
     /// The specialization with `ROWS` state rows per threadgroup (Metal) or
     /// work item (CPU, whose implementations have no static dimensions).
-    fn specialization(&self, device: &Device, rows: u64) -> NativeSpecialization {
-        if is_cpu(device) {
-            return NativeSpecialization::new().with_param("ROWS", rows);
-        }
+    fn specialization(&self, device: &Device, rows: u64, chunk: bool) -> NativeSpecialization {
         let g = self.geometry;
+        if is_cpu(device) {
+            let spec = NativeSpecialization::new().with_param("ROWS", rows);
+            return if chunk && !self.per_channel() {
+                spec.with_static("NV", g.value_heads as u64)
+            } else {
+                spec
+            };
+        }
         NativeSpecialization::new()
             .with_static("NK", g.key_heads as u64)
             .with_static("NV", g.value_heads as u64)
@@ -1157,7 +1163,7 @@ impl Case {
                 RN: Element::f32(),
                 A: activation,
             }),
-            &self.specialization(device, rows),
+            &self.specialization(device, rows, false),
         )
         .unwrap()
     }
@@ -1182,7 +1188,7 @@ impl Case {
             None => 32.min(self.geometry.width as u64),
             Some(mapping) => mapping,
         };
-        let gated = t.run(device, self, activation, chunk.is_some(), &self.specialization(device, rows));
+        let gated = t.run(device, self, activation, chunk.is_some(), &self.specialization(device, rows, chunk.is_some()));
         Outcome {
             gated: read(&gated),
             window: read(&t.window),
@@ -1350,6 +1356,7 @@ fn model(case: &Case, native: Native) -> Modelled {
     let (piece, f16, chunks_after) = match native {
         Native::Chunk(BackendName::Metal) => (METAL_CHUNK_PIECE, true, false),
         Native::Chunk(BackendName::Cuda) => (CUDA_CHUNK_PIECE, true, false),
+        Native::ChunkWy(BackendName::Vulkan) => (VULKAN_CHUNK_PIECE, true, false),
         _ => (0, false, false),
     };
     let single = |x: f32| if f16 { Float::F16.round(x as f64) as f32 } else { x };
@@ -1558,6 +1565,7 @@ fn bounds_hold_for_a_cpu_model_of_each_form() {
             Native::Step(BackendName::Cpu),
             Native::Chunk(BackendName::Metal),
             Native::Chunk(BackendName::Cuda),
+            Native::ChunkWy(BackendName::Vulkan),
         ] {
             let modelled = model(case, native);
             let bounds = case.bounds(native);
@@ -2173,17 +2181,18 @@ fn chunk_short_slots_get_the_step_bits_on(device: &Device) {
         width: 128,
         decay_width: 1,
         convolution: 4,
-        banks: 11,
+        banks: 13,
         tape: 0,
     };
     let slots = vec![
         slot(4, 1, 1, 6),
         slot(SEQUENTIAL_ROWS, SEQUENTIAL_ROWS / 2, 2, 7),
-        slot(40, 40, 3, 8),
-        slot(1, 1, 4, 9),
-        slot(SEQUENTIAL_ROWS, 0, 5, 10),
+        slot(SEQUENTIAL_ROWS, SEQUENTIAL_ROWS, 3, 8),
+        slot(40, 40, 4, 9),
+        slot(1, 1, 5, 10),
+        slot(SEQUENTIAL_ROWS, 0, 11, 12),
     ];
-    let case = Case::new(geometry, 70, slots, false, 31).with_bf16_activations();
+    let case = Case::new(geometry, 86, slots, false, 31).with_bf16_activations();
     let step = case.native(device, Element::bf16(), None);
     let host = case.host();
     let row_elements = geometry.value_heads * geometry.width;
@@ -3227,7 +3236,7 @@ fn padded_empty_slots_match_unpadded_for_gated_and_kimi_delta() {
                     None => 32.min(case.geometry.width as u64),
                     Some(mapping) => mapping,
                 };
-                let gated = t.run(&device, case, Element::f32(), chunk.is_some(), &case.specialization(&device, rows));
+                let gated = t.run(&device, case, Element::f32(), chunk.is_some(), &case.specialization(&device, rows, chunk.is_some()));
                 let actual = Outcome {
                     gated: read(&gated),
                     window: read(&t.window),
@@ -3321,6 +3330,365 @@ fn chunk_taped_verify_m10_parity() {
                     None => reference = Some(chunked),
                 }
             }
+        }
+    }
+}
+
+/// Chunkwise WY boundary parity around `SEQUENTIAL_ROWS` (16) and the 32-token
+/// WY chunk boundary:
+/// - A 16-row slot (`publish == lo + 16`) must take the sequential path and
+///   match `gated_delta_step` bit-for-bit on both state and gated outputs.
+/// - Slots crossing into and across 32-token WY chunks (`17`, `32`, `33`, `64`
+///   published rows, including post-publish tape rows) must agree with both
+///   the host model and `gated_delta_step` within contract tolerance.
+#[test]
+fn chunk_wy_boundary_parity_around_16_and_32_rows() {
+    let geometry = Geometry {
+        key_heads: 4,
+        value_heads: 8,
+        width: 64,
+        decay_width: 1,
+        convolution: 4,
+        banks: 12,
+        tape: 4,
+    };
+    let slots = vec![
+        slot(16, 16, 1, 7),
+        slot(17, 17, 2, 8),
+        slot(32, 32, 3, 9),
+        slot(35, 33, 4, 10),
+        slot(66, 64, 5, 11),
+    ];
+    let total_rows: usize = slots.iter().map(|s| s.rows).sum();
+    let case = Case::new(geometry, total_rows, slots, false, 97).with_bf16_activations();
+    let host = case.host();
+    let row_elements = geometry.value_heads * geometry.width;
+
+    for device in devices() {
+        let backend = device.backend().as_str();
+        let step = case.native(&device, Element::bf16(), None);
+        for chunk_rows in CHUNK_ROWS {
+            let chunked = case.native(&device, Element::bf16(), Some(chunk_rows));
+            check(
+                &format!("{backend} wy-boundary: chunk ROWS {chunk_rows} vs host"),
+                &case,
+                &chunked,
+                &host,
+                against_host(chunk_of(&device)),
+            );
+            check(
+                &format!("{backend} wy-boundary: chunk ROWS {chunk_rows} vs step"),
+                &case,
+                &chunked,
+                &step,
+                between(chunk_of(&device), step_of(&device)),
+            );
+            // On CPU, slot 0 has exactly 16 published rows (`publish == lo + 16`)
+            // and must stay on the sequential step path, matching
+            // `gated_delta_step` bit-for-bit on both state and output. GPU
+            // backends may legally choose WY at 16 rows and are verified by the
+            // policy parity checks above.
+            if backend == "cpu" {
+                let s0 = &case.slots[0];
+                let bank0 = s0.following * geometry.delta_bank()
+                    ..(s0.following + 1) * geometry.delta_bank();
+                assert!(
+                    step.delta[bank0.clone()]
+                        .iter()
+                        .zip(&chunked.delta[bank0])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "cpu wy-boundary ROWS {chunk_rows}: 16-row slot (publish == lo + 16) state diverged from step"
+                );
+                let range0 = 0..s0.rows * row_elements;
+                assert!(
+                    step.gated[range0.clone()]
+                        .iter()
+                        .zip(&chunked.gated[range0])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "cpu wy-boundary ROWS {chunk_rows}: 16-row slot gated output diverged from step"
+                );
+            }
+        }
+    }
+
+    // Witness taped replay (`taped > 0`) + ragged state-row tail
+    // (`W = 40` with `ROWS = 32` -> 32-row block + ragged 8-row tail, `8 % 16 != 0`)
+    // + continuation through the zero-alloc in-place transposed WY path (`publish > lo + 16`).
+    let ragged_geo = Geometry {
+        key_heads: 2,
+        value_heads: 4,
+        width: 40,
+        decay_width: 1,
+        convolution: 4,
+        banks: 8,
+        tape: 4,
+    };
+    let seed_case = Case::new(ragged_geo, 20, vec![slot(20, 17, 1, 2)], false, 131);
+    let seed_host = seed_case.host();
+    let cont_slots = vec![SlotCase {
+        rows: 35,
+        stop: 33,
+        previous: 2,
+        taped: 3,
+        following: 3,
+    }];
+    let cont_case = seed_case.continued(&seed_host, 35, cont_slots, 137);
+    let cont_host = cont_case.host();
+    for device in devices() {
+        if device.backend() != BackendName::Cpu {
+            continue;
+        }
+        let step = cont_case.native(&device, Element::f32(), None);
+        let chunked = cont_case.native(&device, Element::f32(), Some(32));
+        check(
+            "cpu taped+ragged W=24 WY continuation vs host",
+            &cont_case,
+            &chunked,
+            &cont_host,
+            against_host(chunk_of(&device)),
+        );
+        check(
+            "cpu taped+ragged W=24 WY continuation vs step",
+            &cont_case,
+            &chunked,
+            &step,
+            between(chunk_of(&device), step_of(&device)),
+        );
+    }
+
+    // Witness CPU Kimi Delta Attention (`decay_width == W`) at ragged `W = 40`
+    // with `ROWS = 64` chunk continuation so `chunk_scan` never over-requests
+    // padded WY scratch from Kimi's unpadded `min(ROWS, W) * W * 4` allocation.
+    let kimi_ragged = Geometry {
+        key_heads: 2,
+        value_heads: 4,
+        width: 40,
+        decay_width: 40,
+        convolution: 4,
+        banks: 8,
+        tape: 4,
+    };
+    let kimi_seed = Case::new(kimi_ragged, 20, vec![slot(20, 17, 1, 2)], false, 149)
+        .with_bounded_decay();
+    let kimi_seed_host = kimi_seed.host();
+    let kimi_cont_slots = vec![SlotCase {
+        rows: 22,
+        stop: 20,
+        previous: 2,
+        taped: 3,
+        following: 3,
+    }];
+    let kimi_cont = kimi_seed
+        .continued(&kimi_seed_host, 22, kimi_cont_slots, 151)
+        .with_bounded_decay();
+    let kimi_cont_host = kimi_cont.host();
+    for device in devices() {
+        if device.backend() != BackendName::Cpu {
+            continue;
+        }
+        let chunked = kimi_cont.native(&device, Element::f32(), Some(64));
+        check(
+            "cpu kimi ragged W=40 ROWS=64 continuation vs host",
+            &kimi_cont,
+            &chunked,
+            &kimi_cont_host,
+            against_host(chunk_of(&device)),
+        );
+    }
+
+    // Witness CPU Kimi Delta Attention at `W = 1` (`decays == W == 1`) so
+    // `chunk_scan` drives padded scratch from `PADDED_STATE`, never `decays == 1`.
+    let kimi_w1 = Geometry {
+        key_heads: 2,
+        value_heads: 4,
+        width: 1,
+        decay_width: 1,
+        convolution: 4,
+        banks: 8,
+        tape: 4,
+    };
+    let kimi_w1_case = Case::new(kimi_w1, 18, vec![slot(18, 18, 1, 2)], false, 157)
+        .with_bounded_decay();
+    let kimi_w1_host = kimi_w1_case.host();
+    for device in devices() {
+        if device.backend() != BackendName::Cpu {
+            continue;
+        }
+        let chunked = kimi_w1_case.native(&device, Element::f32(), Some(32));
+        check(
+            "cpu kimi W=1 chunk vs host",
+            &kimi_w1_case,
+            &chunked,
+            &kimi_w1_host,
+            against_host(chunk_of(&device)),
+        );
+    }
+
+    // Witness causal NaN/Inf isolation in WY Steps 5 & 7: poisoning future rows
+    // (rows 20 and 21 of a 24-row chunk) with NaN / +Inf must leave prefix rows
+    // 0..20 bit-for-bit identical to the clean run.
+    let clean_case = Case::new(SMALL, 24, vec![slot(24, 24, 1, 2)], false, 163);
+    let mut poisoned_case = Case::new(SMALL, 24, vec![slot(24, 24, 1, 2)], false, 163);
+    let pw = SMALL.projection_width();
+    poisoned_case.projection[20 * pw..21 * pw].fill(f32::NAN);
+    poisoned_case.projection[21 * pw..22 * pw].fill(f32::INFINITY);
+    let prefix_elems = 20 * SMALL.value_heads * SMALL.width;
+    for device in devices() {
+        if device.backend() != BackendName::Cpu {
+            continue;
+        }
+        let clean = clean_case.native(&device, Element::f32(), Some(32));
+        let poisoned = poisoned_case.native(&device, Element::f32(), Some(32));
+        assert!(
+            clean.gated[..prefix_elems]
+                .iter()
+                .zip(&poisoned.gated[..prefix_elems])
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "causal WY violation: future NaN/Inf row contaminated prefix rows 0..20"
+        );
+    }
+
+    // Witness exact gradual underflow & F32-narrowing preservation via the
+    // canonical sequential chunk fallback:
+    //  1) prior state 2^80, single decay 2^-72 -> 256.0
+    //  2) prior state 2^126, two consecutive 2^-64 decays (2^-128 subnormal) -> 0.25
+    //  3) prior state 2^16, two consecutive 2^-64 decays (2^-128 subnormal) -> 2^-112
+    //  4) prior state 2^126, two consecutive 2^-80 decays (2^-160 -> 0 in f32!) -> 2^-34
+    let alpha_col = SMALL.channels() + SMALL.value_heads * SMALL.width;
+    let pw = SMALL.projection_width();
+    let bank = SMALL.delta_bank();
+    for &(init_exp, decay_exps, expected_val) in &[
+        (80i32, &[72.0f32][..], 256.0f32),
+        (126, &[64.0, 64.0][..], 0.25),
+        (16, &[64.0, 64.0][..], 2.0f32.powi(-112)),
+        (126, &[80.0, 80.0][..], 2.0f32.powi(-34)),
+    ] {
+        let mut case = Case::new(SMALL, 18, vec![slot(18, 18, 1, 2)], false, 173);
+        case.projection.fill(0.0);
+        case.window.fill(0.0);
+        case.rate.fill(-1.0);
+        case.time_bias.fill(0.0);
+        for head in 0..SMALL.value_heads {
+            for (row, &exp_neg) in decay_exps.iter().enumerate() {
+                case.projection[row * pw + alpha_col + head] = exp_neg * std::f32::consts::LN_2;
+            }
+            for row in decay_exps.len()..18 {
+                case.projection[row * pw + alpha_col + head] = -100.0;
+            }
+        }
+        case.delta[bank..2 * bank].fill(2.0f32.powi(init_exp));
+        for device in devices() {
+            if device.backend() != BackendName::Cpu {
+                continue;
+            }
+            let out = case.native(&device, Element::f32(), Some(32));
+            let final_state = &out.delta[2 * bank..3 * bank];
+            for (idx, &val) in final_state.iter().enumerate() {
+                let rel = ((val - expected_val) / expected_val).abs();
+                assert!(
+                    val > 0.0 && rel <= 1e-3,
+                    "WY sequential fallback 2^{init_exp} * 2^-{decay_exps:?} lost at {idx}: got={val:e} expected={expected_val:e} (rel={rel:e})"
+                );
+            }
+        }
+    }
+
+    // Witness `beta * decay` F32-narrowing underflow (`2^-80 * 2^-80 = 2^-160 -> 0`
+    // in F32) checked in `f64` before narrowing: 18 rows (entering CPU WY) with
+    // row 0 having `beta = decay = 2^-80`, `v = 0`, `k = (0.5, 0.5, 0.5, 0.5, 0...)`,
+    // prior state row 0 = `(2^126, 0, ...)` must update state row 0 component 1
+    // to `-2^-36` (never `0.0`).
+    let mut bd_case = Case::new(SMALL, 18, vec![slot(18, 18, 1, 2)], false, 179);
+    bd_case.projection.fill(0.0);
+    bd_case.window.fill(0.0);
+    bd_case.convolution.fill(0.0);
+    for ch in 0..SMALL.channels() {
+        bd_case.convolution[ch * SMALL.convolution + (SMALL.convolution - 1)] = 1.0;
+    }
+    bd_case.rate.fill(-1.0);
+    bd_case.time_bias.fill(0.0);
+    let ln_2_80 = 80.0f32 * std::f32::consts::LN_2;
+    let beta_col = alpha_col + SMALL.decays();
+    // Row 0: 4 equal positive k channels -> L2-normalized k = (0.5, 0.5, 0.5, 0.5, 0...);
+    // alpha = +80*ln(2) -> decay = 2^-80; beta_input = -80*ln(2) -> beta = 2^-80.
+    for kh in 0..SMALL.key_heads {
+        let k_start = (SMALL.key_heads + kh) * SMALL.width;
+        bd_case.projection[k_start..k_start + 4].fill(1.0);
+    }
+    for head in 0..SMALL.value_heads {
+        bd_case.projection[alpha_col + head] = ln_2_80;
+        bd_case.projection[beta_col + head] = -ln_2_80;
+        // Rows 1..18: decay = 1.0, k = v = 0 -> state preserved unchanged.
+        for row in 1..18 {
+            bd_case.projection[row * pw + alpha_col + head] = -100.0;
+        }
+    }
+    bd_case.delta[bank..2 * bank].fill(0.0);
+    for head in 0..SMALL.value_heads {
+        bd_case.delta[bank + head * SMALL.width * SMALL.width] = 2.0f32.powi(126);
+    }
+    let expected_comp1 = -2.0f32.powi(-36);
+    for device in devices() {
+        if device.backend() != BackendName::Cpu {
+            continue;
+        }
+        let out = bd_case.native(&device, Element::f32(), Some(32));
+        let final_state = &out.delta[2 * bank..3 * bank];
+        for head in 0..SMALL.value_heads {
+            let got = final_state[head * SMALL.width * SMALL.width + 1];
+            let rel = ((got - expected_comp1) / expected_comp1).abs();
+            assert!(
+                got < 0.0 && rel <= 1e-3,
+                "WY f64 beta*decay underflow guard failed for head {head}: got={got:e} expected={expected_comp1:e} (rel={rel:e})"
+            );
+        }
+    }
+
+    // Witness Step 8 `k[i, d] * decay_mat[last][i]` F32-narrowing underflow
+    // (`2^-80 * 2^-80 = 2^-160 -> 0` before contracting with `v = 2^126`):
+    // 18 rows (entering CPU WY), zero initial state and queries, row 0 with
+    // `beta = 1, v = 2^126, k ≈ (1, 2^-80, 0...), decay = 1`, row 1 with
+    // `decay = 2^-80`, later decays `1` -> state row 0 component 1 must be `2^-34`.
+    let mut k_decay_case = Case::new(SMALL, 18, vec![slot(18, 18, 1, 2)], false, 181);
+    k_decay_case.projection.fill(0.0);
+    k_decay_case.window.fill(0.0);
+    k_decay_case.convolution.fill(0.0);
+    for ch in 0..SMALL.channels() {
+        k_decay_case.convolution[ch * SMALL.convolution + (SMALL.convolution - 1)] = 1.0;
+    }
+    k_decay_case.rate.fill(-1.0);
+    k_decay_case.time_bias.fill(0.0);
+    for kh in 0..SMALL.key_heads {
+        let k_start = (SMALL.key_heads + kh) * SMALL.width;
+        // `silu(10.0) ≈ 10.0`, `silu(20.0 * 2^-80) ≈ 10.0 * 2^-80` -> L2-normalized `(1, 2^-80, 0...)`.
+        k_decay_case.projection[k_start] = 10.0;
+        k_decay_case.projection[k_start + 1] = 20.0 * 2.0f32.powi(-80);
+    }
+    for vh in 0..SMALL.value_heads {
+        let v_start = (2 * SMALL.key_heads + vh) * SMALL.width;
+        k_decay_case.projection[v_start] = 2.0f32.powi(126);
+        k_decay_case.projection[alpha_col + vh] = -100.0; // row 0: decay = 1.0
+        k_decay_case.projection[beta_col + vh] = 100.0; // row 0: beta = 1.0
+        k_decay_case.projection[pw + alpha_col + vh] = ln_2_80; // row 1: decay = 2^-80
+        for row in 2..18 {
+            k_decay_case.projection[row * pw + alpha_col + vh] = -100.0;
+        }
+    }
+    k_decay_case.delta[bank..2 * bank].fill(0.0);
+    let expected_kd = 2.0f32.powi(-34);
+    for device in devices() {
+        if device.backend() != BackendName::Cpu {
+            continue;
+        }
+        let out = k_decay_case.native(&device, Element::f32(), Some(32));
+        let final_state = &out.delta[2 * bank..3 * bank];
+        for head in 0..SMALL.value_heads {
+            let got = final_state[head * SMALL.width * SMALL.width + 1];
+            let rel = ((got - expected_kd) / expected_kd).abs();
+            assert!(
+                got > 0.0 && rel <= 1e-3,
+                "WY Step 8 k*decay underflow guard failed for head {head}: got={got:e} expected={expected_kd:e} (rel={rel:e})"
+            );
         }
     }
 }

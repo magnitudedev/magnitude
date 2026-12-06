@@ -80,8 +80,8 @@ pub(super) fn until_answered(slots: &ExchangeTable, step: Step, lane: u64) -> An
 /// records beside its host tier, decode requests of 4 choices, scratch
 /// rounds of 2 records, and a model file holding `stored` experts of each
 /// routed tensor; with the words a test plays the device through.
-pub(super) struct Harness {
-    pub(super) watcher: Watcher,
+pub(in crate::experts) struct Harness {
+    pub(in crate::experts) watcher: Watcher,
     /// Each layer's decode landing list, where the bank places (the
     /// watcher's own, which the harness plays the device's landing launch
     /// over).
@@ -478,6 +478,30 @@ pub(super) fn lending_windowed_passes_with_stacks(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(in crate::experts) fn decode_watcher_with_transport(
+    name: &str,
+    transport: Arc<crate::experts::transport::ExpertTransport>,
+) -> Harness {
+    lending_windowed_passes_with_stacks_and_transport(
+        name,
+        EXPERTS,
+        EXPERTS as u64,
+        1,
+        1,
+        3 * STAGING,
+        DECODE,
+        EXPERTS as u32 * 2,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        Some(transport),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lending_windowed_passes_with_stacks_and_transport(
     name: &str,
     stored: usize,
@@ -761,6 +785,7 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
         line: None,
         transport,
         prefill_converter: None,
+        mirror: None,
         trip: Box::new(move |report: String| *tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report)),
     }, Box::new(|| crate::experts::exchange::Bounds {
         // Synthetic 48-byte fixture reads complete in nanoseconds from page

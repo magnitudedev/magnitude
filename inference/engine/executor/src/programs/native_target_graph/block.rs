@@ -59,7 +59,11 @@ fn slot_lists(
     match slot.mixer() {
         crate::MixerProgramSlot::Attention(binding) => {
             crate::operators::attention::graph::lists_history_tiles(binding)
-                && state.lists_history_tiles(backend, binding.shape.widths.width)
+                && state.lists_history_tiles(
+                    backend,
+                    binding.shape.widths.width,
+                    binding.selection.is_some(),
+                )
         }
         _ => false,
     }
@@ -1647,16 +1651,20 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
     }
     if let Some(crate::operators::routed::streamed::UnifiedDecodePorts {
         front_sources,
+        front_sources_host,
         back_sources,
         file_sources,
         ready_slot,
         land_gate: _,
+        host_done: _,
         completed_gen: _,
         mask_hits_back: _,
+        direct_tier: _,
         file_gate: _,
     }) = &unified_decode
     {
         bound.insert(front_sources.ordinal());
+        bound.insert(front_sources_host.ordinal());
         bound.insert(back_sources.ordinal());
         bound.insert(file_sources.ordinal());
         bound.insert(ready_slot.ordinal());

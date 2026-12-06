@@ -49,14 +49,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
     })
 }
 
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
-}
-
-fn device_call(error: seismic::CallError) -> SubmitError {
-    SubmitError::Device(DeviceError::from_call(error))
-}
-
 /// Host tokens as entry input rows: the `sample_rows` result layout
 /// (token, status), status 0.
 fn token_rows(tokens: &[i32]) -> Vec<u8> {
@@ -102,7 +94,7 @@ fn step_bytes(step: u64, front: u32, active_rows: u32) -> Vec<u8> {
 /// the caller regains the storage the runs use. The first failure is reported.
 fn wait_all(completions: Vec<NativeGraphCompletion>) -> Result<(), SubmitError> {
     completions.into_iter().fold(Ok(()), |outcome, completion| {
-        outcome.and(completion.wait().map_err(device_call))
+        outcome.and(completion.wait().map_err(SubmitError::from_call))
     })
 }
 
@@ -212,6 +204,7 @@ struct PendingPrefillDma {
     place: usize,
     sequence: u64,
     window: u64,
+    front_epoch: std::num::NonZeroU64,
 }
 
 /// RAII guard for a generation-scoped prefill `Pass` reader reservation.
@@ -227,19 +220,26 @@ struct PendingPrefillDma {
 struct TrackedPrefillPass {
     bank: Arc<crate::experts::ExpertBank>,
     key: crate::experts::transport::PassKey,
+    closes_generation: bool,
     submitted: bool,
     finalized: bool,
 }
 
 impl TrackedPrefillPass {
-    fn new(bank: Arc<crate::experts::ExpertBank>, key: crate::experts::transport::PassKey) -> Self {
-        Self { bank, key, submitted: false, finalized: false }
+    fn new(
+        bank: Arc<crate::experts::ExpertBank>,
+        key: crate::experts::transport::PassKey,
+        closes_generation: bool,
+    ) -> Self {
+        Self { bank, key, closes_generation, submitted: false, finalized: false }
     }
 
     fn close_empty(&mut self) {
         if !self.finalized {
             self.finalized = true;
-            self.bank.transport().close_pass_readers(self.key);
+            if self.closes_generation {
+                self.bank.transport().close_pass_readers(self.key);
+            }
         }
     }
 
@@ -264,10 +264,20 @@ impl Drop for TrackedPrefillPass {
     }
 }
 
-struct ReservedUnifiedFlight {
+pub(crate) struct ReservedUnifiedFlight {
     bank: Arc<crate::experts::ExpertBank>,
     gen: u64,
     committed: bool,
+}
+
+impl ReservedUnifiedFlight {
+    pub(crate) fn new(bank: Arc<crate::experts::ExpertBank>, gen: u64) -> Self {
+        Self {
+            bank,
+            gen,
+            committed: false,
+        }
+    }
 }
 
 impl Drop for ReservedUnifiedFlight {
@@ -284,7 +294,14 @@ struct StepSubmitter<'p> {
     sequence: NativeGraphSequence,
     queued: usize,
     schedule: SubmissionChunks,
-    completions: Vec<NativeGraphCompletion>,
+    completions: Vec<(u64, NativeGraphCompletion)>,
+    /// Monotonic counter assigned to each non-empty `Compute` submission
+    /// flushed via `flush()`, so `enqueue_prefill_dma` can wait on the exact
+    /// `Front(L)` submission that wrote a set's `routed_scratch_request`
+    /// words instead of draining unrelated later compute (`Pass`/`Combine`).
+    flush_epoch: u64,
+    /// Highest `flush_epoch` already observed complete on the `Compute` queue.
+    waited_epoch: u64,
     /// Set if an intermediate `flush_and_wait` failed after popping its
     /// completion from `self.completions`, so `refuse()` never treats the
     /// device as drained when a waited submission faulted.
@@ -294,14 +311,14 @@ struct StepSubmitter<'p> {
     /// committed per bank, drained through that generation after GPU completion
     /// in `TargetOutput::complete` or fully in `StepSubmitter::abandon_unsubmitted`.
     decode_reactor_banks: Vec<(Arc<crate::experts::ExpertBank>, u64)>,
-    /// Reserved unified decode flights queued into `self.sequence` since the
-    /// last `flush()`: committed in `finish_flush()` once GPU submission
-    /// succeeds, or automatically cancelled via `Drop` if submission fails.
-    pending_unified: Vec<ReservedUnifiedFlight>,
-    /// Unified decode flights already committed to `DecodeReactor` on CUDA
-    /// since the last `flush()` (counted alongside `pending_unified.len()` so
-    /// the `DECODE_SOURCE_SLOTS / 2` flush bound still fires).
-    unflushed_unified: usize,
+    /// Reserved host-gated unified decode flight queued as the terminal graph
+    /// in `self.sequence`: flushed immediately in `queue_as_with_unified`,
+    /// committed to `DecodeReactor` right before `sequence.submit()` (so even a
+    /// synchronous backend `stream.synchronize()` fallback sees it awake),
+    /// cancelled via `Drop` if submission never runs, or failed/unblocked via
+    /// `fail_unified_decode_flights()` on submission error or partial issue
+    /// failure.
+    pending_unified: Option<ReservedUnifiedFlight>,
     /// Queued `OnceStage::Fill` launches whose host-tier -> scratch DMA will
     /// be coalesced and submitted right before their consuming `Pass` without
     /// draining `Compute` or calling `cuEventSynchronize`.
@@ -317,6 +334,9 @@ struct StepSubmitter<'p> {
     pending_reads: Vec<StoredRead>,
     queued_reads: usize,
     reads: Vec<StoredRead>,
+    /// Pre-queued stored-table steps whose gates/reads have not yet been bound
+    /// into a block run; abandoned on error so they never poison the table.
+    prequeued_reads: Vec<StoredRead>,
     /// The landed reads of the runs since the last submission, the first
     /// `queued_landed` of them the queued runs', then of the submitted
     /// runs.
@@ -375,15 +395,17 @@ impl<'p> StepSubmitter<'p> {
                 SubmissionChunks::new()
             },
             completions: Vec::new(),
+            flush_epoch: 0,
+            waited_epoch: 0,
             wait_failed: false,
             decode_reactor_banks: Vec::new(),
-            pending_unified: Vec::new(),
-            unflushed_unified: 0,
+            pending_unified: None,
             pending_prefill_dma: Vec::new(),
             prompt_routes: None,
             pending_reads: Vec::new(),
             queued_reads: 0,
             reads: Vec::new(),
+            prequeued_reads: Vec::new(),
             pending_landed: Vec::new(),
             queued_landed: 0,
             landed: Vec::new(),
@@ -403,6 +425,26 @@ impl<'p> StepSubmitter<'p> {
         self.pending_reads.push(StoredRead { table, value });
     }
 
+    /// Track a pre-queued stored-table step until its n-gram block binds it
+    /// into the graph (`activate_prequeued_read`), so an earlier error abandons
+    /// it instead of leaking or poisoning the table.
+    fn prequeue_read(&mut self, table: Arc<StoredTable>, value: u64) {
+        self.prequeued_reads.push(StoredRead { table, value });
+    }
+
+    /// Move a previously pre-queued stored-table step into `pending_reads` now
+    /// that its n-gram block is binding its gate and read signal into the run.
+    fn activate_prequeued_read(&mut self, table: Arc<StoredTable>, value: u64) {
+        if let Some(pos) = self
+            .prequeued_reads
+            .iter()
+            .position(|read| Arc::ptr_eq(&read.table, &table) && read.value == value)
+        {
+            self.prequeued_reads.remove(pos);
+        }
+        self.pending_reads.push(StoredRead { table, value });
+    }
+
     /// The next run queued makes the landed read `read`.
     fn lands(&mut self, read: SelectedRead) {
         self.pending_landed.push(read);
@@ -415,8 +457,8 @@ impl<'p> StepSubmitter<'p> {
     /// `ComputeUse` state, and abandon the stored-table steps of runs never
     /// submitted (whose landed reads drop unsubmitted).
     fn abandon_unsubmitted(self, drained: bool, error: &SubmitError) {
-        for (bank, _) in self.decode_reactor_banks {
-            let _ = bank.drain_decode_reactor();
+        for (bank, max_gen) in self.decode_reactor_banks {
+            let _ = bank.drain_decode_reactor_through(max_gen);
         }
         drop(self.pending_prefill_dma);
         for read in self.reads {
@@ -432,6 +474,9 @@ impl<'p> StepSubmitter<'p> {
                 read.table.abort(error.to_string());
             }
         }
+        for read in self.prequeued_reads {
+            let _ = read.table.abandon(read.value);
+        }
     }
 
     /// The steps of a chain whose runs all queued (`queue_chain`): each
@@ -440,7 +485,7 @@ impl<'p> StepSubmitter<'p> {
     fn into_steps(self, runs: Chain<((ValidatedTargetLaunch, Banked), QueuedRuns)>) -> Chain<(ValidatedTargetLaunch, DeviceStep)> {
         // Each launch takes its command sequences, from where the
         // launch before it ended.
-        let mut completions = self.completions.into_iter();
+        let mut completions = self.completions.into_iter().map(|(_, completion)| completion);
         let mut taken = 0;
         let mut steps = runs.map(|((launch, banked), runs)| {
             let step = DeviceStep {
@@ -479,7 +524,13 @@ impl<'p> StepSubmitter<'p> {
         // it matter only for draining the device. Runs still queued
         // are dropped unsubmitted, and their stored-table steps
         // read nothing.
-        let remaining_drained = wait_all(std::mem::take(&mut self.completions)).is_ok();
+        let remaining_drained = wait_all(
+            std::mem::take(&mut self.completions)
+                .into_iter()
+                .map(|(_, completion)| completion)
+                .collect(),
+        )
+        .is_ok();
         let drained = !self.wait_failed && remaining_drained && !error.is_device_lost();
         self.abandon_unsubmitted(drained, &error);
         // The device is past the chain's runs: each step is refused,
@@ -513,7 +564,10 @@ impl<'p> StepSubmitter<'p> {
         sampled: bool,
         register: impl FnOnce(&NativeGraphOutputs),
     ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
-        self.queue_as_with_unified(ready, sampled, None, register)
+        self.queue_as_with_unified(ready, sampled, None, |outputs| {
+            register(outputs);
+            Ok(())
+        })
     }
 
     fn queue_as_with_unified(
@@ -521,31 +575,31 @@ impl<'p> StepSubmitter<'p> {
         ready: seismic::ReadyNativeGraphRun<'_>,
         sampled: bool,
         unified: Option<ReservedUnifiedFlight>,
-        register: impl FnOnce(&NativeGraphOutputs),
+        register: impl FnOnce(&NativeGraphOutputs) -> Result<(), SubmitError>,
     ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
+        assert!(
+            self.pending_unified.is_none(),
+            "host-gated unified flight must flush immediately as the terminal graph of its sequence"
+        );
         let (outputs, spans) = match sampled {
-            true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(device_call)?,
-            false => (ready.queue(&mut self.sequence).map_err(device_call)?, None),
+            true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(SubmitError::from_call)?,
+            false => (ready.queue(&mut self.sequence).map_err(SubmitError::from_call)?, None),
         };
-        if let Some(mut flight) = unified {
-            if self.device.backend() == seismic::BackendName::Cuda {
-                // CUDA's `ready.queue()` submits `WAIT_VALUE_32` directly onto
-                // the live compute stream and increments `active_host_gated`,
-                // so commit to `DecodeReactor` immediately instead of buffering
-                // until `finish_flush()` (which can AB-BA deadlock with
-                // `Context::changing_memory()` before flush).
-                flight.committed = true;
-                flight.bank.commit_unified_decode_flight(flight.gen);
-                self.track_decode_reactor(flight.bank.clone(), flight.gen);
-                self.unflushed_unified += 1;
-            } else {
-                self.pending_unified.push(flight);
-            }
+        register(&outputs)?;
+        if let Some(flight) = unified {
+            self.pending_unified = Some(flight);
         }
-        register(&outputs);
         (self.queued_reads, self.queued_landed) = (self.pending_reads.len(), self.pending_landed.len());
         self.queued += 1;
-        if self.queued == self.schedule.limit() {
+        if self.pending_unified.is_some() {
+            // Host-gated unified decode flights park the GPU compute stream on
+            // `WAIT_VALUE_32(land_gate >= gen)` until `finish_flush()` commits
+            // `gen` to `DecodeReactor`. Submit immediately so no subsequent
+            // graph (unified or non-unified) can follow it in the same
+            // sequence and block `cuGraphExec*SetParams` before `finish_flush()`
+            // wakes the reactor.
+            self.flush()?;
+        } else if self.queued == self.schedule.limit() {
             self.flush()?;
             self.schedule.advance();
         }
@@ -571,9 +625,44 @@ impl<'p> StepSubmitter<'p> {
             return self.queue(ready, register).map(drop);
         }
         let mut sequence = self.device.native_sequence(NativeQueue::Fill);
-        let outputs = ready.queue(&mut sequence).map_err(device_call)?;
+        let outputs = ready.queue(&mut sequence).map_err(SubmitError::from_call)?;
         register(&outputs);
-        self.completions.push(sequence.submit().map_err(device_call)?);
+        self.completions.push((0, sequence.submit().map_err(SubmitError::from_call)?));
+        Ok(())
+    }
+
+    /// Compute submission epoch of the graph most recently queued into
+    /// `self.sequence`: `self.flush_epoch` if `queue()` just flushed it, or
+    /// `self.flush_epoch + 1` if it is still buffered for the next `flush()`.
+    fn last_queued_epoch(&self) -> std::num::NonZeroU64 {
+        let epoch = if self.queued == 0 {
+            self.flush_epoch
+        } else {
+            self.flush_epoch + 1
+        };
+        std::num::NonZeroU64::new(epoch)
+            .expect("last_queued_epoch called before any Compute graph was queued")
+    }
+
+    /// Wait until the `Compute` submission at `epoch` (and, by FIFO queue
+    /// order, every earlier `Compute` submission) has completed on the GPU,
+    /// without draining later submissions already in flight.
+    fn wait_through_epoch(&mut self, epoch: std::num::NonZeroU64) -> Result<(), SubmitError> {
+        let epoch = epoch.get();
+        if self.waited_epoch >= epoch {
+            return Ok(());
+        }
+        if self.flush_epoch < epoch {
+            self.flush()?;
+        }
+        let pos = self
+            .completions
+            .iter()
+            .position(|(e, _)| *e == epoch)
+            .expect("front compute submission epoch must be tracked in completions");
+        let (_, completion) = self.completions.remove(pos);
+        self.wait_completion(Some(completion))?;
+        self.waited_epoch = self.waited_epoch.max(epoch);
         Ok(())
     }
 
@@ -591,6 +680,8 @@ impl<'p> StepSubmitter<'p> {
         block: usize,
         set: &std::ops::Range<usize>,
         window: u64,
+        closes_generation: bool,
+        shared_set_generation: bool,
     ) -> Result<Option<TrackedPrefillPass>, SubmitError> {
         if self.pending_prefill_dma.is_empty() {
             return Ok(None);
@@ -618,10 +709,17 @@ impl<'p> StepSubmitter<'p> {
                 // On boundary-parked backends (Vulkan), `OnceStage::Fill` is
                 // skipped under `tier_copy_dma`, so no park boundary orders
                 // `Front`'s host-visible `routed_scratch_request` writes.
-                // Wait for the flushed `Front` submission to complete before
-                // exposing `layer` through `max_sequence` to `Requests::serve`.
-                let front_done = self.completions.pop();
-                self.wait_completion(front_done)?;
+                // Wait only on the `Front` submission epoch that wrote this
+                // set's requests — never draining unrelated later `Pass` /
+                // `Combine` / next-layer `Front` submissions already running
+                // on the GPU — before exposing `layer` through `max_sequence`
+                // to `Requests::serve`.
+                let need_epoch = matching
+                    .iter()
+                    .map(|p| p.front_epoch)
+                    .max()
+                    .expect("matching is non-empty");
+                self.wait_through_epoch(need_epoch)?;
                 bank.parks().mark_prefill_front_visible(layer, max_sequence);
             }
         }
@@ -631,7 +729,7 @@ impl<'p> StepSubmitter<'p> {
                 .bank
                 .transport()
                 .take_prefill_sync(pending.layer, pending.sequence, pending.window)
-                .map_err(device)?;
+                .map_err(SubmitError::execution)?;
             match &tracked {
                 Some(existing) => {
                     debug_assert_eq!(
@@ -647,9 +745,10 @@ impl<'p> StepSubmitter<'p> {
                             generation: ready.generation,
                             group,
                             layer,
-                            set_start: set.start,
+                            set_start: if shared_set_generation { 0 } else { set.start },
                             window,
                         },
+                        closes_generation,
                     ));
                 }
             }
@@ -658,6 +757,45 @@ impl<'p> StepSubmitter<'p> {
             }
         }
         Ok(tracked)
+    }
+
+    /// Commit any pending unified decode flight before `sequence.submit()` so
+    /// `DecodeReactor` is already awake to serve `WAIT_VALUE_32` if trailing
+    /// event recording fails and the backend falls back synchronously to
+    /// `stream.synchronize()`. Any submission failure or partial issue failure
+    /// immediately faults and unblocks `DecodeReactor` through `flight.gen` so
+    /// unissued GPU flights cannot wedge `drain_decode_reactor_through()`.
+    fn submit_sequence_with_unified(
+        &mut self,
+        sequence: NativeGraphSequence,
+        issue_failure_reason: &str,
+    ) -> Result<Option<NativeGraphCompletion>, SubmitError> {
+        if sequence.is_empty() {
+            return Ok(None);
+        }
+        let unified = self.pending_unified.take().map(|mut flight| {
+            let bank = flight.bank.clone();
+            let gen = flight.gen;
+            flight.committed = true;
+            bank.commit_unified_decode_flight(gen);
+            self.track_decode_reactor(bank.clone(), gen);
+            (bank, gen)
+        });
+        match sequence.submit() {
+            Ok(completion) if completion.has_issue_failure() => {
+                if let Some((bank, gen)) = unified {
+                    bank.fail_unified_decode_flights(gen, issue_failure_reason);
+                }
+                Ok(Some(completion))
+            }
+            Ok(completion) => Ok(Some(completion)),
+            Err(err) => {
+                if let Some((bank, gen)) = unified {
+                    bank.fail_unified_decode_flights(gen, "GPU compute sequence submission failed");
+                }
+                Err(SubmitError::from_call(err))
+            }
+        }
     }
 
     /// Submit the current compute sequence containing `Pass(L)` immediately
@@ -669,27 +807,30 @@ impl<'p> StepSubmitter<'p> {
     fn flush_tracked_pass(&mut self, mut tracked: TrackedPrefillPass) -> Result<(), SubmitError> {
         self.queued = 0;
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
-        if !sequence.is_empty() {
-            match sequence.submit() {
-                Ok(completion) if completion.has_issue_failure() => {
-                    tracked.quarantine();
-                    self.wait_completion(Some(completion))?;
-                    unreachable!("a completion with an issue failure must return Err from wait()");
-                }
-                Ok(completion) => {
-                    tracked.submitted = true;
-                    tracked.bank.track_pass_completion(tracked.key, completion);
-                    tracked.finalized = true;
-                    self.finish_flush();
-                }
-                Err(err) => {
-                    tracked.quarantine();
-                    return Err(device(err));
-                }
+        match self.submit_sequence_with_unified(sequence, "tracked GPU pass issue failed partway") {
+            Ok(Some(completion)) if completion.has_issue_failure() => {
+                tracked.quarantine();
+                self.wait_completion(Some(completion))?;
+                unreachable!("a completion with an issue failure must return Err from wait()");
             }
-        } else {
-            tracked.close_empty();
-            (self.queued_reads, self.queued_landed) = (0, 0);
+            Ok(Some(completion)) => {
+                tracked.submitted = true;
+                if tracked.closes_generation {
+                    tracked.bank.track_pass_completion(tracked.key, completion);
+                } else {
+                    tracked.bank.register_pass_reader(tracked.key, completion);
+                }
+                tracked.finalized = true;
+                self.finish_flush();
+            }
+            Ok(None) => {
+                tracked.close_empty();
+                (self.queued_reads, self.queued_landed) = (0, 0);
+            }
+            Err(err) => {
+                tracked.quarantine();
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -700,33 +841,28 @@ impl<'p> StepSubmitter<'p> {
     fn flush(&mut self) -> Result<(), SubmitError> {
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
         self.queued = 0;
-        if !sequence.is_empty() {
-            let completion = sequence.submit().map_err(device_call)?;
-            if completion.has_issue_failure() {
-                // Encoding failed partway through this sequence (so trailing
-                // graphs such as `Front`'s `routed_scratch_request` were never
-                // issued). Drain the committed prefix and propagate the error
-                // immediately instead of letting later passes block forever on
-                // unissued work.
+        match self.submit_sequence_with_unified(sequence, "GPU compute sequence issue failed partway")? {
+            Some(completion) if completion.has_issue_failure() => {
                 self.wait_completion(Some(completion))?;
                 unreachable!("a completion with an issue failure must return Err from wait()");
             }
-            self.completions.push(completion);
-            self.finish_flush();
-        } else {
-            (self.queued_reads, self.queued_landed) = (0, 0);
+            Some(completion) => {
+                self.flush_epoch += 1;
+                self.completions.push((self.flush_epoch, completion));
+                self.finish_flush();
+            }
+            None => {
+                (self.queued_reads, self.queued_landed) = (0, 0);
+            }
         }
         Ok(())
     }
 
     fn finish_flush(&mut self) {
-        self.unflushed_unified = 0;
-        let pending = std::mem::take(&mut self.pending_unified);
-        for mut flight in pending {
-            flight.committed = true;
-            flight.bank.commit_unified_decode_flight(flight.gen);
-            self.track_decode_reactor(flight.bank.clone(), flight.gen);
-        }
+        debug_assert!(
+            self.pending_unified.is_none(),
+            "pending_unified must be committed before finish_flush"
+        );
         self.reads.extend(self.pending_reads.drain(..self.queued_reads));
         self.landed
             .extend(self.pending_landed.drain(..self.queued_landed).map(SelectedRead::submitted));
@@ -753,7 +889,7 @@ impl<'p> StepSubmitter<'p> {
     /// CUDA, timeline semaphore wait on Vulkan) before running any work queued
     /// in the current compute sequence.
     fn follow_transfer(&mut self, sync: seismic::TransferSync) -> Result<(), SubmitError> {
-        self.sequence.follow_transfer(sync).map_err(device)
+        self.sequence.follow_transfer(sync).map_err(SubmitError::from_call)
     }
 
     /// Adaptive non-blocking poll budget derived from the most recently
@@ -790,7 +926,7 @@ impl<'p> StepSubmitter<'p> {
             }
             if let Err(err) = completion.wait() {
                 self.wait_failed = true;
-                return Err(device(err));
+                return Err(SubmitError::from_call(err));
             }
             self.last_wait = Some(started.elapsed());
             self.schedule = self.schedule.after_drain();
@@ -1262,7 +1398,7 @@ impl ChainRegion {
             .checked_add(rows)
             .filter(|&end| end <= buffer.extents()[0])
             .ok_or_else(|| invalid("a chained launch's rows exceed its chain region"))?;
-        buffer.slice_leading(self.start, end).map_err(device)
+        buffer.slice_leading(self.start, end).map_err(SubmitError::from)
     }
 }
 
@@ -1299,6 +1435,9 @@ struct TargetRun<'l> {
     /// The scratch-served streamed block whose front the run queued and
     /// whose fill is not yet queued (`run_sets`).
     unfilled: Option<(usize, u64)>,
+    /// Compute submission epoch of the most recent `Front` queued for a
+    /// `tier_copy_dma` streamed block (`StepSubmitter::last_queued_epoch`).
+    front_epoch: Option<std::num::NonZeroU64>,
     residual: Option<Tensor>,
     /// The carry the next block reads (`ResidualCarry`).
     hidden: ResidualCarry<Tensor>,
@@ -1327,6 +1466,10 @@ struct TargetRun<'l> {
     /// runs each tapped block's untapped graphs, as a load without the
     /// drafter runs the block.
     tapped: bool,
+    /// Pre-queued stored-table steps for host-token runs, started at
+    /// `begin_run` so the filler overlaps preceding blocks before the GPU
+    /// reaches the n-gram block's gate.
+    stored_steps: BTreeMap<usize, crate::stored_table::StoredStep>,
 }
 
 impl RowState<'_> {
@@ -1611,7 +1754,7 @@ impl NativeTargetProgram {
             kind,
         };
         let (graph, bound) = self.readout_graphs.class(class, features).map_err(invalid)?;
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
         let mut bindings = bound.bindings();
         match &graph.feature_inputs {
             PreparedFeatureInputs::Output(_) => {}
@@ -1622,19 +1765,19 @@ impl NativeTargetProgram {
                         port,
                         residual.ok_or_else(|| invalid("residual conditioning was not exported"))?,
                     )
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             PreparedFeatureInputs::Taps(ports) => {
                 let tap_rows = self.tap_rows(region, class.rows)?;
                 bindings
                     .set(&self.unallocating(), &ports.taps, &tap_rows)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
         }
         if let Some(rows) = graph.final_rows() {
             bindings
                 .set(&self.unallocating(), &rows.hidden, hidden)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
         }
         let mut out_rows = vec![0_i32; output_class];
         for (index, &row) in batch.out_rows.iter().enumerate() {
@@ -1642,7 +1785,7 @@ impl NativeTargetProgram {
         }
         active
             .write_input(&graph.out_rows, &i32_bytes(&out_rows))
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         if let Some(projection) = &graph.projection {
             // The head gathers the hidden rows of the projected outputs.
             let mut rows = vec![0_i32; projected_class];
@@ -1656,7 +1799,7 @@ impl NativeTargetProgram {
             }
             active
                 .write_input(&projection.logit_rows, &i32_bytes(&rows))
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             if let Some(selection) = &projection.selection {
                 write_selection(
                     batch,
@@ -1676,7 +1819,7 @@ impl NativeTargetProgram {
                     };
                     bindings
                         .set(&self.unallocating(), &ports.tokens, &window.slice(&tokens)?)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
             }
         }
@@ -1684,7 +1827,7 @@ impl NativeTargetProgram {
             .activate(&graph.plan)
             .map_err(SubmitError::Invariant)?;
         let active_output = active_output.run_outputs(|outputs| {
-            let ready = active.attach(bindings, outputs).map_err(device)?;
+            let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})
         })?;
         let owner = active_output.publish();
@@ -1755,10 +1898,10 @@ impl NativeTargetProgram {
         let mut graph = self.device.native_graph();
         let source = graph
             .port(element, &[1, width])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let mut destination = graph
             .port(element, &[1, width])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         graph
             .enqueue(
                 &self.state.feature_copy,
@@ -1767,8 +1910,8 @@ impl NativeTargetProgram {
                     out: destination.tensor_mut().into(),
                 },
             )
-            .map_err(device)?;
-        let plan = graph.seal_launched().map_err(device)?;
+            .map_err(SubmitError::from)?;
+        let plan = graph.seal_launched().map_err(SubmitError::from)?;
         if plan.slot_storage_bytes() != 0 || plan.upload_bytes() != 0 {
             return Err(invalid(
                 "boundary capture unexpectedly requires graph storage",
@@ -1795,10 +1938,10 @@ impl NativeTargetProgram {
         let mut graph = self.device.native_graph();
         let source = graph
             .port(Element::f32(), &[rows, self.geometry.hidden])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let mut destination = graph
             .port(Element::f32(), &[rows, self.geometry.hidden])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         graph
             .enqueue(
                 kernel,
@@ -1807,8 +1950,8 @@ impl NativeTargetProgram {
                     out: destination.tensor_mut().into(),
                 },
             )
-            .map_err(device)?;
-        let plan = graph.seal_launched().map_err(device)?;
+            .map_err(SubmitError::from)?;
+        let plan = graph.seal_launched().map_err(SubmitError::from)?;
         if plan.slot_storage_bytes() != 0 || plan.upload_bytes() != 0 {
             return Err(invalid(
                 "conditioning overlay unexpectedly requires graph storage",
@@ -1886,7 +2029,7 @@ impl NativeTargetProgram {
             if let ([token], true) = (batch.tokens, media_rows.is_empty()) {
                 let slot = |slot: usize| {
                     let row = last - slot as u64;
-                    per_layer_rows.slice_leading(row, row + 1).map_err(device)
+                    per_layer_rows.slice_leading(row, row + 1).map_err(SubmitError::from)
                 };
                 let token = u64::try_from(*token)
                     .map_err(|_| invalid(format!("token {token} has no per-layer row")))?;
@@ -1905,21 +2048,21 @@ impl NativeTargetProgram {
             .graph_workspace
             .slot_mut()
             .activate(&graph.plan)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         per_layer
             .table
             .gather(&table_rows, |gathered| {
                 active
                     .write_input(&graph.ports.gathered, gathered)
-                    .map_err(device)
+                    .map_err(SubmitError::from)
             })
             .map_err(|error: HostTableError| invalid(error.to_string()))??;
         let mut bindings = bound.bindings();
-        bindings.set(&self.unallocating(), &graph.ports.hidden, hidden).map_err(device)?;
-        bindings.set(&self.unallocating(), &graph.ports.rows, &inputs).map_err(device)?;
+        bindings.set(&self.unallocating(), &graph.ports.hidden, hidden).map_err(SubmitError::from)?;
+        bindings.set(&self.unallocating(), &graph.ports.rows, &inputs).map_err(SubmitError::from)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         submitter.queue(ready, |_| {})?;
         if let Some((token, slot)) = written {
             per_layer.token_rows.hold(token, slot);
@@ -2048,9 +2191,9 @@ impl NativeTargetProgram {
                     let source = conditioning
                         .allocation()
                         .tensor()
-                        .map_err(device)?
+                        .map_err(|error| SubmitError::execution(error.to_string()))?
                         .slice_leading(range.destination.start as u64, range.destination.end as u64)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     sources.push((
                         source,
                         start + range.destination.start,
@@ -2078,9 +2221,9 @@ impl NativeTargetProgram {
                     .features
                     .allocation()
                     .tensor()
-                    .map_err(device)?
+                    .map_err(|error| SubmitError::execution(error.to_string()))?
                     .slice_leading(slice.source.start as u64, source_end as u64)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 sources.push((source, destination_start, destination_end));
             }
         }
@@ -2288,12 +2431,16 @@ impl NativeTargetProgram {
         let mut rotation =
             OutputRotation::new(std::iter::once(first).chain(rest).collect(), spare);
         let mut place = 0;
+        let mut chain_all_host = false;
         let mut runs = launches.try_map(
             |(core, graph_workspace, readout, bank)| {
                 // A later launch's entry runs before the chain's readouts,
                 // so it cannot read a selection the chain makes.
                 if place > 0 && matches!(core.tokens(), TargetTokens::Selected { .. }) {
                     return Err(invalid("a chained launch reads selected tokens"));
+                }
+                if place == 0 {
+                    chain_all_host = matches!(core.tokens(), TargetTokens::Host(..));
                 }
                 let region = ChainRegion {
                     place,
@@ -2310,6 +2457,33 @@ impl NativeTargetProgram {
                 };
                 let mut run = self.begin_run(launch, region, bank, &mut rotation, submitter)?;
                 run.executed = executed;
+                // Pre-queue only when place == 0 is Host (so every run in the
+                // chain is Host and queued in strict chain order, never jumping
+                // ahead of a Selected run at place 0).
+                if chain_all_host
+                    && !self.graphs.stored.is_empty()
+                    && matches!(run.launch.state.tokens(), TargetTokens::Host(..))
+                {
+                    let effective_executed = if run.launch.batch.out_rows.is_empty() {
+                        run.executed.min(self.graphs.prepared.stateless_tail())
+                    } else {
+                        run.executed
+                    };
+                    for (&block_index, table) in &self.graphs.stored {
+                        if block_index >= effective_executed {
+                            break;
+                        }
+                        let rows = self.stored_step_rows(
+                            block_index,
+                            &run.launch.batch,
+                            &run.launch.state,
+                            None,
+                        )?;
+                        let step = table.queue(rows).map_err(invalid)?;
+                        submitter.prequeue_read(table.clone(), step.value);
+                        run.stored_steps.insert(block_index, step);
+                    }
+                }
                 Ok(run)
             },
         )?;
@@ -2328,7 +2502,7 @@ impl NativeTargetProgram {
         runs.try_map(|run| {
             let (readout, commits) = self.finish_run(run, &mut rotation, submitter)?;
             submitter.flush()?;
-            Ok(QueuedRuns {
+            Ok::<_, SubmitError>(QueuedRuns {
                 readout,
                 commits,
                 sequences: submitter.completions.len(),
@@ -2506,7 +2680,7 @@ impl NativeTargetProgram {
                 let mut active = graph_workspace
                     .slot_mut()
                     .activate(&entry.plan)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let mut bindings = entry_bound.bindings();
                 match state.tokens() {
                     TargetTokens::Host(..) => {
@@ -2517,23 +2691,23 @@ impl NativeTargetProgram {
                             .map_err(invalid)?;
                         active
                             .write_input(&entry.tokens, &token_rows(&mapped))
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                     }
                     TargetTokens::Selected { selected, .. } => bindings
                         .set(&self.unallocating(), &entry.tokens, selected.tensor())
-                        .map_err(device)?,
+                        .map_err(SubmitError::from)?,
                 }
                 if let Some(kept) = &entry.kept_guesses {
                     active
                         .write_input(&kept.uploaded, &i32_bytes(state.host_guesses().as_flattened()))
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     bindings
                         .set(
                             &self.unallocating(),
                             &kept.rows,
                             &self.kept_guess_rows(&region, rows)?,
                         )
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 if let Some(ports) = &entry.notice {
                     let step = self
@@ -2545,10 +2719,10 @@ impl NativeTargetProgram {
                         .map_err(invalid)?;
                     bindings
                         .set(&self.unallocating(), &ports.tokens, &step.tokens)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     bindings
                         .set_timeline(ports.signal, &step.timeline, step.value)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 if let Some(ports) = &entry.landed {
                     let read = ports
@@ -2560,7 +2734,7 @@ impl NativeTargetProgram {
                     .activate(&entry.plan)
                     .map_err(SubmitError::Invariant)?
                     .run_outputs(|outputs| {
-                        let ready = active.attach(bindings, outputs).map_err(device)?;
+                        let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
                         submitter.queue(ready, |_| {})
                     })?;
                 graph_output.hold(active_out);
@@ -2575,27 +2749,27 @@ impl NativeTargetProgram {
                 let overlay = self.overlay((end - start) as u64)?;
                 let destination = entry_hidden
                     .slice_leading(start as u64, end as u64)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let mut bindings = overlay.plan.bindings();
                 bindings
                     .set(&self.unallocating(), &overlay.source, &source)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 bindings
                     .set(&self.unallocating(), &overlay.destination, &destination)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let mut slot = overlay
                     .plan
                     .new_slot(&self.unallocating())
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let ready = slot
                     .attach(
                         bindings,
                         overlay
                             .plan
                             .new_outputs(&self.unallocating())
-                            .map_err(device)?,
+                            .map_err(SubmitError::from)?,
                     )
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 submitter.queue(ready, |_| {})?;
             }
             let overlay_bufs: Vec<(usize, usize, Vec<f32>)> = Vec::new();
@@ -2841,23 +3015,12 @@ impl NativeTargetProgram {
                             flight,
                             ready,
                             register,
-                        } => {
-                            let mut reg_err: Option<String> = None;
-                            submitter
-                                .queue(ready, |outputs| {
-                                    if let Err(err) = register(outputs) {
-                                        reg_err = Some(err);
-                                    }
-                                })
-                                .map_err(|e| e.to_string())?;
-                            if let Some(err) = reg_err {
-                                return Err(err);
-                            }
-                            submitter.flush().map_err(|e| e.to_string())?;
-                            let (bank, gen) = flight.commit();
-                            submitter.track_decode_reactor(bank, gen);
-                            Ok(())
-                        }
+                        } => submitter
+                            .queue_as_with_unified(ready, false, Some(flight), |outputs| {
+                                register(outputs).map_err(invalid)
+                            })
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
                         BarComputeAction::FlushFront {
                             bank,
                             layer,
@@ -2868,9 +3031,11 @@ impl NativeTargetProgram {
                                 && bank.parks().kept()
                                 && bank.parks().prefill_front_visible(layer) < max_sequence
                             {
-                                let front_done = submitter.completions.pop();
+                                let epoch = std::num::NonZeroU64::new(submitter.flush_epoch).expect(
+                                    "FlushFront requires a flushed Compute submission before marking Front visible",
+                                );
                                 submitter
-                                    .wait_completion(front_done)
+                                    .wait_through_epoch(epoch)
                                     .map_err(|e| e.to_string())?;
                                 bank.parks().mark_prefill_front_visible(layer, max_sequence);
                             }
@@ -2882,6 +3047,7 @@ impl NativeTargetProgram {
                             layer,
                             set_start,
                             window,
+                            closes_generation,
                             sequences,
                         } => {
                             debug_assert!(
@@ -2911,6 +3077,7 @@ impl NativeTargetProgram {
                                                 set_start,
                                                 window,
                                             },
+                                            closes_generation,
                                         ));
                                     }
                                 }
@@ -2948,6 +3115,7 @@ impl NativeTargetProgram {
                 output: 0,
                 back: None,
                 unfilled: None,
+                front_epoch: None,
                 residual: None,
                 hidden: ResidualCarry {
                     rows: exit_hidden,
@@ -2972,6 +3140,7 @@ impl NativeTargetProgram {
                 first_commit: s.first_commit,
                 bank: s.bank_run,
                 tapped: s.raw_taps_tensor.is_some(),
+                stored_steps: BTreeMap::new(),
             };
             let mut readout = self.graph_readout(&mut run, submitter)?;
             if !self.readout_graphs.prepared.fuses {
@@ -2986,7 +3155,7 @@ impl NativeTargetProgram {
                 last: Instant::now(),
             };
             submitter.flush()?;
-            Ok(QueuedRuns {
+            Ok::<_, SubmitError>(QueuedRuns {
                 readout,
                 commits,
                 sequences: submitter.completions.len(),
@@ -3029,7 +3198,7 @@ impl NativeTargetProgram {
             let mut active = graph_workspace
                 .slot_mut()
                 .activate(&entry.plan)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let mut bindings = entry_bound.bindings();
             match tokens {
                 TargetTokens::Host(..) => {
@@ -3040,32 +3209,32 @@ impl NativeTargetProgram {
                         .map_err(invalid)?;
                     active
                         .write_input(&entry.tokens, &token_rows(&rows))
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     // A model whose blocks read the step's token rows keeps
                     // the host's tokens in the bound token rows.
                     if let Some(kept) = &entry.kept_tokens {
                         active
                             .write_input(&kept.uploaded, &token_rows(batch.tokens))
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                         bindings
                             .set(
                                 &self.unallocating(),
                                 &kept.rows,
                                 &self.kept_token_rows(&region, batch.tokens.len() as u64)?,
                             )
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                     }
                 }
                 TargetTokens::Selected { selected, .. } => bindings
                     .set(&self.unallocating(), &entry.tokens, selected.tensor())
-                    .map_err(device)?,
+                    .map_err(SubmitError::from)?,
             }
             // Of host tokens, the host's guesses are kept for the step words.
             if let Some(kept) = &entry.kept_guesses {
                 active
                     .write_input(&kept.uploaded, &i32_bytes(state.host_guesses().as_flattened()))
-                    .map_err(device)?;
-                bindings.set(&self.unallocating(), &kept.rows, &self.kept_guess_rows(&region, rows)?).map_err(device)?;
+                    .map_err(SubmitError::from)?;
+                bindings.set(&self.unallocating(), &kept.rows, &self.kept_guess_rows(&region, rows)?).map_err(SubmitError::from)?;
             }
             // Selected tokens are copied for the host, which learns from
             // them the stored tables' rows the step names.
@@ -3077,10 +3246,10 @@ impl NativeTargetProgram {
                     .ok_or_else(|| invalid("an entry notice without a selection notice"))?
                     .next(rows)
                     .map_err(invalid)?;
-                bindings.set(&self.unallocating(), &ports.tokens, &step.tokens).map_err(device)?;
+                bindings.set(&self.unallocating(), &ports.tokens, &step.tokens).map_err(SubmitError::from)?;
                 bindings
                     .set_timeline(ports.signal, &step.timeline, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 notice = Some(Arc::new(step));
             }
             // Selected tokens of a table with landing slots: a landed read.
@@ -3091,7 +3260,7 @@ impl NativeTargetProgram {
                 submitter.lands(read);
             }
             rotation.entry(region.place, &entry.plan, |outputs| {
-                let ready = active.attach(bindings, outputs).map_err(device)?;
+                let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
                 submitter.queue(ready, |_| {})
             })?
         };
@@ -3124,16 +3293,16 @@ impl NativeTargetProgram {
             let overlay = self.overlay((end - start) as u64)?;
             let destination = hidden
                 .slice_leading(start as u64, end as u64)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let mut bindings = overlay.plan.bindings();
-            bindings.set(&self.unallocating(), &overlay.source, &source).map_err(device)?;
+            bindings.set(&self.unallocating(), &overlay.source, &source).map_err(SubmitError::from)?;
             bindings
                 .set(&self.unallocating(), &overlay.destination, &destination)
-                .map_err(device)?;
-            let mut slot = overlay.plan.new_slot(&self.unallocating()).map_err(device)?;
+                .map_err(SubmitError::from)?;
+            let mut slot = overlay.plan.new_slot(&self.unallocating()).map_err(SubmitError::from)?;
             let ready = slot
-                .attach(bindings, overlay.plan.new_outputs(&self.unallocating()).map_err(device)?)
-                .map_err(device)?;
+                .attach(bindings, overlay.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})?;
         }
         if self.trace.batch {
@@ -3183,6 +3352,7 @@ impl NativeTargetProgram {
             output: entry_at,
             back: None,
             unfilled: None,
+            front_epoch: None,
             residual: None,
             hidden: ResidualCarry::rows(hidden),
             carried: None,
@@ -3198,6 +3368,7 @@ impl NativeTargetProgram {
             first_commit,
             bank,
             tapped,
+            stored_steps: BTreeMap::new(),
         };
         run.per_layer_rows = self.queue_per_layer_entry(&mut run, &media_rows, submitter)?;
         Ok(run)
@@ -3379,7 +3550,9 @@ impl NativeTargetProgram {
                             self.run_fill(run, at, w, !early && filled_idx + 1 < fills, submitter)?;
                         }
                     }
-                    self.run_pass(runs, at, set.clone(), w, reads, submitter)?;
+                    let shared_set_generation = block_windows == 1;
+                    let closes_generation = !shared_set_generation || set.end == count;
+                    self.run_pass(runs, at, set.clone(), w, closes_generation, shared_set_generation, reads, submitter)?;
                 }
             }
             // No pass of the block before follows in this call: its last
@@ -3398,6 +3571,7 @@ impl NativeTargetProgram {
                     self.run_block(run, index, rotation, submitter)?;
                     if filled(index) && run.back.as_ref().is_some_and(|&(at, _)| at == index) {
                         run.unfilled = Some((index, 0));
+                        run.front_epoch = Some(submitter.last_queued_epoch());
                         if passed && first(place) {
                             self.run_fill(run, index, 0, false, submitter)?;
                         }
@@ -3443,6 +3617,9 @@ impl NativeTargetProgram {
                     place: run.region.place,
                     sequence: bank.sequence,
                     window,
+                    front_epoch: run
+                        .front_epoch
+                        .expect("tier_copy_dma fill requires a queued Front compute epoch"),
                 });
                 return Ok(());
             }
@@ -3456,8 +3633,8 @@ impl NativeTargetProgram {
         }
         let mut active = self.activate_target(run.launch.graph_workspace.slot_mut(), &graph.plan)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         let mut registered = Ok(());
         submitter.fill(ready, |outputs| {
             registered = run.bank.as_ref().map_or(Ok(()), |bank| bank.register_fill_parks(graph, index, window, outputs));
@@ -3475,10 +3652,10 @@ impl NativeTargetProgram {
     ) -> Result<seismic::NativeGraphFamilyActive<'a>, SubmitError> {
         if plan.workspace_bytes() > self.graphs.workspace_bytes() {
             if let Some(arena) = self.graphs.prefill_arena() {
-                return slot.activate_in(plan, &arena).map_err(device);
+                return slot.activate_in(plan, &arena).map_err(SubmitError::from);
             }
         }
-        slot.activate(plan).map_err(device)
+        slot.activate(plan).map_err(SubmitError::from)
     }
 
     /// Queue block `index`'s pass over merge set `set` of the chain's runs,
@@ -3488,19 +3665,28 @@ impl NativeTargetProgram {
     /// and never read), into the merged buffers its runs' backs combine
     /// from, and its reads into its group's `reads` record. It runs in that
     /// last run's workspace.
+    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &self,
         runs: &mut Branded<'_, TargetRun<'_>>,
         index: usize,
         set: std::ops::Range<usize>,
         window: u64,
+        closes_generation: bool,
+        shared_set_generation: bool,
         reads: Option<(&crate::experts::ExpertBank, usize)>,
         submitter: &mut StepSubmitter,
     ) -> Result<(), SubmitError> {
         // Attach cross-stream `cuStreamWaitEvent` on the `Copies` `PrefillFill`
         // completion signal for `(index, set, window)` before `Pass` runs on
         // `NativeQueue::Compute` (zero `routed_round`, zero `cuEventSynchronize`).
-        let tracked_pass = submitter.enqueue_prefill_dma(index, &set, window)?;
+        let tracked_pass = submitter.enqueue_prefill_dma(
+            index,
+            &set,
+            window,
+            closes_generation,
+            shared_set_generation,
+        )?;
         let launches = runs.len();
         let mut backs = runs
             .iter_mut()
@@ -3510,6 +3696,9 @@ impl NativeTargetProgram {
                 Some((run.region.start, class.rows, run))
             });
         let Some(head) = backs.next() else {
+            if let Some(mut tracked) = tracked_pass {
+                tracked.close_empty();
+            }
             return Ok(());
         };
         let first = head.0;
@@ -3525,12 +3714,12 @@ impl NativeTargetProgram {
         let chain_rows = crossing.routes.extents()[0];
         let view = first.min(chain_rows - pass_rows);
         let first = first - view;
-        let rows_of = |buffer: &seismic::Tensor| buffer.slice_leading(view, view + pass_rows).map_err(device);
+        let rows_of = |buffer: &seismic::Tensor| buffer.slice_leading(view, view + pass_rows).map_err(SubmitError::from);
         let mut bindings = bound.bindings_for(&graph.plan);
         let routes_override = submitter.prompt_routes_tensor(index);
         for (idx, (port, buffer)) in into.crossing.iter().zip(crossing.pass().iter()).enumerate() {
             let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
-            bindings.set(&self.unallocating(), port, &rows_of(buffer)?).map_err(device)?;
+            bindings.set(&self.unallocating(), port, &rows_of(buffer)?).map_err(SubmitError::from)?;
         }
         if let Some(bank) = &run.bank {
             bank.bind_window(graph, index, window, &self.unallocating(), &mut bindings).map_err(invalid)?;
@@ -3540,22 +3729,22 @@ impl NativeTargetProgram {
         if let Some((bank, record)) = reads {
             let at = bank.group_reads_at(record, set.start);
             for (port, words) in super::native_target_graph::placed_banks(bank, graph, index, at).map_err(invalid)? {
-                bindings.set(&self.unallocating(), port, &words).map_err(device)?;
+                bindings.set(&self.unallocating(), port, &words).map_err(SubmitError::from)?;
             }
         }
         bindings
-            .set(&self.unallocating(), &into.experts, &merged.experts.slice_leading(0, graph.ports.blocks).map_err(device)?)
-            .map_err(device)?;
-        bindings.set(&self.unallocating(), &into.inverse, &rows_of(&merged.inverse)?).map_err(device)?;
+            .set(&self.unallocating(), &into.experts, &merged.experts.slice_leading(0, graph.ports.blocks).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
+        bindings.set(&self.unallocating(), &into.inverse, &rows_of(&merged.inverse)?).map_err(SubmitError::from)?;
         for (port, entry) in [(&into.rows, rows), (&into.first, first)] {
             bindings
-                .set(&self.unallocating(), port, &merged.table.slice_leading(entry, entry + 1).map_err(device)?)
-                .map_err(device)?;
+                .set(&self.unallocating(), port, &merged.table.slice_leading(entry, entry + 1).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
         }
         let mut active = self.activate_target(run.launch.graph_workspace.slot_mut(), &graph.plan)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         submitter.queue(ready, |_| {})?;
         if let Some(tracked) = tracked_pass {
             submitter.flush_tracked_pass(tracked)?;
@@ -3613,9 +3802,9 @@ impl NativeTargetProgram {
                 .transpose()?;
             let mut bindings = bound.bindings_for(&graph.plan);
             if let Some(hidden) = graph.hidden.as_ref() {
-                bindings.set(&self.unallocating(), &hidden.rows, &run.hidden.rows).map_err(device)?;
+                bindings.set(&self.unallocating(), &hidden.rows, &run.hidden.rows).map_err(SubmitError::from)?;
                 match (&hidden.pre, &run.hidden.pre) {
-                    (Some(port), Some(pre)) => bindings.set(&self.unallocating(), port, pre).map_err(device)?,
+                    (Some(port), Some(pre)) => bindings.set(&self.unallocating(), port, pre).map_err(SubmitError::from)?,
                     (None, None) => {}
                     _ => return Err(invalid("a block graph's pre port disagrees with the carry it reads")),
                 }
@@ -3631,8 +3820,8 @@ impl NativeTargetProgram {
                     let carries = run.region.group.operands(run.region.place).map_err(invalid)?;
                     let mut bind = |ports: &CarryPorts, at: usize| {
                         let [rows, quantized] = &carries[at];
-                        bindings.set(&self.unallocating(), &ports.carry.rows, rows).map_err(device)?;
-                        bindings.set(&self.unallocating(), &ports.carry.quantized, quantized).map_err(device)
+                        bindings.set(&self.unallocating(), &ports.carry.rows, rows).map_err(SubmitError::from)?;
+                        bindings.set(&self.unallocating(), &ports.carry.quantized, quantized).map_err(SubmitError::from)
                     };
                     let read = match (operand_in, run.carried) {
                         (None, _) => None,
@@ -3665,7 +3854,7 @@ impl NativeTargetProgram {
             if let Some(unified) = &graph.unified_decode {
                 let bank = bank.ok_or_else(|| invalid("unified streamed decode graph without an expert bank"))?;
                 let flight = bank
-                    .prepare_unified_decode_flight(index, rows, unified.mask_hits_back)
+                    .prepare_unified_decode_flight(index, rows, unified.mask_hits_back, unified.direct_tier)
                     .map_err(invalid)?;
                 let guard = ReservedUnifiedFlight {
                     bank: bank.bank.clone(),
@@ -3674,7 +3863,7 @@ impl NativeTargetProgram {
                 };
                 unified
                     .bind_flight(&self.unallocating(), &flight, &mut bindings)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 reserved_unified = Some(guard);
             }
             if let Some(ports) = &graph.ports {
@@ -3684,18 +3873,18 @@ impl NativeTargetProgram {
                         let routes_override = submitter.prompt_routes_tensor(index);
                         for (idx, (port, buffer)) in ports.iter().zip(crossing.iter()).enumerate() {
                             let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
-                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
                     }
                     SplitPorts::Back(ports) => {
                         let SplitValues { crossing, merged } = run.region.group.split(index).map_err(invalid)?;
                         for (port, buffer) in ports.crossing.iter().zip(crossing.back().iter()) {
-                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
-                        bindings.set(&self.unallocating(), &ports.experts, &merged.experts).map_err(device)?;
+                        bindings.set(&self.unallocating(), &ports.experts, &merged.experts).map_err(SubmitError::from)?;
                         bindings
                             .set(&self.unallocating(), &ports.inverse, &run.region.rows(&merged.inverse, rows)?)
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                     }
                 }
             }
@@ -3719,7 +3908,7 @@ impl NativeTargetProgram {
                 );
                 active
                     .write_input(&inputs.sequence, &step_bytes(bank.sequence, bank.front, bank.actual_rows))
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 match &inputs.guesses {
                     Some(port) => {
                         let guesses = match state.tokens() {
@@ -3732,14 +3921,14 @@ impl NativeTargetProgram {
                                 return Err(invalid("a step of selected tokens on a load that fronts has no guesses"));
                             }
                         };
-                        bindings.set(&self.unallocating(), port, guesses).map_err(device)?;
+                        bindings.set(&self.unallocating(), port, guesses).map_err(SubmitError::from)?;
                     }
                     None => assert_eq!(bank.front, 0, "step {}'s graph of no token rows runs front rows", bank.sequence),
                 }
             }
             match (&graph.per_layer, &run.per_layer_rows) {
                 (None, _) => {}
-                (Some(port), Some(inputs)) => bindings.set(&self.unallocating(), port, inputs).map_err(device)?,
+                (Some(port), Some(inputs)) => bindings.set(&self.unallocating(), port, inputs).map_err(SubmitError::from)?,
                 (Some(_), None) => {
                     return Err(invalid("a per-layer block graph has no per-layer rows"));
                 }
@@ -3750,10 +3939,10 @@ impl NativeTargetProgram {
                 match state.tokens() {
                     TargetTokens::Host(..) => bindings
                         .set(&self.unallocating(), &ports.tokens, &self.kept_token_rows(&run.region, rows)?)
-                        .map_err(device)?,
+                        .map_err(SubmitError::from)?,
                     TargetTokens::Selected { selected, .. } => bindings
                         .set(&self.unallocating(), &ports.tokens, selected.tensor())
-                        .map_err(device)?,
+                        .map_err(SubmitError::from)?,
                 }
                 // Its table's rows: written by the host before the step's
                 // gate opens, from the step's tokens and the ones before.
@@ -3762,19 +3951,28 @@ impl NativeTargetProgram {
                     .stored
                     .get(&index)
                     .ok_or_else(|| invalid("an n-gram block has no stored table"))?;
-                let rows = self.stored_step_rows(index, batch, state, run.notice.as_ref())?;
-                let step = table.queue(rows).map_err(invalid)?;
-                submitter.reads(table.clone(), step.value);
+                let step = match run.stored_steps.remove(&index) {
+                    Some(step) => {
+                        submitter.activate_prequeued_read(table.clone(), step.value);
+                        step
+                    }
+                    None => {
+                        let rows = self.stored_step_rows(index, batch, state, run.notice.as_ref())?;
+                        let step = table.queue(rows).map_err(invalid)?;
+                        submitter.reads(table.clone(), step.value);
+                        step
+                    }
+                };
                 bindings
                     .set_timeline(ports.table.gate, &step.gate, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 bindings
                     .set_timeline(ports.table.read, &step.read, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             if let (Some(ports), Some(tap_rows)) = (&graph.taps, &tap_rows) {
                 let taps = self.graphs.prepared.block_taps(index);
-                bindings.set(&self.unallocating(), &ports.taps, tap_rows).map_err(device)?;
+                bindings.set(&self.unallocating(), &ports.taps, tap_rows).map_err(SubmitError::from)?;
                 let [entry, middle, output] = stage.taps();
                 for (port, tap) in [
                     (&ports.entry, taps.entry.filter(|_| entry)),
@@ -3784,7 +3982,7 @@ impl NativeTargetProgram {
                     match (port, tap) {
                         (Some(port), Some(tap)) => active
                             .write_input(port, &i32_bytes(&[tap as i32]))
-                            .map_err(device)?,
+                            .map_err(SubmitError::from)?,
                         (None, None) => {}
                         _ => return Err(invalid("a block's tap ports differ from its taps")),
                     }
@@ -3830,20 +4028,20 @@ impl NativeTargetProgram {
                         let used = batch_rows * top;
                         let packed = region_picks
                             .reshape(&[total])
-                            .map_err(device)?
+                            .map_err(SubmitError::from)?
                             .slice_leading(0, used)
-                            .map_err(device)?
+                            .map_err(SubmitError::from)?
                             .reshape(&[batch_rows, top])
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                         run.window.slice(&packed)?
                     };
-                    bindings.set(&self.unallocating(), &picked.plane, pooled.rows).map_err(device)?;
-                    bindings.set(&self.unallocating(), &picked.picks, &picks_view).map_err(device)?;
+                    bindings.set(&self.unallocating(), &picked.plane, pooled.rows).map_err(SubmitError::from)?;
+                    bindings.set(&self.unallocating(), &picked.picks, &picks_view).map_err(SubmitError::from)?;
                     if let Some(index) = &picked.index {
                         let index_keys = pooled
                             .index_keys
                             .ok_or_else(|| invalid("an indexed pooled source has no index keys"))?;
-                        bindings.set(&self.unallocating(), &index.index_keys, index_keys).map_err(device)?;
+                        bindings.set(&self.unallocating(), &index.index_keys, index_keys).map_err(SubmitError::from)?;
                         let pool_view = || -> Result<Tensor, SubmitError> {
                             let (pool_buf, pool_blocks) = run.region.group.pool(block_read).map_err(invalid)?;
                             let region_pool = run.region.rows(pool_buf, batch_rows)?;
@@ -3858,11 +4056,11 @@ impl NativeTargetProgram {
                                 let used = batch_rows * pool_spans * 2;
                                 let packed = region_pool
                                     .reshape(&[total])
-                                    .map_err(device)?
+                                    .map_err(SubmitError::from)?
                                     .slice_leading(0, used)
-                                    .map_err(device)?
+                                    .map_err(SubmitError::from)?
                                     .reshape(&[batch_rows, pool_spans, 2])
-                                    .map_err(device)?;
+                                    .map_err(SubmitError::from)?;
                                 run.window.slice(&packed)
                             }
                         };
@@ -3871,11 +4069,11 @@ impl NativeTargetProgram {
                             ListPorts::Visible { spans, pool: stored } => {
                                 tables.push((spans, LaunchControl::Visible { read: block_read }));
                                 if let Some(stored) = stored {
-                                    bindings.set(&self.unallocating(), stored, &pool_view()?).map_err(device)?;
+                                    bindings.set(&self.unallocating(), stored, &pool_view()?).map_err(SubmitError::from)?;
                                 }
                             }
                             ListPorts::Pool(listed) => {
-                                bindings.set(&self.unallocating(), listed, &pool_view()?).map_err(device)?;
+                                bindings.set(&self.unallocating(), listed, &pool_view()?).map_err(SubmitError::from)?;
                             }
                         }
                         if let Some(own) = &index.own {
@@ -3885,10 +4083,10 @@ impl NativeTargetProgram {
                             ));
                             match (&own.window, pooled.window) {
                                 (Some(window), Some((window_read, [window_rows, window_coordinates]))) => {
-                                    bindings.set(&self.unallocating(), &window.rows, window_rows).map_err(device)?;
+                                    bindings.set(&self.unallocating(), &window.rows, window_rows).map_err(SubmitError::from)?;
                                     bindings
                                         .set(&self.unallocating(), &window.coordinates, window_coordinates)
-                                        .map_err(device)?;
+                                        .map_err(SubmitError::from)?;
                                     tables.push((&window.visible, LaunchControl::Visible { read: window_read }));
                                     tables.push((
                                         &window.destinations,
@@ -3900,7 +4098,7 @@ impl NativeTargetProgram {
                             }
                         }
                         for (port, control) in tables {
-                            bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                         }
                     }
                 }
@@ -3922,15 +4120,20 @@ impl NativeTargetProgram {
                         (&planes.window_coordinates, window_coordinates),
                         (&planes.block_keys, block_keys),
                     ] {
-                        bindings.set(&self.unallocating(), port, plane).map_err(device)?;
+                        bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
                     }
                     let read = |read| LaunchControl::Visible { read };
                     let index_tables = tables.index.iter().flat_map(|index| {
                         [
-                            (&index.block_visible, read(block_read)),
-                            (&index.complete, LaunchControl::Complete { read: block_read }),
-                            (&index.units, LaunchControl::Units { read: block_read }),
+                            Some((&index.block_visible, read(block_read))),
+                            Some((&index.complete, LaunchControl::Complete { read: block_read })),
+                            index
+                                .units
+                                .as_ref()
+                                .map(|units| (units, LaunchControl::Units { read: block_read })),
                         ]
+                        .into_iter()
+                        .flatten()
                     });
                     for (port, control) in [
                         (&tables.window_visible, read(window_read)),
@@ -3940,7 +4143,7 @@ impl NativeTargetProgram {
                     .into_iter()
                     .chain(index_tables)
                     {
-                        bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                        bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                     }
                 }
                 let (read, history) = state.history(LayerRef::Target(index as u32))?;
@@ -3950,7 +4153,7 @@ impl NativeTargetProgram {
                     ));
                 }
                 for (port, plane) in ports.iter().zip(history) {
-                    bindings.set(&self.unallocating(), port, plane).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
                 }
                 // A listing class sealed for more segments than the
                 // launch has reads its spans padded.
@@ -3964,11 +4167,11 @@ impl NativeTargetProgram {
                     (fresh, LaunchControl::Fresh { read }),
                     (destinations, LaunchControl::Destinations { read }),
                 ] {
-                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                 }
                 match (history_tiles, &listed_tiles) {
                     (Some(tiles), Some((_, bytes))) => {
-                        active.write_input(&tiles.port, bytes).map_err(device)?
+                        active.write_input(&tiles.port, bytes).map_err(SubmitError::from)?
                     }
                     (None, None) => {}
                     _ => {
@@ -3989,7 +4192,7 @@ impl NativeTargetProgram {
                                 .get(run.recurrent_component + offset)
                                 .ok_or_else(|| invalid("recurrent bank arena is absent"))?,
                         )
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 for (port, control) in [
                     (&recurrent.segments, LaunchControl::Segments),
@@ -3998,28 +4201,18 @@ impl NativeTargetProgram {
                     (&recurrent.previous_tape, LaunchControl::PreviousTape),
                     (&recurrent.following_bank, LaunchControl::FollowingBank),
                 ] {
-                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                 }
             }
-            let mut registered = Ok(());
             // A sampled step times each block whose routed layer streams.
             let sampled = bank.is_some_and(|bank| bank.samples(graph));
             let mut reserved_unified = reserved_unified;
             let (next, spans) = rotation.run_free(&graph.plan, |outputs| {
-                let ready = active.attach(bindings, outputs).map_err(device)?;
+                let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
                 submitter.queue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs| {
-                    registered = bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs));
+                    bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs).map_err(invalid))
                 })
             })?;
-            registered.map_err(invalid)?;
-            // Keep GPU-CPU pipeline flush cadence at most 4 layers while never
-            // exceeding half the decode source-table ring.
-            let flush_bound = bank
-                .map(|bank| (bank.bank.transport().decode_source_slot_count() / 2).clamp(1, 4))
-                .unwrap_or(1);
-            if submitter.pending_unified.len() + submitter.unflushed_unified >= flush_bound {
-                submitter.flush()?;
-            }
             if let (Some(bank), Some(spans)) = (bank, spans) {
                 bank.block_sampled(graph, index, spans).map_err(invalid)?;
             }
@@ -4071,8 +4264,13 @@ impl NativeTargetProgram {
             residual,
             hidden,
             first_commit,
+            stored_steps,
             ..
         } = run;
+        debug_assert!(
+            stored_steps.is_empty(),
+            "pre-queued stored-table steps were not all consumed by run_stage"
+        );
         if let Some(boundary) = state.0.boundary() {
             let features = &result
                 .as_ref()
@@ -4082,18 +4280,21 @@ impl NativeTargetProgram {
             let source = features
                 .tensor()
                 .slice_leading(row as u64, row as u64 + 1)
-                .map_err(device)?;
-            let destination = boundary.allocation().tensor().map_err(device)?;
+                .map_err(SubmitError::from)?;
+            let destination = boundary
+                .allocation()
+                .tensor()
+                .map_err(|error| SubmitError::execution(error.to_string()))?;
             let copy = self.boundary_copy()?;
             let mut bindings = copy.plan.bindings();
-            bindings.set(&self.unallocating(), &copy.source, &source).map_err(device)?;
+            bindings.set(&self.unallocating(), &copy.source, &source).map_err(SubmitError::from)?;
             bindings
                 .set(&self.unallocating(), &copy.destination, destination)
-                .map_err(device)?;
-            let mut slot = copy.plan.new_slot(&self.unallocating()).map_err(device)?;
+                .map_err(SubmitError::from)?;
+            let mut slot = copy.plan.new_slot(&self.unallocating()).map_err(SubmitError::from)?;
             let ready = slot
-                .attach(bindings, copy.plan.new_outputs(&self.unallocating()).map_err(device)?)
-                .map_err(device)?;
+                .attach(bindings, copy.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})?;
         }
         let last_commit = Instant::now();
@@ -4154,7 +4355,7 @@ impl RowWindow {
     /// The window's rows of a tensor over the batch rows.
     fn slice(self, rows: &Tensor) -> Result<Tensor, SubmitError> {
         rows.slice_leading(self.first, self.first + self.rows)
-            .map_err(device)
+            .map_err(SubmitError::from)
     }
 
     /// Batch row `row` as a row of the window.
@@ -4341,7 +4542,7 @@ impl GraphControls {
                 .zip(&bytes)
                 .map(|((_, extents), bytes)| (Element::i32(), extents.as_slice(), bytes.as_ref()))
                 .collect::<Vec<_>>();
-            slot.upload(&tensors).map_err(device)?
+            slot.upload(&tensors).map_err(SubmitError::from)?
         };
         let launch = controls
             .into_iter()

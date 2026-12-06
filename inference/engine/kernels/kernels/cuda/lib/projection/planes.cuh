@@ -132,17 +132,55 @@ __device__ __forceinline__ void scan(const u8 *source, u32 first, u32 rows, u32 
                 }
             }
         } else {
+            // Quarter-tiled accumulation: decode 8 codes per vocabulary row per
+            // quarter, load and unpack each output row's 16-byte activation
+            // quarter once and share it across all ROWS vocabulary rows. Cuts
+            // shared loads + unpacks by ROWS and peak live registers while
+            // keeping the exact bit-for-bit FMA reduction order.
+            float dot[ROWS][MAXM];
 #pragma unroll
-            for (u32 r = 0; r < ROWS; ++r) {
-                const auto codes = view.decode(group[r]);
+            for (u32 r = 0; r < ROWS; ++r)
+#pragma unroll
+                for (u32 m = 0; m < MAXM; ++m)
+                    dot[r][m] = 0.0f;
+#pragma unroll
+            for (u32 q = 0; q < 4u; ++q) {
+                float qc[ROWS][8];
+#pragma unroll
+                for (u32 r = 0; r < ROWS; ++r)
+                    view.decode_quarter(group[r], q, qc[r]);
 #pragma unroll
                 for (u32 m = 0; m < MAXM; ++m) {
                     if (m >= rows)
                         break;
-                    const X x = load_staged(staged, m, lane);
-                    acc[r][m] = view.add(acc[r][m], group[r], codes, x, m, lane);
+                    const uint4 w = staged[(m * 4u + q) * 32u + lane];
+                    const float2 p0 = Act::unpack2(w.x);
+                    const float2 p1 = Act::unpack2(w.y);
+                    const float2 p2 = Act::unpack2(w.z);
+                    const float2 p3 = Act::unpack2(w.w);
+#pragma unroll
+                    for (u32 r = 0; r < ROWS; ++r) {
+                        float d = dot[r][m];
+                        d = seismic_fma_rn(qc[r][0], p0.x, d);
+                        d = seismic_fma_rn(qc[r][1], p0.y, d);
+                        d = seismic_fma_rn(qc[r][2], p1.x, d);
+                        d = seismic_fma_rn(qc[r][3], p1.y, d);
+                        d = seismic_fma_rn(qc[r][4], p2.x, d);
+                        d = seismic_fma_rn(qc[r][5], p2.y, d);
+                        d = seismic_fma_rn(qc[r][6], p3.x, d);
+                        d = seismic_fma_rn(qc[r][7], p3.y, d);
+                        dot[r][m] = d;
+                    }
                 }
             }
+#pragma unroll
+            for (u32 r = 0; r < ROWS; ++r)
+#pragma unroll
+                for (u32 m = 0; m < MAXM; ++m) {
+                    if (m >= rows)
+                        break;
+                    acc[r][m] = view.finish_dot(acc[r][m], group[r], dot[r][m], m, lane);
+                }
         }
     }
 #pragma unroll

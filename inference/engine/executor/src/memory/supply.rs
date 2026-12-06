@@ -168,22 +168,54 @@ pub(crate) fn cuda_primary_ctx_reserve(
     }
 }
 
-/// Elastic VRAM cache reserve for discrete Vulkan devices so background
-/// expert-bank growth leaves enough free VRAM for serving-time
-/// `Contract::Upload` argument chunks on ReBAR VRAM (`256 KiB` per chunk),
-/// driver pipeline/command-pool/scratch growth, and external graphics/compute
-/// clients instead of exhausting `allocatable()` right after post-load bank
-/// growth and failing with `device_lost`.
+/// Elastic VRAM cache reserve for discrete devices whose memory manager needs
+/// projected-occupancy eviction / residency headroom (discrete Vulkan under
+/// AMDGPU/RADV TTM and Windows WDDM discrete CUDA under VidMm), evaluated at
+/// `projected_used` (live heap usage plus proposed elastic cache growth).
+///
+/// Below the 75% spill point (`projected_used <= 3 * capacity / 4`), reserves
+/// only the baseline `(capacity / 32).min(512 MiB)` (256 MiB at 8 GiB), so
+/// banks that fit comfortably below the spill point are never shrunk. Above
+/// the spill point, ramps smoothly at `2 * (projected_used - 3 * capacity / 4)`
+/// (capped at `2560 MiB`) so saturating elastic bank import leaves TTM / WDDM
+/// VidMm residency, page-table, and submission headroom before one-shot import
+/// or post-startup settle fills VRAM. Both the reserve and `capacity - reserve`
+/// are continuous and strictly monotone in `capacity`.
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
-pub(crate) fn discrete_device_cache_reserve(capacity: u64) -> u64 {
+pub(crate) fn discrete_device_cache_reserve(capacity: u64, projected_used: u64) -> u64 {
     const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    if capacity < 4 * GIB {
-        return (capacity / 8).min(384 * MIB);
+    let base = (capacity / 32).min(512 * MIB);
+    let spill_point = (capacity / 4).saturating_mul(3);
+    let extra = projected_used
+        .min(capacity)
+        .saturating_sub(spill_point)
+        .saturating_mul(2)
+        .min(2560 * MIB);
+    base.saturating_add(extra).min(capacity)
+}
+
+/// Largest owned VRAM occupancy `u <= process_budget` satisfying
+/// `u + discrete_device_cache_reserve(capacity, external_used + u) <= process_budget`.
+///
+/// Accounts for `external_used` held by other processes on the same heap so
+/// total heap occupancy (`external_used + u`) never violates the TTM spill
+/// margin. Continuous and strictly monotone in `capacity` and `process_budget`.
+pub(crate) fn discrete_device_safe_occupancy(capacity: u64, external_used: u64, process_budget: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    let base = (capacity / 32).min(512 * MIB);
+    let max_with_base = process_budget.saturating_sub(base);
+    let spill_point = (capacity / 4).saturating_mul(3);
+    if external_used.saturating_add(max_with_base) <= spill_point {
+        return max_with_base;
     }
-    (capacity / 32).clamp(384 * MIB, 512 * MIB)
+    let rhs = u128::from(max_with_base)
+        .saturating_add(u128::from(spill_point) * 2)
+        .saturating_sub(u128::from(external_used) * 2);
+    let ramp = u64::try_from(rhs / 3).unwrap_or(u64::MAX);
+    let capped = max_with_base.saturating_sub(2560 * MIB);
+    ramp.max(capped).min(max_with_base)
 }
 
 /// Parse Linux `/proc/zoneinfo` `high` watermarks plus `/proc/sys/vm/min_free_kbytes`
@@ -289,6 +321,10 @@ pub struct Reading {
     /// `0` on host stores. Never subtracted from `budget()` or resident
     /// admission `room()`.
     cache_reserve: u64,
+    /// When true (discrete Vulkan), elastic bank growth evaluates
+    /// `discrete_device_cache_reserve(total, projected_used)` including
+    /// proposed growth rather than using a fixed reserve.
+    pressure_cache_reserve: bool,
     /// A unified device's grant over host RAM (§4.3).
     grant: Option<HostGrant>,
     /// Host RAM's paging signals, where the store is host RAM.
@@ -371,6 +407,7 @@ impl Reading {
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
+            pressure_cache_reserve: false,
             grant: None,
             paging: Some(Paging {
                 harm: sample.harm,
@@ -476,7 +513,7 @@ impl Reading {
     pub fn device(capacity: u64, free: u64, lag: seismic::Lag) -> Self {
         assert!(free <= capacity, "invariant violated: a device's grant leaves {free} of its {capacity} bytes");
         let supply = seismic::Supply { free_beyond_target: i64::try_from(free).expect("a store's bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
-        Self { total: capacity, supply, reclaim_band: 0, cache_reserve: 0, grant: None, paging: None, own_reclaimed: None, lag }
+        Self { total: capacity, supply, reclaim_band: 0, cache_reserve: 0, pressure_cache_reserve: false, grant: None, paging: None, own_reclaimed: None, lag }
     }
 
     /// Attach an elastic-cache-only headroom reserve to a discrete device
@@ -484,6 +521,18 @@ impl Reading {
     pub fn with_cache_reserve(mut self, reserve: u64) -> Self {
         self.cache_reserve = reserve.min(self.total);
         self
+    }
+
+    /// Mark this discrete device reading as using projected-occupancy TTM /
+    /// WDDM VidMm headroom (`discrete_device_cache_reserve` /
+    /// `discrete_device_safe_occupancy`).
+    pub fn with_pressure_cache_reserve(mut self) -> Self {
+        self.pressure_cache_reserve = true;
+        self
+    }
+
+    pub(crate) fn pressure_cache_reserve(&self) -> bool {
+        self.pressure_cache_reserve
     }
 
     /// Elastic-cache-only headroom reserved below `budget()`:

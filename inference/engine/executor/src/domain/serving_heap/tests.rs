@@ -2081,3 +2081,326 @@ fn head_and_vision_mutually_exclude_via_host_park_on_discrete_and_unload_on_unif
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// Idle optional components are valued from their measured import+bind time
+/// (even without streamed `expert_measures`), with at least one use credited
+/// so freshly loaded components are never treated as zero-cost cache.
+#[test]
+fn idle_drafter_valued_from_measured_import_seconds() {
+    use crate::memory::ledger::{CacheKind, Holding, Value};
+    let (directory, mut domain, _bindings, ledger) = holding_an_idle_drafter("idle-drafter-import-seconds", false);
+    domain.served.drafter_import_seconds = 4.8;
+    domain.value_cache(None).unwrap();
+    let drafter_value = ledger
+        .entries()
+        .into_iter()
+        .find(|entry| entry.holding == Holding::Cache(CacheKind::Drafter))
+        .expect("idle drafter entry")
+        .value;
+    let expected = Value::recompute(4.8, 1, std::num::NonZeroU64::new(4096).unwrap());
+    assert_eq!(drafter_value, expected, "drafter cache must reflect measured import seconds");
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn served_surrender_rate_scales_proportionally_across_class_sizes() {
+    let mut served = super::Served::default();
+    assert_eq!(served.graph_slots_surrender_seconds_for(1_000_000_000, true), None);
+    assert_eq!(served.graph_slots_surrender_seconds_for(1_000_000_000, false), None);
+
+    // Observe surrender at `1 GB` (`0.1 s`), then value at `1 GB` and `2 GB`:
+    // - Discrete CUDA (`scale_by_bytes = true`) scales proportionally (`0.1 s -> 0.2 s`).
+    // - Non-discrete (`scale_by_bytes = false`) preserves raw `0.1 s` verbatim.
+    let bytes_1 = 1_000_000_000_u64;
+    let bytes_2 = 2 * bytes_1;
+    served.record_graph_slots_surrender(0.1, bytes_1);
+
+    let cuda_1 = served.graph_slots_surrender_seconds_for(bytes_1, true).unwrap();
+    let cuda_2 = served.graph_slots_surrender_seconds_for(bytes_2, true).unwrap();
+    assert!((cuda_1 - 0.1).abs() < 1e-12, "expected 0.1s at 1 GB on discrete CUDA, got {cuda_1}");
+    assert!((cuda_2 - 0.2).abs() < 1e-12, "expected 0.2s at 2 GB on discrete CUDA, got {cuda_2}");
+
+    let fallback_1 = served.graph_slots_surrender_seconds_for(bytes_1, false).unwrap();
+    let fallback_2 = served.graph_slots_surrender_seconds_for(bytes_2, false).unwrap();
+    assert!((fallback_1 - 0.1).abs() < 1e-12, "expected raw 0.1s at 1 GB on non-discrete, got {fallback_1}");
+    assert!((fallback_2 - 0.1).abs() < 1e-12, "expected raw 0.1s preserved at 2 GB on non-discrete, got {fallback_2}");
+
+    // Zero-byte detach: byte-scaled rate returns None while raw preserves observed seconds.
+    served.record_graph_slots_surrender(0.05, 0);
+    assert_eq!(served.graph_slots_surrender_s_per_byte(), None);
+    assert!((served.graph_slots_surrender_raw_seconds().unwrap() - 0.05).abs() < 1e-12);
+}
+
+/// Across multiple prompt groups (`prompt_groups = 1, 2, 4`) with proportional
+/// `decode_steps`, `value_idle_class` must scale `CacheKind::GraphSlots` by
+/// `prompt_groups` alongside `CacheKind::Bank`'s multi-step horizon, instead of
+/// pinning `GraphSlots` at `uses = 1` so `Bank` unconditionally evicts warm
+/// `GraphSlots` after the first prompt (preventing prompt-to-prompt slot thrash).
+#[test]
+fn idle_graph_slots_do_not_yield_to_bank_across_multiple_prompts() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::CommittedKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        // Price marginal bank savings at low value relative to a heavy
+        // `IdleClass` rebuild cost so prompt 1 keeps `GraphSlots` ahead of
+        // extra `Bank` slots.
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        let idle_bytes = 64 * (1 << 20);
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+            .expect("claim idle graph slots");
+        ledger
+            .change(|_| claim.entry().take(&claim.entry().change(), idle_bytes, seismic::memory::Wiring::Pageable))
+            .expect("allocate idle graph slots");
+        ledger.change(|_| domain.idle_class.idle(None, [claim]));
+        domain.idle_class.record_rebuild(5.0, false);
+
+        let steps_per_prompt = domain.prior().unwrap().decode_steps().max(1);
+        for prompt_groups in [1u64, 2, 4] {
+            domain.served.prompt_groups = prompt_groups;
+            domain.served.decode_steps = prompt_groups * steps_per_prompt;
+            domain.value_cache(None).unwrap();
+            assert!(
+                !ledger.estimate().graph_slots_yield_to_bank(),
+                "{backend:?}: GraphSlots valuation must scale with prompt_groups={prompt_groups} and never yield to Bank across prompts"
+            );
+        }
+
+        let released = domain.idle_class.release();
+        for cached in &released {
+            let bytes = cached.bytes();
+            ledger.change(|_| cached.entry().freed(&cached.entry().change(), bytes, seismic::memory::Wiring::Pageable));
+        }
+        drop(released);
+    }
+}
+
+/// Partial and full ledger takes move `IdleClass` bytes from `bytes` to
+/// `releasing` before `release_yielded` or `release_idle_class_now` detaches
+/// the group. Surrender measurement must record the full detached device bytes
+/// (`bytes + releasing`) so a full take never erases the learned rate and a
+/// partial take never overstates `s_per_byte`, while zero-device-byte detaches
+/// preserve any prior sample.
+#[test]
+fn idle_graph_slots_surrender_records_full_detached_bytes_across_partial_and_full_takes() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::domain::serving_heap::Yielded;
+    use crate::memory::ledger::{CacheKind, CommittedKind, Frees, ReliefBoundary};
+
+    let idle_bytes = 64 * (1 << 20);
+    let places = std::num::NonZeroUsize::new(1).unwrap();
+    let yield_graph_slots = |ledger: &Ledger, bytes: u64| {
+        let excluded = [CacheKind::Spare, CacheKind::Bank];
+        let plan = ledger
+            .plan_relief(bytes, Relief::CacheExcluding(&excluded), Frees::Room)
+            .expect("relief plan covers IdleClass GraphSlots");
+        ledger.change(|keeping| {
+            ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight)
+        });
+    };
+
+    for backend in bank_backends() {
+        let setup_case = || {
+            let (mut domain, mut bindings) = banked(backend, 4, 4);
+            domain.shrink_state(&mut bindings, wake()).unwrap();
+            domain.family.release_group_retired = true;
+            let ledger = domain.resources.ledgers().device().clone();
+            let start = Instant::now();
+            read(&ledger, start + Duration::from_millis(100));
+            read(&ledger, start + Duration::from_millis(200));
+            // Price bank slots well above IdleClass and attach held group places.
+            price_growth(&mut domain, &mut bindings, misses_at(2, 1000));
+            let claim = ledger
+                .change(|keeping| {
+                    ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes)
+                })
+                .expect("claim idle graph slots");
+            ledger
+                .change(|_| {
+                    claim.entry().take(
+                        &claim.entry().change(),
+                        idle_bytes,
+                        seismic::memory::Wiring::Pageable,
+                    )
+                })
+                .expect("allocate idle graph slots");
+            ledger.change(|_| domain.idle_class.idle(Some(places), [claim]));
+            domain.idle_class.record_rebuild(0.0001, false);
+            domain.value_cache(None).unwrap();
+            domain.served.record_graph_slots_surrender(0.5, idle_bytes);
+            (domain, bindings, ledger)
+        };
+
+        // 1. 75% partial ledger take before `release_yielded`: must record full
+        // `idle_bytes` (never the remaining 25% `idle_bytes / 4`, which would 4x-overstate).
+        {
+            let (mut domain, mut bindings, ledger) = setup_case();
+            let device_store = ledger.store();
+            let take_75 = idle_bytes * 3 / 4;
+            yield_graph_slots(&ledger, take_75);
+            assert_eq!(domain.idle_class.bytes_in(&device_store), idle_bytes - take_75);
+            assert_eq!(domain.idle_class.detached_bytes_in(&device_store), idle_bytes);
+            assert!(matches!(
+                domain.release_yielded(&mut bindings, wake()).unwrap(),
+                Yielded::Pending
+            ));
+            let rate_after_partial = domain
+                .served
+                .graph_slots_surrender_s_per_byte()
+                .expect("partial take preserves s/byte");
+            assert_eq!(
+                domain.served.graph_slots_surrender.map(|(bytes, _)| bytes),
+                Some(idle_bytes),
+                "{backend:?}: 75% take must record full detached bytes, not remaining 25%"
+            );
+            let raw_partial = domain.served.graph_slots_surrender_raw_seconds().unwrap();
+            assert!(raw_partial < 0.05, "{backend:?}: release_yielded must update raw seconds");
+            if raw_partial > 0.0 {
+                let implied_bytes = raw_partial / rate_after_partial;
+                assert!(
+                    (implied_bytes - idle_bytes as f64).abs() <= 1.0,
+                    "{backend:?}: rate must reflect full {idle_bytes}, implied {implied_bytes}"
+                );
+            }
+        }
+
+        // 2. 100% full ledger take before `release_yielded`: `idle_class.bytes_in`
+        // drops to 0, yet `detached_bytes` must record full `idle_bytes` so a prior
+        // CUDA rate is updated accurately rather than zeroed to `None`.
+        {
+            let (mut domain, mut bindings, ledger) = setup_case();
+            let device_store = ledger.store();
+            yield_graph_slots(&ledger, idle_bytes);
+            assert_eq!(domain.idle_class.bytes_in(&device_store), 0);
+            assert_eq!(domain.idle_class.detached_bytes_in(&device_store), idle_bytes);
+            assert!(matches!(
+                domain.release_yielded(&mut bindings, wake()).unwrap(),
+                Yielded::Pending
+            ));
+            assert!(
+                domain.served.graph_slots_surrender_s_per_byte().is_some(),
+                "{backend:?}: 100% full take must never erase s/byte to None"
+            );
+            assert_eq!(
+                domain.served.graph_slots_surrender.map(|(bytes, _)| bytes),
+                Some(idle_bytes),
+                "{backend:?}: 100% take must record full detached bytes"
+            );
+            assert!(domain.served.graph_slots_surrender_raw_seconds().unwrap() < 0.05);
+        }
+
+        // 3. `release_idle_class_now` after a 75% partial take must measure and
+        // record full detached device bytes, and a subsequent zero-device-byte
+        // detach must preserve a prior good surrender rate.
+        {
+            let (mut domain, _bindings, ledger) = setup_case();
+            let take_75 = idle_bytes * 3 / 4;
+            yield_graph_slots(&ledger, take_75);
+            domain.release_idle_class_now().unwrap();
+            assert!(domain.served.graph_slots_surrender_s_per_byte().is_some());
+            assert_eq!(
+                domain.served.graph_slots_surrender.map(|(bytes, _)| bytes),
+                Some(idle_bytes),
+                "{backend:?}: release_idle_class_now must record full detached bytes"
+            );
+            assert!(domain.served.graph_slots_surrender_raw_seconds().unwrap() < 0.05);
+
+            domain.served.record_graph_slots_surrender(0.5, idle_bytes);
+            let prior_rate = domain.served.graph_slots_surrender_s_per_byte();
+            ledger.change(|_| domain.idle_class.idle(Some(places), std::iter::empty()));
+            domain.release_idle_class_now().unwrap();
+            assert_eq!(domain.served.graph_slots_surrender_s_per_byte(), prior_rate);
+            assert_eq!(domain.served.graph_slots_surrender, Some((idle_bytes, 0.5)));
+        }
+    }
+}
+
+/// Evicting `IdleClass` (`CacheKind::GraphSlots`) on the `grow_expert_bank_to`
+/// path must detach held places via `release_idle_class_slots` and record
+/// `graph_slots_surrender` identically to `release_yielded`.
+#[test]
+fn grow_expert_bank_evicting_idle_graph_slots_records_surrender() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::CommittedKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 2);
+        domain.family.release_group_retired = true;
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        // Park idle `GraphSlots` holding places (`2 * row`), then claim enough
+        // active `Load` memory so `est.free() < row` forces `grow_expert_bank_to`
+        // (`2 -> 4`, needing `2 * row`) to evict `IdleClass`.
+        let idle_bytes = row * 2;
+        let idle_claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+            .expect("claim idle graph slots");
+        ledger
+            .change(|_| idle_claim.entry().take(&idle_claim.entry().change(), idle_bytes, seismic::memory::Wiring::Pageable))
+            .expect("allocate idle graph slots");
+        ledger.change(|_| {
+            domain.idle_class.idle(Some(std::num::NonZeroUsize::new(1).unwrap()), [idle_claim]);
+        });
+        domain.idle_class.record_rebuild(0.0001, false);
+
+        let filler_bytes = ledger
+            .estimate()
+            .free()
+            .saturating_sub(ledger.estimate().guarantee())
+            .saturating_sub(row / 2);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("claim load filler leaving free < growth target");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("allocate load filler");
+        read(&ledger, start + Duration::from_millis(300));
+
+        assert_eq!(domain.served.graph_slots_surrender_raw_seconds(), None);
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        assert!(
+            ledger.estimate().graph_slots_yield_to_bank(),
+            "{backend:?}: GraphSlots must yield to Bank before grow eviction"
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let step = domain
+            .follow_cache_targets(
+                &mut bindings,
+                wake(),
+                crate::CompletionWake::new(move || {
+                    let _ = done_tx.send(());
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            step,
+            Followed::Grew(BankStep::Deferred),
+            "{backend:?}: evicting held GraphSlots must start async release and defer grow"
+        );
+        assert!(
+            domain.served.graph_slots_surrender_raw_seconds().is_some(),
+            "{backend:?}: grow_expert_bank_to eviction must record graph_slots_surrender raw seconds"
+        );
+        assert!(
+            domain.served.graph_slots_surrender_s_per_byte().is_some(),
+            "{backend:?}: grow_expert_bank_to eviction must record graph_slots_surrender s/byte"
+        );
+
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("release worker finishes");
+        assert!(domain.advance_slot_release().is_some(), "{backend:?}");
+        drop(filler);
+    }
+}

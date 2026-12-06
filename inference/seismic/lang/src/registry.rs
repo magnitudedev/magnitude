@@ -189,13 +189,14 @@ impl BackendName {
         }
     }
 
-    /// Whether the backend supports asynchronous Copy-Engine tier DMA landing,
-    /// double-buffered VRAM raw staging, and protocol-ordered concurrent
-    /// `Fill`/`Compute` access on lent bank allocations.
+    /// Whether the backend supports asynchronous Copy-Engine tier DMA landing
+    /// (`DecodeFront -> DMA -> DecodeBack` via `routed_stage_host` +
+    /// `DecodeReactor` + `TransferQueue`) and protocol-ordered concurrent
+    /// transfer/compute access on lent bank allocations.
     pub const fn supports_async_tier_dma(self) -> bool {
         match self {
-            BackendName::Cuda => true,
-            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => false,
+            BackendName::Cuda | BackendName::Vulkan => true,
+            BackendName::Cpu | BackendName::Metal => false,
         }
     }
 

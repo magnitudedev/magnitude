@@ -1335,7 +1335,7 @@ impl ResidencyStore {
                     .collect();
                 let urgent = seismic_io::Urgent { parts, records: magnitude_batching::MAX_CLASS_ROWS as u64 };
                 Ok(crate::stored_table::RowRange {
-                    source: seismic_io::Reader::of_urgent(&*tensor.source, seismic_io::CachePolicy::Uncached, &urgent)?,
+                    source: seismic_io::Reader::of_urgent(&*tensor.source, seismic_io::CachePolicy::Cached, &urgent)?,
                     first: tensor.offset,
                     bytes: usize::try_from(range).map_err(|_| invalid("a table row's range exceeds the host address range"))?,
                 })

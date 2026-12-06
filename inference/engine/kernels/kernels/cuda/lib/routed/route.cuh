@@ -37,10 +37,15 @@ struct Selection {
             SEISMIC_EXPERT_SCALE_STRIDE_0                                                                 \
     }
 
-// One row's selection by one warp (`rank_row`, its keys to `keys`).
-template <class Logit, class Keys = selection::NoKeys>
+struct NoRoutes {
+    __device__ __forceinline__ void operator()(unsigned, int) const {}
+};
+
+// One row's selection by one warp (`rank_row`, its keys to `keys`, optional chosen-expert sink `on_route`).
+template <class Logit, class Keys = selection::NoKeys, class RoutesSink = NoRoutes>
 __device__ __forceinline__ void select_row(Logit logit, const Selection &out, unsigned long long row, unsigned lane,
-                                           const seismic_words_t &seismic_words_value, Keys keys = Keys{}) {
+                                           const seismic_words_t &seismic_words_value, Keys keys = Keys{},
+                                           RoutesSink on_route = RoutesSink{}) {
     constexpr unsigned K = SEISMIC_DIM_K;
     const Ranked ranked = rank_row(logit, lane, keys);
     float denominator = 0.0f;
@@ -51,14 +56,26 @@ __device__ __forceinline__ void select_row(Logit logit, const Selection &out, un
         return;
     for (unsigned slot = 0; slot < K; ++slot) {
         const unsigned rank = K - 1 - slot;
-        out.routes[row * out.route_row + slot * out.route_slot] = ranked.winners[rank];
+        const int expert = ranked.winners[rank];
+        out.routes[row * out.route_row + slot * out.route_slot] = expert;
+        on_route(slot, expert);
         float score = out.normalize ? ranked.chosen[rank] / denominator : ranked.chosen[rank];
         if (SEISMIC_DIM_ES != 0)
             score = seismic_mul_rn(score,
-                out.expert_scale[static_cast<unsigned long long>(ranked.winners[rank]) * out.expert_scale_stride]);
+                out.expert_scale[static_cast<unsigned long long>(expert) * out.expert_scale_stride]);
         out.scores.put(row * out.score_row + slot * out.score_slot, score);
     }
     out.coefficient.put(row * out.coefficient_row, 1.0f / (1.0f + expf(-logit(SEISMIC_DIM_E))));
+}
+
+// The winning block's multi-row selection over [M, E + 1] logits in global scratch.
+static __device__ __forceinline__ void select_rows(const Selection &out, const float *logits, unsigned M,
+                                                const seismic_words_t &seismic_words_value) {
+    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
+    for (unsigned row = warp; row < M; row += warps) {
+        const float *row_logits = logits + static_cast<unsigned long long>(row) * (SEISMIC_DIM_E + 1);
+        select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, out, row, lane, seismic_words_value);
+    }
 }
 
 } // namespace route

@@ -197,10 +197,14 @@ native pool_rows for metal from "metal/pool_rows.metal":
 native pool_rows for cuda from "cuda/pool_rows.cu":
     static (P, S, GT, PR, TN, RA, RT, RATE)
     where RA <= 1 and RT <= 1 and (2 * P + S) % 32 == 0 and RATE <= 16
-    launch pool_rows_append:
+    launch pool_rows_fused when M <= 8 and M * (2 * P + S) * 4 <= device.shared_bytes_per_group:
+        threadgroups (1, 1, 1)
+        threads_per_threadgroup (M * 32, 1, 1)
+        shared_bytes (M * (2 * P + S) * 4)
+    launch pool_rows_append when M > 8 or M * (2 * P + S) * 4 > device.shared_bytes_per_group:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (32, 1, 1)
-    launch pool_rows_complete:
+    launch pool_rows_complete when M > 8 or M * (2 * P + S) * 4 > device.shared_bytes_per_group:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (32, 1, 1)
         shared_bytes ((2 * P + S) * 4)

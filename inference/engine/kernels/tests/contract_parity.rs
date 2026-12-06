@@ -738,6 +738,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         token_confidence,
         draft_convolve_input,
         draft_convolve_residual,
+        draft_convolve_residual_norm,
         draft_gated_rows,
         draft_top_k,
         draft_path_step,
@@ -1191,9 +1192,13 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&metal_mla, "MATRIX"), 2);
     assert_eq!(param_value(&metal_mla, "PARTS"), 16);
 
-    // 5. Routed decode GATHERED defaults to 1 across CUDA and Metal, and Metal
-    //    summed keeps LANES=8 whenever SUMMED_STAGE <= 32 (falling back to 16
-    //    only when LANES=8 with ROWS=2 exceeds the 8-packet register budget).
+    // 5. Routed decode GATHERED defaults to 1 across CUDA and for Metal weights
+    //    past 3-bit packed (> 12 B / 32 codes or unpacked, preserving the
+    //    gathered/matrix path where weight reuse wins), while Metal <= 3-bit
+    //    routed weights default to GATHERED=0 (with ROWS=2 on choice) while
+    //    keeping GATHERED in [0, 1] tunable. Metal summed keeps LANES=8
+    //    whenever SUMMED_STAGE <= 32 (falling back to 16 only when LANES=8
+    //    with ROWS=2 exceeds the 8-packet register budget).
     let cuda_gate_up = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_dev),
@@ -1437,7 +1442,7 @@ fn canonical_default_gaps_are_closed() {
         ],
     )
     .expect("Metal M2 routed_gate_up defaults resolve");
-    assert_eq!(param_value(&metal_gate_up_m2, "GATHERED"), 0);
+    assert_eq!(param_value(&metal_gate_up_m2, "GATHERED"), 1);
     assert_eq!(param_value(&metal_gate_up_m2, "ROWS"), 1);
 
     let metal_output_m2 = magnitude_kernels::routed_output::Entry::contract_default_params(
@@ -1462,6 +1467,133 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&metal_output_m2, "GATHERED"), 1);
     assert_eq!(param_value(&metal_output_m2, "LANES"), 8);
     assert_eq!(param_value(&metal_output_m2, "ROWS"), 2);
+}
+
+#[test]
+fn metal_routed_decode_narrow_vs_gathered_defaults() {
+    let bf16 = Element::bf16();
+    let q2g64 = Element::named("q2g64@rows32").expect("q2g64@rows32 element");
+    let iq4g32s = Element::named("iq4g32s@rows32").expect("iq4g32s@rows32 element");
+    let nvfp4 = Element::named("nvfp4g16@rows32").expect("nvfp4g16@rows32 element");
+    let mxfp8 = Element::named("mxfp8g32@rows32").expect("mxfp8g32@rows32 element");
+    let metal_m5 = OverrideDevice {
+        backend: BackendName::Metal,
+        overrides: &[
+            ("units", 20),
+            ("shared_bytes_per_group", 32768),
+            ("tensor_ops", 1),
+        ],
+    };
+    let metal_m4 = OverrideDevice {
+        backend: BackendName::Metal,
+        overrides: &[
+            ("units", 16),
+            ("shared_bytes_per_group", 32768),
+            ("tensor_ops", 0),
+        ],
+    };
+
+    for dev in [&metal_m5, &metal_m4] {
+        let gate_up_q2 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+            BackendName::Metal,
+            Some(dev),
+            &[("A", bf16), ("EGW", q2g64), ("EUW", q2g64)],
+            &[
+                ("M", 4),
+                ("H", 2560),
+                ("E", 512),
+                ("K", 10),
+                ("F", 640),
+                ("GS", 0),
+                ("US", 0),
+                ("XS", 0),
+                ("TR", 0),
+                ("LB", 0),
+            ],
+        )
+        .expect("Metal q2g64 routed_gate_up defaults resolve");
+        assert_eq!(param_value(&gate_up_q2, "GATHERED"), 0);
+        assert_eq!(param_value(&gate_up_q2, "MATRIX"), 0);
+        assert_eq!(param_value(&gate_up_q2, "ROWS"), 2);
+
+        // Mixed routed/shared formats (q2g64 routed EDW + iq4g32s shared SDW):
+        // routed EDW determines GATHERED=0 without being masked by SDW.
+        let output_q2_mixed_shared = magnitude_kernels::routed_output::Entry::contract_default_params(
+            BackendName::Metal,
+            Some(dev),
+            &[("A", bf16), ("EDW", q2g64), ("SDW", iq4g32s), ("NW", bf16)],
+            &[
+                ("M", 4),
+                ("H", 2560),
+                ("SN", 1),
+                ("IN", 0),
+                ("E", 512),
+                ("K", 10),
+                ("F", 640),
+                ("S", 640),
+                ("XS", 0),
+                ("TR", 0),
+                ("NO", 0),
+            ],
+        )
+        .expect("Metal q2g64/iq4g32s routed_output defaults resolve");
+        assert_eq!(param_value(&output_q2_mixed_shared, "GATHERED"), 0);
+        assert_eq!(param_value(&output_q2_mixed_shared, "MATRIX"), 0);
+        assert_eq!(param_value(&output_q2_mixed_shared, "LANES"), 8);
+        assert_eq!(param_value(&output_q2_mixed_shared, "ROWS"), 2);
+
+        for (label, w, expected_summed_matrix) in [
+            ("nvfp4g16@rows32", nvfp4, 0),
+            ("mxfp8g32@rows32", mxfp8, 1),
+            ("bf16", bf16, 0),
+        ] {
+            let gate_up_wide = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+                BackendName::Metal,
+                Some(dev),
+                &[("A", bf16), ("EGW", w), ("EUW", w)],
+                &[
+                    ("M", 4),
+                    ("H", 2304),
+                    ("E", 128),
+                    ("K", 8),
+                    ("F", 1152),
+                    ("GS", 0),
+                    ("US", 0),
+                    ("XS", 0),
+                    ("TR", 0),
+                    ("LB", 0),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("Metal {label} routed_gate_up defaults resolve: {e:?}"));
+            assert_eq!(param_value(&gate_up_wide, "GATHERED"), 1, "{label} choice GATHERED");
+            assert_eq!(param_value(&gate_up_wide, "MATRIX"), 1, "{label} choice MATRIX");
+            assert_eq!(param_value(&gate_up_wide, "ROWS"), 1, "{label} choice ROWS");
+
+            let down_wide = magnitude_kernels::routed_down::Entry::contract_default_params(
+                BackendName::Metal,
+                Some(dev),
+                &[("A", bf16), ("EDW", w), ("R", bf16)],
+                &[
+                    ("M", 4),
+                    ("H", 2304),
+                    ("E", 128),
+                    ("K", 8),
+                    ("F", 1152),
+                    ("XS", 0),
+                    ("TR", 0),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("Metal {label} routed_down defaults resolve: {e:?}"));
+            assert_eq!(param_value(&down_wide, "GATHERED"), 1, "{label} summed GATHERED");
+            assert_eq!(
+                param_value(&down_wide, "MATRIX"),
+                expected_summed_matrix,
+                "{label} summed MATRIX"
+            );
+            assert_eq!(param_value(&down_wide, "LANES"), 8, "{label} summed LANES");
+            assert_eq!(param_value(&down_wide, "ROWS"), 2, "{label} summed ROWS");
+        }
+    }
 }
 
 #[test]
@@ -1559,4 +1691,293 @@ fn cuda_routed_gather_ksplit_defaults() {
     )
     .expect("CUDA routed_gate_up small defaults resolve");
     assert_eq!(param_value(&small_5090, "GATHER_KSPLIT"), 4);
+}
+
+#[test]
+fn cpu_gated_delta_chunk_rows_default_respects_worker_parallelism() {
+    let f32_el = Element::f32();
+    let cpu_16 = OverrideDevice {
+        backend: BackendName::Cpu,
+        overrides: &[("units", 16)],
+    };
+    let elements = &[("A", f32_el), ("RN", f32_el)];
+
+    // Low-head (NV=8, B=1 on 16 workers): stays at ROWS=64 to keep 16 groups
+    // (full worker utilization and 32 KiB per-group scratch).
+    let low_head = magnitude_kernels::gated_delta_chunk::Entry::contract_default_params(
+        BackendName::Cpu,
+        Some(&cpu_16),
+        elements,
+        &[
+            ("M", 512),
+            ("B", 1),
+            ("S", 4),
+            ("NK", 4),
+            ("NV", 8),
+            ("W", 128),
+            ("C", 4),
+            ("T", 0),
+        ],
+    )
+    .expect("CPU gated_delta_chunk NV=8 defaults resolve");
+    assert_eq!(param_value(&low_head, "ROWS"), 64);
+
+    // High-head (NV=32, B=1 on 16 workers): promotes to ROWS=128 since 32 heads
+    // already saturate all 16 workers and halve redundant per-chunk WY setup.
+    let high_head = magnitude_kernels::gated_delta_chunk::Entry::contract_default_params(
+        BackendName::Cpu,
+        Some(&cpu_16),
+        elements,
+        &[
+            ("M", 512),
+            ("B", 1),
+            ("S", 4),
+            ("NK", 16),
+            ("NV", 32),
+            ("W", 128),
+            ("C", 4),
+            ("T", 0),
+        ],
+    )
+    .expect("CPU gated_delta_chunk NV=32 defaults resolve");
+    assert_eq!(param_value(&high_head, "ROWS"), 128);
+}
+
+#[test]
+fn vulkan_ordered_gemm_admitted_on_16kib_matrix_target() {
+    let bf16 = seismic::Element::bf16();
+    let vulkan_16k_matrix = OverrideDevice {
+        backend: BackendName::Vulkan,
+        overrides: &[
+            ("units", 28),
+            ("shared_bytes_per_group", 16384),
+            ("max_group_threads", 1024),
+            ("matrix", 1),
+        ],
+    };
+
+    // Ordered dense launch (`routed_route`, ORDERED_ALL == 1) pins 64x128 tile
+    // params but runs `ordered_gemm` (9,216 B shared memory), so a 16 KiB
+    // matrix target must admit it instead of rejecting on GEMM_REGION (27,648 B).
+    let ordered = magnitude_kernels::routed_route::Entry::contract_default_params(
+        BackendName::Vulkan,
+        Some(&vulkan_16k_matrix),
+        &[("A", bf16), ("NW", bf16), ("RW", bf16), ("SRW", bf16)],
+        &[
+            ("M", 512),
+            ("H", 2048),
+            ("PT", 1),
+            ("NM", 2048),
+            ("E", 256),
+            ("K", 8),
+            ("ES", 0),
+        ],
+    )
+    .expect("16 KiB matrix Vulkan target must admit ordered GEMM (routed_route)");
+    assert!(param_value(&ordered, "SIMDGROUPS") >= 2);
+
+    // Unordered dense launch (`project_rows`, ORDERED_ANY == 0) on a 64 KiB
+    // matrix target promotes to 128x128 / 64x32 wide-K (36,864 B <= 65,536 B).
+    let vulkan_64k_matrix = OverrideDevice {
+        backend: BackendName::Vulkan,
+        overrides: &[
+            ("units", 28),
+            ("shared_bytes_per_group", 65536),
+            ("max_group_threads", 1024),
+            ("matrix", 1),
+        ],
+    };
+    let wide = magnitude_kernels::project_rows::Entry::contract_default_params(
+        BackendName::Vulkan,
+        Some(&vulkan_64k_matrix),
+        &[("A", bf16), ("W", bf16), ("Y", bf16)],
+        &[("M", 512), ("G", 1), ("K", 2048), ("N", 2048), ("WS", 0), ("WB", 0)],
+    )
+    .expect("64 KiB matrix Vulkan target promotes dense GEMM to 128x128 / 64x32");
+    assert_eq!(param_value(&wide, "TILE_M"), 128);
+    assert_eq!(param_value(&wide, "TILE_N"), 128);
+    assert_eq!(param_value(&wide, "SUB_M"), 64);
+    assert_eq!(param_value(&wide, "SUB_N"), 32);
+}
+
+#[test]
+fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
+    let bf16 = seismic::Element::bf16();
+    let cuda_100k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 170),
+            ("shared_bytes_per_group", 101376),
+            ("max_group_threads", 1024),
+        ],
+    };
+    let cuda_48k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 24),
+            ("shared_bytes_per_group", 49152),
+            ("max_group_threads", 1024),
+        ],
+    };
+    let k8v4_statics = &[
+        ("KV", 2),
+        ("G", 8),
+        ("P", 32),
+        ("S", 192),
+        ("I", 256),
+        ("U", 0),
+        ("F", 1),
+        ("NQ", 1),
+        ("N", 1),
+        ("NV", 0),
+        ("KC", 64),
+        ("KP", 16),
+        ("VC", 32),
+        ("VP", 16),
+        ("SK", 0),
+        ("RA", 0),
+        ("RT", 0),
+        ("RO", 0),
+        ("VK", 0),
+    ];
+
+    // CUDA k8v4 (G=8, W=256): high-SMEM GPUs use WARPS=2, COLUMNS=4, QREG=0,
+    // PARTS=96 (no 255-reg spill); 48 KiB GPUs still fall back to WARPS=1.
+    let cuda_k8v4 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_100k),
+        &[("A", bf16)],
+        k8v4_statics,
+    )
+    .expect("CUDA 100 KiB attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&cuda_k8v4, "MATRIX"), 1);
+    assert_eq!(param_value(&cuda_k8v4, "WARPS"), 2);
+    assert_eq!(param_value(&cuda_k8v4, "COLUMNS"), 4);
+    assert_eq!(param_value(&cuda_k8v4, "QREG"), 0);
+    assert_eq!(param_value(&cuda_k8v4, "PARTS"), 96);
+
+    let floor_k8v4 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_48k),
+        &[("A", bf16)],
+        k8v4_statics,
+    )
+    .expect("CUDA 48 KiB attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&floor_k8v4, "MATRIX"), 1);
+    assert_eq!(param_value(&floor_k8v4, "WARPS"), 1);
+    assert_eq!(param_value(&floor_k8v4, "COLUMNS"), 4);
+    assert_eq!(param_value(&floor_k8v4, "QREG"), 0);
+
+    // CUDA dense attention_decode (W=128 DFlash2): uses MATRIX=0 vector form
+    // with 4x-narrower PARTS rather than register-spilling MATRIX=1 defaults;
+    // W=256 dense uses MATRIX=1 with WARPS=2, COLUMNS=4, QREG=0.
+    let dflash_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_100k),
+        &[("A", bf16)],
+        &[
+            ("KV", 2),
+            ("G", 8),
+            ("P", 64),
+            ("S", 0),
+            ("I", 128),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 1),
+            ("N", 1),
+            ("NV", 0),
+            ("SK", 0),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", 0),
+            ("VK", 0),
+            ("KR", 0),
+            ("AB", 0),
+            ("KS", 0),
+        ],
+    )
+    .expect("CUDA W=128 attention_decode defaults resolve");
+    assert_eq!(param_value(&dflash_dense, "MATRIX"), 0);
+    assert_eq!(param_value(&dflash_dense, "WARPS"), 4);
+    assert_eq!(param_value(&dflash_dense, "PARTS"), 24);
+
+    let wide_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_100k),
+        &[("A", bf16)],
+        &[
+            ("KV", 2),
+            ("G", 8),
+            ("P", 32),
+            ("S", 192),
+            ("I", 256),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 1),
+            ("N", 1),
+            ("NV", 0),
+            ("SK", 0),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", 0),
+            ("VK", 0),
+            ("KR", 0),
+            ("AB", 0),
+            ("KS", 0),
+        ],
+    )
+    .expect("CUDA W=256 attention_decode defaults resolve");
+    assert_eq!(param_value(&wide_dense, "MATRIX"), 1);
+    assert_eq!(param_value(&wide_dense, "WARPS"), 2);
+    assert_eq!(param_value(&wide_dense, "COLUMNS"), 4);
+    assert_eq!(param_value(&wide_dense, "QREG"), 0);
+    assert_eq!(param_value(&wide_dense, "PARTS"), 96);
+
+    // Metal k8v4 (G=8, W=256): defaults TOKENS=2 with MATRIX=1 so M>=2 verify
+    // skips `partial_multi` and packs 2 rows per TG; wide G=16 keeps TOKENS=1.
+    let metal_20u = OverrideDevice {
+        backend: BackendName::Metal,
+        overrides: &[("units", 20), ("shared_bytes_per_group", 32768), ("max_group_threads", 1024)],
+    };
+    let metal_k8v4 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Metal,
+        Some(&metal_20u),
+        &[("A", bf16)],
+        k8v4_statics,
+    )
+    .expect("Metal G=8 W=256 attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&metal_k8v4, "MATRIX"), 1);
+    assert_eq!(param_value(&metal_k8v4, "TOKENS"), 2);
+    assert_eq!(param_value(&metal_k8v4, "HEAD_BAND"), 0);
+
+    let metal_k8v4_g16 = magnitude_kernels::attention_decode_k8v4::Entry::contract_default_params(
+        BackendName::Metal,
+        Some(&metal_20u),
+        &[("A", bf16)],
+        &[
+            ("KV", 4),
+            ("G", 16),
+            ("P", 64),
+            ("S", 0),
+            ("I", 0),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 0),
+            ("N", 0),
+            ("NV", 0),
+            ("KC", 32),
+            ("KP", 8),
+            ("VC", 16),
+            ("VP", 8),
+            ("SK", 0),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", 0),
+            ("VK", 0),
+        ],
+    )
+    .expect("Metal G=16 W=128 attention_decode_k8v4 defaults resolve");
+    assert_eq!(param_value(&metal_k8v4_g16, "MATRIX"), 1);
+    assert_eq!(param_value(&metal_k8v4_g16, "TOKENS"), 1);
+    assert_eq!(param_value(&metal_k8v4_g16, "HEAD_BAND"), 0);
 }

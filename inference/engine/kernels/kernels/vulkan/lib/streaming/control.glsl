@@ -85,7 +85,8 @@ void streaming_store_u64_release(uint64_t word, uint64_t value) {
 }
 
 void streaming_acquire_fence() {
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 }
 
 int streaming_device_load(uint64_t word) {
@@ -97,7 +98,7 @@ void streaming_device_store(uint64_t word, int value) {
 }
 
 int streaming_atomic_load(uint64_t word) {
-    return atomicLoad(streaming_word_t(word).v, gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+    return atomicLoad(streaming_word_t(word).v, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
 }
 
 void streaming_atomic_store(uint64_t word, int value) {
@@ -120,25 +121,28 @@ int streaming_atomic_exchange(uint64_t word, int value) {
 }
 
 void streaming_device_fence() {
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 }
 
 // Orders this invocation's accesses of host-shared words.
 void streaming_system_fence() {
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 }
 
 void streaming_spin_pause() {}
 
 void streaming_barrier() {
-    memoryBarrierShared();
-    barrier();
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 }
 
 void streaming_device_barrier() {
-    memoryBarrierShared();
-    memoryBarrierBuffer();
-    barrier();
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 }
 
 void streaming_publish_barrier() {

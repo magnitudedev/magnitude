@@ -513,7 +513,7 @@ native readout_top_rows for cuda from "cuda/readout_top_rows.cu":
     project dense single (planes (top, bit3, rest, scales) over (V, D)) rows rms
     restate planes ROWS in [1, 2, 4] default 1
     scratch groups bytes (O * D / 8)
-    scratch bounds bytes (36) sync
+    scratch bounds bytes (4 * (VERIFY_ROWS + 1)) sync
 
 native readout_refine_rows for cuda from "cuda/readout_refine_rows.cu":
     static (V, D, P)

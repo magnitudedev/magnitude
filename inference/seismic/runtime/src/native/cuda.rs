@@ -92,6 +92,27 @@ impl super::graph_replays::RecordedGraph for DirectGraph {
     }
 }
 
+pub(super) fn commit_batch_error(error: ExecutionError) -> CallError {
+    match error {
+        // `DirectBatch::commit()` returns `IssueAndCompletionFailed` when
+        // issued work could not be fenced and fallback `stream.synchronize()`
+        // also failed; surface as `CallError::Unfenced` so callers quarantine
+        // `BindingLease` and mirrors poison their staging slots.
+        ExecutionError::IssueAndCompletionFailed { issue, completion } => CallError::Unfenced {
+            issue: Box::new(CallError::Execution(*issue)),
+            fence: *completion,
+        },
+        other => CallError::Execution(other),
+    }
+}
+
+fn commit_batch(batch: DirectBatch) -> Result<Committed, EncodeFailure> {
+    batch
+        .commit()
+        .map(Committed::Cuda)
+        .map_err(|error| EncodeFailure::uncommitted(commit_batch_error(error)))
+}
+
 /// Encode `work` on its queue's stream (the compute stream, or the fill
 /// stream beside it), after the work of the other stream it follows: a
 /// replay when the list is made of sealed plans and is not timed, else
@@ -145,10 +166,7 @@ pub(super) fn encode(
             .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
     }
     match issue(&mut batch, device, replays, budget, work) {
-        Ok(()) => batch
-            .commit()
-            .map(Committed::Cuda)
-            .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error))),
+        Ok(()) => commit_batch(batch),
         Err(error) => Err(match batch.abandon() {
             Ok(fenced) => EncodeFailure {
                 error,
@@ -266,10 +284,7 @@ pub(super) fn encode_fill_copies(
             });
         }
     }
-    batch
-        .commit()
-        .map(Committed::Cuda)
-        .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))
+    commit_batch(batch)
 }
 
 /// Encode a single host-to-device upload mirror copy (`cuMemcpyHtoDAsync`) on
@@ -300,10 +315,7 @@ pub(super) fn encode_upload_mirror(
             Err(fence) => EncodeFailure::uncommitted(CallError::Unfenced { issue: Box::new(error), fence }),
         });
     }
-    batch
-        .commit()
-        .map(Committed::Cuda)
-        .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))
+    commit_batch(batch)
 }
 
 /// One segment of a sealed-plan submission: its work (if any) and the
@@ -338,7 +350,20 @@ fn issue(
     budget: GraphCensus,
     work: &Encoding<'_, impl DispatchList>,
 ) -> Result<(), CallError> {
-    let Encoding { list, repetitions, retained, .. } = *work;
+    let Encoding { list, repetitions, retained, leading_copies, .. } = *work;
+    let issue_leading_copies = |batch: &mut DirectBatch| -> Result<(), CallError> {
+        for copy in leading_copies {
+            if copy.bytes == 0 {
+                continue;
+            }
+            let src_ptr = typed_buffer::<Cuda, Executor>(&copy.source).pointer() + copy.source_offset;
+            let dst_ptr = typed_buffer::<Cuda, Executor>(&copy.destination).pointer() + copy.destination_offset;
+            batch
+                .copy(dst_ptr, src_ptr, copy.bytes)
+                .map_err(CallError::Execution)?;
+        }
+        Ok(())
+    };
     let timed = work.timed.is_some();
     // Which launches the run encodes, by their conditions' words as the host
     // holds them now: a graph records every launch a call can make, and
@@ -353,6 +378,7 @@ fn issue(
             // of the boundaries between graphs.
             let keys = ReplayKeys { runs, encoded: None };
             let (segments, _taken_guard) = plan_segments(device, replays, budget, list, &keys, &encoded, retained)?;
+            issue_leading_copies(batch)?;
             for _ in 0..repetitions {
                 for segment in &segments {
                     match &segment.work {
@@ -372,6 +398,7 @@ fn issue(
         }
         None => {
             let segments = graph_segments(list, None);
+            issue_leading_copies(batch)?;
             for _ in 0..repetitions {
                 for (calls, boundary) in &segments {
                     launch(batch, list, calls.clone(), &encoded)?;
@@ -497,9 +524,10 @@ fn replay_segment(
     encoded: &[Vec<bool>],
     segment: &GraphedSegment<'_>,
 ) -> Result<(), CallError> {
-    replays.replay(
+    replays.replay_with_deps(
         &segment.shaped,
         segment.identity,
+        || collect_segment_deps(list, keys, &segment.calls),
         // The graph's launches, in the order its nodes were added, bound to
         // this run's storage and run where encoded, unless they bind what
         // they bound before; then its words, to this run's.
@@ -702,7 +730,45 @@ fn launch(batch: &mut DirectBatch, list: &impl DispatchList, calls: Range<usize>
 /// holding deduplicated non-owning weak dependencies for every referenced
 /// resource.
 fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>, encoded: &[Vec<bool>], words: &[(&HostWord, u32)]) -> Shaped {
-    let mut launch_bound = vec![keys.plan(calls)];
+    let mut launch_bound = Vec::with_capacity(64);
+    launch_bound.push(keys.plan(calls));
+    if keys.run(calls).mirrors_upload && !calls.is_empty() {
+        let (host_id, src_host, dev_id, dst_device, bytes) = match list.upload_mirror(calls.start) {
+            Some((host, device_alloc, bytes)) => (
+                host.identity(),
+                host.storage()
+                    .host_address()
+                    .expect("upload mirror source is pinned host memory")
+                    .as_ptr() as usize as u64,
+                device_alloc.identity(),
+                typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
+                bytes,
+            ),
+            None => (0, 0, 0, 0, 0),
+        };
+        launch_bound.extend([host_id, src_host, dev_id, dst_device, bytes]);
+    }
+    launch_bound.extend(super::encoded_words(encoded, calls.clone()));
+    if !list.extend_run_bindings(calls.clone(), &mut launch_bound, &|allocation| {
+        typed_buffer::<Cuda, Executor>(allocation).pointer()
+    }) {
+        extend_buffer_bindings(list, calls.clone(), &mut launch_bound, |_| {});
+    }
+    let stamps = keys.stamps(list, calls);
+    launch_bound.push(stamps.first().map_or(0, |stamp| cuda_stamps(stamp).identity()));
+    let word_bound = words
+        .iter()
+        .flat_map(|&(word, value)| [word.identity(), word.device_address(), u64::from(value)])
+        .collect();
+    // `DirectGraph::recorded_bound()` is false: weak dependencies are collected
+    // lazily inside `replay_with_deps` only when `needs_update` is true,
+    // keeping Tier-1 hits free of `Weak` refcount cloning and `HashSet` work.
+    keys.shaped(calls, keys.form(calls).iter().copied(), launch_bound, word_bound, Vec::new())
+}
+
+/// Collect deduplicated non-owning weak dependencies for `calls` on a graph
+/// update (never called on Tier-1 hits).
+fn collect_segment_deps(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>) -> Vec<WeakDep> {
     let mut deps: Vec<WeakDep> = Vec::new();
     let mut seen_deps: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut push_dep = |dep: WeakDep| {
@@ -712,30 +778,16 @@ fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>,
         }
     };
     if keys.run(calls).mirrors_upload && !calls.is_empty() {
-        let (host_id, src_host, dev_id, dst_device, bytes) = match list.upload_mirror(calls.start) {
-            Some((host, device_alloc, bytes)) => {
-                push_dep(host.weak());
-                push_dep(device_alloc.weak());
-                (
-                    host.identity(),
-                    host.storage()
-                        .host_address()
-                        .expect("upload mirror source is pinned host memory")
-                        .as_ptr() as usize as u64,
-                    device_alloc.identity(),
-                    typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
-                    bytes,
-                )
-            }
-            None => (0, 0, 0, 0, 0),
-        };
-        launch_bound.extend([host_id, src_host, dev_id, dst_device, bytes]);
+        if let Some((host, device_alloc, _)) = list.upload_mirror(calls.start) {
+            push_dep(host.weak());
+            push_dep(device_alloc.weak());
+        }
     }
-    launch_bound.extend(super::encoded_words(encoded, calls.clone()));
-    extend_buffer_bindings(list, calls.clone(), &mut launch_bound, &mut push_dep);
-    let stamps = keys.stamps(list, calls);
-    launch_bound.push(stamps.first().map_or(0, |stamp| cuda_stamps(stamp).identity()));
-    for stamp in &stamps {
+    if !list.collect_run_deps(calls.clone(), &mut push_dep) {
+        let mut scratch = Vec::new();
+        extend_buffer_bindings(list, calls.clone(), &mut scratch, &mut push_dep);
+    }
+    for stamp in keys.stamps(list, calls) {
         push_dep(Arc::downgrade(&stamp.stamps) as WeakDep);
     }
     for boundary in held_boundaries(keys, calls) {
@@ -743,11 +795,7 @@ fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>,
             push_dep(Arc::downgrade(&operation.timeline) as WeakDep);
         }
     }
-    let word_bound = words
-        .iter()
-        .flat_map(|&(word, value)| [word.identity(), word.device_address(), u64::from(value)])
-        .collect();
-    keys.shaped(calls, keys.form(calls).iter().copied(), launch_bound, word_bound, deps)
+    deps
 }
 
 /// Whether a call's word of a layout's graph (`LayoutForms`) holds launch

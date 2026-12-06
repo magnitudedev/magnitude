@@ -60,6 +60,59 @@ template <class E, class Rows> struct Plain {
             w[j] = (u32)values[2 * j] | (u32)values[2 * j + 1] << 16;
         return make_uint4(w[0], w[1], w[2], w[3]);
     }
+    __device__ __forceinline__ const u8 *packed_row(u32 m) const { return x + (rows(m) * stride) * 2; }
+    __device__ __forceinline__ void ordered_inverses(u32, float *, u32 = 0u, float * = nullptr, u32 = 512u) const {}
+    __device__ __forceinline__ float ordered_at(u32 m, u64 c, float) const { return value(nullptr, m, c); }
+    __device__ __forceinline__ void ordered_at4(u32 m, u64 c, float, float (&out)[4]) const {
+        value4(nullptr, m, c, out);
+    }
+    __device__ __forceinline__ bool can_vec8(u32 m) const {
+        const u8 *row = x + rows(m) * stride * E::bytes;
+        constexpr u64 align = (8 * E::bytes < 16) ? (8 * E::bytes) : 16;
+        return (reinterpret_cast<u64>(row) & (align - 1ull)) == 0ull;
+    }
+    __device__ __forceinline__ void ordered_at8(u32 m, u64 c, float, float (&out)[8]) const {
+        element::span<E, 8, false>(x, rows(m) * stride + c, out);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            out[j] = Act::round(out[j]);
+    }
+};
+
+// Multi-row activation slice (`x`, `stride` Act elements per row, 16-byte aligned
+// with `stride % 8 == 0`) staged in shared memory for zero-conflict GEMV loads.
+struct SharedRows {
+    const u8 *x;
+    u64 stride;
+    static constexpr bool STAGED = false;
+    static constexpr int FACTORS = 0;
+    static constexpr bool VEC4 = true;
+    __device__ __forceinline__ void prepare_row(float *, u32, float *) const {}
+    __device__ __forceinline__ float value(const float *, u32 m, u64 k) const {
+        return element::at<Act>(x, (u64)m * stride + k);
+    }
+    __device__ __forceinline__ bool can_vec4(u32) const { return true; }
+    __device__ __forceinline__ void value4(const float *, u32 m, u64 k, float (&out)[4]) const {
+        element::span<Act, 4, true>(x, (u64)m * stride + k, out);
+    }
+    __device__ __forceinline__ u32 pair(const float *, u32 m, u64 k) const {
+        return *reinterpret_cast<const u32 *>(x + ((u64)m * stride + k) * 2);
+    }
+    __device__ __forceinline__ uint2 quad(const float *, u32 m, u64 k) const {
+        return *reinterpret_cast<const uint2 *>(x + ((u64)m * stride + k) * 2);
+    }
+    __device__ __forceinline__ uint4 octet(const float *, u32 m, u64 k) const {
+        return *reinterpret_cast<const uint4 *>(x + ((u64)m * stride + k) * 2);
+    }
+};
+
+// Packed NVFP4 operand rows at 16-bit row pitch (`GemvSource`).
+struct PackedPlain {
+    const u8 *x;
+    u64 stride;
+    static constexpr bool STAGED = false;
+    static constexpr int FACTORS = 0;
+    __device__ __forceinline__ const u8 *packed_row(u32 m) const { return x + (u64)m * stride * 2; }
 };
 
 // A scalar source with independent row and column strides. It publishes
@@ -300,6 +353,18 @@ template <class Pro>
 __device__ __forceinline__ void pro_value4(const Pro &pro, const float *factors, u32 m, u64 k, float (&out)[4]) {
     if constexpr (has_vec4<Pro>::value) {
         pro.value4(factors, m, k, out);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            out[j] = pro.value(factors, m, k + j);
+    }
+}
+
+template <class Pro>
+__device__ __forceinline__ void pro_load4(const Pro &pro, bool vec4, const float *factors, u32 m, u64 k,
+                                          float (&out)[4]) {
+    if (vec4) {
+        pro_value4(pro, factors, m, k, out);
     } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j)
@@ -685,6 +750,21 @@ __device__ __forceinline__ void quad_quantize_16_packed(const float (&v)[4], flo
     }
 }
 
+// Coalesced 16-value packed NVFP4 store across a 4-lane quad (`qlane == 0`
+// emits one uint2 of E2M1 nibbles and one scale byte). Must be called
+// converged across all 32 lanes with `(K & 15) == 0`.
+template <class Packed>
+__device__ __forceinline__ void store_packed16_quad(u8 *row, u64 k, u64 K, u32 qlane, u16 packed4, u8 sf) {
+    const u32 lo16 = static_cast<u32>(packed4);
+    const u32 hi16 = __shfl_down_sync(0xffffffffu, lo16, 1);
+    const u32 pair = lo16 | (hi16 << 16);
+    const u32 pair_hi = __shfl_down_sync(0xffffffffu, pair, 2);
+    if (k < K && qlane == 0u) {
+        *reinterpret_cast<uint2 *>(row + (k >> 1)) = make_uint2(pair, pair_hi);
+        row[Packed::scales(K) + (k >> 4)] = sf;
+    }
+}
+
 } // namespace nvfp4_stage
 
 namespace mxfp8_stage {
@@ -748,6 +828,22 @@ __device__ __forceinline__ void block_packed_codes(const Pro &pro, const float *
 
 } // namespace mxfp8_stage
 
+// Advances `base` by `bytes` with an explicit 32-bit carry chain so NVRTC 12.9
+// (`ptxas` `sm_120a`) cannot fold `(u64)ctaid.x << shift + base` into a uniform
+// `ULEA` missing `ULEA.HI.X`.
+__device__ __forceinline__ u8 *advance_row_bytes(u8 *base, u64 bytes) {
+    const u64 addr = reinterpret_cast<u64>(base);
+    u32 lo, hi;
+    u64 sum;
+    asm("add.cc.u32 %1, %3, %5;\n\t"
+        "addc.u32 %2, %4, %6;\n\t"
+        "mov.b64 %0, {%1, %2};"
+        : "=l"(sum), "=&r"(lo), "=&r"(hi)
+        : "r"((u32)addr), "r"((u32)(addr >> 32)),
+          "r"((u32)bytes), "r"((u32)(bytes >> 32)));
+    return reinterpret_cast<u8 *>(sum);
+}
+
 // FP4 tensor operations: block-scaled `mma.sync` with E2M1 operands and
 // UE4M3 scales per 16 values, in the sm_12x family's architecture-specific
 // feature set (Seismic NVRTC compiles sm_120+ with `-arch=sm_120a`/`sm_121a`,
@@ -769,8 +865,8 @@ constexpr bool FP4_MMA = PROJECTION_FP4_MMA;
 // K / 2 + K / 16 + 4 bytes fit the 2 K of a staged 16-bit row, at whose
 // pitch packed rows are staged.
 struct PackedRows {
-    __device__ static __forceinline__ u64 scales(u64 K) { return K / 2; }
-    __device__ static __forceinline__ u64 global(u64 K) { return K / 2 + K / 16; }
+    __host__ __device__ static constexpr u64 scales(u64 K) { return K / 2; }
+    __host__ __device__ static constexpr u64 global(u64 K) { return K / 2 + K / 16; }
     __device__ static __forceinline__ float global(const u8 *row, u64 K) {
         return *reinterpret_cast<const float *>(row + global(K));
     }
@@ -852,17 +948,23 @@ template <int RECIPE, class Pro> using Operands = typename OperandsOf<RECIPE, Pr
 // per-stream inverses) are also published to published[f * step].
 template <class Storage = Act, class Pro>
 __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
-                                         const element::Out<element::F32> *published = nullptr, u64 step = 1) {
+                                         const element::Out<element::F32> *published = nullptr, u64 step = 1,
+                                         u64 store_lo = 0ull, u64 store_hi = ~0ull, u64 stage_stride = 0ull) {
     static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
     constexpr int RECIPE = operand_recipe_of<Pro>::value;
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
     __shared__ float scratch[32];
-    const element::Out<Storage> dst = element::out_over_scratch<Storage>(out);
-    const u64 row_base = (u64)m * K;
+    const u64 clipped_hi = store_hi < K ? store_hi : K;
+    const bool sliced = (store_lo != 0ull || clipped_hi < K);
+    const u64 default_stride = sliced ? (clipped_hi > store_lo ? clipped_hi - store_lo : 0ull) : K;
+    const u64 out_stride = stage_stride != 0ull ? stage_stride : default_stride;
+    const element::Out<Storage> dst =
+        element::out_over_scratch<Storage>(advance_row_bytes(out, (u64)m * out_stride * (u64)Storage::bytes));
     if constexpr (has_single_pass_rms<Pro>::value && RECIPE == 0) {
         constexpr unsigned REG_VECS = 4u;
         const u64 step4 = (u64)blockDim.x * 4ull;
-        if ((K & 3ull) == 0ull && K == pro.width && K <= (u64)REG_VECS * step4 && pro.can_vec4(m)) {
+        if ((K & 3ull) == 0ull && K == pro.width && K <= (u64)REG_VECS * step4 && pro.can_vec4(m) &&
+            (!sliced || ((store_lo & 3ull) == 0ull && (clipped_hi & 3ull) == 0ull))) {
             float4 cached[REG_VECS];
             float total = 0.0f;
             const float *row_ptr = pro.x + pro.rows(m) * pro.stride;
@@ -888,10 +990,10 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
 #pragma unroll
             for (unsigned i = 0; i < REG_VECS; ++i) {
                 const u64 k = (u64)threadIdx.x * 4ull + (u64)i * step4;
-                if (k < K) {
+                if (k >= store_lo && k < clipped_hi) {
                     float vals[4];
                     pro.value4_from_cached(inv, cached[i], k, vals);
-                    dst.template put_span<4>(row_base + k, vals);
+                    dst.template put_span<4>(k - store_lo, vals);
                 }
             }
             return;
@@ -915,7 +1017,7 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
                 float out4[4];
                 nvfp4_stage::quad_quantize_16<RECIPE == 2>(v, g, out4);
                 if (k < K)
-                    dst.template put_span<4>(row_base + k, out4);
+                    dst.template put_span<4>(k, out4);
             }
             return;
         }
@@ -942,7 +1044,7 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
             }
             const packets::nvfp4::Thresholds th = packets::nvfp4::Thresholds::of(d);
             for (int j = 0; j < 16; ++j)
-                dst.put(row_base + base + j, __fmul_rn(th.code_value(pro.value(factors, m, base + j)), d));
+                dst.put(base + j, __fmul_rn(th.code_value(pro.value(factors, m, base + j)), d));
         }
     } else if constexpr (RECIPE == 3) {
         const bool vec4 = pro_can_vec4(pro, m);
@@ -969,7 +1071,7 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
                     out4[1] = packets::mxfp8::quantize(v[1], s);
                     out4[2] = packets::mxfp8::quantize(v[2], s);
                     out4[3] = packets::mxfp8::quantize(v[3], s);
-                    dst.template put_span<4>(row_base + k, out4);
+                    dst.template put_span<4>(k, out4);
                 }
             }
             return;
@@ -981,22 +1083,90 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
                 amax = packets::peak_with(amax, pro.value(factors, m, base + j));
             const float s = packets::mxfp8::block_scale(amax);
             for (int j = 0; j < 32; ++j)
-                dst.put(row_base + base + j, packets::mxfp8::quantize(pro.value(factors, m, base + j), s));
+                dst.put(base + j, packets::mxfp8::quantize(pro.value(factors, m, base + j), s));
         }
-    } else if (pro_can_vec4(pro, m)) {
-        const u64 k4 = K & ~3ull;
-        const u64 step4 = (u64)blockDim.x * 4ull;
-        for (u64 k = (u64)threadIdx.x * 4ull; k < k4; k += step4) {
-            float vals[4];
-            pro_value4(pro, factors, m, k, vals);
-            dst.template put_span<4>(row_base + k, vals);
+    } else if (pro_can_vec4(pro, m) &&
+               ((!sliced && stage_stride == 0ull) ||
+                ((store_lo & 3ull) == 0ull && ((u64)m * out_stride & 3ull) == 0ull))) {
+        const u64 lo = store_lo;
+        const u64 hi = clipped_hi;
+        if (lo < hi) {
+            const u64 k4 = hi & ~3ull;
+            const u64 step4 = (u64)blockDim.x * 4ull;
+            for (u64 k = lo + (u64)threadIdx.x * 4ull; k < k4; k += step4) {
+                float vals[4];
+                pro_value4(pro, factors, m, k, vals);
+                dst.template put_span<4>(k - lo, vals);
+            }
+            for (u64 k = k4 + threadIdx.x; k < hi; k += blockDim.x)
+                dst.put(k - lo, pro.value(factors, m, k));
         }
-        for (u64 k = k4 + threadIdx.x; k < K; k += blockDim.x)
-            dst.put(row_base + k, pro.value(factors, m, k));
     } else {
-        for (u64 k = threadIdx.x; k < K; k += blockDim.x)
-            dst.put(row_base + k, pro.value(factors, m, k));
+        for (u64 k = store_lo + threadIdx.x; k < clipped_hi; k += blockDim.x)
+            dst.put(k - store_lo, pro.value(factors, m, k));
     }
+}
+
+// Warp-parallel equivalent of `form_packed_row` for a factor-free prologue
+// writing to a disjoint output `row` (`(K & 15) == 0`): zero SMEM and zero
+// block barriers. Single-pass registers for `K <= 512`; L1-cached two-pass
+// `row_global_warp` for larger K to keep register pressure low.
+template <class Pro>
+__device__ __forceinline__ void form_packed_row_warp_unbuffered(const Pro &pro, u32 m, u64 K, u8 *row) {
+    static_assert(Pro::FACTORS == 0, "form_packed_row_warp_unbuffered requires a factor-free prologue");
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    static_assert(RECIPE == 1 || RECIPE == 2, "packed rows are NVFP4 operands");
+    const u32 lane = threadIdx.x & 31u;
+    const u32 qlane = lane & 3u;
+    const float factors[1] = {0.0f};
+    const bool vec4 = pro_can_vec4(pro, m);
+    if (K <= 512ull) {
+        float v[4][4];
+        float amax = 0.0f;
+        const u32 passes = static_cast<u32>((K + 127ull) >> 7);
+#pragma unroll
+        for (u32 p = 0u; p < 4u; ++p) {
+            v[p][0] = v[p][1] = v[p][2] = v[p][3] = 0.0f;
+            if (p < passes) {
+                const u64 k = (u64)p * 128ull + (u64)lane * 4ull;
+                if (k < K) {
+                    pro_load4(pro, vec4, factors, m, k, v[p]);
+                    amax = packets::peak_with(amax, v[p][0]);
+                    amax = packets::peak_with(amax, v[p][1]);
+                    amax = packets::peak_with(amax, v[p][2]);
+                    amax = packets::peak_with(amax, v[p][3]);
+                }
+            }
+        }
+        const float g = packets::nvfp4::global_scale<RECIPE == 2>(
+            __uint_as_float(seismic_redux_max_u32(__float_as_uint(amax))));
+#pragma unroll
+        for (u32 p = 0u; p < 4u; ++p) {
+            if (p < passes) {
+                const u64 k = (u64)p * 128ull + (u64)lane * 4ull;
+                u8 sf;
+                u16 packed4;
+                nvfp4_stage::quad_quantize_16_packed<RECIPE == 2>(v[p], g, sf, packed4);
+                nvfp4_stage::store_packed16_quad<PackedRows>(row, k, K, qlane, packed4, sf);
+            }
+        }
+        if (lane == 0u)
+            *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+        return;
+    }
+    const float g = nvfp4_stage::row_global_warp<RECIPE == 2>(pro, m, K, lane);
+    for (u64 base = 0ull; base < K; base += 128ull) {
+        const u64 k = base + (u64)lane * 4ull;
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (k < K)
+            pro_load4(pro, vec4, factors, m, k, v);
+        u8 sf;
+        u16 packed4;
+        nvfp4_stage::quad_quantize_16_packed<RECIPE == 2>(v, g, sf, packed4);
+        nvfp4_stage::store_packed16_quad<PackedRows>(row, k, K, qlane, packed4, sf);
+    }
+    if (lane == 0u)
+        *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
 }
 
 // The prologue's row m as packed NVFP4 operands (`PackedRows`) at `row`,
@@ -1005,7 +1175,8 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
 // each thread first forms its at most BLOCKS 16-value blocks, and the block
 // writes once every thread has read.
 template <int BLOCKS = 0, class Pro>
-__device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8 *row) {
+__device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8 *row,
+                                                const element::Out<element::F32> *published = nullptr, u64 step = 1) {
     constexpr int RECIPE = operand_recipe_of<Pro>::value;
     static_assert(RECIPE == 1 || RECIPE == 2, "packed rows are NVFP4 operands");
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
@@ -1013,19 +1184,13 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
     if constexpr (Pro::FACTORS > 0) {
         pro.prepare_row(factors, m, scratch);
         __syncthreads();
+        if (published != nullptr && threadIdx.x < (unsigned)Pro::FACTORS)
+            published->put(threadIdx.x * step, factors[threadIdx.x]);
     }
     if ((K & 15ull) == 0ull && (blockDim.x & 31u) == 0u) {
         const bool vec4 = pro_can_vec4(pro, m);
-        auto load4 = [&](u64 k, float (&out)[4]) {
-            if (vec4) {
-                pro_value4(pro, factors, m, k, out);
-            } else {
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    out[j] = pro.value(factors, m, k + j);
-            }
-        };
         const u64 step4 = (u64)blockDim.x * 4ull;
+        const u32 qlane = threadIdx.x & 3u;
         if (K <= 4096ull) {
             // Single-pass coalesced HBM read into registers (<= 4 passes of 4 values/thread),
             // zero 9 KB SMEM buffer, then 4-lane quad quantization with 2-shuffle coalesced
@@ -1039,7 +1204,7 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
                 if (p < passes) {
                     const u64 k = (u64)p * step4 + (u64)threadIdx.x * 4ull;
                     if (k < K) {
-                        load4(k, v[p]);
+                        pro_load4(pro, vec4, factors, m, k, v[p]);
                         amax = packets::peak_with(amax, v[p][0]);
                         amax = packets::peak_with(amax, v[p][1]);
                         amax = packets::peak_with(amax, v[p][2]);
@@ -1049,7 +1214,6 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
             }
             const float g = packets::nvfp4::global_scale<RECIPE == 2>(reduce::group_peak(amax, scratch));
             const u32 warp_base_thread = threadIdx.x & ~31u;
-            const u32 qlane = threadIdx.x & 3u;
 #pragma unroll
             for (u32 p = 0u; p < 4u; ++p) {
                 if (p < passes) {
@@ -1059,14 +1223,7 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
                         u8 sf;
                         u16 packed4;
                         nvfp4_stage::quad_quantize_16_packed<RECIPE == 2>(v[p], g, sf, packed4);
-                        const u32 lo16 = static_cast<u32>(packed4);
-                        const u32 hi16 = __shfl_down_sync(0xffffffffu, lo16, 1);
-                        const u32 pair = lo16 | (hi16 << 16);
-                        const u32 pair_hi = __shfl_down_sync(0xffffffffu, pair, 2);
-                        if (k < K && qlane == 0u) {
-                            *reinterpret_cast<uint2 *>(row + (k >> 1)) = make_uint2(pair, pair_hi);
-                            row[PackedRows::scales(K) + (k >> 4)] = sf;
-                        }
+                        nvfp4_stage::store_packed16_quad<PackedRows>(row, k, K, qlane, packed4, sf);
                     }
                 }
             }
@@ -1082,15 +1239,11 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
                     const u64 k = base + (u64)threadIdx.x * 4ull;
                     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     if (k < K)
-                        load4(k, v);
+                        pro_load4(pro, vec4, factors, m, k, v);
                     u8 sf;
                     u16 packed4;
                     nvfp4_stage::quad_quantize_16_packed<RECIPE == 2>(v, g, sf, packed4);
-                    if (k < K) {
-                        reinterpret_cast<u16 *>(row)[k / 4] = packed4;
-                        if ((threadIdx.x & 3u) == 0u)
-                            row[PackedRows::scales(K) + k / 16] = sf;
-                    }
+                    nvfp4_stage::store_packed16_quad<PackedRows>(row, k, K, qlane, packed4, sf);
                 }
             }
             if (threadIdx.x == 0)
@@ -1265,6 +1418,19 @@ __device__ __forceinline__ void form_packed_mxfp8_row(const Pro &pro, u32 m, u64
     }
 }
 
+// The prologue's row m in the representation a CUDA GEMV consumes: packed NVFP4
+// operands (`PackedRows` at 16-bit row pitch) when `FP4_MMA` and NVFP4 operands,
+// otherwise 16-bit `Act` operands (`form_row`).
+template <class Storage = Act, class Pro>
+__device__ __forceinline__ void form_gemv_row(const Pro &pro, u32 m, u64 K, u8 *out,
+                                              const element::Out<element::F32> *published = nullptr, u64 step = 1) {
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    if constexpr (FP4_MMA && (RECIPE == 1 || RECIPE == 2))
+        form_packed_row(pro, m, K, advance_row_bytes(out, (u64)m * K * 2ull), published, step);
+    else
+        form_row<Storage>(pro, m, K, out, published, step);
+}
+
 // Single-warp quantization of one factor-free row (`Pro::FACTORS == 0`) into
 // packed MXFP8 operands in place (`BLOCKS > 0`, `__syncwarp()` read-before-
 // overwrite barrier), letting a 256-thread CTA process 8 rows in parallel.
@@ -1306,8 +1472,8 @@ __device__ __forceinline__ void form_row_warp(const Pro &pro, u32 m, u64 K, u8 *
     constexpr int RECIPE = operand_recipe_of<Pro>::value;
     const u32 lane = threadIdx.x & 31u;
     const float factors[1] = {0.0f};
-    const element::Out<Storage> dst = element::out_over_scratch<Storage>(out);
-    const u64 row_base = (u64)m * K;
+    const element::Out<Storage> dst =
+        element::out_over_scratch<Storage>(advance_row_bytes(out, (u64)m * K * (u64)Storage::bytes));
     if constexpr (RECIPE == 1 || RECIPE == 2) {
         const float g = nvfp4_stage::row_global_warp<RECIPE == 2>(pro, m, K, lane);
         for (u64 block = lane; block < K / 16; block += 32ull) {
@@ -1317,7 +1483,7 @@ __device__ __forceinline__ void form_row_warp(const Pro &pro, u32 m, u64 K, u8 *
 #pragma unroll
             for (int j = 0; j < 16; ++j)
                 q[j] = __fmul_rn(q[j], d);
-            dst.template put_span<16>(row_base + block * 16, q);
+            dst.template put_span<16>(block * 16, q);
         }
     } else if constexpr (RECIPE == 3) {
         const bool vec4 = pro_can_vec4(pro, m);
@@ -1353,8 +1519,22 @@ __device__ __forceinline__ void form_row_warp(const Pro &pro, u32 m, u64 K, u8 *
                 lo[j] = packets::mxfp8::quantize(vals[j], s);
                 hi[j] = packets::mxfp8::quantize(vals[16 + j], s);
             }
-            dst.template put_span<16>(row_base + base, lo);
-            dst.template put_span<16>(row_base + base + 16, hi);
+            dst.template put_span<16>(base, lo);
+            dst.template put_span<16>(base + 16, hi);
+        }
+    } else {
+        if (pro_can_vec4(pro, m) && (((reinterpret_cast<u64>(out) + (u64)m * K * (u64)Storage::bytes) & 7ull) == 0ull)) {
+            const u64 k4 = K & ~3ull;
+            for (u64 k = (u64)lane * 4ull; k < k4; k += 128ull) {
+                float vals[4];
+                pro_value4(pro, factors, m, k, vals);
+                dst.template put_span<4>(k, vals);
+            }
+            for (u64 k = k4 + lane; k < K; k += 32ull)
+                dst.put(k, pro.value(factors, m, k));
+        } else {
+            for (u64 k = lane; k < K; k += 32ull)
+                dst.put(k, pro.value(factors, m, k));
         }
     }
 }
@@ -1367,8 +1547,9 @@ __device__ __forceinline__ void form_row_warp(const Pro &pro, u32 m, u64 K, u8 *
 // `groups` (each group's (d, d * sum q)). Any s8 row source gives `row(m)`
 // (the row's codes) and `groups_of(m)` (its groups) for m < M, and
 // `entries()`, their order: the rows the int8 GEMM reads.
-template <bool ENTRIES> struct QuantizedRows {
+template <bool ENTRIES, bool GROUP64 = false> struct QuantizedRows {
     __host__ __device__ static constexpr bool entries() { return ENTRIES; }
+    __host__ __device__ static constexpr bool group64() { return GROUP64; }
     const u8 *q;
     u64 width;
     const float2 *groups;
@@ -1393,7 +1574,7 @@ template <bool ENTRIES> __device__ __forceinline__ u32 s8_real_offset(u32 v) {
 // row x[m, :] (rounded to A) quantized per 32 codes into `q` ([M, K] bytes,
 // virtual order, ENTRIES: `s8_real_offset`) and `groups` ([M, K / 32]
 // (d, d * sum q)).
-template <bool ENTRIES, class Pro>
+template <bool ENTRIES, bool GROUP64 = false, class Pro>
 __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q, float2 *groups) {
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
     __shared__ float scratch[32];
@@ -1425,6 +1606,8 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q
                 maximum = packets::peak_with(maximum, values[j]);
             }
         }
+        if constexpr (GROUP64)
+            maximum = packets::peak_with(maximum, __shfl_xor_sync(__activemask(), maximum, 1));
         const float d = packets::int8_scale_of(maximum);
         int total = 0;
         u32 words[8];
@@ -1449,7 +1632,7 @@ __device__ __forceinline__ void stage_row_s8(const Pro &pro, u32 m, u64 K, u8 *q
 // Single-warp quantization of one plain activation row (`Pro::FACTORS == 0`,
 // no block-wide barrier) into its s8 codes and (d, d * sum q) groups, bit-for-bit
 // identical to `stage_row_s8`. Lets a 256-thread CTA process 8 rows in parallel.
-template <bool ENTRIES, class Pro>
+template <bool ENTRIES, bool GROUP64 = false, class Pro>
 __device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u64 K, u8 *q, float2 *groups) {
     static_assert(Pro::FACTORS == 0, "stage_row_s8_warp requires a factor-free prologue");
     const float factors[1] = {0.0f};
@@ -1479,6 +1662,8 @@ __device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u64 K, 
                 maximum = packets::peak_with(maximum, values[j]);
             }
         }
+        if constexpr (GROUP64)
+            maximum = packets::peak_with(maximum, __shfl_xor_sync(__activemask(), maximum, 1));
         const float d = packets::int8_scale_of(maximum);
         int total = 0;
         u32 words[8];
@@ -1503,7 +1688,7 @@ __device__ __forceinline__ void stage_row_s8_warp(const Pro &pro, u32 m, u64 K, 
 // Single-pass staging of row `m` for mixed segmented projections (some segments
 // INT8-admitted, others 16-bit): writes the 16-bit `Storage` row into `act_out`
 // and the s8 codes + groups into `q` / `groups` from the same normalized values.
-template <bool ENTRIES, class Storage = Act, class Pro>
+template <bool ENTRIES, class Storage = Act, bool GROUP64 = false, class Pro>
 __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 K, u8 *act_out, u8 *q,
                                                      float2 *groups) {
     static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
@@ -1511,8 +1696,9 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
     __shared__ float scratch[32];
     pro.prepare_row(factors, m, scratch);
     __syncthreads();
-    const element::Out<Storage> act_dst = element::out_over_scratch<Storage>(act_out);
-    const u64 row_base = (u64)m * K;
+    const element::Out<Storage> act_dst =
+        element::out_over_scratch<Storage>(advance_row_bytes(act_out, (u64)m * K * (u64)Storage::bytes));
+    u8 *const q_row = advance_row_bytes(q, (u64)m * K);
     const bool vec4 = pro_can_vec4(pro, m);
     for (u64 group = threadIdx.x; group < K / 32; group += blockDim.x) {
         float values[32];
@@ -1539,7 +1725,9 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
                 maximum = packets::peak_with(maximum, values[j]);
             }
         }
-        act_dst.template put_span<32>(row_base + base, values);
+        act_dst.template put_span<32>(base, values);
+        if constexpr (GROUP64)
+            maximum = packets::peak_with(maximum, __shfl_xor_sync(__activemask(), maximum, 1));
         const float d = packets::int8_scale_of(maximum);
         int total = 0;
         u32 words[8];
@@ -1554,7 +1742,7 @@ __device__ __forceinline__ void stage_row_s8_and_act(const Pro &pro, u32 m, u64 
             }
             words[w] = word;
         }
-        uint4 *out = reinterpret_cast<uint4 *>(q + row_base + base);
+        uint4 *out = reinterpret_cast<uint4 *>(q_row + base);
         out[0] = make_uint4(words[0], words[1], words[2], words[3]);
         out[1] = make_uint4(words[4], words[5], words[6], words[7]);
         groups[(u64)m * (K / 32) + group] = make_float2(d, d * (float)total);
@@ -1637,8 +1825,49 @@ template <class NORM, class Rows> struct OrderedRms {
                              (c + 7ull < width) ? row_ptr[c + 7ull] : 0.0f);
         }
     }
+    template <u32 ROW_CHUNK>
+    __device__ __forceinline__ void ordered_inverses_chunked(u32 m_rows, float *inverses, u32 first_row,
+                                                             float *scratch) const {
+        constexpr u32 PITCH = ROW_CHUNK + 8u;
+        const u32 tid = threadIdx.x, threads = blockDim.x;
+        const u32 group_id = tid / 8u, u = tid & 7u;
+        const bool aligned4 = Same<Rows, AllRows>::value &&
+                              (reinterpret_cast<u64>(x) & 15ull) == 0ull && (stride & 3ull) == 0ull;
+        float sum = 0.0f;
+        float4 *dst4 = reinterpret_cast<float4 *>(scratch);
+        for (u64 k0 = 0; k0 < width; k0 += ROW_CHUNK) {
+            const u32 chunk = (u32)min((u64)ROW_CHUNK, width - k0);
+            if (aligned4 && (chunk & 3u) == 0u) {
+                const u32 chunk4 = chunk >> 2u;
+                const u32 total4 = m_rows * chunk4;
+                for (u32 idx = tid; idx < total4; idx += threads) {
+                    const u32 r = idx / chunk4;
+                    const u32 c4 = idx % chunk4;
+                    dst4[r * (PITCH >> 2u) + c4] =
+                        *reinterpret_cast<const float4 *>(x + (rows(first_row + r) * stride + k0) + (c4 << 2u));
+                }
+            } else {
+                const u32 total = m_rows * chunk;
+                for (u32 idx = tid; idx < total; idx += threads) {
+                    const u32 r = idx / chunk;
+                    const u32 c = idx % chunk;
+                    scratch[r * PITCH + c] = x[rows(first_row + r) * stride + k0 + c];
+                }
+            }
+            __syncthreads();
+            if (group_id < m_rows)
+                sum = ordered_accumulate_sram8(scratch + group_id * PITCH, chunk, u, sum);
+            __syncthreads();
+        }
+        if (group_id < m_rows) {
+            const float total_sq = ordered_combine8(sum);
+            if (u == 0u)
+                inverses[group_id] = __fdiv_rn(1.0f, sqrtf(__fdiv_rn(total_sq, (float)width) + eps));
+        }
+        __syncthreads();
+    }
     __device__ __forceinline__ void ordered_inverses(u32 m_rows, float *inverses, u32 first_row = 0u,
-                                                     float *scratch = nullptr) const {
+                                                     float *scratch = nullptr, u32 scratch_floats = 512u) const {
         const u32 tid = threadIdx.x, threads = blockDim.x;
         const u32 group_id = tid / 8u, u = tid & 7u, groups = threads / 8u;
         if (scratch != nullptr && col_stride == 1ull && m_rows == 1u) {
@@ -1673,6 +1902,21 @@ template <class NORM, class Rows> struct OrderedRms {
             }
             __syncthreads();
             return;
+        }
+        if (scratch != nullptr && col_stride == 1ull && m_rows > 1u && m_rows <= groups &&
+            (reinterpret_cast<u64>(scratch) & 15ull) == 0ull) {
+            if (scratch_floats >= m_rows * 1032u) {
+                ordered_inverses_chunked<1024u>(m_rows, inverses, first_row, scratch);
+                return;
+            }
+            if (scratch_floats >= m_rows * 520u) {
+                ordered_inverses_chunked<512u>(m_rows, inverses, first_row, scratch);
+                return;
+            }
+            if (scratch_floats >= m_rows * 264u) {
+                ordered_inverses_chunked<256u>(m_rows, inverses, first_row, scratch);
+                return;
+            }
         }
         for (u32 base = 0u; base < m_rows; base += groups) {
             const u32 r = base + group_id;
@@ -1768,6 +2012,72 @@ template <class NORM, class Rows> struct OrderedRms {
     }
 };
 
+// OrderedRms paired with precomputed reference-order row inverses (`invs[m]`),
+// avoiding per-row `ordered_inverses(1u, ...)` calls and static SRAM buffers
+// when staging M rows into in-block SMEM.
+template <class NORM, class Rows> struct PrescaledOrderedRms {
+    const float *x;
+    u64 stride;
+    const u8 *norm;
+    const float *invs;
+    u64 width;
+    Rows rows;
+    u64 col_stride = 1;
+    u64 norm_stride = 1;
+    static constexpr bool STAGED = true;
+    static constexpr int FACTORS = 0;
+    static constexpr bool VEC4 = true;
+    __device__ __forceinline__ void prepare_row(float *, u32, float *) const {}
+    __device__ __forceinline__ float value(const float *, u32 m, u64 k) const {
+        return Act::round(x[rows(m) * stride + k * col_stride] * invs[m] *
+                          element::at<NORM>(norm, k * norm_stride));
+    }
+    __device__ __forceinline__ bool can_vec4(u32 m) const {
+        const float *row = x + rows(m) * stride;
+        return col_stride == 1ull && norm_stride == 1ull &&
+               (reinterpret_cast<u64>(row) & 15ull) == 0ull &&
+               (reinterpret_cast<u64>(norm) & (4 * NORM::bytes - 1)) == 0ull;
+    }
+    __device__ __forceinline__ void value4(const float *, u32 m, u64 k, float (&out)[4]) const {
+        const float4 v = *reinterpret_cast<const float4 *>(x + rows(m) * stride + k);
+        float w[4];
+        element::span<NORM, 4, true>(norm, k, w);
+        const float inv = invs[m];
+        out[0] = Act::round(v.x * inv * w[0]);
+        out[1] = Act::round(v.y * inv * w[1]);
+        out[2] = Act::round(v.z * inv * w[2]);
+        out[3] = Act::round(v.w * inv * w[3]);
+    }
+};
+
+template <class Pro>
+__device__ __forceinline__ auto prescale_ordered_pro(const Pro &pro, const float *) {
+    return pro;
+}
+template <class NORM, class Rows>
+__device__ __forceinline__ auto prescale_ordered_pro(const OrderedRms<NORM, Rows> &pro, const float *invs) {
+    return PrescaledOrderedRms<NORM, Rows>{pro.x, pro.stride, pro.norm, invs, pro.width, pro.rows, pro.col_stride,
+                                           pro.norm_stride};
+}
+template <class NORM, class Rows, bool FOUR_OVER_SIX>
+__device__ __forceinline__ auto prescale_ordered_pro(const Nvfp4Rows<OrderedRms<NORM, Rows>, FOUR_OVER_SIX> &pro,
+                                                     const float *invs) {
+    return Nvfp4Rows<PrescaledOrderedRms<NORM, Rows>, FOUR_OVER_SIX>{
+        prescale_ordered_pro(static_cast<const OrderedRms<NORM, Rows> &>(pro), invs)};
+}
+template <class Pro>
+__device__ __forceinline__ void prescale_ordered_inverses(const Pro &, u32, float *, float *, u32) {}
+template <class NORM, class Rows>
+__device__ __forceinline__ void prescale_ordered_inverses(const OrderedRms<NORM, Rows> &pro, u32 m_rows, float *invs,
+                                                          float *scratch, u32 scratch_floats) {
+    pro.ordered_inverses(m_rows, invs, 0u, scratch, scratch_floats);
+}
+template <class NORM, class Rows, bool FOUR_OVER_SIX>
+__device__ __forceinline__ void prescale_ordered_inverses(const Nvfp4Rows<OrderedRms<NORM, Rows>, FOUR_OVER_SIX> &pro,
+                                                          u32 m_rows, float *invs, float *scratch, u32 scratch_floats) {
+    static_cast<const OrderedRms<NORM, Rows> &>(pro).ordered_inverses(m_rows, invs, 0u, scratch, scratch_floats);
+}
+
 template <class NORM, class Rows, u64 PARTS> struct OrderedSummed {
     const float *x;
     u64 stride;
@@ -1780,7 +2090,8 @@ template <class NORM, class Rows, u64 PARTS> struct OrderedSummed {
     static constexpr bool STAGED = true;
     static constexpr int FACTORS = 0;
     static constexpr bool VEC4 = true;
-    __device__ __forceinline__ void ordered_inverses(u32 m_rows, float *inverses, u32 = 0u, float * = nullptr) const {
+    __device__ __forceinline__ void ordered_inverses(u32 m_rows, float *inverses, u32 = 0u, float * = nullptr,
+                                                     u32 = 512u) const {
         for (u32 r = threadIdx.x; r < m_rows; r += blockDim.x)
             inverses[r] = 1.0f;
         __syncthreads();

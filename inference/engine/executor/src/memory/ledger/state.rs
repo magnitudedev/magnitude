@@ -80,6 +80,10 @@ pub(super) struct State {
     /// Moves on every change of the entries or a value
     /// ([`Ledger::holdings_generation`]).
     pub(super) holdings: u64,
+    /// Moves only when held or allocated bytes or attached child grants change
+    /// ([`Ledger::byte_holdings_generation`]), never on ranking-only `value()`
+    /// updates that do not alter OS or device memory footprint.
+    pub(super) byte_holdings: u64,
     /// The readings folded in ([`Ledger::generation`]).
     pub(super) readings: u64,
     /// A claim was refused since the latest reading: it waits for the next
@@ -346,15 +350,57 @@ impl State {
         let Some(entry_id) = self.pool(class).map(|pool| pool.entry) else {
             return;
         };
-        let entry = self.entry(entry_id);
-        let released = bytes.min(entry.allocated);
-        entry.allocated -= released;
-        entry.releasing += released;
+        let released = {
+            let entry = self.entry(entry_id);
+            let released = bytes.min(entry.allocated);
+            entry.allocated -= released;
+            entry.releasing += released;
+            if taken {
+                entry.releasing_taken += released;
+            }
+            released
+        };
         self.releasing += released;
         if taken {
             self.taken += released;
         }
         self.repool(class);
+    }
+
+    /// Bytes currently releasing on `class`'s pool entry (0 before it opens).
+    pub(super) fn pool_releasing(&self, class: PoolClass) -> u64 {
+        self.pool(class).map_or(0, |pool| self.held[&pool.entry].releasing)
+    }
+
+    /// Reconcile any unreleasable residual `releasing` bytes on `class`'s pool
+    /// entry back into `allocated` (and spare pool granules via [`Self::repool`])
+    /// once its holder has finished shrinking and no asynchronous pool block
+    /// drop is in flight.
+    ///
+    /// Preserves `self.allocated` (`entry.allocated + entry.releasing`
+    /// unchanged), `self.releasing == sum(entry.releasing)`, and
+    /// `self.taken == sum(entry.releasing_taken)` so `self.shed` never leaks
+    /// across turns for granules remaining in partially-occupied pool blocks.
+    pub(super) fn reconcile_pool_releasing(&mut self, class: PoolClass) -> u64 {
+        let Some(entry_id) = self.pool(class).map(|pool| pool.entry) else {
+            return 0;
+        };
+        let (releasing, taken) = {
+            let entry = self.entry(entry_id);
+            (entry.releasing, entry.releasing_taken)
+        };
+        if releasing == 0 {
+            return 0;
+        }
+        let entry = self.entry(entry_id);
+        entry.releasing = 0;
+        entry.releasing_taken = 0;
+        entry.allocated += releasing;
+        self.released(releasing, taken);
+        self.holdings += 1;
+        self.byte_holdings += 1;
+        self.repool(class);
+        releasing
     }
 
     /// Exact inverse of [`Self::yields`] + [`Self::release_pooled`] for a pooled
@@ -404,19 +450,28 @@ impl State {
         self.resize(id, entry.bytes + restorable);
         let claimed = &mut self.entry(id).claimed;
         *claimed = claimed.saturating_sub(restorable);
-        let pool = self.entry(pool_id);
-        pool.releasing -= restorable;
-        pool.allocated += restorable;
-        self.released(restorable);
+        self.release_from_entry(pool_id, restorable);
+        self.entry(pool_id).allocated += restorable;
         self.repool(class);
         restorable
     }
 
-    /// `bytes` that were releasing are freed or let go: what claims took is
-    /// freed first, as they allocate it only once freed.
-    pub(super) fn released(&mut self, bytes: u64) {
-        self.releasing -= bytes;
-        self.taken -= bytes.min(self.taken);
+    /// Account for `bytes` of entry `id`'s `releasing` bytes being freed or
+    /// restored: what claims took from this entry goes first, as they allocate
+    /// it only once freed.
+    pub(super) fn release_from_entry(&mut self, id: EntryId, bytes: u64) {
+        let entry = self.entry(id);
+        let taken = bytes.min(entry.releasing_taken);
+        entry.releasing -= bytes;
+        entry.releasing_taken -= taken;
+        self.released(bytes, taken);
+    }
+
+    /// `releasing` bytes (of which `taken` were taken by claims in process)
+    /// left `self.releasing`.
+    pub(super) fn released(&mut self, releasing: u64, taken: u64) {
+        self.releasing -= releasing;
+        self.taken -= taken;
     }
 
     /// Highest live per-byte [`Value`] across held `CacheKind::Bank` entries
@@ -494,6 +549,7 @@ impl State {
     /// Add `bytes` to the totals of `holding`, or take them away.
     fn count(&mut self, holding: Holding, bytes: u64, add: bool) {
         self.holdings += 1;
+        self.byte_holdings += 1;
         let apply = |total: &mut u64| {
             *total = if add {
                 total.checked_add(bytes).expect("a store's bytes fit u64")
@@ -539,6 +595,7 @@ impl State {
                 allocated: 0,
                 wired: 0,
                 releasing: 0,
+                releasing_taken: 0,
                 claimed: 0,
                 reserved_floor: 0,
                 value: Value::NONE,
@@ -552,6 +609,7 @@ impl State {
     /// store's total with it.
     pub(super) fn allocate(&mut self, id: EntryId, allocated: u64) {
         self.holdings += 1;
+        self.byte_holdings += 1;
         let entry = *self.entry(id);
         match entry.holding {
             Holding::Pool(_) => {}
@@ -619,6 +677,7 @@ impl State {
         self.count(holding, bytes, false);
         self.releasing += bytes;
         if taken {
+            self.entry(id).releasing_taken += bytes;
             self.taken += bytes;
         }
     }
@@ -676,7 +735,7 @@ impl State {
         let entry = self.held.remove(&id).expect("a holder's entry is in its ledger");
         self.allocated -= entry.allocated + entry.releasing;
         self.wired -= entry.wired;
-        self.released(entry.releasing);
+        self.released(entry.releasing, entry.releasing_taken);
         self.grants.remove(&id);
         self.count(entry.holding, entry.bytes, false);
         // A reservation gives what it drew of a request slot back to it;

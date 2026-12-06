@@ -554,6 +554,47 @@ template <class Tile> struct AffineTiles {
         return codes;
     }
 
+    // Producer thread `thread`'s loads of `rows` affine history tokens held in
+    // warp lanes (`st` in lane r holds token for row r). Every load is issued
+    // before any is used, pipelining straddled/selected tiles identically to
+    // contiguous `fetch_produced`.
+    __device__ static __forceinline__ ProducedCodes fetch_produced_tokens(const AffineReads &history, int st, int rows,
+                                                                          int kv, int piece, int column0, int thread) {
+        const int key_piece0 = piece * KEY_PIECES;
+        const int value_piece0 = column0 * VALUE_BITS / 128;
+        const bool values = piece + 1 == Tile::PIECES;
+        ProducedCodes codes;
+#pragma unroll
+        for (int k = 0; k < KEY_ITEMS; ++k) {
+            const int index = thread + k * Tile::PRODUCERS;
+            const int r = min(index / KEY_PIECES, Tile::KEYS - 1);
+            const int token = __shfl_sync(0xffffffffu, st, r);
+            const int code = key_piece0 + index % KEY_PIECES;
+            codes.key_bits[k] = make_uint4(0, 0, 0, 0);
+            codes.key_pairs[k] = 0u;
+            if (index < rows * KEY_PIECES && token >= 0) {
+                const AffineReads::Vectors v = history.vectors(token, kv);
+                codes.key_bits[k] = seismic_ld_nc_v4(v.key_codes + code * 4);
+                codes.key_pairs[k] = seismic_ld_nc_u32(v.key_pairs + code * KEY_PIECE_CODES / GROUP);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < VALUE_ITEMS; ++k) {
+            const int index = thread + k * Tile::PRODUCERS;
+            const int r = min(index / VALUE_PIECES, Tile::KEYS - 1);
+            const int token = __shfl_sync(0xffffffffu, st, r);
+            const int code = value_piece0 + index % VALUE_PIECES;
+            codes.value_bits[k] = make_uint4(0, 0, 0, 0);
+            codes.value_pairs[k] = 0u;
+            if (values && index < rows * VALUE_PIECES && token >= 0) {
+                const AffineReads::Vectors v = history.vectors(token, kv);
+                codes.value_bits[k] = seismic_ld_nc_v4(v.value_codes + code * 4);
+                codes.value_pairs[k] = seismic_ld_nc_u32(v.value_pairs + code * VALUE_PIECE_CODES / GROUP);
+            }
+        }
+        return codes;
+    }
+
     // Producer thread `thread`'s fetched codes of rows [0, rows) decoded into
     // the K operand tile (key piece `piece`) and, with the last piece, the V
     // operand tile, each code piece with its group's (scale, zero) pair.

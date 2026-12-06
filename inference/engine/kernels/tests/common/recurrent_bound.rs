@@ -78,6 +78,7 @@ use seismic::BackendName;
 pub const SEQUENTIAL_ROWS: usize = constants::SEQUENTIAL_ROWS as usize;
 pub const METAL_CHUNK_PIECE: usize = constants::METAL_CHUNK_PIECE as usize;
 pub const CUDA_CHUNK_PIECE: usize = constants::CUDA_CHUNK_PIECE as usize;
+pub const VULKAN_CHUNK_PIECE: usize = constants::VULKAN_CHUNK_PIECE as usize;
 
 const U: f64 = 1.0 / 16_777_216.0;
 /// An f16's unit roundoff and half its subnormal step.
@@ -92,8 +93,10 @@ const SPLIT: f64 = 1.0 / 4_194_304.0;
 pub enum Native {
     /// A `*_step` entry.
     Step(BackendName),
-    /// A `*_chunk` entry.
+    /// A `*_chunk` entry (WY on Metal/CUDA; sequential on Vulkan when WY=0 and Kimi).
     Chunk(BackendName),
+    /// A Vulkan `gated_delta_chunk` entry resolved to the cooperative-matrix WY form (`WY=1`).
+    ChunkWy(BackendName),
     /// A `*_chunk` entry over the first rows of a slot, the rest row by row
     /// from the state it published (the rows of its decode calls).
     Prefill(BackendName, usize),
@@ -102,7 +105,7 @@ pub enum Native {
 impl Native {
     fn backend(self) -> BackendName {
         match self {
-            Native::Step(b) | Native::Chunk(b) | Native::Prefill(b, _) => b,
+            Native::Step(b) | Native::Chunk(b) | Native::ChunkWy(b) | Native::Prefill(b, _) => b,
         }
     }
 
@@ -119,7 +122,7 @@ impl Native {
     fn chunked(self, slot: &SlotTrace) -> usize {
         let rows = match self {
             Native::Step(_) => 0,
-            Native::Chunk(_) => slot.rows,
+            Native::Chunk(_) | Native::ChunkWy(_) => slot.rows,
             Native::Prefill(_, rows) => rows,
         };
         if rows > SEQUENTIAL_ROWS && slot.stop > 0 && self.pieces().is_some() {
@@ -142,6 +145,13 @@ impl Native {
             Native::Chunk(BackendName::Cuda) | Native::Prefill(BackendName::Cuda, _) => {
                 Some(Pieces {
                     size: CUDA_CHUNK_PIECE,
+                    operands: Operands::F16,
+                    inverse: Inverse::Substitution,
+                })
+            }
+            Native::ChunkWy(BackendName::Vulkan) => {
+                Some(Pieces {
+                    size: VULKAN_CHUNK_PIECE,
                     operands: Operands::F16,
                     inverse: Inverse::Substitution,
                 })

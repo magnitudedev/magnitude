@@ -1405,8 +1405,17 @@ impl DirectModule {
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
-        let (mut module, data) = Self::created(device, entries, &[], vk::PipelineCreateFlags::empty())?
-            .expect("a creation that may compile never reports that it would have to");
+        let (mut module, data) = Self::created(
+            device,
+            entries,
+            &[],
+            vk::PipelineCreateFlags::empty(),
+            |vulkan, cache| {
+                unsafe { vulkan.get_pipeline_cache_data(cache) }
+                    .map_err(|error| toolchain(format!("vkGetPipelineCacheData failed: {error}")))
+            },
+        )?
+        .expect("a creation that may compile never reports that it would have to");
         module.read_statistics()?;
         Ok((module, data))
     }
@@ -1422,11 +1431,12 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         pipelines: &[u8],
     ) -> Result<Option<Self>, NativeCompilationError> {
-        let Some((mut module, _)) = Self::created(
+        let Some((mut module, ())) = Self::created(
             device,
             entries,
             pipelines,
             vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            |_, _| Ok(()),
         )?
         else {
             return Ok(None);
@@ -1436,14 +1446,16 @@ impl DirectModule {
     }
 
     /// The pipelines of `entries`, created in a cache that starts as
-    /// `kept`, and what the cache then holds; `None` where `flags` forbid
-    /// compiling and a pipeline would need it.
-    fn created(
+    /// `kept`, with `after` run against the cache before it is destroyed
+    /// (only [`DirectModule::compile`] reads the serialized cache data back);
+    /// `None` where `flags` forbid compiling and a pipeline would need it.
+    fn created<T>(
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
         kept: &[u8],
         flags: vk::PipelineCreateFlags,
-    ) -> Result<Option<(Self, Vec<u8>)>, NativeCompilationError> {
+        after: impl FnOnce(&ash::Device, vk::PipelineCache) -> Result<T, NativeCompilationError>,
+    ) -> Result<Option<(Self, T)>, NativeCompilationError> {
         let mut module = Self {
             device: device.clone(),
             pipelines: Vec::with_capacity(entries.len()),
@@ -1459,12 +1471,11 @@ impl DirectModule {
         .map_err(|error| toolchain(format!("vkCreatePipelineCache failed: {error}")))?;
         let created = module.create(cache, entries, flags).and_then(|served| {
             served
-                .then(|| unsafe { vulkan.get_pipeline_cache_data(cache) })
+                .then(|| after(vulkan, cache))
                 .transpose()
-                .map_err(|error| toolchain(format!("vkGetPipelineCacheData failed: {error}")))
         });
         unsafe { vulkan.destroy_pipeline_cache(cache, None) };
-        Ok(created?.map(|data| (module, data)))
+        Ok(created?.map(|value| (module, value)))
     }
 
     /// Create every pipeline of `entries` in order; `false`, with the
@@ -2428,5 +2439,134 @@ mod tests {
             0,
             "expected no synthetic OpLoopMerge when no called helper has an early return"
         );
+    }
+
+    /// Shaders opting into `#pragma use_vulkan_memory_model` compile to valid
+    /// `OpMemoryModel PhysicalStorageBuffer64 Vulkan` SPIR-V (`spirv-val`
+    /// clean) with `VulkanMemoryModel` + `VulkanMemoryModelDeviceScope`,
+    /// explicit `MakeAvailable`/`MakeVisible` device barriers, `Acquire` atomic
+    /// loads, and `NonPrivatePointer` + `MakePointerAvailable`/`Visible` on
+    /// `coherent` buffer references — across default, `AMD_PROPRIETARY`
+    /// (`merge_maximal_reconvergence_returns: true`), and `MESA_RADV`
+    /// (`inline_calls: true`) environments.
+    #[test]
+    fn vulkan_memory_model_compiles_validates_and_forms_across_driver_modes() {
+        const OP_CAPABILITY: u32 = 17;
+        const OP_MEMORY_MODEL: u32 = 14;
+        const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
+        const CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
+        const ADDRESSING_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
+        const MEMORY_MODEL_VULKAN: u32 = 3;
+
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shared_memory_block : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#pragma use_vulkan_memory_model
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform push_t { uint64_t a; uint64_t b; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer coh_u16 { uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer cv_u32 { uint v; };
+shared s_t { uint s[64]; };
+bool arrive_last(const uint64_t counter, const uint expected) {
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        const uint ticket = atomicAdd(cv_u32(counter).v, 1u,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+        const bool is_last = (ticket == expected - 1u);
+        if (is_last) {
+            atomicStore(cv_u32(counter).v, 0u,
+                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+        }
+        s[0] = is_last ? 1u : 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    const bool is_last = (s[0] != 0u);
+    if (is_last) {
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+    }
+    return is_last;
+}
+void probe() {
+    coh_u16(a + uint64_t(gl_LocalInvocationIndex) * 2ul).v = uint16_t(gl_LocalInvocationIndex);
+    if (!arrive_last(b, 4u))
+        return;
+    const uint observed = atomicLoad(cv_u32(b + 4ul).v,
+        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+    const uint16_t val = coh_u16(a + uint64_t(gl_LocalInvocationIndex) * 2ul).v;
+    coh_u16(a + uint64_t(gl_LocalInvocationIndex) * 2ul).v = uint16_t(uint(val) + observed);
+}
+void main() { SEISMIC_KERNEL(); }
+";
+        let envs = [
+            ("default", ENVIRONMENT),
+            (
+                "AMD_PROPRIETARY",
+                seal::Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: true,
+                    inline_calls: false,
+                    ..ENVIRONMENT
+                },
+            ),
+            (
+                "MESA_RADV",
+                seal::Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: false,
+                    inline_calls: true,
+                    ..ENVIRONMENT
+                },
+            ),
+        ];
+        for (name, env) in envs {
+            let module = compile(glsl, "probe", env)
+                .unwrap_or_else(|error| panic!("{name} VMM formation failed: {error}"));
+            validate(&module)
+                .unwrap_or_else(|error| panic!("{name} shipped SPIR-V failed spirv-val: {error}"));
+            let instructions = seal::instructions(&module).expect("valid module");
+            let words_of = |instruction: &seal::Instruction| {
+                &module[instruction.start..instruction.start + instruction.words]
+            };
+            assert!(
+                instructions.iter().any(|i| {
+                    i.opcode == OP_CAPABILITY && words_of(i)[1] == CAP_VULKAN_MEMORY_MODEL
+                }),
+                "{name}: missing OpCapability VulkanMemoryModel"
+            );
+            assert!(
+                instructions.iter().any(|i| {
+                    i.opcode == OP_CAPABILITY
+                        && words_of(i)[1] == CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE
+                }),
+                "{name}: missing OpCapability VulkanMemoryModelDeviceScope"
+            );
+            assert!(
+                instructions.iter().any(|i| {
+                    i.opcode == OP_MEMORY_MODEL
+                        && words_of(i)[1] == ADDRESSING_PHYSICAL_STORAGE_BUFFER_64
+                        && words_of(i)[2] == MEMORY_MODEL_VULKAN
+                }),
+                "{name}: expected OpMemoryModel PhysicalStorageBuffer64 Vulkan"
+            );
+            let dis = assembly(&module).expect("disassemble");
+            assert!(
+                dis.contains("MakePointerAvailable|NonPrivatePointer"),
+                "{name}: expected coherent store to emit MakePointerAvailable|NonPrivatePointer"
+            );
+            assert!(
+                dis.contains("MakePointerVisible|NonPrivatePointer"),
+                "{name}: expected coherent load to emit MakePointerVisible|NonPrivatePointer"
+            );
+        }
     }
 }

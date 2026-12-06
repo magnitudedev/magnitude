@@ -17,10 +17,21 @@ use super::vocabulary::{CacheKind, Holding, Value};
 pub enum Relief<'a> {
     /// Cache only, in rank order: a pressure event's.
     CacheOnly,
+    /// Cache only, excluding kinds required by the operation being relieved
+    /// (for example `CacheKind::Drafter`, and `CacheKind::Vision` for an image
+    /// request, when opening a request that keeps those components).
+    CacheExcluding(&'a [CacheKind]),
     /// Cache, then the reservations of those requests its holder can evict
     /// now (the lowest value first, never the earliest admitted): a plan
     /// names no other, so its holder carries out every plan it is given.
     CacheAndRequests(&'a BTreeSet<RequestId>),
+    /// Like [`Self::CacheAndRequests`], while skipping cache kinds required by
+    /// the operation being relieved (e.g. a mandatory 1-place `GraphSlots`
+    /// arena whose eviction would only force an identical reallocation).
+    CacheAndRequestsExcluding {
+        requests: &'a BTreeSet<RequestId>,
+        excluded: &'a [CacheKind],
+    },
 }
 
 /// Whether a relief plan executes at an idle boundary between flights or
@@ -99,13 +110,19 @@ impl State {
         frees: Frees,
         exhausted: &BTreeSet<EntryId>,
     ) -> Option<ReliefPlan> {
+        let excluded = match allow {
+            Relief::CacheExcluding(kinds) | Relief::CacheAndRequestsExcluding { excluded: kinds, .. } => kinds,
+            Relief::CacheOnly | Relief::CacheAndRequests(_) => &[],
+        };
         let mut order: Vec<(Value, CacheKind, EntryId, u64)> = self
             .held
             .iter()
             .filter(|(id, _)| !exhausted.contains(id))
             .filter_map(|(id, entry)| match entry.holding {
-                Holding::Cache(kind) if entry.bytes > 0 => Some((entry.value, kind, *id, entry.bytes)),
-                Holding::Pool(_) if entry.bytes > 0 => Some((entry.value, CacheKind::Spare, *id, entry.bytes)),
+                Holding::Cache(kind) if entry.bytes > 0 && !excluded.contains(&kind) => Some((entry.value, kind, *id, entry.bytes)),
+                Holding::Pool(_) if entry.bytes > 0 && !excluded.contains(&CacheKind::Spare) => {
+                    Some((entry.value, CacheKind::Spare, *id, entry.bytes))
+                }
                 _ => None,
             })
             .collect();
@@ -119,7 +136,12 @@ impl State {
             plan.yields.push((id, yields));
             plan.covers += yields;
         }
-        if let Relief::CacheAndRequests(evictable) = allow {
+        let evictable = match allow {
+            Relief::CacheAndRequests(evictable)
+            | Relief::CacheAndRequestsExcluding { requests: evictable, .. } => Some(evictable),
+            Relief::CacheOnly | Relief::CacheExcluding(_) => None,
+        };
+        if let Some(evictable) = evictable {
             for (sequence, bytes) in self.preemptible_by_value(frees).into_iter().filter(|(sequence, _)| evictable.contains(sequence)) {
                 if plan.covers >= need {
                     break;

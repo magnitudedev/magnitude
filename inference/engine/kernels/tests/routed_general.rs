@@ -1936,11 +1936,12 @@ fn grouped_forms(device: &seismic::Device) -> Vec<GroupedForm> {
         seismic::BackendName::Metal => [("TALL", "INT8", "PACK"), ("DOWN_TALL", "DOWN_INT8", "DOWN_PACK")]
             .into_iter()
             .flat_map(|(tall, int8, pack)| {
-                [
-                    form(&[(tall, 0)], false),
-                    form(&[(tall, 1), (int8, 1)], true),
-                    form(&[(tall, 1), (pack, 1)], true),
-                ]
+                let mut forms = vec![form(&[(tall, 0)], false)];
+                if device.forms_tensor_operations() {
+                    forms.push(form(&[(tall, 1), (int8, 1)], true));
+                }
+                forms.push(form(&[(tall, 1), (pack, 1)], true));
+                forms
             })
             .collect(),
         seismic::BackendName::Cuda | seismic::BackendName::Cpu => vec![form(&[("INT8", 1)], true)],
@@ -2472,12 +2473,8 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                 |shape: &[usize]| i32_tensor(device, shape, &vec![-9; shape.iter().product()]);
             let (mut counts, mut native_order, mut native_inverse, mut native_table) =
                 (fill(&[e]), fill(&[b, TILE]), fill(&[m, k]), fill(&[b]));
-            // Vulkan tunes the group's parts; Metal and CUDA derive them from E.
             let group = match device.backend() {
                 seismic::BackendName::Cpu => seismic::NativeSpecialization::new(),
-                seismic::BackendName::Vulkan => {
-                    specialization(device, &[("E", e), ("K", k)], &[("PARTS", 4)])
-                }
                 _ => specialization(device, &[("E", e), ("K", k)], &[]),
             };
             let (grouped_rows, mut used) = (i32_tensor(device, &[1], &[m as i32]), fill(&[1]));

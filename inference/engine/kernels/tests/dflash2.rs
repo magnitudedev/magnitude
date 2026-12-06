@@ -8,9 +8,9 @@
 mod declared;
 
 use magnitude_kernels::{
-    draft_confidence, draft_convolve_input, draft_convolve_residual, draft_gated_rows,
-    draft_path_step, draft_select_chain, draft_top_k, feature_rows, rnn_markov_gate, tap_rows,
-    token_confidence, widen_rows,
+    draft_confidence, draft_convolve_input, draft_convolve_residual, draft_convolve_residual_norm,
+    draft_gated_rows, draft_path_step, draft_select_chain, draft_top_k, feature_rows,
+    rnn_markov_gate, tap_rows, token_confidence, widen_rows,
 };
 use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
 
@@ -173,7 +173,10 @@ fn convolutions_restart_at_every_block(device: &Device) {
         &f32_bytes(&base_values),
     );
 
-    let entry = draft_convolve_input::native_entry_with(draft_convolve_input::Elements { A: Element::bf16() });
+    let entry = draft_convolve_input::native_entry_with(draft_convolve_input::Elements {
+        A: Element::bf16(),
+        Y: Element::bf16(),
+    });
     let implementation = entry
         .offered(device)
         .unwrap()
@@ -279,6 +282,63 @@ fn convolutions_restart_at_every_block(device: &Device) {
         &expected,
         1.0e-5,
         &format!("{:?} draft_convolve_residual", device.backend()),
+    );
+
+    // Also verify draft_convolve_residual_norm matches residual + RMSNorm.
+    let norm_values = (0..width).map(|i| 0.75 + 0.01 * (i % 19) as f32).collect::<Vec<_>>();
+    let norm_tensor = tensor(device, Element::bf16(), &[width], &bf16_bytes(&norm_values));
+    let epsilon = 1.0e-6f32;
+    let fused_entry =
+        draft_convolve_residual_norm::native_entry_with(draft_convolve_residual_norm::Elements {
+            NW: Element::bf16(),
+            A: Element::bf16(),
+        });
+    let fused_impl = fused_entry
+        .offered(device)
+        .unwrap()
+        .expect("draft_convolve_residual_norm has a native implementation");
+    let fused_kernel = fused_entry
+        .prepare(
+            device,
+            &specialization(
+                &fused_impl.statics,
+                |fixed| fused_impl.default_specialization(fixed).unwrap(),
+                &extents,
+            ),
+        )
+        .unwrap();
+    let fused = fused_kernel
+        .call(&charges, draft_convolve_residual_norm::Args {
+            residual: &residual,
+            output: &output,
+            dynamic: &dynamic,
+            base: &base,
+            norm: &norm_tensor,
+            block,
+            epsilon,
+        })
+        .unwrap();
+    close(
+        &f32_values(&fused.r0.read_to_host().unwrap()),
+        &expected,
+        1.0e-5,
+        &format!("{:?} draft_convolve_residual_norm next", device.backend()),
+    );
+    let mut expected_normed = vec![0.0f32; rows * width];
+    for r in 0..rows {
+        let row_slice = &expected[r * width..(r + 1) * width];
+        let sq: f32 = row_slice.iter().map(|v| v * v).sum();
+        let inv = (sq / width as f32 + epsilon).sqrt().recip();
+        for c in 0..width {
+            let nw = bf16_round(norm_values[c]);
+            expected_normed[r * width + c] = bf16_round((row_slice[c] * inv) * nw);
+        }
+    }
+    close(
+        &bf16_values(&fused.r1.read_to_host().unwrap()),
+        &expected_normed,
+        1.0e-2,
+        &format!("{:?} draft_convolve_residual_norm normed", device.backend()),
     );
 }
 
@@ -743,13 +803,29 @@ fn vulkan_dflash2_kernels_form() {
         KernelRequest {
             backend: BackendName::Vulkan,
             entry: draft_convolve_input::Entry::NAME,
-            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            elements: [
+                ("A".to_string(), Element::bf16()),
+                ("Y".to_string(), Element::bf16()),
+            ]
+            .into_iter()
+            .collect(),
             statics: Default::default(),
         },
         KernelRequest {
             backend: BackendName::Vulkan,
             entry: draft_convolve_residual::Entry::NAME,
             elements: Default::default(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_convolve_residual_norm::Entry::NAME,
+            elements: [
+                ("NW".to_string(), Element::bf16()),
+                ("A".to_string(), Element::bf16()),
+            ]
+            .into_iter()
+            .collect(),
             statics: Default::default(),
         },
         KernelRequest {

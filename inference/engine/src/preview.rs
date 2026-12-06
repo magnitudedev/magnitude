@@ -133,7 +133,7 @@ mod tests {
                     assert!(!outstanding.is_empty(), "the job has the load's figures to measure");
                     crate::execution::store_fixed_costs(&catalog.topology(), &selected.info, cache.path());
                     match jobs.get() {
-                        1 => Ok(()),
+                        1 => Ok(crate::worker::SettleProgress::Progressed),
                         _ => Err("a job that stored the costs left the plan pending".to_owned()),
                     }
                 });
@@ -168,7 +168,7 @@ mod tests {
                     pending: sample_pending.clone(),
                 }))
             },
-            || std::future::ready(Err("the job measured nothing")),
+            || std::future::ready(Err::<crate::worker::SettleProgress, _>("the job measured nothing")),
             || std::future::ready(Ok(())),
             |()| {},
             (),
@@ -177,7 +177,7 @@ mod tests {
         assert!(matches!(failed, Err(PricedError::Host("the job measured nothing"))));
         let unsupported = now(run_priced(
             || std::future::ready(Err::<(), _>(PreviewError::Internal { reason: "no plan".into() })),
-            || std::future::ready(Err::<(), &str>("never asked")),
+            || std::future::ready(Err::<crate::worker::SettleProgress, &str>("never asked")),
             || std::future::ready(Ok(())),
             |()| {},
             (),

@@ -106,6 +106,32 @@ pub(crate) struct InvocationDemand {
     pub objective: super::tuning::Objective,
 }
 
+/// The device target a demand walk resolves prerequisite units against.
+#[derive(Clone, Copy)]
+enum DemandTarget<'a> {
+    Device(&'a Device),
+    #[cfg(test)]
+    Properties(seismic::device::DeviceProperties),
+}
+
+impl DemandTarget<'_> {
+    fn properties(self) -> seismic::device::DeviceProperties {
+        match self {
+            Self::Device(device) => *device.properties(),
+            #[cfg(test)]
+            Self::Properties(properties) => properties,
+        }
+    }
+
+    fn device(self) -> Option<Device> {
+        match self {
+            Self::Device(device) => Some(device.clone()),
+            #[cfg(test)]
+            Self::Properties(_) => None,
+        }
+    }
+}
+
 pub(super) enum Tuning<'a> {
     /// A preparation's tuner, in its count, census or search phase.
     Tuner(Tuner<'a>),
@@ -123,7 +149,7 @@ pub(super) enum Tuning<'a> {
     /// every key it records is the key the tuner later looks up.
     Demand {
         model: ModelInputs<'a>,
-        device: &'a Device,
+        target: DemandTarget<'a>,
         invocations: InvocationDemand,
         current: crate::programs::invocation_demand::InvocationCounts,
         repeat_case: bool,
@@ -153,9 +179,33 @@ impl<'a> Tuning<'a> {
         objective: super::tuning::Objective,
         served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
     ) -> Self {
+        Self::demand_for(model, DemandTarget::Device(device), objective, served_rows)
+    }
+
+    #[cfg(test)]
+    pub(super) fn demand_properties(
+        model: ModelInputs<'a>,
+        properties: seismic::device::DeviceProperties,
+        objective: super::tuning::Objective,
+        served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
+    ) -> Self {
+        Self::demand_for(
+            model,
+            DemandTarget::Properties(properties),
+            objective,
+            served_rows,
+        )
+    }
+
+    fn demand_for(
+        model: ModelInputs<'a>,
+        target: DemandTarget<'a>,
+        objective: super::tuning::Objective,
+        served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
+    ) -> Self {
         Self::Demand {
             model,
-            device,
+            target,
             invocations: InvocationDemand {
                 units: Default::default(),
                 served_rows,
@@ -265,13 +315,13 @@ impl<'a> Tuning<'a> {
     ) -> Result<NativeSpecialization, CatalogFailure> {
         match self {
             Self::Tuner(tuner) => {
-                let key = unit_of(&tuner.device(), &tuner.model(), prerequisite)?;
+                let key = unit_of(tuner.device().properties(), &tuner.model(), prerequisite)?;
                 tuner
                     .following(&key, implementation, fixed)
                     .map_err(|outcome| failure(entry, bindings, outcome))
             }
-            Self::Demand { model, device, .. } => {
-                let key = unit_of(device, model, prerequisite)?;
+            Self::Demand { model, target, .. } => {
+                let key = unit_of(&target.properties(), model, prerequisite)?;
                 self.record_demand(
                     prerequisite,
                     (key.0, key.1, key.2.statics),
@@ -286,7 +336,7 @@ impl<'a> Tuning<'a> {
     pub fn device(&self) -> Option<Device> {
         match self {
             Self::Tuner(tuner) => Some(tuner.device()),
-            Self::Demand { device, .. } => Some((*device).clone()),
+            Self::Demand { target, .. } => target.device(),
             Self::Listing(_) | Self::ServedRanges { .. } => None,
         }
     }
@@ -420,6 +470,20 @@ impl<'a> Specializer<'a> {
         }
     }
 
+    /// A counting specializer against explicit device properties and tensor-op
+    /// availability (for offline demand walks).
+    #[cfg(test)]
+    pub(super) fn count_properties(
+        properties: seismic::device::DeviceProperties,
+        tensor_operations: bool,
+    ) -> Self {
+        Self {
+            backend: properties.backend(),
+            tensor_operations,
+            mode: Mode::Count(properties),
+        }
+    }
+
     /// A specializer for a search's count of `device`'s programs: it forms
     /// nothing, and collects every entry without tuning parameters
     /// ([`Specializer::into_untuned`]) but those of `formed`, which an
@@ -508,18 +572,26 @@ impl<'a> Specializer<'a> {
         })
     }
 
-    /// Prepare `entry` at `specialization`, or list it.
+    /// Prepare `entry` at `specialization`, record it for a search's count
+    /// when it has no tuning unit of its own (`!tuned`), or list it.
     fn form<E: Entry>(
         &mut self,
         entry: BoundEntry<E>,
         bindings: &str,
         specialization: &NativeSpecialization,
+        tuned: bool,
     ) -> Result<Option<NativeKernel<E>>, CatalogFailure> {
         match &mut self.mode {
             Mode::Prepare(device) => prepare_program(device, entry, specialization)
                 .map(Some)
                 .map_err(|error| failure(E::NAME, bindings, error.to_string())),
-            Mode::Count(_) | Mode::CountUntuned(..) => Ok(None),
+            Mode::Count(_) => Ok(None),
+            Mode::CountUntuned(device, untuned) => {
+                if !tuned {
+                    untuned.add(*device, entry, bindings, specialization.clone());
+                }
+                Ok(None)
+            }
             Mode::List(requests) => {
                 requests.push(entry.request(self.backend, specialization));
                 Ok(None)
@@ -538,11 +610,7 @@ impl<'a> Specializer<'a> {
         let implementation = self.implementation(&entry, bindings)?;
         let specialization =
             domain_statics(&implementation, E::NAME, bindings, values)?;
-        if let Mode::CountUntuned(device, untuned) = &mut self.mode {
-            untuned.add(*device, entry, bindings, specialization);
-            return Ok(None);
-        }
-        self.form(entry, bindings, &specialization)
+        self.form(entry, bindings, &specialization, false)
     }
 
     /// Prepare an entry at its declared defaults, resolving any device-derived
@@ -562,11 +630,7 @@ impl<'a> Specializer<'a> {
                 .map_err(|error| failure(E::NAME, bindings, error.to_string()))?,
             Mode::Count(_) | Mode::List(_) => statics,
         };
-        if let Mode::CountUntuned(device, untuned) = &mut self.mode {
-            untuned.add(*device, entry, bindings, specialization);
-            return Ok(None);
-        }
-        self.form(entry, bindings, &specialization)
+        self.form(entry, bindings, &specialization, false)
     }
 
     /// Prepare an entry through its tuning case: static values from the
@@ -578,19 +642,22 @@ impl<'a> Specializer<'a> {
         tuning: &mut Tuning<'_>,
         case: &T,
     ) -> Result<Option<NativeKernel<T::Entry>>, CatalogFailure> {
-        let specialization = self.specialization(tuning, case)?;
-        self.form(case.entry(), &case.bindings(), &specialization)
+        let (specialization, has_params) = self.specialization(tuning, case)?;
+        self.form(case.entry(), &case.bindings(), &specialization, has_params)
     }
 
-    /// The specialization [`Self::tuned`] prepares `case`'s entry at.
+    /// The specialization [`Self::tuned`] prepares `case`'s entry at, and
+    /// whether the implementation declares tuning parameters on this device.
     fn specialization<T: EntryTuning>(
         &mut self,
         tuning: &mut Tuning<'_>,
         case: &T,
-    ) -> Result<NativeSpecialization, CatalogFailure> {
+    ) -> Result<(NativeSpecialization, bool), CatalogFailure> {
         let implementation = self.implementation(&case.entry(), &case.bindings())?;
+        let has_params = implementation.implementation().has_tuning_parameters();
         let fixed = case_statics(&tuning.model(), case, &implementation)?;
-        self.chosen(tuning, case, implementation.implementation(), fixed)
+        let specialization = self.chosen(tuning, case, implementation.implementation(), fixed)?;
+        Ok((specialization, has_params))
     }
 
     fn record_served_range<T: EntryTuning>(
@@ -727,21 +794,21 @@ impl<'a> Specializer<'a> {
         &mut self,
         case: &T,
         ranges: Vec<Range<u64>>,
-        mut choose: impl FnMut(&mut Self, &Ranged<T>) -> Result<NativeSpecialization, CatalogFailure>,
+        mut choose: impl FnMut(&mut Self, &Ranged<T>) -> Result<(NativeSpecialization, bool), CatalogFailure>,
     ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
-        let mut choices: Vec<(Range<u64>, String, NativeSpecialization)> = Vec::new();
+        let mut choices: Vec<(Range<u64>, String, NativeSpecialization, bool)> = Vec::new();
         for rows in ranges {
             let unit = Ranged::new(case.clone(), rows.clone());
-            let specialization = choose(&mut *self, &unit)?;
+            let (specialization, has_params) = choose(&mut *self, &unit)?;
             match choices.last_mut() {
-                Some((served, _, last)) if *last == specialization => served.end = rows.end,
-                _ => choices.push((rows, unit.bindings(), specialization)),
+                Some((served, _, last, _)) if *last == specialization => served.end = rows.end,
+                _ => choices.push((rows, unit.bindings(), specialization, has_params)),
             }
         }
         let mut parts = Vec::with_capacity(choices.len());
-        for (rows, bindings, specialization) in choices {
+        for (rows, bindings, specialization, has_params) in choices {
             parts.push(
-                self.form(case.entry(), &bindings, &specialization)?
+                self.form(case.entry(), &bindings, &specialization, has_params)?
                     .map(|kernel| (rows, kernel)),
             );
         }
@@ -761,18 +828,19 @@ impl<'a> Specializer<'a> {
         case: &T,
         prerequisite: &P,
     ) -> Result<Option<NativeKernel<T::Entry>>, CatalogFailure> {
-        let specialization = self.specialization_following(tuning, case, prerequisite)?;
-        self.form(case.entry(), &case.bindings(), &specialization)
+        let (specialization, has_params) = self.specialization_following(tuning, case, prerequisite)?;
+        self.form(case.entry(), &case.bindings(), &specialization, has_params)
     }
 
     /// The specialization [`Self::tuned_following`] prepares `case`'s entry
-    /// at.
+    /// at, and whether the implementation declares tuning parameters on this
+    /// device.
     fn specialization_following<T: EntryTuning, P: EntryTuning>(
         &mut self,
         tuning: &mut Tuning<'_>,
         case: &T,
         prerequisite: &P,
-    ) -> Result<NativeSpecialization, CatalogFailure> {
+    ) -> Result<(NativeSpecialization, bool), CatalogFailure> {
         let bindings = case.bindings();
         let implementation = self.implementation(&case.entry(), &bindings)?;
         if !implementation.implementation().has_tuning_parameters() {
@@ -786,7 +854,8 @@ impl<'a> Specializer<'a> {
             fixed,
             case.launches(),
         )?;
-        self.chosen(tuning, case, implementation.implementation(), fixed)
+        let specialization = self.chosen(tuning, case, implementation.implementation(), fixed)?;
+        Ok((specialization, true))
     }
 
     /// The specialization `case`'s entry is prepared at from `fixed`: tuned
@@ -831,21 +900,21 @@ fn case_statics<T: EntryTuning>(
     domain_statics(implementation, entry, &bindings, &values)
 }
 
-/// The unit of `case` on `device` for `model`.
+/// The unit of `case` on a device with `properties` for `model`.
 fn unit_of<T: EntryTuning>(
-    device: &Device,
+    properties: &seismic::device::DeviceProperties,
     model: &ModelInputs<'_>,
     case: &T,
 ) -> Result<super::tuning::TuningKey, CatalogFailure> {
     let entry = <T::Entry as Entry>::NAME;
     let bindings = case.bindings();
     let implementation = seismic::generated::native_implementation_at::<T::Entry>(
-        device.backend(),
+        properties.backend(),
         case.entry().elements(),
     )
     .map_err(|error| failure(entry, &bindings, error.to_string()))?
     .ok_or_else(|| failure(entry, &bindings, "native implementation absent".into()))?
-    .at_device(device.properties());
+    .at_device(properties);
     let fixed = case_statics(model, case, &implementation)?;
     Ok(super::tuning::unit_key(entry, bindings, &fixed))
 }

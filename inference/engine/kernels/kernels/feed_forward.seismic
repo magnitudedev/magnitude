@@ -95,7 +95,7 @@ native dense_expand for cpu from "cpu/dense_expand.rs":
     where GS <= 1 and US <= 1
     project quantized tiled (GW, UW) over (O, H) operand (residual at (out_rows) normed (norm, eps))
     launch dense_expand_rows:
-        threadgroups (ceil_div(F, ROWS), 1, 1)
+        threadgroups (ceil_div(F, min(128, ROWS + (ROWS / 2) * BF16_TILES)), 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
 
@@ -142,7 +142,7 @@ native dense_output for cpu from "cpu/dense_output.rs":
     where DS <= 1
     project quantized tiled (DW) over (O, F) operand (product)
     launch dense_output_rows:
-        threadgroups (ceil_div(H, ROWS), 1, 1)
+        threadgroups (ceil_div(H, min(ROWS, 32 + 96 * min(1, O / 16))), 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
 # The up-only feed-forward expansion (Nemotron-H's ReLU² dense layers and

@@ -5124,3 +5124,274 @@ fn gemma4_history_only_decode_and_prefill_match_host_model() {
         }
     }
 }
+
+#[test]
+fn cpu_prefill_k8v4_causal_nan_isolation_and_bf16_precision() {
+    let device = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|d| d.backend() == BackendName::Cpu)
+        .expect("CPU device");
+    // g = 8 (>= 8 grouped heads), w = 2*p + s = 128 (multiple of GROUP = 32)
+    // with history + causal fresh tail so AMX-BF16 `take_bf16_masked` runs on Intel AMX.
+    let geometry = Geometry { kv: 1, g: 8, p: 32, s: 64 };
+    let m = 12usize;
+    let hist = 16usize;
+    let rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32)],
+            fresh: (0, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+    let case = Case::new(geometry, hist + m, 1, &rows, 101);
+    let encoded = Encoded::new(case.clone());
+    let expected = encoded.expected();
+
+    let mut poisoned_case = case;
+    let w = geometry.w();
+    let last_start = (m - 1) * geometry.kv * w;
+    for i in 0..(geometry.kv * w) {
+        poisoned_case.value[last_start + i] = if i % 2 == 0 { f32::NAN } else { f32::INFINITY };
+    }
+    let poisoned_encoded = Encoded::new(poisoned_case);
+
+    for config in prefill_configs(BackendName::Cpu, geometry) {
+        let kernel = prefill_kernel(&device, geometry, &config);
+        let mut bound = Bound::new(&device, &encoded);
+        let clean = kernel
+            .call(&bound.charges, prefill_args!(bound, encoded.case))
+            .unwrap()
+            .value;
+        check(
+            &format!("cpu bf16 grouped-8 prefill {config:?}"),
+            &encoded,
+            &clean,
+            &bound,
+            &expected,
+        );
+
+        let mut p_bound = Bound::new(&device, &poisoned_encoded);
+        let poisoned = kernel
+            .call(&p_bound.charges, prefill_args!(p_bound, poisoned_encoded.case))
+            .unwrap()
+            .value;
+        let clean_vals = bf16_values(&clean);
+        let poisoned_vals = bf16_values(&poisoned);
+        let prefix_elems = (m - 1) * geometry.kv * geometry.g * w;
+        for i in 0..prefix_elems {
+            assert_eq!(
+                poisoned_vals[i].to_bits(),
+                clean_vals[i].to_bits(),
+                "causal NaN/Inf in future row contaminated prefix output at index {i} ({config:?})"
+            );
+        }
+    }
+
+    // Witness cached-causal layout (`visible = [(0, hist + row)], fresh = (row, row + 1)`,
+    // `destination = hist + row`), matching `target.rs` cached causal prefill:
+    // folding contiguous trailing history spans into `fresh` must produce
+    // bit-for-bit identical output to the equivalent `visible = [(0, hist)], fresh = (0, row + 1)` call.
+    let cached_rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32 + row)],
+            fresh: (row, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+    let cached_case = Case::new(geometry, hist + m, 1, &cached_rows, 101);
+    let cached_encoded = Encoded::new(cached_case);
+    let kernel = prefill_kernel(&device, geometry, &[("ROWS", 32)]);
+    let mut ref_bound = Bound::new(&device, &encoded);
+    let ref_out = kernel
+        .call(&ref_bound.charges, prefill_args!(ref_bound, encoded.case))
+        .unwrap()
+        .value;
+    let mut c_bound = Bound::new(&device, &cached_encoded);
+    let c_out = kernel
+        .call(&c_bound.charges, prefill_args!(c_bound, cached_encoded.case))
+        .unwrap()
+        .value;
+    let ref_vals = bf16_values(&ref_out);
+    let c_vals = bf16_values(&c_out);
+    assert_eq!(ref_vals.len(), c_vals.len());
+    for (idx, (r, c)) in ref_vals.iter().zip(&c_vals).enumerate() {
+        assert_eq!(
+            r.to_bits(),
+            c.to_bits(),
+            "cached-causal folded prefill diverged from fresh prefill at {idx}: got={c} ref={r}"
+        );
+    }
+}
+
+#[test]
+fn metal_direct_worklist_prefill_k8v4_matches_reference() {
+    let Some(device) = metal_device() else {
+        return;
+    };
+    // Qwen3.8 geometry: KV=2, G=12, P=32, S=192 (W=256), B=8 words (BR=4 -> 1024 keys),
+    // noncontiguous multi-span history [(0, 320), (512, 832)] + ragged tail M=37 (not a multiple of 16).
+    let geometry = Geometry { kv: 2, g: 12, p: 32, s: 192 };
+    let run_case = |label_prefix: &str,
+                    store: usize,
+                    m: usize,
+                    words: usize,
+                    block_rows: usize,
+                    spans: &[(i32, i32)],
+                    dest_base: i32,
+                    pos_base: i32,
+                    seed: u64,
+                    cfgs: &[(&str, Option<u64>, u64)]| {
+        let rows = (0..m as i32)
+            .map(|row| Row {
+                spans: spans.to_vec(),
+                fresh: (0, row + 1),
+                destination: dest_base + row,
+                position: pos_base + row,
+            })
+            .collect::<Vec<_>>();
+        let case = Case::new(geometry, store, 2, &rows, seed);
+        let encoded = Encoded::new(case);
+
+        let hist_total: usize = spans.iter().map(|&(a, b)| (b - a) as usize).sum();
+        let fresh_block_lo = hist_total / block_rows;
+        let mut selection_bits = vec![0u32; m * words];
+        for (r, row_words) in selection_bits.chunks_exact_mut(words).enumerate() {
+            for block in 0..(words * 32) {
+                if (block + r * 3) % 5 == 0
+                    || (block + 2 >= fresh_block_lo && block <= fresh_block_lo + (r / block_rows))
+                {
+                    row_words[block / 32] |= 1u32 << (block % 32);
+                }
+            }
+        }
+
+        let prep = |direct: Option<u64>, listed: bool, split: u64| {
+            let mut spec = qwen_form(statics(geometry), geometry)
+                .with_static("KC", geometry.w() as u64 * KEY_BITS as u64 / 32)
+                .with_static("VC", geometry.w() as u64 * VALUE_BITS as u64 / 32)
+                .with_static("KP", coefficient_elements(geometry.w()) as u64)
+                .with_static("VP", coefficient_elements(geometry.w()) as u64)
+                .with_static("SK", 0)
+                .with_static("B", words as u64)
+                .with_static("L", u64::from(listed))
+                .with_param("QT", 16)
+                .with_param("HEADS", 4)
+                .with_param("SPLIT_GROUPS", split)
+                .with_param("COISSUE", 0);
+            if let Some(d) = direct {
+                spec = spec.with_param("DIRECT", d);
+            }
+            declared::prepared(
+                &device,
+                &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements {
+                    A: Element::bf16(),
+                }),
+                &spec,
+            )
+        };
+
+        let run_cfg = |direct: Option<u64>, listed: bool, split: u64| -> Vec<f32> {
+            let mut bound = Bound::new(&device, &encoded);
+            let tiles = if listed {
+                history_tiles(&encoded.case.visible)
+            } else {
+                Vec::new()
+            };
+            let ht = tiles.len();
+            bound.history_tiles = if listed {
+                i32_tensor(&device, &[1, ht], &tiles)
+            } else {
+                i32_tensor(&device, &[0, 1], &[])
+            };
+            bound.selection = Tensor::from_host(
+                &bound.charges,
+                Element::u32(),
+                &[m as u64, words as u64],
+                &selection_bits
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            bound.block_slots = block_slots(&device, block_rows);
+            let kernel = prep(direct, listed, split).unwrap();
+            if listed {
+                assert_eq!(
+                    kernel.specialization().param("DIRECT"),
+                    Some(1),
+                    "{label_prefix}: B>0 L=1 must resolve DIRECT=1 on Metal 4 NAX"
+                );
+            }
+            let gated = kernel
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
+                .unwrap()
+                .value;
+            bf16_values(&gated)
+        };
+
+        let reference = run_cfg(Some(0), false, 1);
+        let scale = reference
+            .iter()
+            .fold(0f32, |largest, value| largest.max(value.abs()));
+        assert!(scale > 0.0, "{label_prefix}: reference output must be non-zero");
+
+        if !device.forms_tensor_operations() {
+            assert!(
+                prep(Some(1), true, 1).is_err(),
+                "{label_prefix}: non-NAX Metal 3 must reject B>0 L=1 DIRECT=1"
+            );
+            return;
+        }
+
+        for &(label, direct, split) in cfgs {
+            let got_vals = run_cfg(direct, true, split);
+            assert_eq!(got_vals.len(), reference.len());
+            let mut worst = 0.0f32;
+            for (i, (&got, &want)) in got_vals.iter().zip(&reference).enumerate() {
+                let err = (got - want).abs();
+                worst = worst.max(err);
+                let step = bf16_step(got.abs().max(want.abs()));
+                assert!(
+                    err <= (2.0 * step).max(scale / 512.0),
+                    "{label_prefix} ({label}) elem {i}: got {got}, want {want}, err={err}, scale={scale}"
+                );
+            }
+            eprintln!("metal_direct_worklist_prefill_k8v4_matches_reference {label_prefix} ({label}): PASS worst_abs={worst:.6} scale={scale:.4}");
+        }
+    };
+
+    // Single-round noncontiguous multi-span + ragged tail M=37.
+    run_case(
+        "single-round",
+        960,
+        37,
+        8,
+        4,
+        &[(0, 320), (512, 832)],
+        832,
+        640,
+        42,
+        &[
+            ("explicit DIRECT=1 split=1", Some(1), 1),
+            ("explicit DIRECT=1 split=256", Some(1), 256),
+            ("default DIRECT split=256", None, 256),
+        ],
+    );
+
+    // Multi-round selected witness: 9600 decoded-history rows across two noncontiguous
+    // spans (38 256-row tiles -> ROUNDS >= 2), ragged tail M=37, sparse WorkList B=80.
+    run_case(
+        "multi-round",
+        12544,
+        37,
+        80,
+        4,
+        &[(0, 4800), (6144, 10944)],
+        10944,
+        9600,
+        73,
+        &[("default DIRECT split=256", None, 256)],
+    );
+}

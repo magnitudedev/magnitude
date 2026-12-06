@@ -316,32 +316,45 @@ fn establish<E>(
     };
     // Seconds per pass, as the last reading showed them.
     let mut pass = read(1)?;
-    let mut reading = |length: f64, pass: &mut f64| -> Result<f64, E> {
+    let mut reading = |length: f64, pass: &mut f64| -> Result<(usize, f64), E> {
         let passes = passes_covering(length, *pass);
         *pass = read(passes)? / passes as f64;
-        Ok(*pass)
+        Ok((passes, *pass))
     };
     let mut length = seconds;
     let mut stage = 1;
-    loop {
-        let (first, second) = (reading(length, &mut pass)?, reading(length, &mut pass)?);
+    // A single pass already longer than early doubling stages would clamp
+    // `passes_covering` to 1 and repeat identical single-pass readings without
+    // increasing saturation length; advance past stages already covered by one
+    // pass while still verifying ramp-up (`second >= first`) at the final stage.
+    while stage < stages && length < pass {
+        stage += 1;
+        length *= 2.;
+    }
+    let (first_passes, second_passes) = loop {
+        let (first_passes, first) = reading(length, &mut pass)?;
+        let (second_passes, second) = reading(length, &mut pass)?;
         if stage < stages {
             stage += 1;
             length *= 2.;
         } else if second >= first {
-            break;
+            break (first_passes, second_passes);
         }
-    }
+    };
     // The same question at the length of a reading, before a level is
     // taken at it: readings of `seconds` until one is not faster than the
-    // one before.
-    let mut before = pass;
-    loop {
-        let after = reading(seconds, &mut pass)?;
-        if after >= before {
-            break;
+    // one before. Skip when the final stage already confirmed `second >= first`
+    // at that exact pass count.
+    let target_passes = passes_covering(seconds, pass);
+    if first_passes != target_passes || second_passes != target_passes {
+        let mut before = pass;
+        loop {
+            let (_, after) = reading(seconds, &mut pass)?;
+            if after >= before {
+                break;
+            }
+            before = after;
         }
-        before = after;
     }
     let passes = passes_covering(seconds, pass);
     let readings = settled(|| read(passes))?;
@@ -1183,5 +1196,69 @@ mod tests {
         assert!(matches!(second, Err(WorkError::Failed("primary failed"))));
         assert_eq!(drained.load(Ordering::Relaxed), 4);
         assert!(clock.raises().is_empty());
+    }
+
+    /// A slow pass (longer than the final doubling stage) skips redundant
+    /// early stages that would clamp to 1 pass and avoids a duplicate
+    /// single-pass check, settling in ~5–6 readings rather than ~19–34,
+    /// while still waiting out a genuine clock ramp-up and leaving fast-pass
+    /// behavior unchanged.
+    #[test]
+    fn a_slow_pass_skips_redundant_early_stages_and_settles_in_few_passes() {
+        // Steady 2.36 s pass: 1 initial + 2 final-stage + 2 settled = 5 readings.
+        let mut calls = Vec::new();
+        let (passes, readings, taken) = establish(
+            |p| {
+                calls.push(p);
+                Ok::<_, Infallible>(2.36 * p as f64)
+            },
+            SECONDS,
+            STAGES,
+        )
+        .unwrap();
+        assert_eq!(passes, 1);
+        assert_eq!(taken, 5, "steady slow pass should take 5 readings, calls: {calls:?}");
+        assert!(calls.iter().all(|&p| p == 1));
+        assert_eq!(Reference::established(readings).median(), 2.36);
+
+        // Slow 500 ms pass with small jitter: stays around ~6 readings, never ~30.
+        let mut jittered = [0.500, 0.501, 0.502, 0.499, 0.503, 0.501, 0.500].into_iter();
+        let (passes, settled_vals, taken) = establish(
+            |p| Ok::<_, Infallible>(jittered.next().unwrap_or(0.501) * p as f64),
+            SECONDS,
+            STAGES,
+        )
+        .unwrap();
+        assert_eq!(passes, 1);
+        assert!(taken <= 7, "jittered 500 ms pass took too many readings: {taken}");
+        assert!((Reference::established(settled_vals).median() - 0.501).abs() < 0.003);
+
+        // Slow pass still ramping up (2.0 s -> 1.0 s -> 0.5 s -> 0.5 s):
+        // waits until `second >= first` before settling at the sustained 0.5 s level.
+        let mut ramp = [2.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5].into_iter();
+        let (passes, settled_vals, taken) = establish(
+            |p| Ok::<_, Infallible>(ramp.next().unwrap_or(0.5) * p as f64),
+            SECONDS,
+            STAGES,
+        )
+        .unwrap();
+        assert_eq!(passes, 1);
+        assert_eq!(Reference::established(settled_vals).median(), 0.5);
+        assert_eq!(taken, 7);
+
+        // Fast pass (pass <= SECONDS) still walks every doubling stage identically.
+        let mut fast_calls = Vec::new();
+        let (passes, _, taken) = establish(
+            |p| {
+                fast_calls.push(p);
+                Ok::<_, Infallible>(100e-6 * p as f64)
+            },
+            SECONDS,
+            STAGES,
+        )
+        .unwrap();
+        assert_eq!(passes, 2);
+        // 1 initial + 2*7 stages + 1 reading-length confirmation + 2 settled = 18 readings.
+        assert_eq!(taken, 18, "fast pass stage schedule changed: {fast_calls:?}");
     }
 }

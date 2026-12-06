@@ -101,6 +101,7 @@ impl Grant {
             (GrantRole::Tuning, seismic::ProcessFootprint::Observed(bytes)) => (process, bytes, allocated),
         });
         state.holdings += 1;
+        state.byte_holdings += 1;
     }
 
     /// Hold what its process has grown by since it was named, where that

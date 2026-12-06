@@ -20,6 +20,6 @@ export const pageLayout = {
   hardware: "relative my-6 overflow-hidden rounded-2xl border border-blue-200 bg-gradient-to-br from-blue-50 via-white to-slate-100 p-6 dark:border-slate-700 dark:from-slate-800 dark:via-slate-850 dark:to-slate-900",
   harnessCard: "px-4 py-3",
   harnessGrid: "divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-300 bg-white dark:divide-slate-800 dark:border-slate-750 dark:bg-slate-850",
-  usageTokens: "grid gap-5 min-[1100px]:grid-cols-3",
-  usageTiming: "grid gap-5 min-[1100px]:grid-cols-3",
+  usageTokens: "flex flex-wrap gap-x-8 gap-y-5",
+  usageTiming: "flex flex-wrap gap-x-8 gap-y-5",
 } as const

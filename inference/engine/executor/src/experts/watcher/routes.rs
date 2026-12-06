@@ -75,11 +75,15 @@ impl KeyRecords {
         let slot = (sequence % self.words.flight) as usize * VERIFY_ROWS as usize;
         let layers = steps
             .while_owned(sequence, |_| {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                 self.layers
                     .iter()
                     .map(|(keys, experts)| {
                         let base = slot * experts;
-                        (0..rows * experts).map(|word| f32::from_bits(keys.load(base + word) as u32)).collect::<Vec<_>>()
+                        keys.in_place()[base..base + rows * experts]
+                            .iter()
+                            .map(|word| f32::from_bits(word.load(std::sync::atomic::Ordering::Relaxed)))
+                            .collect::<Vec<_>>()
                     })
                     .collect::<Vec<_>>()
             })

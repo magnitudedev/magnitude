@@ -12,7 +12,7 @@
 // The softcap c * tanh(z / c) is written c * (2 / (1 + exp(-2z / c)) - 1).
 
 use super::activation;
-use seismic::cpu::{Dense, F32, Store};
+use seismic::cpu::{Dense, Element, F32, Store};
 
 pub const SILU: i32 = 0;
 pub const GELU_TANH: i32 = 1;
@@ -108,6 +108,40 @@ pub fn glu_row<A: Dense, T>(
             }
         }
     }
+}
+
+/// Contiguous slice form of [`glu_row`] writing published F32 values into
+/// `dst`. Uses SIMD `silu(gate_scale * gate) * (up_scale * up)` on F32
+/// activations when `limit.is_none()` and `function == SILU`.
+#[inline(always)]
+pub fn glu_slice<A: Dense>(
+    function: i32,
+    limit: Option<f32>,
+    (gate_scale, up_scale): (f32, f32),
+    gate: &[f32],
+    up: &[f32],
+    dst: &mut [f32],
+) {
+    assert_eq!(gate.len(), dst.len(), "gate slice length must match dst");
+    assert_eq!(up.len(), dst.len(), "up slice length must match dst");
+    if limit.is_none() && function == SILU {
+        if A::NAME == seismic::cpu::F32::NAME {
+            seismic::cpu::math::silu_mul_slice(gate_scale, up_scale, gate, up, dst);
+            return;
+        }
+        if A::NAME == seismic::cpu::Bf16::NAME {
+            seismic::cpu::math::silu_mul_bf16_slice(gate_scale, up_scale, gate, up, dst);
+            return;
+        }
+    }
+    let pairs = dst
+        .iter_mut()
+        .zip(gate)
+        .zip(up)
+        .map(|((target, g), u)| (target, *g, *u));
+    glu_row::<A, _>(function, limit, (gate_scale, up_scale), pairs, |target, value| {
+        *target = value
+    });
 }
 
 /// A gated delta net's output gate on `z`, by the code the entries take

@@ -1156,7 +1156,8 @@ fn collect_run_tasks(
             }
             let topologies = [(false, false), (true, false)]
                 .into_iter()
-                .chain(scores.then_some((false, true)));
+                .chain(scores.then_some((false, true)))
+                .chain(scores.then_some((true, true)));
             for (listed, scored) in topologies {
                 if listed && (is_decode || listings.tiles.is_empty()) {
                     continue;
@@ -2350,10 +2351,16 @@ impl TargetFamilyComposition {
                     } else {
                         0
                     };
+                    let n_listed_scored = if axes.listed && axes.segments && block_keeps.history() && block_scores {
+                        n_listed
+                    } else {
+                        0
+                    };
                     for (listed, scored, count) in [
                         (false, false, n_plain),
                         (false, true, n_scored),
                         (true, false, n_listed),
+                        (true, true, n_listed_scored),
                     ] {
                         if count == 0 {
                             continue;
@@ -2593,6 +2600,9 @@ impl TargetFamilyComposition {
                             if lists {
                                 for &tile in &listings.tiles {
                                     sigs.insert((first_seg, max_seg, first_slot, tile, false));
+                                    if g.scores {
+                                        sigs.insert((first_seg, max_seg, first_slot, tile, true));
+                                    }
                                 }
                             }
                         }
@@ -2630,7 +2640,7 @@ impl TargetFamilyComposition {
                         } else if listed > 0 && !scored {
                             (listings.every_segment_count || max_seg) && listings.tiles.contains(&listed)
                         } else {
-                            false
+                            g.scores && (listings.every_segment_count || max_seg) && listings.tiles.contains(&listed)
                         }
                     } else {
                         first_seg && listed == 0 && !scored

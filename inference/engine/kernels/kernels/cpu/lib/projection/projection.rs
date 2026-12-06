@@ -26,9 +26,15 @@ use seismic::OperandRecipe;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The largest weight-row block of one work item (`ROWS`): an AMX tile
-/// pair's sixteen rows (`form(W, INT8_AMX)`).
-pub const MAX_ROWS: usize = 16;
+/// The largest weight-row block of one work item (`ROWS`): up to 8 single / 16
+/// paired 16-row AMX B-panels (`128` weight rows).
+pub const MAX_ROWS: usize = seismic::cpu::amx::MAX_TILE_N;
+
+/// Largest weight-row block used on Q8-tiled (non-AMX) CPU paths (`ROWS <= 32`).
+const MAX_Q8_TILED_ROWS: usize = 32;
+
+/// Weight-row block used to size the VNNI L1 activation tile chunk.
+const VNNI_ROWS: usize = 16;
 
 /// The largest dot row block (`Weights::MAX_ROW_BLOCK`): an `mma16` tile's
 /// (`Weights::row_block`).
@@ -42,9 +48,12 @@ pub const MAX_BLOCK: usize = Weights::MAX_ROW_BLOCK;
 pub enum Quantized<'a> {
     Rows(&'a [Q8Block]),
     Tiles(&'a [Q8Tile]),
+    AmxBf16(&'a [u8]),
+    AmxInt8(&'a [u8]),
 }
 
 const _: () = assert!(TILED_ACTIVATIONS % quant::TILE_ROWS == 0, "a staged chunk of tiled rows is whole rows of tiles");
+const _: () = assert!(TILED_ACTIVATIONS % seismic::cpu::amx::A_TILE_ROWS == 0, "a staged chunk of tiled rows is whole AMX tiles");
 
 /// The least L1 data cache of the cores the CPU tiers serve: 32 KiB
 /// (Skylake's and Zen 4's; every AMX core's is 48 KiB).
@@ -61,13 +70,13 @@ const L1_DATA_BYTES: usize = 32 << 10;
 /// same at every `K` and every load, and is no tunable. (The VNNI core over
 /// sixteen rows sweeps a call's codes once per eight; the `ROWS` tunable
 /// chooses eight rows where that second sweep misses L2.)
-pub const TILED_ACTIVATIONS: usize = L1_DATA_BYTES / 2 / (MAX_ROWS * size_of::<f32>());
+pub const TILED_ACTIVATIONS: usize = L1_DATA_BYTES / 2 / (VNNI_ROWS * size_of::<f32>());
 
 /// The activation rows of a staged chunk of `quantized` rows: tile-kernel
 /// calls' rows, else [`MAX_ACTIVATIONS`].
 #[inline(always)]
 fn chunk_rows(quantized: &Option<Quantized<'_>>) -> usize {
-    if matches!(quantized, Some(Quantized::Tiles(_))) {
+    if matches!(quantized, Some(Quantized::Tiles(_) | Quantized::AmxBf16(_) | Quantized::AmxInt8(_))) {
         TILED_ACTIVATIONS
     } else {
         MAX_ACTIVATIONS
@@ -110,6 +119,16 @@ pub unsafe fn quantize_row(values: &[f32], row: usize, tiles: bool, scratch: Scr
 /// The stage launch wrote them before this launch, in that form.
 #[inline(always)]
 pub unsafe fn quantized<'a>(scratch: Scratch<'a>, at: usize, m: usize, k: usize, tiles: bool) -> Quantized<'a> {
+    if tiles && seismic::cpu::amx::use_int8(m, k) {
+        return Quantized::AmxInt8(unsafe {
+            scratch.slice::<u8>(at, seismic::cpu::amx::a_tiles_bytes(m, k))
+        });
+    }
+    if tiles && m >= seismic::cpu::amx::A_TILE_ROWS && seismic::cpu::amx::available() {
+        return Quantized::AmxBf16(unsafe {
+            scratch.slice::<u8>(at, seismic::cpu::amx::a_tiles_bytes(m, k))
+        });
+    }
     let blocks = quant::blocks(k);
     if tiles {
         Quantized::Tiles(unsafe { scratch.slice(at, quant::tiles(m, blocks)) })
@@ -191,7 +210,11 @@ pub fn stage_heads<A: Dense>(rows: &Tensor<'_, A, 3>, row: usize, out: &mut [f32
 /// Q8_BYTES`.
 #[inline(always)]
 pub fn quantized_bytes(m: usize, k: usize) -> usize {
-    m.next_multiple_of(quant::TILE_ROWS) * quant::blocks(k) * quant::Q8_BYTES
+    if m >= seismic::cpu::amx::A_TILE_ROWS && seismic::cpu::amx::available() {
+        m.next_multiple_of(seismic::cpu::amx::A_TILE_ROWS) * quant::blocks(k) * 512
+    } else {
+        m.next_multiple_of(quant::TILE_ROWS) * quant::blocks(k) * quant::Q8_BYTES
+    }
 }
 
 /// One operand the operator's formation launch forms (`<entry>_form`,
@@ -276,7 +299,7 @@ pub unsafe fn form<W: Recipe + ?Sized>(
     if let Some(quantized) = operand.quantized {
         let m = operand.rows / operand.groups;
         // SAFETY: the columns' blocks of the row are this item's alone.
-        unsafe { quantize_columns(staged, row % m, columns.start, width, operand.tiles, quantized, row / m * quantized_bytes(m, width)) };
+        unsafe { quantize_columns(staged, row % m, m, columns.start, width, operand.tiles, quantized, row / m * quantized_bytes(m, width)) };
     }
     if transformed == operand.weights.len() {
         quant::nvfp4::apply_recipe(active_recipe, staged);
@@ -311,8 +334,21 @@ pub unsafe fn operand_rows<'a, W: Recipe + ?Sized>(staged: Scratch<'a>, rows: us
 /// The bytes lie in the scratch, and this work item alone writes those
 /// blocks of row `row`.
 #[inline(always)]
-pub unsafe fn quantize_columns(values: &[f32], row: usize, first: usize, k: usize, tiles: bool, scratch: Scratch<'_>, at: usize) {
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn quantize_columns(values: &[f32], row: usize, m: usize, first: usize, k: usize, tiles: bool, scratch: Scratch<'_>, at: usize) {
     debug_assert!(first % quant::Q8_BLOCK == 0, "columns of whole blocks");
+    if tiles && seismic::cpu::amx::use_int8(m, k) {
+        debug_assert_eq!(first, 0, "use_int8 guarantees parts(k, m) == 1 (whole row)");
+        debug_assert_eq!(values.len(), k, "use_int8 guarantees full row width k");
+        let out_base = scratch.pointer::<u8>(at);
+        unsafe { seismic::cpu::amx::pack_a_row_i8(values, row, m, k, out_base) };
+        return;
+    }
+    if tiles && m >= seismic::cpu::amx::A_TILE_ROWS && seismic::cpu::amx::available() {
+        let out_base = scratch.pointer::<u8>(at);
+        unsafe { seismic::cpu::amx::pack_a_row(values, row, m, first, k, out_base) };
+        return;
+    }
     let (blocks, block) = (quant::blocks(k), first / quant::Q8_BLOCK);
     if !tiles {
         let out = unsafe { scratch.slice_mut::<Q8Block>(at + (row * blocks + block) * quant::Q8_BYTES, quant::blocks(values.len())) };
@@ -384,9 +420,20 @@ pub fn publish_row<A: Dense>(values: &mut [f32]) {
 /// `quantized`: tiles through the tile kernel.
 #[inline(always)]
 fn project_chunk(weights: &Weights<'_>, first: usize, x: &[f32], quantized: Option<Quantized<'_>>, chunk: usize, out: &mut [f32]) {
-    let (count, blocks) = (x.len() / weights.k(), quant::blocks(weights.k()));
+    let k = weights.k();
+    let (count, blocks) = (x.len() / k, quant::blocks(k));
     let from = chunk * chunk_rows(&quantized);
     match quantized {
+        Some(Quantized::AmxInt8(_)) => {
+            unreachable!("Quantized::AmxInt8 is dispatched directly by streaming projection")
+        }
+        Some(Quantized::AmxBf16(a_tiles)) => {
+            let k_tiles = k.div_ceil(seismic::cpu::amx::A_TILE_K);
+            let m_tile_stride = k_tiles * seismic::cpu::amx::A_TILE_BYTES;
+            let start = (from / seismic::cpu::amx::A_TILE_ROWS) * m_tile_stride;
+            let end = (from + count).div_ceil(seismic::cpu::amx::A_TILE_ROWS) * m_tile_stride;
+            seismic::cpu::amx::tile_bf16(weights, first, &a_tiles[start..end], count, out);
+        }
         Some(Quantized::Tiles(tiles)) => {
             let rows = from / quant::TILE_ROWS * blocks..quant::tiles(from + count, blocks);
             weights.tile_q8(first, &tiles[rows], count, out)
@@ -567,13 +614,104 @@ pub fn project_staged_arithmetic(
     mut publish: impl FnMut(usize, &[f32]),
 ) {
     let quantized = quantized.filter(|_| weights.quantized());
+    if let Some(Quantized::AmxInt8(a_tiles)) = quantized {
+        let m = staged.len() / weights.k();
+        seismic::cpu::amx::tile_i8_stream(weights, rows.start, rows.len(), staged, a_tiles, m, publish);
+        return;
+    }
+    if let Some(Quantized::AmxBf16(a_tiles)) = quantized {
+        let m = staged.len() / weights.k();
+        seismic::cpu::amx::tile_bf16_stream(weights, rows.start, rows.len(), a_tiles, m, publish);
+        return;
+    }
+    if quantized.is_none() {
+        let k = weights.k();
+        let m = staged.len() / k;
+        let n = rows.len();
+        if m >= 16 && k >= 64 && n > 0 {
+            project_staged_f32_gemm(weights, rows, staged, m, k, &mut publish);
+            return;
+        }
+    }
     // A chunk's outputs on the stack, as many as its rows need: a decode
     // step's rows keep the small block.
     if chunk_rows(&quantized).min(staged.len() / weights.k()) > MAX_ACTIVATIONS {
-        staged_chunks::<{ MAX_ROWS * TILED_ACTIVATIONS }>(weights, rows, staged, quantized, &mut publish)
+        staged_chunks::<{ MAX_Q8_TILED_ROWS * TILED_ACTIVATIONS }>(weights, rows, staged, quantized, &mut publish)
     } else {
         staged_chunks::<{ MAX_ROWS * MAX_ACTIVATIONS }>(weights, rows, staged, quantized, &mut publish)
     }
+}
+
+/// Exact F32 GEMM path for unquantized staged projections (`m >= 16`, `k >= 64`):
+/// decodes the `rows` block once and runs `gemm::sgemm_nt` in `M_CHUNK = 128`
+/// row strips instead of `m` single-row `weights.dot` calls (eliminates
+/// tail-straggler cost on unquantized segments such as `gated_delta_project`'s
+/// `alpha`/`beta`).
+///
+/// Per-worker TLS scratch peak is `n * k + min(m, 128) * n` F32 values (e.g.
+/// `<= 336 KB` for `alpha`/`beta` at `n = 32, k = 2560`), and retained capacity
+/// is capped at `RETAINED_F32_CAP` (1 MB) per worker so oversized calls never
+/// pin unbounded memory in TLS.
+#[inline(always)]
+fn project_staged_f32_gemm(
+    weights: &Weights<'_>,
+    rows: std::ops::Range<usize>,
+    staged: &[f32],
+    m: usize,
+    k: usize,
+    publish: &mut impl FnMut(usize, &[f32]),
+) {
+    const M_CHUNK: usize = 128;
+    const RETAINED_F32_CAP: usize = 256 * 1024;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let n = rows.len();
+    assert_eq!(staged.len(), m * k, "staged rows length");
+    let out_chunk = m.min(M_CHUNK) * n;
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (w_f32, out) = &mut *guard;
+        if w_f32.len() < n * k {
+            w_f32.resize(n * k, 0.0);
+        }
+        if out.len() < out_chunk {
+            out.resize(out_chunk, 0.0);
+        }
+        for r in 0..n {
+            weights.decode_row(rows.start + r, &mut w_f32[r * k..(r + 1) * k]);
+        }
+        let mut row_start = 0usize;
+        while row_start < m {
+            let count = (m - row_start).min(M_CHUNK);
+            seismic::cpu::gemm::sgemm_nt(
+                count,
+                n,
+                k,
+                1.0,
+                &staged[row_start * k..(row_start + count) * k],
+                k,
+                &w_f32[..n * k],
+                k,
+                0.0,
+                &mut out[..count * n],
+                n,
+            );
+            for r in 0..count {
+                publish(row_start + r, &out[r * n..(r + 1) * n]);
+            }
+            row_start += count;
+        }
+        if w_f32.capacity() > RETAINED_F32_CAP {
+            w_f32.clear();
+            w_f32.shrink_to(RETAINED_F32_CAP);
+        }
+        if out.capacity() > RETAINED_F32_CAP {
+            out.clear();
+            out.shrink_to(RETAINED_F32_CAP);
+        }
+    });
 }
 
 /// [`project_staged_arithmetic`] with chunk outputs of `BLOCK` values.
@@ -614,8 +752,41 @@ pub fn project_pair_staged_arithmetic(
     assert_eq!(first.k(), second.k(), "paired projections share their input");
     // Paired weights share their input, and so their operand recipe.
     let quantized = quantized.filter(|_| first.quantized());
+    if let Some(Quantized::AmxInt8(a_tiles)) = quantized {
+        if rows <= seismic::cpu::amx::MAX_TILE_N {
+            let m = staged.len() / first.k();
+            seismic::cpu::amx::tile_pair_i8_stream(
+                first,
+                first_from,
+                second,
+                second_from,
+                rows,
+                staged,
+                a_tiles,
+                m,
+                publish,
+            );
+            return;
+        }
+    }
+    if let Some(Quantized::AmxBf16(a_tiles)) = quantized {
+        if rows <= seismic::cpu::amx::MAX_TILE_N {
+            let m = staged.len() / first.k();
+            seismic::cpu::amx::tile_pair_bf16_stream(
+                first,
+                first_from,
+                second,
+                second_from,
+                rows,
+                a_tiles,
+                m,
+                publish,
+            );
+            return;
+        }
+    }
     if chunk_rows(&quantized).min(staged.len() / first.k()) > MAX_ACTIVATIONS {
-        pair_chunks::<{ MAX_ROWS * TILED_ACTIVATIONS }>((first, first_from), (second, second_from), rows, staged, quantized, &mut publish)
+        pair_chunks::<{ MAX_Q8_TILED_ROWS * TILED_ACTIVATIONS }>((first, first_from), (second, second_from), rows, staged, quantized, &mut publish)
     } else {
         pair_chunks::<{ MAX_ROWS * MAX_ACTIVATIONS }>((first, first_from), (second, second_from), rows, staged, quantized, &mut publish)
     }

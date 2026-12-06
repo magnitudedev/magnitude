@@ -351,10 +351,9 @@ impl ReadTopology<f64> {
 }
 
 impl<R> ReadTopology<R> {
-    /// How the sublayer's consumer entry forms its input over `streams`
-    /// residual streams (`InputForm::read`).
-    fn form(&self, streams: u64) -> InputForm {
-        InputForm::read(matches!(self, Self::Mix { .. }), streams)
+    /// How the sublayer's consumer entry forms its input (`InputForm::read`).
+    fn form(&self) -> InputForm {
+        InputForm::read(matches!(self, Self::Mix { .. }))
     }
 }
 
@@ -1033,7 +1032,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 let inject = site.inject.ok_or("a sublayer's mix site without inject values")?;
                 Ok(SublayerRead {
                     input: site.partials,
-                    form: read.form(geometry.streams),
+                    form: read.form(),
                     join: Join::streams(geometry, inject, Some("M")),
                     pre: None,
                 })
@@ -1057,7 +1056,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 )?;
                 Ok(SublayerRead {
                     input: site.input,
-                    form: read.form(geometry.streams),
+                    form: read.form(),
                     join: Join::streams(geometry, site.join, Some("M")),
                     pre: site.pre,
                 })
@@ -1089,7 +1088,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     .clone();
                 Ok(SublayerRead {
                     input: carry.rows.clone(),
-                    form: read.form(geometry.streams),
+                    form: read.form(),
                     join: Join::streams(geometry, join_values, Some("M")),
                     pre: pre.map(|port| port.tensor().clone()),
                 })
@@ -1131,8 +1130,18 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     None,
                     (&mut *weights, &mut *constants),
                 )?;
-                let (mixed, ports, controls) =
-                    attention(graph, entries, topology, numbers, &attention_weights, constants, input, hidden, &join)?;
+                let (mixed, ports, controls) = attention(
+                    graph,
+                    entries,
+                    topology,
+                    numbers,
+                    &attention_weights,
+                    constants,
+                    input,
+                    hidden,
+                    &join,
+                    None,
+                )?;
                 let read = controls.read.ok_or("attention read controls are absent")?;
                 (
                     mixed,

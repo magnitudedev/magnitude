@@ -33,7 +33,7 @@
 
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_CHOICE
 template <int TPW, int KSPLIT>
-__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1>())
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, TPW, packets::W0, packets::W1>())
 __global__ void routed_gate_up_choice(SEISMIC_KERNEL_PARAMS) {
     ROUTED_GATE_UP_CHOICE_BODY
 }
@@ -48,15 +48,23 @@ __global__ void routed_gate_up_stage(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED
 template <int GATHER_KSPLIT, int GATHER_TPW>
-__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1>())
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0, packets::W1>())
 __global__ void routed_gate_up_gathered(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_GATE_UP_GATHERED_BODY(1)
+}
+#endif
+
+#ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED8
+template <int GATHER_KSPLIT, int GATHER_TPW>
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0, packets::W1>())
+__global__ void routed_gate_up_gathered8(SEISMIC_KERNEL_PARAMS) {
     ROUTED_GATE_UP_GATHERED_BODY(1)
 }
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED16
 template <int GATHER_KSPLIT, int GATHER_TPW>
-__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<routed::DECODE_BATCHES, packets::W0, packets::W1>())
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<routed::DECODE_BATCHES, GATHER_TPW, packets::W0, packets::W1>())
 __global__ void routed_gate_up_gathered16(SEISMIC_KERNEL_PARAMS) {
     ROUTED_GATE_UP_GATHERED_BODY(routed::DECODE_BATCHES)
 }

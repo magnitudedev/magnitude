@@ -74,6 +74,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.open_state_at(unchained, request, from.map(|state| (state, state.position())), rows)
     }
 
+    /// Whether opening/resuming `request` from `from` requires at least one
+    /// vision `Operation::Encode`. Cached image spans already behind `position`
+    /// (`position >= span.end`) or straddling `position` with cached features
+    /// in `from` need no vision encode and therefore must not protect an idle
+    /// `CacheKind::Vision` entry from relief.
+    pub fn request_needs_vision_encode(
+        &self,
+        request: RequestId,
+        from: Option<(&ResumeState, usize)>,
+    ) -> bool {
+        let Some(entry) = self.requests.get(&request) else {
+            return false;
+        };
+        let position = from.map_or(0, |(_, pos)| pos);
+        entry
+            .images
+            .keys()
+            .any(|identity| matches!(classify_image_resume(entry, identity, position, from), ImageResume::NeedsEncode))
+    }
+
     /// Open `request` resident, optionally forking `from` at `position`
     /// (`position <= from.position()`). Interior positions require a pure
     /// causal KV target state with no drafter head state
@@ -144,28 +164,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         });
         let (image_features, encodes) = {
             let entry = self.requests.get(&request).expect("request checked above");
-            let spans = entry.input.layout().spans();
             let mut image_features = BTreeMap::new();
             let mut encodes = Vec::new();
             for (identity, image) in &entry.images {
-                // Spans are ordered and disjoint: only an image's next placement
-                // can straddle the position.
-                let Some(next) = spans
-                    .iter()
-                    .find(|span| span.identity == *identity && position < span.end)
-                else {
-                    continue;
-                };
-                if next.start < position {
-                    if let Some(features) = from.and_then(|(state, _)| state.features.get(identity).cloned()) {
+                match classify_image_resume(entry, identity, position, from) {
+                    ImageResume::AlreadyConsumed => {}
+                    ImageResume::ReuseFeatures(features) => {
                         image_features.insert(identity.clone(), features);
                     }
-                }
-                if !image_features.contains_key(identity) {
-                    encodes.push(Operation::Encode {
-                        request,
-                        image: image.clone(),
-                    });
+                    ImageResume::NeedsEncode => {
+                        encodes.push(Operation::Encode {
+                            request,
+                            image: image.clone(),
+                        });
+                    }
                 }
             }
             (image_features, encodes)
@@ -352,6 +364,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.change_state(|this, _| {
             this.requests.remove(&request);
         });
+        if self.requests.is_empty() {
+            let _ = self.close_group();
+        }
         if let Some(bank) = self.family.expert_bank() {
             bank.closed(request);
         }
@@ -393,6 +408,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .residency = RequestResidency::Dormant;
             }
         });
+        if self.resident_requests().next().is_none() {
+            let _ = self.close_group();
+        }
         if let Some(bank) = self.family.expert_bank() {
             for &request in requests {
                 bank.closed(request);
@@ -400,6 +418,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         Ok(())
     }
+}
+
+/// Classification of an installed image's vision-encode requirement at a
+/// resume position (`open_state_at` and `request_needs_vision_encode` share
+/// this single owner).
+enum ImageResume {
+    /// Every placement of this image ends at or before `position`.
+    AlreadyConsumed,
+    /// A placement straddles `position` and cached features exist in `from`.
+    ReuseFeatures(FeatureRef),
+    /// An uncached/unencoded placement remains at or past `position`.
+    NeedsEncode,
+}
+
+fn classify_image_resume(
+    entry: &RequestEntry,
+    identity: &str,
+    position: usize,
+    from: Option<(&ResumeState, usize)>,
+) -> ImageResume {
+    let spans = entry.input.layout().spans();
+    // Spans are ordered and disjoint: only an image's next placement can
+    // straddle `position`.
+    let Some(next) = spans
+        .iter()
+        .find(|span| span.identity == identity && position < span.end)
+    else {
+        return ImageResume::AlreadyConsumed;
+    };
+    if next.start < position {
+        if let Some(features) = from.and_then(|(state, _)| state.features.get(identity).cloned()) {
+            return ImageResume::ReuseFeatures(features);
+        }
+    }
+    ImageResume::NeedsEncode
 }
 
 #[cfg(test)]

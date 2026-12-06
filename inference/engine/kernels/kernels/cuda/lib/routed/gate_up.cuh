@@ -62,7 +62,7 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
                     0) != 0)                                                                                    \
         return;                                                                                                 \
     /* Block-collective: before any warp leaves. */                                                             \
-    const projection::SharedRow pro = projection::shared_row(                                                   \
+    const auto pro = projection::shared_row(                                                                     \
         Pro{Raw{normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * 2, SEISMIC_NORMALIZED_STRIDE_0,                  \
                 projection::AllRows{}}},                                                                        \
         SEISMIC_DIM_H);                                                                                         \
@@ -88,9 +88,9 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
                                     PACKETS_MATRIX(KERNEL_W1, weights.up), epi);
 
 #define ROUTED_GATE_UP_STAGE_BODY                                                                               \
-    projection::form_row(Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                        \
-                                 SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},                          \
-                         blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
+    projection::form_gemv_row(Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                   \
+                                      SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},                     \
+                              blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
 
 #define ROUTED_GATE_UP_GATHERED_BODY(NB)                                                                        \
     using Shape = routed::DecodeGatheredShape<GATHER_TPW, GATHER_KSPLIT, NB>;                                   \
@@ -104,7 +104,9 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
         const slab::Source src = CHOICE_SOURCE(c / slots, c % slots, ex);                                       \
         return routed::ChoiceKey{ex, src.code, ROUTED_GATE_UP_IS_ACTIVE(c, src)};                               \
     };                                                                                                          \
-    if (!routed::gather(table, record, (unsigned)SEISMIC_DIM_M, slots, at, GATHERED_STRIDE, 0,                  \
+    constexpr bool INBLOCK_OP = (NB == 1) && routed::gathered_inblock_op<RECIPE>(SEISMIC_DIM_H);                \
+    const projection::u64 gather_stride = INBLOCK_OP ? SEISMIC_NORMALIZED_STRIDE_0 : GATHERED_STRIDE;           \
+    if (!routed::gather(table, record, (unsigned)SEISMIC_DIM_M, slots, at, gather_stride, 0,                    \
                         ROUTED_GATE_UP_PRODUCT_STRIDE_0, ROUTED_GATE_UP_PRODUCT_STRIDE_1))                      \
         return;                                                                                                 \
     const projection::u64 expert = (projection::u64)table.expert;                                               \
@@ -125,7 +127,7 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
                                  SEISMIC_GATE_SCALE_STRIDE_0, expert),                                          \
         projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                          \
                                  SEISMIC_UP_SCALE_STRIDE_0, expert));                                           \
-    projection::gemv_segment<Shape>(shared, routed::GatheredRows{GATHERED_ROWS, table.rows}, table.count,       \
-                                    SEISMIC_DIM_H / 64, group, SEISMIC_DIM_F,                                   \
-                                    PACKETS_MATRIX(KERNEL_W0, weights.gate),                                     \
-                                    PACKETS_MATRIX(KERNEL_W1, weights.up), epi);
+    routed::gemv_gathered_or_inblock<Shape, INBLOCK_OP, RECIPE, false>(                                             \
+        shared, table, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), GATHERED_ROWS, (unsigned)SEISMIC_DIM_M,          \
+        SEISMIC_DIM_H, group, SEISMIC_DIM_F, PACKETS_MATRIX(KERNEL_W0, weights.gate),                           \
+        PACKETS_MATRIX(KERNEL_W1, weights.up), epi);

@@ -1315,11 +1315,14 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
             let Some(offered) = entry.offered(&device).unwrap() else {
                 continue;
             };
-            let statics = seismic::NativeSpecialization::new()
+            let mut statics = seismic::NativeSpecialization::new()
                 .with_static("G", g as u64)
                 .with_static("K", k as u64)
                 .with_static("N", n as u64)
                 .with_static("WS", 0);
+            if offered.statics.iter().any(|name| name == "WB") {
+                statics = statics.with_static("WB", 0);
+            }
             let spec = offered.default_specialization(&statics).unwrap();
             let kernel = entry
                 .prepare(&device, &spec)

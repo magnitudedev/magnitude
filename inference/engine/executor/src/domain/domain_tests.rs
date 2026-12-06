@@ -2254,6 +2254,42 @@ fn a_repeated_image_is_encoded_once_and_placed_at_every_occurrence() {
     assert!(placed[1].1 != *repeated_features);
 }
 
+/// `request_needs_vision_encode` returns `true` only when opening/resuming at
+/// `from` will actually emit an `Operation::Encode`, so cached image spans
+/// fully behind the resumed prefix position do not over-protect `CacheKind::Vision`.
+#[test]
+fn request_needs_vision_encode_skips_cached_image_spans() {
+    let (mut domain, mut bindings) = fixture(None);
+    let request = RequestId(601);
+    // Image "img-1" placed at row 2 (span [2..3)) in an 8-row prompt.
+    domain
+        .install_input(request, vision_input(&[(2, "img-1")], 8))
+        .unwrap();
+
+    // Fresh open (from = None, position = 0): image span [2..3) requires encode.
+    assert!(domain.request_needs_vision_encode(request, None));
+
+    // Build a ResumeState from a separate request to test resume positions.
+    let helper = RequestId(602);
+    domain
+        .install_input(helper, vision_input(&[(2, "img-1")], 8))
+        .unwrap();
+    let encodes = domain.open_served(&mut bindings, helper, None).unwrap();
+    assert_eq!(encodes.len(), 1);
+    let state = domain.resume_state(helper).unwrap();
+
+    // Resuming at or past span.end (position == 3): no encode needed -> Vision evictable.
+    assert!(
+        !domain.request_needs_vision_encode(request, Some((&state, 3))),
+        "cached image span fully before resume position must not require vision encode"
+    );
+    // Resuming at span.start (position == 2): image span [2..3) still needs encode.
+    assert!(
+        domain.request_needs_vision_encode(request, Some((&state, 2))),
+        "uncached image span at resume position must require vision encode"
+    );
+}
+
 /// A later turn re-sends the conversation, so an image from an earlier turn
 /// placed again is a repeat within the new prompt. Resuming past the first
 /// placement encodes the image once more for the remaining placement only.
@@ -4168,4 +4204,266 @@ fn chained_primed_chunks_admit_deferred_head_and_survive_reclaim() {
         drop(domain);
         let _ = std::fs::remove_dir_all(&directory);
     }
+}
+
+/// QA Bugs A & B regression test:
+/// When `plan_relief_excluding` / `execute_relief` yields `CacheKind::Prefix`
+/// (`Reclaim::Deferred`, inside `PoolClass::State`), `state.yields` moves
+/// bytes from `state_pool.allocated` into `state_pool.releasing` (`shed`).
+/// After the prefix is evicted and `settle_state()` moves its slabs to spare
+/// (`spare_owed() == 0`), `release_yielded()` MUST still invoke `yield_state()`
+/// (because `pool_releasing(PoolClass::State) > 0`), return any freed blocks,
+/// AND reconcile any unreleasable residual (e.g. granules sitting in
+/// partially-occupied blocks) back into `state_pool.allocated` so `shed`
+/// NEVER leaks across turns and `Estimate::free()` never shrinks monotonically.
+/// Also verifies per-entry `releasing_taken` isolation when another entry
+/// (such as `CacheKind::GraphSlots`) holds `taken` bytes concurrently.
+#[test]
+fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, Frees, PoolClass, Relief, Value};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 4096;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 1, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        16,
+    );
+    assert!(
+        domain.state_pool().block_bytes() >= domain.state_pool().granule() * 16,
+        "test requires multi-granule state pool blocks so a live slab pins a partial block"
+    );
+
+    let (prefix_req, live_req) = (RequestId(910), RequestId(911));
+    open(&mut domain, &mut bindings, prefix_req);
+    for chunk in 0..4 {
+        let step = Operation::Forward {
+            request: prefix_req,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 512],
+            position: chunk * 512,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 512,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
+        let (pending, next) = finish_one(&mut domain, flight);
+        bindings = next;
+        domain
+            .reconcile(pending, PhysicalDecision { accepted_rows: 512, ahead: crate::AheadVerdict::default() })
+            .unwrap();
+    }
+    let retained_prefix = domain.resume_state(prefix_req).expect("prefix resume state");
+    domain.close(prefix_req).unwrap();
+
+    // Pin block 0 with a tiny live request so the prefix's slabs sit inside
+    // a partially-occupied block that cannot vacate to the OS.
+    domain.install_input(live_req, PreparedModelInput::continuation_only()).unwrap();
+    let unchained = domain.unchained(&mut bindings).expect("unchained");
+    assert!(domain.open_state(unchained, live_req, None, 3).unwrap().is_empty());
+    domain.settle_state();
+
+    let ledger = domain.resources.ledgers().device().clone();
+    let prefix_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+    assert!(prefix_bytes > 0, "retained prefix slabs must register as CacheKind::Prefix");
+    domain.state_slabs.value_prefix(Value::NONE);
+
+    // Also hold a concurrent `taken` releasing entry (`CacheKind::GraphSlots`)
+    // to prove reconciling `PoolClass::State` preserves other entries' `taken`.
+    let gs_bytes = 64 << 10;
+    let gs_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, gs_bytes))
+        .expect("claim graph slots");
+    ledger
+        .change(|_| gs_claim.entry().take(&gs_claim.entry().change(), gs_bytes, seismic::memory::Wiring::Pageable))
+        .expect("allocate graph slots");
+    let gs_cache = ledger.change(|_| gs_claim.into_cache(CacheKind::GraphSlots, crate::memory::ledger::Reclaim::Deferred));
+    let free_before_gs_take = ledger.estimate().free();
+    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.estimate().releasing(), 0);
+
+    // Plan relief taking `CacheKind::Prefix` (`Reclaim::Deferred`) specifically,
+    // excluding `CacheKind::Spare` and `CacheKind::GraphSlots`, so `spare_owed()`
+    // stays 0 while `pool_releasing(PoolClass::State)` becomes `prefix_bytes`.
+    let plan = ledger
+        .plan_relief(
+            prefix_bytes,
+            Relief::CacheExcluding(&[CacheKind::Spare, CacheKind::GraphSlots]),
+            Frees::RequestState,
+        )
+        .expect("prefix covers relief plan");
+    let owed = domain.execute_relief(plan);
+    assert!(owed.yielded > 0);
+    assert!(domain.prefix_owed() > 0, "prefix must be owed after relief");
+    assert!(
+        ledger.pool_releasing(PoolClass::State) > 0,
+        "yielding CacheKind::Prefix must mark PoolClass::State releasing"
+    );
+
+    // Evict the retained prefix and settle slabs (exact `evict_owed_prefixes`
+    // sequence): `prefix_owed()` drops to 0 and `spare_owed()` stays 0!
+    drop(retained_prefix);
+    domain.settle_state();
+    assert_eq!(domain.prefix_owed(), 0);
+    assert_eq!(
+        domain.state_slabs.spare_owed(),
+        0,
+        "prefix eviction leaves spare_owed() == 0; release_yielded must check pool_releasing(State)"
+    );
+
+    // `release_yielded` must still invoke `yield_state()` and reconcile
+    // any partial-block residual so `pool_releasing(State) == 0` and
+    // `shed == 0`.
+    let yielded = domain
+        .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
+        .unwrap();
+    assert!(
+        matches!(yielded, super::Yielded::Released { released, .. } if released > 0),
+        "release_yielded must shrink evicted prefix slabs even when spare_owed == 0, got {yielded:?}"
+    );
+    assert_eq!(
+        ledger.pool_releasing(PoolClass::State),
+        0,
+        "PoolClass::State releasing must be reconciled to 0 (no shed leak)"
+    );
+    assert_eq!(ledger.estimate().releasing(), 0, "no leaked releasing bytes");
+    assert_eq!(ledger.estimate().shed(), 0, "shed must be 0 after release_yielded");
+    assert!(
+        ledger.estimate().free() >= free_before_gs_take,
+        "Estimate::free() must not shrink across prefix relief ({} < {free_before_gs_take})",
+        ledger.estimate().free()
+    );
+
+    // Repeated relief attempts across turns must not monotonically drain `free()`.
+    let free_stable = ledger.estimate().free();
+    for _ in 0..3 {
+        let yielded = domain
+            .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
+            .unwrap();
+        assert_eq!(yielded, super::Yielded::Nothing);
+        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.estimate().shed(), 0);
+        assert_eq!(ledger.estimate().free(), free_stable);
+    }
+
+    // Verify per-entry `releasing_taken` isolation: reconcile `PoolClass::State`
+    // while `gs_cache` holds a concurrent entry without corrupting `shed`.
+    let _gs_taker = ledger.change(|keeping| {
+        let claiming = keeping.claims();
+        let free = ledger.estimate().free();
+        let filler = (free > 0).then(|| {
+            ledger
+                .claim_at(&claiming, None, CommittedKind::Scratch, free)
+                .expect("fill free room")
+        });
+        let taken = ledger.claim_at(&claiming, None, CommittedKind::Scratch, gs_bytes);
+        (filler, taken)
+    });
+    drop(_gs_taker);
+    drop(gs_cache);
+    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.estimate().shed(), 0);
+    domain.close(live_req).unwrap();
+}
+
+/// Regression for issue #378 (Bug B runtime): on a `Window` history model with
+/// a wide `chain_capacity`, when physical memory cannot hold both the full
+/// chain's `GroupClass` AND all its unslid tentative `Window` state slabs,
+/// `open_group()` must step `places` down so `provision()` succeeds without
+/// failing `grant_state_growth` or leaking `CommittedKind::GroupClass`, and
+/// the long prompt executes smoothly across bounded chains as the window slides.
+#[test]
+fn window_domain_long_prompt_steps_down_chain_places_when_tentative_slabs_exceed_room() {
+    use crate::memory::ledger::CommittedKind;
+    use magnitude_family_contracts::{
+        HistoryRows, HistorySource, Operator, RowProducer, TokenDomain,
+    };
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 8192;
+    for block in &mut definition.decoder.blocks {
+        for sublayer in &mut block.sublayers {
+            if let Operator::Attention(attn) = &mut sublayer.op {
+                for src in &mut attn.history {
+                    if let HistorySource {
+                        rows: HistoryRows::Own(RowProducer::Projected(projected)),
+                        ..
+                    } = src
+                    {
+                        projected.domain = TokenDomain::Window { tokens: 128 };
+                    }
+                }
+            }
+        }
+    }
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 16, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let request = RequestId(902);
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .unwrap();
+    let unchained = domain.unchained(&mut bindings).expect("no chain is under way");
+    domain.open_state(unchained, request, None, 8192).unwrap();
+
+    let make_chunk = |position: usize| Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 512],
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let all_chunks: Vec<_> = (0..16).map(|i| make_chunk(i * 512)).collect();
+    domain.plan_successors(all_chunks[1..].to_vec());
+
+    // Measure how much state pool growth 16 chained chunks need vs 2 chunks.
+    let full_growth = domain
+        .min_chained_state_alloc_bytes(&mut bindings, &all_chunks[..1], 16)
+        .unwrap();
+    let small_growth = domain
+        .min_chained_state_alloc_bytes(&mut bindings, &all_chunks[..1], 2)
+        .unwrap();
+    assert!(
+        full_growth > small_growth,
+        "16 chained Window(128) chunks must demand more state pool blocks than 2 chunks ({full_growth} vs {small_growth})"
+    );
+
+    // Constrain free ledger room via a temporary Scratch claim so `small_growth`
+    // fits (with room for 1-place or small chain) while `full_growth` does not.
+    let ledger = domain.resources.ledgers().device().clone();
+    let free = ledger.estimate().allocatable();
+    let keep_room = small_growth.saturating_add(full_growth.saturating_sub(small_growth) / 4);
+    let _pin = (free > keep_room).then(|| {
+        ledger.change(|keeping| {
+            ledger
+                .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free - keep_room)
+                .expect("pin memory to bound free room")
+        })
+    });
+
+    // `provision()` must step `places` down below 16 and succeed cleanly!
+    domain.provision(&mut bindings, &all_chunks[..1], None).unwrap();
+    let chosen_places = domain.group_places().get();
+    assert!(
+        chosen_places < 16,
+        "open_group must step places down below 16 when tentative Window slabs exceed room (got {chosen_places})"
+    );
+    domain.close_unchained_group().unwrap();
+    assert!(domain.group_class.is_none());
+    drop(_pin);
+    domain.close(request).unwrap();
 }

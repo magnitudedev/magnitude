@@ -17,7 +17,7 @@ using RouterRaw = projection::OrderedRms<ELEMENT_OF(SEISMIC_ROUTER_NORM), projec
 using NormRaw = projection::OrderedRms<NormElem, projection::AllRows>;
 using LogitStore = projection::Store<element::F32>;
 
-extern "C" __global__ void routed_select_streamed_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
+extern "C" __launch_bounds__(256, 2) __global__ void routed_select_streamed_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
     extern __shared__ uint4 dynamic_shared[];
     projection::u8 *shared_raw = reinterpret_cast<projection::u8 *>(dynamic_shared);

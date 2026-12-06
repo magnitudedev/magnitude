@@ -204,10 +204,12 @@ kernel void routed_experts_stage(EXPERTS_ARGUMENTS,
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_EXPAND
 template <uint TILE_M, uint TILE_N>
-kernel void routed_experts_expand(EXPERTS_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+kernel void routed_experts_expand(EXPERTS_ARGUMENTS, PROJECTION_TILE_ARGUMENTS,
+    uint3 grid [[threadgroups_per_grid]]) {
     PROJECTION_GEMM_SHARED(tile_memory, TILE_M, TILE_N);
     if constexpr (SEISMIC_DIM_T == 32 && TILE_M >= 64) {
-        const uint packed = routed::tall_tiles(tables, uint(SEISMIC_DIM_B))[tile.y];
+        const uint2 swizzled = routed::swizzle_tile(tile, grid);
+        const uint packed = routed::tall_tiles(tables, uint(SEISMIC_DIM_B))[swizzled.y];
         const uint block = packed >> 2u;
         const uint span = (packed & 3u) + 1u;
         const uint span_rows = (span - 1u) * 32u + EXPERTS_LIVE(block + span - 1u);
@@ -221,13 +223,13 @@ kernel void routed_experts_expand(EXPERTS_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) 
         if constexpr (TILE_M == 64) {
             if (span_rows <= 32u) {
                 routed::expert_paired<packets::W0, packets::W1, 32, TILE_N>(in, out, gate, up, span_rows,
-                    span_rows, uint(SEISMIC_DIM_F), uint(SEISMIC_DIM_H), 0u, tile.x, tile_memory, sg, lane);
+                    span_rows, uint(SEISMIC_DIM_F), uint(SEISMIC_DIM_H), 0u, swizzled.x, tile_memory, sg, lane);
                 return;
             }
         }
 #endif
         routed::expert_paired<packets::W0, packets::W1, TILE_M, TILE_N>(in, out, gate, up, span_rows,
-            span_rows, uint(SEISMIC_DIM_F), uint(SEISMIC_DIM_H), 0u, tile.x, tile_memory, sg, lane);
+            span_rows, uint(SEISMIC_DIM_F), uint(SEISMIC_DIM_H), 0u, swizzled.x, tile_memory, sg, lane);
         return;
     }
     const uint subtiles = (uint(SEISMIC_DIM_T) + TILE_M - 1) / TILE_M;
@@ -308,7 +310,7 @@ kernel void routed_experts_int8_rows(EXPERTS_ARGUMENTS, PROJECTION_THREADGROUP_A
     EXPERTS_BLOCK(index / uint(SEISMIC_DIM_T));
     (void)source;
     const routed::Grouped in = EXPERTS_ROWS(0);
-    projection::int8_quantize<packets::int8<packets::W0>::interleaved>(in,
+    projection::int8_quantize(in,
         EXPERTS_INT8_OPERAND(uint(SEISMIC_DIM_H)), uint(SEISMIC_DIM_B) * uint(SEISMIC_DIM_T), uint(SEISMIC_DIM_H),
         index, thread_index, lane, 1.0f);
 }
@@ -473,10 +475,12 @@ kernel void routed_experts_down_grids(EXPERTS_ARGUMENTS) {
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_DOWN
 template <uint TILE_M, uint TILE_N>
-kernel void routed_experts_down(EXPERTS_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+kernel void routed_experts_down(EXPERTS_ARGUMENTS, PROJECTION_TILE_ARGUMENTS,
+    uint3 grid [[threadgroups_per_grid]]) {
     PROJECTION_GEMM_SHARED(tile_memory, TILE_M, TILE_N);
     if constexpr (SEISMIC_DIM_T == 32 && TILE_M >= 64) {
-        const uint packed = routed::tall_tiles(tables, uint(SEISMIC_DIM_B))[tile.y];
+        const uint2 swizzled = routed::swizzle_tile(tile, grid);
+        const uint packed = routed::tall_tiles(tables, uint(SEISMIC_DIM_B))[swizzled.y];
         const uint block = packed >> 2u;
         const uint span = (packed & 3u) + 1u;
         const uint span_rows = (span - 1u) * 32u + EXPERTS_LIVE(block + span - 1u);
@@ -492,13 +496,13 @@ kernel void routed_experts_down(EXPERTS_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
         if constexpr (TILE_M == 64) {
             if (span_rows <= 32u) {
                 routed::expert_plain<packets::W2, 32, TILE_N>(in, block_out, down, span_rows, span_rows,
-                    uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), 0u, tile.x, tile_memory, sg, lane);
+                    uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), 0u, swizzled.x, tile_memory, sg, lane);
                 return;
             }
         }
 #endif
         routed::expert_plain<packets::W2, TILE_M, TILE_N>(in, block_out, down, span_rows, span_rows,
-            uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), 0u, tile.x, tile_memory, sg, lane);
+            uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), 0u, swizzled.x, tile_memory, sg, lane);
         return;
     }
     const uint subtiles = (uint(SEISMIC_DIM_T) + TILE_M - 1) / TILE_M;
@@ -577,7 +581,7 @@ kernel void routed_experts_down_int8_rows(EXPERTS_ARGUMENTS, PROJECTION_THREADGR
     EXPERTS_BLOCK(index / uint(SEISMIC_DIM_T));
     (void)source;
     const routed::GroupedProducts in = EXPERTS_PRODUCT_ROWS;
-    projection::int8_quantize<packets::int8<packets::W2>::interleaved>(in,
+    projection::int8_quantize(in,
         EXPERTS_INT8_OPERAND(uint(SEISMIC_DIM_F)), uint(SEISMIC_DIM_B) * uint(SEISMIC_DIM_T), uint(SEISMIC_DIM_F),
         index, thread_index, lane, 1.0f);
 }

@@ -212,8 +212,6 @@ pub(crate) struct IndexerInputs<'v, 'a, G: GraphDraft + 'a> {
     /// (`[rows]`).
     pub spans: &'v WorkflowTensorView,
     pub complete: &'v WorkflowTensorView,
-    /// What its picks name.
-    pub picks: Picks<'v>,
 }
 
 /// What an indexer's picks name: the key-plane rows of its list (a pooled
@@ -323,17 +321,16 @@ fn project<'a, G: GraphDraft + 'a>(
         .r0)
 }
 
-/// The indexer `index` of one class: writes the keys of the rows the
-/// producer completes (an indexer keeping its own), scores each row's list
-/// and picks from it, the `selected_rows` attention reads (`[rows, top]`
-/// i32).
-pub(crate) fn indexer<'a, G: GraphDraft + 'a>(
+/// Writes the keys of the rows the producer completes (an indexer keeping its
+/// own) and scores each row's list (`indexer_score`), returning `[rows, N]`
+/// F32 scores.
+pub(crate) fn score<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     class: &IndexerClass<'_>,
     entries: IndexerEntries<'a, G>,
     inputs: IndexerInputs<'_, 'a, G>,
     constants: &mut Vec<GraphConstant>,
-) -> Result<Indexed, GraphError> {
+) -> Result<WorkflowTensor, GraphError> {
     let indexed = class.indexed;
     let source = indexed.source;
     let (rows, heads, width) = (&class.rows, &source.heads, &source.width);
@@ -454,9 +451,30 @@ pub(crate) fn indexer<'a, G: GraphDraft + 'a>(
             },
         )?
         .value;
+    Ok(score)
+}
+
+/// The indexer `index` of one class: writes the keys of the rows the
+/// producer completes (an indexer keeping its own), scores each row's list
+/// and picks from it, the `selected_rows` attention reads (`[rows, top]`
+/// i32).
+pub(crate) fn indexer<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    class: &IndexerClass<'_>,
+    entries: IndexerEntries<'a, G>,
+    inputs: IndexerInputs<'_, 'a, G>,
+    picks: Picks<'_>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<Indexed, GraphError> {
+    let source = class.indexed.source;
+    let (rows, scores) = (&class.rows, &class.scores);
+    let complete = inputs.complete;
+    let spans = inputs.spans;
+    let score = score(graph, class, entries, inputs, constants)?;
+    let none = complete.slice_leading(0, 0);
     let top_slots = none.reshape(&[Dim::from(0), source.top.clone()]);
-    let (list, list_spans) = match inputs.picks {
-        Picks::Rows => (inputs.spans, class.spans.clone()),
+    let (list, list_spans) = match picks {
+        Picks::Rows => (spans, class.spans.clone()),
         Picks::Units(units) => (units, Dim::from(1)),
     };
     let picks = graph
@@ -470,7 +488,7 @@ pub(crate) fn indexer<'a, G: GraphDraft + 'a>(
             ],
             rows_topk::WorkflowArgs {
                 scores: (&score).into(),
-                complete: inputs.complete.into(),
+                complete: complete.into(),
                 spans: list.into(),
                 top_slots: (&top_slots).into(),
             },

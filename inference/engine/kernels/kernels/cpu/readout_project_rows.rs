@@ -61,7 +61,11 @@ fn readout_project_rows_rows<L: Isa, E: Elements>(
     }
     let quantized = quantized.map(|quantized| match quantized {
         projection::Quantized::Rows(q8) => q8,
-        projection::Quantized::Tiles(_) => unreachable!("token rows are quantized row by row"),
+        projection::Quantized::Tiles(_)
+        | projection::Quantized::AmxBf16(_)
+        | projection::Quantized::AmxInt8(_) => {
+            unreachable!("token rows are quantized row by row")
+        }
     });
     for column in rows {
         for (row, x) in staged.chunks_exact(d).enumerate() {

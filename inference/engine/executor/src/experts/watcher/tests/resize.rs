@@ -1163,3 +1163,33 @@ fn shrink_under_traffic_hold_drains_queued_writeback_via_wait_traffic_quiet_and_
     assert_eq!(evicted.slots, 2);
     assert_eq!(evicted.records[0].len(), 2);
 }
+
+#[test]
+fn deferred_lock_preserves_owed_records_until_publish_lock_drops() {
+    let harness = prompted("deferred-drop", EXPERTS, 4);
+    let records = Records::new(vec![None], RECORD).unwrap();
+
+    {
+        let mut state = residency::lock_deferred(&harness.watcher.state);
+        state.owed.deferred_records.push(records);
+    }
+    {
+        let state = residency::lock_deferred(&harness.watcher.state);
+        assert_eq!(
+            state.owed.deferred_records.len(),
+            1,
+            "lock_deferred (publish_on_drop = false) must retain deferred_records across drop"
+        );
+    }
+    {
+        let state = residency::lock(&harness.watcher.state);
+        assert_eq!(state.owed.deferred_records.len(), 1);
+    }
+    {
+        let state = residency::lock_deferred(&harness.watcher.state);
+        assert!(
+            state.owed.deferred_records.is_empty(),
+            "publish_on_drop = true must drain and drop deferred_records outside the lock"
+        );
+    }
+}

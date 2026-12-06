@@ -53,6 +53,16 @@ inline void write_grid(device int *grid, uint x, uint y) {
     grid[2] = 1;
 }
 
+// Swizzle `(tile.x, tile.y)` within 4-row-block vertical strips so consecutive
+// M-tiles of the same expert share their weight tiles in L2 cache while keeping
+// activation blocks resident across N-tiles (bijection on `[0, grid.x) x [0, grid.y)`).
+inline uint2 swizzle_tile(uint3 tile, uint3 grid) {
+    const uint group_y = tile.y & ~3u;
+    const uint group_h = min(4u, grid.y - group_y);
+    const uint flat = (tile.y - group_y) * grid.x + tile.x;
+    return uint2(flat / group_h, group_y + (flat % group_h));
+}
+
 // The grids of an expert pass over `rows` grouped rows and `used` blocks of
 // `tile_rows` rows (`routed_experts`): a stage threadgroup per row, a
 // quantize threadgroup per block row, and `subtiles` row tiles of each used
@@ -117,7 +127,7 @@ struct WorkEntry {
 
 struct Worklist {
     uint count;
-    uint one_count;
+    uint matrix_count;
     uint multi_count;
     uint capacity;
     WorkEntry entries[1];
@@ -141,18 +151,47 @@ inline Gathered unpack_work_entry(device const WorkEntry &entry, ulong p0, ulong
 
 constexpr constant uint WORKLIST_CACHE = 256u;
 constexpr constant uint WORKLIST_CACHE_WORDS = 2u * WORKLIST_CACHE + SEISMIC_CONST_VERIFY_ROWS;
+// Disjoint slot indices within a `capacity = M * K` Worklist for singletons
+// (`r == 1`), scalar multi-row (`2 <= r < GATHERED_MATRIX_MIN_ROWS`), and
+// matrix multi-row (`r >= 4`) experts. Since `S + 2U + 4V <= T`, singletons
+// occupy `[0, S)`, scalar multi occupies odd offsets from top `T - (2i + 1)`
+// (`>= S + 4V + 1 > S - 1`), and matrix occupies multiples of 4 from top
+// `T - 4(i + 1)` (`>= S + 2U >= S`), disjoint by parity and bounds.
+inline uint worklist_one_slot(uint idx) {
+    return idx;
+}
+inline uint worklist_multi_slot(uint capacity, uint idx) {
+    return capacity - (2u * idx + 1u);
+}
+inline uint worklist_matrix_slot(uint capacity, uint idx) {
+    return capacity - 4u * (idx + 1u);
+}
+template <bool IS_MATRIX>
+inline uint worklist_group_slot(uint capacity, uint idx) {
+    return IS_MATRIX ? worklist_matrix_slot(capacity, idx) : worklist_multi_slot(capacity, idx);
+}
+
+// Minimum active rows for a gathered expert to dispatch the separate 8-row
+// matrix GEMV launch (`MATRIX == 1`); below this, experts route to the
+// non-matrix `gathered` launch (zero matrix SLM / register overhead).
+// Measured crossover: M4 Pro (Metal 3) favors matrix at r >= 4; M5 Pro
+// (Metal 4 / NAX) favors non-matrix at r == 4 and matrix at r >= 5.
+constexpr constant uint GATHERED_MATRIX_MIN_ROWS = SEISMIC_HAS_TENSOR_OPS ? 5u : 4u;
 
 // Build the compact unique-expert worklist in `worklist` using one simdgroup
-// (32 lanes), partitioning singletons (`r == 1`) from the front of
-// `worklist->entries` (`gather_one_grid`: `(x_groups, one_count, 1)`) and
-// multi-row experts (`r >= 2`) from the back (`gather_grid`:
-// `(x_groups, multi_count + extra_y, 1)`). `cache` holds `WORKLIST_CACHE_WORDS`
-// ints in threadgroup memory (declared in the `*_gather` kernel).
+// (32 lanes), packing all three buckets disjointly inside `total = m_rows * slots`
+// entries via `worklist_{one,multi,matrix}_slot`:
+// - singletons (`r == 1`) -> `gather_one_grid` `(x_groups_one, one_count, 1)`
+// - scalar multi (`2 <= r < GATHERED_MATRIX_MIN_ROWS`, or all `r >= 2` when
+//   `!use_matrix`) -> `gather_grid` `(x_groups_one, multi_count + multi_extra, 1)`
+// - matrix multi (`use_matrix && r >= GATHERED_MATRIX_MIN_ROWS`) ->
+//   `gather_matrix_grid` `(x_groups_matrix, matrix_count + matrix_extra, 1)`
+// `cache` holds `WORKLIST_CACHE_WORDS` ints in threadgroup memory.
 template <typename Active>
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, device const int *sources, ulong source_rows,
-    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups_one, uint x_groups_multi, uint extra_y,
-    device Worklist *worklist, device int *gather_grid, device int *gather_one_grid, threadgroup int *cache, uint lane,
-    Active active, bool hits_only = false) {
+    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups_one, uint x_groups_matrix, bool use_matrix,
+    uint extra_y, device Worklist *worklist, device int *gather_grid, device int *gather_one_grid,
+    device int *gather_matrix_grid, threadgroup int *cache, uint lane, Active active, bool hits_only = false) {
     constexpr uint CACHE = WORKLIST_CACHE;
     threadgroup int *cached_expert = cache;
     threadgroup int *cached_source = cache + CACHE;
@@ -161,8 +200,16 @@ inline void build_worklist(device const int *routes, ulong r0, ulong r1, device 
     const uint total = m_rows * slots;
     uint one_count = 0u;
     uint multi_count = 0u;
+    uint matrix_count = 0u;
     auto emit_entry = [&](int ex, int src, uint count) {
-        const uint slot = count == 1u ? one_count++ : (total - 1u - multi_count++);
+        uint slot;
+        if (count == 1u) {
+            slot = worklist_one_slot(one_count++);
+        } else if (use_matrix && count >= GATHERED_MATRIX_MIN_ROWS) {
+            slot = worklist_matrix_slot(total, matrix_count++);
+        } else {
+            slot = worklist_multi_slot(total, multi_count++);
+        }
         if (lane < count)
             worklist->entries[slot].packed[lane] = tmp_packed[lane];
         if (lane == 0u) {
@@ -293,51 +340,57 @@ inline void build_worklist(device const int *routes, ulong r0, ulong r1, device 
         }
     }
     if (lane == 0u) {
-        worklist->count = one_count + multi_count;
-        worklist->one_count = one_count;
+        const uint matrix_extra = (use_matrix && m_rows >= GATHERED_MATRIX_MIN_ROWS) ? extra_y : 0u;
+        const uint multi_extra = extra_y - matrix_extra;
+        worklist->count = one_count + multi_count + matrix_count;
+        worklist->matrix_count = matrix_count;
         worklist->multi_count = multi_count;
         worklist->capacity = total;
         write_grid(gather_one_grid, x_groups_one, one_count);
-        write_grid(gather_grid, x_groups_multi, multi_count + extra_y);
+        write_grid(gather_grid, x_groups_one, multi_count + multi_extra);
+        write_grid(gather_matrix_grid, x_groups_matrix, matrix_count + matrix_extra);
     }
 }
 
 template <typename Active>
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, device const int *sources, ulong source_rows,
-    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups, uint extra_y, device Worklist *worklist,
-    device int *gather_grid, device int *gather_one_grid, threadgroup int *cache, uint lane, Active active,
-    bool hits_only = false) {
-    build_worklist(routes, r0, r1, sources, source_rows, src1, src2, m_rows, slots, x_groups, x_groups, extra_y,
-        worklist, gather_grid, gather_one_grid, cache, lane, active, hits_only);
+    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups, bool use_matrix, uint extra_y,
+    device Worklist *worklist, device int *gather_grid, device int *gather_one_grid, device int *gather_matrix_grid,
+    threadgroup int *cache, uint lane, Active active, bool hits_only = false) {
+    build_worklist(routes, r0, r1, sources, source_rows, src1, src2, m_rows, slots, x_groups, x_groups, use_matrix,
+        extra_y, worklist, gather_grid, gather_one_grid, gather_matrix_grid, cache, lane, active, hits_only);
 }
 
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, device const int *sources, ulong source_rows,
-    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups_one, uint x_groups_multi, uint extra_y,
-    device Worklist *worklist, device int *gather_grid, device int *gather_one_grid, threadgroup int *cache,
-    uint lane) {
-    build_worklist(routes, r0, r1, sources, source_rows, src1, src2, m_rows, slots, x_groups_one, x_groups_multi,
-        extra_y, worklist, gather_grid, gather_one_grid, cache, lane, [](uint, slab::Source) { return true; });
+    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups_one, uint x_groups_matrix, bool use_matrix,
+    uint extra_y, device Worklist *worklist, device int *gather_grid, device int *gather_one_grid,
+    device int *gather_matrix_grid, threadgroup int *cache, uint lane) {
+    build_worklist(routes, r0, r1, sources, source_rows, src1, src2, m_rows, slots, x_groups_one, x_groups_matrix,
+        use_matrix, extra_y, worklist, gather_grid, gather_one_grid, gather_matrix_grid, cache, lane,
+        [](uint, slab::Source) { return true; });
 }
 
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, device const int *sources, ulong source_rows,
-    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups, uint extra_y, device Worklist *worklist,
-    device int *gather_grid, device int *gather_one_grid, threadgroup int *cache, uint lane) {
-    build_worklist(routes, r0, r1, sources, source_rows, src1, src2, m_rows, slots, x_groups, x_groups, extra_y,
-        worklist, gather_grid, gather_one_grid, cache, lane, [](uint, slab::Source) { return true; });
+    ulong src1, ulong src2, uint m_rows, uint slots, uint x_groups, bool use_matrix, uint extra_y,
+    device Worklist *worklist, device int *gather_grid, device int *gather_one_grid, device int *gather_matrix_grid,
+    threadgroup int *cache, uint lane) {
+    build_worklist(routes, r0, r1, sources, source_rows, src1, src2, m_rows, slots, x_groups, x_groups, use_matrix,
+        extra_y, worklist, gather_grid, gather_one_grid, gather_matrix_grid, cache, lane,
+        [](uint, slab::Source) { return true; });
 }
 
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, uint m_rows, uint slots, uint x_groups_one,
-    uint x_groups_multi, uint extra_y, device Worklist *worklist, device int *gather_grid, device int *gather_one_grid,
-    threadgroup int *cache, uint lane) {
-    build_worklist(routes, r0, r1, nullptr, 0, 0, 0, m_rows, slots, x_groups_one, x_groups_multi, extra_y, worklist,
-        gather_grid, gather_one_grid, cache, lane);
+    uint x_groups_matrix, bool use_matrix, uint extra_y, device Worklist *worklist, device int *gather_grid,
+    device int *gather_one_grid, device int *gather_matrix_grid, threadgroup int *cache, uint lane) {
+    build_worklist(routes, r0, r1, nullptr, 0, 0, 0, m_rows, slots, x_groups_one, x_groups_matrix, use_matrix, extra_y,
+        worklist, gather_grid, gather_one_grid, gather_matrix_grid, cache, lane);
 }
 
 inline void build_worklist(device const int *routes, ulong r0, ulong r1, uint m_rows, uint slots, uint x_groups,
-    uint extra_y, device Worklist *worklist, device int *gather_grid, device int *gather_one_grid,
-    threadgroup int *cache, uint lane) {
-    build_worklist(routes, r0, r1, nullptr, 0, 0, 0, m_rows, slots, x_groups, x_groups, extra_y, worklist, gather_grid,
-        gather_one_grid, cache, lane);
+    bool use_matrix, uint extra_y, device Worklist *worklist, device int *gather_grid, device int *gather_one_grid,
+    device int *gather_matrix_grid, threadgroup int *cache, uint lane) {
+    build_worklist(routes, r0, r1, nullptr, 0, 0, 0, m_rows, slots, x_groups, x_groups, use_matrix, extra_y, worklist,
+        gather_grid, gather_one_grid, gather_matrix_grid, cache, lane);
 }
 
 // The activation rows a gathered GEMV reads: row r is `rows[r]`.
@@ -632,7 +685,7 @@ inline projection::int8_scratch int8_forms(device uchar *operand, ulong operand_
     device uchar *block_sums = row_scales + operand_rows * (columns / 32u) * 2u;
     return projection::int8_scratch{operand, reinterpret_cast<device half *>(row_scales),
         reinterpret_cast<device half *>(block_sums), reinterpret_cast<device float *>(table),
-        reinterpret_cast<device half *>(table + int8_coef_bytes(rows, columns))};
+        reinterpret_cast<device half *>(table + int8_coef_bytes(rows, columns)), nullptr};
 }
 template <typename Packing>
 inline Packing packing_table(device uchar *table, uint rows, uint columns, bool sums) {

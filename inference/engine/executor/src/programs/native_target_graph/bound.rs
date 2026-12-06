@@ -108,6 +108,7 @@ impl BankRun {
         index: usize,
         rows: u64,
         mask_hits_back: bool,
+        direct_tier: bool,
     ) -> Result<crate::experts::UnifiedDecodeFlight, String> {
         let layer = self
             .bank
@@ -115,7 +116,7 @@ impl BankRun {
             .block_layer(index)
             .ok_or_else(|| format!("target block {index} has no streamed routed layer"))?;
         self.bank
-            .prepare_unified_decode_flight(layer, self.sequence, rows, mask_hits_back)
+            .prepare_unified_decode_flight(layer, self.sequence, rows, mask_hits_back, direct_tier)
     }
 
     /// If prefill copies host-tier experts into VRAM scratch via hardware DMA

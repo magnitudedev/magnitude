@@ -579,6 +579,37 @@ impl LaunchCosts {
     }
 }
 
+impl std::fmt::Display for LaunchCosts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("draft{")?;
+        for (i, (size, durations)) in self.draft.iter().filter(|(_, d)| d.measured()).enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{size}:{:.2}ms", durations.cost() * 1e3)?;
+        }
+        f.write_str("} verify{")?;
+        for (i, (key, durations)) in self.outcomes.iter().filter(|(_, d)| d.measured()).enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            if key.front_rows == 0 {
+                write!(f, "{}:{:.2}ms", key.compulsory_rows, durations.cost() * 1e3)?;
+            } else {
+                write!(
+                    f,
+                    "{}+{}({}):{:.2}ms",
+                    key.compulsory_rows,
+                    key.front_rows,
+                    key.physical_padded_class,
+                    durations.cost() * 1e3
+                )?;
+            }
+        }
+        f.write_str("}")
+    }
+}
+
 /// Measured target launch costs at one `(TargetRegimeId, context_class, sequences)`:
 /// keyed to the target expert bank's physical [`TargetRegimeId`] so target
 /// durations measured under a prior tier/residency regime are inapplicable by

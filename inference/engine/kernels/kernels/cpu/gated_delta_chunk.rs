@@ -3,8 +3,9 @@
 // (`recurrent::Recurrence`). `gated_delta_chunk_inputs` stages each row of
 // every slot once (`Rule::chunk_inputs`), `gated_delta_chunk_scan` advances
 // the state row-sequentially from the staged rows (`Rule::chunk_scan`) and
-// `gated_delta_chunk_gate` gates each row (`Rule::gate`). Every slot gets
-// `gated_delta_step`'s bits; ROWS never changes result bits.
+// `gated_delta_chunk_gate` gates each row (`Rule::gate`). Slots with at most
+// 16 published rows get `gated_delta_step`'s exact bits; longer prefill slots
+// advance in 32-token chunkwise WY chunks; ROWS never changes result bits.
 
 use lib::recurrent::recurrent::{self, Rule};
 

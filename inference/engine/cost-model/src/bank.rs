@@ -430,6 +430,14 @@ impl BankPrices {
         )
     }
 
+    /// A whole-context prompt's resident routed seconds in the unwindowed
+    /// resident form (`windows = 1`, `launches = 1` of `region_rows`, zero
+    /// storage misses): the routed component inside
+    /// [`WorkloadRates::prefill_tokens_per_s`].
+    pub fn resident_routed_prompt_seconds(&self) -> f64 {
+        routed_prompt_seconds(&self.pass, &self.routed, 1, self.region_rows, self.prompt_rows, 1, &|_| 0.0)
+    }
+
     /// The prior's rates.
     pub fn rates(&self) -> WorkloadRates {
         self.rates
@@ -438,6 +446,21 @@ impl BankPrices {
     /// The model store's read line.
     pub fn read(&self) -> ReadLine {
         self.read
+    }
+
+    /// Seconds to reload `evicted_bytes` of resident bank slots displaced by a
+    /// prompt pass's working set: along the measured host-tier DMA line when
+    /// `from_host_tier` is true, else along the model store's read line.
+    pub fn refill_seconds(&self, evicted_bytes: u64, from_host_tier: bool) -> f64 {
+        if evicted_bytes == 0 {
+            return 0.0;
+        }
+        let line = if from_host_tier {
+            self.tier_dma.unwrap_or(self.read)
+        } else {
+            self.read
+        };
+        line.seconds(evicted_bytes)
     }
 
     /// The free records the model store's path needs for moves of `bytes`

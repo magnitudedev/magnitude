@@ -65,8 +65,13 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
     ),
     (
         "routed_stage_host",
+        &[BackendName::Cuda, BackendName::Vulkan],
+        "unified device-classified 3-tier decode staging and host/device gate publication",
+    ),
+    (
+        "select_unit_segments",
         &[BackendName::Cuda],
-        "unified device-classified 3-tier decode staging (4 CTAs x 256 threads) and on-device self-gate",
+        "single-launch fused decode unit top-k, tail append, and visible-span segment emission for pooled-key attention",
     ),
 ];
 

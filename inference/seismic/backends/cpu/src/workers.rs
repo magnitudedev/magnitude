@@ -249,6 +249,12 @@ const PARTICIPANT_BITS: u32 = 16;
 
 struct Shared {
     participants: usize,
+    /// On Linux SMT hosts where the process's allowed CPU mask spans at least
+    /// `participants` distinct physical cores, one logical CPU per distinct
+    /// physical core so participants 0..participants never co-schedule onto
+    /// sibling hyperthreads (avoiding 2x L1D/L2 and AMX TMUL contention).
+    #[cfg(target_os = "linux")]
+    pinned_cpus: Option<Vec<usize>>,
     /// The latest job publication: its epoch (incremented once per
     /// published job) above [`PARTICIPANT_BITS`], and the participants it
     /// runs on below. One word, so a thread never pairs one job's epoch with
@@ -386,6 +392,10 @@ impl Shared {
 
 fn work(shared: &Shared, ordinal: usize) {
     prefer_performance_cores();
+    #[cfg(target_os = "linux")]
+    if let Some(cpu) = shared.pinned_cpu(ordinal) {
+        seismic_threads::affinity::pin_if_permitted(&[cpu]);
+    }
     let mut seen = 0u64;
     loop {
         shared.wait_until(ordinal, || {
@@ -664,6 +674,8 @@ impl Job for LaunchJob {
 /// The participants of one CPU device.
 pub struct Workers {
     shared: Arc<Shared>,
+    /// Physical-core participant count reported as the CPU device's `units`.
+    physical: usize,
     threads: Vec<std::thread::JoinHandle<()>>,
     team_scratch: Vec<Scratch>,
     worker_scratch: Vec<Scratch>,
@@ -711,10 +723,38 @@ impl Workers {
     /// A pool of `count` participants (at least one): the submitting thread
     /// and `count - 1` pool threads.
     pub fn new(count: usize) -> Result<Self, std::io::Error> {
-        const _: () = assert!(seismic_lang::cpu::CPU_MAX_UNITS < 1 << PARTICIPANT_BITS);
         let count = count.clamp(1, seismic_lang::cpu::CPU_MAX_UNITS as usize);
+        #[cfg(target_os = "linux")]
+        let pinned = distinct_physical_cpus(count);
+        #[cfg(not(target_os = "linux"))]
+        let pinned: Option<Vec<usize>> = None;
+        Self::build(count, count, pinned)
+    }
+
+    /// A host pool of `physical` physical-core participants plus any available
+    /// SMT sibling participants (pinned after the physical cores) for
+    /// bandwidth-bound single-row decode launches.
+    pub(crate) fn new_host(physical: usize) -> Result<Self, std::io::Error> {
+        let max_units = seismic_lang::cpu::CPU_MAX_UNITS as usize;
+        let physical = physical.clamp(1, max_units);
+        #[cfg(target_os = "linux")]
+        let (total, pinned) = match seismic_threads::affinity::physical_then_smt_cpus(physical, max_units) {
+            Some(cpus) => (cpus.len(), Some(cpus)),
+            None => (physical, distinct_physical_cpus(physical)),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (total, pinned): (usize, Option<Vec<usize>>) = (physical, None);
+        Self::build(physical, total, pinned)
+    }
+
+    fn build(physical: usize, count: usize, pinned: Option<Vec<usize>>) -> Result<Self, std::io::Error> {
+        const _: () = assert!(seismic_lang::cpu::CPU_MAX_UNITS < 1 << PARTICIPANT_BITS);
+        #[cfg(not(target_os = "linux"))]
+        let _ = pinned;
         let shared = Arc::new(Shared {
             participants: count,
+            #[cfg(target_os = "linux")]
+            pinned_cpus: pinned,
             published: AtomicU64::new(0),
             job: UnsafeCell::new(None),
             remaining: AtomicUsize::new(0),
@@ -750,6 +790,7 @@ impl Workers {
         let dangling = || vec![std::ptr::NonNull::<u8>::dangling().as_ptr(); count];
         Ok(Workers {
             shared,
+            physical,
             threads,
             team_scratch: (0..count).map(|_| Scratch::new()).collect(),
             worker_scratch: (0..count).map(|_| Scratch::new()).collect(),
@@ -761,8 +802,13 @@ impl Workers {
         })
     }
 
-    /// Participants, the submitting thread included.
+    /// Physical-core participants, the submitting thread included.
     pub fn count(&self) -> usize {
+        self.physical
+    }
+
+    /// Total participants including SMT siblings, when present.
+    pub fn smt_count(&self) -> usize {
         self.shared.participants
     }
 
@@ -795,10 +841,9 @@ impl Workers {
             );
             shared.wake_range(1..participants);
         }
-        {
-            let _class = pool.then(SubmitterClass::enter);
+        with_submitter_class(shared, pool, || {
             shared.participate(job, 0, submitter);
-        }
+        });
         if pool {
             shared.wait_until(0, || shared.remaining.load(Ordering::SeqCst) == 0);
             unsafe { *shared.job.get() = None };
@@ -907,8 +952,10 @@ impl Workers {
         if count == 0 {
             return Ok(());
         }
-        let participants = self.count();
-        let mut shared_bytes = 0;
+        let participants = self.smt_count();
+        let mut max_at = [0u64; seismic_lang::cpu::CPU_MAX_UNITS as usize];
+        let mut max_scratch_participant = 0usize;
+        let mut max_active = 1usize;
         for index in 0..count {
             let step = steps.step(index);
             assert!(
@@ -916,11 +963,22 @@ impl Workers {
                 "a native step asks for {} workers on a pool of {participants}",
                 step.workers
             );
-            shared_bytes = shared_bytes.max(step.shared_bytes);
+            let active = step.active();
+            max_active = max_active.max(active);
+            if step.shared_bytes > 0 {
+                max_at[active - 1] = max_at[active - 1].max(step.shared_bytes);
+                max_scratch_participant = max_scratch_participant.max(active);
+            }
         }
-        for (scratch, base) in self.worker_scratch.iter_mut().zip(&mut self.worker_bases) {
-            scratch.grow(shared_bytes, charged).map_err(LaunchFailure::Scratch)?;
-            *base = scratch.base;
+        let mut suffix_max = 0u64;
+        for ordinal in (0..max_scratch_participant).rev() {
+            suffix_max = suffix_max.max(max_at[ordinal]);
+            if suffix_max > 0 {
+                self.worker_scratch[ordinal]
+                    .grow(suffix_max, charged)
+                    .map_err(LaunchFailure::Scratch)?;
+                self.worker_bases[ordinal] = self.worker_scratch[ordinal].base;
+            }
         }
         if self.steps.len() < count {
             self.steps.resize_with(count, || StepState {
@@ -932,17 +990,13 @@ impl Workers {
             state.claimed.store(0, Ordering::Relaxed);
             state.arrived.store(0, Ordering::Relaxed);
         }
-        let participants = (0..count)
-            .map(|index| steps.step(index).active())
-            .max()
-            .unwrap_or(1);
         self.execute(
             &NativeJob {
                 steps,
                 state: &self.steps[..count],
                 scratch: &self.worker_bases,
             },
-            participants,
+            max_active,
         );
         Ok(())
     }
@@ -972,44 +1026,62 @@ fn prefer_performance_cores() {
 #[cfg(not(target_os = "macos"))]
 fn prefer_performance_cores() {}
 
-/// Keeps the submitting thread, participant 0, on performance cores for the
-/// duration of a job and restores its class afterwards.
-struct SubmitterClass {
-    #[cfg(target_os = "macos")]
-    saved: Option<libc::qos_class_t>,
+#[cfg(target_os = "linux")]
+impl Shared {
+    fn pinned_cpu(&self, ordinal: usize) -> Option<usize> {
+        self.pinned_cpus.as_ref().and_then(|cpus| cpus.get(ordinal).copied())
+    }
 }
 
-impl SubmitterClass {
+#[cfg(target_os = "linux")]
+fn distinct_physical_cpus(count: usize) -> Option<Vec<usize>> {
+    seismic_threads::affinity::distinct_physical_cpus(count)
+}
+
+/// Runs `f` with the submitting thread (participant 0) kept on its
+/// performance/physical core for the duration of a multi-participant job,
+/// restoring its class/affinity in strict LIFO order afterwards.
+fn with_submitter_class<R>(shared: &Shared, pool: bool, f: impl FnOnce() -> R) -> R {
+    if !pool {
+        return f();
+    }
     #[cfg(target_os = "macos")]
-    fn enter() -> Self {
+    {
+        struct QosRestore(Option<libc::qos_class_t>);
+        impl Drop for QosRestore {
+            fn drop(&mut self) {
+                if let Some(saved) = self.0 {
+                    // SAFETY: restores the calling thread's own class.
+                    unsafe { libc::pthread_set_qos_class_self_np(saved, 0) };
+                }
+            }
+        }
         let mut current = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
         let mut priority = 0;
         // SAFETY: reads the calling thread's own class into locals.
         unsafe {
             libc::pthread_get_qos_class_np(libc::pthread_self(), &mut current, &mut priority)
         };
-        if matches!(current, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE) {
-            return Self { saved: None };
-        }
-        prefer_performance_cores();
-        Self {
-            saved: Some(current),
+        let _guard = if matches!(current, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE) {
+            QosRestore(None)
+        } else {
+            prefer_performance_cores();
+            QosRestore(Some(current))
+        };
+        f()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(cpu) = shared.pinned_cpu(0) {
+            seismic_threads::affinity::with_scoped_pin(&[cpu], f)
+        } else {
+            f()
         }
     }
-
-    #[cfg(not(target_os = "macos"))]
-    fn enter() -> Self {
-        Self {}
-    }
-}
-
-impl Drop for SubmitterClass {
-    fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Some(saved) = self.saved {
-            // SAFETY: restores the calling thread's own class.
-            unsafe { libc::pthread_set_qos_class_self_np(saved, 0) };
-        }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = shared;
+        f()
     }
 }
 
@@ -1249,4 +1321,257 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn submitter_affinity_coordination_singleton_disjoint_and_concurrent_place_process() {
+        let Some(phys) = distinct_physical_cpus(2) else {
+            return;
+        };
+        let mut workers = Workers::new(2).expect("pool");
+        assert_eq!(workers.shared.pinned_cpu(0), Some(phys[0]));
+        assert_eq!(workers.shared.pinned_cpu(1), Some(phys[1]));
+
+        fn current_cpus() -> Vec<usize> {
+            let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe {
+                    libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut mask)
+                },
+                0
+            );
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &mask) })
+                .collect()
+        }
+
+        fn set_cpus(cpus: &[usize]) {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::CPU_ZERO(&mut set);
+                for &cpu in cpus {
+                    libc::CPU_SET(cpu, &mut set);
+                }
+                assert_eq!(
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set),
+                    0
+                );
+            }
+        }
+
+        struct RecordMasks {
+            submitter_tid: libc::pid_t,
+            submitter_cpus: Mutex<Vec<usize>>,
+            worker_cpus: Mutex<Vec<usize>>,
+        }
+        impl NativeSteps for RecordMasks {
+            fn count(&self) -> usize {
+                1
+            }
+            fn step(&self, _: usize) -> NativeStep {
+                NativeStep {
+                    items: 2,
+                    shared_bytes: 0,
+                    workers: 2,
+                }
+            }
+            fn run(&self, _: usize, _: u64, _: &mut [u8]) {
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+                let cpus = current_cpus();
+                if tid == self.submitter_tid {
+                    *self.submitter_cpus.lock().unwrap() = cpus;
+                } else {
+                    *self.worker_cpus.lock().unwrap() = cpus;
+                }
+            }
+        }
+
+        let orig = current_cpus();
+        let submitter_tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+
+        // 1. Wide mask: submitter runs with singleton mask `{phys[0]}`, worker
+        //    runs with `{phys[1]}`, and submitter restores `orig` on exit.
+        let wide_rec = RecordMasks {
+            submitter_tid,
+            submitter_cpus: Mutex::new(Vec::new()),
+            worker_cpus: Mutex::new(Vec::new()),
+        };
+        workers.run_native(&charged(), &wide_rec).expect("run");
+        assert_eq!(*wide_rec.submitter_cpus.lock().unwrap(), vec![phys[0]]);
+        assert_eq!(*wide_rec.worker_cpus.lock().unwrap(), vec![phys[1]]);
+        assert_eq!(current_cpus(), orig);
+
+        // 2. Disjoint narrow mask (`{phys[1]}` only, excluding `phys[0]`):
+        //    submitter stays inside `{phys[1]}` and restores cleanly.
+        set_cpus(&[phys[1]]);
+        let disjoint_rec = RecordMasks {
+            submitter_tid,
+            submitter_cpus: Mutex::new(Vec::new()),
+            worker_cpus: Mutex::new(Vec::new()),
+        };
+        workers.run_native(&charged(), &disjoint_rec).expect("run");
+        assert_eq!(*disjoint_rec.submitter_cpus.lock().unwrap(), vec![phys[1]]);
+        assert_eq!(current_cpus(), vec![phys[1]]);
+        set_cpus(&orig);
+
+        // 3. Concurrent `place_process` during a job, run in an isolated child
+        //    process so process-wide mask mutation never perturbs parallel tests.
+        if std::env::var_os("SEISMIC_TEST_ISOLATED_PLACE_PROCESS").is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let out = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("workers::tests::submitter_affinity_coordination_singleton_disjoint_and_concurrent_place_process")
+                .arg("--nocapture")
+                .env("SEISMIC_TEST_ISOLATED_PLACE_PROCESS", "1")
+                .output()
+                .expect("spawn isolated place_process test");
+            assert!(
+                out.status.success(),
+                "isolated place_process test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // Choose a placement target strictly distinct from both `phys[0]`
+        // (submitter pin) and `phys[1]` (worker pin) when >= 3 cores exist.
+        let Some(phys3) = distinct_physical_cpus(3) else {
+            return;
+        };
+        let target_cpu = phys3[2];
+        assert_ne!(target_cpu, phys[0]);
+        assert_ne!(target_cpu, phys[1]);
+
+        struct ConcurrentPlace {
+            in_job: Arc<std::sync::Barrier>,
+            placed: Arc<AtomicBool>,
+            worker_tid_mismatch: libc::pid_t,
+            worker_after_place: Mutex<Vec<usize>>,
+        }
+        impl NativeSteps for ConcurrentPlace {
+            fn count(&self) -> usize {
+                1
+            }
+            fn step(&self, _: usize) -> NativeStep {
+                NativeStep {
+                    items: 2,
+                    shared_bytes: 0,
+                    workers: 2,
+                }
+            }
+            fn run(&self, _: usize, _: u64, _: &mut [u8]) {
+                self.in_job.wait();
+                while !self.placed.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+                if tid != self.worker_tid_mismatch {
+                    *self.worker_after_place.lock().unwrap() = current_cpus();
+                }
+            }
+        }
+        let in_job = Arc::new(std::sync::Barrier::new(3));
+        let placed = Arc::new(AtomicBool::new(false));
+        let placer = {
+            let in_job = in_job.clone();
+            let placed = placed.clone();
+            std::thread::spawn(move || {
+                in_job.wait();
+                seismic_threads::affinity::place_process(&[target_cpu])
+                    .expect("concurrent place_process");
+                placed.store(true, Ordering::Release);
+            })
+        };
+        let conc = ConcurrentPlace {
+            in_job,
+            placed,
+            worker_tid_mismatch: submitter_tid,
+            worker_after_place: Mutex::new(Vec::new()),
+        };
+        workers.run_native(&charged(), &conc).expect("run");
+        placer.join().expect("placer thread");
+        assert_eq!(
+            *conc.worker_after_place.lock().unwrap(),
+            vec![phys[1]],
+            "worker must retain its persistent physical-core pin across concurrent place_process"
+        );
+        assert_eq!(
+            current_cpus(),
+            vec![target_cpu],
+            "submitter must adopt concurrent place_process mask instead of restoring stale pre-job mask"
+        );
+        // Restoring the process mask via `place_process(&orig)` restores `orig`.
+        seismic_threads::affinity::place_process(&orig).expect("restore process placement");
+        assert_eq!(current_cpus(), orig);
+
+        // 4. Startup-race witness: if `place_process` narrows to `C` (`target_cpu`)
+        //    after `B` (`phys[1]`) was selected, `pin_if_permitted(&[B])` on a
+        //    newly started thread must refuse to expand back to `B`, leave the
+        //    thread on `C`, and keep it movable by subsequent `place_process`.
+        seismic_threads::affinity::place_process(&[target_cpu]).expect("narrow to C");
+        let (obs_tx, obs_rx) = std::sync::mpsc::channel();
+        let (move_tx, move_rx) = std::sync::mpsc::channel();
+        let b_cpu = phys[1];
+        let a_cpu = phys[0];
+        let c_cpu = target_cpu;
+        let startup_worker = std::thread::spawn(move || {
+            let pinned = seismic_threads::affinity::pin_if_permitted(&[b_cpu]);
+            let before_move = current_cpus();
+            let _ = obs_tx.send((pinned, before_move));
+            let _ = move_rx.recv();
+            current_cpus()
+        });
+        let (pinned, before_move) = obs_rx.recv().expect("worker initial observation");
+        seismic_threads::affinity::place_process(&[a_cpu]).expect("move to A");
+        move_tx.send(()).expect("signal worker after move");
+        let after_move = startup_worker.join().expect("startup_worker");
+        seismic_threads::affinity::place_process(&orig).expect("restore orig");
+        assert!(!pinned, "pin_if_permitted must refuse excluded CPU B after narrowing to C");
+        assert_eq!(before_move, vec![c_cpu], "worker must remain on C");
+        assert_eq!(
+            after_move,
+            vec![a_cpu],
+            "unpinned worker must remain movable by subsequent place_process"
+        );
+        assert_eq!(current_cpus(), orig);
+    }
+
+    #[test]
+    fn native_scratch_charges_only_participating_cohort() {
+        // Pool of 4 participants (2 physical + 2 SMT-like cohort) under a
+        // bounded charge of 700 KiB:
+        //  - Step 0: 2 workers, 256 KiB shared scratch (needs 512 KiB total)
+        //  - Step 1: 4 workers,  64 KiB shared scratch (adds 128 KiB for workers 2..4)
+        // Charging all 4 workers the max (4 * 256 = 1024 KiB) would fail; charging
+        // each participant only for steps it participates in needs 640 KiB <= 700 KiB.
+        let mut workers = Workers::new(4).expect("pool");
+        let tally = Arc::new(seismic_memory::entry::Tally::limited(
+            seismic_topology::StoreIdentity::HostRam,
+            700 * 1024,
+        ));
+        let entry: Arc<dyn Entry> = tally.clone();
+
+        struct MixedCohort;
+        impl NativeSteps for MixedCohort {
+            fn count(&self) -> usize {
+                2
+            }
+            fn step(&self, index: usize) -> NativeStep {
+                if index == 0 {
+                    NativeStep { items: 4, shared_bytes: 256 * 1024, workers: 2 }
+                } else {
+                    NativeStep { items: 8, shared_bytes: 64 * 1024, workers: 4 }
+                }
+            }
+            fn run(&self, index: usize, _: u64, shared: &mut [u8]) {
+                let expected = if index == 0 { 256 * 1024 } else { 64 * 1024 };
+                assert_eq!(shared.len(), expected);
+                shared[0] = 1;
+                shared[expected - 1] = 2;
+            }
+        }
+
+        workers.run_native(&entry, &MixedCohort).expect("mixed cohort fits 700 KiB cap");
+        assert_eq!(tally.held(), 2 * 256 * 1024 + 2 * 64 * 1024);
+    }
 }

@@ -29,8 +29,10 @@
 
 use super::Words;
 use super::directory::Point;
+use super::mirror::{DeviceTableMirror, MapMirror, MapRowSnapshot};
 use super::watcher::{MapStep, Step, Steps, Unbegun, UnmapStep};
 use magnitude_kernels::constants::{MAP_FROM, MAP_RECORD, MAP_STAGE, MAP_UNTIL, MAP_WORDS};
+use std::sync::{Arc, Mutex};
 
 /// Encode an opportunistic DMA staging publication for `(step, record)` into
 /// the 32-bit `MAP_STAGE` word: high 16 bits = `step & 0xFFFF`, low 16 bits =
@@ -58,6 +60,7 @@ const ALWAYS: Step = Step::MAX;
 #[derive(Clone)]
 pub(in crate::experts) struct MapView {
     words: Words,
+    signal_tensor: Option<seismic::Tensor>,
 }
 
 impl MapView {
@@ -66,9 +69,16 @@ impl MapView {
         self.words.len() / MAP_WORDS as usize
     }
 
-    /// The underlying host-shared map tensor (for copy-engine `MAP_STAGE` signals).
+    /// The underlying host-shared map tensor.
     pub fn tensor(&self) -> &seismic::Tensor {
         self.words.tensor()
+    }
+
+    /// The tensor `LinkMover`'s Copy-Engine `TransferItem::Signal` writes
+    /// `MAP_STAGE` (word 5) into: the device-VRAM mirror slice when active,
+    /// else the host-shared map tensor.
+    pub fn signal_tensor(&self) -> &seismic::Tensor {
+        self.signal_tensor.as_ref().unwrap_or_else(|| self.words.tensor())
     }
 
     fn word(expert: usize, word: u64) -> usize {
@@ -119,13 +129,15 @@ impl MapView {
 /// ([`LandingMap::Bank`]); every reader holds a [`MapView`].
 pub(in crate::experts) struct StampedMap {
     view: MapView,
+    mirror: Option<MapMirror>,
+    write_lock: Mutex<()>,
 }
 
 impl StampedMap {
     /// The map over `words`, every entry unmapped (no record, held for no
     /// step), before any step reads it.
     pub fn new(words: Words) -> Self {
-        let map = Self { view: MapView { words } };
+        let map = Self { view: MapView { words, signal_tensor: None }, mirror: None, write_lock: Mutex::new(()) };
         for expert in 0..map.view.experts() {
             map.store(expert, MAP_RECORD, -1);
             map.store(expert, MAP_STAGE, 0);
@@ -133,6 +145,25 @@ impl StampedMap {
             map.store_step(expert, MAP_UNTIL, 0);
         }
         map
+    }
+
+    /// [`Self::new`] backed by a device-VRAM mirror (`MapMirror`) for GPU reads
+    /// and Copy-Engine `MAP_STAGE` signals.
+    pub fn new_mirrored(words: Words, mirror: MapMirror, layer_rep: usize) -> Self {
+        let signal_tensor = Some(mirror.signal_tensor(layer_rep));
+        let map = Self { view: MapView { words, signal_tensor }, mirror: Some(mirror), write_lock: Mutex::new(()) };
+        for expert in 0..map.view.experts() {
+            map.store(expert, MAP_RECORD, -1);
+            map.store(expert, MAP_STAGE, 0);
+            map.store_step(expert, MAP_FROM, 0);
+            map.store_step(expert, MAP_UNTIL, 0);
+        }
+        map
+    }
+
+    /// Whether GPU consumers read a step-boundary-synced device mirror of this map.
+    pub fn has_device_mirror(&self) -> bool {
+        self.mirror.is_some()
     }
 
     /// What its readers read.
@@ -156,10 +187,18 @@ impl StampedMap {
     /// Store `expert`'s entry naming `record` from step `from` on: RECORD,
     /// FROM, then UNTIL all ones.
     fn store_map(&self, expert: usize, record: usize, from: Step) {
+        let _guard = self.write_lock.lock().expect("stamped map write");
+        self.store_map_locked(expert, record, from);
+    }
+
+    fn store_map_locked(&self, expert: usize, record: usize, from: Step) {
         let record = i32::try_from(record).expect("bank records fit i32");
         self.store(expert, MAP_RECORD, record);
         self.store_step(expert, MAP_FROM, from);
         self.store_step(expert, MAP_UNTIL, ALWAYS);
+        if let Some(mirror) = &self.mirror {
+            mirror.mark_dirty(expert, MapRowSnapshot { from, until: ALWAYS, record });
+        }
     }
 
     /// Map `expert` to `record`, which holds it whole, from `from` on, or
@@ -171,13 +210,25 @@ impl StampedMap {
     /// FROM, which its release reads, so covers every step that may read
     /// the record.
     pub fn map_covering(&self, expert: usize, record: usize, from: MapStep) {
+        let _guard = self.write_lock.lock().expect("stamped map write");
         let (covered, until, from) = (self.view.from(expert), self.view.until(expert), from.step());
-        self.store_map(expert, record, if covered < until { from.min(covered) } else { from });
+        self.store_map_locked(expert, record, if covered < until { from.min(covered) } else { from });
     }
 
     /// Unmap `expert` for every step from `until` on.
     pub fn unmap(&self, expert: usize, until: UnmapStep) {
-        self.store_step(expert, MAP_UNTIL, until.step());
+        let _guard = self.write_lock.lock().expect("stamped map write");
+        self.unmap_locked(expert, until);
+    }
+
+    fn unmap_locked(&self, expert: usize, until: UnmapStep) {
+        let until = until.step();
+        self.store_step(expert, MAP_UNTIL, until);
+        if let Some(mirror) = &self.mirror {
+            let from = self.view.from(expert);
+            let record = self.view.load(expert, MAP_RECORD);
+            mirror.mark_dirty(expert, MapRowSnapshot { from, until, record });
+        }
     }
 
     /// Unmap `expert` from `until` on where its entry names `record` for a
@@ -185,9 +236,10 @@ impl StampedMap {
     /// one that names another record (its expert mapped since, whose old
     /// record no resolution after that store names).
     pub fn unmap_record(&self, expert: usize, record: usize, until: UnmapStep) {
+        let _guard = self.write_lock.lock().expect("stamped map write");
         let names = usize::try_from(self.view.load(expert, MAP_RECORD)).is_ok_and(|named| named == record);
         if names && until.step() < self.view.load_step(expert, MAP_UNTIL) {
-            self.unmap(expert, until);
+            self.unmap_locked(expert, until);
         }
     }
 }
@@ -199,15 +251,22 @@ impl StampedMap {
 #[derive(Clone)]
 pub(in crate::experts) enum LandingMap {
     Tier(Words),
+    TierMirrored { words: Words, mirror: Arc<DeviceTableMirror>, layer_rep: usize },
     Bank { map: std::sync::Arc<StampedMap>, steps: std::sync::Arc<Steps> },
 }
 
 impl LandingMap {
+    /// A host-tier landing map whose mutations also mark `mirror`'s `tier_dev`
+    /// dirty for step-boundary H2D sync.
+    pub fn tier_mirrored(words: Words, mirror: Arc<DeviceTableMirror>, layer_rep: usize) -> Self {
+        Self::TierMirrored { words, mirror, layer_rep }
+    }
+
     /// Map `expert` to `record`, or unmap it (none), from the first step
     /// not yet begun.
     pub fn store(&self, expert: usize, record: Option<u32>) {
         match self {
-            Self::Tier(_) => self.store_unbegun(expert, record, None),
+            Self::Tier(_) | Self::TierMirrored { .. } => self.store_unbegun(expert, record, None),
             Self::Bank { steps, .. } => steps.unbegun(|at| self.store_unbegun(expert, record, Some(at))),
         }
     }
@@ -218,6 +277,10 @@ impl LandingMap {
     pub fn store_unbegun(&self, expert: usize, record: Option<u32>, at: Option<&Unbegun>) {
         match self {
             Self::Tier(tier) => tier.store(expert, record.map_or(-1, |record| record as i32)),
+            Self::TierMirrored { words, mirror, layer_rep } => {
+                words.store(expert, record.map_or(-1, |record| record as i32));
+                mirror.mark_tier_dirty(*layer_rep);
+            }
             Self::Bank { map, .. } => {
                 let at = at.expect("a stamped map is stored from the first step not yet begun");
                 match record {
@@ -236,6 +299,10 @@ impl LandingMap {
     pub fn map_reached(&self, expert: usize, record: u32, reached: Point, layer: usize) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
+            Self::TierMirrored { words, mirror, layer_rep } => {
+                words.store(expert, record as i32);
+                mirror.mark_tier_dirty(*layer_rep);
+            }
             Self::Bank { map, steps } => steps.unresolved(reached, |unresolved| map.map(expert, record as usize, unresolved.from(layer).into())),
         }
     }
@@ -250,6 +317,10 @@ impl LandingMap {
     pub fn map_from(&self, expert: usize, record: u32, from: MapStep) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
+            Self::TierMirrored { words, mirror, layer_rep } => {
+                words.store(expert, record as i32);
+                mirror.mark_tier_dirty(*layer_rep);
+            }
             Self::Bank { map, steps } => steps.unbegun(|at| map.map(expert, record as usize, from.min(at.into()))),
         }
     }
@@ -262,6 +333,10 @@ impl LandingMap {
     pub fn map_covering(&self, expert: usize, record: u32, from: MapStep) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
+            Self::TierMirrored { words, mirror, layer_rep } => {
+                words.store(expert, record as i32);
+                mirror.mark_tier_dirty(*layer_rep);
+            }
             Self::Bank { map, steps } => steps.unbegun(|at| map.map_covering(expert, record as usize, from.min(at.into()))),
         }
     }
@@ -280,7 +355,18 @@ impl LandingMap {
     pub fn unmap_from(&self, expert: usize, record: u32, from: Option<UnmapStep>) {
         match self {
             Self::Tier(tier) => tier.store(expert, -1),
-            Self::Bank { map, steps } => steps.unbegun(|at| map.unmap_record(expert, record as usize, from.map_or(at.into(), |from| from.min(at.into())))),
+            Self::TierMirrored { words, mirror, layer_rep } => {
+                words.store(expert, -1);
+                mirror.mark_tier_dirty(*layer_rep);
+            }
+            Self::Bank { map, steps } => steps.unbegun(|at| {
+                let until = if map.has_device_mirror() {
+                    at.into()
+                } else {
+                    from.map_or(at.into(), |from| from.min(at.into()))
+                };
+                map.unmap_record(expert, record as usize, until)
+            }),
         }
     }
 }

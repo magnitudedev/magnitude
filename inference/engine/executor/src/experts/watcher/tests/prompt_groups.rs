@@ -1863,6 +1863,7 @@ fn async_dma_scratch_ring_deepseek_stress() {
             line: None,
             transport: transport.clone(),
             prefill_converter: None,
+            mirror: None,
             trip: Box::new(move |report: String| {
                 *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
             }),
@@ -2246,6 +2247,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
             line: None,
             transport: transport.clone(),
             prefill_converter: None,
+            mirror: None,
             trip: Box::new(move |report: String| {
                 *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
             }),
@@ -2665,6 +2667,7 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
             line: None,
             transport: transport.clone(),
             prefill_converter: Some(converter),
+            mirror: None,
             trip: Box::new(move |report: String| {
                 *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
             }),

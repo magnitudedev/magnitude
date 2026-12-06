@@ -13,7 +13,7 @@ mod imports;
 pub(crate) use imports::ImportPlan;
 mod programs;
 mod prices;
-pub use prices::{PlanForms, PlanPrices, PlanSteps};
+pub use prices::{PlanForms, PlanPrices, PlanSteps, StreamedPrefillCosts};
 pub(crate) use prices::{prefill_stage_rates_of, prior};
 mod prompt_room;
 pub(crate) use prompt_room::pass_ladder;

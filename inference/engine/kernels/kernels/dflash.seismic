@@ -221,8 +221,12 @@ native token_confidence for cpu from "cpu/token_confidence.rs":
 #                     (base[0, o, g·C + c] + dynamic[r, 0, o, g]) · input[r − o, g·C + c]
 fn draft_convolve_input[M, G, C, K](input: &tensor[M, G * C] A,
     dynamic: &tensor[M, 2, K, G] f32, base: &tensor[2, K, G * C] f32,
-    block: u32) -> tensor[M, G * C] A:
-    let mut result = tensor[M, G * C] A
+    block: u32) -> tensor[M, G * C] Y:
+    # The input rows are dense activations: staging them in A states that domain.
+    let mut rows = tensor[M, G * C] A
+    parallel for row in 0..M:
+        rows[row] = input[row]
+    let mut result = tensor[M, G * C] Y
     parallel for row in 0..M:
         parallel for group in 0..G:
             for lane in 0..C:
@@ -232,7 +236,7 @@ fn draft_convolve_input[M, G, C, K](input: &tensor[M, G * C] A,
                 for offset in 0..K:
                     if offset <= position and offset <= row:
                         let coefficient = base[0, offset, column] + dynamic[row, 0, offset, group]
-                        sum = fma(coefficient, f32(input[row - offset, column]), sum)
+                        sum = fma(coefficient, f32(rows[row - offset, column]), sum)
                 result[row, column] = sum
     return result
 
@@ -256,6 +260,34 @@ fn draft_convolve_residual[M, G, C, K](residual: &tensor[M, G * C] f32,
                         sum = fma(coefficient, output[row - offset, column], sum)
                 result[row, column] = residual[row, column] + sum
     return result
+
+# Half 1 residual convolution fused with the next sublayer's RMSNorm:
+# computes `next = residual + convolve(output)` in F32 and publishes both
+# `next` and `A(rms(next) * norm)` in one pass without reloading `next`.
+fn draft_convolve_residual_norm[M, G, C, K](residual: &tensor[M, G * C] f32,
+    output: &tensor[M, G * C] f32, dynamic: &tensor[M, 2, K, G] f32,
+    base: &tensor[2, K, G * C] f32, norm: &tensor[G * C] NW,
+    block: u32, epsilon: f32) -> (tensor[M, G * C] f32, tensor[M, G * C] A):
+    let mut next = tensor[M, G * C] f32
+    let mut normed = tensor[M, G * C] A
+    parallel for row in 0..M:
+        let position = row % block
+        let mut squares = f32(0.0)
+        for group in 0..G:
+            for lane in 0..C:
+                let column = group * C + lane
+                let mut sum = f32(0.0)
+                for offset in 0..K:
+                    if offset <= position and offset <= row:
+                        let coefficient = base[1, offset, column] + dynamic[row, 1, offset, group]
+                        sum = fma(coefficient, output[row - offset, column], sum)
+                let v = residual[row, column] + sum
+                next[row, column] = v
+                squares = fma(v, v, squares)
+        let scale = rsqrt(squares / f32(G * C) + epsilon)
+        for column in 0..G * C:
+            normed[row, column] = (next[row, column] * scale) * f32(norm[column])
+    return next, normed
 
 # A draft feed-forward's gated product silu(gate) · up of its projected rows,
 # rounded once to A.
@@ -393,6 +425,28 @@ native draft_convolve_residual for cpu from "cpu/draft_convolve_residual.rs":
     launch draft_convolve_residual:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
+
+native draft_convolve_residual_norm for metal from "metal/draft_convolve_residual_norm.metal":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_residual_norm for cuda from "cuda/draft_convolve_residual_norm.cu":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_residual_norm for vulkan from "vulkan/draft_convolve_residual_norm.comp":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native draft_convolve_residual_norm for cpu from "cpu/draft_convolve_residual_norm.rs":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (G * C * 12)
 
 native draft_gated_rows for metal from "metal/draft_gated_rows.metal":
     launch draft_gated_rows:

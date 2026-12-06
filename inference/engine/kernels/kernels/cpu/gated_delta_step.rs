@@ -3,7 +3,7 @@
 // (`recurrent::Recurrence`; `Rule::step`, `Rule::gate`), emitting each gated
 // row's operand (`projection::emit`) for the output projection in the forms
 // its graph pairs. ROWS never changes result bits, and `gated_delta_chunk`
-// computes the same bits.
+// computes the same exact bits for slots with at most 16 published rows.
 
 use lib::projection::projection;
 use lib::recurrent::recurrent::{self, Rule};

@@ -28,6 +28,8 @@ using activation::Act;
 // and up weights, the down GEMM's of the down weight.
 #define EXPAND_ENTRIES (projection::gemm_s8_entries<GROUPED_S8, packets::W1, packets::W2>())
 #define DOWN_ENTRIES (projection::gemm_s8_entries<GROUPED_S8, packets::W0>())
+#define EXPAND_K64 ((K64 != 0u) && projection::s8_group64<GROUPED_S8, packets::W1, packets::W2>())
+#define DOWN_K64 ((K64 != 0u) && projection::s8_group64<GROUPED_S8, packets::W0>())
 
 // Exact unsigned 32-bit divmod by a runtime-invariant divisor >= 1:
 // shift/mask for powers of two (`magic == 0`), Granlund-Montgomery `__umulhi`
@@ -59,6 +61,7 @@ struct FastDiv32 {
 };
 
 struct CombineEpi {
+    using CoalescedStageElement = Act;
     element::Out<element::F32> out;
     projection::u64 out_stride;
     const float *residual;
@@ -74,6 +77,98 @@ struct CombineEpi {
     const float *__restrict__ coefficient;
     const float *__restrict__ inject;
     projection::u64 inject_stride;
+
+    template <int BM, int THREADS>
+    __device__ __forceinline__ void drain_coalesced(const projection::u8 *s_out, projection::u64 m0,
+                                                    projection::u64 n0, projection::u32 block_live_rows,
+                                                    projection::u32 live_cols) const {
+        constexpr projection::u32 WARPS = THREADS / 32;
+        const projection::u32 warp = threadIdx.x >> 5u;
+        const projection::u32 lane = threadIdx.x & 31u;
+        const projection::u32 col = lane * 4u;
+        const projection::u64 n = n0 + col;
+        const bool full4 = (col + 4u) <= live_cols;
+        const projection::u32 rem = col < live_cols ? min(4u, live_cols - col) : 0u;
+        const projection::u32 col_chunk = col >> 3u;
+        const projection::u32 col_half = (col & 4u) * 2u;
+
+        for (projection::u32 local_m = warp; local_m < block_live_rows; local_m += WARPS) {
+            const projection::u32 m = static_cast<projection::u32>(m0 + local_m);
+            const float coeff = __ldg(&coefficient[m]);
+            const int *__restrict__ inv_row = inverse + (projection::u64)m * inverse_stride;
+            const float *__restrict__ score_row = scores + (projection::u64)m * scores_stride;
+
+            float sel0 = 0.0f, sel1 = 0.0f, sel2 = 0.0f, sel3 = 0.0f;
+            for (projection::u32 k_base = 0u; k_base < static_cast<projection::u32>(SEISMIC_DIM_K); k_base += 32u) {
+                const projection::u32 k_end = min(k_base + 32u, static_cast<projection::u32>(SEISMIC_DIM_K));
+                const projection::u32 k_count = k_end - k_base;
+                projection::u32 my_lo = 0u, my_hi = 0u;
+                float my_score = 0.0f;
+                if (lane < k_count) {
+                    const projection::u32 position = (projection::u32)__ldg(&inv_row[k_base + lane]);
+                    projection::u32 bucket, slot_lane;
+                    tile_div.divmod(position, bucket, slot_lane);
+                    const projection::u64 row_off =
+                        (projection::u64)bucket * block_stride + (projection::u64)slot_lane * lane_stride;
+                    my_lo = static_cast<projection::u32>(row_off);
+                    my_hi = static_cast<projection::u32>(row_off >> 32u);
+                    my_score = __ldg(&score_row[k_base + lane]);
+                }
+                for (projection::u32 dk = 0u; dk < k_count; ++dk) {
+                    const projection::u32 lo = __shfl_sync(0xffffffffu, my_lo, dk);
+                    const projection::u32 hi = __shfl_sync(0xffffffffu, my_hi, dk);
+                    const float score = __shfl_sync(0xffffffffu, my_score, dk);
+                    const projection::u64 base = (static_cast<projection::u64>(hi) << 32u) | lo;
+                    if (full4) {
+                        const projection::u8 *addr = expert_output + (base + n) * Act::bytes;
+                        if ((reinterpret_cast<projection::u64>(addr) & 7u) == 0u) {
+                            const uint2 raw = *reinterpret_cast<const uint2 *>(addr);
+                            const float2 p01 = Act::unpack2(raw.x);
+                            const float2 p23 = Act::unpack2(raw.y);
+                            sel0 = __fmaf_rn(score, p01.x, sel0);
+                            sel1 = __fmaf_rn(score, p01.y, sel1);
+                            sel2 = __fmaf_rn(score, p23.x, sel2);
+                            sel3 = __fmaf_rn(score, p23.y, sel3);
+                        } else {
+                            sel0 = __fmaf_rn(score, element::at<Act>(expert_output, base + n), sel0);
+                            sel1 = __fmaf_rn(score, element::at<Act>(expert_output, base + n + 1u), sel1);
+                            sel2 = __fmaf_rn(score, element::at<Act>(expert_output, base + n + 2u), sel2);
+                            sel3 = __fmaf_rn(score, element::at<Act>(expert_output, base + n + 3u), sel3);
+                        }
+                    } else if (rem > 0u) {
+                        if (rem > 0u) sel0 = __fmaf_rn(score, element::at<Act>(expert_output, base + n), sel0);
+                        if (rem > 1u) sel1 = __fmaf_rn(score, element::at<Act>(expert_output, base + n + 1u), sel1);
+                        if (rem > 2u) sel2 = __fmaf_rn(score, element::at<Act>(expert_output, base + n + 2u), sel2);
+                    }
+                }
+            }
+
+            if (col >= live_cols)
+                continue;
+            const projection::u32 swiz_chunk = col_chunk ^ (local_m & 7u);
+            const projection::u8 *smem_ptr = s_out + local_m * 256u + swiz_chunk * 16u + col_half;
+            if (full4) {
+                const uint2 sh_raw = *reinterpret_cast<const uint2 *>(smem_ptr);
+                const float2 sh01 = Act::unpack2(sh_raw.x);
+                const float2 sh23 = Act::unpack2(sh_raw.y);
+                projection::routed_join_quad<SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0)>(
+                    out.offset((projection::u64)m * out_stride), residual + (projection::u64)m * residual_stride,
+                    inject + (projection::u64)m * inject_stride, SEISMIC_DIM_H, n,
+                    make_float4(sel0, sel1, sel2, sel3),
+                    make_float4(sh01.x * coeff, sh01.y * coeff, sh23.x * coeff, sh23.y * coeff));
+            } else {
+                const float sels[3] = {sel0, sel1, sel2};
+                const element::Stored<Act> src = element::stored<Act>(smem_ptr);
+                for (projection::u32 c = 0u; c < rem; ++c) {
+                    projection::routed_join<SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0)>(
+                        out.offset((projection::u64)m * out_stride), residual + (projection::u64)m * residual_stride,
+                        inject + (projection::u64)m * inject_stride, SEISMIC_DIM_H, n + c, sels[c],
+                        src.at(c) * coeff);
+                }
+            }
+        }
+    }
+
     __device__ __forceinline__ void operator()(unsigned m, projection::u64 n, float value, float) const {
         const int *__restrict__ inv_row = inverse + m * inverse_stride;
         const float *__restrict__ score_row = scores + m * scores_stride;
@@ -118,12 +213,12 @@ struct CombineEpi {
 };
 
 #ifdef SEISMIC_FORMING_ROUTED_COMBINE_STAGE
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void routed_combine_stage(SEISMIC_KERNEL_PARAMS) {
     using Operands = typename projection::GemmOperands<OPERAND>::type;
     const projection::Plain<Act, projection::AllRows> source{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}};
     if constexpr (GROUPED_S8)
-        projection::stage_row_s8<EXPAND_ENTRIES>(
+        projection::stage_row_s8<EXPAND_ENTRIES, EXPAND_K64>(
             source, blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
                                  reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS)));
     else
@@ -132,7 +227,7 @@ __global__ void routed_combine_stage(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_COMBINE_EXPAND
-template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned SPLIT>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM, unsigned SPLIT>
 __global__ void routed_combine_expand(SEISMIC_KERNEL_PARAMS) {
     constexpr bool S8 = GROUPED_S8;
     constexpr bool STAGED = S8 || OPERAND == 1;
@@ -145,18 +240,28 @@ __global__ void routed_combine_expand(SEISMIC_KERNEL_PARAMS) {
         const projection::PartialStore<2> epi{
             reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPAND_PARTIALS)), SEISMIC_DIM_M,
             SEISMIC_DIM_S, 0, blockIdx.z};
-        projection::gemm_run<Shape, S8, EXPAND_ENTRIES, Operands>(
+        projection::gemm_run<Shape, S8, EXPAND_ENTRIES, Operands, EXPAND_K64>(
             reinterpret_cast<projection::u8 *>(dynamic_shared),
             STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
             STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS),
             (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H, blockIdx.x, SEISMIC_DIM_S,
             KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE)),
             KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP)), epi, blockIdx.z, SPLIT);
+    } else if constexpr (S8) {
+        const projection::Glu<Act, Act> inner{element::out_over_scratch<Act>(nullptr), SEISMIC_DIM_S, 0};
+        const projection::FusedS8Epi<Act, DOWN_ENTRIES, DOWN_K64, decltype(inner)> epi{
+            inner, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
+            reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)), 0ull, SEISMIC_DIM_S};
+        projection::gemm_run<Shape, true, EXPAND_ENTRIES, Operands, EXPAND_K64>(
+            reinterpret_cast<projection::u8 *>(dynamic_shared), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
+            SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H,
+            blockIdx.x, SEISMIC_DIM_S, KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE)),
+            KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP)), epi);
     } else {
         const projection::Glu<typename Operands::Storage, Act> epi{
             element::out_over_scratch<typename Operands::Storage>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)),
             SEISMIC_DIM_S, 0};
-        projection::gemm_run<Shape, S8, EXPAND_ENTRIES, Operands>(
+        projection::gemm_run<Shape, false, EXPAND_ENTRIES, Operands, false>(
             reinterpret_cast<projection::u8 *>(dynamic_shared),
             STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
             STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS),
@@ -180,14 +285,15 @@ __global__ void routed_combine_expand_finalize(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 // Each product row's s8 row and groups, the int8 down GEMM's operands (a
-// launch of INT8 = 1 alone, 8 rows per 256-thread block, 1 warp/row).
+// launch of INT8 = 1 and SPLIT > 1 alone; SPLIT == 1 quantizes in `expand`'s
+// fused epilogue, 8 rows per 256-thread block, 1 warp/row).
 #ifdef SEISMIC_FORMING_ROUTED_COMBINE_QUANTIZE
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned SPLIT>
 __global__ void routed_combine_quantize(SEISMIC_KERNEL_PARAMS) {
     const projection::u64 row = (projection::u64)blockIdx.x * 8u + (threadIdx.x >> 5);
     if (row >= SEISMIC_DIM_M)
         return;
-    projection::stage_row_s8_warp<DOWN_ENTRIES>(
+    projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_K64>(
         projection::Plain<Act, projection::AllRows>{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT), SEISMIC_DIM_S,
                                                     projection::AllRows{}},
         (projection::u32)row, SEISMIC_DIM_S, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),
@@ -196,7 +302,7 @@ __global__ void routed_combine_quantize(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_COMBINE_DOWN
-template <unsigned INT8, unsigned OPERAND, unsigned BM>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned BM>
 __global__ void routed_combine_down(SEISMIC_KERNEL_PARAMS) {
     constexpr bool S8 = GROUPED_S8;
     using Operands = typename projection::GemmOperands<OPERAND>::type;
@@ -212,7 +318,7 @@ __global__ void routed_combine_down(SEISMIC_KERNEL_PARAMS) {
                          reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCORES)), SEISMIC_SCORES_STRIDE_0,
                          reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_COEFFICIENT)),
                          reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)), SEISMIC_INJECT_STRIDE_0};
-    projection::gemm_run<Shape, S8, DOWN_ENTRIES, Operands>(reinterpret_cast<projection::u8 *>(dynamic_shared),
+    projection::gemm_run<Shape, S8, DOWN_ENTRIES, Operands, DOWN_K64>(reinterpret_cast<projection::u8 *>(dynamic_shared),
                              S8 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES) : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT),
                              SEISMIC_DIM_S, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS),
                              (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_S, blockIdx.x, SEISMIC_DIM_H,
