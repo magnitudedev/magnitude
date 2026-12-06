@@ -2,7 +2,8 @@ import { FileSystem } from "@effect/platform"
 import { BunContext, BunRuntime } from "@effect/platform-bun"
 import { Config, Effect } from "effect"
 import { fileURLToPath } from "node:url"
-import { syncInstallationScripts } from "./build/sync-installation-scripts"
+import { syncInstallationScripts, SyncInstallationScriptsError } from "./build/sync-installation-scripts"
+import { signWindowsCode, windowsSigning } from "./build/windows-signing"
 
 const run = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -12,6 +13,9 @@ const run = Effect.gen(function* () {
     ),
   )
   const dryRun = yield* Config.boolean("MAGNITUDE_SYNC_DRY_RUN").pipe(Config.withDefault(false))
+  const signing = yield* windowsSigning.pipe(
+    Effect.mapError(error => new SyncInstallationScriptsError({ message: error.message })),
+  )
   const result = yield* syncInstallationScripts({
     landingRepo: yield* Config.string("MAGNITUDE_LANDING_REPO"),
     branch: yield* Config.string("MAGNITUDE_LANDING_BRANCH").pipe(Config.withDefault("main")),
@@ -21,9 +25,18 @@ const run = Effect.gen(function* () {
     appleTeam: yield* Config.string("APPLE_TEAM_ID"),
     windowsPublisher: yield* Config.string("MAGNITUDE_WINDOWS_PUBLISHER"),
     publicKey,
+    ...(signing.mode === "artifact-signing"
+      ? {
+        signWindowsScript: (scriptPath: string) =>
+          signWindowsCode(scriptPath).pipe(
+            Effect.mapError(error => new SyncInstallationScriptsError({ message: error.message })),
+            Effect.provide(BunContext.layer),
+          ),
+      }
+      : {}),
     push: !dryRun,
   })
-  yield* Effect.logInfo("Installation scripts sync finished", { ...result, dryRun })
+  yield* Effect.logInfo("Installation scripts sync finished", { ...result, dryRun, signedPowershell: signing.mode === "artifact-signing" })
 })
 
 BunRuntime.runMain(run.pipe(Effect.provide(BunContext.layer)))
