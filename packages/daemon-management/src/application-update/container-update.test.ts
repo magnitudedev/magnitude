@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect, Option, Schema, Stream } from "effect"
 import { describe, expect, it } from "vitest"
+import type { ApplicationUpdateState } from "@magnitudedev/sdk/desktop-host"
 import type { UpdateOutcome } from "@magnitudedev/release/hosted-update"
 import { UpdateManifest, signUpdateManifest } from "../../../release/src/hosted-update/manifest"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
@@ -50,8 +51,8 @@ describe("container updates", () => {
     expect((yield* updates.state).transfer).toEqual({ _tag: "ImageAvailable", version: "2.0.0", image: "magnitudedev/magnitude" })
   }))))
   it("names each announced version once while it stays announced", async () => {
-    const state = (transfer: { readonly _tag: "Idle" } | { readonly _tag: "ImageAvailable"; readonly version: string; readonly image: string }) =>
-      ({ transfer, check: { _tag: "Idle" }, preference: { _tag: "Unavailable", message: "" } }) as const
+    const state = (transfer: { readonly _tag: "Idle" } | { readonly _tag: "ImageAvailable"; readonly version: string; readonly image: string }): ApplicationUpdateState =>
+      ({ transfer, check: { _tag: "Idle" }, preference: { _tag: "Unavailable", message: "" }, previousVersion: Option.none(), availableVersions: Option.some({ _tag: "Idle" }), downgradeMode: Option.some("Docker") })
     const versions = await Effect.runPromise(Stream.runCollect(containerImageVersions(Stream.make(state({ _tag: "Idle" }),
       state({ _tag: "ImageAvailable", version: "2.0.0", image: "magnitudedev/magnitude" }), state({ _tag: "ImageAvailable", version: "2.0.0", image: "magnitudedev/magnitude" }), state({ _tag: "ImageAvailable", version: "2.1.0", image: "magnitudedev/magnitude" })))))
     expect([...versions]).toEqual(["2.0.0", "2.1.0"])

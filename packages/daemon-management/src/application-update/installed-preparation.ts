@@ -38,13 +38,13 @@ export const makeInstalledUpdatePreparation = (options: {
       message: "Application updates are unavailable in this isolated build.",
     })
     const identity = yield* makeUpdateIdentity(options.dataDirectory)
-    const stage = (archive: string, release: Parameters<typeof store.prepare>[1]) => Effect.gen(function* () {
+    const stage = (archive: string, release: Parameters<typeof store.prepare>[1], stageOptions?: { readonly explicit?: boolean }) => Effect.gen(function* () {
       if (options.platform === "win32" && options.layout === "Desktop") {
         if (Option.isNone(configuration.windowsPublisher)) return yield* new ApplicationUpdateFailed({ message: "The Windows update publisher is missing." })
         yield* Effect.flatMap(WindowsInstallerVerifier, verifier => verifier.verify(archive)).pipe(
           Effect.provide(nativeWindowsInstallerVerifier(options.addonPath, configuration.windowsPublisher.value)))
       }
-      yield* store.prepare(archive, release, metadata.version)
+      yield* store.prepare(archive, release, metadata.version, stageOptions)
     }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))
     return yield* hostedUpdateSource({ ...configuration, metadata, sign: identity.sign,
       dataDirectory: options.dataDirectory, userAgent: `Magnitude/${options.version} ${options.architecture} ${metadata.os}/${options.osVersion}` }, stage).pipe(

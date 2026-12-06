@@ -41,4 +41,12 @@ describe("full installation release admission", () => {
     expect(await Effect.runPromise(verifyInstallationOffer(beta, target, "beta", trusted))).toEqual(beta)
     expect(await Effect.runPromise(verifyInstallationOffer(beta, target, "alpha", trusted))).toEqual(beta)
   })
+  it("verifies an exact requested version and rejects any other signed version", async () => {
+    const v1 = await Effect.runPromise(offer("0.3.16"))
+    const v2 = await Effect.runPromise(offer("0.3.17"))
+    expect(await Effect.runPromise(verifyInstallationOffer(v1, target, { _tag: "Version", version: "0.3.16" }, trusted))).toEqual(v1)
+    expect(await Effect.runPromise(verifyInstallationOffer(v2, target, { _tag: "Version", version: "0.3.16" }, trusted).pipe(Effect.isFailure))).toBe(true)
+    const alpha = await Effect.runPromise(offer("0.3.16-alpha.1"))
+    expect(await Effect.runPromise(verifyInstallationOffer(alpha, target, { _tag: "Version", version: "0.3.16-alpha.1" }, trusted))).toEqual(alpha)
+  })
 })

@@ -111,8 +111,10 @@ export const makeDesktopApplicationHost = (developmentRepository: Option.Option<
     Effect.zipRight(endpoint.pipe(Effect.flatMap(path => requestLoginStartup(path, enabled ? "enable" : "disable")))),
   )
 
-  const updateDesktopApplication = (action: import("@magnitudedev/sdk/desktop-host").ApplicationUpdateAction) =>
-    endpoint.pipe(Effect.flatMap(path => requestApplicationUpdate(path, action)))
+  const updateDesktopApplication = (
+    action: import("@magnitudedev/sdk/desktop-host").ApplicationUpdateAction,
+    targetVersion: Option.Option<string> = Option.none(),
+  ) => endpoint.pipe(Effect.flatMap(path => requestApplicationUpdate(path, action, targetVersion)))
 
   return { updateDesktopApplication, desktopIsolatedProfile, desktopDataDirectory, applicationDataDirectory, desktopServiceOrigin, desktopApplication, startDesktopApplication, stopDesktopApplication, readDesktopLoginStartup, setDesktopLoginStartup }
 

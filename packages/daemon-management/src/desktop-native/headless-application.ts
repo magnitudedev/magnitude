@@ -67,6 +67,7 @@ export const runHeadlessApplication = (options: {
    */
   readonly startupFailed?: (report: Effect.Effect<void>, updates: ApplicationUpdate) => Effect.Effect<boolean>
   readonly container?: { readonly image: string }
+  readonly currentVersion?: string
 }) => Effect.scoped(Effect.gen(function* () {
   const stop = yield* Deferred.make<HeadlessStop>()
   yield* options.stop.pipe(Effect.zipRight(Deferred.succeed(stop, "Requested")), Effect.forkScoped)
@@ -104,7 +105,7 @@ export const runHeadlessApplication = (options: {
   const report = (reason: UpdateCheckReason) => reportUpdateOutcome(updates, reason)
   const install: HeadlessInstall = options.container ? { _tag: "Refuse", message: containerUpdateRefusal(options.container.image) }
     : options.runtime._tag === "Installed" && options.runtime.layout === "Standalone" && options.installWhenIdle ? { _tag: "WhenIdle" } : packageInstallRefusal
-  const update = yield* makeHeadlessUpdateControl(updates, Deferred.await(firstReady), install)
+  const update = yield* makeHeadlessUpdateControl(updates, Deferred.await(firstReady), install, options.currentVersion)
   if (options.updateReady) {
     const notify = options.updateReady
     yield* updates.changes.pipe(Stream.map(state => state.transfer), Stream.changesWith((a, b) =>
@@ -119,7 +120,10 @@ export const runHeadlessApplication = (options: {
         case "DownloadUpdate": return ownerResult(update("download"))
         case "DiscardUpdate": return ownerResult(update("discard"))
         case "InstallUpdate": return ownerResult(update("install"))
+        case "InstallVersion": return ownerResult(updates.installVersion(request.version))
         case "SetAutoDownload": return ownerResult(updates.setAutoDownload(request.enabled))
+        case "SetUpdatePin": return ownerResult(updates.setPinnedVersion(request.version))
+        case "RefreshUpdateState": return ownerResult(updates.refresh)
         // The desktop in another account sends Quit to take the port (`takeOverServicePort`). The server waits as it does
         // for a Yield, instead of exiting into a service manager's restart that would take the port back before the desktop binds it.
         case "Quit": return options.container ? ownerUnsupported : Effect.succeed(ownerDone(Deferred.succeed(stop, "DesktopTakeover").pipe(Effect.asVoid)))

@@ -173,7 +173,7 @@ const program = Effect.scoped(Effect.gen(function* () {
             cliPath: join(process.resourcesPath, "magnitude.exe"), addonPath }).pipe(
               Effect.provide([nativeWindowsInstallerVerifier(addonPath, publisher.value), privateFiles]))
         }
-        return { source: yield* hostedUpdateSource(options, (archive, release) => store.prepare(archive, release, metadata.version).pipe(
+        return { source: yield* hostedUpdateSource(options, (archive, release, stageOptions) => store.prepare(archive, release, metadata.version, stageOptions).pipe(
           Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))), installer: undefined }
       }).pipe(Effect.provideService(PreparedUpdateStore, store),
         Effect.provideService(UpdateHardwareSource, { current: Ref.get(state).pipe(Effect.map(current => current ? updateHardwareFromService(current) : Option.none())) }),
@@ -183,7 +183,10 @@ const program = Effect.scoped(Effect.gen(function* () {
       const saved = yield* store.read
       if (startupUpdateDeferred) {
         // A previously admitted native installer may still be completing its relaunch.
-        if (Option.isSome(saved) && !isNewerVersion(saved.value.release.version, app.getVersion())) startupUpdateDeferred = false
+        const alreadyApplied = Option.isSome(saved) && (saved.value.explicit
+          ? saved.value.release.version === app.getVersion()
+          : !isNewerVersion(saved.value.release.version, app.getVersion()))
+        if (alreadyApplied) startupUpdateDeferred = false
         else return unavailableApplicationUpdate("Installing", "An application update is being installed.")
       }
       if (process.platform === "darwin" && !earlyQuitRequested) {
@@ -198,7 +201,10 @@ const program = Effect.scoped(Effect.gen(function* () {
       }
       // A downloaded update waits for Restart; launch never installs it.
       const pending = yield* reconcilePreparedUpdate(app.getVersion()).pipe(Effect.provideService(PreparedUpdateStore, store))
-      return yield* makeApplicationUpdate(pending).pipe(
+      return yield* makeApplicationUpdate(pending, {
+        currentVersion: app.getVersion(),
+        downgradeMode: process.platform === "linux" ? "LinuxTerminal" : "InPlace",
+      }).pipe(
         Effect.provideService(ApplicationUpdateSource, platform.source), Effect.provideService(PreparedUpdateStore, store), Effect.provideService(UpdatePreferences, preferences))
     }).pipe(
       Effect.catchTag("WindowsUpdateDirectoryFailed", error => Effect.succeed(unavailableApplicationUpdate("SetupFailed", error.message))),
@@ -353,7 +359,10 @@ const program = Effect.scoped(Effect.gen(function* () {
         case "DownloadUpdate": return ownerResult(updates.download)
         case "DiscardUpdate": return ownerResult(updates.discard)
         case "InstallUpdate": return ownerResult(updates.requireReady, Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid))
+        case "InstallVersion": return ownerResult(preferenceWrites.withPermits(1)(updates.installVersion(request.version)))
         case "SetAutoDownload": return ownerResult(preferenceWrites.withPermits(1)(updates.setAutoDownload(request.enabled)))
+        case "SetUpdatePin": return ownerResult(preferenceWrites.withPermits(1)(updates.setPinnedVersion(request.version)))
+        case "RefreshUpdateState": return ownerResult(updates.refresh)
         case "SetLoginStartup": return ownerResult(loginStartup.set(request.enabled))
         case "RestartService": return Effect.succeed(ownerDone(Queue.offer(quit, "Relaunch").pipe(Effect.asVoid)))
         case "Quit": return Effect.succeed(ownerDone(Queue.offer(quit, "Quit").pipe(Effect.asVoid)))
@@ -368,12 +377,29 @@ const program = Effect.scoped(Effect.gen(function* () {
   yield* service.changes.pipe(Stream.filter(current => current._tag === "Ready" || current._tag === "Failed"), Stream.take(1),
     Stream.runForEach(current => (current._tag === "Failed" ? startupFailure : Effect.void).pipe(Effect.zipRight(Deferred.succeed(serviceSettled, undefined)))),
     Effect.forkScoped)
-  const control: ApplicationControlOptions = { snapshot, update: action => Effect.gen(function* () {
+  const control: ApplicationControlOptions = { snapshot, update: (action, targetVersion = Option.none()) => Effect.gen(function* () {
+    let restart = false
     if (action === "check") yield* updateSchedule.check
     if (action === "download") yield* updates.download
     if (action === "discard") yield* updates.discard
-    if (action === "install") yield* updates.requireReady
-    return { state: yield* updates.state, afterReply: action === "install" ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void }
+    if (action === "pin") yield* preferenceWrites.withPermits(1)(updates.setPinnedVersion(Option.some(Option.getOrElse(targetVersion, () => app.getVersion()))))
+    if (action === "unpin") yield* preferenceWrites.withPermits(1)(updates.setPinnedVersion(Option.none()))
+    if (action === "install") {
+      if (Option.isSome(targetVersion)) {
+        const currentState = yield* updates.state
+        if ((currentState.transfer._tag === "Ready" || currentState.transfer._tag === "InstallationFailed")
+          && currentState.transfer.version === targetVersion.value) {
+          yield* updates.requireReady
+          restart = true
+        } else {
+          yield* preferenceWrites.withPermits(1)(updates.installVersion(targetVersion.value))
+        }
+      } else {
+        yield* updates.requireReady
+        restart = true
+      }
+    }
+    return { state: yield* updates.state, afterReply: restart ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void }
   }).pipe(Effect.mapError(error => new ApplicationUpdateControlFailed({ message: error.message }))), login: action => action === "read" ? loginStartup.read : loginStartup.set(action === "enable"), dispatch: intent => intent === "Quit" ? Queue.offer(quit, "Quit").pipe(Effect.asVoid) : intent === "ShowWindow" ? show() : intent === "Retry" ? service.retry : Effect.void }
   if (process.platform === "win32") {
     const name = yield* Schema.decodeUnknown(WindowsPipeName)(owner.socketPath)

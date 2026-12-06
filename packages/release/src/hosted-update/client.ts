@@ -7,11 +7,12 @@ import { UpdateRequest, UpdateRequestFields, type UpdateCheckReason, type Update
 import { acceptsUpdateRelease, verifyUpdateRelease, UpdateRelease, releaseTargetOf } from "./release"
 import { releaseChannelOf } from "../client-update/release-channels"
 
-export const UpdateClientMetadata = UpdateRequestFields.pipe(Schema.omit("protocol", "product", "channel", "ts", "nonce", "reason", "outcome", "outcome_version", "outcome_reason", "outcome_from",
+export const UpdateClientMetadata = UpdateRequestFields.pipe(Schema.omit("protocol", "product", "channel", "ts", "nonce", "reason", "pinned", "outcome", "outcome_version", "outcome_reason", "outcome_from",
   "backend", "gpu_name", "gpu_kind", "gpu_memory_gb", "gpu_count", "gpu_unused_reason", "cpu_model", "cpu_cores", "memory_gb"))
 export type UpdateClientMetadata = typeof UpdateClientMetadata.Type
 export interface UpdateCheck {
   readonly reason: UpdateCheckReason
+  readonly pinned?: boolean
   readonly outcome: Option.Option<UpdateOutcome>
   readonly hardware: Option.Option<UpdateHardware>
 }
@@ -34,6 +35,7 @@ const signedRequest = (options: HostedUpdateConnection, path: string, check: Opt
     ...options.metadata, protocol: "1", product: "desktop", channel: channel === "unknown" ? "stable" : channel,
     ts: Math.floor((yield* Clock.currentTimeMillis) / 1000), nonce: yield* newUpdateNonce,
     reason: Option.map(check, check => check.reason),
+    pinned: Option.flatMap(check, check => check.pinned ? Option.some("1" as const) : Option.none()),
     outcome: Option.map(outcome, outcome => outcome.outcome),
     outcome_version: Option.map(outcome, outcome => outcome.version),
     outcome_reason: Option.flatMap(outcome, outcome => outcome.reason),

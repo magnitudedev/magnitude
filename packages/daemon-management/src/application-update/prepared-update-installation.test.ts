@@ -11,7 +11,7 @@ const harness = (installation: PreparedUpdate["installation"] = { _tag: "Unattem
   const events: string[] = []
   const outcomes: UpdateOutcome[] = []
   const store: PreparedUpdateStore = {
-    outcome: Effect.succeed(Option.none()), markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
+    outcome: Effect.succeed(Option.none()), previousVersion: Effect.succeed(Option.none()), markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
     recordOutcome: outcome => Effect.sync(() => { outcomes.push(outcome) }),
     read: Effect.sync(() => pending),
     prepare: () => Effect.die("No download belongs in restart recovery"),
@@ -43,6 +43,27 @@ describe("prepared update installation", () => {
       }),
     })).toBe("Started")
     expect(h.events).toEqual(["verify", "attempt", "install"])
+  })
+  it("preserves an explicit downgrade preparation when installed version is newer, and clears it once applied", async () => {
+    const older = { ...release, version: "0.3.16" }
+    const h = harness()
+    const explicitPending = Option.some<PreparedUpdate>({
+      release: older,
+      from: Option.some("0.3.20"),
+      explicit: true,
+      installation: { _tag: "Unattempted" },
+    })
+    // Running 0.3.20 with an explicit downgrade to 0.3.16 prepared: must NOT be superseded.
+    const kept = await h.run(reconcilePreparedUpdate("0.3.20"), { read: Effect.succeed(explicitPending) })
+    expect(Option.isSome(kept)).toBe(true)
+    expect(h.events).toEqual(["cleanup"])
+    // Once 0.3.16 is installed: applied and discarded.
+    const applied = await h.run(reconcilePreparedUpdate("0.3.16"), { read: Effect.succeed(explicitPending) })
+    expect(Option.isNone(applied)).toBe(true)
+    expect(h.outcomes).toContainEqual({ outcome: "applied", version: "0.3.16", from: Option.some("0.3.20"), reason: Option.none() })
+    // If manually moved to a third version (0.3.21): superseded and discarded.
+    const third = await h.run(reconcilePreparedUpdate("0.3.21"), { read: Effect.succeed(explicitPending) })
+    expect(Option.isNone(third)).toBe(true)
   })
   it.each(["Unattempted", "Attempted", "Failed"] as const)("cleans a completed %s update based on installed version", async tag => {
     const h = harness(tag === "Failed" ? { _tag: tag, kind: "install", reason: "previous failure" } : { _tag: tag })
