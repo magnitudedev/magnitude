@@ -1,7 +1,7 @@
 import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { ArrowCircleUpIcon, ArrowClockwiseIcon, CircleNotchIcon } from "@phosphor-icons/react"
 import { useAgentClient, type ApplicationPage } from "@magnitudedev/client-common"
-import type { ApplicationUpdateState, OwnerCapability } from "@magnitudedev/sdk"
+import type { ApplicationUpdateDowngradeMode, ApplicationUpdateState, OwnerCapability } from "@magnitudedev/sdk"
 import { Option } from "effect"
 import { createContext, useContext, type ReactNode } from "react"
 import { useDisconnectWarning } from "../remote-access"
@@ -16,10 +16,13 @@ export type UpdateTransfer = ApplicationUpdateState["transfer"]
  */
 export type AutomaticUpdates =
   | { readonly _tag: "Reading" }
-  | { readonly _tag: "Known"; readonly autoDownload: boolean }
+  | { readonly _tag: "Known"; readonly autoDownload: boolean; readonly pinnedVersion: Option.Option<string> }
   | { readonly _tag: "NotInThisBuild"; readonly reason: string }
   | { readonly _tag: "SetupFailed"; readonly reason: string }
   | { readonly _tag: "ReadFailed" }
+
+export const pinnedVersionOf = (snapshot: ApplicationUpdateState | null | undefined): Option.Option<string> =>
+  snapshot?.preference._tag === "Known" ? (snapshot.preference.pinnedVersion ?? Option.none()) : Option.none()
 
 export const automaticUpdates = (observation: Result.Result<ApplicationUpdateState, unknown>): AutomaticUpdates => {
   if (Result.isFailure(observation)) return { _tag: "ReadFailed" }
@@ -32,7 +35,84 @@ export const automaticUpdates = (observation: Result.Result<ApplicationUpdateSta
       case "Installing": return { _tag: "Reading" }
     }
   }
-  return preference._tag === "Known" ? { _tag: "Known", autoDownload: preference.autoDownload } : { _tag: "ReadFailed" }
+  return preference._tag === "Known"
+    ? { _tag: "Known", autoDownload: preference.autoDownload, pinnedVersion: preference.pinnedVersion ?? Option.none() }
+    : { _tag: "ReadFailed" }
+}
+
+/** Simple semver comparison (major.minor.patch + prerelease) without pulling Node dependencies into the renderer. */
+export const compareSemver = (a: string, b: string): number => {
+  const parse = (value: string) => {
+    const [core = "", pre = ""] = value.split("+")[0]!.split("-", 2)
+    const [major = 0, minor = 0, patch = 0] = core.split(".").map(Number)
+    return { major, minor, patch, pre }
+  }
+  const pa = parse(a), pb = parse(b)
+  if (pa.major !== pb.major) return pa.major - pb.major
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch
+  if (pa.pre === pb.pre) return 0
+  if (pa.pre === "") return 1
+  if (pb.pre === "") return -1
+  return pa.pre.localeCompare(pb.pre, undefined, { numeric: true })
+}
+
+export interface VersionChoice {
+  readonly value: string
+  readonly label: string
+}
+
+/** Builds deduplicated dropdown options for Settings → About: Latest first, then known versions newest-first. */
+export const buildVersionChoices = (options: {
+  readonly remoteVersions: ReadonlyArray<string>
+  readonly currentVersion?: string
+  readonly previousVersion: Option.Option<string>
+  readonly pinnedVersion: Option.Option<string>
+}): ReadonlyArray<VersionChoice> => {
+  const unique = new Set<string>(options.remoteVersions)
+  if (options.currentVersion) unique.add(options.currentVersion)
+  if (Option.isSome(options.previousVersion)) unique.add(options.previousVersion.value)
+  if (Option.isSome(options.pinnedVersion)) unique.add(options.pinnedVersion.value)
+  const sorted = [...unique].sort((a, b) => compareSemver(b, a))
+  return [
+    { value: "latest", label: "Latest" },
+    ...sorted.map(version => {
+      const tags: string[] = []
+      if (version === options.currentVersion) tags.push("current")
+      else if (Option.contains(options.previousVersion, version)) tags.push("previous")
+      return { value: version, label: tags.length > 0 ? `${version} (${tags.join(", ")})` : version }
+    }),
+  ]
+}
+
+export interface VersionSwitchInstruction {
+  readonly hint: string
+  readonly command: string
+  readonly label: string
+}
+
+/** Returns a copyable command when switching to `targetVersion` cannot happen in-place from the GUI. */
+export const versionSwitchInstruction = (
+  downgradeMode: Option.Option<ApplicationUpdateDowngradeMode> | undefined,
+  runningVersion: string | undefined,
+  targetVersion: string,
+): Option.Option<VersionSwitchInstruction> => {
+  const mode = Option.getOrElse(downgradeMode ?? Option.none(), () => "InPlace" as const)
+  if (mode === "Docker") {
+    return Option.some({
+      hint: "Magnitude in a container is switched by pulling its image tag and recreating the container.",
+      command: `docker pull magnitudedev/magnitude:${targetVersion}`,
+      label: "Copy pull command",
+    })
+  }
+  if (mode === "LinuxTerminal" && runningVersion !== undefined && compareSemver(targetVersion, runningVersion) < 0) {
+    return Option.some({
+      hint: "Downgrading the Linux desktop package requires sudo in a terminal. Stop Magnitude first, then run:",
+      command: `magnitude update install ${targetVersion}`,
+      label: "Copy install command",
+    })
+  }
+  return Option.none()
 }
 
 /** The application that owns the service, and whether it supports a request. */
@@ -56,19 +136,27 @@ export function useApplicationUpdateActions() {
   const checkUpdate = useAtomSet(client.Application.CheckApplicationUpdate)
   const downloadUpdate = useAtomSet(client.Application.DownloadApplicationUpdate)
   const installUpdate = useAtomSet(client.Application.InstallApplicationUpdate)
+  const installAppVersion = useAtomSet(client.Application.InstallApplicationVersion)
+  const setUpdatePin = useAtomSet(client.Application.SetApplicationUpdatePin)
+  const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
   const discardUpdate = useAtomSet(client.Application.DiscardApplicationUpdate)
   const checking = useAtomValue(client.Application.CheckApplicationUpdate)
   const downloading = useAtomValue(client.Application.DownloadApplicationUpdate)
   const restarting = useAtomValue(client.Application.InstallApplicationUpdate)
+  const installingVersion = useAtomValue(client.Application.InstallApplicationVersion)
+  const settingPin = useAtomValue(client.Application.SetApplicationUpdatePin)
   const discarding = useAtomValue(client.Application.DiscardApplicationUpdate)
   const disconnect = useDisconnectWarning()
   return {
     check: () => checkUpdate({}),
     download: () => downloadUpdate({}),
     restart: () => disconnect.warn("Restart", () => installUpdate({})),
+    installVersion: (version: string) => installAppVersion({ version }),
+    setPin: (version: Option.Option<string>) => setUpdatePin({ version }),
+    refresh: () => refreshUpdateState({}),
     discard: () => discardUpdate({}),
-    checking, downloading, restarting, discarding,
-    pending: downloading.waiting || restarting.waiting || discarding.waiting,
+    checking, downloading, restarting, installingVersion, settingPin, discarding,
+    pending: downloading.waiting || restarting.waiting || installingVersion.waiting || settingPin.waiting || discarding.waiting,
     dialog: disconnect.dialog,
   }
 }
@@ -82,14 +170,14 @@ export type SidebarUpdate =
   | { readonly _tag: "Ready"; readonly version: string; readonly retry: boolean }
   | { readonly _tag: "ImageAvailable"; readonly version: string }
 
-export const sidebarUpdate = (transfer: UpdateTransfer | undefined): SidebarUpdate => {
+export const sidebarUpdate = (transfer: UpdateTransfer | undefined, pinned = false): SidebarUpdate => {
   switch (transfer?._tag) {
-    case "Available": return { _tag: "Available", version: transfer.version, previouslyFailed: Option.isSome(transfer.failed) }
+    case "Available": return pinned ? { _tag: "None" } : { _tag: "Available", version: transfer.version, previouslyFailed: Option.isSome(transfer.failed) }
     case "Downloading": return { _tag: "Downloading", version: transfer.version, fraction: transfer.total > 0 ? Option.some(Math.min(1, transfer.completed / transfer.total)) : Option.none() }
     case "Staging": return { _tag: "Preparing", version: transfer.version }
     case "Ready": return { _tag: "Ready", version: transfer.version, retry: false }
     case "InstallationFailed": return { _tag: "Ready", version: transfer.version, retry: true }
-    case "ImageAvailable": return { _tag: "ImageAvailable", version: transfer.version }
+    case "ImageAvailable": return pinned ? { _tag: "None" } : { _tag: "ImageAvailable", version: transfer.version }
     default: return { _tag: "None" }
   }
 }
@@ -109,7 +197,8 @@ export const useSidebarUpdate = () => useContext(SidebarUpdateContext)
 export function SidebarUpdateProvider({ children }: { children: ReactNode }) {
   const { supports, snapshot } = useApplicationUpdateObservation()
   const actions = useApplicationUpdateActions()
-  const update = supports("Updates") ? sidebarUpdate(snapshot?.transfer) : { _tag: "None" as const }
+  const pinned = Option.isSome(pinnedVersionOf(snapshot))
+  const update = supports("Updates") ? sidebarUpdate(snapshot?.transfer, pinned) : { _tag: "None" as const }
   const busy = actions.pending || actions.checking.waiting || snapshot?.check._tag === "Checking"
   return <SidebarUpdateContext.Provider value={{ update, busy, download: actions.download, restart: actions.restart }}>
     {actions.dialog}{children}

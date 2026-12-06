@@ -2,7 +2,16 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Cause, Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { Result } from "@effect-atom/atom-react"
-import { SidebarUpdatePill, automaticUpdates, sidebarUpdate, UpdatePill, type SidebarUpdate, type UpdateTransfer } from "./application-update"
+import {
+  SidebarUpdatePill,
+  automaticUpdates,
+  buildVersionChoices,
+  sidebarUpdate,
+  UpdatePill,
+  versionSwitchInstruction,
+  type SidebarUpdate,
+  type UpdateTransfer,
+} from "./application-update"
 
 const noop = () => {}
 const render = (update: SidebarUpdate) => renderToStaticMarkup(<UpdatePill update={update} busy={false} onDownload={noop} onRestart={noop} onOpenSettings={noop} />)
@@ -22,6 +31,13 @@ describe("sidebar update", () => {
     expect(render({ _tag: "Available", version: "0.2.0", previouslyFailed: false })).toContain("Update available")
     expect(render({ _tag: "Available", version: "0.2.0", previouslyFailed: false })).toContain("Click to download 0.2.0")
     expect(render({ _tag: "Available", version: "0.2.0", previouslyFailed: true })).toContain("Needs attention")
+  })
+
+  it("hides channel availability notices while pinned, while keeping active explicit transfers visible", () => {
+    expect(sidebarUpdate({ _tag: "Available", version: "0.3.20", bytes: 100, failed: Option.none() }, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "ImageAvailable", version: "0.3.20", image: "magnitudedev/magnitude" }, true)).toEqual({ _tag: "None" })
+    expect(sidebarUpdate({ _tag: "Downloading", version: "0.3.16", completed: 50, total: 100, explicit: true }, true)).toEqual({ _tag: "Downloading", version: "0.3.16", fraction: Option.some(0.5) })
+    expect(sidebarUpdate({ _tag: "Ready", version: "0.3.16", explicit: true }, true)).toEqual({ _tag: "Ready", version: "0.3.16", retry: false })
   })
 
   it("shows download progress without an action", () => {
@@ -57,8 +73,18 @@ describe("sidebar update", () => {
 })
 
 describe("automatic updates preference", () => {
-  const state = (transfer: UpdateTransfer, preference: { readonly _tag: "Known"; readonly autoDownload: boolean } | { readonly _tag: "Unavailable"; readonly message: string }) =>
-    Result.success({ transfer, check: { _tag: "Idle" as const }, preference })
+  const state = (
+    transfer: UpdateTransfer,
+    preference: { readonly _tag: "Known"; readonly autoDownload: boolean; readonly pinnedVersion?: Option.Option<string> } | { readonly _tag: "Unavailable"; readonly message: string },
+  ) =>
+    Result.success({
+      transfer,
+      check: { _tag: "Idle" as const },
+      preference: preference._tag === "Known" ? { ...preference, pinnedVersion: preference.pinnedVersion ?? Option.none() } : preference,
+      previousVersion: Option.none<string>(),
+      availableVersions: Option.some({ _tag: "Idle" as const }),
+      downgradeMode: Option.some("InPlace" as const),
+    })
 
   it("says a build without updates doesn't update itself, with its reason, rather than calling it a failure to read", () => {
     const reason = "Application update recovery is unavailable in this build."
@@ -75,8 +101,35 @@ describe("automatic updates preference", () => {
     expect(automaticUpdates(Result.failure(Cause.fail("unreachable")))).toEqual({ _tag: "ReadFailed" })
   })
 
-  it("is known when read, and reading until the owner answers", () => {
-    expect(automaticUpdates(state({ _tag: "Idle" }, { _tag: "Known", autoDownload: true }))).toEqual({ _tag: "Known", autoDownload: true })
+  it("is known when read (including pinnedVersion), and reading until the owner answers", () => {
+    expect(automaticUpdates(state({ _tag: "Idle" }, { _tag: "Known", autoDownload: true }))).toEqual({ _tag: "Known", autoDownload: true, pinnedVersion: Option.none() })
+    expect(automaticUpdates(state({ _tag: "Idle" }, { _tag: "Known", autoDownload: true, pinnedVersion: Option.some("0.3.16") }))).toEqual({ _tag: "Known", autoDownload: true, pinnedVersion: Option.some("0.3.16") })
     expect(automaticUpdates(Result.initial())).toEqual({ _tag: "Reading" })
+  })
+})
+
+describe("version selector helpers", () => {
+  it("lists Latest first, tags current and previous, and deduplicates newest-first", () => {
+    expect(buildVersionChoices({
+      remoteVersions: ["0.3.17", "0.3.19", "0.3.18"],
+      currentVersion: "0.3.19",
+      previousVersion: Option.some("0.3.18"),
+      pinnedVersion: Option.some("0.3.16"),
+    })).toEqual([
+      { value: "latest", label: "Latest" },
+      { value: "0.3.19", label: "0.3.19 (current)" },
+      { value: "0.3.18", label: "0.3.18 (previous)" },
+      { value: "0.3.17", label: "0.3.17" },
+      { value: "0.3.16", label: "0.3.16" },
+    ])
+  })
+
+  it("returns copyable commands only when switching cannot happen in-place", () => {
+    expect(Option.isNone(versionSwitchInstruction(Option.some("InPlace"), "0.3.19", "0.3.16"))).toBe(true)
+    expect(Option.isNone(versionSwitchInstruction(Option.some("LinuxTerminal"), "0.3.19", "0.3.20"))).toBe(true)
+    const linuxDowngrade = versionSwitchInstruction(Option.some("LinuxTerminal"), "0.3.19", "0.3.16")
+    expect(Option.isSome(linuxDowngrade) && linuxDowngrade.value.command).toBe("magnitude update install 0.3.16")
+    const dockerSwitch = versionSwitchInstruction(Option.some("Docker"), "0.3.19", "0.3.16")
+    expect(Option.isSome(dockerSwitch) && dockerSwitch.value.command).toBe("docker pull magnitudedev/magnitude:0.3.16")
   })
 })
