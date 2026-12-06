@@ -73,10 +73,13 @@ extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PA
             element::out_over_scratch<element::F32>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));              \
         const Segments segs = MAKE_SEGMENTS(logits_out);                                                      \
         const unsigned M = static_cast<unsigned>(SEISMIC_DIM_M);                                              \
+        constexpr int inblock_mode = projection::op::ordered_inblock_mode<                                    \
+            UnordPro, SEISMIC_TUNE_TPW, SEISMIC_TUNE_KSPLIT, (MAXM), SEISMIC_DIM_H>();                        \
         const bool enable_publish =                                                                           \
-            (MAXM) == 1u ||                                                                                   \
-            ((MAXM) <= 8u && projection::op::ordered_inblock_staged<UnordPro, SEISMIC_TUNE_TPW,               \
-                                                                    SEISMIC_TUNE_KSPLIT>(M, SEISMIC_DIM_H));  \
+            (MAXM) == 1u || inblock_mode > 0 ||                                                               \
+            (inblock_mode == 0 && projection::op::ordered_inblock_staged<UnordPro, SEISMIC_TUNE_TPW,          \
+                                                                         SEISMIC_TUNE_KSPLIT>(                \
+                                      M, SEISMIC_DIM_H));                                                     \
         const projection::u64 tiles_val = projection::op::ordered_gemv_segmented<                              \
             (MAXM) <= 8u, SEISMIC_DIM_H, SEISMIC_DIM_E + 1, SEISMIC_TUNE_TPW, SEISMIC_TUNE_KSPLIT, (MAXM)>(   \
             reinterpret_cast<projection::u8 *>(dynamic_shared), raw, unord_pro,                               \

@@ -17,11 +17,7 @@ extern "C" __global__ void stream_collapse(SEISMIC_KERNEL_PARAMS) {
         streams::collapse<STREAMS>(hidden, SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2, pre, SEISMIC_PRE_STRIDE_1,
                                    out, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_DIM_H, threadIdx.x, blockDim.x);
     } else {
-        float ones[STREAMS];
-#pragma unroll
-        for (unsigned stream = 0; stream < STREAMS; ++stream)
-            ones[stream] = 1.0f;
-        streams::collapse<STREAMS, true>(hidden, SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2, ones, out,
-                                         SEISMIC_RESULT_0_STRIDE_1, SEISMIC_DIM_H, threadIdx.x, blockDim.x);
+        streams::sum<STREAMS, true>(hidden, SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2, out,
+                                    SEISMIC_RESULT_0_STRIDE_1, SEISMIC_DIM_H, threadIdx.x, blockDim.x);
     }
 }

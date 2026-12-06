@@ -707,6 +707,9 @@ pub struct NativeLaunchDecl {
     /// `before LAUNCH`: in a declaration that projects, the projection
     /// launch this launch dispatches before.
     pub before: Option<Ident>,
+    /// `replaces LAUNCH`: in a declaration that projects, the projection
+    /// launch this launch replaces whenever its own `when` holds.
+    pub replaces: Option<Ident>,
     /// `resident (BARRIER)`: every threadgroup of the launch is co-resident,
     /// its grid the backend's (`RESIDENT`, at most `threadgroups`' first
     /// axis), and its threadgroups meet at grid barriers held in the `sync`

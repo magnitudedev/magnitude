@@ -289,13 +289,7 @@ pub(crate) fn expand(parsed: &mut [(usize, File)]) -> Vec<(usize, Diagnostic)> {
                 Some(project) => {
                     expand_native(native, project, *file, &projections, &signatures, &constants, None)
                 }
-                None => match native.launches.iter().find_map(|launch| launch.before.as_ref()) {
-                    Some(before) => Err(error(
-                        before.span,
-                        "`before` places a launch among a projection's; this declaration does not project",
-                    )),
-                    None => Ok(()),
-                },
+                None => refuse_placement(&native.launches, "this declaration does not project"),
             };
             if let Err(diagnostic) = result {
                 diagnostics.push((*file, diagnostic));
@@ -672,9 +666,7 @@ fn expand_native(
             return Err(error(project.span, "an `emits` line takes no parameter of its projection to restate"));
         }
         place_at_line(&mut native.scratch, project.scratch_before, emitted);
-        if let Some(before) = native.launches.iter().find_map(|launch| launch.before.as_ref()) {
-            return Err(error(before.span, "`before` places a launch among a projection's; an `emits` line has none"));
-        }
+        refuse_placement(&native.launches, "an `emits` line has none")?;
         return Ok(());
     }
 
@@ -1218,6 +1210,62 @@ fn published_rows(project: &NativeProjectDecl, signature: &Signature, m: &Expr, 
     }
 }
 
+/// Conjunction of two optional launch guards, folded with `true` elided.
+fn conjoin(lhs: Option<Expr>, rhs: Option<Expr>) -> Option<Expr> {
+    let combined = match (lhs, rhs) {
+        (Some(lhs), Some(rhs)) => fold(binary(BinaryOp::And, lhs, rhs)),
+        (Some(expr), None) | (None, Some(expr)) => fold(expr),
+        (None, None) => return None,
+    };
+    (!matches!(combined.kind, ExprKind::Bool(true))).then_some(combined)
+}
+
+/// Logical negation of a `when` guard without introducing `UnaryOp::Not`,
+/// which `native_condition` rejects in launch guards.
+fn negate_condition(expr: Expr) -> Result<Expr, Diagnostic> {
+    let span = expr.span;
+    let kind = match expr.kind {
+        ExprKind::Bool(value) => ExprKind::Bool(!value),
+        ExprKind::Unary { op: UnaryOp::Not, expr: inner } => return Ok(*inner),
+        ExprKind::Binary { op, lhs, rhs } => match op {
+            BinaryOp::And => ExprKind::Binary {
+                op: BinaryOp::Or,
+                lhs: Box::new(negate_condition(*lhs)?),
+                rhs: Box::new(negate_condition(*rhs)?),
+            },
+            BinaryOp::Or => ExprKind::Binary {
+                op: BinaryOp::And,
+                lhs: Box::new(negate_condition(*lhs)?),
+                rhs: Box::new(negate_condition(*rhs)?),
+            },
+            BinaryOp::Eq => ExprKind::Binary { op: BinaryOp::Ne, lhs, rhs },
+            BinaryOp::Ne => ExprKind::Binary { op: BinaryOp::Eq, lhs, rhs },
+            BinaryOp::Lt => ExprKind::Binary { op: BinaryOp::Ge, lhs, rhs },
+            BinaryOp::Le => ExprKind::Binary { op: BinaryOp::Gt, lhs, rhs },
+            BinaryOp::Gt => ExprKind::Binary { op: BinaryOp::Le, lhs, rhs },
+            BinaryOp::Ge => ExprKind::Binary { op: BinaryOp::Lt, lhs, rhs },
+            _ => return Err(error(span, "cannot negate `when` condition for `replaces`")),
+        },
+        ExprKind::Attr { .. } | ExprKind::Name(_) => {
+            return Ok(binary(BinaryOp::Eq, expr, Expr { kind: ExprKind::Int(0), span }));
+        }
+        _ => return Err(error(span, "cannot negate `when` condition for `replaces`")),
+    };
+    Ok(Expr { kind, span })
+}
+
+fn refuse_placement(launches: &[NativeLaunchDecl], context: &str) -> Result<(), Diagnostic> {
+    for launch in launches {
+        if let Some(before) = &launch.before {
+            return Err(error(before.span, format!("`before` places a launch among a projection's; {context}")));
+        }
+        if let Some(replaces) = &launch.replaces {
+            return Err(error(replaces.span, format!("`replaces` replaces a projection launch; {context}")));
+        }
+    }
+    Ok(())
+}
+
 /// An item of the expansion is one where its gate holds (a condition holds
 /// where the other's does).
 fn gated(gate: Option<&Gate>, when: Option<Expr>) -> Option<Expr> {
@@ -1672,9 +1720,9 @@ fn form_operands(
 /// The projection's launches the entry takes, in the projection's order,
 /// with the entry's own (`entry_launches`) placed `before` them or after
 /// them all; returns the parameters of the launches past the entry's rows.
-/// Invariant: every `before` names a launch the variant has, a launch's
-/// parameters are in the range its own `where` leaves ([`admit`]), and a
-/// grid is read only from a buffer the entry has (`entry_scratch`).
+/// Invariant: every `before` and `replaces` names a launch the variant has, a
+/// launch's parameters are in the range its own `where` leaves ([`admit`]),
+/// and a grid is read only from a buffer the entry has (`entry_scratch`).
 fn launches(
     entry_launches: &mut Vec<NativeLaunchDecl>,
     entry_scratch: &[NativeScratchDecl],
@@ -1708,8 +1756,9 @@ fn launches(
         if !instance.takes(&launch.variants) || (launch.launch.kernel.name == FORM && !forms_any) {
             continue;
         }
+        let target = launch.launch.kernel.name.as_str();
         for (ordinal, entry) in own.iter().enumerate() {
-            if entry.before.as_ref().is_some_and(|before| before.name == launch.launch.kernel.name) {
+            if entry.before.as_ref().is_some_and(|before| before.name == target) {
                 placed[ordinal] = true;
                 launches.push(NativeLaunchDecl {
                     before: None,
@@ -1734,6 +1783,24 @@ fn launches(
         }) {
             launch.grid = None;
         }
+        for (ordinal, entry) in own.iter().enumerate() {
+            if entry.replaces.as_ref().is_some_and(|replaces| replaces.name == target) {
+                placed[ordinal] = true;
+                let replaced_when = conjoin(launch.when.clone(), entry.when.clone());
+                if !beyond(&replaced_when, instance, rows) {
+                    let mut replacement = entry.clone();
+                    replacement.replaces = None;
+                    replacement.conditions.extend(instance.guard.iter().cloned());
+                    replacement.when = gated(gate, replaced_when);
+                    launches.push(replacement);
+                }
+                let negated = match &entry.when {
+                    None => Expr { kind: ExprKind::Bool(false), span: entry.span },
+                    Some(cond) => negate_condition(cond.clone())?,
+                };
+                launch.when = conjoin(launch.when.take(), Some(negated));
+            }
+        }
         if beyond(&launch.when, instance, rows) {
             dropped.extend(launch.params);
         } else {
@@ -1742,13 +1809,13 @@ fn launches(
         }
     }
     for (ordinal, entry) in own.into_iter().enumerate() {
-        match &entry.before {
-            Some(before) if !placed[ordinal] => {
+        match entry.before.as_ref().or(entry.replaces.as_ref()) {
+            Some(target) if !placed[ordinal] => {
                 return Err(error(
-                    before.span,
+                    target.span,
                     format!(
                         "projection `{}` has no `{variant}` launch `{}`",
-                        projection.name.name, before.name
+                        projection.name.name, target.name
                     ),
                 ));
             }
@@ -2767,6 +2834,7 @@ impl Instance<'_> {
                 span: self.span(declared.kernel.span),
             },
             before: None,
+            replaces: None,
             resident: declared.resident.as_ref().map(|barrier| self.ident(barrier)),
             when: self.optional(&declared.when, None)?.filter(|when| !matches!(when.kind, ExprKind::Bool(true))),
             params,
@@ -3418,12 +3486,31 @@ mod tests {
         };
         refused(&native("project lanes paired (gate_weight)", ""), "takes 2 weight(s)");
         refused(&native("project lanes paired (gate_weight, up_weight)", " before reduce"), "no `paired` launch `reduce`");
+        refused(&native("project lanes paired (gate_weight, up_weight)", " replaces reduce"), "no `paired` launch `reduce`");
         refused(&native("project lanes twice (gate_weight, up_weight)", ""), "not a projection variant");
         refused(&native("project lanes paired (gate_weight, x)", ""), "share `N` and `K`");
         refused(&native("project lanes paired (gate_weight, up_weight) groups K", ""), "a weight over `K` groups");
         refused(&native("scratch staged bytes (4)", " before gemv"), "does not project");
+        refused(&native("scratch staged bytes (4)", " replaces gemv"), "does not project");
         refused(&native("project lanes segmented (gate_weight, up_weight)", ""), "`SPLITS` has no `segmented` value");
         refused(&native("project lanes paired (gate_weight, up_weight) rows wide", ""), "not a kind of rows");
+    }
+
+    #[test]
+    fn replaces_splits_conditional_launch_and_drops_unconditional_launch() {
+        let functions = "fn run[M, K, N](x: &tensor[M, K] f32, weight: &tensor[N, K] W) -> tensor[M, N] f32:\n    let mut result = tensor[M, N] f32\n    parallel for row in 0..M:\n        parallel for col in 0..N:\n            result[row, col] = x[row, 0]\n    return result\n\n";
+        let proj = "projection simple for metal:\n    launch gemv when M < 4:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch gemm when M >= 4:\n        threadgroups (ceil_div(M, 4), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n\n";
+        let written = "native run for metal from \"run.metal\":\n    static (K, N)\n    launch run_fast when M < 4 and K % 16 == 0:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch run_gemv when M < 4 and K % 16 != 0:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch run_full when M >= 4:\n        threadgroups (ceil_div(M, 4), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n";
+        let projected = checked(
+            functions,
+            &format!(
+                "{proj}native run for metal from \"run.metal\":\n    static (K, N)\n    project simple single (weight)\n    launch run_fast replaces gemv when K % 16 == 0:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch run_full replaces gemm:\n        threadgroups (ceil_div(M, 4), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n"
+            ),
+            &["run"],
+        );
+        let mut written = checked(functions, written, &["run"]);
+        written[0].entry = projected[0].entry;
+        assert_eq!(projected, written);
     }
 
     /// The routed entries: an expert-stacked `choice` reading record ports, one

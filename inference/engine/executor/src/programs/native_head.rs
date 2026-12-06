@@ -1014,9 +1014,10 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     } else {
         topology.activation
     };
-    let form = InputForm {
-        parts: stream_count,
-        normalized: streams.is_none(),
+    let form = if streams.is_some() {
+        InputForm::PLAIN
+    } else {
+        InputForm::SINGLE
     };
     let epsilon = topology.epsilon.f32();
     let mut weights = Vec::new();

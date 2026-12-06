@@ -1251,6 +1251,12 @@ impl Parser {
         } else {
             None
         };
+        let replaces = if !projection && before.is_none() && self.at_word("replaces") {
+            self.bump();
+            Some(self.expect_name()?)
+        } else {
+            None
+        };
         let resident = if self.at_word("resident") {
             self.bump();
             self.expect_op(Op::LParen)?;
@@ -1350,6 +1356,7 @@ impl Parser {
         let launch = NativeLaunchDecl {
             kernel,
             before,
+            replaces,
             resident,
             when,
             params,
@@ -2460,15 +2467,16 @@ mod tests {
     #[test]
     fn projections_and_project_lines_round_trip() {
         let file = round_trip(
-            "projection lanes for metal:\n    let SPLITS = 1 for paired\n    let SPLITS = SPLIT for single\n    params (SPLIT in [1, 2] default 1 for single, form WIDE in [0, 1] default 0)\n    where (WIDE == 0 or each(W, form(W, INT8) == 1))\n    where K % 2 == 0 for paired\n    scratch partials bytes (SPLITS * M * N * 4) when M > 4 for single\n    each W:\n        scratch factors bytes (N * 4)\n        scratch scales bytes (N) when WIDE == 1 for paired\n    launch gemv for single when M < 2:\n        params (ROWS in [1, 2] default 1 for paired, ROWS in [2, 1] default 2 for single)\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n\nnative rows for metal from \"rows.metal\":\n    where O > 0\n    scratch staged bytes (O * 4)\n    project lanes paired (gate_weight, up_weight)\n    scratch after bytes (O)\n    launch rows_stage before gemv when O > 1:\n        threadgroups (O, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+            "projection lanes for metal:\n    let SPLITS = 1 for paired\n    let SPLITS = SPLIT for single\n    params (SPLIT in [1, 2] default 1 for single, form WIDE in [0, 1] default 0)\n    where (WIDE == 0 or each(W, form(W, INT8) == 1))\n    where K % 2 == 0 for paired\n    scratch partials bytes (SPLITS * M * N * 4) when M > 4 for single\n    each W:\n        scratch factors bytes (N * 4)\n        scratch scales bytes (N) when WIDE == 1 for paired\n    launch gemv for single when M < 2:\n        params (ROWS in [1, 2] default 1 for paired, ROWS in [2, 1] default 2 for single)\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n\nnative rows for metal from \"rows.metal\":\n    where O > 0\n    scratch staged bytes (O * 4)\n    project lanes paired (gate_weight, up_weight)\n    scratch after bytes (O)\n    launch rows_stage before gemv when O > 1:\n        threadgroups (O, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n\nnative fast for metal from \"fast.metal\":\n    project lanes single (weight)\n    launch fast_gemv replaces gemv when O > 1:\n        threadgroups (O, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
         );
-        let [Decl::Projection(projection), Decl::Native(native)] = file.decls.as_slice() else {
-            panic!("expected a projection and a native implementation")
+        let [Decl::Projection(projection), Decl::Native(native), Decl::Native(replaced)] = file.decls.as_slice() else {
+            panic!("expected a projection and two native implementations")
         };
         assert_eq!(projection.launches[0].param_variants.len(), 2);
         let project = native.project.as_ref().expect("the native projects");
         assert_eq!((project.scratch_before, project.weights.len()), (1, 2));
         assert_eq!(native.launches[0].before.as_ref().map(|before| before.name.as_str()), Some("gemv"));
+        assert_eq!(replaced.launches[0].replaces.as_ref().map(|replaces| replaces.name.as_str()), Some("gemv"));
         assert!(parse("native rows for metal from \"rows.metal\":\n    launch rows for single:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n").is_err());
     }
 

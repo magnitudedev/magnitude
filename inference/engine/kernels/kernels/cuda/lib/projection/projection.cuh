@@ -623,24 +623,29 @@ constexpr bool is_shared_row = Same<Pro, SharedRow>::value || Same<Pro, PackedSh
 // A one-row GEMV block's source: row 0 of the prologue `pro`, formed by the
 // whole block (`form_packed_row` under SM120 FP4 MMA over NVFP4 operands into
 // `PackedSharedRow`, else `form_row` into `SharedRow` with its two areas of
-// K / 16 sums) at the start of the block's dynamic shared memory, within the
-// K * SHARED_ROW_PAIR_BYTES / 2 bytes every one-row GEMV launch declares.
+// `slice_k / 16` sums) at the start of the block's dynamic shared memory,
+// within the `slice_k * SHARED_ROW_PAIR_BYTES / 2` bytes the launch declares.
 static_assert(SEISMIC_CONST_SHARED_ROW_PAIR_BYTES == 2 * 2 + 2 * 2 * sizeof(float) / 16,
               "a shared row's two columns: two A elements and their part of two sum areas");
 template <class Pro>
 __device__ __forceinline__ auto shared_row(const Pro &pro, u64 K,
-                                           const element::Out<element::F32> *published = nullptr) {
-    require_dynamic_shared(K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2);
+                                           const element::Out<element::F32> *published = nullptr,
+                                           u64 store_lo = 0ull, u64 store_hi = ~0ull) {
+    const u64 clipped_hi = store_hi < K ? store_hi : K;
+    const u64 slice_k = clipped_hi > store_lo ? clipped_hi - store_lo : 0ull;
+    require_dynamic_shared(slice_k * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2);
     extern __shared__ uint4 dynamic_shared[];
     u8 *row = reinterpret_cast<u8 *>(dynamic_shared);
     if constexpr (FP4_MMA && nvfp4_rows<Pro>::value) {
+        if (store_lo != 0ull || clipped_hi < K)
+            __trap();
         form_packed_row(pro, 0, K, row, published);
         __syncthreads();
         return PackedSharedRow{row, K};
     } else {
-        form_row(pro, 0, K, row, published);
+        form_row(pro, 0, K, row, published, 1, store_lo, store_hi);
         __syncthreads();
-        return SharedRow{row, reinterpret_cast<float *>(row + K * 2), K};
+        return SharedRow{row, reinterpret_cast<float *>(row + slice_k * 2), slice_k};
     }
 }
 // Copy a pre-staged `PackedRows` row from global memory into dynamic shared memory.

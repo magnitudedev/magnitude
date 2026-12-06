@@ -168,6 +168,9 @@ impl Printer {
         if let Some(before) = &launch.before {
             let _ = write!(self.out, " before {}", before.name);
         }
+        if let Some(replaces) = &launch.replaces {
+            let _ = write!(self.out, " replaces {}", replaces.name);
+        }
         if let Some(barrier) = &launch.resident {
             let _ = write!(self.out, " resident ({})", barrier.name);
         }

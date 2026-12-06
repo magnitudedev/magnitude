@@ -59,10 +59,13 @@ extern "C" __global__ void routed_route_shared_ordered_stage(SEISMIC_KERNEL_PARA
         const UnordPro unord_pro{raw};                                                                        \
         const Segments segs = MAKE_SEGMENTS(logits_out);                                                      \
         const unsigned M = static_cast<unsigned>(SEISMIC_DIM_M);                                              \
+        constexpr int inblock_mode = projection::op::ordered_inblock_mode<                                    \
+            UnordPro, SEISMIC_TUNE_TPW, SEISMIC_TUNE_KSPLIT, (MAXM), SEISMIC_DIM_H>();                        \
         const bool enable_publish =                                                                           \
-            (MAXM) == 1u ||                                                                                   \
-            ((MAXM) <= 8u && projection::op::ordered_inblock_staged<UnordPro, SEISMIC_TUNE_TPW,               \
-                                                                    SEISMIC_TUNE_KSPLIT>(M, SEISMIC_DIM_H));  \
+            (MAXM) == 1u || inblock_mode > 0 ||                                                               \
+            (inblock_mode == 0 && projection::op::ordered_inblock_staged<UnordPro, SEISMIC_TUNE_TPW,          \
+                                                                         SEISMIC_TUNE_KSPLIT>(                \
+                                      M, SEISMIC_DIM_H));                                                     \
         const projection::u64 tiles_val = projection::op::ordered_gemv_segmented<                              \
             (MAXM) <= 8u, SEISMIC_DIM_H, SEISMIC_DIM_E + 1, SEISMIC_TUNE_TPW, SEISMIC_TUNE_KSPLIT, (MAXM)>(   \
             shared_raw, raw, unord_pro, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), SEISMIC_RESULT_0_OUT,     \
@@ -75,13 +78,7 @@ extern "C" __global__ void routed_route_shared_ordered_stage(SEISMIC_KERNEL_PARA
         if (!arrive::last(arrivals, ordered_tiles, &last))                                                    \
             return;                                                                                           \
         const float *logits = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));    \
-        const route::Selection sel = ROUTE_SELECTION;                                                         \
-        const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;           \
-        for (unsigned row = warp; row < M; row += warps) {                                                    \
-            const float *row_logits = logits + static_cast<unsigned long long>(row) * (SEISMIC_DIM_E + 1);    \
-            route::select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, sel, row, lane,   \
-                              seismic_words_value);                                                           \
-        }                                                                                                     \
+        route::select_rows(ROUTE_SELECTION, logits, M, seismic_words_value);                                  \
     }
 
 ROUTED_ROUTE_SHARED_ORDERED_GEMV_LAUNCH(routed_route_shared_ordered_gemv1, 1u)

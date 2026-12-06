@@ -2466,7 +2466,7 @@ impl ModelInputs<'_> {
                 residual,
             )) => {
                 let source = crate::operators::sublayer_source(input).map_err(|error| error.to_string())?;
-                let [(_, parts), (_, norm)] = source.form(Self::streams(residual)?).dimensions(width);
+                let [(_, parts), (_, norm)] = source.form().dimensions(width);
                 Ok((parts, norm))
             }
             _ => Ok((1, width)),
@@ -2487,10 +2487,7 @@ impl ModelInputs<'_> {
                     .and_then(|head| head.blocks.get(index as usize))
                     .ok_or("head readout scope is absent")?;
                 match &block.residual {
-                    magnitude_family_contracts::ResidualForm::HyperConnections(form) => InputForm {
-                        parts: form.streams,
-                        normalized: false,
-                    },
+                    magnitude_family_contracts::ResidualForm::HyperConnections(_) => InputForm::PLAIN,
                     _ => InputForm::SINGLE,
                 }
             }

@@ -517,7 +517,7 @@ projection dense for cuda:
     let GEMV_ROWS = 16
     let ORDERED_ANY = min(1, sum(W, ORDERED))
     let ORDERED_ALL = sum(W, ORDERED) / WEIGHTS
-    let PART_SUB_CAP = 1 + PARTED * min(1, M - 1) * (min(1, (K / P) / 512) * (1 - min(1, (K / P) % 512)) + 2 * min(1, (K / P) / 1024) * (1 - min(1, (K / P) % 1024)))
+    let PART_SUB_CAP = 1 + PARTED * (min(1, (K / P) / 512) * (1 - min(1, (K / P) % 512)) + 2 * min(1, (K / P) / 1024) * (1 - min(1, (K / P) % 1024)))
     let PART_SUB_RAW = 1 + (PART_SUB_CAP - 1) * (1 - min(1, P * tiles(W, ceil_div(N, 16)) / device.units))
     let PART_SUB = max(1, min(PART_SUB_RAW, (K / P) / (256 * KSPLIT))) for segmented
     let PART_SUB = 1 for paired | single
@@ -528,7 +528,13 @@ projection dense for cuda:
     let PARTED_GEMV_WARPS = (1 - PARTED_WIDE_UNDERFILL) * 8 + PARTED_WIDE_UNDERFILL * (2 + 2 * min(1, KSPLIT / 4) + 4 * min(1, KSPLIT / 8)) for segmented
     let GEMV_WARPS = PARTED * PARTED_GEMV_WARPS + (1 - PARTED) * 8 for segmented
     let PARTED_INBLOCK_CAP = min(32768, max(device.shared_bytes_per_group, 8704) - 8704) for segmented
-    let PARTED_INBLOCK = PARTED * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (K / P) % 4)) * (1 - min(1, (M * (K / P) * 2) / (PARTED_INBLOCK_CAP + 1))) for segmented
+    let PARTED_SUB_K = (K / P) / PART_SUB for segmented
+    let PARTED_SUB_K = K for paired | single
+    let PARTED_PAD = (1 - min(1, PARTED_SUB_K % 8)) * (1 - min(1, (M * (PARTED_SUB_K + 8) * 2) / (PARTED_INBLOCK_CAP + 1))) for segmented
+    let PARTED_PAD = 0 for paired | single
+    let PARTED_INBLOCK_STRIDE = PARTED_SUB_K + 8 * PARTED_PAD for segmented
+    let PARTED_INBLOCK_STRIDE = PARTED_SUB_K for paired | single
+    let PARTED_INBLOCK = PARTED * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (K / P) % 8)) * (1 - min(1, (M * (K / P) * 2) / (PARTED_INBLOCK_CAP + 1))) for segmented
     let PARTED_INBLOCK = 0 for paired | single
     let GEMM_TILES = tiles(W, ceil_div(ceil_div(N, 16), 8))
     let ZSPLIT = 1 for paired
@@ -537,7 +543,8 @@ projection dense for cuda:
     let OPERANDS = min(1, sum(W, operands(W)))
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2
     let ORDERED_ROWS = tiles(W, ORDERED * N)
-    let ORDERED_RATIO = ceil_div(ORDERED_ROWS, max(1, (device.units * 4) / 5))
+    let ORDERED_BUCKET = ORDERED_ALL * max(1, (device.units * 4) / 5) + (1 - ORDERED_ALL) * max(1, device.units / 2)
+    let ORDERED_RATIO = ceil_div(ORDERED_ROWS, ORDERED_BUCKET)
     let OTILE = 1 + min(1, ORDERED_RATIO / 2) + 2 * min(1, (ORDERED_RATIO + 1) / 4) + 4 * min(1, (ORDERED_RATIO + 3) / 8) + 8 * min(1, (ORDERED_RATIO + 7) / 16) + 16 * min(1, (ORDERED_RATIO + 15) / 32)
     # The ordered GEMV block's dynamic shared memory: 256 bytes of row
     # inverses, then a compile-time power-of-two chunk width (<= 1024) of
@@ -683,12 +690,18 @@ projection dense for cuda:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch gemv when ORDERED_ANY == 0 and M <= 8 and PLANES == 0:
+    launch gemv when ORDERED_ANY == 0 and PLANES == 0 and ((PARTED == 0 and M <= 8) or (PARTED == 1 and M != 1 and M <= 8)):
         params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0)))
         reads (INT8, STAGING)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
-        shared_bytes ((1 - min(1, M - 1)) * (K / P) * SHARED_ROW_PAIR_BYTES / 2 + PARTED_INBLOCK * M * ((K / P) / PART_SUB) * 2)
+        shared_bytes ((1 - min(1, M - 1)) * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2 + PARTED_INBLOCK * M * PARTED_INBLOCK_STRIDE * 2)
+    launch gemv1 for segmented when ORDERED_ANY == 0 and PLANES == 0 and PARTED == 1 and M == 1:
+        reads (INT8, STAGING)
+        alike (gemv)
+        threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
+        threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
+        shared_bytes (PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2)
     launch gemv16 when ORDERED_ANY == 0 and M > 8 and M <= GEMV_ROWS and PLANES == 0:
         reads (INT8, STAGING)
         alike (gemv)

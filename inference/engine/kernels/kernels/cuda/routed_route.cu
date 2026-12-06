@@ -50,13 +50,7 @@ extern "C" __global__ void routed_route_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
     if (!arrive::last(arrivals, ordered_tiles, &last))
         return;
     const float *logits = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));
-    const route::Selection sel = ROUTE_SELECTION;
-    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
-    for (unsigned row = warp; row < static_cast<unsigned>(SEISMIC_DIM_M); row += warps) {
-        const float *row_logits = logits + static_cast<unsigned long long>(row) * (SEISMIC_DIM_E + 1);
-        route::select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, sel, row, lane,
-                          seismic_words_value);
-    }
+    route::select_rows(ROUTE_SELECTION, logits, static_cast<unsigned>(SEISMIC_DIM_M), seismic_words_value);
 }
 
 extern "C" __global__ void routed_route_ordered_gemm(SEISMIC_KERNEL_PARAMS) {

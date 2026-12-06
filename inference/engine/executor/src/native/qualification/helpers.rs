@@ -65,7 +65,7 @@ impl SublayerRows {
                         qualification_dynamic("target", label, "a mix site without streams")
                     })?;
                 Ok(Self {
-                    form: source.form(geometry.streams),
+                    form: source.form(),
                     streams: geometry.streams,
                     width: geometry.join_width(),
                 })

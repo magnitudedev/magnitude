@@ -69,7 +69,7 @@ __device__ __forceinline__ void select_row(Logit logit, const Selection &out, un
 }
 
 // The winning block's multi-row selection over [M, E + 1] logits in global scratch.
-static __device__ __noinline__ void select_rows(const Selection &out, const float *logits, unsigned M,
+static __device__ __forceinline__ void select_rows(const Selection &out, const float *logits, unsigned M,
                                                 const seismic_words_t &seismic_words_value) {
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
     for (unsigned row = warp; row < M; row += warps) {

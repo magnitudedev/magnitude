@@ -47,7 +47,7 @@ __global__ void readout_head_rows_stage(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_READOUT_HEAD_ROWS_GEMV
 template <unsigned INT8, unsigned STAGING, unsigned KSPLIT, unsigned RESIDENCY>
-__launch_bounds__(256, PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __global__ void readout_head_rows_gemv(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(PROJECTION_GEMV_THREADS(KSPLIT), PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __global__ void readout_head_rows_gemv(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_GEMV(1, KSPLIT, STAGING, PROJECTION_GEMV_GRID(KSPLIT, RESIDENCY), RESIDENCY);
 }
 #endif

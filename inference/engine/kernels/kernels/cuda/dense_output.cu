@@ -48,7 +48,7 @@ __global__ void dense_output_stage(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_DENSE_OUTPUT_GEMV
 template <unsigned INT8, unsigned STAGING, unsigned KSPLIT, unsigned RESIDENCY>
-__launch_bounds__(256, PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __global__ void dense_output_gemv(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(PROJECTION_GEMV_THREADS(KSPLIT), PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __global__ void dense_output_gemv(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_GEMV(1, KSPLIT, STAGING, PROJECTION_GEMV_GRID(KSPLIT, RESIDENCY), RESIDENCY);
 }
 #endif

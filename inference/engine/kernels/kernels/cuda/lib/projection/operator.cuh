@@ -670,12 +670,21 @@ struct PartPartial {
 
 // One segment's GEMV warp group over its weight's window of the part, from
 // the part's `shared_row` at one row, else from its staged rows `rows`.
-template <class Part> __device__ __forceinline__ bool parted_inblock(u32 M, u64 K_per_P) {
+template <class Part> __host__ __device__ constexpr u64 parted_inblock_cap() {
     const u64 room = (SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP > 8704ull)
                          ? (SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP - 8704ull)
                          : 0ull;
-    const u64 cap = room < 32768ull ? room : 32768ull;
-    return M > 1u && M <= 8u && (K_per_P & 3ull) == 0ull && (u64)M * K_per_P * 2ull <= cap;
+    return room < 32768ull ? room : 32768ull;
+}
+
+template <class Part> __host__ __device__ constexpr bool parted_inblock(u32 M, u64 K_per_P) {
+    return M > 1u && M <= 8u && (K_per_P & 7ull) == 0ull && (u64)M * K_per_P * 2ull <= parted_inblock_cap<Part>();
+}
+
+template <class Part> __host__ __device__ constexpr u64 parted_inblock_stride(u32 M, u64 sub_k) {
+    return ((sub_k & 7ull) == 0ull && (u64)M * (sub_k + 8ull) * 2ull <= parted_inblock_cap<Part>())
+               ? (sub_k + 8ull)
+               : sub_k;
 }
 
 template <int J, int I, class Segments, class WI> __host__ __device__ constexpr bool part_weight_handled() {
@@ -715,9 +724,9 @@ __device__ __forceinline__ void store_part_sum(const Segments &s, unsigned m, u6
     out_of<I>(s)(m, n, sum, 0.0f);
 }
 
-template <int I, class Shape, u64 GRID, int RESIDENCY, class Row, class Rows, class Segments, class Shared>
-__device__ __forceinline__ void gemv_parts_dispatch(Shared &shared, const Row &x, const Rows &xs, u32 M, u64 kblocks,
-                                                    u64 group, u64 window, int segment, float *partials, u64 part_row,
+template <int I, class Shape, u64 GRID, int RESIDENCY, class Src, class Segments, class Shared>
+__device__ __forceinline__ void gemv_parts_dispatch(Shared &shared, const Src &src, u32 M, u64 kblocks, u64 group,
+                                                    u64 window, int segment, float *partials, u64 part_row,
                                                     u64 part_base, const u64 *firsts, const Segments &s) {
     if constexpr (I < Segments::COUNT) {
         using WI = decltype(weight_of<first_weight<Segments, I>()>(*(const Segments *)nullptr));
@@ -728,18 +737,12 @@ __device__ __forceinline__ void gemv_parts_dispatch(Shared &shared, const Row &x
             auto weight = window_of(weight_of<first_weight<Segments, I>()>(s), window);
             if (gemv_part_select<I, I>(segment, s, window, firsts, rows, weight, seg_base)) {
                 const PartPartial partial{partials, part_row, part_base + seg_base};
-                if constexpr (Shape::NB == 1)
-                    if (M == 1) {
-                        gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, x, 1u, kblocks, group, rows, weight,
-                                                                   NoWeight{}, partial);
-                        return;
-                    }
-                gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, xs, M, kblocks, group, rows, weight, NoWeight{},
+                gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, src, M, kblocks, group, rows, weight, NoWeight{},
                                                            partial);
                 return;
             }
         }
-        gemv_parts_dispatch<I + 1, Shape, GRID, RESIDENCY>(shared, x, xs, M, kblocks, group, window, segment, partials,
+        gemv_parts_dispatch<I + 1, Shape, GRID, RESIDENCY>(shared, src, M, kblocks, group, window, segment, partials,
                                                            part_row, part_base, firsts, s);
     }
 }
@@ -753,42 +756,6 @@ __device__ __forceinline__ void store_part_sum_dispatch(const Segments &s, int s
             return;
         }
         store_part_sum_dispatch<I + 1>(s, segment, m, n, sum);
-    }
-}
-
-template <int GROUPS, class Segments>
-__device__ __noinline__ void gemv_parts_combine_block(const Segments &s, const float *partials, unsigned *arrivals,
-                                                      u64 blocks_per_part, u64 block_in_part, u32 M,
-                                                      unsigned total_parts, u64 outputs) {
-    __shared__ unsigned last;
-    if (!arrive::last(arrivals + block_in_part, total_parts, &last))
-        return;
-    u64 extents[Segments::COUNT], groups[Segments::COUNT], firsts[Segments::COUNT];
-    u64 total = 0;
-#pragma unroll
-    for (int i = 0; i < Segments::COUNT; ++i) {
-        extents[i] = s.rows[i];
-        groups[i] = (((extents[i] + 15ull) / 16ull + (u64)GROUPS - 1ull) / (u64)GROUPS) * (u64)GROUPS;
-        firsts[i] = total;
-        total += extents[i];
-    }
-    u64 g0 = block_in_part * (u64)GROUPS;
-    const int segment = locate_segment(g0, groups);
-    if (segment >= Segments::COUNT)
-        return;
-    const u64 n0 = g0 * 16ull;
-    if (n0 >= extents[segment])
-        return;
-    const u64 n_end = min(extents[segment], n0 + 16ull * (u64)GROUPS);
-    const u64 cols = n_end - n0;
-    const u64 seg_base = firsts[segment];
-    for (u64 item = threadIdx.x; item < (u64)M * cols; item += blockDim.x) {
-        const unsigned m = (unsigned)(item / cols);
-        const u64 n = n0 + (item % cols);
-        float sum = 0.0f;
-        for (unsigned p = 0; p < total_parts; ++p)
-            sum += __ldcg(partials + ((u64)m * total_parts + p) * outputs + seg_base + n);
-        store_part_sum_dispatch<0>(s, segment, m, n, sum);
     }
 }
 
@@ -806,7 +773,7 @@ __device__ __forceinline__ u64 gemv_parts_blocks_per_part(const Segments &s) {
 }
 
 template <int NB, int KSPLIT, int PARTS, u64 PART_K, class Part, u64 GRID = 0, int RESIDENCY = 1, int WARPS = 8,
-          class Row, class Rows, class Segments>
+          bool SINGLE_ROW = false, class Row, class Rows, class Segments>
 __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, float *partials, unsigned *arrivals, u32 M,
                                            const Segments &s) {
     using Shape = GemvShape<WARPS, 1, KSPLIT, NB>;
@@ -828,28 +795,51 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
     const unsigned stream = (unsigned)(part / subparts);
     const unsigned sub = (unsigned)(part % subparts);
     const bool first = (sub == 0u) && (block_in_part == 0u);
-    int segment = Segments::COUNT;
+    int blk_segment = Segments::COUNT;
+    u64 blk_group0 = 0;
     u64 rem = block_in_part;
-    u64 group = 0;
 #pragma unroll
     for (int i = 0; i < Segments::COUNT; ++i) {
         const u64 seg_blocks = (groups[i] + Shape::GROUPS - 1) / Shape::GROUPS;
-        if (segment == Segments::COUNT && rem < seg_blocks) {
-            segment = i;
-            group = rem * Shape::GROUPS + Shape::group();
-        } else if (segment == Segments::COUNT) {
+        if (blk_segment == Segments::COUNT && rem < seg_blocks) {
+            blk_segment = i;
+            blk_group0 = rem * Shape::GROUPS;
+        } else if (blk_segment == Segments::COUNT) {
             rem -= seg_blocks;
         }
     }
-    if (segment < Segments::COUNT && group >= groups[segment])
-        segment = Segments::COUNT;
-    const auto x = row(stream, first);
-    const auto xs = rows(stream, sub, subparts, first);
+    const u64 group = blk_group0 + Shape::group();
     const u64 window = (u64)part * (kblocks / 4);
-    gemv_parts_dispatch<0, Shape, GRID, RESIDENCY>(shared, x, xs, M, kblocks, group, window, segment, partials,
-                                                   (u64)total_parts * outputs, (u64)part * outputs, firsts, s);
-    gemv_parts_combine_block<Shape::GROUPS>(s, partials, arrivals, blocks_per_part, block_in_part, M, total_parts,
-                                            outputs);
+    const u32 eff_m = SINGLE_ROW ? 1u : M;
+    if constexpr (SINGLE_ROW) {
+        const auto x = row(stream, sub, subparts, first);
+        gemv_parts_dispatch<0, Shape, GRID, RESIDENCY>(shared, x, 1u, kblocks, group, window, blk_segment, partials,
+                                                       (u64)total_parts * outputs, (u64)part * outputs, firsts, s);
+    } else {
+        const auto xs = rows(stream, sub, subparts, first);
+        gemv_parts_dispatch<0, Shape, GRID, RESIDENCY>(shared, xs, M, kblocks, group, window, blk_segment, partials,
+                                                       (u64)total_parts * outputs, (u64)part * outputs, firsts, s);
+    }
+    __shared__ unsigned last;
+    if (!arrive::last(arrivals + block_in_part, total_parts, &last))
+        return;
+    if (blk_segment >= Segments::COUNT)
+        return;
+    const u64 extent = s.rows[blk_segment];
+    const u64 n0 = blk_group0 * 16ull;
+    if (n0 >= extent)
+        return;
+    const u64 n_end = min(extent, n0 + 16ull * (u64)Shape::GROUPS);
+    const u64 cols = n_end - n0;
+    const u64 seg_base = firsts[blk_segment];
+    for (u64 item = threadIdx.x; item < (u64)eff_m * cols; item += blockDim.x) {
+        const unsigned m = SINGLE_ROW ? 0u : (unsigned)(item / cols);
+        const u64 n = n0 + (item % cols);
+        float sum = 0.0f;
+        for (unsigned p = 0; p < total_parts; ++p)
+            sum += __ldcg(partials + ((u64)m * total_parts + p) * outputs + seg_base + n);
+        store_part_sum_dispatch<0>(s, blk_segment, m, n, sum);
+    }
 }
 #endif
 

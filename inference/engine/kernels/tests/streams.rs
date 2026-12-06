@@ -360,7 +360,7 @@ impl Case {
     }
 
     /// The portable bodies in the interpreter: (low, inject, inverse) of
-    /// `stream_mix_down`, then the partials of `stream_mix_up` over them.
+    /// `stream_mix_down`, then the collapsed output of `stream_mix_up` over them.
     fn portable(&self, module: &CheckedModule) -> [Vec<f64>; 4] {
         let (s, h, r, rows, width) = (self.s, self.h, self.r, self.rows, self.width());
         let down = interpret(
@@ -395,18 +395,19 @@ impl Case {
             ],
         );
         let [low, inject, inverse] = <[Vec<f64>; 3]>::try_from(down).unwrap();
-        let [partials] = <[Vec<f64>; 1]>::try_from(up).unwrap();
-        [low, inject, inverse, partials]
+        let [collapsed] = <[Vec<f64>; 1]>::try_from(up).unwrap();
+        [low, inject, inverse, collapsed]
     }
 
     /// The bodies' recipe on the host, sums in F64: the reference at
     /// geometries the interpreter is too slow for. Its roundings to bf16 are
-    /// the bodies' (the normalized streams, the low rows).
+    /// the bodies' (the normalized streams, the low rows). `collapsed` sums
+    /// the gated streams in ascending stream index order, matching `stream_mix_up`.
     fn host(&self) -> [Vec<f64>; 4] {
         let (s, h, r, rows, width) = (self.s, self.h, self.r, self.rows, self.width());
         let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
         let round = |v: f64| f64::from(registry::bf16_round(v as f32));
-        let (mut low, mut inject, mut inverse, mut partials) =
+        let (mut low, mut inject, mut inverse, mut collapsed) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for row in 0..rows {
             let x = &self.hidden[row * width..(row + 1) * width];
@@ -429,16 +430,21 @@ impl Case {
             for output in 0..self.c * s {
                 inject.push(2.0 * sigmoid(project(&self.inject, output) / s as f64));
             }
-            for at in 0..width {
-                let gate: f64 = (0..r)
-                    .map(|k| row_low[k] * f64::from(self.up[at * r + k]))
-                    .sum();
-                let normalized = f64::from(x[at]) * scales[at / h] * f64::from(self.norm[at]);
-                partials.push(sigmoid(gate) * normalized / s as f64);
+            for column in 0..h {
+                let mut acc = 0.0f64;
+                for stream in 0..s {
+                    let at = stream * h + column;
+                    let gate: f64 = (0..r)
+                        .map(|k| row_low[k] * f64::from(self.up[at * r + k]))
+                        .sum();
+                    let normalized = f64::from(x[at]) * scales[stream] * f64::from(self.norm[at]);
+                    acc += sigmoid(gate) * normalized / s as f64;
+                }
+                collapsed.push(acc);
             }
             low.extend(row_low);
         }
-        [low, inject, inverse, partials]
+        [low, inject, inverse, collapsed]
     }
 
     /// The statics of the case's entries.
@@ -527,7 +533,7 @@ fn assert_stages(
     let tolerances = [
         ("low", 1e-4, 1e-2),
         ("inverse", 0.0, 1e-5),
-        ("partials", 1e-6, 1e-4),
+        ("collapsed", 1e-6, 1e-4),
     ];
     for ((name, absolute, relative), stage) in tolerances.into_iter().zip([0, 2, 3]) {
         assert_close(
@@ -1847,10 +1853,10 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
     assert_eq!(q2g64_spec.param("PACK"), Some(1), "routed_experts q2g64 retains PACK=1");
 }
 
-/// Verifies CUDA `stream_mix_up` coalesced `float4` epilogue and scalar tail
-/// share canonical `gate * (x * inverse * norm) / streams` evaluation order
+/// Verifies CUDA `stream_mix_up` collapsed `float4` epilogue and scalar tail
+/// share canonical `Σ_s (gate * (x * inverse * norm) / streams)` evaluation order
 /// without intermediate overflow (`x = 2^60, inverse = 2^-60, norm = 2^70`,
-/// `gate = 0.5, streams = 4` -> exact finite `2^67`, never `+Inf`).
+/// `gate = 0.5, streams = 4` -> exact finite `4 * 2^67 = 2^69`, never `+Inf`).
 #[test]
 fn cuda_stream_mix_up_coalesced_preserves_canonical_overflow_free_order() {
     let Some(device) = devices()
@@ -1890,13 +1896,13 @@ fn cuda_stream_mix_up_coalesced_preserves_canonical_overflow_free_order() {
     )
     .unwrap();
     let out = read(&gated.value, DType::F32);
-    let expected = 2.0f32.powi(67);
-    assert_eq!(out.len(), rows * width);
+    let expected = 2.0f32.powi(69);
+    assert_eq!(out.len(), rows * h);
     for (idx, &v) in out.iter().enumerate() {
         assert!(
             v.is_finite() && v.to_bits() == expected.to_bits(),
             "mismatch at elem {idx} (col {}): got {v} (0x{:08x}), expected {expected} (0x{:08x})",
-            idx % width,
+            idx % h,
             v.to_bits(),
             expected.to_bits()
         );
@@ -2016,5 +2022,135 @@ fn cuda_stream_mix_down_gemv_parts_odd_segments_and_subparts() {
             Some(&bounds),
         );
         assert_close(&format!("{label} inverse"), &inverse, &expected[2], 0.0, 1e-5);
+    }
+}
+
+/// Verifies Qwen4 NVFP4 `stream_mix_up` (`H = 2048, S = 4, LR = 256`,
+/// `UW = q8g32s`, `NW = bf16`, `A = bf16`) across `collapsed` (`M <= 8`),
+/// `collapsed16` (`9 <= M <= 16`), and fallback (`M > 16`) matches the host
+/// ascending stream collapse at both default and `OPERAND = 0` specializations.
+#[test]
+fn cuda_stream_mix_up_collapsed_qwen4_parity() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == seismic::BackendName::Cuda)
+    else {
+        return;
+    };
+    let (h, s, r) = (2048usize, 4usize, 256usize);
+    let width = s * h;
+    let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64)];
+    let source = seismic::Element::named("gguf_q8_0").unwrap();
+    let resident =
+        seismic::Element::stored("q8g32s", device.backend().resident_layout()).unwrap();
+    let weight_shape = [width as u64, r as u64];
+    let raw_len = source.canonical_byte_len(&weight_shape).unwrap() as usize;
+    let mut raw = vec![0u8; raw_len];
+    for (block, chunk) in raw.chunks_exact_mut(34).enumerate() {
+        let scale = (0x2c00u16 + ((block & 7) as u16) * 0x0100u16).to_le_bytes();
+        chunk[0] = scale[0];
+        chunk[1] = scale[1];
+        for (i, byte) in chunk[2..].iter_mut().enumerate() {
+            let mix = ((block as u32).wrapping_mul(131) ^ (i as u32).wrapping_mul(37)) & 0x1f;
+            *byte = (mix as i32 - 16) as i8 as u8;
+        }
+    }
+    let packed = resident.repack_host(source, &weight_shape, &raw).unwrap();
+    let decoded = resident
+        .decode_host(&weight_shape, &packed)
+        .unwrap()
+        .into_iter()
+        .map(|v| v as f32)
+        .collect::<Vec<_>>();
+    let charges = seismic::Charges::tally(&device);
+    let up_tensor = seismic::Tensor::from_host(&charges, resident, &weight_shape, &packed).unwrap();
+    let norm = bf16(&pattern(width, 3, 0.5).iter().map(|v| 1.0 + v).collect::<Vec<_>>());
+    let norm_tensor = tensor(&device, DType::BF16, &[s, h], &norm);
+    let elements = || stream_mix_up::Elements {
+        UW: resident,
+        NW: seismic::Element::bf16(),
+        A: seismic::Element::bf16(),
+    };
+    let default_kernel =
+        at_defaults(&device, stream_mix_up::native_entry_with(elements()), &statics).unwrap();
+    let exact_entry = stream_mix_up::native_entry_with(elements());
+    let exact_spec = declared::declared(
+        &device,
+        &exact_entry,
+        |name| {
+            statics
+                .iter()
+                .find(|(given, _)| *given == name)
+                .unwrap_or_else(|| panic!("static {name} is given"))
+                .1
+        },
+        &[("INT8", 0), ("OPERAND", 0)],
+    )
+    .unwrap();
+    let exact_kernel = exact_entry.prepare(&device, &exact_spec).unwrap();
+    let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
+    for rows in [1usize, 4, 8, 9, 16, 17] {
+        let low = bf16(&pattern(rows * r, 5 + rows as u32, 0.25));
+        let hidden = pattern(rows * width, 11 + rows as u32, 4.0);
+        let inverse = (0..rows * s)
+            .map(|i| 0.5 + 0.1 * (i % s) as f32)
+            .collect::<Vec<_>>();
+        let mut expected = Vec::with_capacity(rows * h);
+        for row in 0..rows {
+            let row_low = &low[row * r..(row + 1) * r];
+            let x = &hidden[row * width..(row + 1) * width];
+            let scales = &inverse[row * s..(row + 1) * s];
+            for column in 0..h {
+                let mut acc = 0.0f64;
+                for stream in 0..s {
+                    let at = stream * h + column;
+                    let gate: f64 = (0..r)
+                        .map(|k| f64::from(row_low[k]) * f64::from(decoded[at * r + k]))
+                        .sum();
+                    let normalized =
+                        f64::from(x[at]) * f64::from(scales[stream]) * f64::from(norm[at]);
+                    acc += sigmoid(gate) * normalized / s as f64;
+                }
+                expected.push(acc);
+            }
+        }
+        let low_tensor = tensor(&device, DType::BF16, &[rows, r], &low);
+        let hidden_tensor = tensor(&device, DType::F32, &[rows, s, h], &hidden);
+        let inv_tensor = tensor(&device, DType::F32, &[rows, s], &inverse);
+        for (variant, int8_gemm, kernel) in [
+            ("default", rows > 16, &default_kernel),
+            ("INT8=0,OPERAND=0", false, &exact_kernel),
+        ] {
+            let out = read(
+                &kernel
+                    .call(
+                        &charges,
+                        stream_mix_up::Args {
+                            low: &low_tensor,
+                            up_weight: &up_tensor,
+                            hidden: &hidden_tensor,
+                            inverse: &inv_tensor,
+                            norm: &norm_tensor,
+                        },
+                    )
+                    .unwrap()
+                    .value,
+                DType::F32,
+            );
+            let label = format!("CUDA Qwen4 stream_mix_up {variant} M {rows}");
+            if int8_gemm {
+                // `gemm_small` enables INT8=1 by default past GEMV_ROWS (16).
+                let error: f64 = out
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, e)| (f64::from(*a) - *e).powi(2))
+                    .sum();
+                let scale: f64 = expected.iter().map(|e| e.powi(2)).sum();
+                let rel = (error / scale).sqrt();
+                assert!(rel <= 0.02, "{label}: INT8 relative L2 defect {rel} exceeded 0.02");
+            } else {
+                assert_close(&label, &out, &expected, 1e-6, 1e-4);
+            }
+        }
     }
 }

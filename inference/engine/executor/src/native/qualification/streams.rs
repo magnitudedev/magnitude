@@ -501,7 +501,7 @@ fn qualify_stream_binding(
             continue;
         }
         let up = semantic_zeros(charges, site.up.up, &[s * h, r], entry, &label)?;
-        let partials = kernels
+        let collapsed = kernels
             .up
             .first()
             .call(charges, stream_mix_up::Args {
@@ -514,8 +514,8 @@ fn qualify_stream_binding(
             .map_err(|error| qualification_dynamic("stream_mix_up", &label, error))?
             .value;
         require_f32_near(
-            &partials,
-            &vec![0.5 * inverse / s as f32; (s * h) as usize],
+            &collapsed,
+            &vec![0.5 * inverse; h as usize],
             "stream_mix_up",
             &label,
         )?;

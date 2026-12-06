@@ -31,7 +31,15 @@ impl<'a> QualificationView<'a> {
                 &label,
             )?;
             let streams = binding.streams.map_or(1, |s| s.geometry.streams);
-            let form = SublayerRows { form: crate::operators::InputForm { parts: streams, normalized: binding.streams.is_none() }, streams, width: binding.streams.map_or(0, |s| s.geometry.streams) };
+            let form = SublayerRows {
+                form: if binding.streams.is_some() {
+                    crate::operators::InputForm::PLAIN
+                } else {
+                    crate::operators::InputForm::SINGLE
+                },
+                streams,
+                width: binding.streams.map_or(0, |s| s.geometry.streams),
+            };
             let pattern = (0..hidden * streams)
                 .map(|column| [1.0_f32, -2.0, 3.0, -4.0][column as usize % 4])
                 .collect::<Vec<_>>();
@@ -203,6 +211,7 @@ impl<'a> QualificationView<'a> {
                 }
             };
             require_finite_nonzero_f32(&advanced, "head_feed_forward", &label)?;
+            let readout_input = form.input(charges, 1, hidden, "head", &label)?;
             qualify_head_readout(
                 charges,
                 binding.output_norm,
@@ -212,7 +221,7 @@ impl<'a> QualificationView<'a> {
                 &block.logits,
                 block.shortlist.as_ref(),
                 form.form,
-                &advanced,
+                &readout_input,
                 &out_rows,
                 (vocabulary, hidden),
                 &label,

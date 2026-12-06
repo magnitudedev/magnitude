@@ -61,6 +61,49 @@ template <class E, class Rows> struct Plain {
         return make_uint4(w[0], w[1], w[2], w[3]);
     }
     __device__ __forceinline__ const u8 *packed_row(u32 m) const { return x + (rows(m) * stride) * 2; }
+    __device__ __forceinline__ void ordered_inverses(u32, float *, u32 = 0u, float * = nullptr, u32 = 512u) const {}
+    __device__ __forceinline__ float ordered_at(u32 m, u64 c, float) const { return value(nullptr, m, c); }
+    __device__ __forceinline__ void ordered_at4(u32 m, u64 c, float, float (&out)[4]) const {
+        value4(nullptr, m, c, out);
+    }
+    __device__ __forceinline__ bool can_vec8(u32 m) const {
+        const u8 *row = x + rows(m) * stride * E::bytes;
+        constexpr u64 align = (8 * E::bytes < 16) ? (8 * E::bytes) : 16;
+        return (reinterpret_cast<u64>(row) & (align - 1ull)) == 0ull;
+    }
+    __device__ __forceinline__ void ordered_at8(u32 m, u64 c, float, float (&out)[8]) const {
+        element::span<E, 8, false>(x, rows(m) * stride + c, out);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            out[j] = Act::round(out[j]);
+    }
+};
+
+// Multi-row activation slice (`x`, `stride` Act elements per row, 16-byte aligned
+// with `stride % 8 == 0`) staged in shared memory for zero-conflict GEMV loads.
+struct SharedRows {
+    const u8 *x;
+    u64 stride;
+    static constexpr bool STAGED = false;
+    static constexpr int FACTORS = 0;
+    static constexpr bool VEC4 = true;
+    __device__ __forceinline__ void prepare_row(float *, u32, float *) const {}
+    __device__ __forceinline__ float value(const float *, u32 m, u64 k) const {
+        return element::at<Act>(x, (u64)m * stride + k);
+    }
+    __device__ __forceinline__ bool can_vec4(u32) const { return true; }
+    __device__ __forceinline__ void value4(const float *, u32 m, u64 k, float (&out)[4]) const {
+        element::span<Act, 4, true>(x, (u64)m * stride + k, out);
+    }
+    __device__ __forceinline__ u32 pair(const float *, u32 m, u64 k) const {
+        return *reinterpret_cast<const u32 *>(x + ((u64)m * stride + k) * 2);
+    }
+    __device__ __forceinline__ uint2 quad(const float *, u32 m, u64 k) const {
+        return *reinterpret_cast<const uint2 *>(x + ((u64)m * stride + k) * 2);
+    }
+    __device__ __forceinline__ uint4 octet(const float *, u32 m, u64 k) const {
+        return *reinterpret_cast<const uint4 *>(x + ((u64)m * stride + k) * 2);
+    }
 };
 
 // Packed NVFP4 operand rows at 16-bit row pitch (`GemvSource`).
@@ -822,8 +865,8 @@ constexpr bool FP4_MMA = PROJECTION_FP4_MMA;
 // K / 2 + K / 16 + 4 bytes fit the 2 K of a staged 16-bit row, at whose
 // pitch packed rows are staged.
 struct PackedRows {
-    __device__ static __forceinline__ u64 scales(u64 K) { return K / 2; }
-    __device__ static __forceinline__ u64 global(u64 K) { return K / 2 + K / 16; }
+    __host__ __device__ static constexpr u64 scales(u64 K) { return K / 2; }
+    __host__ __device__ static constexpr u64 global(u64 K) { return K / 2 + K / 16; }
     __device__ static __forceinline__ float global(const u8 *row, u64 K) {
         return *reinterpret_cast<const float *>(row + global(K));
     }
@@ -905,17 +948,23 @@ template <int RECIPE, class Pro> using Operands = typename OperandsOf<RECIPE, Pr
 // per-stream inverses) are also published to published[f * step].
 template <class Storage = Act, class Pro>
 __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
-                                         const element::Out<element::F32> *published = nullptr, u64 step = 1) {
+                                         const element::Out<element::F32> *published = nullptr, u64 step = 1,
+                                         u64 store_lo = 0ull, u64 store_hi = ~0ull, u64 stage_stride = 0ull) {
     static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
     constexpr int RECIPE = operand_recipe_of<Pro>::value;
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
     __shared__ float scratch[32];
+    const u64 clipped_hi = store_hi < K ? store_hi : K;
+    const bool sliced = (store_lo != 0ull || clipped_hi < K);
+    const u64 default_stride = sliced ? (clipped_hi > store_lo ? clipped_hi - store_lo : 0ull) : K;
+    const u64 out_stride = stage_stride != 0ull ? stage_stride : default_stride;
     const element::Out<Storage> dst =
-        element::out_over_scratch<Storage>(advance_row_bytes(out, (u64)m * K * (u64)Storage::bytes));
+        element::out_over_scratch<Storage>(advance_row_bytes(out, (u64)m * out_stride * (u64)Storage::bytes));
     if constexpr (has_single_pass_rms<Pro>::value && RECIPE == 0) {
         constexpr unsigned REG_VECS = 4u;
         const u64 step4 = (u64)blockDim.x * 4ull;
-        if ((K & 3ull) == 0ull && K == pro.width && K <= (u64)REG_VECS * step4 && pro.can_vec4(m)) {
+        if ((K & 3ull) == 0ull && K == pro.width && K <= (u64)REG_VECS * step4 && pro.can_vec4(m) &&
+            (!sliced || ((store_lo & 3ull) == 0ull && (clipped_hi & 3ull) == 0ull))) {
             float4 cached[REG_VECS];
             float total = 0.0f;
             const float *row_ptr = pro.x + pro.rows(m) * pro.stride;
@@ -941,10 +990,10 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
 #pragma unroll
             for (unsigned i = 0; i < REG_VECS; ++i) {
                 const u64 k = (u64)threadIdx.x * 4ull + (u64)i * step4;
-                if (k < K) {
+                if (k >= store_lo && k < clipped_hi) {
                     float vals[4];
                     pro.value4_from_cached(inv, cached[i], k, vals);
-                    dst.template put_span<4>(k, vals);
+                    dst.template put_span<4>(k - store_lo, vals);
                 }
             }
             return;
@@ -1036,19 +1085,25 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
             for (int j = 0; j < 32; ++j)
                 dst.put(base + j, packets::mxfp8::quantize(pro.value(factors, m, base + j), s));
         }
-    } else if (pro_can_vec4(pro, m)) {
-        const u64 k4 = K & ~3ull;
-        const u64 step4 = (u64)blockDim.x * 4ull;
-        for (u64 k = (u64)threadIdx.x * 4ull; k < k4; k += step4) {
-            float vals[4];
-            pro_value4(pro, factors, m, k, vals);
-            dst.template put_span<4>(k, vals);
+    } else if (pro_can_vec4(pro, m) &&
+               ((!sliced && stage_stride == 0ull) ||
+                ((store_lo & 3ull) == 0ull && ((u64)m * out_stride & 3ull) == 0ull))) {
+        const u64 lo = store_lo;
+        const u64 hi = clipped_hi;
+        if (lo < hi) {
+            const u64 k4 = hi & ~3ull;
+            const u64 step4 = (u64)blockDim.x * 4ull;
+            for (u64 k = lo + (u64)threadIdx.x * 4ull; k < k4; k += step4) {
+                float vals[4];
+                pro_value4(pro, factors, m, k, vals);
+                dst.template put_span<4>(k - lo, vals);
+            }
+            for (u64 k = k4 + threadIdx.x; k < hi; k += blockDim.x)
+                dst.put(k - lo, pro.value(factors, m, k));
         }
-        for (u64 k = k4 + threadIdx.x; k < K; k += blockDim.x)
-            dst.put(k, pro.value(factors, m, k));
     } else {
-        for (u64 k = threadIdx.x; k < K; k += blockDim.x)
-            dst.put(k, pro.value(factors, m, k));
+        for (u64 k = store_lo + threadIdx.x; k < clipped_hi; k += blockDim.x)
+            dst.put(k - store_lo, pro.value(factors, m, k));
     }
 }
 
@@ -1770,8 +1825,49 @@ template <class NORM, class Rows> struct OrderedRms {
                              (c + 7ull < width) ? row_ptr[c + 7ull] : 0.0f);
         }
     }
+    template <u32 ROW_CHUNK>
+    __device__ __forceinline__ void ordered_inverses_chunked(u32 m_rows, float *inverses, u32 first_row,
+                                                             float *scratch) const {
+        constexpr u32 PITCH = ROW_CHUNK + 8u;
+        const u32 tid = threadIdx.x, threads = blockDim.x;
+        const u32 group_id = tid / 8u, u = tid & 7u;
+        const bool aligned4 = Same<Rows, AllRows>::value &&
+                              (reinterpret_cast<u64>(x) & 15ull) == 0ull && (stride & 3ull) == 0ull;
+        float sum = 0.0f;
+        float4 *dst4 = reinterpret_cast<float4 *>(scratch);
+        for (u64 k0 = 0; k0 < width; k0 += ROW_CHUNK) {
+            const u32 chunk = (u32)min((u64)ROW_CHUNK, width - k0);
+            if (aligned4 && (chunk & 3u) == 0u) {
+                const u32 chunk4 = chunk >> 2u;
+                const u32 total4 = m_rows * chunk4;
+                for (u32 idx = tid; idx < total4; idx += threads) {
+                    const u32 r = idx / chunk4;
+                    const u32 c4 = idx % chunk4;
+                    dst4[r * (PITCH >> 2u) + c4] =
+                        *reinterpret_cast<const float4 *>(x + (rows(first_row + r) * stride + k0) + (c4 << 2u));
+                }
+            } else {
+                const u32 total = m_rows * chunk;
+                for (u32 idx = tid; idx < total; idx += threads) {
+                    const u32 r = idx / chunk;
+                    const u32 c = idx % chunk;
+                    scratch[r * PITCH + c] = x[rows(first_row + r) * stride + k0 + c];
+                }
+            }
+            __syncthreads();
+            if (group_id < m_rows)
+                sum = ordered_accumulate_sram8(scratch + group_id * PITCH, chunk, u, sum);
+            __syncthreads();
+        }
+        if (group_id < m_rows) {
+            const float total_sq = ordered_combine8(sum);
+            if (u == 0u)
+                inverses[group_id] = __fdiv_rn(1.0f, sqrtf(__fdiv_rn(total_sq, (float)width) + eps));
+        }
+        __syncthreads();
+    }
     __device__ __forceinline__ void ordered_inverses(u32 m_rows, float *inverses, u32 first_row = 0u,
-                                                     float *scratch = nullptr) const {
+                                                     float *scratch = nullptr, u32 scratch_floats = 512u) const {
         const u32 tid = threadIdx.x, threads = blockDim.x;
         const u32 group_id = tid / 8u, u = tid & 7u, groups = threads / 8u;
         if (scratch != nullptr && col_stride == 1ull && m_rows == 1u) {
@@ -1806,6 +1902,21 @@ template <class NORM, class Rows> struct OrderedRms {
             }
             __syncthreads();
             return;
+        }
+        if (scratch != nullptr && col_stride == 1ull && m_rows > 1u && m_rows <= groups &&
+            (reinterpret_cast<u64>(scratch) & 15ull) == 0ull) {
+            if (scratch_floats >= m_rows * 1032u) {
+                ordered_inverses_chunked<1024u>(m_rows, inverses, first_row, scratch);
+                return;
+            }
+            if (scratch_floats >= m_rows * 520u) {
+                ordered_inverses_chunked<512u>(m_rows, inverses, first_row, scratch);
+                return;
+            }
+            if (scratch_floats >= m_rows * 264u) {
+                ordered_inverses_chunked<256u>(m_rows, inverses, first_row, scratch);
+                return;
+            }
         }
         for (u32 base = 0u; base < m_rows; base += groups) {
             const u32 r = base + group_id;
@@ -1901,6 +2012,72 @@ template <class NORM, class Rows> struct OrderedRms {
     }
 };
 
+// OrderedRms paired with precomputed reference-order row inverses (`invs[m]`),
+// avoiding per-row `ordered_inverses(1u, ...)` calls and static SRAM buffers
+// when staging M rows into in-block SMEM.
+template <class NORM, class Rows> struct PrescaledOrderedRms {
+    const float *x;
+    u64 stride;
+    const u8 *norm;
+    const float *invs;
+    u64 width;
+    Rows rows;
+    u64 col_stride = 1;
+    u64 norm_stride = 1;
+    static constexpr bool STAGED = true;
+    static constexpr int FACTORS = 0;
+    static constexpr bool VEC4 = true;
+    __device__ __forceinline__ void prepare_row(float *, u32, float *) const {}
+    __device__ __forceinline__ float value(const float *, u32 m, u64 k) const {
+        return Act::round(x[rows(m) * stride + k * col_stride] * invs[m] *
+                          element::at<NORM>(norm, k * norm_stride));
+    }
+    __device__ __forceinline__ bool can_vec4(u32 m) const {
+        const float *row = x + rows(m) * stride;
+        return col_stride == 1ull && norm_stride == 1ull &&
+               (reinterpret_cast<u64>(row) & 15ull) == 0ull &&
+               (reinterpret_cast<u64>(norm) & (4 * NORM::bytes - 1)) == 0ull;
+    }
+    __device__ __forceinline__ void value4(const float *, u32 m, u64 k, float (&out)[4]) const {
+        const float4 v = *reinterpret_cast<const float4 *>(x + rows(m) * stride + k);
+        float w[4];
+        element::span<NORM, 4, true>(norm, k, w);
+        const float inv = invs[m];
+        out[0] = Act::round(v.x * inv * w[0]);
+        out[1] = Act::round(v.y * inv * w[1]);
+        out[2] = Act::round(v.z * inv * w[2]);
+        out[3] = Act::round(v.w * inv * w[3]);
+    }
+};
+
+template <class Pro>
+__device__ __forceinline__ auto prescale_ordered_pro(const Pro &pro, const float *) {
+    return pro;
+}
+template <class NORM, class Rows>
+__device__ __forceinline__ auto prescale_ordered_pro(const OrderedRms<NORM, Rows> &pro, const float *invs) {
+    return PrescaledOrderedRms<NORM, Rows>{pro.x, pro.stride, pro.norm, invs, pro.width, pro.rows, pro.col_stride,
+                                           pro.norm_stride};
+}
+template <class NORM, class Rows, bool FOUR_OVER_SIX>
+__device__ __forceinline__ auto prescale_ordered_pro(const Nvfp4Rows<OrderedRms<NORM, Rows>, FOUR_OVER_SIX> &pro,
+                                                     const float *invs) {
+    return Nvfp4Rows<PrescaledOrderedRms<NORM, Rows>, FOUR_OVER_SIX>{
+        prescale_ordered_pro(static_cast<const OrderedRms<NORM, Rows> &>(pro), invs)};
+}
+template <class Pro>
+__device__ __forceinline__ void prescale_ordered_inverses(const Pro &, u32, float *, float *, u32) {}
+template <class NORM, class Rows>
+__device__ __forceinline__ void prescale_ordered_inverses(const OrderedRms<NORM, Rows> &pro, u32 m_rows, float *invs,
+                                                          float *scratch, u32 scratch_floats) {
+    pro.ordered_inverses(m_rows, invs, 0u, scratch, scratch_floats);
+}
+template <class NORM, class Rows, bool FOUR_OVER_SIX>
+__device__ __forceinline__ void prescale_ordered_inverses(const Nvfp4Rows<OrderedRms<NORM, Rows>, FOUR_OVER_SIX> &pro,
+                                                          u32 m_rows, float *invs, float *scratch, u32 scratch_floats) {
+    static_cast<const OrderedRms<NORM, Rows> &>(pro).ordered_inverses(m_rows, invs, 0u, scratch, scratch_floats);
+}
+
 template <class NORM, class Rows, u64 PARTS> struct OrderedSummed {
     const float *x;
     u64 stride;
@@ -1913,7 +2090,8 @@ template <class NORM, class Rows, u64 PARTS> struct OrderedSummed {
     static constexpr bool STAGED = true;
     static constexpr int FACTORS = 0;
     static constexpr bool VEC4 = true;
-    __device__ __forceinline__ void ordered_inverses(u32 m_rows, float *inverses, u32 = 0u, float * = nullptr) const {
+    __device__ __forceinline__ void ordered_inverses(u32 m_rows, float *inverses, u32 = 0u, float * = nullptr,
+                                                     u32 = 512u) const {
         for (u32 r = threadIdx.x; r < m_rows; r += blockDim.x)
             inverses[r] = 1.0f;
         __syncthreads();

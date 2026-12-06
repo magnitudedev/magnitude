@@ -3,6 +3,7 @@
 // `dense` projection (single) over the rows as given.
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_UP_WEIGHT
+#include "lib/core/streams.h"
 #include "lib/projection/projection.h"
 #include "lib/projection/packing.h"
 #include "lib/projection/operator.h"
@@ -16,6 +17,18 @@ typedef ELEMENT_OF(SEISMIC_NORM) norm_element;
 // reads the rows as given.
 constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
 typedef projection::operands<OPERAND_RECIPE> Operands;
+
+#ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
+#define PER_STREAM_PARAM device uchar *per_stream [[buffer(SEISMIC_BUFFER_SCRATCH_PER_STREAM)]],
+#define MIX_UP_OUT_PTR element::out_over_scratch<element::F32>(per_stream)
+#define MIX_UP_OUT_STRIDE_0 ulong(SEISMIC_DIM_S * SEISMIC_DIM_H)
+#define MIX_UP_OUT_STRIDE_1 1ul
+#else
+#define PER_STREAM_PARAM
+#define MIX_UP_OUT_PTR element::Out<element::F32>(result_cells)
+#define MIX_UP_OUT_STRIDE_0 SEISMIC_RESULT_0_STRIDE_0
+#define MIX_UP_OUT_STRIDE_1 SEISMIC_RESULT_0_STRIDE_1
+#endif
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const uchar *low [[buffer(SEISMIC_BUFFER_LOW)]],                             \
@@ -32,6 +45,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device half *up_factors [[buffer(SEISMIC_BUFFER_SCRATCH_UP_FACTORS)]],              \
     device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *up_scales [[buffer(SEISMIC_BUFFER_SCRATCH_UP_SCALES)]],               \
+    PER_STREAM_PARAM                                                                    \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 // `raw` and `in` are the low-rank rows, read in place by every form.
@@ -40,8 +54,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     const projection::Plain<activation_element, projection::AllRows> raw{low, SEISMIC_LOW_STRIDE_0, \
         SEISMIC_LOW_STRIDE_1, k, {}};                                                   \
     const auto in = raw;                                                                \
-    const projection::Mix<norm_element> out{element::Out<element::F32>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
-        SEISMIC_RESULT_0_STRIDE_1, hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2, \
+    const projection::Mix<norm_element> out{                                            \
+        MIX_UP_OUT_PTR,                                                                 \
+        MIX_UP_OUT_STRIDE_0,                                                            \
+        MIX_UP_OUT_STRIDE_1,                                                            \
+        hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,                       \
         inverse, SEISMIC_INVERSE_STRIDE_0, SEISMIC_INVERSE_STRIDE_1, norm,              \
         SEISMIC_NORM_STRIDE_1, uint(SEISMIC_DIM_H), float(SEISMIC_DIM_S)};              \
     projection::Weights<packets::W0> w{{up_weight, KERNEL_W0_LAYOUT(k), k}}
@@ -147,5 +164,28 @@ kernel void stream_mix_up_packed(PROJECTION_ARGUMENTS, PROJECTION_THREADGROUP_AR
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_UNPACKED
 kernel void stream_mix_up_unpacked(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     PROJECTION_SINGLE_UNPACKED;
+}
+#endif
+
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSE
+kernel void stream_mix_up_collapse(
+    device const float *per_stream [[buffer(SEISMIC_BUFFER_SCRATCH_PER_STREAM)]],
+    SEISMIC_RESULT_0_PARAM(result_cells),
+    constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint2 groups [[threadgroups_per_grid]],
+    uint2 threads [[threads_per_threadgroup]]) {
+    constexpr uint STREAMS = uint(SEISMIC_DIM_S);
+    const ulong h = SEISMIC_DIM_H;
+    float ones[STREAMS];
+    for (uint s = 0; s < STREAMS; ++s)
+        ones[s] = 1.0f;
+    for (ulong row = group.y; row < SEISMIC_DIM_M; row += groups.y) {
+        const element::Out<element::F32> out =
+            element::Out<element::F32>(result_cells).offset(row * SEISMIC_RESULT_0_STRIDE_0);
+        streams::collapse<STREAMS>(per_stream + row * ulong(STREAMS) * h, h, 1ul, ones, out, SEISMIC_RESULT_0_STRIDE_1,
+            uint(h), group.x * threads.x + thread_index, groups.x * threads.x);
+    }
 }
 #endif
