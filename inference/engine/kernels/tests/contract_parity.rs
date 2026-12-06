@@ -738,6 +738,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         token_confidence,
         draft_convolve_input,
         draft_convolve_residual,
+        draft_convolve_residual_norm,
         draft_gated_rows,
         draft_top_k,
         draft_path_step,

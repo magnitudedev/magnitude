@@ -110,7 +110,7 @@ __launch_bounds__(routed::DECODE_THREADS) __global__ void readout_project_rows_g
     __shared__ projection::GemvShared<Shape, projection::SharedRow> shared;
     const projection::u64 m = blockIdx.y / SEISMIC_DIM_I, choice = blockIdx.y % SEISMIC_DIM_I;
     // Block-collective: before any warp leaves.
-    const projection::SharedRow pro = projection::shared_row(
+    const auto pro = projection::shared_row(
         Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES) + m * SEISMIC_FEATURES_STRIDE_0 * Element::bytes, SEISMIC_FEATURES_STRIDE_0,
                 projection::AllRows{}}},
         SEISMIC_DIM_D);

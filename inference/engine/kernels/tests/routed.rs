@@ -5939,6 +5939,27 @@ fn native_35b_shared_route_verify10_matches_reference() {
     let routing = block.route_mappings(&device, &residual, &[8]);
     let residual_tensor = f32_tensor(&device, &[m, h], &residual);
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let (expand_mapping, route_shared_mapping, choices_mapping): (
+        &[(&str, u64)],
+        &[(&str, u64)],
+        &[(&str, u64)],
+    ) = match device.backend() {
+        seismic::BackendName::Cuda => (
+            &[("TPW", 1), ("KSPLIT", 4), ("GATHERED", 1)],
+            &[("TPW", 1), ("KSPLIT", 4)],
+            &[("TPW", 1), ("KSPLIT", 4), ("GATHERED", 1)],
+        ),
+        seismic::BackendName::Vulkan => (
+            &[("SIMDGROUPS", 2), ("ROWS", 1), ("GATHERED", 1)],
+            &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 32)],
+            &[("SIMDGROUPS", 8), ("ROWS", 1), ("GATHERED", 1)],
+        ),
+        _ => (
+            &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16), ("GATHERED", 1)],
+            &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16)],
+            &[("SIMDGROUPS", 8), ("ROWS", 2), ("LANES", 16), ("GATHERED", 1)],
+        ),
+    };
     let expanded = declared::prepared(
         &device,
         &routed_expand::native_entry_with(routed_expand::Elements {
@@ -5951,7 +5972,7 @@ fn native_35b_shared_route_verify10_matches_reference() {
         &decode_specialization::<routed_expand::Entry>(
             &device,
             &[("H", h), ("K", k), ("F", f), ("S", s)],
-            &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16), ("GATHERED", 1)],
+            expand_mapping,
         ),
     )
     .unwrap()
@@ -5981,7 +6002,7 @@ fn native_35b_shared_route_verify10_matches_reference() {
         }),
         &specialize(
             &route_statics(&[("H", h), ("E", e), ("K", k), ("S", s)], h, 0),
-            &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16)],
+            route_shared_mapping,
         ),
     )
     .unwrap()
@@ -6014,7 +6035,7 @@ fn native_35b_shared_route_verify10_matches_reference() {
         &decode_specialization::<routed_gate_up::Entry>(
             &device,
             &[("H", h), ("K", k), ("F", f), ("XS", 0)],
-            &[("SIMDGROUPS", 8), ("ROWS", 2), ("LANES", 16), ("GATHERED", 1)],
+            choices_mapping,
         ),
     )
     .unwrap()
@@ -6035,6 +6056,16 @@ fn native_35b_shared_route_verify10_matches_reference() {
     .value;
     assert_eq!(bits(&read_bf16(&choices)), bits(&expert_product), "M=10 gate_up choices");
     let run_output = |gathered_flag: u64| {
+        let output_mapping: &[(&str, u64)] = match device.backend() {
+            seismic::BackendName::Cuda => {
+                if gathered_flag == 0 {
+                    &[("TPW", 1), ("KSPLIT", 4)]
+                } else {
+                    &[("TPW", 2), ("KSPLIT", 4)]
+                }
+            }
+            _ => &[("ROWS", 2), ("LANES", 8), ("GATHERED", gathered_flag)],
+        };
         let value = declared::prepared(
             &device,
             &routed_output::native_entry_with(routed_output::Elements {
@@ -6046,7 +6077,7 @@ fn native_35b_shared_route_verify10_matches_reference() {
             &decode_specialization::<routed_output::Entry>(
                 &device,
                 &[("H", h), ("K", k), ("F", f), ("S", s), ("XS", 0)],
-                &[("ROWS", 2), ("LANES", 8), ("GATHERED", gathered_flag)],
+                output_mapping,
             ),
         )
         .unwrap()
@@ -6115,6 +6146,11 @@ fn native_35b_shared_route_ordered_gemv16_matches_m1_bit_for_bit() {
     let shared_router = f32_tensor(&device, &[h], &block.shared_router);
     let unscaled = absent(&device);
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let params: &[(&'static str, u64)] = if device.backend() == seismic::BackendName::Cuda {
+        &[("TPW", 1), ("KSPLIT", 4)]
+    } else {
+        &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16)]
+    };
     let prepared = declared::prepared(
         &device,
         &routed_route_shared::native_entry_with(routed_route_shared::Elements {
@@ -6127,7 +6163,7 @@ fn native_35b_shared_route_ordered_gemv16_matches_m1_bit_for_bit() {
         }),
         &specialize(
             &route_statics(&[("H", h), ("E", e), ("K", k), ("S", s)], h, 0),
-            &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16)],
+            params,
         ),
     )
     .unwrap();
@@ -6187,6 +6223,83 @@ fn native_35b_shared_route_ordered_gemv16_matches_m1_bit_for_bit() {
                 "M={rows} row {row_idx} coefficient must match M=1 bit-for-bit"
             );
         }
+    }
+}
+
+/// CUDA SM120/SM86 Qwen4-style (`H=2048, E=256, K=8, S=512`) `routed_route_shared`
+/// parity with `nvfp4g16` shared gate/up across `KSPLIT in [4, 8]` and `M in [1, 4, 8, 10]`
+/// (`SharedRow`, in-block `PackedPlain`, and external `ordered_stage`).
+#[test]
+fn cuda_35b_shared_route_nvfp4_parity() {
+    let Some(device) = shared_route_device() else {
+        return;
+    };
+    if device.backend() != seismic::BackendName::Cuda {
+        return;
+    }
+    let charges = seismic::Charges::tally(&device);
+    let block = Qwen35b::new(&device);
+    let (h, e, k, s) = (
+        Qwen35b::HIDDEN as u64,
+        Qwen35b::EXPERTS as u64,
+        Qwen35b::CHOICES as u64,
+        Qwen35b::SHARED as u64,
+    );
+    let bf16 = seismic::Element::bf16();
+    let (nvfp4, gate_bytes, _) = packed_planes(&device, "nvfp4g16", &[s, h], 701);
+    let (_, up_bytes, _) = packed_planes(&device, "nvfp4g16", &[s, h], 709);
+    let shared_gate = seismic::Tensor::from_host(&charges, nvfp4, &[s, h], &gate_bytes).unwrap();
+    let shared_up = seismic::Tensor::from_host(&charges, nvfp4, &[s, h], &up_bytes).unwrap();
+    let norm = bf16_tensor(&device, &[h], &block.norm);
+    let router = bf16_tensor(&device, &[e, h], &block.router);
+    let shared_router = f32_tensor(&device, &[h], &block.shared_router);
+    let unscaled = absent(&device);
+    let entry = routed_route_shared::native_entry_with(routed_route_shared::Elements {
+        NW: bf16,
+        RW: bf16,
+        SRW: seismic::Element::f32(),
+        A: bf16,
+        SGW: nvfp4,
+        SUW: nvfp4,
+    });
+    let statics = route_statics(&[("H", h), ("E", e), ("K", k), ("S", s)], h, 0);
+    let run_case = |ksplit: u64, rows: usize| {
+        let m = rows as u64;
+        let residual = f32_tensor(&device, &[m, h], &Qwen35b::residual(rows));
+        let mut routes = i32_tensor(&device, &[m, k], &vec![-7; rows * Qwen35b::CHOICES]);
+        let mut scores = f32_tensor(&device, &[m, k], &vec![-7.0; rows * Qwen35b::CHOICES]);
+        let out = declared::prepared(&device, &entry, &specialize(&statics, &[("TPW", 1), ("KSPLIT", ksplit)]))
+            .unwrap()
+            .call(&charges, routed_route_shared::Args {
+                residual: &residual,
+                norm: &norm,
+                router: &router,
+                shared_router: &shared_router,
+                shared_gate: &shared_gate,
+                shared_up: &shared_up,
+                routes: &mut routes,
+                scores: &mut scores,
+                eps: 1e-6,
+                normalize: 1,
+                expert_scale: &unscaled,
+            })
+            .unwrap();
+        (
+            read_i32(&routes),
+            read_f32(&scores),
+            read_bf16(&out.r0),
+            read_f32(&out.r1),
+            read_bf16(&out.r2),
+        )
+    };
+    for rows in [1usize, 4, 8, 10] {
+        let k4 = run_case(4, rows);
+        let k8 = run_case(8, rows);
+        assert_eq!(k8.0, k4.0, "NVFP4 M={rows} KSPLIT=8 vs 4 routes");
+        assert_near(&format!("NVFP4 M={rows} scores"), &k8.1, &k4.1, 2e-2, 2e-2);
+        assert_near(&format!("NVFP4 M={rows} norm"), &k8.2, &k4.2, 2e-2, 2e-2);
+        assert_near(&format!("NVFP4 M={rows} coeff"), &k8.3, &k4.3, 2e-2, 2e-2);
+        assert_near(&format!("NVFP4 M={rows} shared_product"), &k8.4, &k4.4, 2e-2, 2e-2);
     }
 }
 

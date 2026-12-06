@@ -59,8 +59,8 @@ use magnitude_kernels::{
     cluster_token_rows,
     conditioning_overlay, corrector_attention,
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
-    draft_convolve_input,
-    draft_convolve_residual, draft_gated_rows, draft_select_chain, draft_top_k, feature_copy,
+    draft_convolve_input, draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows,
+    draft_select_chain, draft_top_k, feature_copy,
     feature_rows, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
     ngram_inject, ngram_rows, pool_rows, rows_topk, select_unit_segments, unit_reads,
     packing_bound,
@@ -2400,6 +2400,7 @@ impl<'a> Preparation<'a> {
             limit,
             scopes: scopes.clone(),
             epsilon: self.epsilon,
+            pre_normed: false,
         })?;
         let output = match tail {
             SublayerTail::Residual => self
@@ -2724,6 +2725,7 @@ impl<'a> Preparation<'a> {
             limit: dense.limit,
             scopes: dense_scopes.clone(),
             epsilon: self.epsilon,
+            pre_normed: false,
         })?;
         let down = self.projection(ProjectRowsTuning::single(
             dense.down,
@@ -3645,6 +3647,7 @@ impl<'a> Preparation<'a> {
                             limit: expansion.limit,
                             scopes: scopes.clone(),
                             epsilon,
+                            pre_normed: false,
                         })?
                         .map(DenseExpansionKernel::Gated),
                     None => self
@@ -5049,28 +5052,123 @@ impl<'a> Preparation<'a> {
             }
         }
         let bindings = format!("A={}", activation.name());
-        if plan.convolutions().is_some() {
+        if let Some(convolutions) = plan.convolutions() {
             let convolve_input = fixed!(
                 self.spec,
                 draft_convolve_input,
-                bindings,
-                draft_convolve_input::Elements { A: activation }
+                format!("A={},Y={}", activation.name(), activation.name()),
+                draft_convolve_input::Elements {
+                    A: activation,
+                    Y: activation,
+                }
+            );
+            let convolve_input_f32 = fixed!(
+                self.spec,
+                draft_convolve_input,
+                format!("A={},Y=f32", activation.name()),
+                draft_convolve_input::Elements {
+                    A: activation,
+                    Y: Element::f32(),
+                }
             );
             let convolve_residual = fixed!(self.spec, draft_convolve_residual, "");
+            let mut convolve_residual_norm = HashMap::new();
+            let mut all_residual_norms = true;
+            for layer in &convolutions.layers {
+                for nw in [layer.attention_norm, layer.feed_forward_norm] {
+                    if !convolve_residual_norm.contains_key(&nw) {
+                        if let Some(kernel) = fixed!(
+                            self.spec,
+                            draft_convolve_residual_norm,
+                            format!("NW={},A={}", nw.name(), activation.name()),
+                            draft_convolve_residual_norm::Elements {
+                                NW: nw,
+                                A: activation,
+                            }
+                        ) {
+                            convolve_residual_norm.insert(nw, kernel);
+                        } else {
+                            all_residual_norms = false;
+                        }
+                    }
+                }
+            }
+            let mut expand_groups: Vec<((Element, Element), u64, Vec<WeightScope>)> = Vec::new();
+            for (index, layer) in convolutions.layers.iter().enumerate() {
+                if layer.gate.element == layer.up.element {
+                    let key = (layer.gate.element, layer.up.element);
+                    let features = match plan.blocks().get(index).map(|l| l.feed_forward) {
+                        Some(FeedForwardProgramSlot::Dense(dense)) => dense.features,
+                        _ => 0,
+                    };
+                    let scope = WeightScope::DraftSublayer(SublayerIndex {
+                        block: index as u32,
+                        sublayer: 1,
+                    });
+                    if let Some((_, _, scopes)) =
+                        expand_groups.iter_mut().find(|(k, _, _)| *k == key)
+                    {
+                        scopes.push(scope);
+                    } else {
+                        expand_groups.push((key, features, vec![scope]));
+                    }
+                }
+            }
+            let mut expand = HashMap::new();
+            let mut all_expands = true;
+            let expand_served = bounds.map_or(EVERY_ROW, |bounds| bounds.block.clone());
+            for ((gate, up), features, scopes) in expand_groups {
+                if let Some(kernel) = self.with_served_rows(expand_served.clone(), |this| {
+                    this.projection(DenseExpandTuning {
+                        hidden: plan.hidden(),
+                        features,
+                        norm: Element::f32(),
+                        gate,
+                        up,
+                        activation,
+                        gate_kind: WeightKind::DenseGate,
+                        up_kind: WeightKind::DenseUp,
+                        function: 0,
+                        limit: None,
+                        scopes,
+                        epsilon: this.epsilon,
+                        pre_normed: true,
+                    })
+                })? {
+                    expand.insert((gate, up), kernel);
+                } else {
+                    all_expands = false;
+                }
+            }
             let gated = fixed!(
                 self.spec,
                 draft_gated_rows,
                 bindings,
                 draft_gated_rows::Elements { A: activation }
             );
-            self.draft_kernels().convolved = match (convolve_input, convolve_residual, gated) {
-                (Some(convolve_input), Some(convolve_residual), Some(gated)) => {
-                    Some(ConvolvedKernels {
-                        convolve_input,
-                        convolve_residual,
-                        gated,
-                    })
-                }
+            self.draft_kernels().convolved = match (
+                convolve_input,
+                convolve_input_f32,
+                convolve_residual,
+                gated,
+                all_residual_norms,
+                all_expands,
+            ) {
+                (
+                    Some(convolve_input),
+                    Some(convolve_input_f32),
+                    Some(convolve_residual),
+                    Some(gated),
+                    true,
+                    true,
+                ) => Some(ConvolvedKernels {
+                    convolve_input,
+                    convolve_input_f32,
+                    convolve_residual,
+                    convolve_residual_norm,
+                    expand,
+                    gated,
+                }),
                 _ => None,
             };
         }

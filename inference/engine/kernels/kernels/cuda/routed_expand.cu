@@ -44,10 +44,10 @@ constexpr int STAGE_RECIPE = ROUTED_RECIPE != 0 ? ROUTED_RECIPE : SHARED_RECIPE;
 // Each normalized row as quantized operands, once for every expert.
 __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
-    projection::form_row(projection::Operands<STAGE_RECIPE, Pro>{Pro{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
-                                                                     SEISMIC_NORMALIZED_STRIDE_0,
-                                                                     projection::AllRows{}}},
-                         blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
+    projection::form_gemv_row(projection::Operands<STAGE_RECIPE, Pro>{Pro{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+                                                                          SEISMIC_NORMALIZED_STRIDE_0,
+                                                                          projection::AllRows{}}},
+                              blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
 }
 #endif
 
@@ -64,21 +64,54 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
 // The shared expert's block (row y = M * K): the paired GEMV over every
 // activation row, a one-row call's from its `shared_row` (a macro: the
 // buffers are kernel parameters).
-#define SHARED_EXPERT(Shape, shared, group)                                                                 \
+#define SHARED_EXPERT(Shape, shared, group, INBLOCK)                                                        \
     do {                                                                                                    \
         projection::stage_points(routed::DecodeReaders<packets::W2, packets::W3>{});                        \
         const Pro pro{ROWS_OF(SHARED_NVFP4), STRIDE_OF(SHARED_NVFP4), projection::AllRows{}};               \
         const Epi epi{SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0};                                     \
         const auto gate = KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE));                            \
         const auto up = KERNEL_W3_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP));                                \
-        if constexpr (Shape::NB == 1) {                                                                     \
-            if (SEISMIC_DIM_M == 1)                                                                         \
-                projection::gemv_segment_ready<Shape>(shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H), \
-                                                      1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi); \
-            else                                                                                            \
-                projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(pro),            \
-                                                      (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H / 64, group,   \
-                                                      SEISMIC_DIM_S, gate, up, epi);                        \
+        if constexpr ((INBLOCK) && SHARED_NVFP4) {                                                          \
+            routed::gemv_inblock<Shape, SHARED_RECIPE, true>(                                               \
+                shared, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                             \
+                [&](unsigned r) { return (projection::u64)r * SEISMIC_NORMALIZED_STRIDE_0; },               \
+                (unsigned)SEISMIC_DIM_M, (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H, group, SEISMIC_DIM_S,      \
+                gate, up, epi);                                                                             \
+        } else if constexpr (Shape::NB == 1) {                                                              \
+            if (SEISMIC_DIM_M == 1) {                                                                       \
+                if constexpr (projection::FP4_MMA && (SHARED_RECIPE == 1 || SHARED_RECIPE == 2))            \
+                    projection::gemv_segment_ready<Shape>(                                                  \
+                        shared, projection::packed_shared_row_after_dependency(ROWS_OF(SHARED_NVFP4), SEISMIC_DIM_H), \
+                        1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                       \
+                else                                                                                        \
+                    projection::gemv_segment_ready<Shape>(                                                  \
+                        shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H),                \
+                        1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                       \
+            } else {                                                                                        \
+                const projection::u32 m_total = (projection::u32)SEISMIC_DIM_M;                             \
+                for (projection::u32 m0 = 0u; m0 < m_total; m0 += 8u) {                                     \
+                    const projection::u32 batch_m = (m_total - m0 < 8u) ? (m_total - m0) : 8u;              \
+                    const projection::u8 *const batch_base =                                                \
+                        (m0 == 0u)                                                                          \
+                            ? ROWS_OF(SHARED_NVFP4)                                                         \
+                            : projection::advance_row_bytes(                                                \
+                                  const_cast<projection::u8 *>(ROWS_OF(SHARED_NVFP4)),                      \
+                                  (projection::u64)m0 * STRIDE_OF(SHARED_NVFP4) * 2ull);                    \
+                    const Pro batch_pro{batch_base, STRIDE_OF(SHARED_NVFP4), projection::AllRows{}};        \
+                    const Epi batch_epi{                                                                    \
+                        SEISMIC_RESULT_1_OUT.offset((projection::u64)m0 * SEISMIC_RESULT_1_STRIDE_0),       \
+                        SEISMIC_RESULT_1_STRIDE_0};                                                         \
+                    const auto ready = [batch_pro, m0]() {                                                  \
+                        if (m0 == 0u)                                                                       \
+                            seismic_dependency_start();                                                     \
+                        return batch_pro;                                                                   \
+                    };                                                                                      \
+                    projection::gemv_segment_ready<Shape>(shared, ready, batch_m, SEISMIC_DIM_H / 64,       \
+                                                          group, SEISMIC_DIM_S, gate, up, batch_epi);       \
+                    if (m0 + 8u < m_total)                                                                  \
+                        __syncthreads();                                                                    \
+                }                                                                                           \
+            }                                                                                               \
         } else {                                                                                            \
             projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(pro),                \
                                                   (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H / 64, group,       \
@@ -87,6 +120,12 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
     } while (0)
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_CHOICE
+template <class Shape, class Shared, class Pro, class Gate, class Up, class ScaledEpi>
+__device__ __forceinline__ void routed_expand_run_choice(Shared &shared, const Pro &pro, projection::u64 group,
+                                                           const Gate &gate, const Up &up, const ScaledEpi &epi) {
+    projection::gemv_segment<Shape>(shared, pro, 1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_F, gate, up, epi);
+}
+
 template <int TPW, int KSPLIT>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
@@ -106,18 +145,22 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
         projection::stage_points(RoutedReaders{});
         const projection::u64 m = blockIdx.y / SEISMIC_DIM_K, k = blockIdx.y % SEISMIC_DIM_K;
         const projection::u64 expert = (projection::u64)routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1];
-        const projection::SharedRow pro = projection::shared_row(
-            Pro{ROWS_OF(ROUTED_NVFP4) + m * STRIDE_OF(ROUTED_NVFP4) * 2, STRIDE_OF(ROUTED_NVFP4), projection::AllRows{}},
-            SEISMIC_DIM_H);
+        const projection::u8 *row = ROWS_OF(ROUTED_NVFP4) + m * STRIDE_OF(ROUTED_NVFP4) * 2;
         const Epi epi{SEISMIC_RESULT_0_OUT.offset(m * SEISMIC_RESULT_0_STRIDE_0 + k * SEISMIC_RESULT_0_STRIDE_1), 0};
-        projection::gemv_segment<Shape>(shared, pro, 1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_F,
-                                PACKETS_RECORD(KERNEL_W0, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert)),
-                                PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert)),
-                                EXPERT_SCALED(epi, expert));
+        const auto gate = PACKETS_RECORD(KERNEL_W0, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert));
+        const auto up = PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert));
+        const auto scaled_epi = EXPERT_SCALED(epi, expert);
+        if constexpr (projection::FP4_MMA && (ROUTED_RECIPE == 1 || ROUTED_RECIPE == 2))
+            routed_expand_run_choice<Shape>(shared, projection::packed_shared_row(row, SEISMIC_DIM_H), group, gate, up,
+                                            scaled_epi);
+        else
+            routed_expand_run_choice<Shape>(
+                shared, projection::shared_row(Pro{row, STRIDE_OF(ROUTED_NVFP4), projection::AllRows{}}, SEISMIC_DIM_H),
+                group, gate, up, scaled_epi);
         return;
     }
 
-    SHARED_EXPERT(Shape, shared, group);
+    SHARED_EXPERT(Shape, shared, group, false);
 }
 #endif
 
@@ -130,6 +173,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
     const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                     \
     const projection::u64 group = Shape::tile_group();                                                         \
     const projection::u64 choices = SEISMIC_DIM_M * SEISMIC_DIM_K;                                             \
+    constexpr bool INBLOCK_OP = (NB == 1) && routed::gathered_inblock_op<STAGE_RECIPE>(SEISMIC_DIM_H);       \
     if (blockIdx.y < choices) {                                                                                \
         seismic_dependency_start();                                                                            \
         __shared__ routed::Gathered table;                                                                     \
@@ -138,26 +182,37 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
             const int ex = routed::route(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1, slots, c);  \
             return routed::ChoiceKey{ex, ex, true};                                                            \
         };                                                                                                     \
+        const projection::u64 row_stride =                                                                     \
+            (INBLOCK_OP && ROUTED_NVFP4) ? SEISMIC_NORMALIZED_STRIDE_0 : STRIDE_OF(ROUTED_NVFP4);              \
         if (!routed::gather(table, record, routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,           \
-                            (unsigned)SEISMIC_DIM_M, slots, blockIdx.y,                                        \
-                            STRIDE_OF(ROUTED_NVFP4), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1))    \
+                            (unsigned)SEISMIC_DIM_M, slots, blockIdx.y, row_stride,                            \
+                            SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1))                             \
             return;                                                                                            \
         projection::stage_points(RoutedReaders{});                                                             \
         const projection::u64 expert = (projection::u64)table.expert;                                          \
-        projection::gemv_segment<Shape>(                                                                       \
-            shared, routed::GatheredRows{ROWS_OF(ROUTED_NVFP4), table.rows}, table.count, SEISMIC_DIM_H / 64,  \
-            group, SEISMIC_DIM_F,                                                                              \
-            PACKETS_RECORD(KERNEL_W0, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert)),          \
-            PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert)),            \
-            EXPERT_SCALED((routed::ChoiceRows<Epi>{Epi{SEISMIC_RESULT_0_OUT, 0}, table.products}), expert));   \
+        const auto gate = PACKETS_RECORD(KERNEL_W0, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert)); \
+        const auto up = PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert));     \
+        const auto scaled_epi =                                                                                \
+            EXPERT_SCALED((routed::ChoiceRows<Epi>{Epi{SEISMIC_RESULT_0_OUT, 0}, table.products}), expert);    \
+        routed::gemv_gathered_or_inblock<Shape, (INBLOCK_OP && ROUTED_NVFP4), ROUTED_RECIPE, false>(           \
+            shared, table, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), ROWS_OF(ROUTED_NVFP4),                      \
+            (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H, group, SEISMIC_DIM_F, gate, up, scaled_epi);               \
         return;                                                                                                \
     }                                                                                                          \
-    SHARED_EXPERT(Shape, shared, group);
+    SHARED_EXPERT(Shape, shared, group, INBLOCK_OP);
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED
 template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPAND_GATHERED_BODY(1)
+}
+#endif
+
+#ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED8
+template <int GATHER_KSPLIT, int GATHER_TPW>
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
+__global__ void routed_expand_gathered8(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(1)
 }
 #endif

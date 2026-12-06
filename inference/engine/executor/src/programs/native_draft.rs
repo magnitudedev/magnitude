@@ -88,10 +88,11 @@ use magnitude_family_contracts::{
 };
 use magnitude_kernels::{
     corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
-    corrector_rows, dense_output, draft_convolve_input, draft_convolve_residual, draft_gated_rows,
-    draft_select_chain, draft_top_k, embedding_rows, place_logits_rows, post_norm_residual,
-    project_rows, project_segments, readout_features_rows, readout_project_rows, repeat_rows,
-    sample_rows, shape_rows, shortlist_token_rows, token_confidence, widen_rows,
+    corrector_rows, dense_expand, dense_output, draft_convolve_input, draft_convolve_residual,
+    draft_convolve_residual_norm, draft_gated_rows, draft_select_chain, draft_top_k,
+    embedding_rows, place_logits_rows, post_norm_residual, project_rows, project_segments,
+    readout_features_rows, readout_project_rows, repeat_rows, sample_rows, shape_rows,
+    shortlist_token_rows, token_confidence, widen_rows,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -373,10 +374,11 @@ pub(crate) enum MethodEntries<'a, G: GraphDraft + 'a> {
     LiLiCorr(CorrectorEntries<'a, G>),
 }
 
-/// A convolved backbone's unfused layer entries.
+/// A convolved backbone's layer entries.
 pub(crate) struct ConvolvedEntries<'a, G: GraphDraft + 'a> {
     pub layers: Vec<ConvolvedLayerEntries<'a, G>>,
     pub convolve_input: G::Binding<'a, draft_convolve_input::Entry>,
+    pub convolve_input_f32: G::Binding<'a, draft_convolve_input::Entry>,
     pub convolve_residual: G::Binding<'a, draft_convolve_residual::Entry>,
     pub gated: G::Binding<'a, draft_gated_rows::Entry>,
 }
@@ -438,7 +440,7 @@ pub(crate) enum ConvolvedQkvEntries<'a, G: GraphDraft + 'a> {
 }
 
 pub(crate) enum ConvolvedGateUpEntries<'a, G: GraphDraft + 'a> {
-    Fused(G::Ranged<'a, project_segments::Entry>),
+    Expanded(G::Ranged<'a, dense_expand::Entry>),
     Separate {
         gate: G::Ranged<'a, project_rows::Entry>,
         up: G::Ranged<'a, project_rows::Entry>,
@@ -450,10 +452,12 @@ pub(crate) struct ConvolvedLayerEntries<'a, G: GraphDraft + 'a> {
     pub attention_coefficients: G::Ranged<'a, project_rows::Entry>,
     pub qkv: ConvolvedQkvEntries<'a, G>,
     pub output: G::Ranged<'a, project_rows::Entry>,
+    pub attention_residual_norm: G::Binding<'a, draft_convolve_residual_norm::Entry>,
     pub feed_forward_norm: G::Binding<'a, readout_features_rows::Entry>,
     pub feed_forward_coefficients: G::Ranged<'a, project_rows::Entry>,
     pub gate_up: ConvolvedGateUpEntries<'a, G>,
     pub down: G::Ranged<'a, project_rows::Entry>,
+    pub feed_forward_residual_norm: Option<G::Binding<'a, draft_convolve_residual_norm::Entry>>,
 }
 
 pub(crate) struct DraftLayerEntries<'a, G: GraphDraft + 'a> {
@@ -592,20 +596,23 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
                             } => ConvolvedQkvEntries::Separate { query, key, value },
                         },
                         output: &layer.output,
+                        attention_residual_norm: &layer.attention_residual_norm,
                         feed_forward_norm: &layer.feed_forward_norm,
                         feed_forward_coefficients: &layer.feed_forward_coefficients,
                         gate_up: match &layer.gate_up {
-                            crate::native::ConvolvedGateUpKernels::Fused(fused) => {
-                                ConvolvedGateUpEntries::Fused(fused)
+                            crate::native::ConvolvedGateUpKernels::Expanded(expand) => {
+                                ConvolvedGateUpEntries::Expanded(expand)
                             }
                             crate::native::ConvolvedGateUpKernels::Separate { gate, up } => {
                                 ConvolvedGateUpEntries::Separate { gate, up }
                             }
                         },
                         down: &layer.down,
+                        feed_forward_residual_norm: layer.feed_forward_residual_norm.as_ref(),
                     })
                     .collect(),
                 convolve_input: &convolved.convolve_input,
+                convolve_input_f32: &convolved.convolve_input_f32,
                 convolve_residual: &convolved.convolve_residual,
                 gated: &convolved.gated,
             }),
@@ -689,7 +696,7 @@ enum CheckedConvolvedQkv {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CheckedConvolvedGateUp {
-    Fused(Assignments<6>),
+    Expanded(Assignments<4>),
     Separate {
         gate: Assignments<3>,
         up: Assignments<3>,
@@ -699,6 +706,8 @@ enum CheckedConvolvedGateUp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedConvolvedEntries {
     layers: Vec<CheckedConvolvedLayer>,
+    convolve_input: Assignments<2>,
+    convolve_input_f32: Assignments<2>,
     activation: Assignments<1>,
     none: Assignments<0>,
 }
@@ -710,7 +719,8 @@ impl CheckedConvolvedEntries {
             layers: binding
                 .layers
                 .iter()
-                .map(|layer| {
+                .enumerate()
+                .map(|(index, layer)| {
                     let qkv = if layer.query.element == layer.key.element
                         && layer.key.element == layer.value.element
                     {
@@ -723,13 +733,22 @@ impl CheckedConvolvedEntries {
                         }
                     };
                     let gate_up = if layer.gate.element == layer.up.element {
-                        CheckedConvolvedGateUp::Fused(segmented(a, layer.gate.element, a))
+                        CheckedConvolvedGateUp::Expanded([
+                            ("NW", f32),
+                            ("GW", layer.gate.element),
+                            ("UW", layer.up.element),
+                            ("A", a),
+                        ])
                     } else {
                         CheckedConvolvedGateUp::Separate {
                             gate: projected(a, layer.gate.element, a),
                             up: projected(a, layer.up.element, a),
                         }
                     };
+                    let feed_forward_residual_norm = binding
+                        .layers
+                        .get(index + 1)
+                        .map(|next| normed(next.attention_norm, a));
                     CheckedConvolvedLayer {
                         attention_norm: normed(layer.attention_norm, a),
                         attention_coefficients: projected(
@@ -739,6 +758,7 @@ impl CheckedConvolvedEntries {
                         ),
                         qkv,
                         output: projected(a, layer.output.element, f32),
+                        attention_residual_norm: normed(layer.feed_forward_norm, a),
                         feed_forward_norm: normed(layer.feed_forward_norm, a),
                         feed_forward_coefficients: projected(
                             a,
@@ -747,9 +767,12 @@ impl CheckedConvolvedEntries {
                         ),
                         gate_up,
                         down: projected(a, layer.down.element, f32),
+                        feed_forward_residual_norm,
                     }
                 })
                 .collect(),
+            convolve_input: [("A", a), ("Y", a)],
+            convolve_input_f32: [("A", a), ("Y", f32)],
             activation: [("A", a)],
             none: [],
         }
@@ -776,11 +799,12 @@ impl CheckedConvolvedEntries {
                         }
                     },
                     output: G::bind_ranged(&layer.output[..]),
+                    attention_residual_norm: G::bind(&layer.attention_residual_norm[..]),
                     feed_forward_norm: G::bind(&layer.feed_forward_norm[..]),
                     feed_forward_coefficients: G::bind_ranged(&layer.feed_forward_coefficients[..]),
                     gate_up: match &layer.gate_up {
-                        CheckedConvolvedGateUp::Fused(seg) => {
-                            ConvolvedGateUpEntries::Fused(G::bind_ranged(&seg[..]))
+                        CheckedConvolvedGateUp::Expanded(expand) => {
+                            ConvolvedGateUpEntries::Expanded(G::bind_ranged(&expand[..]))
                         }
                         CheckedConvolvedGateUp::Separate { gate, up } => {
                             ConvolvedGateUpEntries::Separate {
@@ -790,9 +814,14 @@ impl CheckedConvolvedEntries {
                         }
                     },
                     down: G::bind_ranged(&layer.down[..]),
+                    feed_forward_residual_norm: layer
+                        .feed_forward_residual_norm
+                        .as_ref()
+                        .map(|norm| G::bind(&norm[..])),
                 })
                 .collect(),
-            convolve_input: G::bind(&self.activation[..]),
+            convolve_input: G::bind(&self.convolve_input[..]),
+            convolve_input_f32: G::bind(&self.convolve_input_f32[..]),
             convolve_residual: G::bind(&self.none[..]),
             gated: G::bind(&self.activation[..]),
         }
@@ -946,10 +975,12 @@ struct CheckedConvolvedLayer {
     attention_coefficients: Assignments<3>,
     qkv: CheckedConvolvedQkv,
     output: Assignments<3>,
+    attention_residual_norm: Assignments<2>,
     feed_forward_norm: Assignments<2>,
     feed_forward_coefficients: Assignments<3>,
     gate_up: CheckedConvolvedGateUp,
     down: Assignments<3>,
+    feed_forward_residual_norm: Option<Assignments<2>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2748,6 +2779,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             (None, None) => None,
             _ => return Err("draft convolutions and entries disagree".into()),
         };
+        let mut convolved_normed: Option<WorkflowTensor> = None;
         for (index, ((layer_weight, layer), drafting)) in
             layer_weights.iter().zip(&entries.layers).zip(drafting).enumerate()
         {
@@ -2763,11 +2795,12 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 let FeedForwardNumbers::Dense(dense_numbers) = &numbers.feed_forward[index] else {
                     return Err("convolved draft layers require a dense feed-forward".into());
                 };
-                let (next, ports) = convolved_layer(
+                let (next, next_normed, ports) = convolved_layer(
                     graph,
                     ConvolvedLayer {
                         entries: &stages.layers[index],
                         convolve_input: stages.convolve_input,
+                        convolve_input_f32: stages.convolve_input_f32,
                         convolve_residual: stages.convolve_residual,
                         gated: stages.gated,
                         mix: layer.attention.history,
@@ -2788,8 +2821,10 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     weights,
                     constants,
                     &carry.rows,
+                    convolved_normed.take(),
                 )?;
                 carry = ResidualCarry::rows(next);
+                convolved_normed = next_normed;
                 layers.push(ports);
                 continue;
             }
@@ -3584,6 +3619,7 @@ fn project_role<'a, G: GraphDraft + 'a>(
 struct ConvolvedLayer<'a, 'o, G: GraphDraft + 'a> {
     entries: &'o ConvolvedLayerEntries<'a, G>,
     convolve_input: G::Binding<'a, draft_convolve_input::Entry>,
+    convolve_input_f32: G::Binding<'a, draft_convolve_input::Entry>,
     convolve_residual: G::Binding<'a, draft_convolve_residual::Entry>,
     gated: G::Binding<'a, draft_gated_rows::Entry>,
     /// The layer's attention entry of its history codec.
@@ -3628,7 +3664,8 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
     residual: &WorkflowTensor,
-) -> Result<(WorkflowTensor, LayerPorts), GraphError> {
+    pre_normed: Option<WorkflowTensor>,
+) -> Result<(WorkflowTensor, Option<WorkflowTensor>, LayerPorts), GraphError> {
     let ConvolvedLayer { entries, hidden, kernel, group, .. } = layer;
     let rows = &layer.block.rows;
     let epsilon = layer.epsilon;
@@ -3655,36 +3692,44 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                    (inputs, outputs): (Dim, Dim)| {
         project_role(graph, entry, planned, weights, constants, role, source, (rows.clone(), inputs, outputs))
     };
-    // One sublayer's prologue: its normed rows, their coefficients and the
+    // One sublayer's prologue: its normed rows (reused when already formed by
+    // the previous sublayer's fused residual+norm), their coefficients and the
     // half-0 convolution the operator reads.
     let prologue = |graph: &mut G,
                     weights: &mut Vec<(WeightPort, NativePort)>,
                     constants: &mut Vec<GraphConstant>,
                     residual: &WorkflowTensor,
+                    pre_normed: Option<WorkflowTensor>,
                     sublayer: u32,
                     norm_entry: G::Binding<'a, readout_features_rows::Entry>,
-                    coefficient_entry: G::Ranged<'a, project_rows::Entry>| {
+                    coefficient_entry: G::Ranged<'a, project_rows::Entry>,
+                    convolve_entry: G::Binding<'a, draft_convolve_input::Entry>| {
         let scope = draft_sublayer(layer.index, sublayer)?;
-        let norm = weight(graph, planned, scope, WeightKind::InputNorm, weights)?;
         let base = weight(graph, planned, scope, WeightKind::ConvolutionBase, weights)?;
-        let normed = graph
-            .enqueue(
-                norm_entry,
-                &[
-                    ("M", rows.clone()),
-                    ("O", rows.clone()),
-                    ("D", hidden.clone()),
-                    ("PT", Dim::from(1)),
-                    ("NM", hidden.clone()),
-                ],
-                readout_features_rows::WorkflowArgs {
-                    hidden: (&residual.reshape(&[rows, &Dim::from(1), hidden])).into(),
-                    norm: (&norm).into(),
-                    out_rows: layer.rows_map.into(),
-                    epsilon,
-                },
-            )?
-            .value;
+        let normed = match pre_normed {
+            Some(normed) => normed,
+            None => {
+                let norm = weight(graph, planned, scope, WeightKind::InputNorm, weights)?;
+                graph
+                    .enqueue(
+                        norm_entry,
+                        &[
+                            ("M", rows.clone()),
+                            ("O", rows.clone()),
+                            ("D", hidden.clone()),
+                            ("PT", Dim::from(1)),
+                            ("NM", hidden.clone()),
+                        ],
+                        readout_features_rows::WorkflowArgs {
+                            hidden: (&residual.reshape(&[rows, &Dim::from(1), hidden])).into(),
+                            norm: (&norm).into(),
+                            out_rows: layer.rows_map.into(),
+                            epsilon,
+                        },
+                    )?
+                    .value
+            }
+        };
         let dynamic = project(
             graph,
             weights,
@@ -3697,7 +3742,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         let dynamic = dynamic.reshape(&[rows, &Dim::from(2), kernel, &groups]);
         let convolved = graph
             .enqueue(
-                layer.convolve_input,
+                convolve_entry,
                 &convolution_dims,
                 draft_convolve_input::WorkflowArgs {
                     input: (&normed).into(),
@@ -3728,6 +3773,29 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 )
                 .map(|finished| finished.value)
         };
+    let finish_and_norm =
+        |graph: &mut G,
+         residual: &WorkflowTensor,
+         output: &WorkflowTensor,
+         (dynamic, base): (&seismic::WorkflowTensorView, &WorkflowTensor),
+         next_norm: &WorkflowTensor,
+         entry: G::Binding<'a, draft_convolve_residual_norm::Entry>| {
+            graph
+                .enqueue(
+                    entry,
+                    &convolution_dims,
+                    draft_convolve_residual_norm::WorkflowArgs {
+                        residual: residual.into(),
+                        output: output.into(),
+                        dynamic: dynamic.into(),
+                        base: base.into(),
+                        norm: next_norm.into(),
+                        block: block.into(),
+                        epsilon,
+                    },
+                )
+                .map(|finished| (finished.r0, finished.r1))
+        };
 
     // Attention: plain query, key and value projections of the convolved
     // rows, the history codec's attention, and the output projection.
@@ -3736,9 +3804,11 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         weights,
         constants,
         residual,
+        pre_normed,
         0,
         entries.attention_norm,
         entries.attention_coefficients,
+        layer.convolve_input,
     )?;
     let numbers = layer.block;
     let (heads, width) = (numbers.widths.heads(), &numbers.widths.width);
@@ -3849,23 +3919,38 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         (&attended.reshape(&[rows, &(&heads * width)])).into(),
         (&heads * width, hidden.clone()),
     )?;
-    let residual = finish(graph, residual, &output, (&dynamic, &base))?;
+    let ffn_scope = draft_sublayer(layer.index, 1)?;
+    let ffn_norm = weight(graph, planned, ffn_scope, WeightKind::InputNorm, weights)?;
+    let (residual, ffn_normed) = finish_and_norm(
+        graph,
+        residual,
+        &output,
+        (&dynamic, &base),
+        &ffn_norm,
+        entries.attention_residual_norm,
+    )?;
 
-    // Feed-forward: gate and up projections of the convolved rows, their
-    // gated product and the down projection.
+    // Feed-forward: fused `dense_expand` (over F32 convolved input) when gate
+    // and up share an element, else separate projections + `draft_gated_rows`.
+    let ffn_convolve = match entries.gate_up {
+        ConvolvedGateUpEntries::Expanded(_) => layer.convolve_input_f32,
+        ConvolvedGateUpEntries::Separate { .. } => layer.convolve_input,
+    };
     let (convolved, dynamic, base) = prologue(
         graph,
         weights,
         constants,
         &residual,
+        Some(ffn_normed),
         1,
         entries.feed_forward_norm,
         entries.feed_forward_coefficients,
+        ffn_convolve,
     )?;
-    let scope = draft_sublayer(layer.index, 1)?;
+    let scope = ffn_scope;
     let features = layer.intermediate;
-    let (gate, up) = match entries.gate_up {
-        ConvolvedGateUpEntries::Fused(gate_up_entry) => {
+    let product = match entries.gate_up {
+        ConvolvedGateUpEntries::Expanded(expand_entry) => {
             let gate_w = weight(graph, planned, scope, WeightKind::DenseGate, weights)?;
             let gate_ops = WeightOperands::planned(
                 graph,
@@ -3882,48 +3967,42 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 weights,
                 constants,
             )?;
-            let empty_w = gate_w.slice_leading(0, 0);
-            let empty_s = gate_ops.scale.tensor.slice_leading(0, 0);
-            let empty_b = gate_ops.bound.tensor.slice_leading(0, 0);
-            let zero = Dim::from(0);
-            let out = graph.enqueue(
-                G::pick(gate_up_entry, rows),
-                &[
-                    ("M", rows.clone()),
-                    ("K", hidden.clone()),
-                    ("N0", features.clone()),
-                    ("N1", features.clone()),
-                    ("N2", zero.clone()),
-                    ("N3", zero.clone()),
-                    ("WS0", gate_ops.scale.extent.clone()),
-                    ("WS1", up_ops.scale.extent.clone()),
-                    ("WS2", zero.clone()),
-                    ("WS3", zero.clone()),
-                    ("WB0", gate_ops.bound.extent.clone()),
-                    ("WB1", up_ops.bound.extent.clone()),
-                    ("WB2", zero.clone()),
-                    ("WB3", zero),
-                ],
-                project_segments::WorkflowArgs {
-                    source: (&convolved).into(),
-                    w0: (&gate_w).into(),
-                    w1: (&up_w).into(),
-                    w2: (&empty_w).into(),
-                    w3: (&empty_w).into(),
-                    w0_scale: (&gate_ops.scale.tensor).into(),
-                    w1_scale: (&up_ops.scale.tensor).into(),
-                    w2_scale: (&empty_s).into(),
-                    w3_scale: (&empty_s).into(),
-                    w0_bound: (&gate_ops.bound.tensor).into(),
-                    w1_bound: (&up_ops.bound.tensor).into(),
-                    w2_bound: (&empty_b).into(),
-                    w3_bound: (&empty_b).into(),
-                },
-            )?;
-            (out.r0, out.r1)
+            let absent_norm = GraphConstant::absent(graph, constants)?.tensor().clone();
+            graph
+                .enqueue(
+                    G::pick(expand_entry, rows),
+                    &[
+                        ("M", rows.clone()),
+                        ("O", rows.clone()),
+                        ("H", hidden.clone()),
+                        ("F", features.clone()),
+                        ("PT", Dim::from(1)),
+                        ("NM", Dim::from(0)),
+                        ("GS", gate_ops.scale.extent.clone()),
+                        ("US", up_ops.scale.extent.clone()),
+                        ("GB", gate_ops.bound.extent.clone()),
+                        ("UB", up_ops.bound.extent.clone()),
+                        ("LB", Dim::from(0)),
+                    ],
+                    dense_expand::WorkflowArgs {
+                        residual: (&convolved).into(),
+                        norm: (&absent_norm).into(),
+                        gate_weight: (&gate_w).into(),
+                        up_weight: (&up_w).into(),
+                        out_rows: layer.rows_map.into(),
+                        eps: epsilon,
+                        activation: Argument::from(0i32),
+                        gate_scale: (&gate_ops.scale.tensor).into(),
+                        up_scale: (&up_ops.scale.tensor).into(),
+                        gate_bound: (&gate_ops.bound.tensor).into(),
+                        up_bound: (&up_ops.bound.tensor).into(),
+                        glu_limit: (&crate::operators::glu_limit(layer.rows_map, None)).into(),
+                    },
+                )?
+                .value
         }
-        ConvolvedGateUpEntries::Separate { gate, up } => (
-            project(
+        ConvolvedGateUpEntries::Separate { gate, up } => {
+            let gate = project(
                 graph,
                 weights,
                 constants,
@@ -3931,8 +4010,8 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 (scope, WeightKind::DenseGate),
                 (&convolved).into(),
                 (hidden.clone(), features.clone()),
-            )?,
-            project(
+            )?;
+            let up = project(
                 graph,
                 weights,
                 constants,
@@ -3940,16 +4019,16 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
                 (scope, WeightKind::DenseUp),
                 (&convolved).into(),
                 (hidden.clone(), features.clone()),
-            )?,
-        ),
+            )?;
+            graph
+                .enqueue(
+                    layer.gated,
+                    &[("M", rows.clone()), ("F", features.clone())],
+                    draft_gated_rows::WorkflowArgs { gate: (&gate).into(), up: (&up).into() },
+                )?
+                .value
+        }
     };
-    let product = graph
-        .enqueue(
-            layer.gated,
-            &[("M", rows.clone()), ("F", features.clone())],
-            draft_gated_rows::WorkflowArgs { gate: (&gate).into(), up: (&up).into() },
-        )?
-        .value;
     let down = project(
         graph,
         weights,
@@ -3959,8 +4038,23 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         (&product).into(),
         (features.clone(), hidden.clone()),
     )?;
-    let residual = finish(graph, &residual, &down, (&dynamic, &base))?;
-    Ok((residual, LayerPorts { controls, planes: state.planes }))
+    let (residual, next_normed) = match entries.feed_forward_residual_norm {
+        Some(next_entry) => {
+            let next_scope = draft_sublayer(layer.index + 1, 0)?;
+            let next_norm = weight(graph, planned, next_scope, WeightKind::InputNorm, weights)?;
+            let (next_res, normed) = finish_and_norm(
+                graph,
+                &residual,
+                &down,
+                (&dynamic, &base),
+                &next_norm,
+                next_entry,
+            )?;
+            (next_res, Some(normed))
+        }
+        None => (finish(graph, &residual, &down, (&dynamic, &base))?, None),
+    };
+    Ok((residual, next_normed, LayerPorts { controls, planes: state.planes }))
 }
 
 /// The block pass's rows DFlash2's candidate path reads.

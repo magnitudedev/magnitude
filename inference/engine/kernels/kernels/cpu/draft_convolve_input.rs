@@ -32,5 +32,5 @@ fn draft_convolve_input<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: 
         }
     }
     // SAFETY: each work item writes its own row.
-    activation::store::<E::A>(sums, unsafe { cx.result_0().row_mut([row, 0]) });
+    activation::store::<E::Y>(sums, unsafe { cx.result_0().row_mut([row, 0]) });
 }

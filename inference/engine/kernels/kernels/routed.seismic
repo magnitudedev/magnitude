@@ -527,6 +527,10 @@ projection routed for metal:
 projection routed for cuda:
     let DECODE_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), TPW), 4 / KSPLIT) for choice | summed
     let GATHER_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), GATHER_TPW), 4 / GATHER_KSPLIT) for choice | summed
+    let INBLOCK_SMEM_LIMIT = max(1, min(device.shared_bytes_per_group, 49152) - 4096) for choice | summed
+    let CHOICE_OP_BYTES = ceil_div(most(W, WIDTH) / 2 + most(W, WIDTH) / 16 + 4, 16) * 16 for choice
+    let CHOICE_NVFP4 = device.fp4_mma * (1 - min(1, sum(W, min(1, operands(W) / 3)))) * min(1, sum(W, min(1, operands(W)) - min(1, operands(W) / 3))) * (1 - min(1, (8 * CHOICE_OP_BYTES) / (INBLOCK_SMEM_LIMIT + 1))) for choice
+    let SUMMED_INBLOCK_SHARED = most(W, device.fp4_mma * (min(1, operands(W)) - min(1, operands(W) / 3)) * (1 - min(1, (8 * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16) / (INBLOCK_SMEM_LIMIT + 1))) * M * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16) for summed
     let A_ROW = 144 - 48 * INT8 for grouped
     let COEF_ROWS = (2 - STACKED) * 128 for grouped
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2 for grouped
@@ -557,11 +561,10 @@ projection routed for cuda:
     let TILE_BLOCKS = STACKED * B + (1 - STACKED) for grouped
     let PRODUCT_ROWS = STACKED * B * T + (1 - STACKED) * M for grouped
     params (TPW in [1, 2] default 1 for choice | summed,
-        arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or (most(W, WIDTH) < 4096 and ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 4 * device.units))) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or (most(W, WIDTH) < 4096 and ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 4 * device.units))) or KSPLIT == 4 for choice,
-        arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 4 * device.units)) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 4 * device.units)) or KSPLIT == 4 for summed,
+        arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or (most(W, WIDTH) < 4096 and ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 2 * device.units))) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 2 * device.units)) or KSPLIT == 4 for choice,
+        arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 2 * device.units)) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 2 * device.units)) or KSPLIT == 4 for summed,
         arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= 4 * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 4 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
-        GATHER_TPW in [1, 2] default 1 for choice,
-        GATHER_TPW in [1, 2] default greatest where GATHER_TPW == 1 or ceil_div(ceil_div(ceil_div(most(W, N), 16), 2), 4 / GATHER_KSPLIT) * (K + SHARED) >= 2 * device.units for summed,
+        GATHER_TPW in [1, 2] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice,
         arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1)) reference 0 for grouped,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) reference 0 for grouped,
@@ -578,10 +581,10 @@ projection routed for cuda:
     where (OPERAND == 0 or INT8 == 0) for grouped
     where (INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1))) for grouped
     where (K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))))) for grouped
-    scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or ((GATHERED == 1 or M >= 4) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
+    scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
     each W:
-        scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and (SHARED == 1 or M > 1) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
-        scratch operands bytes (M * WIDTH * 2) when STACKED == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
+        scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and M >= 2 and M <= VERIFY_ROWS and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
+        scratch operands bytes (M * WIDTH * 2) when STACKED == 0 and M >= 2 and M <= VERIFY_ROWS and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
     scratch staged bytes (M * WIDTH * (2 - INT8)) when (STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)) for grouped
     scratch groups bytes (M * WIDTH / 4) when INT8 == 1 for grouped
     scratch product bytes (ceil_div(B, CD) * T * N * 2) when STACKED == 1 and INT8 == 0 for grouped
@@ -598,25 +601,31 @@ projection routed for cuda:
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
     scratch quantize_grid bytes (12) when STACKED == 1 for grouped
     scratch down_grid bytes (12) when STACKED == 1 for grouped
-    launch stage for choice when (SHARED == 1 or ((GATHERED == 1 or M >= 4) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
+    launch stage for choice when ((SHARED == 1 and (GATHERED == 0 or M < 2 or M > 8 or PER_ROW == 1 or CHOICE_NVFP4 == 0)) or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (M > 8 or CHOICE_NVFP4 == 0))) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch choice for choice when (GATHERED == 0 and M < 4) or M < 2 or M > VERIFY_ROWS or PER_ROW == 1:
+    launch choice for choice when GATHERED == 0 or M < 2 or M > VERIFY_ROWS or PER_ROW == 1:
         reads (TPW, KSPLIT)
         threadgroups (DECODE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
         shared_bytes (most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2)
-    launch gathered for choice when (GATHERED == 1 or M >= 4) and M >= 2 and M <= 8 and PER_ROW == 0:
+    launch gathered for choice when GATHERED == 1 and M >= 2 and M <= 4 and PER_ROW == 0:
         reads (GATHER_KSPLIT, GATHER_TPW)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
-    launch gathered16 for choice when (GATHERED == 1 or M >= 4) and M > 8 and M <= VERIFY_ROWS and PER_ROW == 0:
+        shared_bytes (CHOICE_NVFP4 * M * CHOICE_OP_BYTES)
+    launch gathered8 for choice when GATHERED == 1 and M >= 5 and M <= 8 and PER_ROW == 0:
+        reads (GATHER_KSPLIT, GATHER_TPW)
+        threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (CHOICE_NVFP4 * M * CHOICE_OP_BYTES)
+    launch gathered16 for choice when GATHERED == 1 and M > 8 and M <= VERIFY_ROWS and PER_ROW == 0:
         reads (GATHER_KSPLIT, GATHER_TPW)
         alike (gathered)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
-    launch stage for summed when (SHARED == 1 or M > 1) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
+    launch stage for summed when M >= 2 and M <= VERIFY_ROWS and any(W, (operands(W) == 3) or ((operands(W) == 1 or operands(W) == 2) and (M > 8 or device.fp4_mma == 0 or 8 * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16 > INBLOCK_SMEM_LIMIT))):
         staging
         threadgroups (M * (K + SHARED), 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -629,6 +638,7 @@ projection routed for cuda:
         reads (GATHER_KSPLIT, GATHER_TPW)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
+        shared_bytes (SUMMED_INBLOCK_SHARED)
     launch gathered16 for summed when M > 8 and M <= VERIFY_ROWS:
         reads (GATHER_KSPLIT, GATHER_TPW)
         alike (gathered)

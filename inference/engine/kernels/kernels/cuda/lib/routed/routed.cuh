@@ -235,7 +235,91 @@ struct GatheredRows {
     __device__ __forceinline__ uint4 octet(const float *, u32 m, u64 k) const {
         return *reinterpret_cast<const uint4 *>(x + (offsets[m] + k) * 2);
     }
+    __device__ __forceinline__ const u8 *packed_row(u32 m) const { return x + offsets[m] * 2; }
 };
+
+// Packed NVFP4 operand row size (16-byte aligned) and compile-time eligibility
+// for in-block shared-memory operand packing in gathered M = 2..8 decode.
+__host__ __device__ constexpr u64 inblock_packed_row_bytes(u64 K) {
+    return (K / 2ull + K / 16ull + 4ull + 15ull) & ~15ull;
+}
+
+template <int RECIPE> __host__ __device__ constexpr bool gathered_inblock_op(u64 K) {
+    if constexpr (projection::FP4_MMA && (RECIPE == 1 || RECIPE == 2)) {
+        constexpr u64 group_limit =
+            SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP < 49152ull ? SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP : 49152ull;
+        constexpr u64 limit = group_limit > 4096ull ? group_limit - 4096ull : 0ull;
+        return 8ull * inblock_packed_row_bytes(K) <= limit;
+    } else {
+        return false;
+    }
+}
+
+// Pack `count <= max_rows` NVFP4 operand rows from `src` at element offsets
+// `offset_of(r)` into dynamic shared memory, returning `PackedPlain`.
+template <int RECIPE, class RowOffset>
+__device__ __forceinline__ projection::PackedPlain pack_inblock_rows(const u8 *src, RowOffset offset_of, u32 count,
+                                                                     u32 max_rows, u64 K) {
+    static_assert(RECIPE == 1 || RECIPE == 2, "in-block packing requires NVFP4 operands");
+    const u64 row_bytes = inblock_packed_row_bytes(K);
+    if (count > max_rows)
+        __trap();
+    projection::require_dynamic_shared((u64)max_rows * row_bytes);
+    extern __shared__ uint4 dynamic_shared[];
+    u8 *const buf = reinterpret_cast<u8 *>(dynamic_shared);
+    using Raw = projection::Plain<projection::Act, projection::AllRows>;
+    if ((K & 15ull) == 0ull && (blockDim.x & 31u) == 0u && blockDim.x >= 32u) {
+        const u32 warp = threadIdx.x >> 5;
+        const u32 warps = blockDim.x >> 5;
+        for (u32 r = warp; r < count; r += warps) {
+            const Raw row{src + offset_of(r) * 2ull, 0ull, projection::AllRows{}};
+            projection::form_packed_row_warp_unbuffered(projection::Operands<RECIPE, Raw>{row}, 0u, K,
+                                                        buf + (u64)r * row_bytes);
+        }
+        __syncthreads();
+    } else {
+        for (u32 r = 0u; r < count; ++r) {
+            const Raw row{src + offset_of(r) * 2ull, 0ull, projection::AllRows{}};
+            projection::form_packed_row(projection::Operands<RECIPE, Raw>{row}, 0u, K, buf + (u64)r * row_bytes);
+            __syncthreads();
+        }
+    }
+    return projection::PackedPlain{buf, row_bytes / 2ull};
+}
+
+// Run a segment GEMV using `pack_inblock_rows<RECIPE>` over dynamic SMEM,
+// optionally bracketing the packing with `seismic_dependency_start()`.
+template <class Shape, int RECIPE, bool WAIT_DEP, class Shared, class RowOffset, class W0, class W1, class Epi>
+__device__ __forceinline__ void gemv_inblock(Shared &shared, const u8 *raw_src, RowOffset offset_of, u32 count,
+                                             u32 max_rows, u64 K, u64 group, u64 N, W0 w0, W1 w1, const Epi &epi) {
+    const auto ready = [&]() {
+        if constexpr (WAIT_DEP)
+            seismic_dependency_start();
+        return pack_inblock_rows<RECIPE>(raw_src, offset_of, count, max_rows, K);
+    };
+    projection::gemv_segment_ready<Shape>(shared, ready, count, K / 64, group, N, w0, w1, epi);
+}
+
+// Run a gathered segment GEMV either by packing rows in-block (`INBLOCK`) or
+// by reading pre-staged `GatheredRows` from `staged_src`.
+template <class Shape, bool INBLOCK, int RECIPE, bool WAIT_DEP, class Shared, class W0, class W1, class Epi>
+__device__ __forceinline__ void gemv_gathered_or_inblock(Shared &shared, const Gathered &table, const u8 *raw_src,
+                                                           const u8 *staged_src, u32 max_rows, u64 K, u64 group,
+                                                           u64 N, W0 w0, W1 w1, const Epi &epi) {
+    if constexpr (INBLOCK) {
+        gemv_inblock<Shape, RECIPE, WAIT_DEP>(
+            shared, raw_src, [&](unsigned r) { return table.rows[r]; }, table.count, max_rows, K, group, N, w0, w1,
+            epi);
+    } else {
+        const GatheredRows rows{staged_src, table.rows};
+        if constexpr (WAIT_DEP) {
+            projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(rows), table.count, K / 64,
+                                                  group, N, w0, w1, epi);
+        } else {
+            projection::gemv_segment<Shape>(shared, rows, table.count, K / 64, group, N, w0, w1, epi);
+        }
+    }
+}
 
 // The grouped expert GEMMs (`routed_experts`, `routed_experts_up`): block
 // tiles of BM rows (32, 64, or 128, derived from problem shape/occupancy via

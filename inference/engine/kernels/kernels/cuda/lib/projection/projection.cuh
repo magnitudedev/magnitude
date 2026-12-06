@@ -608,24 +608,53 @@ struct SharedRow {
     // The sums area of weight stream `stream` (0 or 1).
     __device__ __forceinline__ float *area(int stream) const { return sums + stream * (k / 16); }
 };
-// Whether a GEMV source is a `SharedRow`, which every column reads.
-template <class Pro> constexpr bool is_shared_row = Same<Pro, SharedRow>::value;
+// A one-row NVFP4 GEMV block's packed operand row (`form_packed_row` or
+// pre-staged `PackedRows`), in dynamic shared memory.
+struct PackedSharedRow {
+    const u8 *row;
+    u64 k;
+    static constexpr bool STAGED = false;
+    static constexpr int FACTORS = 0;
+    __device__ __forceinline__ const u8 *packed_row(u32) const { return row; }
+};
+// Whether a GEMV source is a block-shared row (`SharedRow` or `PackedSharedRow`), which every column reads.
+template <class Pro>
+constexpr bool is_shared_row = Same<Pro, SharedRow>::value || Same<Pro, PackedSharedRow>::value;
 // A one-row GEMV block's source: row 0 of the prologue `pro`, formed by the
-// whole block (`form_row`, publishing its factors to `published` when given)
-// at the start of the block's dynamic shared memory: the row, then two areas
-// of K / 16 sums, the K * SHARED_ROW_PAIR_BYTES / 2 bytes every launch of a
-// one-row GEMV block declares (`dense.seismic`).
+// whole block (`form_packed_row` under SM120 FP4 MMA over NVFP4 operands into
+// `PackedSharedRow`, else `form_row` into `SharedRow` with its two areas of
+// K / 16 sums) at the start of the block's dynamic shared memory, within the
+// K * SHARED_ROW_PAIR_BYTES / 2 bytes every one-row GEMV launch declares.
 static_assert(SEISMIC_CONST_SHARED_ROW_PAIR_BYTES == 2 * 2 + 2 * 2 * sizeof(float) / 16,
               "a shared row's two columns: two A elements and their part of two sum areas");
 template <class Pro>
-__device__ __forceinline__ SharedRow shared_row(const Pro &pro, u64 K,
-                                                const element::Out<element::F32> *published = nullptr) {
+__device__ __forceinline__ auto shared_row(const Pro &pro, u64 K,
+                                           const element::Out<element::F32> *published = nullptr) {
     require_dynamic_shared(K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2);
     extern __shared__ uint4 dynamic_shared[];
     u8 *row = reinterpret_cast<u8 *>(dynamic_shared);
-    form_row(pro, 0, K, row, published);
+    if constexpr (FP4_MMA && nvfp4_rows<Pro>::value) {
+        form_packed_row(pro, 0, K, row, published);
+        __syncthreads();
+        return PackedSharedRow{row, K};
+    } else {
+        form_row(pro, 0, K, row, published);
+        __syncthreads();
+        return SharedRow{row, reinterpret_cast<float *>(row + K * 2), K};
+    }
+}
+// Copy a pre-staged `PackedRows` row from global memory into dynamic shared memory.
+__device__ __forceinline__ PackedSharedRow packed_shared_row(const u8 *src, u64 K) {
+    require_dynamic_shared(K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2);
+    extern __shared__ uint4 dynamic_shared[];
+    u8 *row = reinterpret_cast<u8 *>(dynamic_shared);
+    const u64 words = (PackedRows::global(K) + 4) / 4;
+    const u32 *s = reinterpret_cast<const u32 *>(src);
+    u32 *d = reinterpret_cast<u32 *>(row);
+    for (u64 i = threadIdx.x; i < words; i += blockDim.x)
+        d[i] = s[i];
     __syncthreads();
-    return SharedRow{row, reinterpret_cast<float *>(row + K * 2), K};
+    return PackedSharedRow{row, K};
 }
 
 // The int8_rule rows of an INT8 GEMV (`stage_row_s8`'s layout): row m's K
@@ -1065,9 +1094,11 @@ template <bool S8, class WA, class WB> struct GemvPointReaders {
 // The K-split reduction and epilogue of a GEMV group's accumulators (the
 // MMA C-fragment places: (row g, col 2t), (row g, col 2t+1), (row g+8, col
 // 2t), (row g+8, col 2t+1) of each column block).
-template <int TPW, int KSPLIT, int NB, class Epi, class Barrier>
+template <int TPW, int KSPLIT, int NB, bool HW_FP4_MMA = false, bool PAIR = false, class Epi, class Barrier,
+          class Pro = decltype(nullptr)>
 __device__ __forceinline__ void gemv_finish(float (&acc)[2][TPW][NB][4], u32 M, u64 tile0, u64 tiles, u64 rows,
-                                            const Epi &epi, float *reduce, const Barrier &barrier, u32 part) {
+                                            const Epi &epi, float *reduce, const Barrier &barrier, u32 part,
+                                            const Pro &pro = nullptr, u64 K = 0) {
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4;
     const u32 t = lane % 4;
@@ -1087,6 +1118,19 @@ __device__ __forceinline__ void gemv_finish(float (&acc)[2][TPW][NB][4], u32 M, 
             acc[v / (TPW * NB * 4)][(v / (NB * 4)) % TPW][(v / 4) % NB][v % 4] = total;
         }
     }
+    float row_scale[NB][2];
+    if constexpr (HW_FP4_MMA) {
+        if (tile0 < tiles) {
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const u32 m = 8 * nb + 2 * t + c;
+                    row_scale[nb][c] =
+                        m < M ? PackedRows::global(pro.packed_row(is_shared_row<Pro> ? 0u : m), K) : 1.0f;
+                }
+        }
+    }
 #pragma unroll
     for (int i = 0; i < TPW; ++i) {
         const u64 tile = tile0 + i;
@@ -1102,8 +1146,16 @@ __device__ __forceinline__ void gemv_finish(float (&acc)[2][TPW][NB][4], u32 M, 
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     const u32 m = 8 * nb + 2 * t + c;
-                    if (m < M)
-                        epi(m, n, acc[0][i][nb][2 * r + c], acc[1][i][nb][2 * r + c]);
+                    if (m < M) {
+                        float v0 = acc[0][i][nb][2 * r + c];
+                        float v1 = acc[1][i][nb][2 * r + c];
+                        if constexpr (HW_FP4_MMA) {
+                            v0 = __fmul_rn(v0, row_scale[nb][c]);
+                            if constexpr (PAIR)
+                                v1 = __fmul_rn(v1, row_scale[nb][c]);
+                        }
+                        epi(m, n, v0, v1);
+                    }
                 }
         }
     }
@@ -1197,6 +1249,63 @@ __host__ __device__ constexpr GemvStageMode gemv_stage_mode() {
         return GemvStageMode::SingleSuper;
 }
 
+// D += A B over one 64-value k-block on FP4 tensor operations (`FP4_MMA`):
+// `a` the A fragment of E2M1 codes (rows g, g + 8 of registers 0, 1 and 2,
+// 3; values 8t .. 8t + 7 in registers 0 and 1, 32 + 8t .. in 2 and 3), `b`
+// the B fragment (column g, values 8t .. 8t + 7, then 32 + 8t ..), `sa` the
+// four UE4M3 scales of row g (lane t = 0) or g + 8 (t = 1), `sb` column g's
+// (t = 0).
+__device__ __forceinline__ void mma_fp4(float (&d)[4], const u32 (&a)[4], const u32 (&b)[2], u32 sa, u32 sb) {
+#if PROJECTION_FP4_MMA
+    asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32."
+                 "ue4m3 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+#endif
+}
+
+template <int BLOCK_WORDS>
+__device__ __forceinline__ u32 fp4_scale_word(const u32 (&words)[2][BLOCK_WORDS], u32 t, int q) {
+    if constexpr (BLOCK_WORDS == 4) {
+        const bool r1 = (t == 1u);
+        const u32 w0 = r1 ? words[1][0] : words[0][0];
+        const u32 w1 = r1 ? words[1][1] : words[0][1];
+        const u32 w2 = r1 ? words[1][2] : words[0][2];
+        const u32 w3 = r1 ? words[1][3] : words[0][3];
+        return q == 0 ? w0 : q == 1 ? w1 : q == 2 ? w2 : w3;
+    } else {
+        return (t == 1u) ? words[1][q] : words[0][q];
+    }
+}
+
+template <int NB, class Raw, class Blk>
+__device__ __forceinline__ void gemv_issue_fp4(float (&tile_acc)[NB][4], const Raw &raw, const Blk &blk,
+                                               const u32 (&b)[NB][2], const u32 (&sb)[NB], u32 M, u32 t, int q) {
+#if PROJECTION_FP4_MMA
+    const u32 aa[4] = {raw.low.x, raw.low.y, raw.low.z, raw.low.w};
+    const u32 sa = fp4_scale_word(blk.words, t, q);
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb) {
+        if (nb > 0 && 8u * (u32)nb >= M)
+            continue;
+        mma_fp4(tile_acc[nb], aa, b[nb], sa, sb[nb]);
+    }
+#endif
+}
+
+template <int TPW, bool PAIR, class WA, class WB, class Bs>
+__device__ __forceinline__ void unpack_gemv_blocks(const WA &wa, const WB &wb, const Bs &bs,
+                                                   typename WA::Block (&ua)[TPW], typename WB::Block (&ub)[TPW],
+                                                   u64 superblock, u64 tile0, u64 tiles, u32 lane) {
+#pragma unroll
+    for (int i = 0; i < TPW; ++i)
+        if (tile0 + i < tiles) {
+            ua[i] = BlockPipe<WA>::unpack(wa, bs.ba[i], tile0 + i, superblock, lane);
+            if constexpr (PAIR)
+                ub[i] = BlockPipe<WB>::unpack(wb, bs.bb[i], tile0 + i, superblock, lane);
+        }
+}
+
 template <int TPW, int KSPLIT, int NB, class Src, class Ready, class WA, class WB, class Epi, class Barrier>
 __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kblocks, u64 tile0, u64 tiles,
                                                u64 rows, const WA &wa, const WB &wb, const Epi &epi, float *reduce,
@@ -1204,9 +1313,10 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     constexpr bool PAIR = !Same<WB, NoWeight>::value;
     // Both weights read permuted, or neither: the activations follow one order.
     constexpr bool PERMUTED = GemvPermuted<WA>::value && (!PAIR || GemvPermuted<WB>::value);
-    constexpr bool FP4_MMA = packets::nvfp4_operands<WA>::value || (PAIR && packets::nvfp4_operands<WB>::value);
-    static_assert(!FP4_MMA || (packets::nvfp4_operands<WA>::value && (!PAIR || packets::nvfp4_operands<WB>::value)),
+    constexpr bool NVFP4 = packets::nvfp4_operands<WA>::value || (PAIR && packets::nvfp4_operands<WB>::value);
+    static_assert(!NVFP4 || (packets::nvfp4_operands<WA>::value && (!PAIR || packets::nvfp4_operands<WB>::value)),
                   "paired GEMV streams must agree on native FP4 MMA weight layout");
+    constexpr bool HW_FP4_MMA = projection::FP4_MMA && NVFP4;
     // The operand sums each stream's biases take, formed once where both
     // take the same.
     constexpr int SUMS_A = bias_group<WA>, SUMS_B = bias_group<WB>;
@@ -1326,6 +1436,16 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
             form_row_sums<SUMS_B>(pro, pro.area(0));
         __syncthreads();
     }
+
+    u64 packed_scale_bytes = 0ull;
+    const u8 *rp0 = nullptr;
+    if constexpr (HW_FP4_MMA) {
+        packed_scale_bytes = PackedRows::scales(kblocks * 64);
+        if constexpr (NB == 1) {
+            if (ROW || g < M)
+                rp0 = pro.packed_row(ROW ? 0u : g);
+        }
+    }
     // One k-block's compute: over int8_rule rows (`S8Rows`), each half's B
     // fragments and groups, once for every tile, then each tile's weights'
     // halves (`gemv_accumulate_s8`); over 16-bit rows, each k-block's B
@@ -1337,8 +1457,8 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
         S8, decltype(S8Superblock<WB>::raw(wb, *static_cast<const typename S8Superblock<WB>::type *>(nullptr), 0, 0u)),
         typename WB::Raw>::type RawB;
     auto compute_kblock = [&](const RawA (&ra_tile)[TPW], const RawB (&rb_tile)[TPW],
-                              const typename WA::Block (&ba)[TPW], const typename WB::Block (&bb)[TPW], u64 sb, int q) {
-        const u64 kblock = 4 * sb + q;
+                              const typename WA::Block (&ba)[TPW], const typename WB::Block (&bb)[TPW], u64 kblock,
+                              int q) {
         if constexpr (S8) {
             u32 b[2][NB][2];
             float2 x[2][NB][2];
@@ -1375,6 +1495,38 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                         gemv_accumulate_s8<NB, S8_ONE, Src>(acc[1][i], rb_tile[i], wb, cb, h, b[h], x[h]);
                 }
             }
+        } else if constexpr (HW_FP4_MMA) {
+            u32 b[NB][2];
+            u32 sb_row[NB];
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+                if (nb > 0 && 8u * (u32)nb >= M)
+                    continue;
+                const u32 m = 8 * nb + g;
+                const bool feeds = ROW || m < M;
+                if (feeds) {
+                    const u8 *rp = rp0;
+                    if constexpr (NB != 1)
+                        rp = pro.packed_row(ROW ? 0u : m);
+                    const u8 *kp = rp + kblock * 32;
+                    b[nb][0] = *reinterpret_cast<const u32 *>(kp + 4 * t);
+                    b[nb][1] = *reinterpret_cast<const u32 *>(kp + 16 + 4 * t);
+                    sb_row[nb] = t == 0u ? *reinterpret_cast<const u32 *>(rp + packed_scale_bytes + kblock * 4) : 0u;
+                } else {
+                    b[nb][0] = 0u;
+                    b[nb][1] = 0u;
+                    sb_row[nb] = 0u;
+                }
+            }
+#if PROJECTION_FP4_MMA
+#pragma unroll
+            for (int i = 0; i < TPW; ++i)
+                if (tile0 + i < tiles) {
+                    gemv_issue_fp4<NB>(acc[0][i], ra_tile[i], ba[i], b, sb_row, M, t, q);
+                    if constexpr (PAIR)
+                        gemv_issue_fp4<NB>(acc[1][i], rb_tile[i], bb[i], b, sb_row, M, t, q);
+                }
+#endif
         } else {
             const u64 k0 = kblock * 64;
             u32 b[NB][4][2];
@@ -1384,7 +1536,7 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                     continue;
                 const u32 m = 8 * nb + g;
                 const bool feeds = ROW || m < M;
-                if constexpr (FP4_MMA) {
+                if constexpr (NVFP4) {
 #pragma unroll
                     for (int half = 0; half < 2; ++half) {
                         const u64 kbase = k0 + 32 * half + 8 * t;
@@ -1461,32 +1613,32 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     if constexpr (KBLOCK_PIPE) {
         typename WA::Block uba[TPW];
         typename WB::Block ubb[TPW];
-        for (u64 kblock = kblock_begin; kblock < kblock_end; ++kblock) {
-            const u64 sb = kblock / 4;
-            const int q = (int)(kblock % 4);
-            if (kblock == kblock_begin || q == 0) {
-#pragma unroll
-                for (int i = 0; i < TPW; ++i)
-                    if (tile0 + i < tiles) {
-                        uba[i] = BlockPipe<WA>::unpack(wa, blocks.ba[i], tile0 + i, sb, lane);
-                        if constexpr (PAIR)
-                            ubb[i] = BlockPipe<WB>::unpack(wb, blocks.bb[i], tile0 + i, sb, lane);
+        if (kblock_begin < kblock_end) {
+            unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, kblock_begin / 4, tile0, tiles, lane);
+            for (u64 kblock = kblock_begin; kblock < kblock_end; ++kblock) {
+                const u64 superblock = kblock / 4;
+                const int q = (int)(kblock % 4);
+                const bool has_next = kblock + 1 < kblock_end;
+                if constexpr (DOUBLE_KBLOCK) {
+                    KStage next;
+                    if (has_next) {
+                        load_kblock(next, kblock + 1);
+                        if (q == 3)
+                            load_blocks(blocks, superblock + 1);
                     }
-            }
-            if constexpr (DOUBLE_KBLOCK) {
-                KStage next;
-                if (kblock + 1 < kblock_end)
-                    load_kblock(next, kblock + 1);
-                compute_kblock(current.ra, current.rb, uba, ubb, sb, q);
-                current = next;
-                if (q == 3 && kblock + 1 < kblock_end)
-                    load_blocks(blocks, sb + 1);
-            } else {
-                compute_kblock(current.ra, current.rb, uba, ubb, sb, q);
-                if (kblock + 1 < kblock_end) {
-                    load_kblock(current, kblock + 1);
-                    if (q == 3)
-                        load_blocks(blocks, sb + 1);
+                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                    current = next;
+                    if (has_next && q == 3)
+                        unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
+                } else {
+                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                    if (has_next) {
+                        load_kblock(current, kblock + 1);
+                        if (q == 3) {
+                            load_blocks(blocks, superblock + 1);
+                            unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
+                        }
+                    }
                 }
             }
         }
@@ -1494,16 +1646,11 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
         auto compute = [&](const Stage &stage, u64 sb) {
             typename WA::Block uba[TPW];
             typename WB::Block ubb[TPW];
-#pragma unroll
-            for (int i = 0; i < TPW; ++i)
-                if (tile0 + i < tiles) {
-                    uba[i] = BlockPipe<WA>::unpack(wa, stage.ba[i], tile0 + i, sb, lane);
-                    if constexpr (PAIR)
-                        ubb[i] = BlockPipe<WB>::unpack(wb, stage.bb[i], tile0 + i, sb, lane);
-                }
+            unpack_gemv_blocks<TPW, PAIR>(wa, wb, stage, uba, ubb, sb, tile0, tiles, lane);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                if (4 * sb + q >= kblocks)
+                const u64 kblock = 4 * sb + q;
+                if (kblock >= kblocks)
                     break;
                 RawA ra_tile[TPW];
                 RawB rb_tile[TPW];
@@ -1521,7 +1668,7 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                             rb_tile[i] = wb.raw(stage.rb[i], q, lane);
                     }
                 }
-                compute_kblock(ra_tile, rb_tile, uba, ubb, sb, q);
+                compute_kblock(ra_tile, rb_tile, uba, ubb, kblock, q);
             }
         };
         for (u64 sb = begin; sb < end; ++sb) {
@@ -1538,7 +1685,8 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
             }
         }
     }
-    gemv_finish<TPW, KSPLIT, NB>(acc, M, tile0, tiles, rows, epi, reduce, barrier, part);
+    gemv_finish<TPW, KSPLIT, NB, (!S8 && HW_FP4_MMA), PAIR>(acc, M, tile0, tiles, rows, epi, reduce, barrier, part,
+                                                           pro, kblocks * 64);
 }
 
 // One k-block of an entry-order GEMV (`W::GEMV_ENTRIES`) for one tile:
@@ -2799,11 +2947,15 @@ __device__ __forceinline__ float scale_factor(const u8 *scale, u64 extent, u64 s
 template <bool C, class T = void> struct EnableIf {};
 template <class T> struct EnableIf<true, T> { using type = T; };
 
+template <class T> struct StripConst { using type = T; };
+template <class T> struct StripConst<const T> { using type = T; };
+
 // Epilogue trait for 16-bit row-wise output epilogues eligible for
 // SMEM-coalesced 128-bit global stores (`gemm_publish_coalesced`).
-template <class Epi, class = void> struct CoalescedEpi {
+template <class Epi, class = void> struct CoalescedEpiImpl {
     static constexpr bool SUPPORTED = false;
 };
+template <class Epi> struct CoalescedEpi : CoalescedEpiImpl<typename StripConst<Epi>::type> {};
 template <class Epi, class = void> struct HasEvalCoalesced {
     static constexpr bool value = false;
 };
@@ -2917,7 +3069,7 @@ template <class E, bool ENTRIES, bool GROUP64, class InnerEpi> struct FusedS8Epi
     }
 };
 template <class Epi>
-struct CoalescedEpi<Epi, decltype(void(sizeof(typename Epi::TargetElement)))> {
+struct CoalescedEpiImpl<Epi, decltype(void(sizeof(typename Epi::TargetElement)))> {
     using E = typename Epi::TargetElement;
     static constexpr bool SUPPORTED = (E::bytes == 2);
     __device__ static __forceinline__ bool is_aligned16(const Epi &epi) { return epi.is_aligned16(); }
@@ -2925,7 +3077,7 @@ struct CoalescedEpi<Epi, decltype(void(sizeof(typename Epi::TargetElement)))> {
     __device__ static __forceinline__ element::Out<E> row_out(const Epi &epi, u32 m) { return epi.row_out(m); }
 };
 template <class Epi>
-struct CoalescedEpi<Scaled<Epi>, typename EnableIf<CoalescedEpi<Epi>::SUPPORTED>::type> {
+struct CoalescedEpiImpl<Scaled<Epi>, typename EnableIf<CoalescedEpi<Epi>::SUPPORTED>::type> {
     using Inner = CoalescedEpi<Epi>;
     using E = typename Inner::E;
     static constexpr bool SUPPORTED = true;
@@ -4021,21 +4173,6 @@ __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::
             run_mi(mi);
         }
     }
-}
-
-// D += A B over one 64-value k-block on FP4 tensor operations (`FP4_MMA`):
-// `a` the A fragment of E2M1 codes (rows g, g + 8 of registers 0, 1 and 2,
-// 3; values 8t .. 8t + 7 in registers 0 and 1, 32 + 8t .. in 2 and 3), `b`
-// the B fragment (column g, values 8t .. 8t + 7, then 32 + 8t ..), `sa` the
-// four UE4M3 scales of row g (lane t = 0) or g + 8 (t = 1), `sb` column g's
-// (t = 0).
-__device__ __forceinline__ void mma_fp4(float (&d)[4], const u32 (&a)[4], const u32 (&b)[2], u32 sa, u32 sb) {
-#if PROJECTION_FP4_MMA
-    asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32."
-                 "ue4m3 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
-#endif
 }
 
 // One warp's multiply of the share's staged k-block `index` (in stage
@@ -5389,7 +5526,7 @@ __device__ __forceinline__ void stage_projection_row(const Pro &pro, u32 m, u32 
                   "activation quantization and coefficient conversion are distinct policies");
     if (rows <= GEMV_ROWS) {
         if constexpr (Pro::STAGED)
-            form_row(pro, m, K, staged);
+            form_gemv_row(pro, m, K, staged);
     } else if constexpr (S8 && MIXED_S8) {
         stage_row_s8_and_act<GEMM_ENTRIES, typename Operands::Storage, GROUP64>(
             pro, m, K, staged, staged + (u64)rows * K * 2, reinterpret_cast<float2 *>(groups));
@@ -5408,9 +5545,12 @@ template <bool STAGED, class Pro> struct GemvSourceOf {
     __device__ static __forceinline__ type make(const Pro &pro, u64, const u8 *) { return pro; }
 };
 template <class Pro> struct GemvSourceOf<true, Pro> {
-    using type = Plain<Act, AllRows>;
+    using type = typename element::Select<FP4_MMA && nvfp4_rows<Pro>::value, PackedPlain, Plain<Act, AllRows>>::type;
     __device__ static __forceinline__ type make(const Pro &, u64 K, const u8 *staged) {
-        return type{staged, K, AllRows{}};
+        if constexpr (FP4_MMA && nvfp4_rows<Pro>::value)
+            return type{staged, K};
+        else
+            return type{staged, K, AllRows{}};
     }
 };
 template <class Pro> using GemvSource = GemvSourceOf<Pro::STAGED, Pro>;
@@ -5426,6 +5566,13 @@ template <class Pro> __device__ __forceinline__ auto shared_row_after_dependency
     return [=] {
         seismic_dependency_start();
         return shared_row(pro, K);
+    };
+}
+// `packed_shared_row` once the previous launch is done.
+__device__ __forceinline__ auto packed_shared_row_after_dependency(const u8 *src, u64 K) {
+    return [=] {
+        seismic_dependency_start();
+        return packed_shared_row(src, K);
     };
 }
 // The INT8 GEMV's sources once the previous launch is done: a one-row

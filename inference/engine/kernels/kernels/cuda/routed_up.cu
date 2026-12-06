@@ -44,7 +44,7 @@ __global__ void routed_up_choice(SEISMIC_KERNEL_PARAMS) {
     const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));
     const projection::u64 m = blockIdx.y / SEISMIC_DIM_K, k = blockIdx.y % SEISMIC_DIM_K;
     // Block-collective: before any warp leaves.
-    const projection::SharedRow pro = projection::shared_row(
+    const auto pro = projection::shared_row(
         Pro{Raw{normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * 2, SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},
         SEISMIC_DIM_H);
     const projection::u64 expert = (projection::u64)routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1];
@@ -78,9 +78,9 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
 #ifdef SEISMIC_FORMING_ROUTED_UP_STAGE
 // Each normalized row as quantized operands, once for every expert.
 __global__ void routed_up_stage(SEISMIC_KERNEL_PARAMS) {
-    projection::form_row(Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
-                                 SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},
-                         blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
+    projection::form_gemv_row(Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+                                      SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},
+                              blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
 }
 #endif
 
@@ -95,35 +95,45 @@ __global__ void routed_up_stage(SEISMIC_KERNEL_PARAMS) {
         const int ex = routed::route(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1, slots, c);  \
         return routed::ChoiceKey{ex, UP_SOURCE(c / slots, c % slots, ex).code, true};                      \
     };                                                                                                     \
-    if (!routed::gather(table, record, routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,           \
-                        (unsigned)SEISMIC_DIM_M, slots, choice, GATHERED_STRIDE, SEISMIC_RESULT_0_STRIDE_0, \
-                        SEISMIC_RESULT_0_STRIDE_1))                                                        \
-        return;                                                                                            \
-    const projection::u64 expert = (projection::u64)table.expert;                                          \
-    const slab::Matrix weights = UP_WEIGHTS(choice / slots, choice % slots, (int)expert);                  \
-    if (weights.stack == nullptr) {                                                                        \
-        for (unsigned r = 0; r < table.count; ++r)                                                         \
-            routed::zero_block_rows<Shape>(SEISMIC_DIM_F, [&](projection::u64 n) {                         \
-                SEISMIC_RESULT_0_OUT.put(table.products[r] + n, 0.0f);                                     \
-            });                                                                                            \
-        return;                                                                                            \
-    }                                                                                                      \
-    projection::stage_points(Readers{});                                                                   \
-    const projection::u64 group = Shape::tile_group();                                                     \
-    const auto epi = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                     \
-        routed::ChoiceRows<Epi>{Epi{SEISMIC_RESULT_0_OUT, 0, (int)SEISMIC_PARAM_ACTIVATION},               \
-                                table.products},                                                           \
-        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                     \
-                                 SEISMIC_UP_SCALE_STRIDE_0, expert),                                       \
-        1.0f);                                                                                             \
-    projection::gemv_segment<Shape>(shared, routed::GatheredRows{GATHERED_ROWS, table.rows}, table.count,  \
-                                    SEISMIC_DIM_H / 64, group, SEISMIC_DIM_F,                              \
-                                    PACKETS_MATRIX(KERNEL_W0, weights), projection::NoWeight{}, epi);
+    constexpr bool INBLOCK_OP = (NB == 1) && routed::gathered_inblock_op<RECIPE>(SEISMIC_DIM_H);               \
+    const projection::u64 gather_stride = INBLOCK_OP ? SEISMIC_NORMALIZED_STRIDE_0 : GATHERED_STRIDE;          \
+    if (!routed::gather(table, record, routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,               \
+                        (unsigned)SEISMIC_DIM_M, slots, choice, gather_stride, SEISMIC_RESULT_0_STRIDE_0,      \
+                        SEISMIC_RESULT_0_STRIDE_1))                                                            \
+        return;                                                                                                \
+    const projection::u64 expert = (projection::u64)table.expert;                                              \
+    const slab::Matrix weights = UP_WEIGHTS(choice / slots, choice % slots, (int)expert);                      \
+    if (weights.stack == nullptr) {                                                                            \
+        for (unsigned r = 0; r < table.count; ++r)                                                             \
+            routed::zero_block_rows<Shape>(SEISMIC_DIM_F, [&](projection::u64 n) {                             \
+                SEISMIC_RESULT_0_OUT.put(table.products[r] + n, 0.0f);                                         \
+            });                                                                                                \
+        return;                                                                                                \
+    }                                                                                                          \
+    projection::stage_points(Readers{});                                                                       \
+    const projection::u64 group = Shape::tile_group();                                                         \
+    const auto epi = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                         \
+        routed::ChoiceRows<Epi>{Epi{SEISMIC_RESULT_0_OUT, 0, (int)SEISMIC_PARAM_ACTIVATION},                   \
+                                table.products},                                                               \
+        projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                         \
+                                 SEISMIC_UP_SCALE_STRIDE_0, expert),                                           \
+        1.0f);                                                                                                 \
+    routed::gemv_gathered_or_inblock<Shape, INBLOCK_OP, RECIPE, false>(                                         \
+        shared, table, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), GATHERED_ROWS, (unsigned)SEISMIC_DIM_M,         \
+        SEISMIC_DIM_H, group, SEISMIC_DIM_F, PACKETS_MATRIX(KERNEL_W0, weights), projection::NoWeight{}, epi);
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_GATHERED
 template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0>())
 __global__ void routed_up_gathered(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_UP_GATHERED_BODY(1)
+}
+#endif
+
+#ifdef SEISMIC_FORMING_ROUTED_UP_GATHERED8
+template <int GATHER_KSPLIT, int GATHER_TPW>
+__launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks_tpw<1, GATHER_TPW, packets::W0>())
+__global__ void routed_up_gathered8(SEISMIC_KERNEL_PARAMS) {
     ROUTED_UP_GATHERED_BODY(1)
 }
 #endif

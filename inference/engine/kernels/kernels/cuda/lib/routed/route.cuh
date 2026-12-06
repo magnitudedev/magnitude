@@ -68,4 +68,14 @@ __device__ __forceinline__ void select_row(Logit logit, const Selection &out, un
     out.coefficient.put(row * out.coefficient_row, 1.0f / (1.0f + expf(-logit(SEISMIC_DIM_E))));
 }
 
+// The winning block's multi-row selection over [M, E + 1] logits in global scratch.
+static __device__ __noinline__ void select_rows(const Selection &out, const float *logits, unsigned M,
+                                                const seismic_words_t &seismic_words_value) {
+    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
+    for (unsigned row = warp; row < M; row += warps) {
+        const float *row_logits = logits + static_cast<unsigned long long>(row) * (SEISMIC_DIM_E + 1);
+        select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, out, row, lane, seismic_words_value);
+    }
+}
+
 } // namespace route
