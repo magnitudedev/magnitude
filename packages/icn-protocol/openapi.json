@@ -9970,6 +9970,67 @@
           }
         ]
       },
+      "ResponseCompactionInput": {
+        "type": "object",
+        "required": [
+          "type",
+          "encrypted_content"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseCompactionInputType"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encrypted_content": {
+            "type": "string"
+          }
+        }
+      },
+      "ResponseCompactionInputType": {
+        "type": "string",
+        "enum": [
+          "compaction"
+        ]
+      },
+      "ResponseCompactionTrigger": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseCompactionTriggerType"
+          }
+        }
+      },
+      "ResponseCompactionTriggerType": {
+        "type": "string",
+        "enum": [
+          "compaction_trigger"
+        ]
+      },
+      "ResponseConfigurationUpdate": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseConfigurationUpdateType"
+          }
+        }
+      },
+      "ResponseConfigurationUpdateType": {
+        "type": "string",
+        "enum": [
+          "configuration_update"
+        ]
+      },
       "ResponseContentBlock": {
         "oneOf": [
           {
@@ -10493,6 +10554,15 @@
           },
           {
             "$ref": "#/components/schemas/ResponseFunctionCallOutput"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseCompactionInput"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseCompactionTrigger"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseConfigurationUpdate"
           }
         ]
       },
@@ -10815,6 +10885,28 @@
                 "type": "string",
                 "enum": [
                   "function_call"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "encrypted_content",
+              "type"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "encrypted_content": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "compaction"
                 ]
               }
             }

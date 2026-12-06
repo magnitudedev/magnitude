@@ -3162,6 +3162,55 @@ export const ResolvedModelInstallation = S.extend(
 export type ResolvedModelInstallation = S.Schema.Type<typeof ResolvedModelInstallation>
 export type ResolvedModelInstallationEncoded = S.Schema.Encoded<typeof ResolvedModelInstallation>
 
+export const ResponseCompactionInput = S.extend(
+  S.Struct({
+    encrypted_content: S.String,
+    id: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
+    type: S.suspend(
+      (): S.Schema<ResponseCompactionInputType, ResponseCompactionInputTypeEncoded> => ResponseCompactionInputType,
+    ),
+  }),
+  S.Record({ key: S.String, value: JsonValue }),
+)
+export type ResponseCompactionInput = S.Schema.Type<typeof ResponseCompactionInput>
+export type ResponseCompactionInputEncoded = S.Schema.Encoded<typeof ResponseCompactionInput>
+
+export const ResponseCompactionInputType = S.Literal("compaction")
+export type ResponseCompactionInputType = S.Schema.Type<typeof ResponseCompactionInputType>
+export type ResponseCompactionInputTypeEncoded = S.Schema.Encoded<typeof ResponseCompactionInputType>
+
+export const ResponseCompactionTrigger = S.extend(
+  S.Struct({
+    type: S.suspend(
+      (): S.Schema<ResponseCompactionTriggerType, ResponseCompactionTriggerTypeEncoded> =>
+        ResponseCompactionTriggerType,
+    ),
+  }),
+  S.Record({ key: S.String, value: JsonValue }),
+)
+export type ResponseCompactionTrigger = S.Schema.Type<typeof ResponseCompactionTrigger>
+export type ResponseCompactionTriggerEncoded = S.Schema.Encoded<typeof ResponseCompactionTrigger>
+
+export const ResponseCompactionTriggerType = S.Literal("compaction_trigger")
+export type ResponseCompactionTriggerType = S.Schema.Type<typeof ResponseCompactionTriggerType>
+export type ResponseCompactionTriggerTypeEncoded = S.Schema.Encoded<typeof ResponseCompactionTriggerType>
+
+export const ResponseConfigurationUpdate = S.extend(
+  S.Struct({
+    type: S.suspend(
+      (): S.Schema<ResponseConfigurationUpdateType, ResponseConfigurationUpdateTypeEncoded> =>
+        ResponseConfigurationUpdateType,
+    ),
+  }),
+  S.Record({ key: S.String, value: JsonValue }),
+)
+export type ResponseConfigurationUpdate = S.Schema.Type<typeof ResponseConfigurationUpdate>
+export type ResponseConfigurationUpdateEncoded = S.Schema.Encoded<typeof ResponseConfigurationUpdate>
+
+export const ResponseConfigurationUpdateType = S.Literal("configuration_update")
+export type ResponseConfigurationUpdateType = S.Schema.Type<typeof ResponseConfigurationUpdateType>
+export type ResponseConfigurationUpdateTypeEncoded = S.Schema.Encoded<typeof ResponseConfigurationUpdateType>
+
 export const ResponseContentBlock = S.Union(
   S.extend(
     S.Struct({
@@ -3371,6 +3420,11 @@ export const ResponseInputItem = S.Union(
   S.suspend((): S.Schema<ResponseReasoningInput, ResponseReasoningInputEncoded> => ResponseReasoningInput),
   S.suspend((): S.Schema<ResponseFunctionCall, ResponseFunctionCallEncoded> => ResponseFunctionCall),
   S.suspend((): S.Schema<ResponseFunctionCallOutput, ResponseFunctionCallOutputEncoded> => ResponseFunctionCallOutput),
+  S.suspend((): S.Schema<ResponseCompactionInput, ResponseCompactionInputEncoded> => ResponseCompactionInput),
+  S.suspend((): S.Schema<ResponseCompactionTrigger, ResponseCompactionTriggerEncoded> => ResponseCompactionTrigger),
+  S.suspend(
+    (): S.Schema<ResponseConfigurationUpdate, ResponseConfigurationUpdateEncoded> => ResponseConfigurationUpdate,
+  ),
 )
 export type ResponseInputItem = S.Schema.Type<typeof ResponseInputItem>
 export type ResponseInputItemEncoded = S.Schema.Encoded<typeof ResponseInputItem>
@@ -3500,6 +3554,14 @@ export const ResponseOutputItem = S.Union(
       name: S.String,
       status: S.String,
       type: S.Literal("function_call"),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.Struct({
+      encrypted_content: S.String,
+      id: S.String,
+      type: S.Literal("compaction"),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
