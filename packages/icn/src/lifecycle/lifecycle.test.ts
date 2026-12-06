@@ -47,7 +47,7 @@ const config = (host: "127.0.0.1" | "::1" = "127.0.0.1") =>
       modelStore: Option.some("/data/models"),
       cacheRoot: Option.some("/data/cache"),
       localModelsConfigurationFile: "/data/cache/local-models-configuration.json",
-      localModels: { roots: [], added: [], hidden: [], drafters: [] },
+      localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
     }),
     host,
     startupTimeout: Duration.seconds(30),
@@ -119,6 +119,7 @@ describe("ICN managed launch", () => {
           added: [],
           hidden: ["hf:owner/repo/model.gguf"],
           drafters: [],
+          contexts: Option.none(),
         },
       })).pipe(Effect.provide(BunContext.layer)));
       expect(JSON.parse(await Bun.file(file).text())).toEqual({
@@ -141,6 +142,7 @@ describe("ICN managed launch", () => {
         added: [],
         hidden: [`hf:owner/repo/model-${index}.gguf`],
         drafters: [],
+        contexts: Option.none(),
       });
       // Before, every writer staged at `${file}.pending`: one renamed another's half-written file
       // or found its own gone.
@@ -154,7 +156,12 @@ describe("ICN managed launch", () => {
         { concurrency: "unbounded" },
       ).pipe(Effect.provide(BunContext.layer)));
       const landed = JSON.parse(await Bun.file(file).text());
-      expect(Array.from({ length: 16 }, (_, index) => snapshot(index))).toContainEqual(landed);
+      expect(Array.from({ length: 16 }, (_, index) => ({
+        roots: [],
+        added: [],
+        hidden: [`hf:owner/repo/model-${index}.gguf`],
+        drafters: [],
+      }))).toContainEqual(landed);
       expect(await readdir(directory)).toEqual(["local-models.json"]);
     } finally {
       await rm(directory, { recursive: true, force: true });

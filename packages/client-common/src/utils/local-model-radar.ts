@@ -256,7 +256,10 @@ export const localModelMemoryParts = (assessment: Extract<ModelAssessment, { rea
 ]
 
 /** The full context a fitting model is served below, which this computer has no memory for. */
-export const localModelUnservedContext = (assessment: Extract<ModelAssessment, { readonly _tag: "Fits" }>): Option.Option<string> =>
-  assessment.served.contextLength < assessment.profile.contextLength
+export const localModelUnservedContext = (
+  assessment: Extract<ModelAssessment, { readonly _tag: "Fits" }>,
+  contextChoice?: LocalModel["contextChoice"],
+): Option.Option<string> =>
+  contextChoice?._tag !== "Fixed" && assessment.served.contextLength < assessment.profile.contextLength
     ? Option.some(`full ${formatContext(assessment.profile.contextLength)} doesn’t fit`)
     : Option.none()

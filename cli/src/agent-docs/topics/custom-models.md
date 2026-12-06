@@ -81,6 +81,27 @@ recommended drafter isn't on this computer shows "Faster with a drafter · Add";
 app's included, is used where it is and never downloaded. When a recommended model's drafter gets a new revision,
 `models list` shows Update for every model using it; `models pull <model-id>` downloads it.
 
+## Context window
+
+By default, every model uses `auto`: the largest fitting context rung of at least 32K on this
+computer (`32K, 48K, 64K, 96K, 128K, 192K, 256K, 384K, 512K, 768K, 1M`, plus the model's exact
+native limit).
+
+You can inspect all assessed rungs (including smaller rungs down to 4K for tight quants or faster
+MoE residency) or pin a specific rung per model:
+
+```text
+magnitude models context <model-id>
+magnitude models context <model-id> 48k
+magnitude models context <model-id> auto
+magnitude models pull <owner/repo:QUANT> --context 24k
+```
+
+`models pull --context <size>` assesses fit at that context size and saves it with the model so
+tight quants that fit below 32K can be downloaded without `--force`. Changing context on an idle
+loaded model unloads it immediately and loads at the new size on the next request; an active
+generation is never interrupted.
+
 ## What's on this computer
 
 `models list` lists recommended models on this computer and every custom model with its quant, size,

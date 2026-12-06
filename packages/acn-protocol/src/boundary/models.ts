@@ -20,6 +20,9 @@ import {
   AddedModelSchema,
   CandidateInspectionUpdateSchema,
   CandidateInspectionSchema,
+  ContextCandidatesResponseSchema,
+  ContextChoiceSchema,
+  ContextTargetSchema,
   DrafterCandidateSchema,
   DrafterChoiceSchema,
   DrafterTargetSchema,
@@ -105,7 +108,10 @@ const SetFavorite = Rpc.make("SetModelFavorite", {
 
 /** A catalog model not yet on this computer that needs more memory than it can provide is refused (ModelVersionNotRunnable). */
 const SyncLocalModel = Rpc.make("SyncLocalModel", {
-  payload: Schema.Struct({ modelId: ModelIdSchema }),
+  payload: Schema.Struct({
+    modelId: ModelIdSchema,
+    context: Schema.optionalWith(ContextChoiceSchema, { as: "Option", exact: true }),
+  }),
   success: Schema.Struct({ outcome: LocalModelSyncOutcomeSchema }),
   error: Schema.Union(LocalInferenceError, ModelVersionNotRunnable),
 }).pipe(atMostOnce)
@@ -247,6 +253,15 @@ const ListDrafterCandidates = Rpc.make("ListDrafterCandidates", {
   error: ModelCandidateError,
 }).pipe(replaySafe)
 
+/** Context rungs for a model or candidate, assessed from its native limit down to 4K. */
+const ListContextRungs = Rpc.make("ListContextRungs", {
+  payload: Schema.Struct({
+    target: ContextTargetSchema,
+  }),
+  success: ContextCandidatesResponseSchema,
+  error: ModelCandidateError,
+}).pipe(replaySafe)
+
 const ListModelLocations = Rpc.make("ListModelLocations", {
   payload: Schema.Struct({}),
   success: Schema.Struct({ locations: Schema.Array(ModelLocationSchema) }),
@@ -265,6 +280,7 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
     revision: optional(NonEmptyString),
     version: optional(NonEmptyString),
     drafter: DrafterChoiceSchema,
+    context: optional(ContextChoiceSchema),
     force: Schema.Boolean,
   }),
   success: AddedModelSchema,
@@ -275,6 +291,13 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
 const SetModelDrafter = Rpc.make("SetModelDrafter", {
   payload: Schema.Struct({ modelId: ModelIdSchema, drafter: DrafterChoiceSchema }),
   success: Schema.Struct({ drafter: optional(DrafterCandidateSchema), drafterDownloadStarted: Schema.Boolean }),
+  error: CustomModelMutationError,
+}).pipe(atMostOnce)
+
+/** Sets or resets a model's context window (Auto or Fixed rung in tokens). */
+const SetModelContext = Rpc.make("SetModelContext", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, context: ContextChoiceSchema }),
+  success: Schema.Struct({ context: ContextChoiceSchema }),
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 
@@ -335,9 +358,11 @@ export const Models = {
   streamModelCandidateInspection: StreamModelCandidateInspection,
   inspectModelCandidate: InspectModelCandidate,
   listDrafterCandidates: ListDrafterCandidates,
+  listContextRungs: ListContextRungs,
   listModelLocations: ListModelLocations,
   addHuggingFaceModel: AddHuggingFaceModel,
   setModelDrafter: SetModelDrafter,
+  setModelContext: SetModelContext,
   hideModel: HideModel,
   unhideModel: UnhideModel,
   addModelFolder: AddModelFolder,

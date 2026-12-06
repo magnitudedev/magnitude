@@ -10,13 +10,14 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 
 use magnitude_engine::assessment::{
-    AssessmentSetup, AssessmentStructure, DrafterVerdict as EngineDrafterVerdict,
-    HeaderExtent as EngineHeaderExtent,
+    AssessmentSetup, AssessmentStructure, ContextRungAssessment,
+    DrafterVerdict as EngineDrafterVerdict, HeaderExtent as EngineHeaderExtent,
     ModelAssessment as EngineAssessment, ModelAssessmentError,
     ModelCapabilities as EngineCapabilities, ModelExecution, ModelPackagePaths,
     ModelResidency as EngineResidency, Performance, PreparedModelAssessment,
     ProjectorVerdict as EngineProjectorVerdict, SpeculativeMethod as EngineSpeculativeMethod,
-    finish_model_assessment, header_refusal, prepare_model_assessment,
+    assess_context_rungs, assess_tight_fit_context, context_rungs,
+    finish_model_assessment_at_tiers, header_refusal, prepare_model_assessment,
     prepare_model_assessment_from,
 };
 use magnitude_artifacts::gguf::{Directory, HeaderSource};
@@ -25,14 +26,14 @@ use magnitude_engine::fingerprint::ModelFingerprint as EngineModelFingerprint;
 use magnitude_engine::options::{ModelMethod, PROFILE_SEQUENCES};
 use magnitude_executor::assessment::{DomainFit, ExecutionFit, ExecutionShortfall, PerformanceEstimate};
 use magnitude_service_contracts::models::{
-    AssessmentEnvironmentId, DrafterVerdict, DrafterWithheldReason, InstalledModelPackages as _,
-    KernelStatic,
-    KnownUnsupportedReason, MemoryAssessment, MemoryBreakdown, ModelAssessment, ModelPlacement, ModelAssessmentId,
-    ModelAssessmentProfile, ModelBundleInput, ModelCapabilities, ModelFailure, ModelFingerprint,
-    ModelPackageOperand, ModelPerformance, ModelReasoningCapabilities, ModelResidency,
-    ModelServingConfiguration, PerformanceEvidence, ProjectorVerdict, ResolvedServableModelBundle, ServableModelBundle,
-    SpeculativeDraftSource, SpeculativeDraftSourceInput, SpeculativeMethod,
-    ColdExperts, StreamedBank, StreamedBankParts, UnsupportedReason, WeightTypeCount,
+    AssessmentEnvironmentId, ColdExperts, ContextChoice, DrafterVerdict, DrafterWithheldReason,
+    InstalledModelPackages as _, KernelStatic, KnownUnsupportedReason, MemoryAssessment,
+    MemoryBreakdown, ModelAssessment, ModelAssessmentId, ModelAssessmentProfile, ModelBundleInput,
+    ModelCapabilities, ModelFailure, ModelFingerprint, ModelPackageOperand, ModelPerformance,
+    ModelPlacement, ModelReasoningCapabilities, ModelResidency, ModelServingConfiguration,
+    PerformanceEvidence, ProjectorVerdict, ResolvedServableModelBundle, ServableModelBundle,
+    SpeculativeDraftSource, SpeculativeDraftSourceInput, SpeculativeMethod, StreamedBank,
+    StreamedBankParts, TightFitContext, UnsupportedReason, WeightTypeCount,
 };
 use magnitude_service_contracts::{ComponentRole, InventoryError, MemoryDomainId, ResolvedModel};
 use magnitude_service_models::{
@@ -247,6 +248,14 @@ impl ModelAssessor {
         self.model_domains.model_drafter_withheld(model_id)
     }
 
+    /// The serving context choice configured for `model_id` (`Auto` when none is set).
+    pub fn model_context_choice(
+        &self,
+        model_id: &magnitude_service_contracts::models::ModelId,
+    ) -> ContextChoice {
+        self.model_domains.model_context_choice(model_id)
+    }
+
     pub fn configuration_for(
         &self,
         subject: &magnitude_service_contracts::models::ModelAssessmentSubject,
@@ -254,15 +263,17 @@ impl ModelAssessor {
         self.model_domains.assessment_configuration(subject)
     }
 
-    /// The work of assessing `configuration` at `profile` in `environment`.
+    /// The work of assessing `configuration` at `profile` and `context_choice` in `environment`.
     pub fn work_for(
         environment: &Arc<AssessmentEnvironment>,
         configuration: ModelServingConfiguration,
         profile: magnitude_service_contracts::models::ServingProfile,
+        context_choice: ContextChoice,
     ) -> AssessmentWork {
         let profile = ModelAssessmentProfile {
             performance_context_tokens: performance_depths(profile.context_length),
             profile,
+            context_choice,
         };
         let bundle = servable_model_bundle_key_for_bundle(&configuration.bundle);
         AssessmentWork {
@@ -271,6 +282,24 @@ impl ModelAssessor {
             profile,
             configuration,
         }
+    }
+
+    /// Evaluate every selectable context rung for `bundle` in the current environment, reusing the
+    /// preparation cache.
+    pub(crate) async fn assess_rungs_for_bundle(
+        &self,
+        bundle: ServableModelBundle,
+    ) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
+        let environment = self.environment();
+        let prepared = self
+            .prepare_bundle_cached(&environment, bundle)
+            .await
+            .map_err(|failure| InventoryError::ModelOperation {
+                code: failure.code,
+                message: failure.message,
+                retryable: failure.retryable,
+            })?;
+        assess_rungs_prepared(prepared, environment).await
     }
 
     pub(crate) fn preparation_cell(
@@ -611,18 +640,105 @@ fn draft_weights(draft: &ResolvedModel) -> Result<PathBuf, InventoryError> {
     }
 }
 
+pub(crate) async fn assess_rungs_prepared(
+    prepared: Arc<PreparedModelAssessment>,
+    environment: Arc<AssessmentEnvironment>,
+) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
+    let context_limit = match prepared.as_ref() {
+        PreparedModelAssessment::Unsupported { .. } => return Ok(None),
+        PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
+    };
+    let depths = performance_depths(context_limit);
+    let engine_environment = Arc::clone(&environment);
+    let rungs = magnitude_service_utils::blocking::run(move || {
+        assess_context_rungs(&prepared, &engine_environment.setup, &depths, PROFILE_SEQUENCES)
+    })
+    .await
+    .map_err(|error| InventoryError::ModelOperation {
+        code: "assessment_failed".to_owned(),
+        message: error.to_string(),
+        retryable: true,
+    })?;
+    Ok(rungs.map(|rungs| (context_limit, rungs)))
+}
+
+pub(crate) fn tiers_for_choice(
+    prepared: &PreparedModelAssessment,
+    context_choice: ContextChoice,
+) -> Result<Option<Vec<u32>>, InventoryError> {
+    let ContextChoice::Fixed { tokens } = context_choice else {
+        return Ok(None);
+    };
+    let PreparedModelAssessment::Planned { facts, .. } = prepared else {
+        return Ok(None);
+    };
+    let valid = context_rungs(facts.context_limit);
+    if !valid.contains(&tokens) {
+        return Err(InventoryError::InvalidRequest(format!(
+            "{tokens} is not a supported context rung for this model (max {})",
+            facts.context_limit
+        )));
+    }
+    Ok(Some(vec![tokens]))
+}
+
+pub(crate) fn tight_fit_from_execution(execution: Option<ModelExecution>) -> Option<TightFitContext> {
+    let ModelExecution::Fits { fit, residency } = execution? else {
+        return None;
+    };
+    let samples = match &residency {
+        EngineResidency::Resident { performance }
+        | EngineResidency::Streamed { performance, .. } => match performance {
+            Performance::Estimated(samples) => Some(samples.as_slice()),
+            Performance::Pending | Performance::Unavailable { .. } => None,
+        },
+    };
+    let estimated_tokens_per_second = samples.and_then(|samples| {
+        samples
+            .iter()
+            .find(|sample| sample.context_tokens == fit.fit_context_tokens)
+            .or_else(|| samples.last())
+            .map(|sample| sample.tokens_per_second)
+    });
+    Some(TightFitContext {
+        tokens: fit.fit_context_tokens,
+        estimated_tokens_per_second,
+    })
+}
+
 async fn assess_prepared(
     prepared: Arc<PreparedModelAssessment>,
     bundle_key: &ServableModelBundleKey,
     profile: ModelAssessmentProfile,
     environment: Arc<AssessmentEnvironment>,
 ) -> Result<CachedModelAssessment, InventoryError> {
+    let tiers_override = tiers_for_choice(&prepared, profile.context_choice)?;
     let depths = profile.performance_context_tokens.clone();
+    let check_tight_fit = profile.context_choice.is_auto();
     let engine_environment = Arc::clone(&environment);
     let started = std::time::Instant::now();
     let assessed = magnitude_service_utils::blocking::run(move || {
         let setup = &engine_environment.setup;
-        finish_model_assessment(&prepared, setup, &depths, PROFILE_SEQUENCES)
+        let outcome = finish_model_assessment_at_tiers(
+            &prepared,
+            setup,
+            tiers_override.as_deref(),
+            &depths,
+            PROFILE_SEQUENCES,
+        )?;
+        let tight_fit = if check_tight_fit
+            && matches!(
+                outcome,
+                EngineAssessment::Assessed {
+                    execution: ModelExecution::DoesNotFit(_),
+                    ..
+                }
+            ) {
+            assess_tight_fit_context(&prepared, setup, &depths, PROFILE_SEQUENCES)?
+        } else {
+            None
+        };
+        Ok::<_, ModelAssessmentError>((outcome, tight_fit))
     })
     .await;
     tracing::info!(
@@ -638,17 +754,33 @@ async fn assess_prepared(
             "engine model assessment failed"
         );
     }
-    let assessed = assessed.map_err(|error| InventoryError::ModelOperation {
+    let (assessed, tight_fit) = assessed.map_err(|error| InventoryError::ModelOperation {
         code: "assessment_failed".to_owned(),
         message: error.to_string(),
         retryable: true,
     })?;
-    model_assessment(assessed, bundle_key, profile, &environment)
+    model_assessment_with_tight_fit(
+        assessed,
+        tight_fit_from_execution(tight_fit),
+        bundle_key,
+        profile,
+        &environment,
+    )
 }
 
 /// Map the engine's complete result onto the service contract.
 pub(crate) fn model_assessment(
     assessed: EngineAssessment,
+    bundle_key: &ServableModelBundleKey,
+    requested: ModelAssessmentProfile,
+    environment: &AssessmentEnvironment,
+) -> Result<CachedModelAssessment, InventoryError> {
+    model_assessment_with_tight_fit(assessed, None, bundle_key, requested, environment)
+}
+
+pub(crate) fn model_assessment_with_tight_fit(
+    assessed: EngineAssessment,
+    tight_fit_context: Option<TightFitContext>,
     bundle_key: &ServableModelBundleKey,
     requested: ModelAssessmentProfile,
     environment: &AssessmentEnvironment,
@@ -729,6 +861,7 @@ pub(crate) fn model_assessment(
             deficit_bytes: deficit_bytes.get(),
             projector,
             drafter,
+            tight_fit_context,
         },
     };
     Ok(CachedModelAssessment {
@@ -961,6 +1094,24 @@ fn domain_id(domain: seismic::StoreId, environment: &AssessmentEnvironment) -> M
 }
 
 /// How a fitting model holds its weights on the contract, with its speed held so.
+pub(crate) fn map_model_residency(
+    residency: EngineResidency,
+    depths: &[u32],
+) -> Result<ModelResidency, InventoryError> {
+    model_residency(residency, depths)
+}
+
+pub(crate) fn map_model_placement(
+    placement: &magnitude_executor::assessment::ModelPlacement,
+) -> ModelPlacement {
+    ModelPlacement {
+        device_bytes: placement.device_bytes,
+        host_bytes: placement.host_bytes,
+        disk_bytes: placement.disk_bytes,
+        lookup_disk_bytes: placement.lookup_disk_bytes,
+    }
+}
+
 fn model_residency(
     residency: EngineResidency,
     depths: &[u32],
@@ -1063,6 +1214,13 @@ fn assessment_id(
     let mut digest = Sha256::new();
     digest.update(bundle_key.0.as_bytes());
     digest.update(profile.profile.context_length.to_le_bytes());
+    match profile.context_choice {
+        ContextChoice::Auto => digest.update([0u8]),
+        ContextChoice::Fixed { tokens } => {
+            digest.update([1u8]);
+            digest.update(tokens.to_le_bytes());
+        }
+    }
     digest.update(environment.0.as_bytes());
     for context_tokens in &profile.performance_context_tokens {
         digest.update(context_tokens.to_le_bytes());
@@ -1156,6 +1314,7 @@ mod tests {
         let profile = |context_length| ModelAssessmentProfile {
             profile: magnitude_service_contracts::models::ServingProfile { context_length },
             performance_context_tokens: Vec::new(),
+            context_choice: ContextChoice::Auto,
         };
         let unsupported = || {
             UnsupportedModel::reason(
@@ -1415,6 +1574,7 @@ mod tests {
                 context_length: 8_192,
             },
             performance_context_tokens: vec![8_192],
+            context_choice: ContextChoice::Auto,
         };
         assert_eq!(
             AssessmentWorkKey::new(&environment, &bundle, &profile),

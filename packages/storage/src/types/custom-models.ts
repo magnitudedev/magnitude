@@ -121,6 +121,14 @@ export const DrafterSettingSchema = Schema.transformOrFail(
   },
 )
 
+/** Per-model explicit context window override in tokens; automatic is stored by leaving the model out. */
+export const ContextSettingSchema = Schema.Number.pipe(
+  Schema.int(),
+  Schema.greaterThanOrEqualTo(4096),
+  Schema.lessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+)
+export type ContextSetting = typeof ContextSettingSchema.Type
+
 /**
  * Every user choice about local models, under `models` in `config.json`.
  */
@@ -130,6 +138,7 @@ export const CustomModelsConfigSchema = Schema.Struct({
   added: Schema.optionalWith(validEntries(HuggingFaceFormModelIdSchema, AddedModelSettingSchema), { default: () => ({}) }),
   hidden: Schema.optionalWith(validItems(ModelIdOrLegacySchema), { default: () => [] }),
   drafters: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, DrafterSettingSchema), { default: () => ({}) }),
+  contexts: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, ContextSettingSchema), { default: () => ({}) }),
 })
 export type CustomModelsConfig = Schema.Schema.Type<typeof CustomModelsConfigSchema>
 

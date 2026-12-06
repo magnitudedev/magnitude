@@ -11,7 +11,14 @@ import { openCodeProviderConfig } from "./connectors/opencode"
 import { piProviderConfig } from "./connectors/pi"
 import { CLAUDE_GATEWAY_DISCOVERY } from "./connectors/claude-code"
 import { modelMaxTokens } from "./model-fields"
-import { CHAT_COMPLETIONS_API, LOCAL_TOKEN, anthropicLocalModelId, codexLocalModelId, harnessEndpoints } from "./shared"
+import {
+  CHAT_COMPLETIONS_API,
+  LOCAL_TOKEN,
+  anthropicLocalModelId,
+  codexLocalModelId,
+  harnessEndpoints,
+  hermesLocalModelId,
+} from "./shared"
 
 export type SetupPlatform = "darwin" | "linux" | "win32"
 
@@ -99,8 +106,8 @@ const plan = (target: HarnessSetupTarget): SetupPlan => {
       name: "Hermes",
       files: [{ path: platform === "win32" ? "%LOCALAPPDATA%\\hermes\\config.yaml" : at(".hermes/config.yaml"), format: "yaml", purpose: "the Magnitude provider, default model, and reasoning setting",
         content: {
-          providers: { magnitude: { ...hermesProviderConfig(endpoints.openai), api_key: apiKey } },
-          model: { provider: "custom:magnitude", default: model.id },
+          providers: { magnitude: { ...hermesProviderConfig(models, endpoints.hermes), api_key: apiKey } },
+          model: { provider: "custom:magnitude", default: hermesLocalModelId(model.id) },
           agent: { reasoning_overrides: hermesReasoningOverrides(models) },
         } }],
       overrides: ["HERMES_HOME"],

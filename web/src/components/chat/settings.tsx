@@ -62,6 +62,8 @@ export function ChatSettingsFields({
   patch,
   context,
   contextLimit,
+  contextMode,
+  onOpenModels,
   maxOutput,
   changed: differs,
 }: {
@@ -69,6 +71,8 @@ export function ChatSettingsFields({
   patch: (change: Partial<ChatRequestSettings>) => void
   context?: number
   contextLimit?: number
+  contextMode?: "auto-native" | "auto-limited" | "custom"
+  onOpenModels?: () => void
   maxOutput?: number
   changed: ReadonlySet<ChatDefaultsKey>
 }) {
@@ -223,8 +227,15 @@ export function ChatSettingsFields({
       </div>
       <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-750">
         <div className="flex items-center justify-between text-[13px]">
-          <span className="font-medium">Context window</span>
-          <span className="text-slate-500">
+          <span className="inline-flex items-center gap-2 font-medium">
+            Context window
+            {contextMode === "custom" && (
+              <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">
+                Custom
+              </span>
+            )}
+          </span>
+          <span className="tabular-nums text-slate-600 dark:text-slate-300">
             {context === undefined
               ? "—"
               : contextLimit === undefined
@@ -233,9 +244,20 @@ export function ChatSettingsFields({
           </span>
         </div>
         <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
-          {contextLimit === undefined
-            ? "Configured when the model is loaded."
-            : "The most this computer has memory for with this model. A longer chat needs a new one."}
+          {contextMode === "custom"
+            ? "Applies to Chat, the local API, and connected coding agents. "
+            : contextMode === "auto-limited" || contextLimit !== undefined
+              ? "Largest context that fits on this computer. Lower it to free memory or increase speed. "
+              : "Full context window supported by this model. "}
+          {onOpenModels && (
+            <button
+              type="button"
+              onClick={onOpenModels}
+              className="font-medium text-blue-700 hover:underline dark:text-blue-400"
+            >
+              Change in Models
+            </button>
+          )}
         </p>
       </div>
     </>

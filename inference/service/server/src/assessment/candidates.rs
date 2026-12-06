@@ -14,20 +14,23 @@ use futures_util::future::BoxFuture;
 use magnitude_artifacts::Error as ArtifactError;
 use magnitude_artifacts::gguf::{Array, Directory, FileHeader, FileHeaders, HeaderSource};
 use magnitude_engine::assessment::{
-    ModelPackagePaths, PreparedModelAssessment, finish_model_assessment,
+    ContextRungAssessment, ModelExecution, ModelPackagePaths, PreparedModelAssessment,
+    SERVED_CONTEXT_FLOOR, assess_tight_fit_context, finish_model_assessment_at_tiers,
 };
 use magnitude_engine::fingerprint::ModelFingerprint as EngineModelFingerprint;
 use magnitude_engine::options::{ModelMethod, PROFILE_SEQUENCES};
 use magnitude_service_contracts::models::{
     AddedModel, AssessmentEnvironmentId, CandidateDrafter, CandidateFile, CandidateInspection,
     CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource, CandidateVersion,
-    DrafterCandidate, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory,
-    DrafterChoice, DrafterLineage, DrafterReference, DrafterVerdict, DrafterWithheldReason,
-    HuggingFaceRepositoryId, LocalModel, LocalModelOrigin, LocalModelPart, LocalModelState,
-    LocalModels, ModelAssessment, ModelAssessmentProfile, ModelAssessmentSubject, ModelCandidate,
-    ModelCandidates, ModelDeveloper, ModelFileRole, ModelFingerprint, ModelId, ModelPackage,
-    ModelPackageSource, ModelPerformance, ModelResidency, ParsedModelId, PerformanceEvidence,
-    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod,
+    ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, ContextDrafterEffect,
+    ContextRungPreview, DrafterCandidate, DrafterCandidatesRequest, DrafterCandidatesResponse,
+    DrafterCategory, DrafterChoice, DrafterLineage, DrafterReference, DrafterVerdict,
+    DrafterWithheldReason, HuggingFaceRepositoryId, LocalModel, LocalModelOrigin, LocalModelPart,
+    LocalModelState, LocalModels, ModelAssessment, ModelAssessmentProfile, ModelAssessmentSubject,
+    ModelCandidate, ModelCandidates, ModelDeveloper, ModelFileRole, ModelFingerprint, ModelId,
+    ModelPackage, ModelPackageSource, ModelPerformance, ModelResidency, ParsedModelId,
+    PerformanceEvidence, ServableModelBundle, ServingProfile, SpeculativeDraftSource,
+    SpeculativeMethod,
 };
 use magnitude_service_models::SearchRecommendation;
 use magnitude_service_contracts::{
@@ -51,7 +54,11 @@ use magnitude_service_models::{
 };
 use sha2::{Digest, Sha256};
 
-use super::assessor::{ModelAssessor, model_assessment, performance_depths, preparation_error};
+use super::assessor::{
+    ModelAssessor, assess_rungs_prepared, map_model_placement, map_model_residency,
+    model_assessment_with_tight_fit, performance_depths, preparation_error, tiers_for_choice,
+    tight_fit_from_execution,
+};
 use super::environment::AssessmentEnvironment;
 use super::inspection_progress::InspectionProgress;
 
@@ -829,10 +836,17 @@ impl ManagedModelCandidates {
                 .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
             let bundle = &matched.model.configuration.bundle;
             let (target, drafter) = self.catalog_bundle_materials(bundle).await?;
+            let context_choice = self.assessor.model_context_choice(model_id);
             let withheld = match bundle {
                 ServableModelBundle::SpeculativeDecoding { method, .. } => {
                     let drafted = self
-                        .assess_in(environment, &target, drafter.as_ref(), engine_method(method))
+                        .assess_in_with_context(
+                            environment,
+                            &target,
+                            drafter.as_ref(),
+                            engine_method(method),
+                            context_choice,
+                        )
                         .await?;
                     let verdict = verdict_of(&drafted.profile);
                     if !is_bound(&verdict) {
@@ -841,7 +855,13 @@ impl ManagedModelCandidates {
                         Some(DrafterWithheldReason::DoesNotFit)
                     } else {
                         let plain = self
-                            .assess_in(environment, &target, None, ModelMethod::Plain)
+                            .assess_in_with_context(
+                                environment,
+                                &target,
+                                None,
+                                ModelMethod::Plain,
+                                context_choice,
+                            )
                             .await?;
                         drafter_admission(&plain.profile, &drafted.profile).err()
                     }
@@ -1411,13 +1431,24 @@ impl ManagedModelCandidates {
         drafter: Option<&'a DrafterMaterial>,
         method: ModelMethod,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
+        self.assess_with_context(target, drafter, method, ContextChoice::Auto)
+    }
+
+    fn assess_with_context<'a>(
+        &'a self,
+        target: &'a TargetMaterial,
+        drafter: Option<&'a DrafterMaterial>,
+        method: ModelMethod,
+        context_choice: ContextChoice,
+    ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         Box::pin(async move {
             let environment = self.assessor.environment();
-            self.assess_in(&environment, target, drafter, method).await
+            self.assess_in_with_context(&environment, target, drafter, method, context_choice)
+                .await
         })
     }
 
-    /// Assess exact header material in `environment` (see [`Self::assess`]).
+    /// Assess exact header material in `environment` at automatic context.
     fn assess_in<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
@@ -1425,30 +1456,113 @@ impl ManagedModelCandidates {
         drafter: Option<&'a DrafterMaterial>,
         method: ModelMethod,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
+        self.assess_in_with_context(environment, target, drafter, method, ContextChoice::Auto)
+    }
+
+    /// Assess exact header material in `environment` at `context_choice`.
+    fn assess_in_with_context<'a>(
+        &'a self,
+        environment: &'a Arc<AssessmentEnvironment>,
+        target: &'a TargetMaterial,
+        drafter: Option<&'a DrafterMaterial>,
+        method: ModelMethod,
+        context_choice: ContextChoice,
+    ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         Box::pin(async move {
-        let evidence = assessment_evidence(
-            &environment.id,
-            &target.identity,
-            drafter.map(|drafter| drafter.identity.as_str()),
-            &method,
-        );
-        if let Some(cached) = self.read_cached_assessment(&evidence).await {
-            return Ok(cached);
-        }
-        let _admitted = self.gates.lock(evidence.clone()).await;
-        if let Some(cached) = self.read_cached_assessment(&evidence).await {
-            return Ok(cached);
-        }
-        let _share = self.host.share().await;
-        let (prepared, fallback_context) = if let Some(bundle) =
-            bundle_for_assessment(target, drafter, method)
-        {
-            let prepared = Box::pin(
-                self.assessor
-                    .prepare_bundle_cached(environment, bundle),
-            )
+            let evidence = assessment_evidence(
+                &environment.id,
+                &target.identity,
+                drafter.map(|drafter| drafter.identity.as_str()),
+                &method,
+                context_choice,
+            );
+            if let Some(cached) = self.read_cached_assessment(&evidence).await {
+                return Ok(cached);
+            }
+            let _admitted = self.gates.lock(evidence.clone()).await;
+            if let Some(cached) = self.read_cached_assessment(&evidence).await {
+                return Ok(cached);
+            }
+            let _share = self.host.share().await;
+            let (prepared, fallback_context) = self
+                .prepare_material(environment, target, drafter, method)
+                .await?;
+            let context = match prepared.as_ref() {
+                PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
+                PreparedModelAssessment::Unsupported { .. } => fallback_context,
+            };
+            let tiers_override = tiers_for_choice(&prepared, context_choice)?;
+            let profile = ModelAssessmentProfile {
+                profile: ServingProfile {
+                    context_length: context,
+                },
+                performance_context_tokens: performance_depths(context),
+                context_choice,
+            };
+            let depths = profile.performance_context_tokens.clone();
+            let check_tight_fit = context_choice.is_auto();
+            let finish_environment = Arc::clone(environment);
+            let (assessed, tight_fit) = magnitude_service_utils::blocking::run(move || {
+                let outcome = finish_model_assessment_at_tiers(
+                    &prepared,
+                    &finish_environment.setup,
+                    tiers_override.as_deref(),
+                    &depths,
+                    PROFILE_SEQUENCES,
+                )?;
+                let tight_fit = if check_tight_fit
+                    && matches!(
+                        outcome,
+                        magnitude_engine::assessment::ModelAssessment::Assessed {
+                            execution: ModelExecution::DoesNotFit(_),
+                            ..
+                        }
+                    ) {
+                    assess_tight_fit_context(
+                        &prepared,
+                        &finish_environment.setup,
+                        &depths,
+                        PROFILE_SEQUENCES,
+                    )?
+                } else {
+                    None
+                };
+                Ok::<_, magnitude_engine::assessment::ModelAssessmentError>((outcome, tight_fit))
+            })
             .await
-            .map_err(|failure| InventoryError::ModelOperation {
+            .map_err(preparation_error)?;
+            let key = ServableModelBundleKey(format!(
+                "candidate_{:x}",
+                Sha256::digest(evidence.as_bytes())
+            ));
+            let cached = model_assessment_with_tight_fit(
+                assessed,
+                tight_fit_from_execution(tight_fit),
+                &key,
+                profile,
+                environment,
+            )?;
+            let store = Arc::clone(self.models());
+            let cached = magnitude_service_utils::blocking::run(move || {
+                store.write_model_assessment(&evidence, &cached);
+                cached
+            })
+            .await;
+            Ok(cached)
+        })
+    }
+
+    async fn prepare_material(
+        &self,
+        environment: &Arc<super::environment::AssessmentEnvironment>,
+        target: &TargetMaterial,
+        drafter: Option<&DrafterMaterial>,
+        method: ModelMethod,
+    ) -> Result<(Arc<PreparedModelAssessment>, u32), InventoryError> {
+        if let Some(bundle) = bundle_for_assessment(target, drafter, method) {
+            let prepared = Box::pin(self.assessor.prepare_bundle_cached(environment, bundle))
+                .await
+                .map_err(|failure| InventoryError::ModelOperation {
                     code: failure.code,
                     message: failure.message,
                     retryable: failure.retryable,
@@ -1461,7 +1575,7 @@ impl ManagedModelCandidates {
                     .unwrap_or_default(),
                 PreparedModelAssessment::Planned { .. } => 0,
             };
-            (prepared, fallback_context)
+            Ok((prepared, fallback_context))
         } else {
             let (paths, source) = self.candidate_header_source(target, drafter, method)?;
             let setup_environment = Arc::clone(environment);
@@ -1469,38 +1583,130 @@ impl ManagedModelCandidates {
                 source.prepare(&paths, &setup_environment.setup.structure)
             })
             .await?;
-            (Arc::new(prepared), fallback_context)
+            Ok((Arc::new(prepared), fallback_context))
+        }
+    }
+
+    /// Evaluate every selectable context rung for a model or Explore/Hugging Face candidate.
+    async fn assess_contexts(
+        &self,
+        request: ContextCandidatesRequest,
+    ) -> Result<ContextCandidatesResponse, InventoryError> {
+        let environment = self.assessor.environment();
+        let (plain_rungs, drafted_rungs) = match request {
+            ContextCandidatesRequest::Model { model_id } => {
+                let target = self.model_target(&model_id, Reach::Local).await?;
+                let configuration = self.local.configuration().await?;
+                let drafter_choice = configuration
+                    .drafters
+                    .iter()
+                    .find(|attachment| attachment.model_id == model_id)
+                    .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone());
+                let (plain_prepared, _) = self
+                    .prepare_material(&environment, &target.material, None, ModelMethod::Plain)
+                    .await?;
+                let plain = assess_rungs_prepared(plain_prepared, Arc::clone(&environment)).await?;
+                let drafted = match drafter_choice {
+                    DrafterChoice::None => None,
+                    DrafterChoice::Auto => {
+                        // When Auto has a recommended/catalog drafter (built-in or separate),
+                        // evaluate rungs with it too so the picker can show where the drafter fits.
+                        if let Some(matched) = self.lineage.variant(&model_id)
+                            && let ServableModelBundle::SpeculativeDecoding { method, .. } =
+                                &matched.model.configuration.bundle
+                        {
+                            let (cat_target, cat_drafter) = self
+                                .catalog_bundle_materials(&matched.model.configuration.bundle)
+                                .await?;
+                            let (prepared, _) = self
+                                .prepare_material(
+                                    &environment,
+                                    &cat_target,
+                                    cat_drafter.as_ref(),
+                                    engine_method(method),
+                                )
+                                .await?;
+                            assess_rungs_prepared(prepared, Arc::clone(&environment))
+                                .await?
+                                .map(|(_, rungs)| (method.clone(), rungs))
+                        } else if let Ok(list) = self
+                            .drafter_list(&target, None, true, &InspectionProgress::silent())
+                            .await
+                            && let Some(best) = list
+                                .candidates
+                                .into_iter()
+                                .find(|candidate| is_bound(&candidate.verdict))
+                            && let Some(method) = best.method.clone()
+                        {
+                            let drafter_material = self
+                                .candidate_drafter_material(&CandidateDrafter {
+                                    reference: best.reference.clone(),
+                                    method: method.clone(),
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                            if best.reference == DrafterReference::Embedded
+                                || drafter_material.is_some()
+                            {
+                                let (prepared, _) = self
+                                    .prepare_material(
+                                        &environment,
+                                        &target.material,
+                                        drafter_material.as_ref(),
+                                        engine_method(&method),
+                                    )
+                                    .await?;
+                                assess_rungs_prepared(prepared, Arc::clone(&environment))
+                                    .await?
+                                    .map(|(_, rungs)| (method, rungs))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    DrafterChoice::Reference { reference } => {
+                        let subject = ModelAssessmentSubject {
+                            model_id: model_id.clone(),
+                        };
+                        if let Ok(config) = self.assessor.configuration_for(&subject)
+                            && matches!(
+                                config.bundle,
+                                ServableModelBundle::SpeculativeDecoding { .. }
+                            )
+                        {
+                            let rungs = self
+                                .assessor
+                                .assess_rungs_for_bundle(config.bundle)
+                                .await?;
+                            // Explicit pinned drafter: all rungs evaluate with that drafter.
+                            return build_context_candidates_response(rungs, None);
+                        }
+                        let _ = reference;
+                        None
+                    }
+                };
+                (plain, drafted)
+            }
+            ContextCandidatesRequest::Candidate { candidate } => {
+                let target = self.candidate_target(&candidate).await?;
+                let (drafter, method) = match &candidate.drafter {
+                    Some(drafter) => (
+                        self.candidate_drafter_material(drafter).await?,
+                        engine_method(&drafter.method),
+                    ),
+                    None => (None, ModelMethod::Plain),
+                };
+                let (prepared, _) = self
+                    .prepare_material(&environment, &target.material, drafter.as_ref(), method)
+                    .await?;
+                let rungs = assess_rungs_prepared(prepared, Arc::clone(&environment)).await?;
+                (rungs, None)
+            }
         };
-        let context = match prepared.as_ref() {
-            PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
-            PreparedModelAssessment::Unsupported { .. } => fallback_context,
-        };
-        let profile = ModelAssessmentProfile {
-            profile: ServingProfile {
-                context_length: context,
-            },
-            performance_context_tokens: performance_depths(context),
-        };
-        let depths = profile.performance_context_tokens.clone();
-        let finish_environment = Arc::clone(environment);
-        let assessed = magnitude_service_utils::blocking::run(move || {
-            finish_model_assessment(&prepared, &finish_environment.setup, &depths, PROFILE_SEQUENCES)
-        })
-        .await
-        .map_err(preparation_error)?;
-        let key = ServableModelBundleKey(format!(
-            "candidate_{:x}",
-            Sha256::digest(evidence.as_bytes())
-        ));
-        let cached = model_assessment(assessed, &key, profile, environment)?;
-        let store = Arc::clone(self.models());
-        let cached = magnitude_service_utils::blocking::run(move || {
-            store.write_model_assessment(&evidence, &cached);
-            cached
-        })
-        .await;
-        Ok(cached)
-        })
+        build_context_candidates_response(plain_rungs, drafted_rungs)
     }
 
     async fn read_cached_assessment(&self, evidence: &str) -> Option<CachedModelAssessment> {
@@ -1566,7 +1772,13 @@ impl ManagedModelCandidates {
         method: &ModelMethod,
     ) -> Option<CachedModelAssessment> {
         let environment = self.assessor.environment();
-        let evidence = assessment_evidence(&environment.id, target, drafter, method);
+        let evidence = assessment_evidence(
+            &environment.id,
+            target,
+            drafter,
+            method,
+            ContextChoice::Auto,
+        );
         self.read_cached_assessment(&evidence).await
     }
 
@@ -4356,6 +4568,7 @@ impl ManagedModelCandidates {
                 size_bytes: 0,
             }),
             drafter: None,
+            context: ContextChoice::Auto,
         };
         let drafter = self.fetched_drafter(&candidate, choice).await?;
         let drafter = match &drafter {
@@ -4664,6 +4877,13 @@ impl ModelCandidates for ManagedModelCandidates {
         })
     }
 
+    fn contexts(
+        &self,
+        request: ContextCandidatesRequest,
+    ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>> {
+        Box::pin(async move { self.assess_contexts(request).await })
+    }
+
     fn assess_candidate(
         &self,
         candidate: ModelCandidate,
@@ -4678,7 +4898,7 @@ impl ModelCandidates for ManagedModelCandidates {
                 None => (None, ModelMethod::Plain),
             };
             Ok(self
-                .assess(&target.material, drafter.as_ref(), method)
+                .assess_with_context(&target.material, drafter.as_ref(), method, candidate.context)
                 .await?
                 .profile)
         })
@@ -5571,6 +5791,7 @@ fn version_candidate(
             .collect(),
         projector,
         drafter: None,
+        context: ContextChoice::Auto,
     }
 }
 
@@ -5635,19 +5856,149 @@ fn drafter_folder(
 /// The cache key of an assessment: the environment (engine build, backend, device and its
 /// bandwidth), the exact header material and the method. Material is identified by header digest,
 /// so copies of the same file share one assessment.
+fn build_context_candidates_response(
+    plain: Option<(u32, Vec<ContextRungAssessment>)>,
+    drafted: Option<(SpeculativeMethod, Vec<ContextRungAssessment>)>,
+) -> Result<ContextCandidatesResponse, InventoryError> {
+    let Some((native_limit, plain_rungs)) = plain else {
+        return Err(InventoryError::ModelUnsupported {
+            message: "Magnitude can't run this model on this computer".to_owned(),
+            reasons: Vec::new(),
+        });
+    };
+    let floor = native_limit.min(SERVED_CONTEXT_FLOOR);
+    let drafted_by_tokens: BTreeMap<u32, &ContextRungAssessment> = drafted
+        .as_ref()
+        .map(|(_, rungs)| rungs.iter().map(|r| (r.tokens, r)).collect())
+        .unwrap_or_default();
+    let draft_method = drafted.as_ref().map(|(method, _)| method.clone());
+
+    let auto_fits_with_drafter = drafted.as_ref().is_some_and(|(_, rungs)| {
+        rungs
+            .iter()
+            .any(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+    });
+    let auto_rung = if auto_fits_with_drafter {
+        drafted.as_ref().and_then(|(_, rungs)| {
+            rungs
+                .iter()
+                .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+                .map(|r| r.tokens)
+        })
+    } else {
+        plain_rungs
+            .iter()
+            .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
+            .map(|r| r.tokens)
+    };
+    let auto_shortfall_bytes = if auto_rung.is_none() {
+        plain_rungs
+            .iter()
+            .rev()
+            .find(|r| r.tokens >= floor)
+            .and_then(|r| match &r.execution {
+                ModelExecution::DoesNotFit(shortfall) => Some(shortfall.deficit_bytes.get()),
+                ModelExecution::Fits { .. } => None,
+            })
+    } else {
+        None
+    };
+
+    let mut previews = Vec::with_capacity(plain_rungs.len());
+    for plain_rung in &plain_rungs {
+        let drafted_rung = drafted_by_tokens.get(&plain_rung.tokens).copied();
+        let drafted_fits = drafted_rung
+            .is_some_and(|r| matches!(r.execution, ModelExecution::Fits { .. }));
+        let chosen = if drafted_fits {
+            drafted_rung.unwrap()
+        } else {
+            plain_rung
+        };
+        let drafter_effect = match (&draft_method, auto_rung.is_some()) {
+            (Some(method), true) => {
+                if !auto_fits_with_drafter && drafted_fits {
+                    Some(ContextDrafterEffect::Unlocks {
+                        method: method.clone(),
+                    })
+                } else if auto_fits_with_drafter && !drafted_fits
+                    && matches!(plain_rung.execution, ModelExecution::Fits { .. })
+                {
+                    Some(ContextDrafterEffect::Withholds {
+                        method: method.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let preview = match &chosen.execution {
+            ModelExecution::Fits { fit, residency } => {
+                let memory_bytes = fit.breakdown.weights_bytes
+                    + fit.breakdown.context_bytes
+                    + fit.breakdown.overhead_bytes;
+                ContextRungPreview {
+                    tokens: chosen.tokens,
+                    is_native: chosen.tokens == native_limit,
+                    fits: true,
+                    shortfall_bytes: None,
+                    memory_bytes,
+                    placement: Some(map_model_placement(&fit.placement)),
+                    residency: Some(map_model_residency(
+                        residency.clone(),
+                        &performance_depths(fit.fit_context_tokens),
+                    )?),
+                    drafter_effect,
+                }
+            }
+            ModelExecution::DoesNotFit(shortfall) => {
+                let memory_bytes = shortfall
+                    .domains
+                    .iter()
+                    .map(|d| d.required_bytes)
+                    .fold(0_u64, u64::saturating_add);
+                ContextRungPreview {
+                    tokens: chosen.tokens,
+                    is_native: chosen.tokens == native_limit,
+                    fits: false,
+                    shortfall_bytes: Some(shortfall.deficit_bytes.get()),
+                    memory_bytes,
+                    placement: None,
+                    residency: None,
+                    drafter_effect: None,
+                }
+            }
+        };
+        previews.push(preview);
+    }
+
+    Ok(ContextCandidatesResponse {
+        native_limit,
+        auto_rung,
+        auto_shortfall_bytes,
+        rungs: previews,
+    })
+}
+
 fn assessment_evidence(
     environment: &magnitude_service_contracts::models::AssessmentEnvironmentId,
     target: &str,
     drafter: Option<&str>,
     method: &ModelMethod,
+    context_choice: ContextChoice,
 ) -> String {
     use serde_json::Value;
+    let context = match context_choice {
+        ContextChoice::Auto => Value::Null,
+        ContextChoice::Fixed { tokens } => Value::from(tokens),
+    };
     Value::Array(vec![
-        Value::from("candidate-assessment-v3"),
+        Value::from("candidate-assessment-v4"),
         Value::from(environment.0.as_str()),
         Value::from(target),
         drafter.map_or(Value::Null, Value::from),
         Value::from(format!("{method:?}")),
+        context,
     ])
     .to_string()
 }
@@ -6337,7 +6688,13 @@ mod tests {
         let here = AssessmentEnvironmentId("environment_metal_m3".to_owned());
         let elsewhere = AssessmentEnvironmentId("environment_cuda_4090".to_owned());
         let key = |environment: &AssessmentEnvironmentId, path: &Path| {
-            assessment_evidence(environment, &identity(path), None, &ModelMethod::Auto)
+            assessment_evidence(
+                environment,
+                &identity(path),
+                None,
+                &ModelMethod::Auto,
+                ContextChoice::Auto,
+            )
         };
         assert_eq!(
             key(&here, &first),
@@ -6351,8 +6708,25 @@ mod tests {
         );
         assert_ne!(
             key(&here, &first),
-            assessment_evidence(&here, &identity(&first), None, &ModelMethod::Plain),
+            assessment_evidence(
+                &here,
+                &identity(&first),
+                None,
+                &ModelMethod::Plain,
+                ContextChoice::Auto,
+            ),
             "the method is part of the key"
+        );
+        assert_ne!(
+            key(&here, &first),
+            assessment_evidence(
+                &here,
+                &identity(&first),
+                None,
+                &ModelMethod::Auto,
+                ContextChoice::Fixed { tokens: 24_576 },
+            ),
+            "the context choice is part of the key"
         );
     }
 
@@ -7038,6 +7412,7 @@ mod tests {
             deficit_bytes: 1_000_000,
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter,
+            tight_fit_context: None,
         }
     }
 

@@ -2,12 +2,13 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react"
 import { Equal, Option } from "effect"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { CheckIcon, CircleNotchIcon, DownloadSimpleIcon, LightningIcon } from "@phosphor-icons/react"
-import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type DrafterChoice, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel } from "@magnitudedev/sdk"
-import { SEARCH_BATCH_SIZE, drafterCandidateDownloadBytes, formatStorageSize, readSearchChecks, useAgentClient, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
+import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type ContextChoice, type DrafterChoice, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel } from "@magnitudedev/sdk"
+import { SEARCH_BATCH_SIZE, drafterCandidateDownloadBytes, formatContext, formatStorageSize, readSearchChecks, useAgentClient, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { useHuggingFaceSignIn, visibleDeviceCode } from "../hugging-face"
 import { labForDeveloper } from "../model-logo"
 import { downloadContents, transferLabel, methodName, onThisComputer, quantView, transferOf } from "./data"
+import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
 import { AUTO_DRAFTER, DrafterSection, drafterChoice, useDrafters, type DrafterSelection } from "./drafter-picker"
 import type { QuantView } from "./view"
 import type { OfferedModel } from "./expanding-model"
@@ -386,29 +387,45 @@ function DownloadButton({ size, contents, disabled, start }: { size: number; con
   </span>
 }
 
+/** Effective context selection for an Explore quant: tight-fit quants auto-preselect their largest fitting rung below 32K. */
+export const effectiveContextChoice = (
+  quant: QuantView,
+  selections: Readonly<Record<string, ContextChoice>>,
+): ContextChoice => {
+  const chosen = selections[quant.key]
+  if (chosen !== undefined) return chosen
+  if (!quant.fits && quant.tightFitContext != null) {
+    return { _tag: "Fixed", tokens: quant.tightFitContext.tokens }
+  }
+  return AUTO_CONTEXT
+}
+
 /** A Hugging Face quant's Download once its candidate target is known, adding the chosen drafter's download size. */
-function HuggingFaceDownloadWithDrafter({ quant, target, repository, selection, start }: {
-  quant: QuantView; target: NonNullable<QuantView["drafterTarget"]>; repository: HuggingFaceRepositoryId; selection: DrafterSelection; start: (drafter: DrafterChoice) => void
+function HuggingFaceDownloadWithDrafter({ quant, target, repository, selection, downloadable, start }: {
+  quant: QuantView; target: NonNullable<QuantView["drafterTarget"]>; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
 }) {
   const { chosen } = useDrafters(target, selection)
   const drafterBytes = Option.match(chosen, { onNone: () => 0, onSome: drafterCandidateDownloadBytes })
-  return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes + drafterBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!quant.fits}
+  return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes + drafterBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable}
     start={() => start(drafterChoice(selection, chosen))} />
 }
 
 /** A Hugging Face quant's Download: its files and projector, plus the drafter chosen for it once inspected. */
-function HuggingFaceDownload({ quant, repository, selection, start }: {
-  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; start: (drafter: DrafterChoice) => void
+function HuggingFaceDownload({ quant, repository, selection, downloadable, start }: {
+  quant: QuantView; repository: HuggingFaceRepositoryId; selection: DrafterSelection; downloadable: boolean; start: (drafter: DrafterChoice) => void
 }) {
   if (quant.drafterTarget !== null) {
-    return <HuggingFaceDownloadWithDrafter quant={quant} target={quant.drafterTarget} repository={repository} selection={selection} start={start} />
+    return <HuggingFaceDownloadWithDrafter quant={quant} target={quant.drafterTarget} repository={repository} selection={selection} downloadable={downloadable} start={start} />
   }
-  return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!quant.fits}
+  return <DownloadButton key={`${repository}:${quant.key}`} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable}
     start={() => start({ _tag: "Auto" })} />
 }
 
 /** The footer of an opened model: its quant's Download, or how far that download is, or that it's here. */
-export function useDownload(selections: Readonly<Record<string, DrafterSelection>>) {
+export function useDownload(
+  selections: Readonly<Record<string, DrafterSelection>>,
+  contextSelections: Readonly<Record<string, ContextChoice>> = {},
+) {
   const client = useAgentClient()
   const add = useAtomSet(client.Models.AddHuggingFaceModel)
   const { install } = useLocalModelMutations()
@@ -419,11 +436,14 @@ export function useDownload(selections: Readonly<Record<string, DrafterSelection
     const transfer = existing ? transferOf(existing) : undefined
     if (transfer) return <Button disabled><CircleNotchIcon className="motion-safe:animate-spin" />{transferLabel(transfer).text}</Button>
     if (existing && onThisComputer(existing)) return <Button disabled variant="outline"><CheckIcon />Downloaded</Button>
-    if (model.catalog) return <DownloadButton key={quant.key} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!quant.fits || quant.missingDiskBytes > 0} start={() => install(quant.key as HuggingFaceFormModelId)} />
+    const choice = effectiveContextChoice(quant, contextSelections)
+    const downloadable = quant.fits || (choice._tag === "Fixed" && quant.tightFitContext != null)
+    const context = choice._tag === "Fixed" ? Option.some(choice) : Option.none<ContextChoice>()
+    if (model.catalog) return <DownloadButton key={quant.key} size={quant.downloadBytes} contents={downloadContents({ drafter: null }, quant)} disabled={!downloadable || quant.missingDiskBytes > 0} start={() => install(quant.key as HuggingFaceFormModelId, context)} />
     if (quant.repository === null) return null
     const repository = quant.repository as HuggingFaceRepositoryId
-    return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER}
-      start={drafter => add({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, force: false })} />
+    return <HuggingFaceDownload key={quant.key} quant={quant} repository={repository} selection={selections[quant.key] ?? AUTO_DRAFTER} downloadable={downloadable}
+      start={drafter => add({ repository, revision: Option.none(), version: Option.some(quant.name), drafter, context, force: false })} />
   }
 }
 
@@ -448,6 +468,43 @@ const drafterFor = (selections: Readonly<Record<string, DrafterSelection>>, sele
       : model.checking
         ? <span role="status" className="flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Finding a drafter…</span>
         : null
+
+/** Context selector beside Drafter in an opened Explore card. */
+const contextFor = (
+  memory: ServingMemory,
+  selections: Readonly<Record<string, ContextChoice>>,
+  select: (key: string, choice: ContextChoice) => void,
+) => (model: OfferedModel, quant: QuantView) => {
+  if (!quant.fits && quant.tightFitContext == null) return null
+  const choice = effectiveContextChoice(quant, selections)
+  const target = model.catalog
+    ? ({ _tag: "Model", modelId: quant.key as HuggingFaceFormModelId } as const)
+    : quant.drafterTarget
+  if (!target) return null
+  return (
+    <LiveContextSection
+      key={quant.key}
+      target={target}
+      memory={memory}
+      selection={choice}
+      fallbackAutoContext={quant.servedContext}
+      onSelect={(next) => select(quant.key, next)}
+    />
+  )
+}
+
+/** Quiet one-line note when a tight-fit quant auto-preselects a context below 32K so it fits. */
+const noticeFor = (selections: Readonly<Record<string, ContextChoice>>) =>
+  (_model: OfferedModel, quant: QuantView) => {
+    if (quant.fits || quant.tightFitContext == null) return null
+    const choice = effectiveContextChoice(quant, selections)
+    if (choice._tag !== "Fixed") return null
+    return (
+      <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
+        {formatContext(choice.tokens)} context selected so {quant.name} fits on this computer.
+      </p>
+    )
+  }
 
 /** Removes duplicate repositories across live-paginated results, keeping the first (highest-ranked) occurrence. */
 export const dedupeResults = (results: readonly HuggingFaceSearchResult[]): readonly HuggingFaceSearchResult[] => {
@@ -687,8 +744,11 @@ export function Explore(props: ExploreProps) {
   const setHovered = useAtomSet(hovered)
   const searched = useSearchResults(tooLong ? "" : settled, trimmed, props.first, props.memory, opened, hovered, hfState === "SignedIn")
   const [selections, setSelections] = useState<Readonly<Record<string, DrafterSelection>>>({})
-  const download = useDownload(selections)
+  const [contextSelections, setContextSelections] = useState<Readonly<Record<string, ContextChoice>>>({})
+  const download = useDownload(selections, contextSelections)
   const drafters = drafterFor(selections, (key, selection) => setSelections(current => ({ ...current, [key]: selection })))
+  const contexts = contextFor(props.memory, contextSelections, (key, choice) => setContextSelections(current => ({ ...current, [key]: choice })))
+  const notices = noticeFor(contextSelections)
   const idlePicks = useMemo(
     () => recommendedForYourMachine(props.recommendations.offered, props.owned),
     [props.recommendations.offered, props.owned],
@@ -703,6 +763,6 @@ export function Explore(props: ExploreProps) {
     : { ...searched, picks: matchedPicks }
   const useOpened = useMemo(() => useRepositoryQuants(props.memory), [props.memory])
   return <ExploreView query={props.query} setQuery={props.setQuery} families={props.recommendations.families} owned={props.owned}
-    results={results} download={download} drafters={drafters} useOpened={useOpened} huggingFace={huggingFace}
+    results={results} download={download} drafters={drafters} contexts={contexts} notices={notices} useOpened={useOpened} huggingFace={huggingFace}
     onExpand={setOpened} onPrefetch={setHovered} />
 }

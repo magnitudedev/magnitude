@@ -25,16 +25,17 @@ use magnitude_service_contracts::bootstrap_protocol::{
 };
 use magnitude_service_contracts::models::{
     CandidateInspection, CandidateInspectionEvent, CandidateInspectionProgress,
-    CandidateInspectionProgressSink, CandidateInspectionRequest, DrafterCandidatesRequest,
-    DrafterCandidatesResponse, DrafterPruning, DrafterWithheldReason, ExploreCatalog,
-    ExploreResponse, FoundSource,
-    LocalModel, LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels,
-    LocalModelsConfiguration, LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot,
-    ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot,
-    ModelCandidate, ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId,
-    ModelDownloads, ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId,
-    ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
-    ParsedModelId, StartModelDownloadRequest, StartModelDownloadResponse,
+    CandidateInspectionProgressSink, CandidateInspectionRequest, ContextAttachment,
+    ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, ContextDrafterEffect,
+    ContextRungPreview, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning,
+    DrafterWithheldReason, ExploreCatalog, ExploreResponse, FoundSource, LocalModel,
+    LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration,
+    LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
+    ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot, ModelCandidate,
+    ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId, ModelDownloads,
+    ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
+    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ParsedModelId,
+    StartModelDownloadRequest, StartModelDownloadResponse, TightFitContext,
 };
 use magnitude_service_contracts::{
     ExecutionBackend, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
@@ -314,6 +315,7 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
             post(stream_model_candidate_inspection),
         )
         .route("/api/v1/candidates/drafters", post(drafter_candidates))
+        .route("/api/v1/candidates/contexts", post(context_candidates))
         .route("/api/v1/model-assessments", get(model_assessments))
         .route(
             "/api/v1/model-assessments/candidates",
@@ -1360,6 +1362,29 @@ async fn drafter_candidates(
         .map_err(ApiError::from_inventory)
 }
 
+#[utoipa::path(post, path = "/api/v1/candidates/contexts", operation_id = "listContextCandidates", tag = "candidates",
+    request_body(content = ContextCandidatesRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "Context rungs for the target, assessed from its native limit down to 4K", body = ContextCandidatesResponse),
+        (status = 400, description = "Invalid target", body = ErrorResponse),
+        (status = 404, description = "Target not found", body = ErrorResponse),
+        (status = 409, description = "The operation conflicts with the model's current state", body = ErrorResponse),
+        (status = 422, description = "The repository's metadata or a file's header is invalid", body = ErrorResponse),
+        (status = 500, description = "Context rung assessment failed", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.candidates.contexts", skip_all, err(Debug))]
+async fn context_candidates(
+    State(state): State<AppState>,
+    Json(request): Json<ContextCandidatesRequest>,
+) -> Result<Json<ContextCandidatesResponse>, ApiError> {
+    model_candidates_domain(&state)?
+        .contexts(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
 #[utoipa::path(post, path = "/api/v1/model-assessments/candidates", operation_id = "assessModelCandidate", tag = "models",
     request_body(content = ModelCandidate, content_type = "application/json"),
     responses(
@@ -1698,6 +1723,7 @@ mod document {
             inspect_model_candidate,
             stream_model_candidate_inspection,
             drafter_candidates,
+            context_candidates,
             model_assessments,
             assess_model_candidate,
             model_downloads,
@@ -1734,6 +1760,13 @@ mod document {
             CandidateInspection,
             DrafterCandidatesRequest,
             DrafterCandidatesResponse,
+            ContextChoice,
+            ContextAttachment,
+            TightFitContext,
+            ContextCandidatesRequest,
+            ContextDrafterEffect,
+            ContextRungPreview,
+            ContextCandidatesResponse,
             DrafterWithheldReason,
             ModelCandidate,
             ModelAssessment,
@@ -2849,6 +2882,7 @@ mod tests {
             profile: ServingProfile {
                 context_length: 8192,
             },
+            context_choice: ContextChoice::Auto,
             update_commit: None,
             legacy_aliases: Vec::new(),
             state: LocalModelState::Ready {
@@ -3109,6 +3143,20 @@ mod tests {
             })
         }
 
+        fn contexts(
+            &self,
+            _request: ContextCandidatesRequest,
+        ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>> {
+            Box::pin(async {
+                Ok(ContextCandidatesResponse {
+                    native_limit: 8192,
+                    auto_rung: Some(8192),
+                    auto_shortfall_bytes: None,
+                    rungs: Vec::new(),
+                })
+            })
+        }
+
         fn assess_candidate(
             &self,
             _candidate: ModelCandidate,
@@ -3275,7 +3323,8 @@ mod tests {
                 "projector": "mmproj-F16.gguf"
             }],
             "hidden": [local_model_id()],
-            "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }]
+            "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }],
+            "contexts": [{ "modelId": local_model_id(), "context": { "_tag": "Fixed", "tokens": 24576 } }]
         });
         let (status, body) = send(
             test_app(state.clone()),
@@ -3633,6 +3682,7 @@ mod tests {
             deficit_bytes: 1,
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter: DrafterVerdict::None,
+            tight_fit_context: None,
         }
     }
 
@@ -3666,6 +3716,7 @@ mod tests {
                 template_fingerprint: "template".to_owned(),
                 fingerprint: None,
                 drafter_withheld: false,
+                context_choice: ContextChoice::Auto,
                 drafter_withheld_reason: None,
                 profiles: vec![assessment],
             },

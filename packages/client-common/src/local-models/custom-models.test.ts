@@ -47,7 +47,7 @@ describe("unsupported reasons in the UI", () => {
     expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
       reference: "owner/model-GGUF:Q8_0",
       version: "Q8_0",
-      verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 + 1 },
+      verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 + 1, tightFitContextTokens: Option.none() },
     }))).toBe("Q8_0 needs 6.5 GB more memory than this computer can provide.")
   })
 

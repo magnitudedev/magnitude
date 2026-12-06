@@ -132,6 +132,7 @@ export const doesNotFitAssessment = (): LocalModelAssessment => ({
   totalRequiredBytes: 0,
   deficitBytes: 8 * GIB,
   limitingResource: "memory",
+  tightFitContext: Option.none(),
 })
 
 export const unsupportedAssessment = (ggmlType: string): LocalModelAssessment => ({
@@ -198,6 +199,7 @@ const makeCatalogOnlyModel = (
   drafterPending: false,
   drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
+  contextChoice: { _tag: "Auto" },
   recommendedDrafter: Option.none(),
   missingProjectorBytes: Option.none(),
   acquisitionState: { _tag: "NotInstalled" },
@@ -318,6 +320,7 @@ export const makeFoundModel = (overrides: Partial<LocalModel> = {}): LocalModel 
   drafterPending: false,
   drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
+  contextChoice: { _tag: "Auto" },
   recommendedDrafter: Option.some(makeDrafterCandidate()),
   missingProjectorBytes: Option.none(),
   acquisitionState: {

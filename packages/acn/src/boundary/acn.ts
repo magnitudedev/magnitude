@@ -152,8 +152,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       GetLocalInferenceEnvironment: () =>
         observeRpcDefects("GetLocalInferenceEnvironment", localInferenceHardware.state),
 
-      SyncLocalModel: ({ modelId }) =>
-        observeRpcDefects("SyncLocalModel", modelCommands.sync(modelId)),
+      SyncLocalModel: ({ modelId, context }) =>
+        observeRpcDefects("SyncLocalModel", modelCommands.sync(modelId, context)),
 
       DownloadModelPart: ({ modelId, part }) =>
         observeRpcDefects("DownloadModelPart", modelCommands.downloadPart(modelId, part)),
@@ -207,6 +207,12 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
           customModelCommands.listDrafterCandidates(target, other),
         ),
 
+      ListContextRungs: ({ target }) =>
+        observeRpcDefects(
+          "ListContextRungs",
+          customModelCommands.listContextRungs(target),
+        ),
+
       ListModelLocations: () =>
         observeRpcDefects("ListModelLocations", customModelCommands.listLocations.pipe(Effect.map((locations) => ({ locations })))),
 
@@ -217,6 +223,12 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
         observeRpcDefects(
           "SetModelDrafter",
           customModelCommands.setModelDrafter(modelId, drafter),
+        ),
+
+      SetModelContext: ({ modelId, context }) =>
+        observeRpcDefects(
+          "SetModelContext",
+          customModelCommands.setModelContext(modelId, context),
         ),
 
       HideModel: ({ modelId }) =>

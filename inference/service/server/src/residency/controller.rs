@@ -30,8 +30,8 @@ use magnitude_engine::worker::{
 };
 use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAnswer};
 use magnitude_service_contracts::models::{
-    DrafterChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage, ModelAssessment,
-    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments,
+    ContextChoice, DrafterChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage,
+    ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments,
     ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
     ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelLoadStage,
     ModelOptimizationProgress, ModelOptimizer, ModelPackageId, ModelServingConfiguration,
@@ -44,7 +44,7 @@ use magnitude_service_models::{
 };
 use seismic::{BackendName, Devices, ExecutorSelector};
 
-use super::optimization::{self, PreparationJobs};
+use super::optimization::{self, PreparationJobs, PreparationKey};
 use super::supervisor::MemorySupervisor;
 use super::worker::{EngineWorker, SpawnedWorker};
 use super::{
@@ -214,11 +214,20 @@ impl ModelInstances {
         let Some(assessments) = self.assessments.get() else {
             return Ok(target);
         };
+        let expected_choice = self
+            .environment
+            .model_variants
+            .model_context_choice(&target.model_id);
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
             let snapshot = assessments.snapshot().await?;
-            match served_profile(&snapshot, &target.model_id, &target.configuration.profile) {
+            match served_profile(
+                &snapshot,
+                &target.model_id,
+                &target.configuration.profile,
+                expected_choice,
+            ) {
                 ServedProfile::Served(profile) => {
                     return Ok(residency_target(
                         target.model_id,
@@ -245,13 +254,33 @@ impl ModelInstances {
         }
     }
 
+    /// Unload `model_id` immediately if it is resident and idle (no active leases or queued waiters).
+    pub async fn release_idle_model(&self, model_id: ModelId) {
+        let _ = self.residency.release_idle_model(model_id).await;
+    }
+
+    /// Cancel any background kernel optimization jobs targeting `model_id`'s bundle (for example
+    /// after its serving context changes).
+    pub fn cancel_optimizations_for(&self, model_id: &ModelId) {
+        if let Ok(configuration) = self
+            .environment
+            .model_variants
+            .serving_configuration(model_id)
+        {
+            let bundle = servable_model_bundle_key_for_bundle(&configuration.bundle);
+            self.preparations.cancel_bundle(&bundle);
+        }
+    }
+
     /// The residency loads `target` unless it is resident, and the load's Prepare searches what
     /// its bundle's catalog optimization would: the optimization leaves the device to it while
     /// the request lasts. Taken before the residency releases another model, whose release frees
     /// the device.
     fn requested(&self, target: &ResolvedResidencyTarget) -> optimization::LoadRequest {
-        self.preparations
-            .request(servable_model_bundle_key_for_bundle(&target.configuration.bundle))
+        self.preparations.request(PreparationKey::new(
+            servable_model_bundle_key_for_bundle(&target.configuration.bundle),
+            target.configuration.profile.context_length,
+        ))
     }
 
     /// A fresh memory observation from the resident worker, when one is resident.
@@ -427,9 +456,17 @@ impl ModelOptimizer for ModelInstances {
         progress: Box<dyn Fn(ModelOptimizationProgress) + Send + Sync>,
     ) -> BoxFuture<'static, ()> {
         let environment = Arc::clone(&self.environment);
+        let assessments = Arc::clone(&self.assessments);
         let preparations = self.preparations.clone();
         Box::pin(async move {
-            optimization::optimize(&environment, &preparations, &model_id, Arc::from(progress)).await;
+            optimization::optimize(
+                &environment,
+                &assessments,
+                &preparations,
+                &model_id,
+                Arc::from(progress),
+            )
+            .await;
         })
     }
 }
@@ -468,10 +505,10 @@ impl PackageRemover for ModelInstances {
 }
 
 /// How long a load waits for its model's assessment, which reads only headers.
-const ASSESSMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+pub(super) const ASSESSMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// What the assessment of `model_id` at `profile`, its ceiling, says it serves.
-enum ServedProfile {
+pub(super) enum ServedProfile {
     /// It fits at this context.
     Served(ServingProfile),
     /// It fits at no context, or the engine cannot run it, with the engine's reasons.
@@ -482,10 +519,11 @@ enum ServedProfile {
     Unassessed,
 }
 
-fn served_profile(
+pub(super) fn served_profile(
     snapshot: &ModelAssessmentsSnapshot,
     model_id: &ModelId,
     profile: &ServingProfile,
+    expected_choice: ContextChoice,
 ) -> ServedProfile {
     let entries = match &snapshot.models {
         ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
@@ -494,10 +532,20 @@ fn served_profile(
     .iter()
     .filter(|entry| entry.subject.model_id() == model_id)
     .collect::<Vec<_>>();
+    let stale_choice = entries.iter().any(|entry| match &entry.state {
+        ModelAssessmentEntryState::Assessed { context_choice, .. } => {
+            *context_choice != expected_choice
+        }
+        _ => false,
+    });
     let assessed = entries
         .iter()
         .filter_map(|entry| match &entry.state {
-            ModelAssessmentEntryState::Assessed { profiles, .. } => Some(profiles),
+            ModelAssessmentEntryState::Assessed {
+                context_choice,
+                profiles,
+                ..
+            } if *context_choice == expected_choice => Some(profiles),
             _ => None,
         })
         .flatten()
@@ -527,12 +575,14 @@ fn served_profile(
             })),
             _ => None,
         });
-    // Without a verdict for the profile, the load waits while any of the model's assessments is
-    // still to come (none listed yet, or one assessing); once all have ended without one, it
+    // Without a verdict for the profile (and expected context choice), the load waits while any of
+    // the model's assessments is still to come (none listed yet, one assessing, or one still
+    // carrying a stale context choice while revalidating); once all have ended without one, it
     // has none to wait for.
     match assessed {
         Some(served) => served,
-        None if entries.is_empty()
+        None if stale_choice
+            || entries.is_empty()
             || entries
                 .iter()
                 .any(|entry| matches!(entry.state, ModelAssessmentEntryState::Assessing)) =>
@@ -1158,11 +1208,13 @@ impl EngineResidency {
 
         let served_profile = if self.assessments.get().is_some() {
             caches_populated = true;
+            let context_choice = assessor.model_context_choice(model_id);
             match assessor
                 .assess(ModelAssessor::work_for(
                     &env,
                     fresh_config.clone(),
                     fresh_config.profile.clone(),
+                    context_choice,
                 ))
                 .await
             {
@@ -1336,10 +1388,13 @@ impl EngineResidency {
                         let plan = load_plan(&effective_preview).map_err(PricedFailure::Host)?;
                         let initial_form = effective_preview.form;
                         let base_manifest = effective_resolved.manifest.clone();
-                        let bundle_key =
-                            servable_model_bundle_key_for_bundle(&effective_configuration.bundle);
+                        let preparation_key = PreparationKey::new(
+                            servable_model_bundle_key_for_bundle(&effective_configuration.bundle),
+                            effective_configuration.profile.context_length,
+                        );
                         driver.progress(&load_instance, ModelLoadStage::Preparing, Some(&plan));
-                        let preparation = driver.preparations.load(bundle_key, plan.device.clone());
+                        let preparation =
+                            driver.preparations.load(preparation_key, plan.device.clone());
                         let (worker, connection) = magnitude_service_utils::blocking::run(move || {
                             let progression = RefCell::new(LoadProgression::default());
                             let notifier = driver.client.notifier();
@@ -2126,7 +2181,7 @@ mod tests {
     fn a_load_assessed_as_not_fitting_is_refused_with_the_shortfall() {
         let snapshot = snapshot(MODEL, does_not_fit(262_144, 1_825_361_000));
         let ServedProfile::Refused(InventoryError::DoesNotFit(message)) =
-            served_profile(&snapshot, &model_id(MODEL), &CEILING)
+            served_profile(&snapshot, &model_id(MODEL), &CEILING, ContextChoice::Auto)
         else {
             panic!("expected a does-not-fit refusal");
         };
@@ -2140,19 +2195,32 @@ mod tests {
 
     #[test]
     fn a_fitting_load_serves_its_assessed_context() {
-        let ServedProfile::Served(served) =
-            served_profile(&snapshot(MODEL, fits(262_144, 65_536)), &model_id(MODEL), &CEILING)
-        else {
+        let ServedProfile::Served(served) = served_profile(
+            &snapshot(MODEL, fits(262_144, 65_536)),
+            &model_id(MODEL),
+            &CEILING,
+            ContextChoice::Auto,
+        ) else {
             panic!("expected the served profile");
         };
         assert_eq!(served, ServingProfile { context_length: 65_536 });
+        // While a context-choice change is revalidating, the stale Auto verdict must not admit a load.
+        assert!(matches!(
+            served_profile(
+                &snapshot(MODEL, fits(262_144, 65_536)),
+                &model_id(MODEL),
+                &CEILING,
+                ContextChoice::Fixed { tokens: 24_576 },
+            ),
+            ServedProfile::Assessing
+        ));
     }
 
     #[test]
     fn a_load_waits_for_its_assessment() {
         let pending = |snapshot: &ModelAssessmentsSnapshot| {
             matches!(
-                served_profile(snapshot, &model_id(MODEL), &CEILING),
+                served_profile(snapshot, &model_id(MODEL), &CEILING, ContextChoice::Auto),
                 ServedProfile::Assessing
             )
         };
@@ -2161,14 +2229,20 @@ mod tests {
         // A verdict for another profile only, with no assessment to come, leaves nothing to wait
         // for; nor does a failed one.
         assert!(matches!(
-            served_profile(&snapshot(MODEL, does_not_fit(131_072, 1)), &model_id(MODEL), &CEILING),
+            served_profile(
+                &snapshot(MODEL, does_not_fit(131_072, 1)),
+                &model_id(MODEL),
+                &CEILING,
+                ContextChoice::Auto,
+            ),
             ServedProfile::Unassessed
         ));
         assert!(matches!(
             served_profile(
                 &snapshot_in(MODEL, serde_json::json!({ "_tag": "Dropped" })),
                 &model_id(MODEL),
-                &CEILING
+                &CEILING,
+                ContextChoice::Auto,
             ),
             ServedProfile::Unassessed
         ));
@@ -2181,7 +2255,10 @@ mod tests {
             "reasons": [],
             "detail": "cannot read model header",
         }));
-        assert!(matches!(served_profile(&snapshot, &model_id(MODEL), &CEILING), ServedProfile::Refused(_)));
+        assert!(matches!(
+            served_profile(&snapshot, &model_id(MODEL), &CEILING, ContextChoice::Auto),
+            ServedProfile::Refused(_)
+        ));
     }
 
     #[test]
@@ -2195,9 +2272,17 @@ mod tests {
                 "detail": "no family recognizes deepseek4",
             }),
         );
-        assert!(matches!(served_profile(&snapshot, &model_id(MODEL), &CEILING), ServedProfile::Unassessed));
+        assert!(matches!(
+            served_profile(&snapshot, &model_id(MODEL), &CEILING, ContextChoice::Auto),
+            ServedProfile::Unassessed
+        ));
         let ServedProfile::Refused(InventoryError::ModelUnsupported { message, reasons }) =
-            served_profile(&snapshot, &model_id(MODEL), &ServingProfile { context_length: 131_072 })
+            served_profile(
+                &snapshot,
+                &model_id(MODEL),
+                &ServingProfile { context_length: 131_072 },
+                ContextChoice::Auto,
+            )
         else {
             panic!("expected an unsupported refusal");
         };

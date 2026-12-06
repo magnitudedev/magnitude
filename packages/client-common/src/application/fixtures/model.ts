@@ -45,6 +45,7 @@ export const makeSetupModel = (installed: boolean): LocalModel => {
     drafterPending: false,
     drafterWithheld: false,
     drafterChoice: { _tag: "Auto" },
+    contextChoice: { _tag: "Auto" },
     recommendedDrafter: Option.none(),
     missingProjectorBytes: Option.none(),
     acquisitionState: installed
@@ -123,6 +124,7 @@ export const makeFoundModel = (
   drafterPending: false,
   drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
+  contextChoice: { _tag: "Auto" },
   recommendedDrafter: Option.none(),
   missingProjectorBytes: Option.none(),
   acquisitionState: {

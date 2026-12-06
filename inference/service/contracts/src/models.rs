@@ -16,7 +16,9 @@ pub use schema::{
     AddedModel, AssessmentEnvironmentId, AttachedDrafter, AttachedDrafterState, CandidateDrafter,
     CandidateFile, CandidateInspection, CandidateInspectionEvent, CandidateInspectionPhase,
     CandidateInspectionProgress, CandidateInspectionRequest, CandidateSource, CandidateVersion,
-    CandidateVersionProgress, ColdExperts, DrafterAttachment, DrafterCandidate,
+    CandidateVersionProgress, ColdExperts, ContextAttachment, ContextCandidatesRequest,
+    ContextCandidatesResponse, ContextChoice, ContextDrafterEffect, ContextRungPreview,
+    DrafterAttachment, DrafterCandidate,
     DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory, DrafterChoice,
     DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
     EffectiveModel,
@@ -44,6 +46,7 @@ pub use schema::{
     ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeDraftSourceInput,
     SpeculativeMethod, StartModelDownloadRequest, StartModelDownloadResponse, StreamedBank,
     StreamingHostStatus, StreamingResize, StreamingTableStatus, StreamingTierStatus,
+    TightFitContext,
     UnrecognizedUnsupportedReason, UnsupportedLocalModel, WeightTypeCount,
 };
 
@@ -1146,6 +1149,33 @@ mod schema {
         pub drafter: DrafterChoice,
     }
 
+    /// A model's configured serving context: automatic (largest fitting rung at or above 32K) or a
+    /// fixed rung on the model's context ladder.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextChoice {
+        #[default]
+        Auto,
+        Fixed {
+            tokens: u32,
+        },
+    }
+
+    impl ContextChoice {
+        pub fn is_auto(&self) -> bool {
+            matches!(self, Self::Auto)
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextAttachment {
+        pub model_id: ModelId,
+        pub context: ContextChoice,
+    }
+
     /// A model on this computer (added via Magnitude or found in an external location).
     /// `drafter_pending`: its drafter choice is automatic and its automatic drafter isn't worked out
     /// yet, so it has no drafter for now rather than none. `drafter_withheld`: its drafter choice is
@@ -1191,6 +1221,8 @@ mod schema {
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub license: Option<String>,
         pub profile: ServingProfile,
+        #[serde(default)]
+        pub context_choice: ContextChoice,
         pub state: LocalModelState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -1296,6 +1328,8 @@ mod schema {
         pub added: Vec<AddedModel>,
         pub hidden: Vec<ModelId>,
         pub drafters: Vec<DrafterAttachment>,
+        #[serde(default)]
+        pub contexts: Vec<ContextAttachment>,
     }
 
     /// Files not yet added: a Hugging Face repository at a commit, or a local directory.
@@ -1342,6 +1376,8 @@ mod schema {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub drafter: Option<CandidateDrafter>,
+        #[serde(default, skip_serializing_if = "ContextChoice::is_auto")]
+        pub context: ContextChoice,
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1485,6 +1521,63 @@ mod schema {
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextCandidatesRequest {
+        Candidate {
+            candidate: ModelCandidate,
+        },
+        #[serde(rename_all = "camelCase")]
+        Model {
+            model_id: ModelId,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextDrafterEffect {
+        Unlocks { method: SpeculativeMethod },
+        Withholds { method: SpeculativeMethod },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextRungPreview {
+        pub tokens: u32,
+        pub is_native: bool,
+        pub fits: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub shortfall_bytes: Option<u64>,
+        pub memory_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub placement: Option<ModelPlacement>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub residency: Option<ModelResidency>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter_effect: Option<ContextDrafterEffect>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextCandidatesResponse {
+        pub native_limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub auto_rung: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub auto_shortfall_bytes: Option<u64>,
+        pub rungs: Vec<ContextRungPreview>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum ModelOptimizationStage {
@@ -1548,6 +1641,8 @@ mod schema {
     pub struct ModelAssessmentProfile {
         pub profile: ServingProfile,
         pub performance_context_tokens: Vec<u32>,
+        #[serde(default, skip_serializing_if = "ContextChoice::is_auto")]
+        pub context_choice: ContextChoice,
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1719,6 +1814,17 @@ mod schema {
         Failed { retry_at: u64 },
     }
 
+    /// The highest context rung below 32K at which an otherwise `DoesNotFit` model still fits.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct TightFitContext {
+        pub tokens: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub estimated_tokens_per_second: Option<f64>,
+    }
+
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase")]
@@ -1750,6 +1856,9 @@ mod schema {
             deficit_bytes: u64,
             projector: ProjectorVerdict,
             drafter: DrafterVerdict,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            tight_fit_context: Option<TightFitContext>,
         },
         /// The engine cannot execute a custom model, with every reason it found. A catalog model is
         /// never unsupported: the pool drops a catalog target the engine cannot execute as a release
@@ -1777,6 +1886,8 @@ mod schema {
             fingerprint: Option<ModelFingerprint>,
             #[serde(default)]
             drafter_withheld: bool,
+            #[serde(default)]
+            context_choice: ContextChoice,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[cfg_attr(feature = "openapi", schema(nullable = false))]
             drafter_withheld_reason: Option<DrafterWithheldReason>,
@@ -3134,6 +3245,10 @@ pub trait ModelCandidates: Send + Sync + 'static {
         &self,
         request: DrafterCandidatesRequest,
     ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>>;
+    fn contexts(
+        &self,
+        request: ContextCandidatesRequest,
+    ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>>;
     fn assess_candidate(
         &self,
         candidate: ModelCandidate,

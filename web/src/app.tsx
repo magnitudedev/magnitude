@@ -433,6 +433,7 @@ const settingsTabFor = (page: ApplicationPage): SettingsTab => page === "usage" 
 function SettingsModal({ observation, initial, onClose }: { observation: ServiceObservation; initial: SettingsTab; onClose: () => void }) {
   // A fresh mount observes hand edits; writes refresh in their own Effect actions.
   const client = useAgentClient()
+  const navigate = useNavigate()
   const { remote } = useRemoteAccess()
   const narrow = useNarrowViewport()
   const [tab, setTab] = useState(initial)
@@ -479,7 +480,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             actionLabel="Try again"
           >
             {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
-            {tab === "chat" && <ChatModelSettings />}
+            {tab === "chat" && <ChatModelSettings onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}

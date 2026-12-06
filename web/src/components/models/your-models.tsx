@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
-import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react"
-import { formatStorageSize } from "@magnitudedev/client-common"
+import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
+import { formatContext, formatStorageSize } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { Input } from "../ui/input"
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog"
@@ -139,10 +139,57 @@ function QuantLine({ model }: { model: OwnedModel }) {
 }
 
 /** What opening a model shows: how it runs here, then where it came from and what goes with it. */
-function Details({ model, onDrafter }: { model: OwnedModel; onDrafter: () => void }) {
+function Details({ model, onDrafter, onContext, onQuickContext }: {
+  model: OwnedModel
+  onDrafter: () => void
+  onContext?: () => void
+  onQuickContext?: (tokens: number) => void
+}) {
+  const tightFit = !model.quant.fits ? model.quant.tightFitContext : null
+  const contextLabel = model.quant.customContext != null
+    ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+        <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium tabular-nums text-slate-600 dark:border-slate-600 dark:text-slate-300">
+          {formatContext(model.quant.customContext)}
+        </span>
+        {model.contextLimit !== null && model.quant.customContext < model.contextLimit && (
+          <span className="text-slate-500">of {formatContext(model.contextLimit)}</span>
+        )}
+      </span>
+    : model.quant.servedContext !== null
+      ? <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+          <span>Auto</span>
+          <span className="text-slate-400">·</span>
+          <span className="tabular-nums text-slate-600 dark:text-slate-300">
+            {formatContext(model.quant.servedContext)}
+            {model.contextLimit !== null && model.quant.servedContext < model.contextLimit && (
+              <span className="text-slate-500"> of {formatContext(model.contextLimit)}</span>
+            )}
+          </span>
+        </span>
+      : <span className="text-slate-500">Auto (32K min)</span>
+
   const rows: readonly (readonly [string, ReactNode])[] = [
     ["Source", model.quant.repository ? <span className="inline-flex min-w-0 items-center gap-1 text-slate-700 dark:text-slate-300"><HuggingFaceLogo className="size-3.5" /><RepositoryLink repository={model.quant.repository} /></span> : <span className="text-slate-500">Not matched to a Hugging Face repo</span>],
     ...(model.location ? [["Location", <span className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">{model.location}</span>] as const] : []),
+    ...(model.unsupported === null ? [["Context", tightFit ? (
+      <span className="inline-flex flex-wrap items-center gap-2 rounded-md border border-orange-200 bg-orange-200/10 px-2.5 py-1 dark:border-orange-700/50 dark:bg-orange-700/10">
+        <WarningCircleIcon aria-hidden="true" className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+        <span className="text-slate-800 dark:text-slate-200">
+          Needs {formatContext(tightFit.tokens)} or less to fit
+        </span>
+        {onQuickContext && (
+          <Button size="xs" variant="outline" onClick={event => { event.stopPropagation(); onQuickContext(tightFit.tokens) }}>
+            Use {formatContext(tightFit.tokens)}
+          </Button>
+        )}
+        {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>Change…</Button>}
+      </span>
+    ) : (
+      <span className="flex flex-wrap items-center gap-2">
+        {contextLabel}
+        {onContext && <Button size="xs" variant="ghost" onClick={event => { event.stopPropagation(); onContext() }}>Change…</Button>}
+      </span>
+    )] as const] : []),
     ["Drafter", <span className="flex items-center gap-2">
       {model.drafter === null ? <span className="text-slate-500">None</span>
         : model.drafter.attached ? <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">{model.drafter.method}{model.drafter.sizeBytes !== null && ` · ${formatStorageSize(model.drafter.sizeBytes)}`}</span>
@@ -156,7 +203,7 @@ function Details({ model, onDrafter }: { model: OwnedModel; onDrafter: () => voi
     {model.quant.fits ? <PlacementBar quant={model.quant} />
       : model.unsupported !== null ? <p className="text-xs text-slate-500">{model.unsupported}</p>
       : model.assessmentFailure !== null ? <p className="text-xs text-red-600 dark:text-red-400">{model.assessmentFailure}</p>
-      : <p className="text-xs text-slate-500">{model.quant.measuring ? "Measuring how it runs on your machine…" : "Doesn’t fit on this computer"}</p>}
+      : <p className="text-xs text-slate-500">{model.quant.measuring ? "Measuring how it runs on your machine…" : tightFit ? "Doesn’t fit at 32K context." : "Doesn’t fit on this computer"}</p>}
     <dl className="grid grid-cols-[80px_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-xs">
       {rows.map(([label, value]) => <Fragment key={label}><dt className="text-slate-500">{label}</dt><dd className="flex min-w-0 items-center">{value}</dd></Fragment>)}
     </dl>
@@ -200,11 +247,14 @@ export function Hidden({ models, onUnhide }: { models: readonly OwnedModel[]; on
  * The user's visible models: one row each, opened in place, with search and filters for this list only. It is shown
  * only while some model is visible, so "No models match." means the search or filters left none.
  */
-export function YourModels({ models, action, onExploreQuants, onRemove, onDrafter }: {
+export function YourModels({ models, action, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, defaultOpen = null }: {
   models: readonly OwnedModel[]; action: (model: OwnedModel) => ReactNode; onExploreQuants: (model: OwnedModel) => void
   onRemove: (model: OwnedModel) => void; onDrafter: (model: OwnedModel) => void
+  onContext?: (model: OwnedModel) => void
+  onQuickContext?: (model: OwnedModel, tokens: number) => void
+  defaultOpen?: string | null
 }) {
-  const [open, setOpen] = useState<string | null>(null)
+  const [open, setOpen] = useState<string | null>(defaultOpen)
   const [find, setFind] = useState("")
   const [filters, setFilters] = useState<ModelFilters>({ lab: null, usOnly: false })
   const labs = modelLabs.filter(lab => models.some(model => model.lab?.name === lab.name))
@@ -239,7 +289,7 @@ export function YourModels({ models, action, onExploreQuants, onRemove, onDrafte
             <span className="flex justify-end">{action(model)}</span>
             <ModelMenu model={model} onExploreQuants={() => onExploreQuants(model)} onRemove={() => onRemove(model)} />
           </div>
-          {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} /></div>}
+          {isOpen && <div className="px-4 pb-5 pl-[60px] pr-16"><Details model={model} onDrafter={() => onDrafter(model)} onContext={onContext ? () => onContext(model) : undefined} onQuickContext={onQuickContext ? (tokens) => onQuickContext(model, tokens) : undefined} /></div>}
         </div>
       })}
     </div>

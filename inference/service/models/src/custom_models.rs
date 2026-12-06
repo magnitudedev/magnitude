@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use magnitude_service_contracts::models::{
-    AddedModel, AttachedDrafter, AttachedDrafterState, DrafterCandidate, DrafterChoice,
-    DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason, EffectiveModel,
-    FoundSource,
+    AddedModel, AttachedDrafter, AttachedDrafterState, ContextChoice, DrafterCandidate,
+    DrafterChoice, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
+    EffectiveModel, FoundSource,
     HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
     KnownUnsupportedReason, LoadedPackages, LocalModel, LocalModelFile, LocalModelOrigin,
     LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration, LocalModelsResponse,
@@ -387,6 +387,21 @@ impl ModelDomainResolver {
     /// Whether `model_id` is currently withheld from using its recommended drafter.
     pub fn model_drafter_withheld(&self, model_id: &ModelId) -> bool {
         self.model_drafter_withheld_reason(model_id).is_some()
+    }
+
+    /// The serving context choice configured for `model_id` (`Auto` when none is configured).
+    pub fn model_context_choice(&self, model_id: &ModelId) -> ContextChoice {
+        self.inventory
+            .local_models_configuration()
+            .ok()
+            .and_then(|configuration| {
+                configuration
+                    .contexts
+                    .iter()
+                    .find(|attachment| attachment.model_id == *model_id)
+                    .map(|attachment| attachment.context)
+            })
+            .unwrap_or(ContextChoice::Auto)
     }
 
     /// Republishes the local-models list after something it shows changed without the inventory.
@@ -1522,6 +1537,7 @@ impl ModelContext<'_> {
                     .get(&model_id)
                     .cloned()
                     .unwrap_or_default(),
+                context_choice: self.context_choice(&model_id),
                 model_id,
                 origin,
                 display_name,
@@ -1562,6 +1578,15 @@ impl ModelContext<'_> {
             .iter()
             .find(|attachment| attachment.model_id == *model_id)
             .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
+    }
+
+    /// The context choice the configuration makes for a model; none is automatic.
+    fn context_choice(&self, model_id: &ModelId) -> ContextChoice {
+        self.configuration
+            .contexts
+            .iter()
+            .find(|attachment| attachment.model_id == *model_id)
+            .map_or(ContextChoice::Auto, |attachment| attachment.context)
     }
 
     /// An added model whose target is not in the store yet: its row exists from the configuration,
@@ -1657,6 +1682,7 @@ impl ModelContext<'_> {
                     .unwrap_or(ServingProfile {
                         context_length: DEFAULT_EXTERNAL_CONTEXT,
                     }),
+                context_choice: self.context_choice(&model_id),
                 state: LocalModelState::NotInstalled,
                 update_commit: None,
                 legacy_aliases: self
