@@ -544,6 +544,12 @@ pub enum DeviceSelection {
     },
 }
 
+impl Default for DeviceSelection {
+    fn default() -> Self {
+        Self::Single(DeviceRequest::Automatic)
+    }
+}
+
 impl DeviceSelection {
     /// True iff this selection explicitly targets a single device (`P == 1`).
     pub fn is_single(&self) -> bool {
@@ -555,7 +561,7 @@ impl DeviceSelection {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ExecutionManifest {
     pub package: PackageManifest,
     pub definition: ModelDefinition,
@@ -587,8 +593,324 @@ pub struct ExecutionManifest {
     /// The plan form decided once at load preview (`Whole` vs `Streamed`),
     /// stamped onto the manifest before Prepare/Load so both tune and execute
     /// the exact same form. `None` when not yet decided.
-    #[serde(default)]
     pub plan_form: Option<magnitude_executor::PlanForm>,
+}
+
+fn canonical_device_for_selection(selection: &DeviceSelection) -> Option<DeviceRequest> {
+    match selection {
+        DeviceSelection::Single(req) => Some(*req),
+        DeviceSelection::Mesh(selectors) => {
+            selectors.first().copied().map(DeviceRequest::Selector)
+        }
+        DeviceSelection::AutoMesh { backend } => Some(match backend {
+            Some(b) => DeviceRequest::Backend(*b),
+            None => DeviceRequest::Automatic,
+        }),
+    }
+}
+
+/// Reconcile `device` and `device_selection`, upgrading legacy direct
+/// `.device = d` mutations over `Single(Automatic)` into `Single(d)` while
+/// rejecting genuinely conflicting explicit pairs.
+fn reconcile_device_selection(
+    device: DeviceRequest,
+    selection: DeviceSelection,
+) -> Result<DeviceSelection, String> {
+    match selection {
+        DeviceSelection::Single(DeviceRequest::Automatic) => Ok(DeviceSelection::Single(device)),
+        other => {
+            if let Some(expected) = canonical_device_for_selection(&other) {
+                if device != expected {
+                    return Err(format!(
+                        "manifest device `{device}` disagrees with device_selection {other:?}"
+                    ));
+                }
+            }
+            Ok(other)
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExecutionManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        const FIELDS: &[&str] = &[
+            "package",
+            "definition",
+            "model",
+            "service",
+            "path",
+            "device",
+            "device_selection",
+            "kernel_cache",
+            "model_store",
+            "release",
+            "tuning",
+            "tuning_trace",
+            "plan_form",
+        ];
+
+        enum Field {
+            Package,
+            Definition,
+            Model,
+            Service,
+            Path,
+            Device,
+            DeviceSelection,
+            KernelCache,
+            ModelStore,
+            Release,
+            Tuning,
+            TuningTrace,
+            PlanForm,
+            Ignore,
+        }
+
+        impl<'de> serde::Deserialize<'de> for Field {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("field identifier")
+                    }
+
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Field, E> {
+                        Ok(match value {
+                            "package" => Field::Package,
+                            "definition" => Field::Definition,
+                            "model" => Field::Model,
+                            "service" => Field::Service,
+                            "path" => Field::Path,
+                            "device" => Field::Device,
+                            "device_selection" => Field::DeviceSelection,
+                            "kernel_cache" => Field::KernelCache,
+                            "model_store" => Field::ModelStore,
+                            "release" => Field::Release,
+                            "tuning" => Field::Tuning,
+                            "tuning_trace" => Field::TuningTrace,
+                            "plan_form" => Field::PlanForm,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct ExecutionManifestVisitor;
+
+        impl<'de> Visitor<'de> for ExecutionManifestVisitor {
+            type Value = ExecutionManifest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("struct ExecutionManifest")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ExecutionManifest, A::Error> {
+                let package = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let definition = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let model = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                let service = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+                let path = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(4, &self))?;
+                let device = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(5, &self))?;
+                let device_selection = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(6, &self))?;
+                let kernel_cache = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(7, &self))?;
+                let model_store = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(8, &self))?;
+                let release = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(9, &self))?;
+                let tuning = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(10, &self))?;
+                let tuning_trace = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(11, &self))?;
+                let plan_form = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(12, &self))?;
+                let device_selection = reconcile_device_selection(device, device_selection)
+                    .map_err(de::Error::custom)?;
+                Ok(ExecutionManifest {
+                    package,
+                    definition,
+                    model,
+                    service,
+                    path,
+                    device,
+                    device_selection,
+                    kernel_cache,
+                    model_store,
+                    release,
+                    tuning,
+                    tuning_trace,
+                    plan_form,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ExecutionManifest, A::Error> {
+                let mut package = None;
+                let mut definition = None;
+                let mut model = None;
+                let mut service = None;
+                let mut path = None;
+                let mut device = None;
+                let mut device_selection = None;
+                let mut kernel_cache = None;
+                let mut model_store = None;
+                let mut release = None;
+                let mut tuning = None;
+                let mut tuning_trace = None;
+                let mut plan_form = None;
+
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        Field::Package => {
+                            if package.is_some() {
+                                return Err(de::Error::duplicate_field("package"));
+                            }
+                            package = Some(map.next_value()?);
+                        }
+                        Field::Definition => {
+                            if definition.is_some() {
+                                return Err(de::Error::duplicate_field("definition"));
+                            }
+                            definition = Some(map.next_value()?);
+                        }
+                        Field::Model => {
+                            if model.is_some() {
+                                return Err(de::Error::duplicate_field("model"));
+                            }
+                            model = Some(map.next_value()?);
+                        }
+                        Field::Service => {
+                            if service.is_some() {
+                                return Err(de::Error::duplicate_field("service"));
+                            }
+                            service = Some(map.next_value()?);
+                        }
+                        Field::Path => {
+                            if path.is_some() {
+                                return Err(de::Error::duplicate_field("path"));
+                            }
+                            path = Some(map.next_value()?);
+                        }
+                        Field::Device => {
+                            if device.is_some() {
+                                return Err(de::Error::duplicate_field("device"));
+                            }
+                            device = Some(map.next_value()?);
+                        }
+                        Field::DeviceSelection => {
+                            if device_selection.is_some() {
+                                return Err(de::Error::duplicate_field("device_selection"));
+                            }
+                            device_selection = Some(map.next_value()?);
+                        }
+                        Field::KernelCache => {
+                            if kernel_cache.is_some() {
+                                return Err(de::Error::duplicate_field("kernel_cache"));
+                            }
+                            kernel_cache = Some(map.next_value()?);
+                        }
+                        Field::ModelStore => {
+                            if model_store.is_some() {
+                                return Err(de::Error::duplicate_field("model_store"));
+                            }
+                            model_store = Some(map.next_value()?);
+                        }
+                        Field::Release => {
+                            if release.is_some() {
+                                return Err(de::Error::duplicate_field("release"));
+                            }
+                            release = Some(map.next_value()?);
+                        }
+                        Field::Tuning => {
+                            if tuning.is_some() {
+                                return Err(de::Error::duplicate_field("tuning"));
+                            }
+                            tuning = Some(map.next_value()?);
+                        }
+                        Field::TuningTrace => {
+                            if tuning_trace.is_some() {
+                                return Err(de::Error::duplicate_field("tuning_trace"));
+                            }
+                            tuning_trace = Some(map.next_value()?);
+                        }
+                        Field::PlanForm => {
+                            if plan_form.is_some() {
+                                return Err(de::Error::duplicate_field("plan_form"));
+                            }
+                            plan_form = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                let package = package.ok_or_else(|| de::Error::missing_field("package"))?;
+                let definition =
+                    definition.ok_or_else(|| de::Error::missing_field("definition"))?;
+                let model = model.ok_or_else(|| de::Error::missing_field("model"))?;
+                let service = service.ok_or_else(|| de::Error::missing_field("service"))?;
+                let path = path.ok_or_else(|| de::Error::missing_field("path"))?;
+                let device: DeviceRequest =
+                    device.ok_or_else(|| de::Error::missing_field("device"))?;
+                let device_selection = reconcile_device_selection(
+                    device,
+                    device_selection.unwrap_or(DeviceSelection::Single(device)),
+                )
+                .map_err(de::Error::custom)?;
+                let kernel_cache = kernel_cache.unwrap_or(None);
+                let model_store = model_store.unwrap_or(None);
+                let release = release.ok_or_else(|| de::Error::missing_field("release"))?;
+                let tuning = tuning.ok_or_else(|| de::Error::missing_field("tuning"))?;
+                let tuning_trace = tuning_trace.unwrap_or(None);
+                let plan_form = plan_form.unwrap_or(None);
+
+                Ok(ExecutionManifest {
+                    package,
+                    definition,
+                    model,
+                    service,
+                    path,
+                    device,
+                    device_selection,
+                    kernel_cache,
+                    model_store,
+                    release,
+                    tuning,
+                    tuning_trace,
+                    plan_form,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("ExecutionManifest", FIELDS, ExecutionManifestVisitor)
+    }
 }
 
 /// Device-free readiness evidence returned only after worker construction has
@@ -762,22 +1084,34 @@ impl ExecutionManifest {
 
     /// Return a copy of this manifest configured with `selection` (`P >= 1`).
     pub fn with_device_selection(mut self, selection: DeviceSelection) -> Self {
-        match &selection {
-            DeviceSelection::Single(req) => self.device = *req,
-            DeviceSelection::Mesh(selectors) => {
-                if let Some(&first) = selectors.first() {
-                    self.device = DeviceRequest::Selector(first);
-                }
-            }
-            DeviceSelection::AutoMesh { backend } => {
-                self.device = match backend {
-                    Some(b) => DeviceRequest::Backend(*b),
-                    None => DeviceRequest::Automatic,
-                };
-            }
+        if let Some(req) = canonical_device_for_selection(&selection) {
+            self.device = req;
         }
         self.device_selection = selection;
         self
+    }
+
+    /// Single canonical device request resolved from `device_selection` (and
+    /// preserving direct legacy `.device` mutations over an `Automatic` base).
+    pub fn primary_device_request(&self) -> DeviceRequest {
+        match &self.device_selection {
+            DeviceSelection::Single(req) => {
+                if self.device != *req && *req == DeviceRequest::Automatic {
+                    self.device
+                } else {
+                    *req
+                }
+            }
+            DeviceSelection::Mesh(selectors) => selectors
+                .first()
+                .copied()
+                .map(DeviceRequest::Selector)
+                .unwrap_or(self.device),
+            DeviceSelection::AutoMesh { backend } => match self.device {
+                DeviceRequest::Selector(_) => self.device,
+                _ => backend.map_or(DeviceRequest::Automatic, DeviceRequest::Backend),
+            },
+        }
     }
 }
 
@@ -1353,6 +1687,48 @@ pub(crate) mod tests {
         assert_send::<ExecutionManifest>();
     }
 
+    /// An in-memory byte stream for testing worker IPC framing.
+    #[derive(Clone, Default)]
+    struct TestIpcStream(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for TestIpcStream {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn round_trip_host_messages(
+        messages: Vec<crate::worker::protocol::HostMessage>,
+    ) -> Vec<crate::worker::protocol::HostMessage> {
+        use crate::worker::protocol::{HostMessage, WorkerMessage};
+        use crate::worker::transport::{FramedTransport, MessageReceiver, MessageSender, Transport};
+
+        let stream = TestIpcStream::default();
+        let (_, mut sender) =
+            FramedTransport::<std::io::Empty, TestIpcStream, WorkerMessage, HostMessage>::new(
+                std::io::empty(),
+                stream.clone(),
+            )
+            .split();
+        for message in messages {
+            sender.send(message).unwrap();
+        }
+        let bytes = stream.0.lock().unwrap().clone();
+        let (mut receiver, _) = FramedTransport::<_, std::io::Sink, HostMessage, WorkerMessage>::new(
+            std::io::Cursor::new(bytes),
+            std::io::sink(),
+        )
+        .split();
+        let mut decoded = Vec::new();
+        while let Some(message) = receiver.receive().unwrap() {
+            decoded.push(message);
+        }
+        decoded
+    }
+
     /// The manifest crosses to a worker process in the protocol encoding, as
     /// the `Load` the host frames for it (`FramedTransport`), and arrives
     /// unchanged, whichever of its optional parts are known: every path the
@@ -1361,48 +1737,19 @@ pub(crate) mod tests {
     /// everything after it; every field is compared, not just the encoding.
     #[test]
     fn execution_manifest_round_trips_through_the_worker_encoding() {
-        use crate::worker::protocol::{HostMessage, WorkerMessage};
-        use crate::worker::transport::{FramedTransport, MessageReceiver, MessageSender, Transport};
-        /// A byte stream both ends share.
-        #[derive(Clone, Default)]
-        struct Stream(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Stream {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        use crate::worker::protocol::HostMessage;
         let path = |known: bool, name: &str| known.then(|| PathBuf::from(name));
         for known in [false, true] {
             let mut manifest = manifest_with_kernel_cache(path(known, "/cache/kernels"));
             manifest.model_store = path(known, "/models");
             manifest.tuning_trace = path(known, "/traces/tuning.jsonl");
-            let stream = Stream::default();
-            let (_, mut sender) =
-                FramedTransport::<std::io::Empty, Stream, WorkerMessage, HostMessage>::new(
-                    std::io::empty(),
-                    stream.clone(),
-                )
-                .split();
-            sender
-                .send(HostMessage::Load {
-                    manifest: manifest.clone(),
-                    unprepared: magnitude_executor::UnpreparedUnits::Report,
-                })
-                .unwrap();
-            let bytes = stream.0.lock().unwrap().clone();
-            let (mut receiver, _) = FramedTransport::<_, std::io::Sink, HostMessage, WorkerMessage>::new(
-                std::io::Cursor::new(bytes),
-                std::io::sink(),
-            )
-            .split();
             let case = format!("paths known {known}");
-            let Some(HostMessage::Load { manifest: decoded, .. }) =
-                receiver.receive().unwrap_or_else(|error| panic!("{case}: {error}"))
-            else {
+            let mut decoded_msgs = round_trip_host_messages(vec![HostMessage::Load {
+                manifest: manifest.clone(),
+                unprepared: magnitude_executor::UnpreparedUnits::Report,
+            }]);
+            assert_eq!(decoded_msgs.len(), 1, "{case}: one frame");
+            let HostMessage::Load { manifest: decoded, .. } = decoded_msgs.pop().unwrap() else {
                 panic!("{case}: the frame is not the Load sent");
             };
             assert_eq!(decoded.package, manifest.package, "{case}");
@@ -1416,7 +1763,6 @@ pub(crate) mod tests {
             assert_eq!(decoded.release, manifest.release, "{case}");
             assert_eq!(decoded.tuning, manifest.tuning, "{case}");
             assert_eq!(decoded.tuning_trace, manifest.tuning_trace, "{case}");
-            assert!(receiver.receive().unwrap().is_none(), "{case}: one frame");
         }
     }
 
@@ -1515,5 +1861,176 @@ pub(crate) mod tests {
         let plain = base.capped_to_execution_method(PlannedMethod::Plain);
         assert_eq!(plain.method, ResolvedMethod::Plain);
         assert!(plain.factory("test-artifact", false).is_ok());
+    }
+
+    #[test]
+    fn legacy_execution_manifest_json_derives_device_selection_and_rejects_mismatch() {
+        let selector: seismic::ExecutorSelector = "cuda:00112233-4455-6677-8899-aabbccddeeff"
+            .parse()
+            .unwrap();
+        let other_selector: seismic::ExecutorSelector =
+            "cuda:ffeeddcc-bbaa-9988-7766-554433221100"
+                .parse()
+                .unwrap();
+        let base = manifest_with_kernel_cache(None)
+            .with_device_selection(DeviceSelection::Single(DeviceRequest::Selector(selector)));
+        let mut json_val = serde_json::to_value(&base).unwrap();
+        let obj = json_val.as_object_mut().unwrap();
+        obj.remove("device_selection");
+        obj.remove("plan_form");
+
+        let decoded: ExecutionManifest = serde_json::from_value(json_val.clone()).unwrap();
+        assert_eq!(decoded.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            decoded.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+        assert_eq!(decoded.plan_form, None);
+
+        // Valid legacy P = 1 JSON omitting all Option<_> fields and `device_selection`
+        // must deserialize cleanly with every omitted Option as `None`.
+        let mut minimal_p1 = json_val.clone();
+        let minimal_obj = minimal_p1.as_object_mut().unwrap();
+        minimal_obj.remove("kernel_cache");
+        minimal_obj.remove("model_store");
+        minimal_obj.remove("tuning_trace");
+        let decoded_minimal: ExecutionManifest = serde_json::from_value(minimal_p1).unwrap();
+        assert_eq!(decoded_minimal.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            decoded_minimal.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+        assert_eq!(decoded_minimal.kernel_cache, None);
+        assert_eq!(decoded_minimal.model_store, None);
+        assert_eq!(decoded_minimal.tuning_trace, None);
+        assert_eq!(decoded_minimal.plan_form, None);
+
+        // Inconsistent explicit device vs device_selection must be rejected.
+        let mut mismatch_single = json_val.clone();
+        mismatch_single["device_selection"] = serde_json::to_value(DeviceSelection::Single(
+            DeviceRequest::Selector(other_selector),
+        ))
+        .unwrap();
+        let err = serde_json::from_value::<ExecutionManifest>(mismatch_single)
+            .expect_err("conflicting explicit Single(Selector(B)) must be rejected");
+        assert!(err.to_string().contains("disagrees"), "unexpected err: {err}");
+
+        let mut mismatch_auto_vs_explicit = json_val.clone();
+        mismatch_auto_vs_explicit["device"] =
+            serde_json::to_value(DeviceRequest::Automatic).unwrap();
+        mismatch_auto_vs_explicit["device_selection"] =
+            serde_json::to_value(DeviceSelection::Single(DeviceRequest::Selector(selector)))
+                .unwrap();
+        assert!(
+            serde_json::from_value::<ExecutionManifest>(mismatch_auto_vs_explicit).is_err(),
+            "conflicting Automatic device vs Single(Selector) must be rejected"
+        );
+
+        let mut mismatch_mesh = json_val.clone();
+        mismatch_mesh["device_selection"] = serde_json::to_value(DeviceSelection::Mesh(vec![
+            seismic::ExecutorSelector::HostCpu,
+            selector,
+        ]))
+        .unwrap();
+        assert!(
+            serde_json::from_value::<ExecutionManifest>(mismatch_mesh).is_err(),
+            "mismatched Mesh primary device must be rejected"
+        );
+
+        let mut mismatch_automesh = json_val;
+        mismatch_automesh["device_selection"] = serde_json::to_value(DeviceSelection::AutoMesh {
+            backend: Some(seismic::BackendName::Cuda),
+        })
+        .unwrap();
+        assert!(
+            serde_json::from_value::<ExecutionManifest>(mismatch_automesh).is_err(),
+            "mismatched AutoMesh backend vs device must be rejected"
+        );
+
+        // Consistent Mesh & AutoMesh manifests round-trip through JSON and postcard.
+        let mesh_manifest = base
+            .clone()
+            .with_device_selection(DeviceSelection::Mesh(vec![
+                selector,
+                seismic::ExecutorSelector::HostCpu,
+            ]));
+        let mesh_json = serde_json::to_string(&mesh_manifest).unwrap();
+        let mesh_rt: ExecutionManifest = serde_json::from_str(&mesh_json).unwrap();
+        assert_eq!(mesh_rt.device, DeviceRequest::Selector(selector));
+        assert_eq!(mesh_rt.device_selection, mesh_manifest.device_selection);
+
+        let auto_manifest = base.with_device_selection(DeviceSelection::AutoMesh {
+            backend: Some(seismic::BackendName::Cuda),
+        });
+        let auto_json = serde_json::to_string(&auto_manifest).unwrap();
+        let auto_rt: ExecutionManifest = serde_json::from_str(&auto_json).unwrap();
+        assert_eq!(
+            auto_rt.device,
+            DeviceRequest::Backend(seismic::BackendName::Cuda)
+        );
+        assert_eq!(auto_rt.device_selection, auto_manifest.device_selection);
+    }
+
+    #[test]
+    fn legacy_direct_device_mutation_over_single_automatic_round_trips_ipc_and_json() {
+        use crate::worker::protocol::HostMessage;
+
+        let selector: seismic::ExecutorSelector = "cuda:00112233-4455-6677-8899-aabbccddeeff"
+            .parse()
+            .unwrap();
+        let mut manifest = manifest_with_kernel_cache(None)
+            .with_device_selection(DeviceSelection::Single(DeviceRequest::Automatic));
+        // Direct legacy `.device = Selector(X)` mutation without updating `device_selection`.
+        manifest.device = DeviceRequest::Selector(selector);
+        assert_eq!(
+            manifest.primary_device_request(),
+            DeviceRequest::Selector(selector)
+        );
+
+        // JSON round-trip normalizes `device_selection` to `Single(Selector(X))`.
+        let json = serde_json::to_string(&manifest).unwrap();
+        let json_decoded: ExecutionManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(json_decoded.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            json_decoded.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+        assert_eq!(
+            json_decoded.primary_device_request(),
+            DeviceRequest::Selector(selector)
+        );
+
+        // Worker IPC (`postcard` via `FramedTransport`) round-trips `Load` and `Prepare`.
+        let decoded = round_trip_host_messages(vec![
+            HostMessage::Load {
+                manifest: manifest.clone(),
+                unprepared: magnitude_executor::UnpreparedUnits::Report,
+            },
+            HostMessage::Prepare { manifest },
+        ]);
+        assert_eq!(decoded.len(), 2);
+        let HostMessage::Load {
+            manifest: ipc_load, ..
+        } = &decoded[0]
+        else {
+            panic!("expected HostMessage::Load");
+        };
+        assert_eq!(ipc_load.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            ipc_load.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+
+        let HostMessage::Prepare {
+            manifest: ipc_prepare,
+        } = &decoded[1]
+        else {
+            panic!("expected HostMessage::Prepare");
+        };
+        assert_eq!(ipc_prepare.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            ipc_prepare.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
     }
 }

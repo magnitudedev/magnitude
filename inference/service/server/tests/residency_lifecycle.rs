@@ -133,7 +133,7 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
         Arc::new(main.instances.clone()),
     )?;
     let (first, second) = ready_pair(&services, &arguments).await?;
-    let resident = ensured(&main, &first, served.serving).await?;
+    let resident = ensured(&main, &first, served.serving.clone()).await?;
     hardware(&main, &served, volumes, &resident.device).await?;
     completions(&main, &first).await?;
     let replacement = join_and_replace(&main, &first, &second, &resident).await?;
@@ -171,12 +171,12 @@ async fn served(arguments: &[String]) -> anyhow::Result<(Served, ServedVolumes)>
         inventory.clone(),
         inventory.derived_cache().kernel_directory(),
         rate,
-        serving,
+        serving.clone(),
         Default::default(),
     ));
     let structure = assessment_structure(
         &catalog,
-        serving,
+        &serving,
         Some(&inventory.derived_cache().kernel_directory()),
     )?;
     let (_measurement_tx, measurement) = tokio::sync::watch::channel(MeasurementStatus::stored(
@@ -288,7 +288,7 @@ async fn ensured(main: &Harness, first: &str, serving: ServingDevice) -> anyhow:
     // Ensure: a worker loads exactly the previewed device.
     let started = Instant::now();
     let ready = main.instances.ensure_resident(first.to_owned()).await?;
-    let ModelInstanceLifecycle::Ready { allocation, device } = &ready.lifecycle else {
+    let ModelInstanceLifecycle::Ready { allocation, device, .. } = &ready.lifecycle else {
         panic!("ensure returned {:?}", ready.lifecycle)
     };
     assert_eq!(device, &plan.device, "the worker opened the planned device");
@@ -334,7 +334,7 @@ async fn hardware(
     let hardware = HardwareInventory::new(
         served.catalog.inventory().clone(),
         volumes,
-        served.serving,
+        served.serving.clone(),
         Arc::new(main.instances.clone()),
     )
     .map_err(anyhow::Error::msg)?;

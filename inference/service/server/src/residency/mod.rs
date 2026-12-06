@@ -3722,6 +3722,8 @@ mod tests {
                 package_ids: vec![ModelPackageId("pkg-model-a".to_owned())],
                 allocation: allocation(1),
                 device: test_device(),
+                devices: Vec::new(),
+                mesh: None,
                 worker,
                 resident: "model-a".to_owned(),
             }),

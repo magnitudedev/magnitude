@@ -18,7 +18,7 @@ pub mod error;
 mod execution;
 pub use execution::{
     build_native_domain, load_mesh_domain, load_native_domain, load_sharded_mesh_executor,
-    request_load_points, LoadAttempt, MeshLoadedDomain, MeshRuntime,
+    request_load_points, search_sharded_mesh, LoadAttempt, MeshLoadedDomain, MeshRuntime,
 };
 pub mod families;
 pub mod fingerprint;

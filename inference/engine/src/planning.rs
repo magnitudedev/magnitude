@@ -58,7 +58,13 @@ pub(crate) fn select_load_device(
     catalog: &Devices,
     manifest: &ExecutionManifest,
 ) -> Result<SelectedDevice, PlatformError> {
-    platform::select_recorded(catalog, manifest.path, manifest.device, &manifest.release, manifest.kernel_cache.as_deref())
+    platform::select_recorded(
+        catalog,
+        manifest.path,
+        manifest.primary_device_request(),
+        &manifest.release,
+        manifest.kernel_cache.as_deref(),
+    )
 }
 
 /// Plan the manifest's model on the selected device using the static stable
@@ -672,6 +678,151 @@ pub struct MeshExecutionPlan<C: HeldCharge> {
     pub primary_draft: Option<ChargedDraft<C>>,
 }
 
+fn selector_tie_key(selector: seismic::ExecutorSelector) -> (u8, u64, [u8; 16]) {
+    match selector {
+        seismic::ExecutorSelector::Cuda { uuid } => (0, 0, uuid),
+        seismic::ExecutorSelector::Metal { registry_id } => (1, registry_id, [0; 16]),
+        seismic::ExecutorSelector::Vulkan { uuid } => (2, 0, uuid),
+        seismic::ExecutorSelector::HostCpu => (3, 0, [0; 16]),
+    }
+}
+
+fn physical_tie_key<'a>(
+    topology: &'a seismic::DeviceTopology,
+    ex: &seismic::Executor,
+) -> (Option<&'a seismic::PhysicalIdentity>, (u8, u64, [u8; 16])) {
+    (
+        topology
+            .physical_device(ex.physical())
+            .map(seismic::PhysicalDevice::identity),
+        selector_tie_key(ex.selector()),
+    )
+}
+
+fn auto_mesh_backend_rank(b: seismic::BackendName) -> u8 {
+    match b {
+        seismic::BackendName::Cuda => 3,
+        seismic::BackendName::Metal => 2,
+        seismic::BackendName::Vulkan => 1,
+        seismic::BackendName::Cpu => 0,
+    }
+}
+
+fn auto_mesh_cap_score(ex: &seismic::Executor) -> (u64, u64, u8) {
+    let props = ex
+        .properties()
+        .map(|p| seismic::device::UniversalGpuProperties::of(&p))
+        .unwrap_or_else(|| seismic::device::UniversalGpuProperties::floor(ex.backend()));
+    let units = props.units.max(1) as f64;
+    let (bw_per_unit, flops_per_unit) = estimated_unit_rates(ex.backend(), ex.kind());
+    (
+        (units * flops_per_unit) as u64,
+        (units * bw_per_unit) as u64,
+        auto_mesh_backend_rank(ex.backend()),
+    )
+}
+
+/// Deterministic ordered selectors for `DeviceSelection::AutoMesh` over `topology`.
+/// Ties on capability score and device name break by stable physical identity
+/// (`PhysicalIdentity`), then selector identity, never by discovery/probe order.
+pub(crate) fn auto_mesh_selectors(
+    topology: &seismic::DeviceTopology,
+    backend: Option<seismic::BackendName>,
+) -> Vec<seismic::ExecutorSelector> {
+    let mut by_physical: std::collections::BTreeMap<
+        Option<&seismic::PhysicalIdentity>,
+        &seismic::Executor,
+    > = std::collections::BTreeMap::new();
+    for ex in topology.executors().iter().filter(|ex| {
+        if platform::unusable_reason(ex).is_some() {
+            return false;
+        }
+        match backend {
+            Some(b) => {
+                ex.backend() == b
+                    && matches!(
+                        ex.kind(),
+                        seismic::ExecutorKind::DiscreteGpu | seismic::ExecutorKind::IntegratedGpu
+                    )
+            }
+            None => ex.kind() == seismic::ExecutorKind::DiscreteGpu,
+        }
+    }) {
+        let phys_id = topology
+            .physical_device(ex.physical())
+            .map(seismic::PhysicalDevice::identity);
+        // Prefer the highest-priority native backend per physical GPU (e.g. CUDA
+        // over Vulkan for the same NVIDIA GPU), breaking ties deterministically.
+        let preference = |cand: &seismic::Executor| {
+            (
+                auto_mesh_backend_rank(cand.backend()),
+                std::cmp::Reverse(selector_tie_key(cand.selector())),
+            )
+        };
+        by_physical
+            .entry(phys_id)
+            .and_modify(|prev| {
+                if preference(ex) > preference(prev) {
+                    *prev = ex;
+                }
+            })
+            .or_insert(ex);
+    }
+    let mut gpus: Vec<&seismic::Executor> = by_physical.into_values().collect();
+    gpus.sort_by(|a, b| {
+        (a.kind() != seismic::ExecutorKind::DiscreteGpu)
+            .cmp(&(b.kind() != seismic::ExecutorKind::DiscreteGpu))
+            .then_with(|| auto_mesh_cap_score(b).cmp(&auto_mesh_cap_score(a)))
+            .then_with(|| a.name().cmp(b.name()))
+            .then_with(|| physical_tie_key(topology, a).cmp(&physical_tie_key(topology, b)))
+    });
+    gpus.into_iter().map(|ex| ex.selector()).collect()
+}
+
+/// Resolve explicit `DeviceSelection::Mesh` selectors against `topology`,
+/// rejecting duplicate or cross-backend aliases of the same physical device
+/// (e.g. CUDA + Vulkan handles on one GPU) BEFORE any capacity pricing.
+pub(crate) fn resolve_explicit_mesh_executors(
+    topology: &seismic::DeviceTopology,
+    path: magnitude_executor::ExecutionPath,
+    selectors: &[seismic::ExecutorSelector],
+) -> Result<Vec<seismic::Executor>, PlatformError> {
+    let mut resolved = Vec::with_capacity(selectors.len());
+    let mut seen_physical: Vec<(
+        seismic::PhysicalDeviceId,
+        Option<seismic::PhysicalIdentity>,
+        seismic::ExecutorSelector,
+    )> = Vec::with_capacity(selectors.len());
+
+    for &selector in selectors {
+        let ex = platform::select(topology, path, platform::DeviceRequest::Selector(selector))
+            .map_err(PlatformError::Selection)?;
+        let phys_id = ex.physical();
+        let phys_identity = topology
+            .physical_device(phys_id)
+            .map(|p| p.identity().clone());
+        if let Some((_, _, prior)) = seen_physical.iter().find(|(id, ident, _)| {
+            *id == phys_id
+                || (phys_identity.is_some() && *ident == phys_identity)
+        }) {
+            let phys_desc = phys_identity
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{phys_id:?}"));
+            return Err(PlatformError::Selection(platform::SelectionError::NoCandidate {
+                path,
+                request: platform::DeviceRequest::Selector(selector),
+                evidence: vec![format!(
+                    "explicit mesh selectors {prior} and {selector} alias the same physical device ({phys_desc})"
+                )],
+            }));
+        }
+        seen_physical.push((phys_id, phys_identity, selector));
+        resolved.push(ex);
+    }
+    Ok(resolved)
+}
+
 /// Select all participating devices for `selection` (`P >= 1`).
 pub fn select_mesh_devices_for(
     catalog: &Devices,
@@ -691,33 +842,18 @@ pub fn select_mesh_devices_for(
             if selectors.is_empty() {
                 return Ok(vec![select_one(fallback_request)?]);
             }
-            let mut out = Vec::with_capacity(selectors.len());
-            for &selector in selectors {
-                out.push(select_one(platform::DeviceRequest::Selector(selector))?);
+            let topology = catalog.topology();
+            let executors = resolve_explicit_mesh_executors(&topology, path, selectors)?;
+            let mut out = Vec::with_capacity(executors.len());
+            for ex in executors {
+                out.push(select_one(platform::DeviceRequest::Selector(ex.selector()))?);
             }
             Ok(out)
         }
         DeviceSelection::AutoMesh { backend } => {
             let topology = catalog.topology();
-            let chosen_backend = match backend {
-                Some(b) => *b,
-                None => select_one(fallback_request)?.info.backend(),
-            };
-            let selectors: Vec<seismic::ExecutorSelector> = topology
-                .executors()
-                .iter()
-                .filter(|ex| {
-                    ex.backend() == chosen_backend
-                        && platform::unusable_reason(ex).is_none()
-                        && matches!(
-                            ex.kind(),
-                            seismic::ExecutorKind::DiscreteGpu
-                                | seismic::ExecutorKind::IntegratedGpu
-                        )
-                })
-                .map(|ex| ex.selector())
-                .collect();
-            if selectors.len() <= 1 {
+            let selectors = auto_mesh_selectors(&topology, *backend);
+            if selectors.is_empty() {
                 return Ok(vec![select_one(fallback_request)?]);
             }
             let mut out = Vec::with_capacity(selectors.len());
@@ -928,6 +1064,37 @@ pub fn model_geometry_from_definition(
             _ => None,
         })
         .unwrap_or(hidden.saturating_mul(4));
+    let routed = decoder
+        .blocks
+        .iter()
+        .flat_map(|block| block.sublayers.iter())
+        .find_map(|sublayer| match &sublayer.op {
+            magnitude_family_contracts::Operator::RoutedFfn(r) => Some(r),
+            _ => None,
+        });
+    let attn_layers = decoder
+        .blocks
+        .iter()
+        .filter(|block| {
+            block.sublayers.iter().any(|s| {
+                matches!(s.op, magnitude_family_contracts::Operator::Attention(_))
+            })
+        })
+        .count() as u64;
+    let ffn_layers = decoder
+        .blocks
+        .iter()
+        .filter(|block| {
+            block.sublayers.iter().any(|s| {
+                matches!(
+                    s.op,
+                    magnitude_family_contracts::Operator::DenseFfn(_)
+                        | magnitude_family_contracts::Operator::RoutedFfn(_)
+                )
+            })
+        })
+        .count() as u64;
+    let avg_ar_per_layer = ((attn_layers + ffn_layers).div_ceil(layers)).clamp(1, 2);
     let mut geom = magnitude_cost_model::ModelGeometry::dense(
         hidden,
         ffn_intermediate,
@@ -938,9 +1105,125 @@ pub fn model_geometry_from_definition(
         weight_bytes_per_elem,
         magnitude_executor::mesh::UNIVERSAL_K_ALIGN,
     );
+    geom.allreduces_per_layer = avg_ar_per_layer;
     geom.head_dim = Some(head_dim);
     geom.tied_embeddings = decoder.exit.output.name == decoder.entry.embedding.name;
+    if let Some(r) = routed {
+        geom.moe = Some(magnitude_cost_model::MoeGeometry::resident(
+            r.experts,
+            r.selected,
+            hidden,
+            r.intermediate,
+            weight_bytes_per_elem,
+        ));
+        geom.moe_shared_intermediate = r.shared.as_ref().map_or(0, |s| s.intermediate);
+    }
+    let mut rec_layers = 0u64;
+    let mut rec_first: Option<(u64, u64, u64, bool, bool, bool)> = None;
+    let mut rec_uniform = true;
+    let mut total_sharded_weight_bytes = 0u64;
+    let mut total_sharded_state_bytes = 0u64;
+    let mut total_state_flops_per_row = 0u64;
+    for block in &decoder.blocks {
+        for sub in &block.sublayers {
+            if let magnitude_family_contracts::Operator::GatedDelta(delta) = &sub.op {
+                rec_layers += 1;
+                let tiled = matches!(
+                    delta.head_mapping,
+                    magnitude_family_contracts::RecurrentHeadMapping::Tiled
+                );
+                let per_channel_decay = matches!(
+                    delta.decay,
+                    magnitude_family_contracts::RecurrentDecay::PerChannel { .. }
+                );
+                let low_rank_gate = matches!(
+                    delta.output_gate.projection,
+                    magnitude_family_contracts::GateProjection::LowRank(_)
+                );
+                let sig = (
+                    delta.key_heads,
+                    delta.value_heads,
+                    delta.width,
+                    tiled,
+                    per_channel_decay,
+                    low_rank_gate,
+                );
+                if let Some(first) = rec_first {
+                    if first != sig {
+                        rec_uniform = false;
+                    }
+                } else {
+                    rec_first = Some(sig);
+                }
+                let v_ch = delta.value_heads * delta.width;
+                let k_ch = delta.key_heads * delta.width;
+                // Sharded Q/K (Grouped only) + V + output + beta.
+                let qk_params = if tiled { 0 } else { 2 * k_ch * hidden };
+                let mut layer_sharded_params =
+                    qk_params + v_ch * hidden + hidden * v_ch + delta.value_heads * hidden;
+                // Actual gate projection shape: Full `[NV*W, H]` vs LowRank up `[NV*W, rank]`.
+                layer_sharded_params += match &delta.output_gate.projection {
+                    magnitude_family_contracts::GateProjection::Full(_) => v_ch * hidden,
+                    magnitude_family_contracts::GateProjection::LowRank(lr) => {
+                        lr.up.shape.iter().copied().product::<u64>()
+                    }
+                };
+                // Actual decay projection shape: PerHead alpha `[NV, H]` vs PerChannel up `[NV*W, rank]`.
+                layer_sharded_params += match &delta.decay {
+                    magnitude_family_contracts::RecurrentDecay::PerHead { .. } => {
+                        delta.value_heads * hidden
+                    }
+                    magnitude_family_contracts::RecurrentDecay::PerChannel { projection, .. } => {
+                        projection.up.shape.iter().copied().product::<u64>()
+                    }
+                };
+                let layer_w_bytes =
+                    ((layer_sharded_params as f64) * weight_bytes_per_elem).round() as u64;
+                let layer_s_bytes = (delta.value_heads * delta.width * delta.width
+                    + v_ch * delta.convolution_width)
+                    * 4;
+                let layer_s_flops = 2 * delta.value_heads * delta.width * delta.width;
+                total_sharded_weight_bytes =
+                    total_sharded_weight_bytes.saturating_add(layer_w_bytes);
+                total_sharded_state_bytes =
+                    total_sharded_state_bytes.saturating_add(layer_s_bytes);
+                total_state_flops_per_row =
+                    total_state_flops_per_row.saturating_add(layer_s_flops);
+            }
+        }
+    }
+    if let Some((key_heads, value_heads, width, tiled, _, _)) = rec_first {
+        geom.recurrent = Some(magnitude_cost_model::RecurrentGeometry {
+            layers: rec_layers,
+            key_heads,
+            value_heads,
+            width,
+            tiled,
+            uniform: rec_uniform,
+            total_sharded_weight_bytes,
+            total_sharded_state_bytes,
+            total_state_flops_per_row,
+        });
+    }
     geom
+}
+
+/// Estimated per-hardware-unit `(bandwidth_bytes_per_sec, flops_per_sec)` rates
+/// used for capability estimation before measurements exist and for ordering
+/// discrete GPUs during automatic mesh selection.
+fn estimated_unit_rates(
+    backend: seismic::BackendName,
+    kind: seismic::ExecutorKind,
+) -> (f64, f64) {
+    match backend {
+        seismic::BackendName::Cuda => match kind {
+            seismic::ExecutorKind::DiscreteGpu => (10.5e9, 1.25e12),
+            _ => (6.0e9, 0.6e12),
+        },
+        seismic::BackendName::Metal => (12.0e9, 0.7e12),
+        seismic::BackendName::Vulkan => (9.0e9, 0.8e12),
+        seismic::BackendName::Cpu => (8.0e9, 0.08e12),
+    }
 }
 
 /// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
@@ -997,14 +1280,15 @@ pub fn device_capability_for_device(
             .unwrap_or_else(|| seismic::device::UniversalGpuProperties::floor(dev.info.backend()));
         props.units.max(1) as f64
     };
-    let (bw_per_unit, flops_per_unit, launch_overhead_seconds) = match dev.info.backend() {
+    let (bw_per_unit, flops_per_unit) = estimated_unit_rates(dev.info.backend(), dev.info.kind());
+    let launch_overhead_seconds = match dev.info.backend() {
         seismic::BackendName::Cuda => match dev.info.kind() {
-            seismic::ExecutorKind::DiscreteGpu => (10.5e9, 1.25e12, 10e-6),
-            _ => (6.0e9, 0.6e12, 12e-6),
+            seismic::ExecutorKind::DiscreteGpu => 10e-6,
+            _ => 12e-6,
         },
-        seismic::BackendName::Metal => (12.0e9, 0.7e12, 15e-6),
-        seismic::BackendName::Vulkan => (9.0e9, 0.8e12, 20e-6),
-        seismic::BackendName::Cpu => (8.0e9, 0.08e12, 25e-6),
+        seismic::BackendName::Metal => 15e-6,
+        seismic::BackendName::Vulkan => 20e-6,
+        seismic::BackendName::Cpu => 25e-6,
     };
     magnitude_cost_model::DeviceCapability::estimated(
         units * bw_per_unit,
@@ -1064,31 +1348,23 @@ pub fn requested_kv_plan(
     )
     .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e)))?;
     let state = state_plan.target_state();
-    let domain_bytes: u64 = state
-        .domains
-        .iter()
-        .map(|d| d.row_bytes.saturating_mul(d.rows as u64))
-        .fold(0u64, u64::saturating_add);
-    let startup_history = state
-        .startup_history_slab_bytes()
-        .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e)))?;
-    let startup_banks = state
-        .startup_bank_slab_bytes()
+    let workload_bytes = state_plan.capacity().workload_state_bytes;
+    let startup_bytes = state_plan
+        .startup_state_bytes()
         .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e)))?;
     let kv_rows = state
         .domains
         .iter()
+        .filter(|d| matches!(d.kind, magnitude_state::HistoryDomainKind::Token))
         .map(|d| d.rows)
         .min()
+        .or_else(|| state.domains.iter().map(|d| d.rows).max())
         .unwrap_or(manifest.definition.decoder.context_limit as usize);
     let admitted_rows = crate::execution::admitted_mesh_history_rows(
         manifest.definition.decoder.context_limit,
         Some(kv_rows),
     );
-    Ok((
-        domain_bytes.max(startup_history).saturating_add(startup_banks),
-        admitted_rows,
-    ))
+    Ok((workload_bytes.max(startup_bytes), admitted_rows))
 }
 
 /// Derive the requested total KV/state VRAM budget in bytes from
@@ -1099,6 +1375,106 @@ pub fn requested_kv_budget_bytes(
     selected: &SelectedDevice,
 ) -> Result<u64, ExecutionPlanningError> {
     requested_kv_plan(manifest, selected).map(|(bytes, _)| bytes)
+}
+
+/// Estimate whether resident `ExpertOwned` EP across `per_rank_budgets` can fit
+/// each rank's sliced weight footprint within its effective per-rank weight
+/// budget (`min(budget.available(), weight_bound)`).
+///
+/// Used when an unsliced singleton `plan_banked` probe streams under
+/// `weight_bound` on a multi-device mesh (`P >= 2`), so resident `ExpertOwned`
+/// EP is not excluded solely because the full unsliced model exceeds one rank.
+fn resident_ep_fits_per_rank(
+    model: &magnitude_cost_model::ModelGeometry,
+    load: &magnitude_executor::ModelLoadPlan,
+    weight_bound: Option<magnitude_executor::WeightBound>,
+    per_rank_budgets: &[MemoryBudget],
+) -> bool {
+    use magnitude_family_contracts::WeightKind;
+
+    let Some(moe) = model.moe.as_ref() else {
+        return false;
+    };
+    let p = per_rank_budgets.len() as u64;
+    if p < 2 || moe.routed_experts < p {
+        return false;
+    }
+
+    let Ok(total_bytes) = load.weight_bytes() else {
+        return false;
+    };
+    let mut routed_bytes = 0u64;
+    let mut shared_bytes = 0u64;
+    let mut tp_sharded_bytes = 0u64;
+    for weight in load.weights() {
+        let Ok(bytes) = weight.storage_bytes() else {
+            return false;
+        };
+        match weight.role.kind {
+            WeightKind::ExpertGate | WeightKind::ExpertUp | WeightKind::ExpertDown => {
+                routed_bytes = routed_bytes.saturating_add(bytes);
+            }
+            WeightKind::SharedGate | WeightKind::SharedUp | WeightKind::SharedDown => {
+                shared_bytes = shared_bytes.saturating_add(bytes);
+            }
+            WeightKind::Query
+            | WeightKind::Key
+            | WeightKind::Value
+            | WeightKind::AttentionOutput
+            | WeightKind::DenseGate
+            | WeightKind::DenseUp
+            | WeightKind::DenseDown => {
+                tp_sharded_bytes = tp_sharded_bytes.saturating_add(bytes);
+            }
+            WeightKind::Output if !model.tied_embeddings => {
+                tp_sharded_bytes = tp_sharded_bytes.saturating_add(bytes);
+            }
+            _ => {}
+        }
+    }
+    if routed_bytes == 0 {
+        return false;
+    }
+    let replicated_bytes = total_bytes
+        .saturating_sub(routed_bytes)
+        .saturating_sub(shared_bytes)
+        .saturating_sub(tp_sharded_bytes);
+    let base_per_rank = replicated_bytes.saturating_add(tp_sharded_bytes.div_ceil(p));
+    let expert_step = routed_bytes.div_ceil(moe.routed_experts).max(1);
+
+    let rank_limits: Vec<u64> = per_rank_budgets
+        .iter()
+        .map(|budget| {
+            weight_bound.map_or(budget.available(), |bound| {
+                bound.bytes().min(budget.available())
+            })
+        })
+        .collect();
+
+    let owner_candidates: Vec<Option<usize>> = if shared_bytes > 0 {
+        (0..per_rank_budgets.len()).map(Some).collect()
+    } else {
+        vec![None]
+    };
+    owner_candidates.into_iter().any(|shared_owner| {
+        let mut total_fit_experts = 0u64;
+        for (rank, &limit) in rank_limits.iter().enumerate() {
+            let base = if shared_owner == Some(rank) {
+                base_per_rank.saturating_add(shared_bytes)
+            } else {
+                base_per_rank
+            };
+            let Some(spare) = limit.checked_sub(base) else {
+                return false;
+            };
+            let fit_experts = spare / expert_step;
+            if fit_experts == 0 {
+                return false;
+            }
+            total_fit_experts = total_fit_experts.saturating_add(fit_experts);
+        }
+        total_fit_experts >= moe.routed_experts
+    })
 }
 
 /// Plan unified `P >= 1` execution through `PlacementSolver` → `MeshShardPlan`
@@ -1123,13 +1499,62 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         .map(MemoryBudget::of_selected_stable)
         .collect::<Result<_, _>>()
         .map_err(ExecutionPlanningError::Plan)?;
-    let budget = magnitude_executor::MeshBudget::from_budgets(per_rank_budgets)
+    let initial_budget = magnitude_executor::MeshBudget::from_budgets(per_rank_budgets.clone())
         .map_err(ExecutionPlanningError::Plan)?;
 
-    let model = model_geometry_from_manifest(&manifest.definition, &manifest.package);
+    let mut model = model_geometry_from_manifest(&manifest.definition, &manifest.package);
+    // Authoritative residency attestation: when `weight_bound` is set (or
+    // `PlanForm::Streamed` is requested) on a routed model, probe `plan_banked`
+    // (matching `stage_sharded_mesh_ranks`) so `solve_placement` never admits
+    // resident-only `ExpertOwned` for a load plan that streams through an `ExpertBank`.
+    // On multi-device meshes (`P >= 2`) without forced `PlanForm::Streamed`, only
+    // mark `streamed_experts = true` when per-rank sliced resident EP also fails
+    // to fit within per-rank weight budgets — never exclude resident EP solely
+    // because the full unsliced singleton would stream.
+    let forced_streamed = matches!(manifest.plan_form, Some(PlanForm::Streamed));
+    if (manifest.model.weight_bound.is_some() || forced_streamed) && model.moe.is_some() {
+        let mut streamed_experts = false;
+        for (dev, budget) in selected.iter().zip(&per_rank_budgets) {
+            let resident = plan_resident(manifest, dev)?;
+            let ep_fits_per_rank = !forced_streamed
+                && resident_ep_fits_per_rank(
+                    &model,
+                    resident.load(),
+                    manifest.model.weight_bound,
+                    &per_rank_budgets,
+                );
+            match plan_banked::<C>(manifest, dev, resident, manifest.plan_form, budget) {
+                Ok((charged, _)) => {
+                    if charged.draft().load().expert_bank().is_some() && !ep_fits_per_rank {
+                        streamed_experts = true;
+                        break;
+                    }
+                }
+                Err(err @ ExecutionPlanningError::Plan(PlanError::Pending(_))) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    // A model whose unsliced dense/non-bank weights exceed
+                    // one GPU may still fit when sharded across P GPUs;
+                    // leave `streamed_experts` unset for placement unless
+                    // prices themselves are pending.
+                    tracing::debug!(
+                        device = %dev.info.name(),
+                        error = %err,
+                        "unsliced streamed-probe plan_banked did not complete"
+                    );
+                }
+            }
+        }
+        if streamed_experts {
+            if let Some(moe) = model.moe.as_mut() {
+                moe.streamed_experts = true;
+            }
+        }
+    }
     let device_caps: Vec<magnitude_cost_model::DeviceCapability> = selected
         .iter()
-        .zip(&budget.devices)
+        .zip(&initial_budget.devices)
         .map(|(dev, store)| device_capability_for(manifest, dev, store.available))
         .collect();
     let input = magnitude_cost_model::PlacementInput {
@@ -1137,7 +1562,10 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         group_links,
         model,
         target_kv_budget_bytes,
-        workload: magnitude_cost_model::WorkloadPrior::default(),
+        workload: magnitude_cost_model::WorkloadPrior {
+            prefill_rows: manifest.service.prefill_tokens() as u64,
+            ..magnitude_cost_model::WorkloadPrior::default()
+        },
     };
     let placement = magnitude_cost_model::solve_placement(&input)
         .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string())))?;
@@ -1158,6 +1586,13 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         .iter()
         .map(|&idx| selected[idx].clone())
         .collect();
+    let ordered_budgets: Vec<MemoryBudget> = placement
+        .active_devices
+        .iter()
+        .map(|&idx| per_rank_budgets[idx].clone())
+        .collect();
+    let budget = magnitude_executor::MeshBudget::from_budgets(ordered_budgets)
+        .map_err(ExecutionPlanningError::Plan)?;
     Ok(MeshExecutionPlan {
         devices: ordered_devices,
         budget,
@@ -1498,7 +1933,7 @@ mod tests {
                 read: magnitude_cost_model::ReadLine::new(1e-5, 1.0 / 5e9).unwrap(),
                 memory: Some(1.0 / 60e9),
                 site: None,
-                convert: 0.0,
+                convert: Some(0.0),
                 transfer: Some(magnitude_cost_model::ReadLine::new(5e-6, 1.0 / 50e9).unwrap()),
                 routed_zerocopy: Some(1.0 / 45e9),
                 sm_pull_bulk: None,
@@ -1921,6 +2356,313 @@ mod tests {
         assert_eq!(crate::execution::admitted_mesh_history_rows(256, None), 256);
         // Explicit KV capacity cap bounds admitted rows cleanly.
         assert_eq!(crate::execution::admitted_mesh_history_rows(8192, Some(6000)), 6000);
+    }
+
+    #[test]
+    fn explicit_mesh_rejects_cuda_and_vulkan_aliases_of_same_physical_gpu_before_pricing() {
+        use magnitude_executor::ExecutionPath;
+        let topology = seismic::fixtures::recorded::rtx3090();
+        let gpu_uuid = seismic::fixtures::rtx3090_uuid();
+        let cuda_sel = seismic::ExecutorSelector::Cuda { uuid: gpu_uuid };
+        let vulkan_sel = seismic::ExecutorSelector::Vulkan { uuid: gpu_uuid };
+
+        // Cross-backend alias (CUDA + Vulkan on one RTX 3090) must fail explicitly.
+        let err = resolve_explicit_mesh_executors(
+            &topology,
+            ExecutionPath::Native,
+            &[cuda_sel, vulkan_sel],
+        )
+        .expect_err("CUDA + Vulkan alias of the same physical GPU must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("alias the same physical device"),
+            "unexpected error: {msg}"
+        );
+
+        // Same-backend duplicate selector must also be rejected.
+        let dup_err = resolve_explicit_mesh_executors(
+            &topology,
+            ExecutionPath::Native,
+            &[cuda_sel, cuda_sel],
+        )
+        .expect_err("duplicate explicit selector must be rejected");
+        assert!(
+            dup_err.to_string().contains("alias the same physical device"),
+            "unexpected error: {dup_err}"
+        );
+    }
+
+    #[test]
+    fn auto_mesh_breaks_equal_name_and_score_ties_by_physical_identity() {
+        let uuid_low = [0x10; 16];
+        let uuid_high = [0x20; 16];
+
+        let mut forward = seismic::fixtures::rtx3090_host();
+        forward.cuda.push(seismic::fixtures::rtx3090_cuda(uuid_low));
+        forward.cuda.push(seismic::fixtures::rtx3090_cuda(uuid_high));
+        let topo_forward = seismic::fixtures::topology(&forward);
+
+        let mut reversed = seismic::fixtures::rtx3090_host();
+        reversed.cuda.push(seismic::fixtures::rtx3090_cuda(uuid_high));
+        reversed.cuda.push(seismic::fixtures::rtx3090_cuda(uuid_low));
+        let topo_reversed = seismic::fixtures::topology(&reversed);
+
+        let expected = vec![
+            seismic::ExecutorSelector::Cuda { uuid: uuid_low },
+            seismic::ExecutorSelector::Cuda { uuid: uuid_high },
+        ];
+        for backend in [None, Some(seismic::BackendName::Cuda)] {
+            assert_eq!(
+                auto_mesh_selectors(&topo_forward, backend),
+                expected,
+                "forward discovery order for backend={backend:?}"
+            );
+        assert_eq!(
+            auto_mesh_selectors(&topo_reversed, backend),
+            expected,
+            "reversed discovery order must tie-break identically for backend={backend:?}"
+        );
+        }
+    }
+
+    #[test]
+    fn plan_mesh_execution_propagates_pending_on_streamed_probe_and_honors_plan_form() {
+        use magnitude_executor::{
+            AssessmentMemoryCharge, ExecutionPath, PlanForm, WeightBound,
+            fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest},
+            platform::{DeviceRequest, ReleaseRate},
+        };
+
+        let cache = tempfile::tempdir().unwrap();
+        let definition = qwen4exp_fixture_definition();
+        let pkg_manifest = streamed_experts_manifest(&definition);
+        let model = crate::options::ModelPolicy {
+            weight_bound: Some(WeightBound::Room(64 << 20)),
+            ..crate::options::ModelPolicy::default()
+        }
+        .resolve(&definition)
+        .unwrap();
+        let base = ExecutionManifest::new(
+            pkg_manifest,
+            definition,
+            model,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Backend(seismic::BackendName::Cpu),
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap()
+        .with_plan_form(PlanForm::Streamed);
+        let catalog = Devices::discover(&[]).unwrap();
+        let selected = select_mesh_devices(&catalog, &base).unwrap();
+
+        // With empty kernel cache (Measurements::Pending), the streamed probe in
+        // `plan_mesh_execution` must propagate `PlanError::Pending`, not swallow it.
+        let err = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &base,
+            selected,
+            std::collections::BTreeMap::new(),
+            0,
+        )
+        .err()
+        .expect("plan_mesh_execution must propagate Pending during streamed probe");
+        assert!(
+            matches!(err, ExecutionPlanningError::Plan(PlanError::Pending(_))),
+            "expected PlanError::Pending from streamed probe, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn plan_mesh_execution_keeps_resident_ep_when_unsliced_streams_but_sliced_fits() {
+        use magnitude_cost_model::{ExpertPlacement, InterconnectKind, LinkCurve};
+        use magnitude_executor::{
+            AssessmentMemoryCharge, ExecutionPath, WeightBound,
+            fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest},
+            platform::{DeviceRequest, ReleaseRate},
+        };
+        use magnitude_family_contracts::{FeedForwardUp, Operator};
+
+        let cache = tempfile::tempdir().unwrap();
+        let mut definition = qwen4exp_fixture_definition();
+        // Scale routed experts (128 experts, intermediate 1024) so routed weights
+        // (~53 MiB) dominate the streamed-bank floor (~13 MiB), letting an unsliced
+        // singleton stream under `mid_bound` while 2-rank sliced ExpertOwned EP fits.
+        const EXPERTS: u64 = 128;
+        const INTERMEDIATE: u64 = 1024;
+        for block in &mut definition.decoder.blocks {
+            for sub in &mut block.sublayers {
+                if let Operator::RoutedFfn(routed) = &mut sub.op {
+                    routed.experts = EXPERTS;
+                    routed.intermediate = INTERMEDIATE;
+                    routed.router.weight.shape[0] = EXPERTS;
+                    if let FeedForwardUp::Gated { gate, up, .. } = &mut routed.expert_up {
+                        gate.shape[0] = EXPERTS;
+                        gate.shape[1] = INTERMEDIATE;
+                        up.shape[0] = EXPERTS;
+                        up.shape[1] = INTERMEDIATE;
+                    }
+                    routed.expert_down.shape[0] = EXPERTS;
+                    routed.expert_down.shape[2] = INTERMEDIATE;
+                }
+            }
+        }
+        let pkg_manifest = streamed_experts_manifest(&definition);
+        let base_model = crate::options::ModelPolicy::default()
+            .resolve(&definition)
+            .unwrap();
+        let base_manifest = ExecutionManifest::new(
+            pkg_manifest.clone(),
+            definition.clone(),
+            base_model,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Automatic,
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+        let catalog = Devices::discover(&[]).unwrap();
+        let dev = select_load_device(&catalog, &base_manifest).unwrap();
+        crate::execution::store_fixed_costs(&catalog.topology(), &dev.info, cache.path());
+        let budget = MemoryBudget::of_selected_stable(&dev).unwrap();
+        let unsliced = plan_resident(&base_manifest, &dev).unwrap();
+        let unsliced_bytes = unsliced.load().weight_bytes().unwrap();
+
+        // Choose a weight_bound strictly below unsliced_bytes so the unsliced
+        // singleton streams, while 2-rank sliced ExpertOwned EP fits comfortably.
+        let mid_bound = unsliced_bytes - 1;
+        let model_policy = crate::options::ModelPolicy {
+            weight_bound: Some(WeightBound::Room(mid_bound)),
+            ..crate::options::ModelPolicy::default()
+        }
+        .resolve(&definition)
+        .unwrap();
+        let bounded_manifest = ExecutionManifest::new(
+            pkg_manifest,
+            definition,
+            model_policy,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Automatic,
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            ReleaseRate::of_machine(None),
+        )
+        .unwrap();
+
+        let geom =
+            model_geometry_from_manifest(&bounded_manifest.definition, &bounded_manifest.package);
+        let resident_check = plan_resident(&bounded_manifest, &dev).unwrap();
+        assert!(
+            resident_ep_fits_per_rank(
+                &geom,
+                resident_check.load(),
+                bounded_manifest.model.weight_bound,
+                &[budget.clone(), budget.clone()],
+            ),
+            "2-rank sliced resident EP must fit within mid_bound ({mid_bound})"
+        );
+        // A tight bound above the streamed-bank floor (~16 MiB) yet below 2-rank
+        // sliced ExpertOwned EP (~half of 32 experts) must fail the per-rank fit check.
+        let tight_bound = unsliced_bytes / 3;
+        assert!(
+            !resident_ep_fits_per_rank(
+                &geom,
+                resident_check.load(),
+                Some(WeightBound::Room(tight_bound)),
+                &[budget.clone(), budget.clone()],
+            ),
+            "tight weight_bound ({tight_bound}) must report 2-rank sliced EP as not fitting"
+        );
+
+        // On GPU backends (Metal/CUDA/Vulkan) where expert streaming is supported,
+        // satisfy any pending streamed-bank price records so `plan_banked` completes
+        // and verify the unsliced singleton genuinely streams under `mid_bound`.
+        if dev.info.backend() != seismic::BackendName::Cpu {
+            let unsliced_charged = loop {
+                match plan_banked::<AssessmentMemoryCharge>(
+                    &bounded_manifest,
+                    &dev,
+                    unsliced.clone(),
+                    None,
+                    &budget,
+                ) {
+                    Ok((charged, _)) => break charged,
+                    Err(ExecutionPlanningError::Plan(PlanError::Pending(pending))) => {
+                        let device = catalog.open_backend(dev.info.backend()).unwrap();
+                        let mut measurer = seismic::Measurer::new(
+                            magnitude_executor::SEARCH_SETTINGS.error_rate,
+                            magnitude_executor::MIN_SAMPLE_SECONDS,
+                        );
+                        magnitude_executor::assessment::requests::measure(
+                            &mut measurer,
+                            &seismic::Charges::tally(&device),
+                            &magnitude_executor::KernelCache::measurement_records(cache.path()),
+                            pending.outstanding(),
+                            magnitude_executor::assessment::requests::JobDeadlines::new(
+                                std::time::Instant::now(),
+                                std::time::Duration::from_secs(60),
+                            ),
+                            &mut |_| seismic::measure::Attempt::Proceed,
+                            &mut |_, _| {},
+                        )
+                        .unwrap();
+                    }
+                    Err(err) => panic!("unexpected unsliced plan_banked error: {err:?}"),
+                }
+            };
+            assert!(
+                unsliced_charged.draft().load().expert_bank().is_some(),
+                "unsliced singleton must stream when weight_bound ({mid_bound}) < unsliced_bytes ({unsliced_bytes})"
+            );
+        }
+
+        let mut group_links = std::collections::BTreeMap::new();
+        group_links.insert(
+            vec![0, 1],
+            LinkCurve::single_regime(InterconnectKind::NvLink, 1e-6, 1e12, 1e-6),
+        );
+        let plan = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &bounded_manifest,
+            vec![dev.clone(), dev.clone()],
+            group_links.clone(),
+            0,
+        )
+        .expect("2-rank mesh planning must succeed");
+        assert!(
+            matches!(
+                plan.placement.expert_placement,
+                ExpertPlacement::ExpertOwned { .. }
+            ),
+            "resident ExpertOwned EP must not be excluded when unsliced singleton streams but per-rank sliced experts fit: got {:?}",
+            plan.placement.expert_placement
+        );
+
+        // Conversely, when `weight_bound` is too small even for per-rank sliced
+        // experts on a streaming-capable backend, `plan_mesh_execution` must
+        // exclude `ExpertOwned`.
+        if dev.info.backend() != seismic::BackendName::Cpu {
+            let mut tight_manifest = bounded_manifest;
+            tight_manifest.model.weight_bound = Some(WeightBound::Room(tight_bound));
+            let tight_plan = plan_mesh_execution::<AssessmentMemoryCharge>(
+                &tight_manifest,
+                vec![dev.clone(), dev],
+                group_links,
+                0,
+            )
+            .expect("streamed fallback planning must succeed");
+            assert!(
+                !matches!(
+                    tight_plan.placement.expert_placement,
+                    ExpertPlacement::ExpertOwned { .. }
+                ),
+                "tight weight_bound ({tight_bound}) that cannot fit per-rank sliced EP must exclude ExpertOwned: got {:?}",
+                tight_plan.placement.expert_placement
+            );
+        }
     }
 }
 
