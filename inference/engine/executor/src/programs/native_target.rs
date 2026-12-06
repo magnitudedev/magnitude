@@ -2931,8 +2931,7 @@ impl NativeTargetProgram {
                         }
                     }
                 },
-            )
-            .map_err(device)?
+            )?
         };
         submitter.retained.push(bar_retained);
 

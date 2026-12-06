@@ -1204,28 +1204,16 @@ impl PreparedTargetGraphs {
             allocs.push(notice);
         }
         if let Some(bar) = &self.block_attn_res {
-            let exts = super::block_attn_res_graph::BarStepBuffers::extents(
-                bar.schedule.max_sources,
-                bar.schedule.max_bank,
-                self.passes.region,
-                bar.hidden,
-            );
-            let prefill_allocs = super::extents_allocations(exts.iter())?;
-            for _ in 0..self.passes.launches {
-                allocs.extend_from_slice(&prefill_allocs);
-            }
-            allocs.extend(super::block_attn_res_graph::bar_floor_split_allocations(
-                &bar.split_shapes,
-                self.passes.region,
-            )?);
             allocs.extend(
-                super::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+                super::block_attn_res_graph::bar_binding_constant_allocations(
+                    &bar.schedule,
+                    &bar.split_shapes,
+                    &bar.fused_weight_specs,
+                    bar.workspace_arena_bytes,
                     self.passes.region,
                     bar.hidden,
-                    bar.schedule.max_sources,
-                    bar.schedule.max_bank,
+                    self.passes.launches,
                     self.max_segments.max(1),
-                    bar.schedule.blocks.len(),
                 )?,
             );
         }

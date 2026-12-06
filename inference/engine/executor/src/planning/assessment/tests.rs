@@ -2691,11 +2691,11 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
     //   `spans > 1` crossing an upload alignment boundary.
     // - Propagates overflow cleanly as `Err` (never `Ok(0)` or `u64::MAX`).
     let bar_allocs_1 = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
-        16, 4096, 8, 4, 1, 40,
+        16, 1, 40,
     )
     .unwrap();
     let bar_allocs_frag = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
-        16, 4096, 8, 4, 16, 40,
+        16, 16, 40,
     )
     .unwrap();
     let ctrl_1 = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
@@ -2714,12 +2714,12 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
         bar_allocs_frag.contains(&ctrl_frag),
         "BlockAttnRes runtime scratch extents must include exact BarStepScratch::allocate control upload region ({ctrl_frag} B)"
     );
-    assert!(bar_allocs_frag.len() > 2, "BlockAttnRes runtime scratch must emit individual buffer extents");
+    assert!(bar_allocs_frag.len() >= 2, "BlockAttnRes runtime scratch must emit individual buffer extents");
     let bar_sum: u64 = bar_allocs_frag.iter().sum();
     assert_eq!(
         bar_sum,
         crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-            16, 4096, 8, 4, 16, 40,
+            16, 16, 40,
         )
         .unwrap()
     );
@@ -2727,11 +2727,22 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
         bar_sum > bar_allocs_1.iter().sum::<u64>(),
         "fragmented spans=16 runtime scratch total must strictly exceed spans=1"
     );
-    // Overflowing geometry through `block_attn_res_runtime_scratch_bytes` (the exact
-    // sum path `BoundTargetGraphs::constant_bytes` uses) must return `Err`, never `Ok(0)` or `u64::MAX`.
+    // Overflowing geometry through `bar_workspace_arena_bytes` / `block_attn_res_runtime_scratch_bytes`
+    // must return `Err`, never `Ok(0)` or `u64::MAX`.
+    let overflow_decoder = target_reading_head_fixture().0.decoder;
+    assert!(
+        crate::programs::native_target_graph::block_attn_res_graph::bar_workspace_arena_bytes(
+            BackendName::Cuda,
+            &overflow_decoder,
+            u64::MAX / 4,
+            &|_| None,
+        )
+        .is_err(),
+        "overflowing BlockAttnRes workspace arena geometry must propagate Err"
+    );
     assert!(
         crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-            u64::MAX / 4, 4096, 8, 4, 16, 40,
+            u64::MAX / 4, 16, 40,
         )
         .is_err(),
         "overflowing BlockAttnRes scratch geometry must propagate Err"

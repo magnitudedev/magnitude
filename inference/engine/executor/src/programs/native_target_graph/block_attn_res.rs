@@ -250,6 +250,12 @@ pub(crate) struct PreparedBlockAttnRes {
         crate::operators::routed::split::SplitLayer<u64>,
         crate::operators::routed::split::SplitForm,
     >,
+    /// Deduplicated static fused-weight specifications eagerly materialized at
+    /// `BoundBlockAttnRes::bind` and budgeted in `binding_constant_allocations`.
+    pub(super) fused_weight_specs: Vec<super::block_attn_res_graph::BarFusedWeightSpec>,
+    /// Exact pre-allocated shared `workspace_arena` size (bytes) computed by
+    /// `bar_workspace_arena_bytes` at `limits.max_launch_rows`.
+    pub(super) workspace_arena_bytes: u64,
 }
 
 /// Weight-bound `ResidualForm::BlockAttention` executor owned by `BoundTargetGraphs`.
@@ -271,21 +277,30 @@ pub(crate) struct BoundBlockAttnRes {
         crate::operators::routed::split::SplitLayer<u64>,
         super::block_attn_res_graph::GroupedMergedBuf,
     >,
+    /// Single pre-allocated workspace arena shared by every prefill, tail, and
+    /// decode `BoundBarFamily` slot via `NativeGraphFamily::new_slot_in` so
+    /// `queue_sealed_chain` never lazily allocates device workspaces at
+    /// request time.
+    pub(super) workspace_arena: seismic::NativeExecutionArena,
+    /// Pre-allocated decode row capacity (`prefill_rows.min(VERIFY_ROWS)`) and
+    /// 2 reusable decode `BarStepBuffers` shared via zero-copy prefix views
+    /// across all decode widths and KV generations.
+    pub(super) decode_rows: u64,
+    pub(super) decode_bufs: Vec<super::block_attn_res_graph::BarStepBuffers>,
+    /// Unique eagerly materialized fused static weight tensors (visited once
+    /// each by `constant_tensors()` to match `binding_constant_bytes()`).
+    pub(super) fused_proj_tensors: Vec<Tensor>,
     /// Elastic `places - 1` streamed grouped-prefill `Crossing` + `Merged`
     /// buffers at `prefill_rows`, allocated in `hold_group` against the
     /// `GroupClass` `Charges` and released in `take_group`.
     pub(super) prefill_group_split: std::sync::Mutex<
         Option<Arc<super::block_attn_res_graph::BarGroupSplitBuffers>>,
     >,
-    pub(super) families: std::sync::Mutex<
-        HashMap<
-            super::block_attn_res_graph::BarLayoutKey,
-            Arc<super::block_attn_res_graph::FamilyBuildSlot>,
-        >,
-    >,
+    pub(super) families: std::sync::Mutex<super::block_attn_res_graph::BarFamilyCache>,
     pub(super) fused_proj_cache: std::sync::Mutex<
         HashMap<Vec<super::block_attn_res_graph::FusedWeightKey>, Tensor>,
     >,
+    pub(super) empty_tensor_cache: std::sync::Mutex<HashMap<(Element, Vec<u64>), Tensor>>,
     pub(crate) charges: Charges,
 }
 
@@ -1105,7 +1120,7 @@ impl PreparedBlockAttnRes {
         } else {
             handles.attention_rel_bias.clone()
         };
-        Self::prepare_with(
+        let mut prepared = Self::prepare_with(
             device,
             load.prefill_submission(),
             limits,
@@ -1116,7 +1131,13 @@ impl PreparedBlockAttnRes {
             attested_rel_bias,
             Some(&handles.block_attn_res_projects),
             Some(&handles.block_attn_res_segments),
-        )
+        )?;
+        prepared.fused_weight_specs = super::block_attn_res_graph::bar_fused_weight_specs(
+            load,
+            decoder,
+            &prepared.schedule,
+        );
+        Ok(prepared)
     }
 
     #[cfg(test)]
@@ -1163,7 +1184,7 @@ impl PreparedBlockAttnRes {
                 })
                 .ok_or_else(|| format!("missing weight {role:?}"))
         };
-        Self::prepare_with(
+        let mut prepared = Self::prepare_with(
             device,
             crate::programs::graph::PrefillSubmission::Graphed,
             Self::test_limits(),
@@ -1174,7 +1195,14 @@ impl PreparedBlockAttnRes {
             None,
             None,
             None,
-        )
+        )?;
+        prepared.fused_weight_specs =
+            super::block_attn_res_graph::bar_fused_weight_specs_from_tensors(
+                weights,
+                decoder,
+                &prepared.schedule,
+            );
+        Ok(prepared)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1703,6 +1731,17 @@ impl PreparedBlockAttnRes {
             }
         }
 
+        let workspace_arena_bytes = super::block_attn_res_graph::bar_workspace_arena_bytes(
+            device.backend(),
+            decoder,
+            limits.max_launch_rows as u64,
+            &|role| {
+                weight_meta(role)
+                    .ok()
+                    .map(|m| (m.element, m.scale_extent == 0 && m.bound_extent == 0))
+            },
+        )?;
+
         Ok(Self {
             hidden: decoder.hidden,
             activation,
@@ -1738,6 +1777,8 @@ impl PreparedBlockAttnRes {
             project_segments: project_segments_map,
             streamed_routed,
             split_shapes,
+            fused_weight_specs: Vec::new(),
+            workspace_arena_bytes,
         })
     }
 
@@ -2056,6 +2097,27 @@ impl BoundBlockAttnRes {
             .into_iter()
             .filter_map(|(k, mut v)| v.pop().map(|b| (k, b)))
             .collect();
+        let (fused_proj_tensors, fused_proj_cache_map) =
+            super::block_attn_res_graph::materialize_fused_weights(
+                charges,
+                &prepared.fused_weight_specs,
+                &weights,
+            )?;
+        let workspace_arena_bytes = prepared.workspace_arena_bytes;
+        let workspace_arena = seismic::NativeExecutionArena::new(charges, workspace_arena_bytes)
+            .map_err(|e| format!("bar workspace_arena({workspace_arena_bytes} B): {e}"))?;
+        let decode_rows = prefill_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
+        let mut decode_bufs = Vec::with_capacity(if decode_rows > 0 { 2 } else { 0 });
+        if decode_rows > 0 {
+            for _ in 0..2 {
+                decode_bufs.push(super::block_attn_res_graph::BarStepBuffers::allocate(
+                    charges,
+                    &prepared.schedule,
+                    decode_rows,
+                    prepared.hidden,
+                )?);
+            }
+        }
         Ok(Self {
             prepared,
             weights,
@@ -2065,9 +2127,14 @@ impl BoundBlockAttnRes {
             prefill_bufs,
             prefill_floor_grouped,
             prefill_floor_merged,
+            workspace_arena,
+            decode_rows,
+            decode_bufs,
+            fused_proj_tensors,
             prefill_group_split: std::sync::Mutex::new(None),
-            families: std::sync::Mutex::new(HashMap::new()),
-            fused_proj_cache: std::sync::Mutex::new(HashMap::new()),
+            families: std::sync::Mutex::new(super::block_attn_res_graph::BarFamilyCache::new()),
+            fused_proj_cache: std::sync::Mutex::new(fused_proj_cache_map),
+            empty_tensor_cache: std::sync::Mutex::new(HashMap::new()),
             charges: clone_charges(charges),
         })
     }
@@ -2148,6 +2215,12 @@ impl BoundBlockAttnRes {
                     .values()
                     .flat_map(|(experts, inverse, table)| [experts, inverse, table]),
             )
+            .chain(self.fused_proj_tensors.iter())
+            .chain(self.decode_bufs.iter().flat_map(|b| b.tensors()))
+    }
+
+    pub(super) fn workspace_arena_bytes(&self) -> u64 {
+        self.workspace_arena.bytes()
     }
 
     #[cfg(test)]
@@ -2160,6 +2233,9 @@ impl BoundBlockAttnRes {
             .into_iter()
             .map(|(k, t)| (k, BoundWeight::plain(t)))
             .collect();
+        let charges = Charges::tally(device);
+        let workspace_arena =
+            seismic::NativeExecutionArena::new(&charges, 0).expect("empty test arena");
         Self {
             prepared,
             weights,
@@ -2169,10 +2245,15 @@ impl BoundBlockAttnRes {
             prefill_bufs: Vec::new(),
             prefill_floor_grouped: HashMap::new(),
             prefill_floor_merged: HashMap::new(),
+            workspace_arena,
+            decode_rows: 0,
+            decode_bufs: Vec::new(),
+            fused_proj_tensors: Vec::new(),
             prefill_group_split: std::sync::Mutex::new(None),
-            families: std::sync::Mutex::new(HashMap::new()),
+            families: std::sync::Mutex::new(super::block_attn_res_graph::BarFamilyCache::new()),
             fused_proj_cache: std::sync::Mutex::new(HashMap::new()),
-            charges: Charges::tally(device),
+            empty_tensor_cache: std::sync::Mutex::new(HashMap::new()),
+            charges,
         }
     }
 
@@ -2319,7 +2400,8 @@ impl BoundBlockAttnRes {
                 }
                 _ => Ok(()),
             },
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         seq.submit()
             .map_err(|e| e.to_string())?
             .wait()
@@ -4158,11 +4240,37 @@ mod tests {
             "hold_group(4) must charge >= 3 * floor_split ({}) to GroupClass charges, got {allocated}",
             3 * floor_split
         );
-        assert!(
-            allocated <= cert_p4.device,
-            "group reservation ({}) must cover GroupClass backing actually allocated ({allocated})",
-            cert_p4.device
-        );
+        {
+            let held_guard = bound.prefill_group_split.lock().unwrap();
+            let held = held_guard.as_ref().expect("prefill_group_split populated");
+            let logical_held: u64 = held
+                .grouped
+                .values()
+                .flat_map(|v| v.iter().flat_map(|c| c.iter()))
+                .chain(
+                    held.merged
+                        .values()
+                        .flat_map(|v| v.iter().flat_map(|(e, i, t)| [e, i, t])),
+                )
+                .chain(
+                    held.step_bufs
+                        .iter()
+                        .flat_map(|b| b.tensors().chain(std::iter::once(&b.host_guesses))),
+                )
+                .map(Tensor::storage_bytes)
+                .sum();
+            assert_eq!(
+                logical_held, cert_p4.device,
+                "group reservation ({}) must match exact logical GroupClass buffers ({logical_held})",
+                cert_p4.device
+            );
+            // Physical CPU allocations are carved from 256 KiB host blocks.
+            assert!(
+                allocated <= cert_p4.device.saturating_add(256 << 10),
+                "physical GroupClass backing ({allocated}) must stay within one 256 KiB CPU block of reservation ({})",
+                cert_p4.device
+            );
+        }
         {
             let held_guard = bound.prefill_group_split.lock().unwrap();
             let held = held_guard.as_ref().expect("prefill_group_split populated");
@@ -4406,5 +4514,358 @@ mod tests {
             0,
             "take_group + drop must release all GroupClass split backing"
         );
+    }
+
+    /// Regression test for Issue #370 (Root Causes 1, 2, 3):
+    /// - Pre-allocated `workspace_arena` + 2-slot `decode_bufs` + eagerly
+    ///   materialized `fused_proj_cache` mean `queue_sealed_chain` allocates
+    ///   ZERO fresh device workspace bytes for `shared_slot` (even across full
+    ///   prefill, tail prefill, and decode) and ZERO fresh `BarStepBuffers` or
+    ///   fused weights at request time.
+    /// - Across repeated KV `history_rows` growths (`16 -> 32 -> 64 -> 128`),
+    ///   `bound.families` evicts EVERY stale KV-generation `BoundBarFamily`
+    ///   and tail prefill family, keeping cached families and device memory
+    ///   strictly O(1).
+    #[test]
+    fn bar_kv_growth_evicts_stale_families_and_reuses_preallocated_arena() {
+        let catalog = seismic::Devices::discover(&[]).expect("devices discover");
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+            .expect("CPU device opens");
+        let (decoder, host_w) = make_synthetic_inkling2(true);
+        let gpu_w = upload_weights(&device, &decoder, &host_w);
+        let prepared = Arc::new(
+            PreparedBlockAttnRes::prepare_from_weights(&device, &decoder, &gpu_w, Vec::new())
+                .expect("prepare looped BAR"),
+        );
+
+        let max_rows = 32u64;
+        let decode_rows = max_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
+        let tallies: std::sync::Mutex<Vec<Arc<seismic::memory::Tally>>> =
+            std::sync::Mutex::new(Vec::new());
+        let charges = device.charges(|store| {
+            let t = Arc::new(seismic::memory::Tally::unbounded(store.clone()));
+            tallies.lock().unwrap().push(t.clone());
+            t
+        });
+        let held_bytes = || -> u64 { tallies.lock().unwrap().iter().map(|t| t.held()).sum() };
+
+        let arena_bytes = super::super::block_attn_res_graph::bar_workspace_arena_bytes(
+            device.backend(),
+            &decoder,
+            max_rows,
+            &|role| gpu_w.get(&role).map(|t| (t.element(), true)),
+        )
+        .unwrap();
+        let workspace_arena =
+            seismic::NativeExecutionArena::new(&charges, arena_bytes).expect("workspace arena");
+        let prefill_bufs = vec![
+            super::super::block_attn_res_graph::BarStepBuffers::allocate(
+                &charges,
+                &prepared.schedule,
+                max_rows,
+                decoder.hidden,
+            )
+            .unwrap(),
+        ];
+        let decode_bufs = (0..2)
+            .map(|_| {
+                super::super::block_attn_res_graph::BarStepBuffers::allocate(
+                    &charges,
+                    &prepared.schedule,
+                    decode_rows,
+                    decoder.hidden,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut bound = BoundBlockAttnRes::from_weights(&device, prepared, gpu_w);
+        let (fused_tensors, fused_cache_map) =
+            super::super::block_attn_res_graph::materialize_fused_weights(
+                &charges,
+                &bound.prepared.fused_weight_specs,
+                &bound.weights,
+            )
+            .expect("materialize BAR fused weights");
+        let budgeted_fused_bytes: u64 =
+            super::super::block_attn_res_graph::bar_fused_weight_allocations(
+                &bound.prepared.fused_weight_specs,
+            )
+            .unwrap()
+            .into_iter()
+            .sum();
+        let actual_fused_bytes: u64 = fused_tensors.iter().map(|t| t.byte_len()).sum();
+        assert!(
+            !fused_tensors.is_empty(),
+            "looped Inkling 2 decoder must produce non-empty fused static weights"
+        );
+        assert_eq!(
+            actual_fused_bytes, budgeted_fused_bytes,
+            "eagerly materialized fused weights must match budgeted bytes exactly"
+        );
+        let eager_fused_entries = fused_cache_map.len();
+        bound.prefill_rows = max_rows;
+        bound.prefill_bufs = prefill_bufs;
+        bound.workspace_arena = workspace_arena;
+        bound.decode_rows = decode_rows;
+        bound.decode_bufs = decode_bufs;
+        bound.fused_proj_tensors = fused_tensors;
+        bound.fused_proj_cache = std::sync::Mutex::new(fused_cache_map);
+        bound.charges = charges;
+
+        // Warm up once at KV gen 0 so one-time fused weights & empty caches settle.
+        let alloc_kv_gen = |t_cap: u64| -> (Vec<seismic::SlabTensor>, Vec<BlockAttnResLayerState>) {
+            let kv_charges = Charges::tally(&device);
+            let banks = 4u64;
+            let pool = seismic::Pool::open(
+                &seismic::PoolCharges::one(&kv_charges),
+                seismic::Contract::DeviceOnly,
+                1 << 20,
+                64 << 20,
+            )
+            .unwrap();
+            let mut slabs = Vec::new();
+            let layers = decoder
+                .blocks
+                .iter()
+                .map(|block| {
+                    let Operator::Attention(attn) = &block.sublayers[0].op else {
+                        unreachable!()
+                    };
+                    let kv_dim = attn.kv_heads * attn.width;
+                    let kv_regions = [
+                        seismic::SlabRegion {
+                            element: Element::bf16(),
+                            row_shape: vec![attn.kv_heads, attn.width],
+                        },
+                        seismic::SlabRegion {
+                            element: Element::bf16(),
+                            row_shape: vec![attn.kv_heads, attn.width],
+                        },
+                    ];
+                    let kv_slab = seismic::SlabTensor::in_pool(
+                        &kv_charges,
+                        &pool,
+                        t_cap,
+                        t_cap,
+                        &kv_regions,
+                    )
+                    .unwrap();
+                    kv_slab.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                    let history_key = kv_slab.logical_region(0).unwrap();
+                    let history_value = kv_slab.logical_region(1).unwrap();
+                    slabs.push(kv_slab);
+
+                    let conv_regions = [
+                        seismic::SlabRegion {
+                            element: Element::f32(),
+                            row_shape: vec![4, kv_dim],
+                        },
+                        seismic::SlabRegion {
+                            element: Element::f32(),
+                            row_shape: vec![4, kv_dim],
+                        },
+                        seismic::SlabRegion {
+                            element: Element::f32(),
+                            row_shape: vec![4, decoder.hidden],
+                        },
+                        seismic::SlabRegion {
+                            element: Element::f32(),
+                            row_shape: vec![4, decoder.hidden],
+                        },
+                    ];
+                    let conv_slab = seismic::SlabTensor::in_pool(
+                        &kv_charges,
+                        &pool,
+                        banks,
+                        banks,
+                        &conv_regions,
+                    )
+                    .unwrap();
+                    conv_slab.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                    let key_conv_window = Some(conv_slab.logical_region(0).unwrap());
+                    let value_conv_window = Some(conv_slab.logical_region(1).unwrap());
+                    let attn_post_conv_window = Some(conv_slab.logical_region(2).unwrap());
+                    let ffn_post_conv_window = Some(conv_slab.logical_region(3).unwrap());
+                    slabs.push(conv_slab);
+                    BlockAttnResLayerState {
+                        history_key,
+                        history_value,
+                        key_conv_window,
+                        value_conv_window,
+                        attn_post_conv_window,
+                        ffn_post_conv_window,
+                        slab_rows: t_cap as u32,
+                        slab_banks: banks as u32,
+                    }
+                })
+                .collect();
+            (slabs, layers)
+        };
+
+        let run_step = |layers: &mut [BlockAttnResLayerState], m: usize| {
+            let tokens: Vec<i32> = (0..m).map(|i| (i % 7) as i32).collect();
+            let coords: Vec<i32> = (0..m).flat_map(|i| [i as i32, 0, 0, 0]).collect();
+            let visible = vec![vec![0i32; m * 2]; decoder.blocks.len()];
+            let fresh: Vec<i32> = (0..m).flat_map(|i| [0, (i + 1) as i32]).collect();
+            let dests: Vec<i32> = (0..m).map(|i| i as i32).collect();
+            let conv_segments = [0i32, m as i32, m as i32, m as i32];
+            let conv_stop = [m as i32];
+            let conv_prev_bank = [0i32];
+            let conv_prev_tape = [0i32];
+            let conv_next_bank = [1i32];
+            let out = bound
+                .step_hidden(
+                    &decoder,
+                    None,
+                    layers,
+                    &BlockAttnResStepInput {
+                        tokens: &tokens,
+                        coordinates: &coords,
+                        media_overlays: &[],
+                        visible_per_layer: &visible,
+                        spans: 1,
+                        fresh: &fresh,
+                        destinations: &dests,
+                        conv_segments: &conv_segments,
+                        conv_stop: &conv_stop,
+                        conv_prev_bank: &conv_prev_bank,
+                        conv_prev_tape: &conv_prev_tape,
+                        conv_next_bank: &conv_next_bank,
+                        tap_points: &[],
+                        bank_run: None,
+                    },
+                )
+                .expect("BAR step succeeds");
+            assert_eq!(out.exit_hidden.extents(), &[m as u64, decoder.hidden]);
+        };
+
+        // Run across 8 KV generations: full prefill (32), tail prefill (19), and decode (1).
+        // Record steady-state `baseline_held` after the first eviction cycle (`t_cap = 48`)
+        // so one-time caches (`fused_proj_cache`, `empty_tensor_cache`) and steady-state
+        // pool block count have settled, then verify strict equality across 6 further KV
+        // growths (`64..=160`).
+        let mut baseline_held = None;
+        for (gen_idx, t_cap) in [32u64, 48, 64, 80, 96, 112, 128, 160].into_iter().enumerate() {
+            let (_slabs, mut layers) = alloc_kv_gen(t_cap);
+            run_step(&mut layers, 32); // full prefill chunk (m == prefill_rows)
+            run_step(&mut layers, 19); // tail prefill chunk (m != prefill_rows)
+            run_step(&mut layers, 1);  // decode step (m == 1)
+
+            // Verify every cached family matches the live KV generation `t_cap`
+            // and tail prefill (m=19) was evicted.
+            let cache = bound.families.lock().unwrap();
+            assert!(
+                !cache.entries.is_empty(),
+                "live KV generation must have cached family"
+            );
+            for key in cache.entries.keys() {
+                assert!(
+                    key.layer_shapes.iter().all(|&(hist, ..)| hist == t_cap),
+                    "stale KV generation family leaked in bound_bar.families: {key:?} (live t_cap={t_cap})"
+                );
+                assert_ne!(
+                    key.m, 19,
+                    "tail prefill family (m=19) must be evicted on subsequent step"
+                );
+            }
+            assert!(
+                cache.entries.len() <= 2,
+                "expected at most 2 families (full prefill + decode), got {}",
+                cache.entries.len()
+            );
+            drop(cache);
+
+            // Live device bytes on `bound.charges` must stay strictly O(1)
+            // across all KV growths (0 workspace allocation for shared_slot,
+            // 0 BarStepBuffers allocation for decode_ring, 0 leaked families).
+            let now_held = held_bytes();
+            let ws_max: u64 = bound
+                .families
+                .lock()
+                .unwrap()
+                .entries
+                .values()
+                .filter_map(|e| e.slot.ready())
+                .map(|f| f.workspace_bytes())
+                .max()
+                .unwrap_or(0);
+            let per_tally: Vec<u64> = tallies.lock().unwrap().iter().map(|t| t.held()).collect();
+            assert_eq!(
+                bound.fused_proj_cache.lock().unwrap().len(),
+                eager_fused_entries,
+                "queue_sealed_chain must perform ZERO lazy fused_proj_cache allocations at runtime"
+            );
+            assert!(
+                ws_max <= bound.workspace_arena.bytes(),
+                "BoundBarFamily workspace ({ws_max} B) must fit inside pre-allocated workspace_arena ({} B) with 0 standalone slot fallback",
+                bound.workspace_arena.bytes()
+            );
+            if gen_idx >= 1 {
+                match baseline_held {
+                    None => baseline_held = Some(now_held),
+                    Some(base) => assert_eq!(
+                        now_held, base,
+                        "KV growth to t_cap={t_cap} leaked device memory on bound_bar.charges: {now_held} != baseline {base} (per_tally={per_tally:?}, ws_max={ws_max}, arena={}, fused={}, empty={})",
+                        bound.workspace_arena.bytes(),
+                        bound.fused_proj_cache.lock().unwrap().len(),
+                        bound.empty_tensor_cache.lock().unwrap().len(),
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Regression test for Issue #370 (Root Cause 2 `bar_group_elastic_bytes`):
+    /// elastic demand must match exact `(places - 1) * (BarStepBuffers +
+    /// host_guesses + bar_floor_split_bytes)` without the obsolete 576 MiB hack.
+    #[test]
+    fn bar_group_elastic_bytes_has_no_unbacked_inflation() {
+        let split_shapes = HashMap::new();
+        let max_rows = 512u64;
+        let hidden = 2048u64;
+        let max_sources = 10u64;
+        let max_bank = 8u64;
+        let p1 = super::super::block_attn_res_graph::bar_group_elastic_bytes(
+            max_sources,
+            max_bank,
+            max_rows,
+            hidden,
+            &split_shapes,
+            1,
+        )
+        .unwrap();
+        assert_eq!(p1, 0);
+
+        let p2 = super::super::block_attn_res_graph::bar_group_elastic_bytes(
+            max_sources,
+            max_bank,
+            max_rows,
+            hidden,
+            &split_shapes,
+            2,
+        )
+        .unwrap();
+        let expected_slot = super::super::extents_bytes(
+            super::super::block_attn_res_graph::BarStepBuffers::extents(
+                max_sources,
+                max_bank,
+                max_rows,
+                hidden,
+            )
+            .iter(),
+        )
+        .unwrap()
+            + max_rows * 2 * 4;
+        assert_eq!(p2, expected_slot);
+        let p4 = super::super::block_attn_res_graph::bar_group_elastic_bytes(
+            max_sources,
+            max_bank,
+            max_rows,
+            hidden,
+            &split_shapes,
+            4,
+        )
+        .unwrap();
+        assert_eq!(p4, 3 * expected_slot);
     }
 }

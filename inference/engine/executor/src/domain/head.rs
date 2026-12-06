@@ -391,7 +391,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Err((error, launch)) => {
                 let (core, _, _) = launch.into_submission_parts();
                 self.restore_head_state(&metadata, core.into_state());
-                return Err(SubmitFailure::Failed(error.into()));
+                return Err(match error {
+                    crate::SubmitError::Capacity(capacity) => {
+                        SubmitFailure::Refused(DomainError::Capacity(capacity), bindings)
+                    }
+                    other => SubmitFailure::Failed(other.into()),
+                });
             }
         };
         let after_family_submit = Instant::now();

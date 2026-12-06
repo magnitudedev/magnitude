@@ -163,47 +163,41 @@ fn checked_block_attn_res_family(
 ) -> Result<CheckedTargetFamily, GraphError> {
     let bar = crate::operators::block_attn_res::BlockAttnResPlan::of(geometry)
         .map_err(|error| GraphError::from(error.to_string()))?;
+    let schedule = super::block_attn_res_graph::BarSchedule::of(geometry, &bar)
+        .map_err(GraphError::from)?;
     let max_rows = limits.max_launch_rows as u64;
     let hidden = geometry.hidden;
     let output_bytes = max_rows.saturating_mul(hidden).saturating_mul(4);
     let upload_bytes = max_rows.saturating_mul(64);
-    let prefill_exts = super::block_attn_res_graph::BarStepBuffers::extents(
-        bar.max_sources as u64,
-        bar.max_bank as u64,
-        max_rows,
-        hidden,
-    );
     let split_shapes = super::block_attn_res_graph::bar_split_shapes(load, geometry);
-    let floor_split_allocs = super::block_attn_res_graph::bar_floor_split_allocations(
-        &split_shapes,
-        max_rows,
+    let fused_specs =
+        super::block_attn_res_graph::bar_fused_weight_specs(load, geometry, &schedule);
+    let workspace_arena_bytes = super::block_attn_res_graph::bar_workspace_arena_bytes_for_load(
+        backend, load, geometry, max_rows,
     )
     .map_err(GraphError::from)?;
-    let mut binding_constant_allocations = Vec::new();
-    let prefill_allocs = super::extents_allocations(prefill_exts.iter()).map_err(GraphError::from)?;
-    for _ in 0..pass.get() {
-        binding_constant_allocations.extend_from_slice(&prefill_allocs);
-    }
-    binding_constant_allocations.extend(floor_split_allocs);
     let max_spans = super::block_attn_res_graph::bar_admitted_max_spans(state);
-    binding_constant_allocations.extend(
-        super::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+    let binding_constant_allocations =
+        super::block_attn_res_graph::bar_binding_constant_allocations(
+            &schedule,
+            &split_shapes,
+            &fused_specs,
+            workspace_arena_bytes,
             max_rows,
             hidden,
-            bar.max_sources as u64,
-            bar.max_bank as u64,
+            pass.get(),
             max_spans,
-            geometry.blocks.len(),
         )
-        .map_err(GraphError::from)?,
-    );
+        .map_err(GraphError::from)?;
     let binding_constant_bytes = binding_constant_allocations
         .iter()
         .try_fold(0u64, |acc, &b| acc.checked_add(b))
         .ok_or_else(|| GraphError::from("BlockAttnRes binding constant bytes overflow".to_owned()))?;
-    // `BoundBlockAttnRes` allocates its step buffers, shared slot, and decode
-    // ring directly from `BoundBlockAttnRes::charges` (`binding_constant_bytes`),
-    // not from the shared target-graph workspace arena (`storage.workspace`).
+    // `BoundBlockAttnRes` eagerly allocates its step buffers, floor split
+    // buffers, fused static weights, shared workspace arena, and 2-slot decode
+    // buffers directly from `BoundBlockAttnRes::charges`
+    // (`binding_constant_bytes`), not from the shared target-graph workspace
+    // arena (`storage.workspace`).
     let storage = seismic::NativeGraphStorageBytes {
         workspace: 0,
         sync: 0,

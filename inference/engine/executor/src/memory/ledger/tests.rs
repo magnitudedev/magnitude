@@ -4381,3 +4381,87 @@ fn arena_reserved_floor_survives_temporary_frees_and_blocks_bank_growth() {
     ledger.change(|_| unreserved_entry.freed(&unreserved_entry.change(), 10 * MIB, Pageable));
     assert_eq!(unreserved.bytes(), 30 * MIB, "unreserved claim must still shrink on free");
 }
+
+/// Regression test for Issue #370 (`Recorded::claim_arena` reserve-stealing):
+/// when an earlier `CommittedKind::Arena` claim (e.g. graph `scratch`) has
+/// unallocated slack, `Recorded::record_with_reserve` + `claim_arena` MUST
+/// shrink `scratch` to its exact allocated bytes and preserve the entire
+/// runtime-scratch reserve exclusively on the target `constants` claim.
+#[test]
+fn recorded_claim_arena_targets_reserve_to_owning_claim() {
+    const MIB: u64 = 1 << 20;
+    const BUDGET: u64 = 512 * MIB;
+    const SCRATCH_CLAIM: u64 = 120 * MIB;
+    const SCRATCH_ALLOC: u64 = 40 * MIB; // 80 MiB slack — must NOT steal reserve!
+    const CONSTANTS_CLAIM: u64 = 140 * MIB;
+    const CONSTANTS_ALLOC: u64 = 60 * MIB;
+    const RESERVE: u64 = 50 * MIB;
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let store = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([6; 16]));
+    let ledger = scope.ledger(store.clone(), shape());
+    let records_pool = ledger
+        .pool_block(PoolClass::Records, NonZeroU64::new(64 * MIB).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    let scratch_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, SCRATCH_CLAIM))
+        .expect("scratch claim fits");
+    let scratch_entry = scratch_claim.entry();
+    ledger
+        .change(|_| scratch_entry.take(&scratch_entry.change(), SCRATCH_ALLOC, Pageable))
+        .expect("scratch alloc fits");
+
+    let constants_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, CONSTANTS_CLAIM))
+        .expect("constants claim fits");
+    let constants_entry = constants_claim.entry();
+    ledger
+        .change(|_| constants_entry.take(&constants_entry.change(), CONSTANTS_ALLOC, Pageable))
+        .expect("constants alloc fits");
+
+    let mut recorded = Recorded::default();
+    recorded.record(Held::from_claim(scratch_claim));
+    recorded.record_with_reserve(Held::from_claim(constants_claim), &store, RESERVE);
+
+    let arena = recorded.claim_arena(&ledger);
+    assert_eq!(
+        arena.bytes(),
+        SCRATCH_ALLOC + CONSTANTS_ALLOC + RESERVE,
+        "scratch must shrink to exact allocated bytes while constants keeps full reserve"
+    );
+
+    // Fill all remaining non-reserved VRAM with bank cache.
+    let bank_room = BUDGET - (SCRATCH_ALLOC + CONSTANTS_ALLOC + RESERVE);
+    assert_eq!(ledger.estimate().free(), bank_room);
+    let bank = ledger
+        .cache(CacheKind::Bank, bank_room, super::Reclaim::Unbacked)
+        .expect("bank fills remaining non-reserved room");
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), bank_room, Pageable))
+        .expect("bank physically fills non-reserved VRAM");
+    assert_eq!(ledger.estimate().free(), 0);
+
+    // The entire `RESERVE` must be usable through `constants_entry` (not trapped on `scratch_entry`).
+    ledger
+        .change(|_| constants_entry.take(&constants_entry.change(), RESERVE, Pageable))
+        .expect("full runtime-scratch reserve must belong to constants_claim, not scratch");
+    // And `scratch_entry` must NOT hold any reserved slack.
+    assert!(
+        ledger
+            .change(|_| scratch_entry.take(&scratch_entry.change(), MIB, Pageable))
+            .is_err(),
+        "scratch claim must have 0 unallocated reserve once fitted"
+    );
+
+    ledger.change(|_| constants_entry.freed(&constants_entry.change(), CONSTANTS_ALLOC + RESERVE, Pageable));
+    ledger.change(|_| scratch_entry.freed(&scratch_entry.change(), SCRATCH_ALLOC, Pageable));
+    drop(constants_entry);
+    drop(scratch_entry);
+    drop(arena);
+    drop(bank);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), bank_room, Pageable));
+    assert_eq!(ledger.estimate().free(), BUDGET);
+}

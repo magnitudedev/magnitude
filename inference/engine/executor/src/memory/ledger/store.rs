@@ -1063,6 +1063,16 @@ pub struct Held {
 }
 
 impl Held {
+    #[cfg(test)]
+    pub(super) fn from_claim(claim: Claim) -> Self {
+        let changes = claim.ledger().store.changes.clone();
+        Self {
+            claims: vec![claim],
+            unclaimed: Vec::new(),
+            changes,
+        }
+    }
+
     /// `make`, the allocation on the owner's thread, as one change
     /// ([`Changes::change`]) in its claim phase (an allocation past its
     /// claim takes cache as a claim does): handed the charges `device`'s
@@ -1178,19 +1188,40 @@ pub fn free<R>(claims: Vec<Claim>, free: impl FnOnce() -> R) -> R {
 /// ([`Self::claim_arena`]); the pooled holdings the load's granules back are
 /// carved from the load's headroom ([`Self::carve`]), their granules the
 /// pool entry's allocation. Nothing is recorded at first.
+struct RecordedClaim {
+    claim: Claim,
+    reserve: u64,
+}
+
 #[derive(Default)]
 pub struct Recorded {
-    claims: Vec<Claim>,
+    claims: Vec<RecordedClaim>,
 }
 
 impl Recorded {
-
     /// `held`, an allocation the load made as it started, joins the record.
     ///
     /// # Panics
     /// Where it is not a load's, the arena's or the state tables'
     /// allocation.
     pub fn record(&mut self, held: Held) {
+        self.record_inner(held, None, 0);
+    }
+
+    /// Like [`Self::record`], attaching a runtime-scratch `reserve` (bytes) to
+    /// the [`CommittedKind::Arena`] claim of `held` in `store`, so
+    /// [`Self::claim_arena`] preserves `reserve` exclusively on the claim whose
+    /// `entry()` backs those deferred allocations rather than letting earlier
+    /// arena claims (such as graph scratch) steal it.
+    ///
+    /// # Panics
+    /// Where `reserve > 0` and `held` contains no [`CommittedKind::Arena`]
+    /// claim in `store`, or where `held` contains an unsupported claim kind.
+    pub fn record_with_reserve(&mut self, held: Held, store: &seismic::StoreIdentity, reserve: u64) {
+        self.record_inner(held, Some(store), reserve);
+    }
+
+    fn record_inner(&mut self, held: Held, reserve_store: Option<&seismic::StoreIdentity>, mut reserve: u64) {
         for claim in held.claims {
             assert!(
                 matches!(
@@ -1203,8 +1234,23 @@ impl Recorded {
                 "invariant violated: a load records only its own, its arena's, its state tables' and its record backings' allocations, not {:?}",
                 claim.kind()
             );
-            self.claims.push(claim);
+            let claim_reserve = if reserve > 0
+                && claim.kind() == CommittedKind::Arena
+                && reserve_store.is_some_and(|store| claim.ledger().store.identity == *store)
+            {
+                std::mem::take(&mut reserve)
+            } else {
+                0
+            };
+            self.claims.push(RecordedClaim {
+                claim,
+                reserve: claim_reserve,
+            });
         }
+        assert_eq!(
+            reserve, 0,
+            "invariant violated: recorded reserve of {reserve} bytes matched no Arena claim in {reserve_store:?}"
+        );
     }
 
     /// `bytes` of the load's claims in `store` as a pooled holding of
@@ -1222,14 +1268,15 @@ impl Recorded {
         let mut ledger = self
             .claims
             .iter()
-            .find(|claim| claim.ledger().store.identity == *store)
-            .map(|claim| claim.ledger().clone());
+            .find(|recorded| recorded.claim.ledger().store.identity == *store)
+            .map(|recorded| recorded.claim.ledger().clone());
         for source in [CommittedKind::Backing(PoolClass::Records), CommittedKind::Load] {
-            for claim in self
+            for recorded in self
                 .claims
                 .iter()
-                .filter(|claim| claim.kind() == source && claim.ledger().store.identity == *store)
+                .filter(|recorded| recorded.claim.kind() == source && recorded.claim.ledger().store.identity == *store)
             {
+                let claim = &recorded.claim;
                 let mut state = claim.ledger().state();
                 let entry = *state.entry(claim.id());
                 let taken = left.min(entry.bytes - entry.allocated);
@@ -1240,7 +1287,7 @@ impl Recorded {
         }
         assert_eq!(left, 0, "invariant violated: a holding carves {bytes} bytes of a load's unallocated bytes in {store:?}");
         self.claims
-            .retain(|claim| !(claim.kind() == CommittedKind::Backing(PoolClass::Records) && claim.bytes() == 0));
+            .retain(|recorded| !(recorded.claim.kind() == CommittedKind::Backing(PoolClass::Records) && recorded.claim.bytes() == 0));
         let ledger = ledger.unwrap_or_else(|| panic!("invariant violated: a load records nothing in {store:?}"));
         let id = ledger.state().insert(Holding::Committed(kind), bytes);
         Claim::held(ledger, id, kind)
@@ -1248,25 +1295,29 @@ impl Recorded {
 
     /// The arena's claim: the [`CommittedKind::Arena`] allocations the load
     /// recorded in `ledger`'s store, its graph scratch and bound constants,
-    /// each holding exactly what its allocations charged
-    /// ([`Claim::fit_allocated`]). A group's class beyond one place is
-    /// claimed as the group opens, never here.
-    pub fn claim_arena(&mut self, ledger: &Ledger, mut reserve: u64) -> ArenaClaim {
+    /// each holding what its allocations charged plus any reserve explicitly
+    /// attached to that claim via [`Self::record_with_reserve`]
+    /// ([`Claim::fit_allocated_with_reserve`]). A group's class beyond one
+    /// place is claimed as the group opens, never here.
+    pub fn claim_arena(&mut self, ledger: &Ledger) -> ArenaClaim {
         let store = ledger.store();
-        let (mut arena, rest): (Vec<Claim>, Vec<Claim>) = std::mem::take(&mut self.claims)
+        let (arena, rest): (Vec<RecordedClaim>, Vec<RecordedClaim>) = std::mem::take(&mut self.claims)
             .into_iter()
-            .partition(|claim| claim.kind() == CommittedKind::Arena && claim.ledger().store.identity == store);
+            .partition(|recorded| recorded.claim.kind() == CommittedKind::Arena && recorded.claim.ledger().store.identity == store);
         self.claims = rest;
-        for claim in &mut arena {
-            let kept = claim.fit_allocated_with_reserve(reserve);
-            reserve = reserve.saturating_sub(kept);
-        }
-        ArenaClaim::of(arena)
+        let claims = arena
+            .into_iter()
+            .map(|mut recorded| {
+                recorded.claim.fit_allocated_with_reserve(recorded.reserve);
+                recorded.claim
+            })
+            .collect();
+        ArenaClaim::of(claims)
     }
 
     /// The record's claims, held for the domain's life.
     pub fn into_claims(self) -> Vec<Claim> {
-        self.claims
+        self.claims.into_iter().map(|recorded| recorded.claim).collect()
     }
 }
 

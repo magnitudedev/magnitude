@@ -2444,18 +2444,12 @@ mod sinkhorn_graph_tests {
         // Prepared & bound paths read `max_segments = bar_admitted_max_spans(&state)`.
         let prepared_and_bound_scratch = block_attn_res_runtime_scratch_bytes(
             limits.max_launch_rows as u64,
-            hidden,
-            schedule.max_sources,
-            schedule.max_bank,
             max_spans,
             schedule.blocks.len(),
         )
         .unwrap();
         let scratch_if_hardcoded_1 = block_attn_res_runtime_scratch_bytes(
             limits.max_launch_rows as u64,
-            hidden,
-            schedule.max_sources,
-            schedule.max_bank,
             1,
             schedule.blocks.len(),
         )
@@ -2465,7 +2459,7 @@ mod sinkhorn_graph_tests {
             "admitted multi-span scratch ({prepared_and_bound_scratch}) must strictly exceed hardcoded spans=1 ({scratch_if_hardcoded_1})"
         );
 
-        // Verify certified total equals prefill_bufs + prepared/bound runtime_scratch.
+        // Verify certified total equals prefill_bufs + fused_weights + workspace_arena + 2*decode_bufs + runtime_scratch.
         let prefill_exts = super::super::block_attn_res_graph::BarStepBuffers::extents(
             schedule.max_sources,
             schedule.max_bank,
@@ -2476,10 +2470,38 @@ mod sinkhorn_graph_tests {
             .unwrap()
             .into_iter()
             .sum();
+        let arena_bytes =
+            super::super::block_attn_res_graph::bar_workspace_arena_bytes_for_load(
+                BackendName::Cuda,
+                &load,
+                &definition.decoder,
+                limits.max_launch_rows as u64,
+            )
+            .unwrap();
+        let decode_exts = super::super::block_attn_res_graph::BarStepBuffers::decode_extents(
+            &schedule,
+            decode_m,
+            hidden,
+        );
+        let decode_bufs_sum: u64 = 2 * super::super::extents_allocations(decode_exts.iter())
+            .unwrap()
+            .into_iter()
+            .sum::<u64>();
+        let fused_specs = super::super::block_attn_res_graph::bar_fused_weight_specs(
+            &load,
+            &definition.decoder,
+            &schedule,
+        );
+        let fused_sum: u64 = super::super::block_attn_res_graph::bar_fused_weight_allocations(
+            &fused_specs,
+        )
+        .unwrap()
+        .into_iter()
+        .sum();
         assert_eq!(
             certified.resources.binding_constant_bytes,
-            prefill_sum + prepared_and_bound_scratch,
-            "certified, prepared, and bound BlockAttnRes scratch must price the exact same multi-span control region"
+            prefill_sum + fused_sum + arena_bytes + decode_bufs_sum + prepared_and_bound_scratch,
+            "certified, prepared, and bound BlockAttnRes constants must price exact prefill/fused/arena/decode/ctrl regions"
         );
     }
 

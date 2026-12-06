@@ -221,6 +221,7 @@ impl From<crate::CapacityError> for DomainError {
 impl From<crate::SubmitError> for DomainError {
     fn from(error: crate::SubmitError) -> Self {
         match error {
+            crate::SubmitError::Capacity(capacity) => Self::Capacity(capacity),
             crate::SubmitError::Device(device) => Self::Device(device),
             crate::SubmitError::Invariant(invariant) => Self::Invariant(invariant),
         }
@@ -2058,7 +2059,11 @@ impl ExecutorDomain<NativeFamily> {
         let family = constants.allocate(&device, |charges| {
             NativeFamily::new(charges, programs, resident, definition.decoder.clone(), resources.ledgers(), &mut recorded)
         })?;
-        recorded.record(constants);
+        let runtime_scratch = family
+            .target_runtime_scratch_bytes()
+            .map_err(DomainError::Input)?;
+        let device_store = resources.ledgers().device().store();
+        recorded.record_with_reserve(constants, &device_store, runtime_scratch);
         Self::with_family(
             execution,
             definition,
@@ -3165,9 +3170,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let bound = (|| -> Result<(), DomainError> {
                         binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
                         let mut binding_claims = binding.into_claims();
-                        binding_claims
-                            .iter_mut()
-                            .for_each(crate::memory::ledger::Claim::fit_allocated);
+                        let head_scratch = self.family.head_runtime_scratch_bytes();
+                        let device_store = self.resources.ledgers().device().store();
+                        for claim in &mut binding_claims {
+                            let reserve = if claim.store() == device_store {
+                                head_scratch
+                            } else {
+                                0
+                            };
+                            claim.fit_allocated_with_reserve(reserve);
+                        }
                         self.head_component.mark_bound(binding_claims);
                         self.hold_bound_head(claiming)
                     })();
@@ -3215,9 +3227,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     )?;
                     binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
                     let mut binding_claims = binding.into_claims();
-                    binding_claims
-                        .iter_mut()
-                        .for_each(crate::memory::ledger::Claim::fit_allocated);
+                    let head_scratch = self.family.head_runtime_scratch_bytes();
+                    let device_store = self.resources.ledgers().device().store();
+                    for claim in &mut binding_claims {
+                        let reserve = if claim.store() == device_store {
+                            head_scratch
+                        } else {
+                            0
+                        };
+                        claim.fit_allocated_with_reserve(reserve);
+                    }
                     self.head_component.mark_bound(binding_claims);
                     self.hold_bound_head(claiming)
                 })();
@@ -3410,6 +3429,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 other => DomainError::Device(DeviceError::Execution(format!("component import: {other}"))),
             },
+            ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
+                DomainError::Capacity(capacity.clone())
+            }
             ResidencyError::Import(WeightImportError::Submit(SubmitError::Device(error)))
             | ResidencyError::Import(WeightImportError::Completion(error)) => {
                 DomainError::Device(error.clone())
@@ -3711,10 +3733,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // them) as their allocations charged them, with groups of one
         // place; a group's class beyond it is claimed as the group opens
         // (`Self::open_group`).
-        let runtime_scratch = family
-            .target_runtime_scratch_bytes()
-            .map_err(DomainError::Input)?;
-        let arena = recorded.claim_arena(resources.ledgers().device(), runtime_scratch);
+        let arena = recorded.claim_arena(resources.ledgers().device());
         let id = resources.domain().clone();
         let domain = Box::new(Self {
             execution,
