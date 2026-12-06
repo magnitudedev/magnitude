@@ -174,7 +174,7 @@ pub(crate) fn import_into(
             )
             .map(|_| ()),
     }
-    .map_err(execution)?;
+    .map_err(SubmitError::from_call)?;
     match bound {
         Some(bound) => bound_entry(handle)?
             .call(charges, packing_bound::Args {
@@ -182,7 +182,7 @@ pub(crate) fn import_into(
                 bound,
             })
             .map(|_| ())
-            .map_err(execution),
+            .map_err(SubmitError::from_call),
         None => Ok(()),
     }
 }
@@ -215,7 +215,7 @@ pub(crate) fn enqueue_into(
             },
         ),
     }
-    .map_err(execution)?;
+    .map_err(SubmitError::from_call)?;
     match bound {
         Some(bound) => batch
             .push(
@@ -226,7 +226,7 @@ pub(crate) fn enqueue_into(
                 },
                 packing_bound::OutputArgs,
             )
-            .map_err(execution),
+            .map_err(SubmitError::from_call),
         None => Ok(()),
     }
 }
@@ -253,7 +253,7 @@ pub(crate) fn import_records(
         let record = record_at(index).map_err(transfer)?;
         enqueue_into(handle, &mut batch, &matrix, &record, None)?;
     }
-    batch.submit().and_then(|done| done.wait()).map_err(execution)
+    batch.submit().and_then(|done| done.wait()).map_err(SubmitError::from_call)
 }
 
 /// Import a whole banked expert stack (`[E, N, K]`) in bounded upload chunks
@@ -373,10 +373,6 @@ fn bound_entry(handle: &AttestedImport) -> Result<&NativeKernel<packing_bound::E
             "a weight with a packing bound is imported without its bound's entry".into(),
         )),
     }
-}
-
-fn execution(error: impl std::fmt::Display) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 
 fn invariant(detail: String) -> SubmitError {

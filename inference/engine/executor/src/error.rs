@@ -291,6 +291,14 @@ impl SubmitError {
         matches!(self, Self::Device(DeviceError::Lost(_)))
     }
 
+    /// Non-Seismic execution error string (e.g. thread spawn, kernel preparation,
+    /// or host-side resource error). Takes `String` (never `impl Display`) so
+    /// typed Seismic errors cannot bypass [`Self::from_call`] / [`Self::from_tensor`]
+    /// / [`Self::from_workflow`] / [`Self::from_execution`].
+    pub fn execution(detail: String) -> Self {
+        Self::Device(DeviceError::Execution(detail))
+    }
+
     /// Classify a Seismic [`seismic::ExecutionError`], preserving capacity
     /// refusals (`AllocationCapacity`, `DeviceRefused`, `AllocationFailed`) as
     /// [`Self::Capacity`] and terminal device loss as [`DeviceError::Lost`].
@@ -348,6 +356,30 @@ impl SubmitError {
             }
             other => Self::Device(DeviceError::from_call(other)),
         }
+    }
+}
+
+impl From<seismic::ExecutionError> for SubmitError {
+    fn from(error: seismic::ExecutionError) -> Self {
+        Self::from_execution(error)
+    }
+}
+
+impl From<seismic::TensorError> for SubmitError {
+    fn from(error: seismic::TensorError) -> Self {
+        Self::from_tensor(error)
+    }
+}
+
+impl From<seismic::WorkflowError> for SubmitError {
+    fn from(error: seismic::WorkflowError) -> Self {
+        Self::from_workflow(error)
+    }
+}
+
+impl From<seismic::CallError> for SubmitError {
+    fn from(error: seismic::CallError) -> Self {
+        Self::from_call(error)
     }
 }
 
@@ -421,6 +453,60 @@ mod tests {
             "CUDA_ERROR_LAUNCH_FAILED".into(),
         ));
         assert!(lost.is_device_lost());
+
+        let call_exec_cap = SubmitError::from(seismic::CallError::Execution(
+            seismic::ExecutionError::AllocationCapacity {
+                required: 262_144u64.into(),
+                available: 200_000,
+            },
+        ));
+        assert!(!call_exec_cap.is_device_lost());
+        assert_eq!(
+            call_exec_cap,
+            SubmitError::Capacity(CapacityError::new(
+                ResourceKind::DeviceMemory,
+                262_144,
+                200_000,
+            ))
+        );
+
+        let refused = SubmitError::from_call(seismic::CallError::Execution(
+            seismic::ExecutionError::DeviceRefused {
+                required: 262_144,
+                reading: seismic::RefusalReading::HeapBudget {
+                    budget: 8_000_000_000,
+                    usage: 8_000_000_000,
+                },
+            },
+        ));
+        assert!(matches!(
+            refused,
+            SubmitError::Capacity(ref c)
+                if c.resource == ResourceKind::DeviceMemory && c.required == 262_144 && c.available == 0
+        ));
+
+        let alloc_failed = SubmitError::from_call(seismic::CallError::Execution(
+            seismic::ExecutionError::AllocationFailed("pool exhausted".into()),
+        ));
+        assert!(matches!(
+            alloc_failed,
+            SubmitError::Capacity(ref c) if c.resource == ResourceKind::DeviceMemory
+        ));
+
+        let wf_cap = SubmitError::from(seismic::WorkflowError::TensorView(
+            seismic::TensorError::Execution(seismic::ExecutionError::AllocationCapacity {
+                required: 65_536u64.into(),
+                available: 4_096,
+            }),
+        ));
+        assert_eq!(
+            wf_cap,
+            SubmitError::Capacity(CapacityError::new(
+                ResourceKind::DeviceMemory,
+                65_536,
+                4_096,
+            ))
+        );
         assert!(matches!(lost, SubmitError::Device(DeviceError::Lost(_))));
     }
 }

@@ -280,7 +280,7 @@ impl Estimate {
     }
 
     /// Of releasing cache, what was shed to a shortage (held by no claim).
-    pub(super) fn shed(&self) -> u64 {
+    pub fn shed(&self) -> u64 {
         self.shed
     }
 

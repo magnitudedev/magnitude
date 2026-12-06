@@ -974,11 +974,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 freed.recurrent += head.recurrent;
             }
             let mut returned = history_pool
-                .return_freed(freed.history)
+                .return_freed_sync(freed.history)
                 .map_err(|error| DomainError::invariant(format!("the state's history pool could not return its slabs' blocks: {error}")))?;
             if let Some(rpool) = &recurrent_pool {
                 returned += rpool
-                    .return_freed(freed.recurrent)
+                    .return_freed_sync(freed.recurrent)
                     .map_err(|error| DomainError::invariant(format!("the state's recurrent pool could not return its slabs' blocks: {error}")))?;
             }
             Ok(StateYield { released: freed.total(), returned })
@@ -1048,6 +1048,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     tracing::error!(%error, "state pool could not drain settled owed blocks");
                 }
             }
+        }
+        if completed
+            && self.chain_holder().is_none()
+            && self.state_slabs.spare_owed() == 0
+            && self.state_slabs.prefix_owed() == 0
+            && !self.state_pools().any(|pool| pool.releasing())
+            && self.state_pool_release.is_none()
+        {
+            self.resources
+                .ledgers()
+                .device()
+                .reconcile_pool_releasing(crate::memory::ledger::PoolClass::State);
         }
         completed
     }

@@ -2,7 +2,7 @@
 
 use super::{ReadySubmission, StateProgram};
 use crate::{
-    DeviceError, InvariantError, NativeGraphWorkspaceLease, StateLaunchCore, StateStorePlan,
+    InvariantError, NativeGraphWorkspaceLease, StateLaunchCore, StateStorePlan,
     StateWork, SubmitError, ValidatedStateLaunch,
     native::AttestedState,
     programs::graph::{
@@ -24,9 +24,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
         context: "native state program",
         detail: detail.into(),
     })
-}
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 pub struct NativeStateProgram {
     graphs: Rc<PreparedStateCopyGraphs>,
@@ -169,7 +166,7 @@ impl NativeStateProgram {
                     let shape = plane.extents();
                     let width = crate::planning::elements(&shape[1..])
                         .ok_or_else(|| invalid("state plane width overflow"))?;
-                    let view = plane.reshape(&[shape[0], 1, width]).map_err(device)?;
+                    let view = plane.reshape(&[shape[0], 1, width]).map_err(SubmitError::from)?;
                     let class = StateCopyGraphClass {
                         element: plane.element(),
                         source_extents: view.extents().to_vec(),
@@ -189,7 +186,7 @@ impl NativeStateProgram {
                         &class,
                         state_graph_workspace.slot_mut(),
                         bindings,
-                        plan.new_outputs(&self.unallocating).map_err(device)?,
+                        plan.new_outputs(&self.unallocating).map_err(SubmitError::from)?,
                         &bytes(&from),
                         &bytes(&to),
                     )?;
@@ -284,7 +281,7 @@ impl PreparedStateCopyGraphs {
                 kernel,
                 &class,
             )
-            .map_err(device)?;
+            .map_err(|error| SubmitError::execution(error.to_string()))?;
             variants.push(PreparedStateCopyGraph {
                 class,
                 plan,
@@ -298,7 +295,7 @@ impl PreparedStateCopyGraphs {
         }
         // A state copy runs on its own lane, never in a decode step's launch.
         let plans = variants.iter().map(|variant| (false, variant.plan.clone()));
-        let family = super::graph::serial_family("state copy", plans, &graphs).map_err(device)?;
+        let family = super::graph::serial_family("state copy", plans, &graphs).map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("state copy", &family, storage);
         let graphs = Self {
             variants,
@@ -378,7 +375,7 @@ impl PreparedStateCopyGraphs {
     ) -> Result<NativeGraphBindings, SubmitError> {
         let variant = self.variant(class)?;
         let mut bindings = variant.plan.bindings();
-        bindings.set(charges, &variant.rows, rows).map_err(device)?;
+        bindings.set(charges, &variant.rows, rows).map_err(SubmitError::from)?;
         Ok(bindings)
     }
 
@@ -392,13 +389,13 @@ impl PreparedStateCopyGraphs {
         to: &[u8],
     ) -> Result<NativeGraphOutputs, SubmitError> {
         let variant = self.variant(class)?;
-        let mut active = slot.activate(&variant.plan).map_err(device)?;
-        active.write_input(&variant.from, from).map_err(device)?;
-        active.write_input(&variant.to, to).map_err(device)?;
+        let mut active = slot.activate(&variant.plan).map_err(SubmitError::from)?;
+        active.write_input(&variant.from, from).map_err(SubmitError::from)?;
+        active.write_input(&variant.to, to).map_err(SubmitError::from)?;
         active
             .attach(bindings, outputs)
             .and_then(super::run_graph)
-            .map_err(device)
+            .map_err(SubmitError::from)
     }
 
     fn variant(&self, class: &StateCopyGraphClass) -> Result<&PreparedStateCopyGraph, SubmitError> {

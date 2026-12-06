@@ -270,6 +270,12 @@ thread_local! {
     /// `Some(0)` rejects the next target submission, which then records
     /// how many launches its rejected chain returned.
     pub static REJECTED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// `Some((remaining, required, available))` refuses the next `remaining`
+    /// target submissions with `SubmitError::from_call(AllocationCapacity { required, available })`
+    /// and tracks total observed attempts in `CAPACITY_ATTEMPTS`.
+    pub static CAPACITY_REFUSALS: std::cell::Cell<Option<(usize, u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+    pub static CAPACITY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub fn fixture(control: Option<PendingControl>) -> Fixture {
@@ -842,6 +848,12 @@ pub fn shrink_settled<F: ProgramFamily>(domain: &mut ExecutorDomain<F>, bindings
 pub fn take_all_cache<F: ProgramFamily>(domain: &ExecutorDomain<F>) -> crate::memory::ledger::Claim {
     let ledger = domain.resources.ledgers().device();
     ledger.change(|keeping| ledger.claim_units(&keeping.claims(), crate::memory::ledger::CommittedKind::Scratch, std::num::NonZeroU64::MIN, u64::MAX)).0
+}
+
+/// The device's memory ledger for `domain` (for memory-accounting assertions in
+/// scheduler/executor tests).
+pub fn device_ledger<F: ProgramFamily>(domain: &ExecutorDomain<F>) -> crate::memory::ledger::Ledger {
+    domain.resources.ledgers().device().clone()
 }
 
 /// Claim all free room on `domain`'s device ledger without triggering any
@@ -2002,6 +2014,24 @@ impl ProgramFamily for TestFamily {
                 error: crate::SubmitError::Device(error),
                 chain,
             });
+        }
+        if let Some((required, available)) = CAPACITY_REFUSALS.with(|cell| {
+            let (remaining, required, available) = cell.get()?;
+            CAPACITY_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+            if remaining == 0 {
+                None
+            } else {
+                cell.set(Some((remaining - 1, required, available)));
+                Some((required, available))
+            }
+        }) {
+            let error = crate::SubmitError::from_call(seismic::CallError::Execution(
+                seismic::ExecutionError::AllocationCapacity {
+                    required: required.into(),
+                    available,
+                },
+            ));
+            return Err(crate::programs::ChainRefusal { error, chain });
         }
         let now = std::time::Instant::now();
         Ok(chain.map(|launch| {

@@ -4205,3 +4205,168 @@ fn chained_primed_chunks_admit_deferred_head_and_survive_reclaim() {
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
+
+/// QA Bugs A & B regression test:
+/// When `plan_relief_excluding` / `execute_relief` yields `CacheKind::Prefix`
+/// (`Reclaim::Deferred`, inside `PoolClass::State`), `state.yields` moves
+/// bytes from `state_pool.allocated` into `state_pool.releasing` (`shed`).
+/// After the prefix is evicted and `settle_state()` moves its slabs to spare
+/// (`spare_owed() == 0`), `release_yielded()` MUST still invoke `yield_state()`
+/// (because `pool_releasing(PoolClass::State) > 0`), return any freed blocks,
+/// AND reconcile any unreleasable residual (e.g. granules sitting in
+/// partially-occupied blocks) back into `state_pool.allocated` so `shed`
+/// NEVER leaks across turns and `Estimate::free()` never shrinks monotonically.
+/// Also verifies per-entry `releasing_taken` isolation when another entry
+/// (such as `CacheKind::GraphSlots`) holds `taken` bytes concurrently.
+#[test]
+fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, Frees, PoolClass, Relief, Value};
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 4096;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 1, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        16,
+    );
+    assert!(
+        domain.state_pool().block_bytes() >= domain.state_pool().granule() * 16,
+        "test requires multi-granule state pool blocks so a live slab pins a partial block"
+    );
+
+    let (prefix_req, live_req) = (RequestId(910), RequestId(911));
+    open(&mut domain, &mut bindings, prefix_req);
+    for chunk in 0..4 {
+        let step = Operation::Forward {
+            request: prefix_req,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 512],
+            position: chunk * 512,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 512,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
+        let (pending, next) = finish_one(&mut domain, flight);
+        bindings = next;
+        domain
+            .reconcile(pending, PhysicalDecision { accepted_rows: 512, ahead: crate::AheadVerdict::default() })
+            .unwrap();
+    }
+    let retained_prefix = domain.resume_state(prefix_req).expect("prefix resume state");
+    domain.close(prefix_req).unwrap();
+
+    // Pin block 0 with a tiny live request so the prefix's slabs sit inside
+    // a partially-occupied block that cannot vacate to the OS.
+    domain.install_input(live_req, PreparedModelInput::continuation_only()).unwrap();
+    let unchained = domain.unchained(&mut bindings).expect("unchained");
+    assert!(domain.open_state(unchained, live_req, None, 3).unwrap().is_empty());
+    domain.settle_state();
+
+    let ledger = domain.resources.ledgers().device().clone();
+    let prefix_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+    assert!(prefix_bytes > 0, "retained prefix slabs must register as CacheKind::Prefix");
+    domain.state_slabs.value_prefix(Value::NONE);
+
+    // Also hold a concurrent `taken` releasing entry (`CacheKind::GraphSlots`)
+    // to prove reconciling `PoolClass::State` preserves other entries' `taken`.
+    let gs_bytes = 64 << 10;
+    let gs_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, gs_bytes))
+        .expect("claim graph slots");
+    ledger
+        .change(|_| gs_claim.entry().take(&gs_claim.entry().change(), gs_bytes, seismic::memory::Wiring::Pageable))
+        .expect("allocate graph slots");
+    let gs_cache = ledger.change(|_| gs_claim.into_cache(CacheKind::GraphSlots, crate::memory::ledger::Reclaim::Deferred));
+    let free_before_gs_take = ledger.estimate().free();
+    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.estimate().releasing(), 0);
+
+    // Plan relief taking `CacheKind::Prefix` (`Reclaim::Deferred`) specifically,
+    // excluding `CacheKind::Spare` and `CacheKind::GraphSlots`, so `spare_owed()`
+    // stays 0 while `pool_releasing(PoolClass::State)` becomes `prefix_bytes`.
+    let plan = ledger
+        .plan_relief(
+            prefix_bytes,
+            Relief::CacheExcluding(&[CacheKind::Spare, CacheKind::GraphSlots]),
+            Frees::RequestState,
+        )
+        .expect("prefix covers relief plan");
+    let owed = domain.execute_relief(plan);
+    assert!(owed.yielded > 0);
+    assert!(domain.prefix_owed() > 0, "prefix must be owed after relief");
+    assert!(
+        ledger.pool_releasing(PoolClass::State) > 0,
+        "yielding CacheKind::Prefix must mark PoolClass::State releasing"
+    );
+
+    // Evict the retained prefix and settle slabs (exact `evict_owed_prefixes`
+    // sequence): `prefix_owed()` drops to 0 and `spare_owed()` stays 0!
+    drop(retained_prefix);
+    domain.settle_state();
+    assert_eq!(domain.prefix_owed(), 0);
+    assert_eq!(
+        domain.state_slabs.spare_owed(),
+        0,
+        "prefix eviction leaves spare_owed() == 0; release_yielded must check pool_releasing(State)"
+    );
+
+    // `release_yielded` must still invoke `yield_state()` and reconcile
+    // any partial-block residual so `pool_releasing(State) == 0` and
+    // `shed == 0`.
+    let yielded = domain
+        .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
+        .unwrap();
+    assert!(
+        matches!(yielded, super::Yielded::Released { released, .. } if released > 0),
+        "release_yielded must shrink evicted prefix slabs even when spare_owed == 0, got {yielded:?}"
+    );
+    assert_eq!(
+        ledger.pool_releasing(PoolClass::State),
+        0,
+        "PoolClass::State releasing must be reconciled to 0 (no shed leak)"
+    );
+    assert_eq!(ledger.estimate().releasing(), 0, "no leaked releasing bytes");
+    assert_eq!(ledger.estimate().shed(), 0, "shed must be 0 after release_yielded");
+    assert!(
+        ledger.estimate().free() >= free_before_gs_take,
+        "Estimate::free() must not shrink across prefix relief ({} < {free_before_gs_take})",
+        ledger.estimate().free()
+    );
+
+    // Repeated relief attempts across turns must not monotonically drain `free()`.
+    let free_stable = ledger.estimate().free();
+    for _ in 0..3 {
+        let yielded = domain
+            .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
+            .unwrap();
+        assert_eq!(yielded, super::Yielded::Nothing);
+        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.estimate().shed(), 0);
+        assert_eq!(ledger.estimate().free(), free_stable);
+    }
+
+    // Verify per-entry `releasing_taken` isolation: reconcile `PoolClass::State`
+    // while `gs_cache` holds a concurrent entry without corrupting `shed`.
+    let _gs_taker = ledger.change(|keeping| {
+        let claiming = keeping.claims();
+        let free = ledger.estimate().free();
+        let filler = (free > 0).then(|| {
+            ledger
+                .claim_at(&claiming, None, CommittedKind::Scratch, free)
+                .expect("fill free room")
+        });
+        let taken = ledger.claim_at(&claiming, None, CommittedKind::Scratch, gs_bytes);
+        (filler, taken)
+    });
+    drop(_gs_taker);
+    drop(gs_cache);
+    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.estimate().shed(), 0);
+    domain.close(live_req).unwrap();
+}
