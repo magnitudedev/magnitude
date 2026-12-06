@@ -144,3 +144,48 @@ fn vulkan_streaming_forms() {
         .collect::<Vec<_>>();
     assert!(failed.is_empty(), "{} of {} requests fail to form: {failed:#?}", failed.len(), requests.len());
 }
+
+/// Regression check: WorkList (`B > 0`) enables `attention_prefill_list` and
+/// `attention_prefill_k8v4_list`, which call `reduce_group_exclusive_add`
+/// immediately after lane-varying loops in `prefill_list`. Both must form
+/// cleanly without `VK_KHR_shader_maximal_reconvergence` (e.g. Pascal GPUs).
+#[test]
+fn vulkan_attention_worklist_forms_without_maximal_reconvergence() {
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let requests = vec![
+        request(
+            "attention_prefill",
+            &[("A", Element::bf16())],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 1025), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_prefill_k8v4",
+            &[("A", Element::bf16())],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 1025), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0),
+            ],
+        ),
+    ];
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &InProcess,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(failed.is_empty(), "{} of {} requests fail to form: {failed:#?}", failed.len(), requests.len());
+}

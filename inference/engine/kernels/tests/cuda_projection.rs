@@ -86,6 +86,8 @@ fn output_projection(
             mapping.dense_pair_params(
                 NativeSpecialization::new()
                     .with_static("H", h as u64)
+                    .with_static("SN", 1)
+                    .with_static("IN", 0)
                     .with_static("F", f as u64)
                     .with_static("DS", 0),
             )
@@ -185,6 +187,7 @@ fn dense_output_cases(device: &Device, format: Format, h: usize, f: usize, rng: 
                 .kernel(&device, mapping)
                 .call(&charges, dense_output::Args {
                     residual: &residual,
+                    inject: &f32_tensor(&device, &[o as u64, 0], &[]),
                     product: &product,
                     down_weight: &down.tensor,
                     out_rows: &out_rows,
@@ -441,6 +444,7 @@ fn gemm_row_bands_match_host_model(format: Format) {
                 .kernel(&device, rotation)
                 .call(&charges, dense_output::Args {
                     residual: &residual,
+                    inject: &f32_tensor(&device, &[o as u64, 0], &[]),
                     product: &product,
                     down_weight: &down.tensor,
                     out_rows: &out_rows,
@@ -530,6 +534,8 @@ fn cuda_dense_expand_scoped_tuning_is_factored() {
     });
     let statics = NativeSpecialization::new()
         .with_static("H", h as u64)
+        .with_static("PT", 1)
+        .with_static("NM", h as u64)
         .with_static("F", f as u64)
         .with_static("GS", 0)
         .with_static("US", 0)
@@ -583,6 +589,7 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
                 .collect::<Vec<_>>();
             (
                 f32_tensor(&device, &[m as u64, h as u64], &residual),
+                f32_tensor(&device, &[m as u64, 0], &[]),
                 bf16_tensor(&device, &[m as u64, f as u64], &product),
                 i32_tensor(&device, &[m as u64], &(0..m as i32).collect::<Vec<_>>()),
             )
@@ -592,7 +599,7 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
         .iter()
         .zip(&inputs)
         .map(
-            |(rows, (residual, product, out_rows))| seismic::TuningPoint {
+            |(rows, (residual, inject, product, out_rows))| seismic::TuningPoint {
                 label: format!("rows{rows}"),
                 weight: 1.0,
                 class: None,
@@ -600,6 +607,7 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
                 workload: seismic::WorkloadRotation::All,
                 rotation: vec![dense_output::Args {
                     residual,
+                    inject,
                     product,
                     down_weight: &down.tensor,
                     out_rows,
@@ -620,6 +628,8 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
     });
     let statics = NativeSpecialization::new()
         .with_static("H", h as u64)
+        .with_static("SN", 1)
+        .with_static("IN", 0)
         .with_static("F", f as u64)
         .with_static("DS", 0);
     let result = dense_output::native_tune_with(
@@ -713,6 +723,7 @@ fn cuda_dense_weights_match_host_model() {
                 .kernel(&device, mapping)
                 .call(&charges, dense_output::Args {
                     residual: &residual,
+                    inject: &f32_tensor(&device, &[o as u64, 0], &[]),
                     product: &product,
                     down_weight: &down.tensor,
                     out_rows: &out_rows,
@@ -1808,6 +1819,7 @@ fn dense_output_timing_at_shape() {
             let residual: Vec<f32> = (0..rows * h).map(|_| rng.uniform(-2.0, 2.0)).collect();
             let product = bf16_tensor(&device, &[rows as u64, f as u64], &product);
             let residual = f32_tensor(&device, &[rows as u64, h as u64], &residual);
+            let inject = f32_tensor(&device, &[rows as u64, 0], &[]);
             let out_rows = i32_tensor(&device, &[rows as u64], &(0..rows as i32).collect::<Vec<_>>());
             let absent = f32_tensor(&device, &[0], &[]);
             let point = seismic::TuningPoint {
@@ -1818,6 +1830,7 @@ fn dense_output_timing_at_shape() {
                 workload: seismic::WorkloadRotation::All,
                 rotation: vec![dense_output::Args {
                     residual: &residual,
+                    inject: &inject,
                     product: &product,
                     down_weight: &down_weight,
                     out_rows: &out_rows,
@@ -1932,6 +1945,8 @@ fn dense_output_int8_gemm_at_shape() {
             move |_: &Device, blocks: u64| {
                 NativeSpecialization::new()
                     .with_static("H", h as u64)
+                    .with_static("SN", 1)
+                    .with_static("IN", 0)
                     .with_static("F", f as u64)
                     .with_static("DS", 0)
                     .with_param("INT8", 1)
@@ -1942,6 +1957,7 @@ fn dense_output_int8_gemm_at_shape() {
         let residual: Vec<f32> = (0..rows * h).map(|_| rng.uniform(-2.0, 2.0)).collect();
         let product = bf16_tensor(&device, &[rows as u64, f as u64], &product);
         let residual = f32_tensor(&device, &[rows as u64, h as u64], &residual);
+        let inject = f32_tensor(&device, &[rows as u64, 0], &[]);
         let out_rows = i32_tensor(&device, &[rows as u64], &(0..rows as i32).collect::<Vec<_>>());
         let absent = f32_tensor(&device, &[0], &[]);
         for blocks in [1, 2].into_iter().filter(|&blocks| output.admits(&device, blocks)) {
@@ -1959,6 +1975,7 @@ fn dense_output_int8_gemm_at_shape() {
             let point = kernel
                 .point(&charges, vec![dense_output::Args {
                     residual: &residual,
+                    inject: &inject,
                     product: &product,
                     down_weight: &down_weight,
                     out_rows: &out_rows,

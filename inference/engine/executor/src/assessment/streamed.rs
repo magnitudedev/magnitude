@@ -19,16 +19,17 @@ use std::path::Path;
 
 /// What a streamed estimate reads beside the executor's costs, each a
 /// standing request of the measurement job (`requests::standing`): the
-/// model store's read line, where a bank can have a host tier, the host
-/// memory's seconds a byte with every CPU reading and a CPU site's lines
-/// at its reference form (`CpuForm::reference`), and a stored byte's
-/// seconds through the device's convert (`ConvertForm::reference`).
+/// model store's read line; where a bank has a host tier (a discrete
+/// device), the host memory's seconds a byte with every CPU reading and a
+/// CPU site's lines at its reference form (`CpuForm::reference`); and where
+/// a bank has no host tier (unified memory), a stored byte's seconds
+/// through the device's convert (`ConvertForm::reference`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamedFigures {
     pub read: ReadLine,
     pub memory: Option<f64>,
     pub site: Option<(CpuForm, CpuLines)>,
-    pub convert: f64,
+    pub convert: Option<f64>,
     /// Measured H2D DMA transfer line (`TierCopyCosts::transfer`) when already
     /// recorded on a discrete device; `None` on unified memory or before first
     /// `TierCopy` measurement.
@@ -59,11 +60,12 @@ impl StreamedFigures {
         let reading = Reading { store, read: RefCell::default() };
         let read = StorageCosts::priced(topology, executor, storage, &reading);
         let readers = MemoryCosts::readers(topology);
-        let memory = match topology.shared_ranges_lie_in_device_memory(executor) {
+        let unified = topology.shared_ranges_lie_in_device_memory(executor);
+        let memory = match unified {
             true => Priced::Measured(None),
             false => MemoryCosts::priced(topology, executor, readers, &reading).and_then(|costs| Priced::Measured(Some(costs.byte_seconds))),
         };
-        let site = match topology.shared_ranges_lie_in_device_memory(executor) {
+        let site = match unified {
             true => Priced::Measured(None),
             false => match CpuForm::reference(executor.backend()) {
                 Err(error) => Priced::Unavailable(error.to_string()),
@@ -71,12 +73,16 @@ impl StreamedFigures {
                 Ok(Some(form)) => CpuCosts::priced(topology, executor, &form, &reading).and_then(|costs| Priced::Measured(Some((form, costs.lines)))),
             },
         };
-        let convert = match ConvertForm::reference(executor.backend()) {
-            Err(error) => Priced::Unavailable(error.to_string()),
-            Ok(None) => Priced::Unavailable(format!("{:?} streams nothing", executor.backend())),
-            Ok(Some(form)) => ConvertCosts::priced(topology, executor, form, &reading).derive(|costs| form.stored_byte_seconds(costs.record_seconds)),
+        let convert = match unified {
+            false => Priced::Measured(None),
+            true => match ConvertForm::reference(executor.backend()) {
+                Err(error) => Priced::Unavailable(error.to_string()),
+                Ok(None) => Priced::Unavailable(format!("{:?} streams nothing", executor.backend())),
+                Ok(Some(form)) => ConvertCosts::priced(topology, executor, form, &reading)
+                    .derive(|costs| form.stored_byte_seconds(costs.record_seconds).map(Some)),
+            },
         };
-        let (transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share) = if topology.shared_ranges_lie_in_device_memory(executor) {
+        let (transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share) = if unified {
             (None, None, None, None)
         } else {
             match TierCopyCosts::stored(topology, executor, &reading).ok() {
@@ -199,10 +205,11 @@ pub fn streamed_layers(bank: &ExpertBankPlan, costs: &ExecutorCosts, figures: &S
 /// each into its bank record as its read lands, so past the last read only
 /// the last record's convert remains, its stored bytes at `byte_seconds`;
 /// beside a tier the host lands them, at a line only a load observes.
-fn landing(host: &HostLines, byte_seconds: f64) -> Result<Option<LandingLine>, InvalidLine> {
-    match host.memory {
-        Some(_) => Ok(None),
-        None => RecordLine::new(0., host.record_bytes as f64 * byte_seconds).map(|convert| Some(LandingLine::Device(convert))),
+fn landing(host: &HostLines, byte_seconds: Option<f64>) -> Result<Option<LandingLine>, InvalidLine> {
+    match (host.memory, byte_seconds) {
+        (Some(_), _) => Ok(None),
+        (None, Some(byte_seconds)) => RecordLine::new(0., host.record_bytes as f64 * byte_seconds).map(|convert| Some(LandingLine::Device(convert))),
+        (None, None) => unreachable!("a non-tiered bank's streamed figures hold its convert rate"),
     }
 }
 
@@ -218,12 +225,71 @@ mod tests {
     #[test]
     fn a_file_miss_lands_through_one_records_convert_with_no_host_tier() {
         let host = HostLines { cpu: None, memory: None, joint_memory: None, landing: None, record_bytes: 2_000_000 };
-        let line = landing(&host, 1e-10).unwrap().expect("no tier: the device lands it");
+        let line = landing(&host, Some(1e-10)).unwrap().expect("no tier: the device lands it");
         for count in [1, 3] {
             assert!((line.seconds(count, 1.) - 2e-4).abs() < 1e-12, "{count} misses");
         }
         let tier = HostLines { memory: Some(Nanoseconds::saturating(1.)), ..host };
-        assert_eq!(landing(&tier, 1e-10).unwrap(), None);
+        assert_eq!(landing(&tier, None).unwrap(), None);
+        assert_eq!(landing(&tier, Some(1e-10)).unwrap(), None);
+    }
+
+    /// A discrete device places through its host tier (`Placer::Tier`), never
+    /// `routed_land`'s device convert, so `StreamedFigures::stored` neither
+    /// requests `PointRequest::Convert` nor fails on an unobtainable convert
+    /// record; unified memory still requires it.
+    #[test]
+    fn discrete_streamed_figures_do_not_require_convert() {
+        use super::super::requests::PointRequest;
+        use seismic::measure::Reason;
+
+        struct PoisonedConvertStore;
+        impl RecordStore<PointKey> for PoisonedConvertStore {
+            fn load(&self, key: &PointKey) -> Result<Option<Record>, StoreError> {
+                if key.configuration.contains_key("convert") {
+                    Ok(Some(Record::Unobtainable {
+                        reason: Reason::new("measuring it ended 2 measurement jobs on this hardware and driver"),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn store(&self, _: &PointKey, _: &Record) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        let recorded = seismic::fixtures::recorded::rtx3090();
+        let storage = std::env::temp_dir();
+        let empty = seismic::measure::HeldStore::default();
+        for backend in [seismic::BackendName::Cuda, seismic::BackendName::Vulkan] {
+            let Some(executor) = recorded.executors().iter().find(|executor| executor.backend() == backend) else {
+                continue;
+            };
+            for store in [&empty as &dyn RecordStore<PointKey>, &PoisonedConvertStore] {
+                let (figures, _) = StreamedFigures::stored(&recorded, executor, &storage, store);
+                let Priced::Pending(pending) = figures else {
+                    panic!("discrete {backend:?} must ignore unobtainable convert and remain pending: {figures:?}");
+                };
+                assert!(
+                    !pending.outstanding().standing.iter().any(|request| matches!(request, PointRequest::Convert(_))),
+                    "discrete {backend:?} must not request Convert: {:?}",
+                    pending.outstanding().standing
+                );
+            }
+        }
+
+        let unified = seismic::fixtures::recorded::m4_pro();
+        let metal = unified.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Metal).unwrap();
+        let (figures, _) = StreamedFigures::stored(&unified, metal, &storage, &empty);
+        let Priced::Pending(pending) = figures else {
+            panic!("empty store must leave unified Metal streamed figures pending: {figures:?}");
+        };
+        assert!(
+            pending.outstanding().standing.iter().any(|request| matches!(request, PointRequest::Convert(_))),
+            "unified Metal must request Convert: {:?}",
+            pending.outstanding().standing
+        );
     }
 
 }

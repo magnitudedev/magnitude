@@ -301,6 +301,29 @@ fn add_timeline<N: TimelineNodeKind>(
     }
 }
 
+/// Add a conditional publication node (`TimelineNode::Publish`) after the
+/// `nodes` enqueued so far, evaluated under the conjunction of `conditions`.
+fn add_publish_under(
+    identity: u64,
+    ports: &[PortSpec],
+    timelines: &mut Vec<(usize, TimelineNode)>,
+    timeline_conditions: &mut Vec<(usize, Condition)>,
+    nodes: usize,
+    conditions: &[NodeCondition],
+) -> Result<NativeTimelinePort<Parks>, WorkflowError> {
+    let mut validated = Vec::with_capacity(conditions.len());
+    for &condition in conditions {
+        let port = condition_port(identity, ports, nodes, condition)?;
+        validated.push((port, condition.index, condition.encoded));
+    }
+    let port = add_timeline::<super::timeline::Publish>(identity, timelines, nodes);
+    let ordinal = port.ordinal as usize;
+    for condition in validated {
+        timeline_conditions.push((ordinal, condition));
+    }
+    Ok(port)
+}
+
 /// Export `reference`, once however often it is asked for.
 fn add_export(
     identity: u64,
@@ -626,6 +649,9 @@ pub struct NativeGraphDraft {
     layout: Option<Arc<NativeGraphLayout>>,
     /// Timeline nodes, each before the kernel node of its position.
     timelines: Vec<(usize, TimelineNode)>,
+    /// Explicit host-word conditions attached to timeline nodes
+    /// (`publish_under`), sorted by timeline ordinal.
+    timeline_conditions: Vec<(usize, Condition)>,
     /// Span marks (`span_mark`), each before the kernel node of its
     /// position.
     marks: Vec<usize>,
@@ -676,6 +702,7 @@ impl NativeGraphDraft {
             carries: Vec::new(),
             layout: None,
             timelines: Vec::new(),
+            timeline_conditions: Vec::new(),
             marks: Vec::new(),
         }
     }
@@ -697,6 +724,24 @@ impl NativeGraphDraft {
     /// of the node's role.
     pub fn timeline<N: TimelineNodeKind>(&mut self, _node: N) -> NativeTimelinePort<N::Role> {
         add_timeline::<N>(self.identity, &mut self.timelines, self.nodes.len())
+    }
+
+    /// A publication node (`TimelineNode::Publish`) after every node enqueued
+    /// so far, gated on the conjunction of `conditions` rather than the
+    /// immediately preceding node's encoding. When `conditions` is empty,
+    /// behaves identically to `timeline(Publish)`.
+    pub fn publish_under(
+        &mut self,
+        conditions: &[NodeCondition],
+    ) -> Result<NativeTimelinePort<Parks>, WorkflowError> {
+        add_publish_under(
+            self.identity,
+            &self.ports,
+            &mut self.timelines,
+            &mut self.timeline_conditions,
+            self.nodes.len(),
+            conditions,
+        )
     }
 
     pub fn with_layout(device: &Arc<DeviceInner>, layout: Arc<NativeGraphLayout>) -> Self {
@@ -938,6 +983,7 @@ impl NativeGraphDraft {
         validate_used_ports(
             self.ports.len(),
             self.nodes.iter().map(|node| (&node.args, node.condition.map(|condition| condition.port.reference.result))),
+            self.timeline_conditions.iter().map(|&(_, (port, _, _))| port),
             &self.exports,
             &self.stores,
             &self.carries,
@@ -1052,13 +1098,38 @@ impl NativeGraphDraft {
         } else {
             plan_storage(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
         };
+        let mut timeline_conditions = Vec::with_capacity(self.timeline_conditions.len());
+        let mut port_uses = vec![PortUse::default(); self.ports.len()];
+        for &(timeline, (port, index, encoded)) in &self.timeline_conditions {
+            let site = storage.port_placements[port as usize]
+                .map_or((Region::External(port), 0), Placement::site);
+            let (word, offset) = match site {
+                (Region::External(port), offset) => {
+                    port_uses[port as usize].condition = true;
+                    (HostWord::Port(port), offset)
+                }
+                (Region::Upload, offset) => (HostWord::Upload, offset),
+                (Region::Workspace | Region::Sync | Region::Outputs, _) => {
+                    return Err(CallError::Workflow(WorkflowError::ConditionWord {
+                        node: self.timelines[timeline].0,
+                    }));
+                }
+            };
+            timeline_conditions.push(TimelineCondition {
+                timeline: u32::try_from(timeline).expect("timeline ordinal fits u32"),
+                word,
+                offset: offset + 4 * index,
+                encoded,
+            });
+        }
         let mut executable = Executable {
             nodes: Vec::with_capacity(planned.len()),
             external_writes: vec![false; self.ports.len()],
-            port_uses: vec![PortUse::default(); self.ports.len()],
+            port_uses,
             upload_written: false,
             exclusive: None,
             timelines: exact(self.timelines),
+            timeline_conditions: exact(timeline_conditions),
             marks: exact(self.marks),
             workspace_records: 0,
         };
@@ -1238,6 +1309,7 @@ pub struct NativeGraphMetadataDraft {
     /// (`NativeGraphDraft::carry_out`, `carry_in`).
     carries: Vec<Carry>,
     timelines: Vec<(usize, TimelineNode)>,
+    timeline_conditions: Vec<(usize, Condition)>,
     marks: Vec<usize>,
 }
 
@@ -1671,6 +1743,7 @@ struct TopologyHeapCounts {
     total_results: usize,
     exports: usize,
     timelines: usize,
+    timeline_conditions: usize,
     marks: usize,
 }
 
@@ -1697,6 +1770,7 @@ fn topology_heap_from_counts(
     heap.hold(c.total_results, size_of::<Placement>());
     heap.hold(c.ports, size_of::<bool>());
     heap.hold(c.timelines, size_of::<(usize, TimelineNode)>());
+    heap.hold(c.timeline_conditions, size_of::<TimelineCondition>());
     heap.hold(c.marks, size_of::<usize>());
     heap
 }
@@ -1704,6 +1778,7 @@ fn topology_heap_from_counts(
 /// The host heap of one shared [`SealedTopology`] allocation
 /// (`NativeGraphPlan::topology_heap`, held once per [`NativeGraphLayout`]
 /// across every plan sealed into it).
+#[allow(clippy::too_many_arguments)]
 pub fn topology_heap_of(
     port_count: usize,
     nodes: &[PlanHeapNode],
@@ -1711,6 +1786,7 @@ pub fn topology_heap_of(
     total_results: usize,
     exports: usize,
     timelines: usize,
+    timeline_conditions: usize,
     marks: usize,
 ) -> HostHeap {
     topology_heap_from_counts(
@@ -1721,6 +1797,7 @@ pub fn topology_heap_of(
             total_results,
             exports,
             timelines,
+            timeline_conditions,
             marks,
         },
         nodes.iter().map(|s| (s.buffers, s.arguments)),
@@ -1802,6 +1879,7 @@ impl NativeGraphMetadataDraft {
             stores: Vec::new(),
             carries: Vec::new(),
             timelines: Vec::new(),
+            timeline_conditions: Vec::new(),
             marks: Vec::new(),
         }
     }
@@ -1822,6 +1900,22 @@ impl NativeGraphMetadataDraft {
     /// (`NativeGraphDraft::timeline`).
     pub fn timeline<N: TimelineNodeKind>(&mut self, _node: N) -> NativeTimelinePort<N::Role> {
         add_timeline::<N>(self.identity, &mut self.timelines, self.nodes.len())
+    }
+
+    /// A conditional publication node after every node enqueued so far
+    /// (`NativeGraphDraft::publish_under`).
+    pub fn publish_under(
+        &mut self,
+        conditions: &[NodeCondition],
+    ) -> Result<NativeTimelinePort<Parks>, WorkflowError> {
+        add_publish_under(
+            self.identity,
+            &self.ports,
+            &mut self.timelines,
+            &mut self.timeline_conditions,
+            self.nodes.len(),
+            conditions,
+        )
     }
 
     /// The host heap of the plan this topology seals to
@@ -1869,6 +1963,7 @@ impl NativeGraphMetadataDraft {
             total_results,
             self.exports.len(),
             self.timelines.len(),
+            self.timeline_conditions.len(),
             self.marks.len(),
         )
     }
@@ -2117,6 +2212,7 @@ impl NativeGraphMetadataDraft {
             self.nodes
                 .iter()
                 .map(|node| (&*node.planned.args, node.planned.condition.map(|(port, _, _)| port))),
+            self.timeline_conditions.iter().map(|&(_, (port, _, _))| port),
             &self.exports,
             &self.stores,
             &self.carries,
@@ -2274,6 +2370,7 @@ impl ValidatedMetadataDraft {
             if draft.backend != validated.draft.backend
                 || !same_entries
                 || draft.timelines != validated.draft.timelines
+                || draft.timeline_conditions != validated.draft.timeline_conditions
                 || draft.marks != validated.draft.marks
                 || storage_signature(
                     &draft.ports,
@@ -2666,11 +2763,13 @@ fn validate_export_reference(
 }
 
 /// Every port is used: by a node's argument or condition (the port whose
-/// word its launches are encoded under), an export, a store or a carry. A
-/// carry's ports are its alone: no node, export or store names them.
+/// word its launches are encoded under), a timeline node's condition, an
+/// export, a store or a carry. A carry's ports are its alone: no node,
+/// export or store names them.
 fn validate_used_ports<'a, F>(
     port_count: usize,
     nodes: impl Iterator<Item = (&'a EncodedWorkflowArgs, Option<u32>)>,
+    timeline_condition_ports: impl Iterator<Item = u32>,
     exports: &[WorkflowResultRef],
     stores: &[Store],
     carries: &[Carry<F>],
@@ -2687,6 +2786,9 @@ fn validate_used_ports<'a, F>(
                 }
             }
         }
+    }
+    for port in timeline_condition_ports {
+        used[port as usize] = true;
     }
     for reference in exports {
         if reference.node == INPUT_NODE {
@@ -3374,6 +3476,26 @@ struct LaunchCondition {
     encoded: seismic_lang::checked::Encoded,
 }
 
+/// An explicit host-word condition on a sealed timeline node
+/// (`NativeGraphDraft::publish_under`), sorted by `timeline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimelineCondition {
+    timeline: u32,
+    word: HostWord,
+    offset: u64,
+    encoded: seismic_lang::checked::Encoded,
+}
+
+impl TimelineCondition {
+    fn launch(self) -> LaunchCondition {
+        LaunchCondition {
+            word: self.word,
+            offset: self.offset,
+            encoded: self.encoded,
+        }
+    }
+}
+
 /// The host-written storage a launch condition reads its word of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostWord {
@@ -3482,6 +3604,9 @@ struct Executable {
     /// Timeline nodes in order, each with the kernel node it precedes
     /// (`nodes.len()` after the last).
     timelines: Vec<(usize, TimelineNode)>,
+    /// Explicit host-word conditions attached to timeline nodes, sorted by
+    /// timeline ordinal.
+    timeline_conditions: Vec<TimelineCondition>,
     /// Span marks in order, each the kernel node it precedes.
     marks: Vec<usize>,
     /// Entries of the workspace record table: the records of every record
@@ -4685,6 +4810,7 @@ struct SealedTopology {
     upload_written: bool,
     exclusive: Option<u32>,
     timelines: Box<[(usize, TimelineNode)]>,
+    timeline_conditions: Box<[TimelineCondition]>,
     marks: Box<[usize]>,
     total_ranks: usize,
 }
@@ -4847,6 +4973,7 @@ impl SealedTopology {
             upload_written: executable.upload_written,
             exclusive: executable.exclusive,
             timelines: executable.timelines.into_boxed_slice(),
+            timeline_conditions: executable.timeline_conditions.into_boxed_slice(),
             marks: executable.marks.into_boxed_slice(),
             total_ranks,
         };
@@ -4875,6 +5002,15 @@ impl SealedTopology {
         self.timelines.iter().map(|&(position, _)| position)
     }
 
+    fn timeline_conditions(&self, ordinal: usize) -> &[TimelineCondition] {
+        let start = self
+            .timeline_conditions
+            .partition_point(|condition| (condition.timeline as usize) < ordinal);
+        let len = self.timeline_conditions[start..]
+            .partition_point(|condition| (condition.timeline as usize) == ordinal);
+        &self.timeline_conditions[start..start + len]
+    }
+
     fn host_heap(&self) -> HostHeap {
         topology_heap_from_counts(
             TopologyHeapCounts {
@@ -4884,6 +5020,7 @@ impl SealedTopology {
                 total_results: self.results.entries.len(),
                 exports: self.exports.len(),
                 timelines: self.timelines.len(),
+                timeline_conditions: self.timeline_conditions.len(),
                 marks: self.marks.len(),
             },
             self.nodes
@@ -7469,14 +7606,7 @@ impl ReadyNativeGraphRun<'_> {
         let mut exports = self.exports;
         exports.parks.clear();
         for park in self.parks {
-            // A park's call is the node after it; a publication's, the one
-            // before (`validate_park`: a publication follows a call).
-            let call = park.position - usize::from(park.publishes);
-            let encodes = run.plan.node_launches(call)
-                .iter()
-                .enumerate()
-                .any(|(ordinal, launch)| launch.is_some() && run.encodes(call, ordinal));
-            if !encodes {
+            if !run.encodes_park(park.node, park.position, park.publishes) {
                 continue;
             }
             let value = park.timeline.next_park();
@@ -7969,25 +8099,48 @@ impl QueuedRun {
         );
     }
 
+    /// Whether host-written launch condition `condition` holds as the host
+    /// reads its word now.
+    fn holds(&self, condition: &LaunchCondition) -> bool {
+        let (allocation, base) = match condition.word {
+            HostWord::Port(port) => {
+                let external = self.external(port);
+                (&*external.condition_allocation, external.offset)
+            }
+            HostWord::Upload => (&*self.upload.as_ref().expect("a run reading its upload region holds one").host, 0),
+        };
+        super::condition_holds(allocation, base + condition.offset, condition.encoded)
+    }
+
+    /// Whether a park or publication node encodes for this run: a publication
+    /// with explicit conditions (`NativeGraphDraft::publish_under`) encodes
+    /// when all of them hold; otherwise a park encodes with its following call
+    /// and an unconditional publication with its preceding call
+    /// (`validate_park`: a publication follows a call).
+    fn encodes_park(&self, node: usize, position: usize, publishes: bool) -> bool {
+        if publishes {
+            let conditions = self.plan.topology.timeline_conditions(node);
+            if !conditions.is_empty() {
+                return conditions.iter().all(|condition| self.holds(&condition.launch()));
+            }
+        }
+        let call = position - usize::from(publishes);
+        self.plan
+            .node_launches(call)
+            .iter()
+            .enumerate()
+            .any(|(ordinal, launch)| launch.is_some() && self.encodes(call, ordinal))
+    }
+
     /// The launches, (node, ordinal), whose launch conditions' words, as
     /// the host reads them now, leave them out.
     fn left_out(&self) -> Vec<(usize, usize)> {
-        let holds = |condition: &LaunchCondition| {
-            let (allocation, base) = match condition.word {
-                HostWord::Port(port) => {
-                    let external = self.external(port);
-                    (&*external.condition_allocation, external.offset)
-                }
-                HostWord::Upload => (&*self.upload.as_ref().expect("a run reading its upload region holds one").host, 0),
-            };
-            super::condition_holds(allocation, base + condition.offset, condition.encoded)
-        };
         (0..self.plan.topology.nodes.len())
             .flat_map(|node| {
                 self.plan
                     .node_launch_range(node)
                     .enumerate()
-                    .filter(|&(_, launch)| !self.plan.launch_conditions(launch).iter().all(holds))
+                    .filter(|&(_, launch)| !self.plan.launch_conditions(launch).iter().all(|c| self.holds(c)))
                     .map(move |(ordinal, _)| (node, ordinal))
             })
             .collect()
@@ -10779,5 +10932,318 @@ mod site_resolution_tests {
         let (lease_id, lease_dep) = resolved_direct.lease.expect("direct pooled view carries SlabHold lease");
         assert_eq!(lease_id, hold.identity());
         assert_eq!(lease_dep.strong_count(), 3, "hold + two externals keep SlabHold live");
+    }
+}
+
+#[cfg(test)]
+mod conditional_publish_tests {
+    use super::*;
+    use seismic_lang::checked::{Encoded, NativeImplementation, SourceFile, SourceSet, check_source_with};
+    use seismic_lang::registry::BackendName;
+
+    static NOOP_KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+        digest: "conditional-publish-test",
+        elements: &[],
+        launches: &[crate::native::CpuLaunchVariants {
+            kernel: "noop",
+            variants: &crate::native::cpu::UNRUN_VARIANTS,
+        }],
+    };
+
+    fn noop_kernel(device: &Arc<DeviceInner>) -> Arc<NativePreparedAny> {
+        let module = check_source_with(
+            SourceSet::new(vec![SourceFile {
+                path: "noop.seismic".into(),
+                text: "fn noop(policy: &tensor[16] i32, x: &mut tensor[4] f32):\n    return\n\nnative noop for cpu from \"noop.rs\":\n    launch noop:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]),
+            &mut |_entry: &str, _native: &NativeImplementation| {
+                Ok::<_, std::convert::Infallible>(Some(std::borrow::Cow::Borrowed("")))
+            },
+        )
+        .expect("noop source checks");
+        let entry = module.entry_named("noop").expect("noop entry");
+        Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                device,
+                &module,
+                entry,
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&NOOP_KERNELS),
+            )
+            .expect("noop prepares"),
+        })
+    }
+
+    /// A conditional `Publish` (`WhileClear(WHOLE) && WhileSet(RESOLVED)`)
+    /// exports a timeline value and emits a `TimelineAction::Signal` when
+    /// `WHOLE == 0 && RESOLVED == 1` even when the adjacent
+    /// `WhileClear(RESOLVED)` launch is skipped, exports nothing when
+    /// `WHOLE == 1`, stays mutually exclusive with the post-land
+    /// `WhileClear(WHOLE) && WhileClear(RESOLVED)` publish, preserves
+    /// unconditional `timeline(Publish)` semantics, and matches planned host
+    /// heap accounting (`plan_heap` and `topology_heap`) exactly.
+    #[test]
+    fn conditional_publish_exports_timeline_value_and_matches_planned_heap() {
+        const WHOLE: u64 = 0;
+        const RESOLVED: u64 = 10;
+
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let kernel = noop_kernel(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
+        let shape = SealedNodeShape::of(kernel.inner.schema(), kernel.inner.implementation());
+
+        let mut draft = NativeGraphDraft::new(&device);
+        let mut metadata = NativeGraphMetadataDraft::new(BackendName::Cpu);
+
+        let policy = draft.port(i32s, &[16]).unwrap();
+        let x = draft.port(f32s, &[4]).unwrap();
+        let m_policy = metadata.port(i32s, &[16], false, false).unwrap();
+        let m_x = metadata.port(f32s, &[4], false, false).unwrap();
+
+        let make_args = |p: NativePort, buf: NativePort| {
+            let mut args = EncodedWorkflowArgs::new();
+            args.push_result_tensor(p.reference);
+            args.push_result_tensor(buf.reference);
+            args
+        };
+        let param_shapes = || vec![Some((i32s, vec![16])), Some((f32s, vec![4]))];
+
+        // Node 0: unconditional (`routed_route_streamed` analog).
+        draft.enqueue(&kernel, make_args(policy, x)).unwrap();
+        metadata
+            .enqueue("noop", make_args(m_policy, m_x), param_shapes(), vec![], vec![], None, shape.clone(), None)
+            .unwrap();
+
+        // Early publish right after Node 0: `!WHOLE && RESOLVED`.
+        let early_conds = [
+            NodeCondition { port: policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: policy, index: RESOLVED, encoded: Encoded::WhileSet },
+        ];
+        let m_early_conds = [
+            NodeCondition { port: m_policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: m_policy, index: RESOLVED, encoded: Encoded::WhileSet },
+        ];
+        let publish_early = draft.publish_under(&early_conds).unwrap();
+        let _ = metadata.publish_under(&m_early_conds).unwrap();
+
+        // Node 1: `WhileClear(RESOLVED)` (`routed_land` analog).
+        draft
+            .enqueue_under(
+                &kernel,
+                make_args(policy, x),
+                NodeCondition { port: policy, index: RESOLVED, encoded: Encoded::WhileClear },
+            )
+            .unwrap();
+        metadata
+            .enqueue_under(
+                "noop",
+                make_args(m_policy, m_x),
+                param_shapes(),
+                vec![],
+                vec![],
+                None,
+                shape,
+                None,
+                NodeCondition { port: m_policy, index: RESOLVED, encoded: Encoded::WhileClear },
+            )
+            .unwrap();
+
+        // Post-land publish right after Node 1: `!WHOLE && !RESOLVED`.
+        let post_conds = [
+            NodeCondition { port: policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: policy, index: RESOLVED, encoded: Encoded::WhileClear },
+        ];
+        let m_post_conds = [
+            NodeCondition { port: m_policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: m_policy, index: RESOLVED, encoded: Encoded::WhileClear },
+        ];
+        let publish_after_land = draft.publish_under(&post_conds).unwrap();
+        let _ = metadata.publish_under(&m_post_conds).unwrap();
+
+        // Unconditional publish right after Node 1: preserves fallback to Node 1 encoding.
+        let publish_unconditional = draft.timeline(super::super::timeline::Publish);
+        let _ = metadata.timeline(super::super::timeline::Publish);
+
+        let plan = Arc::new(draft.seal().expect("graph with conditional publishes seals"));
+        assert_eq!(plan.host_heap(), metadata.plan_heap(), "plan host heap matches metadata");
+        assert_eq!(plan.topology_heap(), metadata.topology_heap(), "topology host heap matches metadata");
+        assert!(plan.port_uses[policy.reference.result as usize].condition);
+        assert!(!plan.port_uses[x.reference.result as usize].condition);
+
+        let charges = crate::memory::Charges::tally(&device);
+        let policy_tensor = Arc::new(
+            TensorInner::zeros(&charges, i32s, &[16]).expect("policy tensor"),
+        );
+        let x_tensor = Arc::new(
+            TensorInner::zeros(&charges, f32s, &[4]).expect("x tensor"),
+        );
+        let timeline = TimelineHost::<Parks>::new(&device).expect("park timeline");
+        let mut slot = plan.new_slot(&charges).expect("graph slot");
+
+        // Check all 4 (WHOLE, RESOLVED) states through `ReadyNativeGraphRun::queue`
+        // with boundary-parked `PendingPark` entries (as Vulkan produces).
+        for (whole, resolved, expect_land, expect_early, expect_after_land, expect_uncond) in [
+            (0i32, 1i32, false, true, false, false),
+            (0i32, 0i32, true, false, true, true),
+            (1i32, 1i32, false, false, false, false),
+            (1i32, 0i32, true, false, false, true),
+        ] {
+            let mut words = [0i32; 16];
+            words[WHOLE as usize] = whole;
+            words[RESOLVED as usize] = resolved;
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            policy_tensor
+                .allocation()
+                .storage()
+                .write(0, &bytes)
+                .expect("write policy words");
+
+            let mut bindings = plan.bindings();
+            bindings.set(&charges, policy, policy_tensor.clone()).unwrap();
+            bindings.set(&charges, x, x_tensor.clone()).unwrap();
+            bindings.set_park(publish_early, &timeline).unwrap();
+            bindings.set_park(publish_after_land, &timeline).unwrap();
+            bindings.set_park(publish_unconditional, &timeline).unwrap();
+            let outputs = plan.new_outputs(&charges).unwrap();
+            let mut ready = slot.attach(bindings, outputs).unwrap();
+
+            // Simulate boundary-parked backend (`!timeline.parks_in_kernels()`).
+            ready.parks = vec![
+                PendingPark {
+                    node: publish_early.ordinal as usize,
+                    position: 1,
+                    timeline: timeline.inner().clone(),
+                    publishes: true,
+                },
+                PendingPark {
+                    node: publish_after_land.ordinal as usize,
+                    position: 2,
+                    timeline: timeline.inner().clone(),
+                    publishes: true,
+                },
+                PendingPark {
+                    node: publish_unconditional.ordinal as usize,
+                    position: 2,
+                    timeline: timeline.inner().clone(),
+                    publishes: true,
+                },
+            ];
+            let mut sequence = NativeGraphSequence::new(&device, NativeQueue::Compute);
+            let outputs = ready.queue(&mut sequence).unwrap();
+            let run = &sequence.runs[0];
+            assert_eq!(
+                run.encodes(1, 0),
+                expect_land,
+                "state (WHOLE={whole}, RESOLVED={resolved}): Node 1 encoding mismatch"
+            );
+            assert_eq!(
+                outputs.park(publish_early).is_some(),
+                expect_early,
+                "state (WHOLE={whole}, RESOLVED={resolved}): publish_early mismatch"
+            );
+            assert_eq!(
+                outputs.park(publish_after_land).is_some(),
+                expect_after_land,
+                "state (WHOLE={whole}, RESOLVED={resolved}): publish_after_land mismatch"
+            );
+            assert_eq!(
+                outputs.park(publish_unconditional).is_some(),
+                expect_uncond,
+                "state (WHOLE={whole}, RESOLVED={resolved}): publish_unconditional mismatch"
+            );
+            if let Some(v) = outputs.park(publish_early) {
+                assert!(
+                    run.timelines
+                        .iter()
+                        .any(|(pos, op)| *pos == 1 && op.action == TimelineAction::Signal && op.value == v),
+                    "publish_early must emit Signal({v}) at boundary 1 right after Node 0"
+                );
+            }
+            if let Some(v) = outputs.park(publish_after_land) {
+                assert!(
+                    run.timelines
+                        .iter()
+                        .any(|(pos, op)| *pos == 2 && op.action == TimelineAction::Signal && op.value == v),
+                    "publish_after_land must emit Signal({v}) at boundary 2 right after Node 1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_publish_validates_preceding_node_condition_port_and_group_topology() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let kernel = noop_kernel(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
+        let shape = SealedNodeShape::of(kernel.inner.schema(), kernel.inner.implementation());
+
+        // 1) publish_under before any node is rejected with PublishUnpreceded.
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy = draft.port(i32s, &[16]).unwrap();
+        let x = draft.port(f32s, &[4]).unwrap();
+        let _ = draft
+            .publish_under(&[NodeCondition { port: policy, index: 0, encoded: Encoded::WhileClear }])
+            .unwrap();
+        let mut args = EncodedWorkflowArgs::new();
+        args.push_result_tensor(policy.reference);
+        args.push_result_tensor(x.reference);
+        assert!(matches!(
+            draft.enqueue(&kernel, args),
+            Err(WorkflowError::PublishUnpreceded)
+        ));
+
+        // 2) publish_under on a non-i32 or out-of-bounds port is rejected immediately.
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy = draft.port(i32s, &[2]).unwrap();
+        let x = draft.port(f32s, &[4]).unwrap();
+        assert!(matches!(
+            draft.publish_under(&[NodeCondition { port: x, index: 0, encoded: Encoded::WhileClear }]),
+            Err(WorkflowError::ConditionWord { .. })
+        ));
+        assert!(matches!(
+            draft.publish_under(&[NodeCondition { port: policy, index: 2, encoded: Encoded::WhileClear }]),
+            Err(WorkflowError::ConditionWord { .. })
+        ));
+
+        // 3) certify_group rejects drafts whose timeline conditions diverge.
+        let build_meta = |encoded: Encoded| {
+            let mut m = NativeGraphMetadataDraft::new(BackendName::Cpu);
+            let p = m.port(i32s, &[16], false, false).unwrap();
+            let b = m.port(f32s, &[4], false, false).unwrap();
+            let mut a = EncodedWorkflowArgs::new();
+            a.push_result_tensor(p.reference);
+            a.push_result_tensor(b.reference);
+            m.enqueue(
+                "noop",
+                a,
+                vec![Some((i32s, vec![16])), Some((f32s, vec![4]))],
+                vec![],
+                vec![],
+                None,
+                shape.clone(),
+                None,
+            )
+            .unwrap();
+            let _ = m
+                .publish_under(&[NodeCondition { port: p, index: 0, encoded }])
+                .unwrap();
+            m
+        };
+        assert!(matches!(
+            ValidatedMetadataDraft::certify_group([
+                build_meta(Encoded::WhileClear),
+                build_meta(Encoded::WhileSet),
+            ]),
+            Err(WorkflowError::NativeGraphLayoutMismatch(LayoutMismatch::Topology))
+        ));
     }
 }

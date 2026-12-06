@@ -68,6 +68,68 @@ fn i32_le_bytes(vals: &[i32]) -> Cow<'_, [u8]> {
     }
 }
 
+/// Internal typed error wrapper for `BlockAttnRes` execution so Seismic
+/// capacity refusals (`AllocationCapacity`, `DeviceRefused`, `AllocationFailed`)
+/// and `DeviceLost` survive all the way to `SubmitError` without string erasure.
+struct BarError(crate::SubmitError);
+
+impl From<crate::SubmitError> for BarError {
+    fn from(error: crate::SubmitError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<seismic::TensorError> for BarError {
+    fn from(error: seismic::TensorError) -> Self {
+        Self(crate::SubmitError::from_tensor(error))
+    }
+}
+
+impl From<seismic::WorkflowError> for BarError {
+    fn from(error: seismic::WorkflowError) -> Self {
+        Self(crate::SubmitError::from_workflow(error))
+    }
+}
+
+impl From<seismic::CallError> for BarError {
+    fn from(error: seismic::CallError) -> Self {
+        Self(crate::SubmitError::from_call(error))
+    }
+}
+
+impl From<crate::resources::AllocationError> for BarError {
+    fn from(error: crate::resources::AllocationError) -> Self {
+        match error {
+            crate::resources::AllocationError::Tensor(e) => Self(crate::SubmitError::from_tensor(e)),
+            crate::resources::AllocationError::Workflow(e) => Self(crate::SubmitError::from_workflow(e)),
+            crate::resources::AllocationError::Thread(e) => {
+                Self(crate::SubmitError::Device(crate::DeviceError::Execution(e)))
+            }
+            crate::resources::AllocationError::Plan(e) => Self(crate::SubmitError::Invariant(e)),
+        }
+    }
+}
+
+impl From<String> for BarError {
+    fn from(detail: String) -> Self {
+        Self(crate::SubmitError::Device(crate::DeviceError::Execution(detail)))
+    }
+}
+
+impl From<&str> for BarError {
+    fn from(detail: &str) -> Self {
+        Self(crate::SubmitError::Device(crate::DeviceError::Execution(
+            detail.to_owned(),
+        )))
+    }
+}
+
+/// Maximum number of live-KV decode `BoundBarFamily` entries kept resident in
+/// `BoundBlockAttnRes::families` (covering alternating single-token decode,
+/// speculative verify width, and tapped/untapped variants while keeping
+/// pinned CUDA graphs strictly O(1)).
+const MAX_CACHED_DECODE_FAMILIES: usize = 4;
+
 /// Per-key build state for `BoundBlockAttnRes::families` so `build_bound_family`
 /// executes outside the global families map mutex while concurrent callers for
 /// the same `BarLayoutKey` wait on its condvar.
@@ -90,11 +152,40 @@ impl FamilyBuildSlot {
         }
     }
 
+    pub(super) fn is_building(&self) -> bool {
+        matches!(
+            &*self.state.lock().expect("bar family slot lock"),
+            FamilyBuildState::Building
+        )
+    }
+
     pub(super) fn ready(&self) -> Option<Arc<BoundBarFamily>> {
         match &*self.state.lock().expect("bar family slot lock") {
             FamilyBuildState::Ready(fam) => Some(fam.clone()),
             _ => None,
         }
+    }
+}
+
+pub(super) struct CachedBarFamily {
+    pub(super) slot: Arc<FamilyBuildSlot>,
+    pub(super) last_used: u64,
+}
+
+#[derive(Default)]
+pub(super) struct BarFamilyCache {
+    pub(super) entries: HashMap<BarLayoutKey, CachedBarFamily>,
+    pub(super) clock: u64,
+}
+
+impl BarFamilyCache {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
     }
 }
 
@@ -170,93 +261,724 @@ pub(crate) fn bar_step_ctrl_upload_bytes(
     seismic::upload_region_bytes(&layouts).map_err(|e| e.to_string())
 }
 
-/// Individual device-memory allocations (bytes) required by `BoundBlockAttnRes`
-/// for its runtime scratch (`shared_slots` + 2-slot `decode_ring`), allocated
-/// from `BoundBlockAttnRes::charges` (`binding_constant_bytes`) alongside
-/// `prefill_bufs`.
+/// Single authoritative size (bytes) of the shared [`NativeExecutionArena`]
+/// eagerly pre-allocated at `BoundBlockAttnRes::bind` and shared across every
+/// prefill, tail, and decode `BoundBarFamily` slot via
+/// [`NativeGraphFamily::new_slot_in`].
 ///
-/// Shares the exact per-tensor extents of [`BarStepBuffers::extents`] and
-/// [`bar_step_ctrl_upload_bytes`] (used by [`BarStepScratch::allocate`]).
+/// Computes the worst-case simultaneous live intermediate peak across all
+/// blocks in `decoder` (accounting for cross-pass fusion eligibility on
+/// `backend`, attention head/KV/relative-bias dimensions, and `BUFFER_ALIGNMENT`
+/// interval-packing headroom) so certification (`certify.rs`), preparation
+/// (`prepared.rs`), and binding (`BoundBlockAttnRes::bind`) agree identically.
+pub(crate) fn bar_workspace_arena_bytes(
+    backend: seismic::BackendName,
+    decoder: &Decoder,
+    max_rows: u64,
+    weight_elem: &dyn Fn(WeightRole) -> Option<(Element, bool)>,
+) -> Result<u64, String> {
+    const OVERFLOW: &str = "BlockAttnRes workspace arena bytes overflow";
+    if max_rows == 0 {
+        return Ok(0);
+    }
+    let align = |bytes: u64| -> Result<u64, String> {
+        bytes
+            .checked_next_multiple_of(seismic::BLOCK_ALIGNMENT)
+            .ok_or_else(|| OVERFLOW.to_owned())
+    };
+    let mul2 = |a: u64, b: u64| -> Result<u64, String> {
+        a.checked_mul(b).ok_or_else(|| OVERFLOW.to_owned())
+    };
+    let mul3 = |a: u64, b: u64, c: u64| -> Result<u64, String> { mul2(mul2(a, b)?, c) };
+    let add = |a: u64, b: u64| -> Result<u64, String> {
+        a.checked_add(b).ok_or_else(|| OVERFLOW.to_owned())
+    };
+
+    let m = max_rows;
+    let h = decoder.hidden;
+    let activation = super::activation(decoder);
+    let act_b: u64 = 2; // BF16 / F16
+    let row_f32 = align(mul3(m, h, 4)?)?;
+    let row_act = align(mul3(m, h, act_b)?)?;
+
+    // Exit mix + norm baseline (also validates overflow even on empty decoders).
+    let mut peak = add(mul2(row_f32, 2)?, row_act)?;
+
+    let fuse_controller_gates = backend == seismic::BackendName::Cuda;
+    let has_rcp_kernel = fuse_controller_gates && activation == Element::bf16();
+
+    for (b_idx, block) in decoder.blocks.iter().enumerate() {
+        let Some(attn_sub) = block.sublayers.first() else {
+            continue;
+        };
+        let attn_scope = WeightScope::TargetSublayer(SublayerIndex {
+            block: b_idx as u32,
+            sublayer: 0,
+        });
+        let ffn_cp_rank = block.sublayers.get(1).and_then(|ffn_sub| {
+            let InputNorm::BlockAttention(f) = &ffn_sub.input else {
+                return None;
+            };
+            match &f.cross_pass {
+                CrossPassInput::Single(c) => Some(c.controller.rank),
+                _ => None,
+            }
+        });
+        let ffn_has_cp = ffn_cp_rank.is_some();
+
+        let (phase_a, surviving_msg, normed_bytes) =
+            if let InputNorm::BlockAttention(attn_in) = &attn_sub.input {
+                let x_mix_streams: u64 = match &attn_in.queries {
+                    BlockAttentionQueries::SplitQkv { .. } => 3,
+                    BlockAttentionQueries::Single(_) => 1,
+                    BlockAttentionQueries::Partial => 0,
+                };
+                let x_mix_bytes = if x_mix_streams > 0 {
+                    align(mul3(x_mix_streams, m, mul2(h, 4)?)?)?
+                } else {
+                    0
+                };
+                let (cp_streams, ctrl_streams, ctrl_rank, cp_stream_list): (
+                    u64,
+                    u64,
+                    u64,
+                    &[BlockAttentionStream],
+                ) = match &attn_in.cross_pass {
+                    CrossPassInput::None => (0, 0, 0, &[]),
+                    CrossPassInput::Single(c) => (
+                        1 + u64::from(ffn_has_cp),
+                        1,
+                        c.controller.rank,
+                        &[BlockAttentionStream::Shared],
+                    ),
+                    CrossPassInput::SplitQkv { query, .. } => (
+                        3 + u64::from(ffn_has_cp),
+                        3,
+                        query.controller.rank,
+                        &[
+                            BlockAttentionStream::Query,
+                            BlockAttentionStream::Key,
+                            BlockAttentionStream::Value,
+                        ],
+                    ),
+                };
+                let msg_all_bytes = if cp_streams > 0 {
+                    align(mul3(cp_streams, m, mul2(h, 4)?)?)?
+                } else {
+                    0
+                };
+                let down_fused = ctrl_streams > 0
+                    && has_rcp_kernel
+                    && m > 16
+                    && h.is_multiple_of(64)
+                    && cp_stream_list.iter().all(|&s| {
+                        weight_elem(WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::MessageController {
+                                stream: s,
+                                part: MessageControllerPart::Down,
+                            },
+                        }) == Some((activation, true))
+                    });
+                let cat_bytes = if ctrl_streams > 0 && !down_fused {
+                    align(mul3(ctrl_streams, m, mul2(mul2(2, h)?, act_b)?)?)?
+                } else {
+                    0
+                };
+                let low_bytes = if ctrl_streams > 0 {
+                    align(mul3(ctrl_streams, m, mul2(ctrl_rank, act_b)?)?)?
+                } else {
+                    0
+                };
+                let gf_fused = ctrl_streams > 0
+                    && fuse_controller_gates
+                    && m > magnitude_kernels::constants::VERIFY_ROWS
+                    && h <= 2560
+                    && ctrl_rank >= 16
+                    && ctrl_rank.is_multiple_of(16)
+                    && cp_stream_list.iter().all(|&s| {
+                        weight_elem(WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::MessageController {
+                                stream: s,
+                                part: MessageControllerPart::Gain,
+                            },
+                        }) == Some((activation, true))
+                            && weight_elem(WeightRole {
+                                scope: attn_scope,
+                                kind: WeightKind::MessageController {
+                                    stream: s,
+                                    part: MessageControllerPart::Forget,
+                                },
+                            }) == Some((activation, true))
+                    });
+                let gf_bytes = if ctrl_streams > 0 && !gf_fused {
+                    align(mul3(ctrl_streams, m, mul2(mul2(2, h)?, 4)?)?)?
+                } else {
+                    0
+                };
+                let split_streams = matches!(attn_in.queries, BlockAttentionQueries::SplitQkv { .. })
+                    || matches!(attn_in.cross_pass, CrossPassInput::SplitQkv { .. })
+                    || matches!(attn_in.norm, BlockAttentionNorm::SplitQkv { .. });
+                let normed_streams: u64 = if split_streams { 3 } else { 1 };
+                let normed_bytes = align(mul3(normed_streams, m, mul2(h, act_b)?)?)?;
+
+                let mut pa = add(x_mix_bytes, msg_all_bytes)?;
+                pa = add(pa, cat_bytes)?;
+                pa = add(pa, low_bytes)?;
+                pa = add(pa, gf_bytes)?;
+                pa = add(pa, normed_bytes)?;
+                let surviving = if ffn_has_cp && cp_streams > 0 {
+                    msg_all_bytes
+                } else {
+                    0
+                };
+                (pa, surviving, normed_bytes)
+            } else {
+                (row_act, 0, row_act)
+            };
+
+        let mut phase_b = add(surviving_msg, normed_bytes)?;
+        if let Operator::Attention(attn) = &attn_sub.op {
+            let q_dim = mul2(attn.heads, attn.width)?;
+            let kv_dim = mul2(attn.kv_heads, attn.width)?;
+            let gate_dim = if matches!(attn.gate, AttentionGate::Separate { .. }) {
+                q_dim
+            } else {
+                0
+            };
+            let rel_dim = match &attn.relative_bias {
+                Some(rb) => mul2(attn.heads, rb.d_rel)?,
+                None => 0,
+            };
+            let qgr_dim = add(add(q_dim, gate_dim)?, rel_dim)?;
+            let qgr_bytes = align(mul3(m, qgr_dim, act_b)?)?;
+
+            let kv_conv_k: u64 = attn
+                .history
+                .iter()
+                .filter_map(|hs| match &hs.rows {
+                    HistoryRows::Own(RowProducer::Projected(p)) => p
+                        .key_conv
+                        .as_ref()
+                        .or(p.value_conv.as_ref())
+                        .map(|c| c.kernel_size),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let kv_one = align(mul3(m, kv_dim, act_b)?)?;
+            let kv_bytes = if kv_conv_k > 0 {
+                let dyn_taps = align(mul3(m, mul2(attn.kv_heads, kv_conv_k)?, act_b)?)?;
+                add(mul2(4, kv_one)?, mul2(2, dyn_taps)?)?
+            } else {
+                mul2(2, kv_one)?
+            };
+            let q_ready = align(mul3(m, q_dim, act_b)?)?;
+            let r_ready = if rel_dim > 0 {
+                align(mul3(m, rel_dim, act_b)?)?
+            } else {
+                0
+            };
+            let head_prep_out = add(add(q_ready, mul2(2, kv_one)?)?, r_ready)?;
+            let rel_bias_bytes = if let Some(rb) = &attn.relative_bias {
+                let on_the_fly = weight_elem(WeightRole {
+                    scope: attn_scope,
+                    kind: WeightKind::RelativeBiasProjection,
+                })
+                .is_some_and(|(e, _)| e == activation);
+                if on_the_fly {
+                    0
+                } else {
+                    align(mul3(m, mul2(attn.heads, rb.extent)?, 4)?)?
+                }
+            } else {
+                0
+            };
+            let sinks_bytes = align(mul3(m, attn.heads, 4)?)?;
+            let attended_bytes = q_ready;
+            phase_b = add(phase_b, qgr_bytes)?;
+            phase_b = add(phase_b, kv_bytes)?;
+            phase_b = add(phase_b, head_prep_out)?;
+            phase_b = add(phase_b, rel_bias_bytes)?;
+            phase_b = add(phase_b, sinks_bytes)?;
+            phase_b = add(phase_b, attended_bytes)?;
+            phase_b = add(phase_b, row_f32)?;
+        }
+        let ffn_mix_bytes = if let Some(ffn_rank) = ffn_cp_rank {
+            let ffn_cat = align(mul3(m, mul2(2, h)?, act_b)?)?;
+            let ffn_low = align(mul3(m, ffn_rank, act_b)?)?;
+            let ffn_gf = align(mul3(m, mul2(2, h)?, 4)?)?;
+            add(add(add(row_f32, ffn_cat)?, ffn_low)?, ffn_gf)?
+        } else {
+            row_f32
+        };
+        phase_b = add(phase_b, ffn_mix_bytes)?;
+        peak = peak.max(phase_a).max(phase_b);
+    }
+
+    // Add 25% interval-packing fragmentation headroom + 16 KiB small-tensor
+    // alignment slack so `NativeGraphFamily::new_slot_in` never overflows and
+    // falls back to standalone allocation.
+    let with_packing = add(peak, peak / 4)?;
+    let with_slack = add(with_packing, 64 * seismic::BLOCK_ALIGNMENT)?;
+    align(with_slack)
+}
+
+/// [`bar_workspace_arena_bytes`] resolving weight metadata from a
+/// [`crate::ModelLoadPlan`] (used by `certify.rs` and `prepared.rs`).
+pub(crate) fn bar_workspace_arena_bytes_for_load(
+    backend: seismic::BackendName,
+    load: &crate::ModelLoadPlan,
+    decoder: &Decoder,
+    max_rows: u64,
+) -> Result<u64, String> {
+    bar_workspace_arena_bytes(backend, decoder, max_rows, &|role| {
+        load.weight_by_role(role)
+            .or_else(|| load.expert_bank().and_then(|b| b.resident_plan(role)))
+            .map(|w| (w.resident, w.scale_extent() == 0 && w.bound == 0))
+    })
+}
+
+/// Specification of one concatenated static weight tensor eagerly materialized
+/// in `BoundBlockAttnRes::bind` and budgeted in `binding_constant_allocations`.
+#[derive(Clone, Debug)]
+pub(crate) struct BarFusedWeightSpec {
+    /// Canonical role list concatenated in order to build the fused tensor.
+    pub parts: Vec<WeightRole>,
+    /// All role-list aliases resolving to the same physical weight storage
+    /// identities (e.g. shared weights across looped passes) so every lookup in
+    /// `BoundBlockAttnRes::fused_proj_cache` hits with zero lazy allocation.
+    pub aliases: Vec<Vec<WeightRole>>,
+    pub element: Element,
+    pub shape: Vec<u64>,
+}
+
+/// Single authoritative list of all static fused weight tensors built for
+/// `BlockAttnRes` (`SplitQkv` controller `W_down` / `[gain; forget]` / norms,
+/// `SplitQkv` attention queries and norms, and cross-pass query tables),
+/// deduplicated by physical [`crate::WeightStorageIdentity`] so certification,
+/// preparation, and `BoundBlockAttnRes::bind` agree identically.
+pub(crate) fn bar_fused_weight_specs(
+    load: &crate::ModelLoadPlan,
+    decoder: &Decoder,
+    schedule: &BarSchedule,
+) -> Vec<BarFusedWeightSpec> {
+    bar_fused_weight_specs_with(decoder, schedule, |role| {
+        load.weight_by_role(role)
+            .or_else(|| load.expert_bank().and_then(|b| b.resident_plan(role)))
+            .map(|wp| {
+                (
+                    wp.storage_identity(),
+                    wp.resident,
+                    wp.shape.clone(),
+                    wp.scale_extent() == 0 && wp.bound == 0,
+                )
+            })
+    })
+}
+
+/// Test-only helper resolving [`bar_fused_weight_specs_with`] from resident
+/// weight [`Tensor`]s (used by `PreparedBlockAttnRes::prepare_from_weights`).
+#[cfg(test)]
+pub(super) fn bar_fused_weight_specs_from_tensors(
+    weights: &HashMap<WeightRole, Tensor>,
+    decoder: &Decoder,
+    schedule: &BarSchedule,
+) -> Vec<BarFusedWeightSpec> {
+    bar_fused_weight_specs_with(decoder, schedule, |role| {
+        weights.get(&role).map(|t| {
+            (
+                FusedWeightKey::of(role, t),
+                t.element(),
+                t.extents().to_vec(),
+                true,
+            )
+        })
+    })
+}
+
+fn bar_fused_weight_specs_with<K: Eq + std::hash::Hash + Clone>(
+    decoder: &Decoder,
+    schedule: &BarSchedule,
+    resolve: impl Fn(WeightRole) -> Option<(K, Element, Vec<u64>, bool)>,
+) -> Vec<BarFusedWeightSpec> {
+    let h = decoder.hidden;
+    let mix_norm_elem = resolve(WeightRole {
+        scope: WeightScope::Target,
+        kind: WeightKind::OutputNorm,
+    })
+    .map_or(Element::f32(), |(_, elem, _, _)| elem);
+
+    let mut specs: Vec<BarFusedWeightSpec> = Vec::new();
+    let mut index_by_storage: HashMap<(Vec<K>, Element, Vec<u64>), usize> = HashMap::new();
+
+    let mut push_spec = |parts: Vec<WeightRole>, element: Element, shape: Vec<u64>| {
+        let mut storage_key = Vec::with_capacity(parts.len());
+        for &role in &parts {
+            let Some((id, _, _, _)) = resolve(role) else {
+                return;
+            };
+            storage_key.push(id);
+        }
+        let dedup_key = (storage_key, element, shape.clone());
+        if let Some(&idx) = index_by_storage.get(&dedup_key) {
+            if !specs[idx].aliases.contains(&parts) {
+                specs[idx].aliases.push(parts);
+            }
+        } else {
+            let idx = specs.len();
+            index_by_storage.insert(dedup_key, idx);
+            specs.push(BarFusedWeightSpec {
+                aliases: vec![parts.clone()],
+                parts,
+                element,
+                shape,
+            });
+        }
+    };
+
+    let streams = [
+        BlockAttentionStream::Query,
+        BlockAttentionStream::Key,
+        BlockAttentionStream::Value,
+    ];
+
+    for (b_idx, block) in decoder.blocks.iter().enumerate() {
+        let sched = schedule.blocks[b_idx];
+        if matches!(sched.transition, Some(BlockTransition::ResetToPreludeAndBank)) {
+            let queries_list = &schedule.pass_cp_queries[b_idx];
+            if !queries_list.is_empty() {
+                let parts: Vec<WeightRole> = queries_list
+                    .iter()
+                    .map(|&(scope, stream)| WeightRole {
+                        scope,
+                        kind: WeightKind::CrossPassQuery(stream),
+                    })
+                    .collect();
+                let q_count = parts.len() as u64;
+                push_spec(parts, Element::f32(), vec![q_count, h]);
+            }
+        }
+
+        let Some(attn_sub) = block.sublayers.first() else {
+            continue;
+        };
+        let attn_scope = WeightScope::TargetSublayer(SublayerIndex {
+            block: b_idx as u32,
+            sublayer: 0,
+        });
+        let ffn_scope = WeightScope::TargetSublayer(SublayerIndex {
+            block: b_idx as u32,
+            sublayer: 1,
+        });
+        let ffn_cp_role = if schedule.max_bank > 0
+            && block.sublayers.get(1).is_some_and(|ffn_sub| {
+                matches!(
+                    &ffn_sub.input,
+                    InputNorm::BlockAttention(f) if matches!(f.cross_pass, CrossPassInput::Single(_))
+                )
+            }) {
+            Some(WeightRole {
+                scope: ffn_scope,
+                kind: WeightKind::CrossPassQuery(BlockAttentionStream::Shared),
+            })
+        } else {
+            None
+        };
+
+        let InputNorm::BlockAttention(attn_in) = &attn_sub.input else {
+            continue;
+        };
+
+        if matches!(attn_in.queries, BlockAttentionQueries::SplitQkv { .. }) {
+            let parts: Vec<WeightRole> = streams
+                .iter()
+                .map(|&s| WeightRole {
+                    scope: attn_scope,
+                    kind: WeightKind::BlockAttentionQuery(s),
+                })
+                .collect();
+            push_spec(parts, Element::f32(), vec![3, h]);
+        }
+
+        if h <= 4096
+            && matches!(attn_in.cross_pass, CrossPassInput::None)
+            && matches!(attn_in.queries, BlockAttentionQueries::SplitQkv { .. })
+        {
+            if let BlockAttentionNorm::SplitQkv { query, key, value } = &attn_in.norm {
+                if query.epsilon == key.epsilon && key.epsilon == value.epsilon {
+                    let norm_roles: Vec<WeightRole> = streams
+                        .iter()
+                        .map(|&s| WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionInputNorm(s),
+                        })
+                        .collect();
+                    let all_match = norm_roles.iter().all(|&r| {
+                        resolve(r).is_some_and(|(_, elem, _, _)| elem == mix_norm_elem)
+                    });
+                    if all_match {
+                        push_spec(norm_roles, mix_norm_elem, vec![3, h]);
+                    }
+                }
+            }
+        }
+
+        match &attn_in.cross_pass {
+            CrossPassInput::None => {}
+            CrossPassInput::Single(_) => {
+                if schedule.max_bank > 0 {
+                    let mut parts = vec![WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::CrossPassQuery(BlockAttentionStream::Shared),
+                    }];
+                    if let Some(ffn_role) = ffn_cp_role {
+                        parts.push(ffn_role);
+                    }
+                    let q_cnt = parts.len() as u64;
+                    push_spec(parts, Element::f32(), vec![q_cnt, h]);
+                }
+            }
+            CrossPassInput::SplitQkv { .. } => {
+                if schedule.max_bank > 0 {
+                    let mut parts: Vec<WeightRole> = streams
+                        .iter()
+                        .map(|&s| WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::CrossPassQuery(s),
+                        })
+                        .collect();
+                    if let Some(ffn_role) = ffn_cp_role {
+                        parts.push(ffn_role);
+                    }
+                    let q_cnt = parts.len() as u64;
+                    push_spec(parts, Element::f32(), vec![q_cnt, h]);
+                }
+
+                let role = |stream, part| WeightRole {
+                    scope: attn_scope,
+                    kind: WeightKind::MessageController { stream, part },
+                };
+                let down_roles = streams.map(|s| role(s, MessageControllerPart::Down));
+                let gain_roles = streams.map(|s| role(s, MessageControllerPart::Gain));
+                let forget_roles = streams.map(|s| role(s, MessageControllerPart::Forget));
+                let meta_of = |r: WeightRole| -> Option<crate::operators::block_attn_res::ResolvedWeightMeta> {
+                    let (_, elem, shape, unscaled) = resolve(r)?;
+                    Some(crate::operators::block_attn_res::ResolvedWeightMeta::from_parts(
+                        elem, &shape, unscaled,
+                    ))
+                };
+                let (Some(d0), Some(d1), Some(d2)) = (
+                    meta_of(down_roles[0]),
+                    meta_of(down_roles[1]),
+                    meta_of(down_roles[2]),
+                ) else {
+                    continue;
+                };
+                let (Some(g0), Some(f0), Some(g1), Some(f1), Some(g2), Some(f2)) = (
+                    meta_of(gain_roles[0]),
+                    meta_of(forget_roles[0]),
+                    meta_of(gain_roles[1]),
+                    meta_of(forget_roles[1]),
+                    meta_of(gain_roles[2]),
+                    meta_of(forget_roles[2]),
+                ) else {
+                    continue;
+                };
+                let down_metas = [d0, d1, d2];
+                let gf_metas = [g0, f0, g1, f1, g2, f2];
+                let norm_info = match &attn_in.norm {
+                        BlockAttentionNorm::Shared(n) => {
+                            let Some((_, elem, _, _)) = resolve(WeightRole {
+                                scope: attn_scope,
+                                kind: WeightKind::InputNorm,
+                            }) else {
+                                continue;
+                            };
+                            Some((elem, vec![(elem, n.epsilon as f32)], None))
+                        }
+                        BlockAttentionNorm::SplitQkv { query, key, value } => {
+                            let n_roles: Vec<WeightRole> = streams
+                                .iter()
+                                .map(|&s| WeightRole {
+                                    scope: attn_scope,
+                                    kind: WeightKind::BlockAttentionInputNorm(s),
+                                })
+                                .collect();
+                            let (Some((_, nq, _, _)), Some((_, nk, _, _)), Some((_, nv, _, _))) = (
+                                resolve(n_roles[0]),
+                                resolve(n_roles[1]),
+                                resolve(n_roles[2]),
+                            ) else {
+                                continue;
+                            };
+                            Some((
+                                nq,
+                                vec![
+                                    (nq, query.epsilon as f32),
+                                    (nk, key.epsilon as f32),
+                                    (nv, value.epsilon as f32),
+                                ],
+                                Some(n_roles),
+                            ))
+                        }
+                    };
+                let Some((norm_elem, norm_metas, split_norm_roles)) = norm_info else {
+                    continue;
+                };
+                if crate::operators::block_attn_res::split_qkv_controller_batchable(
+                    &down_metas,
+                    &gf_metas,
+                    &norm_metas,
+                ) {
+                    push_spec(
+                        down_roles.to_vec(),
+                        d0.element,
+                        vec![3 * d0.rows, d0.cols],
+                    );
+                    push_spec(
+                        vec![
+                            gain_roles[0],
+                            forget_roles[0],
+                            gain_roles[1],
+                            forget_roles[1],
+                            gain_roles[2],
+                            forget_roles[2],
+                        ],
+                        g0.element,
+                        vec![3 * (g0.rows * 2), g0.cols],
+                    );
+                    if let Some(n_roles) = split_norm_roles {
+                        push_spec(n_roles, norm_elem, vec![3, h]);
+                    }
+                }
+            }
+        }
+    }
+
+    specs
+}
+
+/// Individual device-memory allocation extents (bytes) for all eagerly fused
+/// `BlockAttnRes` static weights in `specs`.
+pub(crate) fn bar_fused_weight_allocations(
+    specs: &[BarFusedWeightSpec],
+) -> Result<Vec<u64>, String> {
+    let mut allocs = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let bytes = super::extents_bytes(std::iter::once(&(spec.element, spec.shape.clone())))?;
+        if bytes > 0 {
+            allocs.push(bytes);
+        }
+    }
+    Ok(allocs)
+}
+
+/// Individual device-memory allocations (bytes) lazily allocated at runtime
+/// from `BoundBlockAttnRes::charges` (preserved as `reserved_floor` on
+/// `constants_claim` via `Recorded::record_with_reserve`).
+///
+/// All large persistent structures (`prefill_bufs`, `prefill_floor_grouped` /
+/// `merged`, `fused_proj_tensors`, shared `workspace_arena`, and 2-slot
+/// `decode_bufs`) are eagerly allocated at `BoundBlockAttnRes::bind`; only the
+/// small control upload regions remain lazy per family / step.
 pub(crate) fn block_attn_res_runtime_scratch_allocations(
     max_rows: u64,
-    hidden: u64,
-    max_sources: u64,
-    max_bank: u64,
     max_spans: u64,
     max_history_reads: usize,
 ) -> Result<Vec<u64>, String> {
     let mut allocs = Vec::new();
-    let row_f32 = max_rows
-        .checked_mul(hidden)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| "BlockAttnRes runtime scratch row bytes overflow".to_owned())?;
-    let shared_slots = 20u64
-        .checked_mul(row_f32)
-        .ok_or_else(|| "BlockAttnRes runtime scratch shared slots overflow".to_owned())?;
-    if shared_slots > 0 {
-        allocs.push(shared_slots);
-    }
-
-    // 2-slot `decode_ring` for `m <= VERIFY_ROWS`: each slot owns one
-    // `BarStepBuffers` (separate `sources_buf`, `cp_msgs_buf` up to 4
-    // queries/bank-layer, `prelude_partial`, `ffn_in_buf`, `ffn_out_buf`),
-    // its `NativeGraphFamilySlot` workspace, and its control upload region
-    // (`bar_step_ctrl_upload_bytes`) sized to the admitted `max_spans` bound.
     let decode_m = max_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
-    let decode_row_f32 = decode_m
-        .checked_mul(hidden)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| "BlockAttnRes decode scratch row bytes overflow".to_owned())?;
-    let decode_bank = max_bank
-        .checked_mul(4)
-        .ok_or_else(|| "BlockAttnRes decode cp queries overflow".to_owned())?;
-    let decode_buf_exts = BarStepBuffers::extents(max_sources, decode_bank, decode_m, hidden);
-    let decode_buf_allocs = super::extents_allocations(decode_buf_exts.iter())?;
-    let decode_workspace_per_slot = 20u64
-        .checked_mul(decode_row_f32)
-        .ok_or_else(|| "BlockAttnRes decode workspace bytes overflow".to_owned())?;
     let decode_ctrl_per_slot = if decode_m > 0 {
         bar_step_ctrl_upload_bytes(decode_m, decode_m, max_spans.max(1), max_history_reads)?
     } else {
         0
     };
     for _ in 0..2 {
-        allocs.extend_from_slice(&decode_buf_allocs);
-        if decode_workspace_per_slot > 0 {
-            allocs.push(decode_workspace_per_slot);
-        }
         if decode_ctrl_per_slot > 0 {
             allocs.push(decode_ctrl_per_slot);
+        }
+    }
+    if max_rows > decode_m {
+        let prefill_ctrl = bar_step_ctrl_upload_bytes(
+            max_rows,
+            max_rows,
+            max_spans.max(1),
+            max_history_reads.clamp(1, 4),
+        )?;
+        if prefill_ctrl > 0 {
+            allocs.push(prefill_ctrl);
         }
     }
     Ok(allocs)
 }
 
-/// Device-memory envelope (bytes) required by `BoundBlockAttnRes` for its
-/// runtime scratch (`shared_slots` + 2-slot `decode_ring`), allocated from
-/// `BoundBlockAttnRes::charges` (`binding_constant_bytes`) alongside
-/// `prefill_bufs`.
+/// Device-memory envelope (bytes) lazily allocated at runtime from
+/// `BoundBlockAttnRes::charges` (control upload regions for decode ring and
+/// prefill steps).
 pub(crate) fn block_attn_res_runtime_scratch_bytes(
     max_rows: u64,
-    hidden: u64,
-    max_sources: u64,
-    max_bank: u64,
     max_spans: u64,
     max_history_reads: usize,
 ) -> Result<u64, String> {
-    block_attn_res_runtime_scratch_allocations(
+    block_attn_res_runtime_scratch_allocations(max_rows, max_spans, max_history_reads)?
+        .into_iter()
+        .try_fold(0u64, |acc, bytes| {
+            acc.checked_add(bytes)
+                .ok_or_else(|| "BlockAttnRes runtime scratch bytes overflow".to_owned())
+        })
+}
+
+/// Single authoritative list of all `BlockAttnRes` binding-constant device
+/// allocations (shared by `certify.rs` and `prepared.rs`, matching
+/// `BoundTargetGraphs::constant_bytes()` byte-for-byte):
+/// 1. `pass_launches` × floor `prefill_bufs` (`BarStepBuffers` at `max_rows`)
+/// 2. 1-place floor streamed grouped-prefill `Crossing` + `Merged` buffers
+/// 3. Eagerly materialized `fused_proj_tensors` (`bar_fused_weight_allocations`)
+/// 4. Shared pre-allocated `workspace_arena` (`bar_workspace_arena_bytes`)
+/// 5. 2 pre-allocated `decode_bufs` (`BarStepBuffers::decode_extents` at `decode_m`)
+/// 6. Lazy control upload reserve (`block_attn_res_runtime_scratch_allocations`)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bar_binding_constant_allocations(
+    schedule: &BarSchedule,
+    split_shapes: &HashMap<
+        crate::operators::routed::split::SplitLayer<u64>,
+        crate::operators::routed::split::SplitForm,
+    >,
+    fused_specs: &[BarFusedWeightSpec],
+    workspace_arena_bytes: u64,
+    max_rows: u64,
+    hidden: u64,
+    pass_launches: usize,
+    max_spans: u64,
+) -> Result<Vec<u64>, String> {
+    let mut allocs = Vec::new();
+    let prefill_exts =
+        BarStepBuffers::extents(schedule.max_sources, schedule.max_bank, max_rows, hidden);
+    let prefill_allocs = super::extents_allocations(prefill_exts.iter())?;
+    for _ in 0..pass_launches {
+        allocs.extend_from_slice(&prefill_allocs);
+    }
+    allocs.extend(bar_floor_split_allocations(split_shapes, max_rows)?);
+    allocs.extend(bar_fused_weight_allocations(fused_specs)?);
+    if workspace_arena_bytes > 0 {
+        allocs.push(workspace_arena_bytes);
+    }
+    let decode_m = max_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
+    if decode_m > 0 {
+        let decode_exts = BarStepBuffers::decode_extents(schedule, decode_m, hidden);
+        let decode_allocs = super::extents_allocations(decode_exts.iter())?;
+        for _ in 0..2 {
+            allocs.extend_from_slice(&decode_allocs);
+        }
+    }
+    allocs.extend(block_attn_res_runtime_scratch_allocations(
         max_rows,
-        hidden,
-        max_sources,
-        max_bank,
         max_spans,
-        max_history_reads,
-    )?
-    .into_iter()
-    .try_fold(0u64, |acc, bytes| {
-        acc.checked_add(bytes)
-            .ok_or_else(|| "BlockAttnRes runtime scratch bytes overflow".to_owned())
-    })
+        schedule.blocks.len(),
+    )?);
+    Ok(allocs)
 }
 
 /// Unique `(SplitLayer, SplitForm)` pairs across banked routed blocks of `geometry`,
@@ -379,13 +1101,11 @@ pub(crate) fn bar_group_rows(
 /// Single authoritative elastic device-byte demand for growing a `BlockAttnRes`
 /// prompt-group class from the 1-place floor (`binding_constant_bytes`) to
 /// `places` (used by both `certify.rs` and `PreparedTargetGraphs::group_demand`):
-/// - `places <= 1`: `0` (the 1-place floor `prefill_floor_grouped` +
-///   `prefill_floor_merged` is already charged once in `binding_constant_bytes`).
-/// - `places > 1`: `(places - 1) * bar_floor_split_bytes` for the extra
-///   `GroupClass`-owned `Crossing` + `Merged` buffers held by
-///   `BoundBlockAttnRes::hold_group`, plus 2 step-equivalents for lazy
-///   `BoundBarFamily` prefill + tail workspace slots and CUDA allocator slab +
-///   fused-weight headroom so admission reclaims enough slabs on tight-VRAM GPUs.
+/// - `places <= 1`: `0` (the 1-place floor `prefill_floor_grouped`,
+///   `prefill_floor_merged`, `prefill_bufs`, `fused_proj_tensors`, and shared
+///   `workspace_arena` are already charged once in `binding_constant_bytes`).
+/// - `places > 1`: exact `(places - 1) * (BarStepBuffers + host_guesses +
+///   bar_floor_split_bytes)` held by `BoundBlockAttnRes::hold_group`.
 pub(crate) fn bar_group_elastic_bytes(
     max_sources: u64,
     max_bank: u64,
@@ -400,15 +1120,21 @@ pub(crate) fn bar_group_elastic_bytes(
     if places <= 1 {
         return Ok(0);
     }
+    let extra = (places - 1) as u64;
     let exts = BarStepBuffers::extents(max_sources, max_bank, max_rows, hidden);
-    let slot_bytes = super::extents_bytes(exts.iter())?;
+    let host_guesses_bytes = max_rows
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "BlockAttnRes host_guesses bytes overflow".to_string())?;
+    let slot_bytes = super::extents_bytes(exts.iter())?
+        .checked_add(host_guesses_bytes)
+        .ok_or_else(|| "BlockAttnRes slot bytes overflow".to_string())?;
     let split_bytes = bar_floor_split_bytes(split_shapes, max_rows)?
-        .checked_mul((places - 1) as u64)
+        .checked_mul(extra)
         .ok_or_else(|| "BlockAttnRes split bytes overflow".to_string())?;
     slot_bytes
-        .checked_mul((places - 1).max(2) as u64)
+        .checked_mul(extra)
         .and_then(|v| v.checked_add(split_bytes))
-        .and_then(|v| v.checked_add(576 << 20))
         .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())
 }
 
@@ -923,7 +1649,8 @@ pub(super) struct BarStepBuffers {
 }
 
 impl BarStepBuffers {
-    /// Exact `(Element, shape)` list of every buffer in one `BarStepBuffers`.
+    /// Exact `(Element, shape)` list of every device buffer in one prefill
+    /// `BarStepBuffers` (`!use_batched_cp_msgs`).
     pub(super) fn extents(
         max_sources: u64,
         max_bank: u64,
@@ -938,6 +1665,31 @@ impl BarStepBuffers {
         }
         out.push((Element::f32(), vec![m, h]));
         out.push((Element::f32(), vec![m, h]));
+        out
+    }
+
+    /// Exact `(Element, shape)` list of every device buffer in one decode
+    /// `BarStepBuffers` allocated at `decode_m` (`BarStepBuffers::allocate`
+    /// with `use_batched_cp_msgs(schedule, decode_m)`).
+    pub(super) fn decode_extents(
+        schedule: &BarSchedule,
+        decode_m: u64,
+        h: u64,
+    ) -> Vec<(Element, Vec<u64>)> {
+        let batched_cp = use_batched_cp_msgs(schedule, decode_m);
+        let mut out = Vec::with_capacity(5);
+        out.push((Element::f32(), vec![schedule.max_sources, decode_m, h]));
+        if schedule.max_bank > 0 && !batched_cp {
+            out.push((Element::f32(), vec![schedule.max_bank, decode_m, h]));
+        }
+        if batched_cp {
+            out.push((Element::f32(), vec![schedule.max_pass_cp_queries, decode_m, h]));
+        }
+        if schedule.max_bank > 0 {
+            out.push((Element::f32(), vec![decode_m, h]));
+        }
+        out.push((Element::f32(), vec![decode_m, h]));
+        out.push((Element::f32(), vec![decode_m, h]));
         out
     }
 
@@ -1016,16 +1768,22 @@ impl BarStepBuffers {
         Self::allocate_checked(charges, schedule, m, h).map_err(|e| e.to_string())
     }
 
-    /// Zero-allocation contiguous prefix view of a prefill `BarStepBuffers`
-    /// allocated at `prefill_rows >= m` (for any non-batched-cp row count `m`,
-    /// i.e. `!use_batched_cp_msgs(schedule, m)`).
+    /// Zero-allocation contiguous prefix view of a pre-allocated `BarStepBuffers`
+    /// allocated at `full_m >= m` (works for both prefill `bank_buf` and decode
+    /// `cp_msgs_buf` layouts matching `use_batched_cp_msgs(schedule, m)`).
     ///
-    /// For 3D `[d0, prefill_rows, h]` buffers (`sources_buf`, `bank_buf`),
-    /// flattens to `[d0 * prefill_rows, h]`, slices the leading `d0 * m` rows
+    /// For 3D `[d0, full_m, h]` buffers (`sources_buf`, `bank_buf`, `cp_msgs_buf`),
+    /// flattens to `[d0 * full_m, h]`, slices the leading `d0 * m` rows
     /// at offset 0, and reshapes back to contiguous `[d0, m, h]` without
     /// allocating device memory.
     pub(super) fn prefix_view(&self, schedule: &BarSchedule, m: u64) -> Result<Self, String> {
-        if use_batched_cp_msgs(schedule, m) {
+        let batched_cp = use_batched_cp_msgs(schedule, m);
+        if batched_cp && self.cp_msgs_buf.is_none() {
+            return Err(format!(
+                "BarStepBuffers::prefix_view(m={m}) requires batched-cp layout"
+            ));
+        }
+        if !batched_cp && self.cp_msgs_buf.is_some() {
             return Err(format!(
                 "BarStepBuffers::prefix_view(m={m}) requires non-batched-cp layout"
             ));
@@ -1067,6 +1825,11 @@ impl BarStepBuffers {
             .as_ref()
             .map(|t| slice_3d(t, "bank_buf"))
             .transpose()?;
+        let cp_msgs_buf = self
+            .cp_msgs_buf
+            .as_ref()
+            .map(|t| slice_3d(t, "cp_msgs_buf"))
+            .transpose()?;
         let prelude_partial = self
             .prelude_partial
             .as_ref()
@@ -1082,13 +1845,41 @@ impl BarStepBuffers {
         Ok(Self {
             sources_buf,
             bank_buf,
-            cp_msgs_buf: None,
+            cp_msgs_buf,
             prelude_partial,
             ffn_in_buf,
             ffn_in_3d,
             ffn_out_buf,
             host_guesses,
         })
+    }
+}
+
+/// Bind a [`NativeGraphFamilySlot`] into `bound_bar.workspace_arena` (zero
+/// device workspace allocation) whenever the family's workspace fits; falls
+/// back to standalone `family.new_slot` only when `workspace_arena` is empty
+/// (unit tests) or smaller than `family.workspace_bytes()`.
+fn bar_new_slot(
+    bound_bar: &BoundBlockAttnRes,
+    family: &NativeGraphFamily,
+    regions: &[u64],
+) -> Result<NativeGraphFamilySlot, BarError> {
+    let required = family.workspace_bytes();
+    if required <= bound_bar.workspace_arena.bytes() {
+        family
+            .new_slot_in(&bound_bar.charges, &bound_bar.workspace_arena, regions)
+            .map_err(BarError::from)
+    } else {
+        if bound_bar.workspace_arena.bytes() > 0 {
+            tracing::warn!(
+                required,
+                arena_bytes = bound_bar.workspace_arena.bytes(),
+                "BlockAttnRes family workspace exceeded pre-allocated arena; falling back to standalone slot"
+            );
+        }
+        family
+            .new_slot(&bound_bar.charges, regions)
+            .map_err(BarError::from)
     }
 }
 
@@ -1104,21 +1895,25 @@ struct BarStepScratch {
 }
 
 impl BarStepScratch {
+    #[allow(clippy::too_many_arguments)]
     fn allocate(
-        charges: &Charges,
+        bound_bar: &BoundBlockAttnRes,
         family: &NativeGraphFamily,
-        schedule: &BarSchedule,
+        slot_idx: usize,
         m: u64,
         h: u64,
         slots: u64,
         spans: u64,
         max_history_reads: usize,
-    ) -> Result<Self, String> {
-        let bufs = BarStepBuffers::allocate(charges, schedule, m, h)?;
+    ) -> Result<Self, BarError> {
+        let schedule = &bound_bar.prepared.schedule;
+        let bufs = if m <= bound_bar.decode_rows && slot_idx < bound_bar.decode_bufs.len() {
+            bound_bar.decode_bufs[slot_idx].prefix_view(schedule, m)?
+        } else {
+            BarStepBuffers::allocate_checked(&bound_bar.charges, schedule, m, h)?
+        };
         let ctrl_upload_bytes = bar_step_ctrl_upload_bytes(m, slots, spans, max_history_reads)?;
-        let slot = family
-            .new_slot(charges, &[ctrl_upload_bytes])
-            .map_err(|e| e.to_string())?;
+        let slot = bar_new_slot(bound_bar, family, &[ctrl_upload_bytes])?;
         Ok(Self { bufs, slot })
     }
 }
@@ -1209,6 +2004,13 @@ pub(crate) struct BoundBarFamily {
     >,
 }
 
+#[cfg(test)]
+impl BoundBarFamily {
+    pub(super) fn workspace_bytes(&self) -> u64 {
+        self.family.workspace_bytes()
+    }
+}
+
 /// Uniquely identifies a physical weight tensor view for `BoundBlockAttnRes`'s
 /// `fused_proj_cache`: backing allocation identity + element + view layout, plus
 /// `WeightRole` whenever the tensor is a sub-view of a larger allocation (since
@@ -1239,11 +2041,57 @@ impl FusedWeightKey {
     }
 }
 
+pub(super) type FusedWeightCache = HashMap<Vec<FusedWeightKey>, Tensor>;
+
+/// Eagerly materialize all static fused weights in `specs` at
+/// `BoundBlockAttnRes::bind`, returning `(unique_tensors, cache_map)`.
+/// Every alias role list for a deduplicated spec maps to the same physical
+/// `Tensor` in `cache_map`, while `unique_tensors` contains each physical
+/// tensor once so `BoundBlockAttnRes::constant_tensors()` matches
+/// `bar_fused_weight_allocations(specs)` byte-for-byte.
+pub(super) fn materialize_fused_weights(
+    charges: &Charges,
+    specs: &[BarFusedWeightSpec],
+    weights: &HashMap<WeightRole, BoundWeight>,
+) -> Result<(Vec<Tensor>, FusedWeightCache), String> {
+    let mut tensors = Vec::with_capacity(specs.len());
+    let mut cache = HashMap::with_capacity(specs.len());
+    for spec in specs {
+        let mut raw = Vec::new();
+        for &role in &spec.parts {
+            let w = weights
+                .get(&role)
+                .ok_or_else(|| format!("missing weight {role:?} for eager BlockAttnRes fusion"))?;
+            raw.extend_from_slice(&w.tensor.read_to_host().map_err(|e| e.to_string())?);
+        }
+        let fused = Tensor::from_host(charges, spec.element, &spec.shape, &raw)
+            .map_err(|e| format!("bar eager fused weight {:?}: {e}", spec.shape))?;
+        for alias in &spec.aliases {
+            let mut key = Vec::with_capacity(alias.len());
+            let mut all_present = true;
+            for &role in alias {
+                if let Some(w) = weights.get(&role) {
+                    key.push(FusedWeightKey::of(role, &w.tensor));
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                cache.insert(key, fused.clone());
+            }
+        }
+        tensors.push(fused);
+    }
+    Ok((tensors, cache))
+}
+
 /// Helper for collecting static bindings (`(NativePort, Tensor)`) while building
 /// a single `NativeGraph`.
 struct StaticCollector<'a, 'b> {
     charges: &'a Charges,
     fused_proj_cache: &'a Mutex<HashMap<Vec<FusedWeightKey>, Tensor>>,
+    empty_tensor_cache: &'a Mutex<HashMap<(Element, Vec<u64>), Tensor>>,
     owned: &'b mut Vec<Tensor>,
     pairs: Vec<(NativePort, Tensor)>,
 }
@@ -1252,11 +2100,13 @@ impl<'a, 'b> StaticCollector<'a, 'b> {
     fn new(
         charges: &'a Charges,
         fused_proj_cache: &'a Mutex<HashMap<Vec<FusedWeightKey>, Tensor>>,
+        empty_tensor_cache: &'a Mutex<HashMap<(Element, Vec<u64>), Tensor>>,
         owned: &'b mut Vec<Tensor>,
     ) -> Self {
         Self {
             charges,
             fused_proj_cache,
+            empty_tensor_cache,
             owned,
             pairs: Vec::new(),
         }
@@ -1280,10 +2130,22 @@ impl<'a, 'b> StaticCollector<'a, 'b> {
     }
 
     fn bind_empty(&mut self, graph: &mut NativeGraph, elem: Element, shape: &[u64]) -> Result<NativePort, String> {
-        let t = Tensor::from_host(self.charges, elem, shape, &[]).map_err(|e| e.to_string())?;
-        let port = self.bind_tensor(graph, &t)?;
-        self.owned.push(t);
-        Ok(port)
+        let key = (elem, shape.to_vec());
+        let t = {
+            let mut cache = self
+                .empty_tensor_cache
+                .lock()
+                .expect("bar empty_tensor_cache lock");
+            if let Some(existing) = cache.get(&key) {
+                existing.clone()
+            } else {
+                let created =
+                    Tensor::from_host(self.charges, elem, shape, &[]).map_err(|e| e.to_string())?;
+                cache.insert(key, created.clone());
+                created
+            }
+        };
+        self.bind_tensor(graph, &t)
     }
 
     fn bind_zeros(&mut self, graph: &mut NativeGraph, elem: Element, shape: &[u64]) -> Result<NativePort, String> {
@@ -2275,7 +3137,12 @@ fn build_bound_entry(
     let h = decoder.hidden;
 
     let mut graph = device.native_graph();
-    let sc = StaticCollector::new(charges, &bound_bar.fused_proj_cache, owned_tensors);
+    let sc = StaticCollector::new(
+        charges,
+        &bound_bar.fused_proj_cache,
+        &bound_bar.empty_tensor_cache,
+        owned_tensors,
+    );
     let entry_hidden = graph
         .port(Element::f32(), &[m, h])
         .map_err(|e| e.to_string())?;
@@ -2440,7 +3307,12 @@ fn build_bound_exit(
         return Err("expected ExitNorm::BlockAttention".into());
     };
     let mut graph = device.native_graph();
-    let mut sc = StaticCollector::new(charges, &bound_bar.fused_proj_cache, owned_tensors);
+    let mut sc = StaticCollector::new(
+        charges,
+        &bound_bar.fused_proj_cache,
+        &bound_bar.empty_tensor_cache,
+        owned_tensors,
+    );
     let mut sources_buf = graph
         .port(Element::f32(), &[schedule.max_sources, m, h])
         .map_err(|e| e.to_string())?;
@@ -2926,6 +3798,73 @@ fn enqueue_attn_mix_and_norm(
                 Ok((x_norm.clone(), x_norm.clone(), x_norm, false, None))
             };
         }
+    }
+
+    // Fast path for `BlockAttentionQueries::Partial` with no cross-pass
+    // injection (e.g. Block 0 of Inkling 2): normalize `partial_in` directly
+    // without allocating a `[m, h]` F32 zero tensor or launching `stream_join`.
+    if matches!(attn_in.queries, BlockAttentionQueries::Partial)
+        && matches!(attn_in.cross_pass, CrossPassInput::None)
+    {
+        let id_rows_port = sc.bind_i32(graph, &[m], &(0..m as i32).collect::<Vec<_>>())?;
+        let x3 = partial_in.reshape(&[m, 1, h]);
+        let norm_partial = |graph: &mut NativeGraph,
+                            sc: &mut StaticCollector<'_, '_>,
+                            nw: &Tensor,
+                            eps: f32|
+         -> Result<WorkflowTensor, String> {
+            let nw_port = sc.bind_tensor(graph, nw)?;
+            Ok(graph
+                .enqueue(
+                    &prepared.norm_rows,
+                    readout_features_rows::WorkflowArgs {
+                        hidden: (&x3).into(),
+                        norm: nw_port.tensor().into(),
+                        out_rows: id_rows_port.tensor().into(),
+                        epsilon: eps.into(),
+                    },
+                )
+                .map_err(|e| format!("enqueue partial readout_features_rows: {e}"))?
+                .value)
+        };
+        let (xq_norm, xk_norm, xv_norm) = match &attn_in.norm {
+            BlockAttentionNorm::Shared(norm) => {
+                let nw = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::InputNorm,
+                    })
+                    .ok_or("missing shared attn InputNorm")?;
+                let n = norm_partial(graph, sc, &nw.tensor, norm.epsilon as f32)?.reshape(&[m, h]);
+                (n.clone(), n.clone(), n)
+            }
+            BlockAttentionNorm::SplitQkv { query, key, value } => {
+                let nw_q = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Query),
+                    })
+                    .ok_or("missing split Q InputNorm")?;
+                let nw_k = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key),
+                    })
+                    .ok_or("missing split K InputNorm")?;
+                let nw_v = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Value),
+                    })
+                    .ok_or("missing split V InputNorm")?;
+                (
+                    norm_partial(graph, sc, &nw_q.tensor, query.epsilon as f32)?.reshape(&[m, h]),
+                    norm_partial(graph, sc, &nw_k.tensor, key.epsilon as f32)?.reshape(&[m, h]),
+                    norm_partial(graph, sc, &nw_v.tensor, value.epsilon as f32)?.reshape(&[m, h]),
+                )
+            }
+        };
+        return Ok((xq_norm, xk_norm, xv_norm, false, None));
     }
 
     let (mut x_q, mut x_k, mut x_v, split_streams): (
@@ -3516,7 +4455,12 @@ fn build_bound_attn_and_mix(
     });
 
     let mut graph = device.native_graph();
-    let mut sc = StaticCollector::new(charges, &bound_bar.fused_proj_cache, owned_tensors);
+    let mut sc = StaticCollector::new(
+        charges,
+        &bound_bar.fused_proj_cache,
+        &bound_bar.empty_tensor_cache,
+        owned_tensors,
+    );
 
             let mut sources_buf = graph
                 .port(Element::f32(), &[schedule.max_sources, m, h])
@@ -4631,9 +5575,8 @@ fn build_bound_family(
     decoder: &Decoder,
     layers: &[BlockAttnResLayerState],
     key: &BarLayoutKey,
-) -> Result<BoundBarFamily, String> {
+) -> Result<BoundBarFamily, BarError> {
     let prepared = &bound_bar.prepared;
-    let charges = &bound_bar.charges;
     let schedule = &prepared.schedule;
     let m = key.m;
     let h = decoder.hidden;
@@ -4736,18 +5679,20 @@ fn build_bound_family(
         .map_err(|e| format!("BlockAttnRes NativeGraphFamily: {e}"))?;
 
     // Pre-allocate 2 unclaimed decode scratch entries for `m <= VERIFY_ROWS`,
-    // assigned on first sighting to each `TargetGraphWorkspaceLease::slot_id()`
-    // so every routed FFN CUDA graph sees fixed `ffn_in_buf`/`ffn_out_buf`
-    // addresses across alternating widths and refusals (0 updates).
+    // borrowing zero-copy prefix views of `bound_bar.decode_bufs` and sharing
+    // `bound_bar.workspace_arena` via `new_slot_in`, assigned on first sighting
+    // to each `TargetGraphWorkspaceLease::slot_id()` so every routed FFN CUDA
+    // graph sees fixed `ffn_in_buf`/`ffn_out_buf` addresses across alternating
+    // widths and refusals (0 updates).
     let mut ring = Vec::new();
     if decodes(m) {
-        for _ in 0..2 {
+        for slot_idx in 0..2 {
             ring.push((
                 None,
                 BarStepScratch::allocate(
-                    charges,
+                    bound_bar,
                     &family,
-                    schedule,
+                    slot_idx,
                     m,
                     h,
                     slots,
@@ -4781,15 +5726,23 @@ fn get_or_build_family(
     decoder: &Decoder,
     layers: &[BlockAttnResLayerState],
     key: &BarLayoutKey,
-) -> Result<(Arc<BoundBarFamily>, bool), String> {
+) -> Result<(Arc<BoundBarFamily>, bool), BarError> {
     loop {
         let (slot, is_builder) = {
             let mut cache = bound_bar.families.lock().expect("bar family cache lock");
-            if let Some(existing) = cache.get(key) {
-                (existing.clone(), false)
+            let now = cache.tick();
+            if let Some(existing) = cache.entries.get_mut(key) {
+                existing.last_used = now;
+                (existing.slot.clone(), false)
             } else {
                 let slot = Arc::new(FamilyBuildSlot::new());
-                cache.insert(key.clone(), slot.clone());
+                cache.entries.insert(
+                    key.clone(),
+                    CachedBarFamily {
+                        slot: slot.clone(),
+                        last_used: now,
+                    },
+                );
                 (slot, true)
             }
         };
@@ -4805,8 +5758,12 @@ fn get_or_build_family(
                 fn drop(&mut self) {
                     if !self.done {
                         if let Ok(mut cache) = self.bound_bar.families.lock() {
-                            if cache.get(self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
-                                cache.remove(self.key);
+                            if cache
+                                .entries
+                                .get(self.key)
+                                .is_some_and(|e| Arc::ptr_eq(&e.slot, &self.slot))
+                            {
+                                cache.entries.remove(self.key);
                             }
                         }
                         if let Ok(mut st) = self.slot.state.lock() {
@@ -4949,34 +5906,134 @@ fn step_layout_key(
     })
 }
 
-/// Release cached prefill slots and scratch pools held by families whose
-/// `BarLayoutKey` is not in `active_keys` (e.g. previous chunk sizes or prior
-/// KV `hist_rows` layouts) BEFORE allocating new step buffers or prefill slots.
-fn evict_inactive_prefill_caches(
+/// Clear cached prefill slot and scratch pools on a `BoundBarFamily`.
+fn clear_family_prefill_caches(fam: &BoundBarFamily) {
+    if let Ok(mut g) = fam.prefill_slot.lock() {
+        let _ = g.take();
+    }
+    if let Ok(mut g) = fam.prefill_bufs_pool.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = fam.prefill_grouped_pool.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = fam.prefill_merged_pool.lock() {
+        g.clear();
+    }
+}
+
+/// Evict stale `BoundBarFamily` entries from `bound_bar.families` BEFORE
+/// building or allocating for `active_keys`, keeping cached families (and their
+/// `decode_ring`, `_owned_tensors`, and pinned CUDA `CUgraphExec`s) strictly
+/// O(1) across arbitrarily many KV/conv layout growths, prompt tail sizes, and
+/// span counts.
+///
+/// Any evicted family still referenced by an in-flight GPU submission stays
+/// alive via its `Arc<BoundBarFamily>` inside `submitter.retained` until GPU
+/// completion drops it, guaranteeing zero drop-while-in-flight or UAF.
+pub(super) fn evict_stale_families(
     bound_bar: &BoundBlockAttnRes,
     active_keys: &[BarLayoutKey],
+    single_decode: bool,
 ) {
-    if let Ok(families) = bound_bar.families.lock() {
-        for (key, slot) in families.iter() {
-            if active_keys.contains(key) {
-                continue;
+    let mut evicted: Vec<Arc<FamilyBuildSlot>> = Vec::new();
+    {
+        let Ok(mut cache) = bound_bar.families.lock() else {
+            return;
+        };
+        let now = cache.tick();
+        for key in active_keys {
+            if let Some(entry) = cache.entries.get_mut(key) {
+                entry.last_used = now;
             }
-            let Some(other) = slot.ready() else {
-                continue;
-            };
-            if let Ok(mut g) = other.prefill_slot.lock() {
-                let _ = g.take();
-            }
-            if let Ok(mut g) = other.prefill_bufs_pool.lock() {
-                g.clear();
-            }
-            if let Ok(mut g) = other.prefill_grouped_pool.lock() {
-                g.clear();
-            }
-            if let Ok(mut g) = other.prefill_merged_pool.lock() {
-                g.clear();
-            };
         }
+
+        // 1. Evict every entry whose KV/conv `layer_shapes` no longer matches
+        //    any active key (stale KV generation after growth/compaction), and
+        //    every non-active tail prefill entry (`!decodes(m) && m != prefill_rows`).
+        let stale_keys: Vec<BarLayoutKey> = cache
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                if active_keys.contains(key) || entry.slot.is_building() {
+                    return None;
+                }
+                let live_kv = active_keys
+                    .iter()
+                    .any(|active| active.layer_shapes == key.layer_shapes);
+                let is_tail_prefill =
+                    !decodes(key.m) && bound_bar.prefill_rows > 0 && key.m != bound_bar.prefill_rows;
+                (!live_kv || is_tail_prefill).then(|| key.clone())
+            })
+            .collect();
+        for key in stale_keys {
+            if let Some(entry) = cache.entries.remove(&key) {
+                evicted.push(entry.slot);
+            }
+        }
+
+        // 2. Cap cached prefill families to at most 1 (evicting oldest
+        //    non-active prefill entries) and clear inactive prefill pools when
+        //    launching non-single-decode work.
+        let mut prefill_candidates: Vec<(u64, BarLayoutKey)> = cache
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                !decodes(key.m) && !active_keys.contains(key) && !entry.slot.is_building()
+            })
+            .map(|(key, entry)| (entry.last_used, key.clone()))
+            .collect();
+        let total_prefill = cache.entries.keys().filter(|k| !decodes(k.m)).count();
+        if total_prefill > 1 && !prefill_candidates.is_empty() {
+            prefill_candidates.sort_by_key(|(ts, _)| *ts);
+            let excess = total_prefill - 1;
+            for (_, key) in prefill_candidates.into_iter().take(excess) {
+                if let Some(entry) = cache.entries.remove(&key) {
+                    evicted.push(entry.slot);
+                }
+            }
+        }
+
+        // 3. Cap cached decode families at `MAX_CACHED_DECODE_FAMILIES` via LRU
+        //    so varying `spans` / `slots` / `m` never grows pinned graphs
+        //    unboundedly.
+        let total_decode = cache.entries.keys().filter(|k| decodes(k.m)).count();
+        if total_decode > MAX_CACHED_DECODE_FAMILIES {
+            let mut decode_candidates: Vec<(u64, BarLayoutKey)> = cache
+                .entries
+                .iter()
+                .filter(|(key, entry)| {
+                    decodes(key.m) && !active_keys.contains(key) && !entry.slot.is_building()
+                })
+                .map(|(key, entry)| (entry.last_used, key.clone()))
+                .collect();
+            decode_candidates.sort_by_key(|(ts, _)| *ts);
+            let excess = total_decode - MAX_CACHED_DECODE_FAMILIES;
+            for (_, key) in decode_candidates.into_iter().take(excess) {
+                if let Some(entry) = cache.entries.remove(&key) {
+                    evicted.push(entry.slot);
+                }
+            }
+        }
+
+        if !single_decode {
+            for (key, entry) in &cache.entries {
+                if active_keys.contains(key) {
+                    continue;
+                }
+                if let Some(other) = entry.slot.ready() {
+                    clear_family_prefill_caches(&other);
+                }
+            }
+        }
+    }
+
+    // Drop evicted families outside the cache mutex.
+    for slot in evicted {
+        if let Some(fam) = slot.ready() {
+            clear_family_prefill_caches(&fam);
+        }
+        drop(slot);
     }
 }
 
@@ -5031,13 +6088,13 @@ fn prepare_chain_step(
     group_bufs: Option<&[BarStepBuffers]>,
     s_idx: usize,
     total_steps: usize,
-) -> Result<(PreparedChainStep, bool), String> {
+) -> Result<(PreparedChainStep, bool), BarError> {
     let charges = &bound_bar.charges;
     let prepared = &bound_bar.prepared;
     let h = decoder.hidden;
-    let upload_i32 = |shape: &[u64], vals: &[i32]| -> Result<Tensor, String> {
+    let upload_i32 = |shape: &[u64], vals: &[i32]| -> Result<Tensor, BarError> {
         let bytes = i32_le_bytes(vals);
-        Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(|e| e.to_string())
+        Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(BarError::from)
     };
     let m = key.m;
     let slots = key.slots;
@@ -5074,10 +6131,11 @@ fn prepare_chain_step(
             g[pos].0 = Some(step.routed_slot_id);
             pos
         } else {
+            let slot_idx = g.len();
             let scratch = BarStepScratch::allocate(
-                charges,
+                bound_bar,
                 &family.family,
-                &prepared.schedule,
+                slot_idx,
                 m,
                 h,
                 slots,
@@ -5125,7 +6183,7 @@ fn prepare_chain_step(
             upload_specs.push((Element::i32(), &fresh_shape, fb.as_ref()));
             upload_specs.push((Element::i32(), &dest_shape, db.as_ref()));
         }
-        let mut uploaded = sc.slot.upload(&upload_specs).map_err(|e| e.to_string())?.into_iter();
+        let mut uploaded = sc.slot.upload(&upload_specs)?.into_iter();
         let coords_t = uploaded.next().unwrap();
         let conv_seg_t = uploaded.next().unwrap();
         let conv_stop_t = uploaded.next().unwrap();
@@ -5165,7 +6223,7 @@ fn prepare_chain_step(
                     .pop();
                 let allocated = match reused {
                     Some(b) => b,
-                    None => BarStepBuffers::allocate(charges, &prepared.schedule, m, h)?,
+                    None => BarStepBuffers::allocate_checked(charges, &prepared.schedule, m, h)?,
                 };
                 (Some(allocated), true, None)
             };
@@ -5544,14 +6602,27 @@ fn queue_routed_decode_step(
     }
 }
 
+pub(crate) type SealedChainOutput = (Vec<Tensor>, Box<dyn std::any::Any + Send>, bool);
+
 pub(crate) fn queue_sealed_chain(
     bound_bar: &BoundBlockAttnRes,
     decoder: &Decoder,
     steps: &mut [BarChainStep<'_>],
     passes: Option<super::Passes>,
     sets: &[usize],
+    on_compute: impl FnMut(BarComputeAction<'_>) -> Result<(), String>,
+) -> Result<SealedChainOutput, crate::SubmitError> {
+    queue_sealed_chain_inner(bound_bar, decoder, steps, passes, sets, on_compute).map_err(|e| e.0)
+}
+
+fn queue_sealed_chain_inner(
+    bound_bar: &BoundBlockAttnRes,
+    decoder: &Decoder,
+    steps: &mut [BarChainStep<'_>],
+    passes: Option<super::Passes>,
+    sets: &[usize],
     mut on_compute: impl FnMut(BarComputeAction<'_>) -> Result<(), String>,
-) -> Result<(Vec<Tensor>, Box<dyn std::any::Any + Send>, bool), String> {
+) -> Result<SealedChainOutput, BarError> {
     macro_rules! queue_compute {
         ($ready:expr, $reg:expr $(,)?) => {
             on_compute(BarComputeAction::Queue {
@@ -5565,11 +6636,6 @@ pub(crate) fn queue_sealed_chain(
     let prepared = &bound_bar.prepared;
     let h = decoder.hidden;
 
-    let upload_i32 = |shape: &[u64], vals: &[i32]| -> Result<Tensor, String> {
-        let bytes = i32_le_bytes(vals);
-        Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(|e| e.to_string())
-    };
-
     // Snapshot elastic GroupClass buffers once for the whole chain (both
     // `step_bufs` for `prepare_chain_step` and `Crossing`/`Merged` split
     // buffers for routed blocks) and keep the Arc alive until completion.
@@ -5581,17 +6647,14 @@ pub(crate) fn queue_sealed_chain(
     let group_bufs = group_split.as_deref().map(|g| g.step_bufs.as_slice());
 
     // Derive layout keys up front (0 device allocations) and evict stale
-    // families' cached prefill slots and scratch pools BEFORE `prepare_chain_step`
-    // allocates anything for non-single-decode launches (so KV `hist_rows` or
-    // chunk-size transitions never double peak Arena footprint).
+    // families (old KV `layer_shapes`, tail prefill chunks, excess LRU decode
+    // families) BEFORE `prepare_chain_step` builds or allocates anything.
     let step_keys: Vec<BarLayoutKey> = steps
         .iter()
         .map(|step| step_layout_key(prepared, decoder, step))
         .collect::<Result<Vec<_>, _>>()?;
     let single_decode = step_keys.len() == 1 && decodes(step_keys[0].m);
-    if !single_decode {
-        evict_inactive_prefill_caches(bound_bar, &step_keys);
-    }
+    evict_stale_families(bound_bar, &step_keys, single_decode);
 
     // Prepare families, scratch buffers, and once-per-step control uploads.
     let mut prepped: Vec<PreparedChainStep> = Vec::with_capacity(steps.len());
@@ -5604,8 +6667,9 @@ pub(crate) fn queue_sealed_chain(
     }
 
     // Borrow the decode ring if this is a 1-step decode launch (reused scratch);
-    // otherwise allocate ONE shared `NativeGraphFamilySlot` + `ffn_in_buf` +
-    // `ffn_out_buf` per distinct `m` across the whole chain (saving ~70+ MiB!).
+    // otherwise bind ONE shared `NativeGraphFamilySlot` per distinct family into
+    // `bound_bar.workspace_arena` via `new_slot_in` (zero fresh device workspace
+    // bytes even across concurrent `Behind::NextChunk` flights or tail chunks).
     let ring_family = (prepped.len() == 1 && prepped[0].ring_idx.is_some())
         .then(|| prepped[0].family.clone());
     let mut ring_guard = ring_family
@@ -5641,11 +6705,7 @@ pub(crate) fn queue_sealed_chain(
                     .take();
                 let slot = match reused {
                     Some(s) => s,
-                    None => ps
-                        .family
-                        .family
-                        .new_slot(charges, &[])
-                        .map_err(|e| format!("bar shared_slot(m={}): {e}", ps.m))?,
+                    None => bar_new_slot(bound_bar, &ps.family.family, &[])?,
                 };
                 shared_slots.insert(fid, (ps.family.clone(), slot));
             }

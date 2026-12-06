@@ -1,15 +1,15 @@
 //! Prediction blocks sharing the target's token tables: packaged
 //! separately, or stored after the target's last block in its own file.
 
-use super::{Error, FAMILY_ID, exit_norm, hyper_site, mix_input, recognize};
+use super::{Error, FAMILY_ID, exit_norm, hyper_site, mix_input, qsa_reads, recognize};
 use magnitude_artifacts::gguf::Directory;
 use magnitude_family_common::{Metadata, Tensors};
 use magnitude_family_contracts::{
     Block, Head, HeadBlock, HeadChain, HeadComponent, HeadHistory, HeadInput, HeadReadout,
     HyperConnectionMixing, ModelDefinition, Operator, OutputForm, ResidualForm, Sublayer,
-    VocabularyProjection,
+    VocabularyProjection, WeightDescriptor,
 };
-use magnitude_family_qwen::{Geometry, Weight, product};
+use magnitude_family_qwen::{Geometry, product};
 
 /// Bind a separate prediction package to its Qwen4 `target`: the draft head
 /// it is. A package that is not a head of this target is a mismatch.
@@ -22,10 +22,9 @@ pub fn inspect_head(draft: &Directory, target: &ModelDefinition) -> Result<Head,
     }
     let m = Metadata::new(draft, FAMILY_ID);
     // The prediction package repeats its target's attention layout, which its
-    // own unselected attention does not read.
+    // own attention block does not read.
     m.ignore("full_attention_interval");
     m.ignore("attention.recurrent_layers");
-    m.ignore("attention.indexer.top_k");
     if m.integer("nextn_predict_layers")? != 1
         || m.integer("block_count")? != target.decoder.blocks.len() as u64 + 1
         || m.optional_flag("nextn_shared_target_tensors")? != Some(true)
@@ -36,16 +35,14 @@ pub fn inspect_head(draft: &Directory, target: &ModelDefinition) -> Result<Head,
     }
     let prefix = format!("blk.{}.", target.decoder.blocks.len());
     let mut tensors = Tensors::new(&m)?;
-    let head = prediction_head(&m, target, HeadComponent::Draft, &mut |name, shape| {
-        Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
-    })?;
+    let head = prediction_head(&m, target, HeadComponent::Draft, &mut tensors, &prefix)?;
     m.finish()?;
     tensors.finish()?;
     Ok(head)
 }
 
 /// The prediction head after `target`'s last block, read from `m` with
-/// `weight` binding its block's roles: a separate package's
+/// `tensors` binding its block's roles under `prefix`: a separate package's
 /// (`HeadComponent::Draft`), whose disagreement with the target is a
 /// mismatch, or the target file's own (`HeadComponent::Target`), whose
 /// disagreement is a header that contradicts itself.
@@ -53,7 +50,8 @@ pub(crate) fn prediction_head(
     m: &Metadata,
     target: &ModelDefinition,
     component: HeadComponent,
-    weight: &mut Weight,
+    tensors: &mut Tensors,
+    prefix: &str,
 ) -> Result<Head, Error> {
     let refuse = |message: &str| match component {
         HeadComponent::Draft => Error::mismatch(message),
@@ -68,7 +66,8 @@ pub(crate) fn prediction_head(
             "prediction target does not use low-rank gated mixing",
         ));
     };
-    let geometry = Geometry::read(m, true)?;
+    let routed = m.optional_count("expert_count")?.unwrap_or(0) > 0;
+    let geometry = Geometry::read(m, routed)?;
     if geometry.hidden != decoder.hidden
         || m.integer("hyper_connection.count")? != form.streams
         || m.integer("hyper_connection.low_rank")? != rank
@@ -78,12 +77,22 @@ pub(crate) fn prediction_head(
     }
     let hidden = decoder.hidden;
     let wide = product(&[hidden, form.streams])?;
-    let input = HeadInput::Combine {
-        embedding_norm: geometry.rms(weight("nextn.enorm.weight", &[hidden])?),
-        hidden_norm: geometry.rms(weight("nextn.hnorm.weight", &[wide])?),
-        combine: weight("nextn.eh_proj.weight", &[hidden, product(&[2, hidden])?])?,
+    let input = {
+        let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+            Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+        };
+        HeadInput::Combine {
+            embedding_norm: geometry.rms(weight("nextn.enorm.weight", &[hidden])?),
+            hidden_norm: geometry.rms(weight("nextn.hnorm.weight", &[wide])?),
+            combine: weight("nextn.eh_proj.weight", &[hidden, product(&[2, hidden])?])?,
+        }
     };
-    let attention = geometry.attention(weight)?;
+    let mut attention = {
+        let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+            Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+        };
+        geometry.attention(&mut weight)?
+    };
     let target_attention = decoder
         .sublayers()
         .find_map(|(_, sublayer)| match &sublayer.op {
@@ -101,48 +110,106 @@ pub(crate) fn prediction_head(
             "prediction attention geometry differs from its target",
         ));
     }
-    let feed_forward = geometry.feed_forward(weight, geometry.intermediate)?;
-    let target_feed_forward = decoder
-        .sublayers()
-        .find_map(|(_, sublayer)| match &sublayer.op {
-            Operator::RoutedFfn(ffn) => Some(ffn),
-            _ => None,
-        })
-        .ok_or_else(|| refuse("prediction target has no routed feed-forward"))?;
-    let Operator::RoutedFfn(ffn) = &feed_forward else {
-        return Err(refuse("prediction head must use routed feed-forward"));
+    let ratios = m.counts("attention.compress_ratios")?;
+    let Some(&block_ratio) = ratios
+        .len()
+        .eq(&(decoder.blocks.len() + 1))
+        .then(|| ratios.last())
+        .flatten()
+    else {
+        return Err(refuse(
+            "prediction head compress ratios must cover the target and prediction block",
+        ));
     };
-    if ffn.experts != target_feed_forward.experts
-        || ffn.selected != target_feed_forward.selected
-        || ffn.intermediate != target_feed_forward.intermediate
-    {
-        return Err(refuse("prediction expert geometry differs from its target"));
+    let indexer_width = m.integer("attention.indexer.key_length")?;
+    let indexer_heads = m.integer("attention.indexer.head_count")?;
+    if block_ratio == 0 {
+        // Packages with compress_ratio == 0 on the prediction block retain the
+        // indexer weights even though they use ordinary causal attention.
+        m.ignore("attention.indexer.top_k");
+        for (name, shape) in [
+            ("indexer.k_norm.weight", vec![indexer_width]),
+            ("indexer.k_proj.weight", vec![indexer_width, hidden]),
+            ("indexer.q_norm.weight", vec![indexer_width]),
+            (
+                "indexer.q_proj.weight",
+                vec![product(&[indexer_heads, indexer_width])?, hidden],
+            ),
+        ] {
+            tensors.bind(&format!("{prefix}{name}"), &shape)?;
+        }
+    } else {
+        let selected = m.integer("attention.indexer.top_k")?;
+        let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+            Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+        };
+        attention.history[0].reads = qsa_reads(
+            &geometry,
+            &mut weight,
+            indexer_heads,
+            indexer_width,
+            selected,
+            block_ratio,
+        )?;
+    }
+    let feed_forward = {
+        let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+            Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+        };
+        geometry.feed_forward(&mut weight, geometry.intermediate)?
+    };
+    match &feed_forward {
+        Operator::RoutedFfn(ffn) => {
+            let target_feed_forward = decoder
+                .sublayers()
+                .find_map(|(_, sublayer)| match &sublayer.op {
+                    Operator::RoutedFfn(ffn) => Some(ffn),
+                    _ => None,
+                })
+                .ok_or_else(|| refuse("prediction target has no routed feed-forward"))?;
+            if ffn.experts != target_feed_forward.experts
+                || ffn.selected != target_feed_forward.selected
+                || ffn.intermediate != target_feed_forward.intermediate
+            {
+                return Err(refuse("prediction expert geometry differs from its target"));
+            }
+        }
+        Operator::DenseFfn(ffn) => {
+            let target_feed_forward = decoder
+                .sublayers()
+                .find_map(|(_, sublayer)| match &sublayer.op {
+                    Operator::DenseFfn(ffn) => Some(ffn),
+                    _ => None,
+                })
+                .ok_or_else(|| refuse("prediction target has no dense feed-forward"))?;
+            if ffn.intermediate != target_feed_forward.intermediate {
+                return Err(refuse("prediction dense geometry differs from its target"));
+            }
+        }
+        _ => return Err(refuse("unsupported prediction head feed-forward")),
     }
 
+    let attn_site = hyper_site(&geometry, tensors, prefix, "hc_attn", form.streams, rank, true)?;
+    let ffn_site = hyper_site(&geometry, tensors, prefix, "hc_ffn", form.streams, rank, true)?;
+    let output_norm = exit_norm(hyper_site(
+        &geometry,
+        tensors,
+        prefix,
+        "nextn.hc_head",
+        form.streams,
+        rank,
+        false,
+    )?);
     let block = Block {
         sublayers: vec![
             Sublayer {
-                input: mix_input(hyper_site(
-                    &geometry,
-                    weight,
-                    "hc_attn",
-                    form.streams,
-                    rank,
-                    true,
-                )?),
+                input: mix_input(attn_site),
                 op: Operator::Attention(Box::new(attention)),
                 post_conv: None,
                 output: OutputForm::Scatter,
             },
             Sublayer {
-                input: mix_input(hyper_site(
-                    &geometry,
-                    weight,
-                    "hc_ffn",
-                    form.streams,
-                    rank,
-                    true,
-                )?),
+                input: mix_input(ffn_site),
                 op: feed_forward,
                 post_conv: None,
                 output: OutputForm::Scatter,
@@ -150,33 +217,6 @@ pub(crate) fn prediction_head(
         ],
         transition: None,
     };
-    let output_norm = exit_norm(hyper_site(
-        &geometry,
-        weight,
-        "nextn.hc_head",
-        form.streams,
-        rank,
-        false,
-    )?);
-    // Published packages retain the indexer weights even though the prediction
-    // block declares compression ratio zero and uses ordinary causal attention.
-    let ratios = m.counts("attention.compress_ratios")?;
-    if ratios.len() != decoder.blocks.len() + 1 || ratios.last() != Some(&0) {
-        return Err(refuse("prediction head must declare unselected attention"));
-    }
-    let indexer_width = m.integer("attention.indexer.key_length")?;
-    let indexer_heads = m.integer("attention.indexer.head_count")?;
-    for (name, shape) in [
-        ("indexer.k_norm.weight", vec![indexer_width]),
-        ("indexer.k_proj.weight", vec![indexer_width, hidden]),
-        ("indexer.q_norm.weight", vec![indexer_width]),
-        (
-            "indexer.q_proj.weight",
-            vec![product(&[indexer_heads, indexer_width])?, hidden],
-        ),
-    ] {
-        weight(name, &shape)?;
-    }
     let head = Head {
         blocks: vec![HeadBlock {
             residual: decoder.residual.clone(),

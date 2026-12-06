@@ -198,6 +198,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Err(error);
         }
         self.activate_components();
+        if encodes.is_empty() {
+            self.idle_optional();
+        }
         Ok(encodes)
     }
 

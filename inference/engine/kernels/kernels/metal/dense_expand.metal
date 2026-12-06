@@ -57,7 +57,8 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 // form past the GEMV reads.
 #define PROJECTION_OPERANDS                                                             \
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_F), k = uint(SEISMIC_DIM_H); \
-    projection::Rms<activation_element, norm_element, projection::SelectedRows> raw{residual,   \
+    projection::InputOf<activation_element, norm_element, projection::SelectedRows,     \
+        SEISMIC_DIM_NM, SEISMIC_DIM_PT>::type raw{residual,                             \
         SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, norm, SEISMIC_NORM_STRIDE_0, \
         as_type<float>(uint(SEISMIC_PARAM_EPS)), k, {out_rows}};                        \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \

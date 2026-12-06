@@ -172,13 +172,21 @@ fn submit<F: ProgramFamily>(
         }
     };
     submitted.map_err(|failure| match failure {
-        SubmitFailure::Refused(DomainError::Capacity(capacity), bindings) => SubmitFailure::Refused(
-            DomainError::Invariant(magnitude_executor::InvariantError {
-                context: "reserved domain submission",
-                detail: format!("reserved capacity became unavailable: {capacity}"),
-            }),
-            bindings,
-        ),
+        SubmitFailure::Refused(DomainError::Capacity(capacity), bindings)
+            if !matches!(
+                capacity.resource,
+                magnitude_executor::ResourceKind::DeviceMemory
+                    | magnitude_executor::ResourceKind::HostStaging
+            ) =>
+        {
+            SubmitFailure::Refused(
+                DomainError::Invariant(magnitude_executor::InvariantError {
+                    context: "reserved domain submission",
+                    detail: format!("reserved capacity became unavailable: {capacity}"),
+                }),
+                bindings,
+            )
+        }
         other => other,
     })
 }

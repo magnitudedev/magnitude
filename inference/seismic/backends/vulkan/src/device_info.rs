@@ -67,11 +67,13 @@ pub struct FormationTarget {
     /// `attention_decode_k8v4` by +17.67%).
     pub merge_maximal_reconvergence_returns: bool,
     /// Inline helper function calls in shipped SPIR-V (`InlineExhaustive` +
-    /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE`, without
-    /// `MergeReturn` or float rewrites): set on `vk::DriverId::MESA_RADV`,
-    /// where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
-    /// exhibits exponential compile time and multi-gigabyte memory blowup on
-    /// deeply nested SPIR-V call graphs (such as segmented `projection_gemm`).
+    /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE`, preceded
+    /// by `DeadBranchElim` + `MergeReturn` whenever a called helper has an
+    /// early return so `InlineExhaustive` can inline it without hitting its
+    /// `PrettyPrint` warning path): set on `vk::DriverId::MESA_RADV`, where
+    /// Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits
+    /// exponential compile time and multi-gigabyte memory blowup on deeply
+    /// nested SPIR-V call graphs (such as segmented `projection_gemm`).
     pub inline_calls: bool,
 }
 

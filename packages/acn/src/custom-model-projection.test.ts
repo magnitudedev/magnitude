@@ -354,7 +354,11 @@ describe("local models state", () => {
     } as never],
   })
 
-  const assessments = (modelIds: readonly string[], drafterWithheld = false) => ({
+  const assessments = (
+    modelIds: readonly string[],
+    drafterWithheld = false,
+    drafter: Record<string, unknown> = { _tag: "None" },
+  ) => ({
     revision: 1,
     environmentId: "environment",
     measurement: { _tag: "Measured" },
@@ -372,7 +376,7 @@ describe("local models state", () => {
           profiles: [{
             _tag: "Fits",
             assessmentId: `a-${modelId}`,
-            drafter: { _tag: "None" },
+            drafter,
             memory: [],
             memoryBreakdown: { weightsBytes: 0, contextBytes: 0, overheadBytes: 0 },
             placement: { deviceBytes: 0, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
@@ -496,39 +500,87 @@ describe("local models state", () => {
     expect(complete?.missingProjectorBytes).toEqual(Option.none())
   })
 
-  it("reports a drafter withheld before an Explore model is installed, as assessment works it out per model", () => {
+  it("derives speculativeMethod from assessment.drafter and excludes withheld drafter bytes on uninstalled Explore models", () => {
     const modelId = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q8_K_XL.gguf"
+    const targetAndProjectorBytes = 4_200_000_000
+    const drafterBytes = 790_000_000
+    const totalBytes = targetAndProjectorBytes + drafterBytes
     const explore = exploreEntry(modelId, "qwen3.5-4b", {
       displayName: "Qwen3.5 4B",
       variantLabel: "Q8",
+      quant: {
+        repository: "unsloth/Qwen3.5-4B-MTP-GGUF",
+        revision: "rev1",
+        path: "Qwen3.5-4B-UD-Q8_K_XL.gguf",
+        name: "UD-Q8_K_XL",
+        downloadBytes: targetAndProjectorBytes,
+        projector: Option.some({ path: "mmproj.gguf", sizeBytes: 600_000_000 }),
+      },
+      drafter: Option.some({
+        method: { _tag: "DFlash2" },
+        reference: {
+          _tag: "HuggingFace",
+          repository: "magnitudedev/Qwen3.5-4B-DFlash2-GGUF",
+          commit: "dflash2rev",
+          path: "Qwen3.5-4B-DFlash2.gguf",
+        },
+        repository: "magnitudedev/Qwen3.5-4B-DFlash2-GGUF",
+        sizeBytes: drafterBytes,
+      }),
       desired: {
         metadata: {
           format: "gguf",
           architecture: "qwen35moe",
           quantization: "q8_0",
           quantizationName: "Q8_0",
-          storageBytes: 2_679_710_688,
+          storageBytes: totalBytes,
           maximumContextLength: Option.some(131_072),
         },
         profile: { contextLength: 131_072 },
-        speculativeMethod: Option.none(),
+        speculativeMethod: Option.some({ _tag: "DFlash2" }),
       },
     })
-    const offered = projectLocalModels({
+
+    const withheld = projectLocalModels({
       source: { ...sources([]), exploreModels: [explore] },
-      assessment: assessments([modelId], true),
+      assessment: assessments([modelId], true, { _tag: "None" }),
       runtime: [],
       config: customModelsConfig(),
       downloads: [],
     }).models[0]
-    expect([offered?.drafterWithheld, offered?.storageBytes, offered?.acquisitionState._tag]).toEqual([
-      true,
-      2_679_710_688,
-      "NotInstalled",
-    ])
+    expect(withheld?.drafterWithheld).toBe(true)
+    expect(withheld?.storageBytes).toBe(targetAndProjectorBytes)
+    expect(withheld?.acquisitionState._tag).toBe("NotInstalled")
+    expect(withheld?.servingState._tag).toBe("Assessed")
+    if (withheld?.servingState._tag === "Assessed") {
+      expect(withheld.servingState.speculativeMethod).toEqual(Option.none())
+      expect(withheld.servingState.metadata.storageBytes).toBe(targetAndProjectorBytes)
+    }
+
+    // Even if a stale assessment still carried a Bound verdict alongside drafterWithheld, the projection clears speculativeMethod.
+    const staleWithheld = projectLocalModels({
+      source: { ...sources([]), exploreModels: [explore] },
+      assessment: assessments([modelId], true, { _tag: "Bound", method: { _tag: "DFlash2" }, memoryBytes: drafterBytes }),
+      runtime: [],
+      config: customModelsConfig(),
+      downloads: [],
+    }).models[0]
+    expect(staleWithheld?.drafterWithheld).toBe(true)
+    expect(staleWithheld?.servingState._tag === "Assessed" && staleWithheld.servingState.speculativeMethod).toEqual(Option.none())
+
+    const bound = projectLocalModels({
+      source: { ...sources([]), exploreModels: [explore] },
+      assessment: assessments([modelId], false, { _tag: "Bound", method: { _tag: "DFlash2" }, memoryBytes: drafterBytes }),
+      runtime: [],
+      config: customModelsConfig(),
+      downloads: [],
+    }).models[0]
+    expect(bound?.drafterWithheld).toBe(false)
+    expect(bound?.storageBytes).toBe(totalBytes)
+    expect(bound?.servingState._tag === "Assessed" && bound.servingState.speculativeMethod).toEqual(Option.some({ _tag: "DFlash2" }))
   })
 
-  it("clears drafterWithheld when an attached drafter (such as built-in MTP heads) is active", () => {
+  it("clears drafterWithheld and preserves bound MTP speculativeMethod when an attached drafter is active", () => {
     const modelId = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
     const source = customSource(nativeCustomModel({
       modelId,
@@ -542,13 +594,14 @@ describe("local models state", () => {
     }))
     const projected = projectLocalModels({
       source: sources([source]),
-      assessment: assessments([modelId], true),
+      assessment: assessments([modelId], true, { _tag: "Bound", method: { _tag: "Mtp" }, memoryBytes: 256_000_000 }),
       runtime: [],
       config: customModelsConfig(),
       downloads: [],
     }).models[0]
     expect(Option.isSome(projected?.drafter ?? Option.none())).toBe(true)
     expect(projected?.drafterWithheld).toBe(false)
+    expect(projected?.servingState._tag === "Assessed" && projected.servingState.speculativeMethod).toEqual(Option.some({ _tag: "Mtp" }))
   })
 
   it("lists Explore models with their legacy aliases and moves hidden copies out of models", () => {

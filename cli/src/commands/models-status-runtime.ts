@@ -390,12 +390,11 @@ const sourceDetail = (model: LocalModel): string => Option.match(model.origin, {
   },
 })
 
-const attachedDrafterLabel = (model: LocalModel): string => Option.isNone(model.drafter)
-  ? Option.getOrElse(drafterWithheldNote(model), () =>
-      model.drafterChoice._tag === "Auto" && !model.drafterPending
-        ? Option.match(customModelDrafterOffer(model), { onNone: () => "None", onSome: ({ label }) => `None · ${label}` })
-        : Option.getOrElse(drafterSummary(model), () => "None"))
-  : Option.getOrElse(drafterSummary(model), () => "None")
+const attachedDrafterLabel = (model: LocalModel): string =>
+  Option.getOrElse(drafterWithheldNote(model), () =>
+    Option.isNone(model.drafter) && model.drafterChoice._tag === "Auto" && !model.drafterPending
+      ? Option.match(customModelDrafterOffer(model), { onNone: () => "None", onSome: ({ label }) => `None · ${label}` })
+      : Option.getOrElse(drafterSummary(model), () => "None"))
 
 /** The drafter this model uses: none when turned off, the named one, or under auto the attached or preselected one. */
 const currentDrafter = (model: LocalModel, candidates: readonly DrafterCandidate[]): Option.Option<DrafterReference> => {

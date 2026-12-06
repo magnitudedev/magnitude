@@ -26,7 +26,7 @@ use magnitude_engine::fingerprint::ModelFingerprint as EngineModelFingerprint;
 use magnitude_engine::options::{ModelMethod, PROFILE_SEQUENCES};
 use magnitude_executor::assessment::{DomainFit, ExecutionFit, ExecutionShortfall, PerformanceEstimate};
 use magnitude_service_contracts::models::{
-    AssessmentEnvironmentId, ColdExperts, ContextChoice, DrafterVerdict,
+    AssessmentEnvironmentId, ColdExperts, ContextChoice, DrafterVerdict, DrafterWithheldReason,
     InstalledModelPackages as _, KernelStatic, KnownUnsupportedReason, MemoryAssessment,
     MemoryBreakdown, ModelAssessment, ModelAssessmentId, ModelAssessmentProfile, ModelBundleInput,
     ModelCapabilities, ModelFailure, ModelFingerprint, ModelPackageOperand, ModelPerformance,
@@ -118,7 +118,7 @@ pub struct ModelAssessor {
     models: Arc<ManagedModelStore>,
     model_domains: Arc<ModelDomainResolver>,
     release_catalog: Arc<ReleaseCatalog>,
-    environment: std::sync::RwLock<Arc<AssessmentEnvironment>>,
+    environment: tokio::sync::watch::Sender<Arc<AssessmentEnvironment>>,
     work_gates: super::KeyedGate<String>,
     /// Shared per-(structure, bundle) preparation cache so the assessment pool, candidate drafter
     /// checks and post-measurement refinishes never prepare the same bundle twice.
@@ -138,11 +138,12 @@ impl ModelAssessor {
         release_catalog: Arc<ReleaseCatalog>,
         environment: Arc<AssessmentEnvironment>,
     ) -> Self {
+        let (environment, _) = tokio::sync::watch::channel(environment);
         Self {
             models,
             model_domains,
             release_catalog,
-            environment: std::sync::RwLock::new(environment),
+            environment,
             work_gates: super::KeyedGate::new(),
             preparations: std::sync::Mutex::new(super::BoundedMap::new(
                 MAX_PREPARATION_CACHE_ENTRIES,
@@ -152,26 +153,31 @@ impl ModelAssessor {
 
     /// The environment new work is assessed in.
     pub fn environment(&self) -> Arc<AssessmentEnvironment> {
-        Arc::clone(
-            &self
-                .environment
-                .read()
-                .expect("assessment environment lock poisoned"),
-        )
+        Arc::clone(&self.environment.borrow())
+    }
+
+    /// Observe transitions to new assessment environments (such as when hardware measurements
+    /// finish and [`Self::adopt`] moves the assessor to a measured environment).
+    pub fn watch_environment(&self) -> tokio::sync::watch::Receiver<Arc<AssessmentEnvironment>> {
+        self.environment.subscribe()
     }
 
     /// Assess new work under `stored`, what the stored records give assessment now
     /// ([`AssessmentEnvironment::stored`]). The new environment when its identity differs from
     /// the current one's; `None` when the records change nothing of it.
     pub fn adopt(&self, stored: AssessmentSetup) -> Option<Arc<AssessmentEnvironment>> {
-        let mut current = self
-            .environment
-            .write()
-            .expect("assessment environment lock poisoned");
-        let next = current.stored(stored);
-        let moved = next.id != current.id;
-        *current = Arc::new(next);
-        moved.then(|| Arc::clone(&current))
+        let mut moved = None;
+        self.environment.send_if_modified(|current| {
+            let next = current.stored(stored);
+            let changed = next.id != current.id;
+            let next = Arc::new(next);
+            if changed {
+                moved = Some(Arc::clone(&next));
+            }
+            *current = next;
+            changed
+        });
+        moved
     }
 
     pub fn models(&self) -> &Arc<ManagedModelStore> {
@@ -224,6 +230,14 @@ impl ModelAssessor {
         subject: &magnitude_service_contracts::models::ModelAssessmentSubject,
     ) -> bool {
         self.model_domains.awaits_explore_drafter_fit(subject)
+    }
+
+    /// Why `model_id` is currently withheld from using its recommended drafter, if withheld.
+    pub fn model_drafter_withheld_reason(
+        &self,
+        model_id: &magnitude_service_contracts::models::ModelId,
+    ) -> Option<DrafterWithheldReason> {
+        self.model_domains.model_drafter_withheld_reason(model_id)
     }
 
     /// Whether `model_id` is currently withheld from using its recommended drafter.

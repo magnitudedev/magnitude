@@ -1256,6 +1256,19 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         self.parks.push((GraphTimeline::Publish(self.scope), port));
     }
 
+    /// A conditional publication of this layer's site request
+    /// (`GraphDraft::publish_under`): a submission boundary where parks are
+    /// when every condition holds, nothing where kernels wait in place.
+    fn publish_under(
+        &mut self,
+        graph: &mut G,
+        conditions: &[(&NativePort, u64, seismic::LaunchEncoding)],
+    ) -> Result<(), GraphError> {
+        let port = graph.publish_under(conditions)?;
+        self.parks.push((GraphTimeline::Publish(self.scope), port));
+        Ok(())
+    }
+
     /// The decode landing launch of the choices the route's file request
     /// names absent (`routed_land`), after its park. Where the bank places,
     /// its threadgroups convert each absent expert's record from staging
@@ -1285,13 +1298,46 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         self.land_inner(graph, step, policy, file, land_grid, sources, records, inline_site, shape, constants)
     }
 
-    /// Publishes a site request already written by `routed_route_streamed` or
-    /// `routed_land` where parks are submission boundaries (Vulkan); a no-op
+    /// Publishes an inline site request right after `routed_route_streamed`
+    /// when the layer is not whole (`POLICY_WHOLE == 0`) and is resolved at
+    /// route (`POLICY_RESOLVED == 1`, so `routed_land` is skipped and
+    /// `routed_route_streamed` already wrote the site request with
+    /// `land_grid[0] == 0`). Mutually exclusive with [`Self::publish_site`],
+    /// so CPU expert work overlaps `routed_gate_up_part` and
+    /// `routed_output_project` on boundary-parked backends (Vulkan); a no-op
     /// on backends that park in kernels (CUDA, Metal) or unsited layers.
-    pub(crate) fn publish_site(&mut self, graph: &mut G) {
+    pub(crate) fn publish_site_early(&mut self, graph: &mut G, policy: &NativePort) -> Result<(), GraphError> {
         if self.entries.site.is_some() {
-            self.publish(graph);
+            self.publish_under(
+                graph,
+                &[
+                    (policy, magnitude_kernels::constants::POLICY_WHOLE, seismic::LaunchEncoding::WhileClear),
+                    (policy, magnitude_kernels::constants::POLICY_RESOLVED, seismic::LaunchEncoding::WhileSet),
+                ],
+            )?;
         }
+        Ok(())
+    }
+
+    /// Publishes an inline site request right after `routed_land` when the
+    /// layer is neither whole (`POLICY_WHOLE == 0`) nor resolved at route
+    /// (`POLICY_RESOLVED == 0`). Mutually exclusive with
+    /// [`Self::publish_site_early`]: across all `(POLICY_WHOLE, POLICY_RESOLVED)`
+    /// states, exactly one publication fires whenever `POLICY_WHOLE == 0`
+    /// (matching `ParkKind::Site` on `routed_output_sited`) and zero fire when
+    /// `POLICY_WHOLE == 1`. A no-op on backends that park in kernels (CUDA,
+    /// Metal) or unsited layers.
+    pub(crate) fn publish_site(&mut self, graph: &mut G, policy: &NativePort) -> Result<(), GraphError> {
+        if self.entries.site.is_some() {
+            self.publish_under(
+                graph,
+                &[
+                    (policy, magnitude_kernels::constants::POLICY_WHOLE, seismic::LaunchEncoding::WhileClear),
+                    (policy, magnitude_kernels::constants::POLICY_RESOLVED, seismic::LaunchEncoding::WhileClear),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1540,7 +1586,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             constants,
         )?;
         if inline_site {
-            self.publish_site(graph);
+            self.publish_site(graph, &step.ports.policy)?;
             Ok(())
         } else {
             let snapshot = step.locals.snapshot();

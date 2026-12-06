@@ -1002,6 +1002,7 @@ fn dense_output_specialization_on(
         scoped_projection_specialization_on::<dense_output::Entry>(device, statics, mapping, true)
             .with_static("DS", 0);
     let specialization = with_absent_bounds(device, specialization, &["DB"]);
+    let specialization = joined(device, specialization);
     with_single_projection::<dense_output::Entry>(device, specialization, mapping)
 }
 
@@ -1113,6 +1114,7 @@ fn dense_expand_specialization_on(
             .with_static("US", 0);
     let specialization = with_glu_limit(device, specialization, 0);
     let specialization = with_absent_bounds(device, specialization, &["GB", "UB"]);
+    let specialization = formed(device, specialization, row_width(statics));
     with_dense_projection::<dense_expand::Entry>(device, specialization, mapping)
 }
 
@@ -2492,6 +2494,7 @@ fn dense_output_call(
     let out = kernel
         .call(&charges, dense_output::Args {
             residual: &f32_tensor(device, &[rows, h], residual),
+            inject: &f32_tensor(device, &[out_rows.len(), 0], &[]),
             product: &act_tensor(device, act, &[out_rows.len(), f], product),
             down_weight: &down.tensor(device),
             out_rows: &i32_tensor(device, &[out_rows.len()], out_rows),
@@ -7703,6 +7706,7 @@ fn time_dense_output(
     {
         return None;
     }
+    let inject = f32_tensor(device, &[rows, 0], &[]);
     let point = seismic::TuningPoint {
         label: format!("m{rows}"),
         weight: 1.0,
@@ -7711,6 +7715,7 @@ fn time_dense_output(
         workload: seismic::WorkloadRotation::All,
         rotation: vec![dense_output::Args {
             residual: &residual,
+            inject: &inject,
             product: &product,
             down_weight: weight,
             out_rows: &out_rows,

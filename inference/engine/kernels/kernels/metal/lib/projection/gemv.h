@@ -905,12 +905,15 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
     const uint first_row = ((tile * SIMDGROUPS + sg) * (32u / LANES) + group) * R;
     const bool active = first_row < rows;
     const uint packets = k >> 5u;
+    constexpr bool preload_before_stage = !(PAIRED && R >= 4u);
     gemv_rows<W, U, PAIRED, R, (R == 1u)> at;
     gemv_packets<W, U, PAIRED, R> current;
     if (active) {
         at.locate(w, u, first_row, rows);
-        if (sub < packets)
-            current.load(w, u, at, sub);
+        if constexpr (preload_before_stage) {
+            if (sub < packets)
+                current.load(w, u, at, sub);
+        }
     }
     typename early<Out>::values loaded = {};
     if (gemv_emit<false>::template ahead<PAIRED, R, 1u, LANES>() && active && sub < R && first_row + sub < rows)
@@ -924,6 +927,10 @@ inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, t
         const RegPairOrderedNorm<RawIn> in{raw, 0u, inv0, inv0};
         gemv_stage<1u>(in, 1u, 0u, packets, words, sg * 32u + lane, SIMDGROUPS * 32u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if constexpr (!preload_before_stage) {
+        if (active && sub < packets)
+            current.load(w, u, at, sub);
     }
     float acc[R][1], acc2[R][1];
     PROJECTION_UNROLL
@@ -969,7 +976,7 @@ struct RowOffsetOut {
 };
 
 template <typename W0, typename W1, bool PAIRED, uint ROWS, uint MAXM, uint LANES, int RECIPE, uint SIMDGROUPS,
-    typename RawIn, typename Out>
+    uint STATIC_K = 0u, typename RawIn, typename Out>
 __attribute__((noinline))
 static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread const Out &out,
     thread const Weights<W0> &w0, thread const Weights<W1> &w1, uint m, uint n, uint k, uint tile,
@@ -977,38 +984,47 @@ static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread cons
     static_assert(!(MAXM > 8u && gemv_recipe<W0>::value), "gemv_recipe_rows supports at most 8 rows");
     constexpr bool USE_BATCH = (MAXM > 8u) && !gemv_recipe<W0>::value;
     if constexpr (RECIPE == 0 && !gemv_recipe<W0>::value) {
-        if constexpr (MAXM == 1u) {
-            if (m == 1u && k > 0u && (k & 31u) == 0u && (k >> 5u) <= mixed_gemv_stage_packet_rows) {
+        constexpr bool PRESTAGED_ONLY = (MAXM == 1u) && (STATIC_K > 0u) && ((STATIC_K & 31u) == 0u)
+            && ((STATIC_K >> 5u) <= mixed_gemv_stage_packet_rows);
+        if constexpr (PRESTAGED_ONLY) {
+            if (m == 1u) {
                 gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS>(
                     raw, out, w0, w1, n, k, tile, shared, sg, lane);
-                return;
-            }
-        }
-        constexpr uint min_shared_bytes = USE_BATCH ? gemv_batch_shared_bytes
-            : ((MAXM == 1u) ? 1024u : ((MAXM == 2u) ? 1536u : ((MAXM == 4u) ? 2560u : 4608u)));
-        const uint avail_bytes = metal::max(min_shared_bytes,
-            metal::min(((k + 31u) >> 5u) * MAXM, mixed_gemv_stage_packet_rows) * 64u);
-        threadgroup float *smem = reinterpret_cast<threadgroup float *>(shared);
-        raw.ordered_inverses_sram(m, smem, smem, avail_bytes >> 2u, sg, lane, SIMDGROUPS);
-        if (sg == 0u && lane < MAXM)
-            inv_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        SharedOrderedNorm<RawIn> input{raw, inv_smem};
-        if constexpr (USE_BATCH) {
-            constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
-            unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
-                input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
-        } else if constexpr (MAXM == 8u && PAIRED && ROWS > 2u) {
-            for (uint base = 0u; base < m; base += 4u) {
-                const uint chunk = metal::min(4u, m - base);
-                const RowOffsetIn<SharedOrderedNorm<RawIn>> sliced_in{input, base};
-                const RowOffsetOut<Out> sliced_out{out, base};
-                gemv_body<W0, W1, PAIRED, ROWS, 4u, LANES, false, false, mixed_gemv_stage_packet_rows>(
-                    sliced_in, sliced_out, w0, w1, chunk, n, k, tile, shared, SIMDGROUPS, sg, lane);
             }
         } else {
-            gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows>(
-                input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            if constexpr (MAXM == 1u) {
+                if (m == 1u && k > 0u && (k & 31u) == 0u && (k >> 5u) <= mixed_gemv_stage_packet_rows) {
+                    gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS>(
+                        raw, out, w0, w1, n, k, tile, shared, sg, lane);
+                    return;
+                }
+            }
+            constexpr uint min_shared_bytes = USE_BATCH ? gemv_batch_shared_bytes
+                : ((MAXM == 1u) ? 1024u : ((MAXM == 2u) ? 1536u : ((MAXM == 4u) ? 2560u : 4608u)));
+            const uint avail_bytes = metal::max(min_shared_bytes,
+                metal::min(((k + 31u) >> 5u) * MAXM, mixed_gemv_stage_packet_rows) * 64u);
+            threadgroup float *smem = reinterpret_cast<threadgroup float *>(shared);
+            raw.ordered_inverses_sram(m, smem, smem, avail_bytes >> 2u, sg, lane, SIMDGROUPS);
+            if (sg == 0u && lane < MAXM)
+                inv_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            SharedOrderedNorm<RawIn> input{raw, inv_smem};
+            if constexpr (USE_BATCH) {
+                constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
+                unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
+                    input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            } else if constexpr (MAXM == 8u && PAIRED && ROWS > 2u) {
+                for (uint base = 0u; base < m; base += 4u) {
+                    const uint chunk = metal::min(4u, m - base);
+                    const RowOffsetIn<SharedOrderedNorm<RawIn>> sliced_in{input, base};
+                    const RowOffsetOut<Out> sliced_out{out, base};
+                    gemv_body<W0, W1, PAIRED, ROWS, 4u, LANES, false, false, mixed_gemv_stage_packet_rows>(
+                        sliced_in, sliced_out, w0, w1, chunk, n, k, tile, shared, SIMDGROUPS, sg, lane);
+                }
+            } else {
+                gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows>(
+                    input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            }
         }
     } else {
         constexpr uint min_shared_bytes = USE_BATCH ? gemv_batch_shared_bytes

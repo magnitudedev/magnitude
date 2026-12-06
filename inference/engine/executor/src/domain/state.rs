@@ -6,16 +6,17 @@ use magnitude_state::{GrowthChoice, RowDemand, StateStore, StoreCopy};
 
 /// Map a tensor allocation failure in [`ExecutorDomain::ensure_head_features`]
 /// so ledger/device capacity refusals (such as `AllocationCapacity` when a
-/// newly claimed cache yield has not yet released) surface as retryable
-/// [`DomainError::Capacity`] rather than a permanent [`DomainError::Input`].
-fn feature_allocation_error(error: seismic::TensorError) -> DomainError {
+/// newly claimed cache yield has not yet released, or `RefusalReading::Host` on
+/// a discrete device) surface as retryable [`DomainError::Capacity`] targeting
+/// the refusing store rather than a permanent [`DomainError::Input`].
+fn feature_allocation_error(error: seismic::TensorError, split_host: bool) -> DomainError {
     match error {
-        seismic::TensorError::Execution(execution)
-            if execution.capacity_refusal().is_some()
-                || matches!(execution, seismic::ExecutionError::AllocationFailed(_)) =>
-        {
-            let (required, available) = execution.capacity_refusal().unwrap_or((1, 0));
-            DomainError::Capacity(CapacityError::new(ResourceKind::DeviceMemory, required, available))
+        seismic::TensorError::Execution(ref execution) => {
+            if let Some(capacity) = DomainError::execution_capacity_refusal(execution, split_host, 0, 0) {
+                DomainError::Capacity(capacity)
+            } else {
+                DomainError::Input(error.to_string())
+            }
         }
         other => DomainError::Input(other.to_string()),
     }
@@ -144,9 +145,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 crate::memory::ClaimDemand { device: bytes, ..Default::default() },
             )?;
             let device = self.domain.device();
+            let split_host = self.resources.ledgers().has_separate_host();
             let tensor = held
                 .allocate(device, |charges| Tensor::zeros(charges, element, &[1, width]))
-                .map_err(feature_allocation_error)?;
+                .map_err(|error| feature_allocation_error(error, split_host))?;
             self.domain
                 .publish_features(tensor, held.into_claims())
                 .map_err(|error| DomainError::Input(error.to_string()))
@@ -159,12 +161,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.requests.is_empty()
     }
 
-    /// Whether no open request carries images: vision weights are only needed
-    /// to encode image inputs, so text-only requests leave an imported vision
+    /// Whether no resident request still has unencoded images ahead of its
+    /// current position: vision weights are only needed to run
+    /// `Operation::Encode`, so text-only requests and requests whose images
+    /// have already been encoded into `image_features` leave an imported vision
     /// encoder idle as evictable `CacheKind::Vision` instead of pinning it in
-    /// VRAM while long-context text prefills or drafter imports need the room.
+    /// VRAM while target prefill, drafter decode, or expert bank growth need
+    /// the room.
     pub(super) fn vision_idle(&self) -> bool {
-        self.requests.values().all(|entry| entry.images.is_empty())
+        !self.requests.values().any(super::RequestEntry::has_pending_encodes)
     }
 
     /// Value each resident request's reservation by what its replay costs
@@ -562,12 +567,28 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn grow_vision(
         &mut self,
         demand: crate::memory::ClaimDemand,
-        grow: impl FnOnce(&mut crate::VisionGraphPool, &seismic::Device, crate::memory::ledger::Held) -> Result<(), crate::resources::VisionGrowth>,
+        mut grow: impl FnMut(&mut crate::VisionGraphPool, &seismic::Device, crate::memory::ledger::Held) -> Result<(), crate::resources::VisionGrowth>,
     ) -> Result<(), DomainError> {
-        let bytes = demand.bytes();
-        let changes = self.resources.ledgers().changes().clone();
+        let ledgers = self.resources.ledgers();
+        let split_host = ledgers.has_separate_host();
+        let (on_device, on_host) = ledgers.placed(self.domain.device(), demand);
+        let changes = ledgers.changes().clone();
         let grown = changes.change(|keeping| {
-            let held = self.claim_growth(&keeping.claims(), crate::memory::ledger::CommittedKind::Component, demand)?;
+            let claiming = &keeping.claims();
+            let held = match self.claim_growth(claiming, crate::memory::ledger::CommittedKind::Component, demand) {
+                Ok(held) => held,
+                Err(DomainError::Capacity(capacity))
+                    if capacity.resource == ResourceKind::DeviceMemory
+                        && self.evict_optional_component(
+                            claiming,
+                            super::OptionalComponent::Drafter,
+                            super::ParkPolicy::PreferPark,
+                        )? =>
+                {
+                    self.claim_growth(claiming, crate::memory::ledger::CommittedKind::Component, demand)?
+                }
+                Err(error) => return Err(error),
+            };
             Ok::<_, DomainError>(grow(
                 self.resources
                     .vision_graph_mut()
@@ -581,7 +602,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 DomainError::invariant(format!("vision class was not prepared: {error}"))
             }
             crate::resources::VisionGrowth::Device(error) => {
-                growth_failure(error, bytes, "vision growth")
+                growth_failure(error, split_host, on_device, on_host, "vision growth")
             }
         })
     }
@@ -602,6 +623,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(());
         }
         let bytes = pool.output_slot_bytes();
+        let split_host = self.resources.ledgers().has_separate_host();
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let held = self.claim_growth(
@@ -613,7 +635,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .retained_outputs_mut(lane, projected)
                 .expect("the pool was found above")
                 .grow_claimed_output(self.domain.device(), held)
-                .map_err(|error| growth_failure(error, bytes, "graph output growth"))
+                .map_err(|error| growth_failure(error, split_host, bytes, 0, "graph output growth"))
         })
     }
 
@@ -777,14 +799,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         };
         let device = self.domain.device().clone();
-        let on_device = self.resources.ledgers().placed(&device, demand).0;
+        let ledgers = self.resources.ledgers();
+        let split_host = ledgers.has_separate_host();
+        let (on_device, on_host) = ledgers.placed(&device, demand);
         let bound = held.allocate(&device, |charges| self.family.hold_bound_head(charges, places));
         if let Err(error) = bound {
             self.unbind(super::OptionalComponent::Drafter);
             return Err(match error {
                 crate::resources::AllocationError::Tensor(error)
                 | crate::resources::AllocationError::Workflow(seismic::WorkflowError::TensorView(error)) => {
-                    growth_failure(error, on_device, "a bound head's stagings")
+                    growth_failure(error, split_host, on_device, on_host, "a bound head's stagings")
                 }
                 error => DomainError::invariant(error.to_string()),
             });
@@ -927,6 +951,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// group's own mandatory `GroupClass` into evictable `CacheKind::GraphSlots`
     /// and livelock allocate -> close -> async-free -> retry).
     pub(super) fn yield_state(&mut self, unchained: &mut Unchained<'_>) -> Result<StateYield, DomainError> {
+        let target_next = self.shrink_next_steps(false);
+        let head_next = self.head_store.is_some().then(|| self.shrink_next_steps(true));
+        let has_shrink = unchained.bindings().store(false).has_shrinkable(&target_next)?
+            || head_next
+                .as_ref()
+                .map_or(Ok(false), |next| unchained.bindings().store(true).has_shrinkable(next))?;
+        let has_pool = self.state_pools().any(seismic::Pool::can_return_freed);
+        if !has_shrink && !has_pool {
+            return Ok(StateYield { released: 0, returned: 0 });
+        }
         let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
         self.queue.conclude(&mut self.requests, experts, self.family.expert_bank())?;
         let bindings = unchained.bindings();
@@ -1144,6 +1178,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(unit) = std::num::NonZeroU64::new(own_bytes) else {
             return Ok(false);
         };
+        if self.vision_component.is_parked()
+            && self.resources.ledgers().host().estimate().free() < own_bytes
+        {
+            self.vision_component.unload();
+        }
         let (host_claim, units) = self.resources.ledgers().host().claim_units(
             claiming,
             crate::memory::ledger::CommittedKind::Component,
@@ -1194,10 +1233,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let device = self.domain.device().clone();
         let limits = self.execution.policy().limits();
         let fronts = self.execution.load().chains_front();
-        let mut reclaimed_on_capacity = false;
+        let split_host = self.resources.ledgers().has_separate_host();
+        let mut reclaimed_device_on_capacity = false;
+        let mut reclaimed_host_on_capacity = false;
+        let mut evicted_vision = false;
         let mut parked_drafter = false;
         let mut places = chunks;
-        let mut last_refused_bytes: u64 = 0;
+        let mut last_refused: (ResourceKind, u64) = (ResourceKind::DeviceMemory, 0);
         let mut partial_idle: Vec<crate::memory::ledger::Claim> = Vec::new();
         let outcome = 'try_places: {
             while places >= min_places {
@@ -1244,6 +1286,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 if !yielded {
                     drop(claims);
+                    if device_refused
+                        && !evicted_vision
+                        && self.vision_component.is_bound_or_idle()
+                        && self.vision_idle()
+                    {
+                        evicted_vision = true;
+                        match self.evict_optional_component(
+                            claiming,
+                            super::OptionalComponent::Vision,
+                            super::ParkPolicy::ParkIfFreeHost,
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => break 'try_places Err(error),
+                        }
+                    }
                     if device_refused && allow_park_drafter && !parked_drafter {
                         parked_drafter = true;
                         match self.park_drafter_for_prefill(claiming) {
@@ -1257,6 +1315,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let host_est = ledgers.host().estimate();
                     tracing::warn!(
                         places,
+                        device_refused,
                         on_device,
                         on_host,
                         dev_free = dev_est.free(),
@@ -1269,7 +1328,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         host_bank_cache = host_est.cache_of(crate::memory::ledger::CacheKind::Bank),
                         "claim_group_class ledger admission refused"
                     );
-                    last_refused_bytes = on_device;
+                    last_refused = if device_refused || !split_host {
+                        (ResourceKind::DeviceMemory, on_device)
+                    } else {
+                        (ResourceKind::HostStaging, on_host)
+                    };
                     places -= 1;
                     continue;
                 }
@@ -1307,31 +1370,38 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     Err(
                         crate::resources::AllocationError::Tensor(error)
                         | crate::resources::AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
-                    ) => match growth_failure(error, on_device, "a prompt group's class") {
-                        // The device refused the bytes: keep any partially
-                        // allocated claims committed in `partial_idle` until
-                        // this open finishes (so a retry or smaller `places`
-                        // attaches them to `GroupClass.idle` instead of
+                    ) => match growth_failure(error, split_host, on_device, on_host, "a prompt group's class") {
+                        // The device or host driver refused the bytes: keep any
+                        // partially allocated claims committed in `partial_idle`
+                        // until this open finishes (so a retry or smaller
+                        // `places` attaches them to `GroupClass.idle` instead of
                         // stranding `CacheKind::GraphSlots` while a group is
-                        // active), synchronously reclaim backed bank cache
-                        // once, and retry `places` before stepping down.
-                        DomainError::Capacity(_) => {
+                        // active), synchronously reclaim backed bank cache from
+                        // the refusing store once, and retry `places` before
+                        // stepping down.
+                        DomainError::Capacity(capacity) => {
                             let mut claims = class.into_claims();
                             claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
                             partial_idle.extend(claims.into_iter().filter(|claim| claim.bytes() > 0));
-                            if !reclaimed_on_capacity && on_device > 0 {
-                                reclaimed_on_capacity = true;
-                                if self
-                                    .resources
-                                    .ledgers()
-                                    .device()
-                                    .reclaim_backed(on_device, crate::memory::ledger::ReliefBoundary::Idle)
-                                    > 0
-                                {
+                            let (reclaim_ledger, reclaimed_flag, reclaim_need) = match capacity.resource {
+                                ResourceKind::HostStaging => (
+                                    self.resources.ledgers().host(),
+                                    &mut reclaimed_host_on_capacity,
+                                    capacity.required.max(on_host),
+                                ),
+                                _ => (
+                                    self.resources.ledgers().device(),
+                                    &mut reclaimed_device_on_capacity,
+                                    capacity.required.max(on_device),
+                                ),
+                            };
+                            if !*reclaimed_flag && reclaim_need > 0 {
+                                *reclaimed_flag = true;
+                                if reclaim_ledger.reclaim_backed(reclaim_need, crate::memory::ledger::ReliefBoundary::Idle) > 0 {
                                     continue;
                                 }
                             }
-                            last_refused_bytes = on_device;
+                            last_refused = (capacity.resource, reclaim_need);
                             places -= 1;
                         }
                         error => break 'try_places Err(error),
@@ -1341,8 +1411,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             if min_places == 1 {
                 Err(DomainError::Capacity(CapacityError::new(
-                    ResourceKind::DeviceMemory,
-                    last_refused_bytes,
+                    last_refused.0,
+                    last_refused.1,
                     0,
                 )))
             } else {
@@ -1607,11 +1677,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
-    /// Release one store's slabs beyond the room its live requests'
-    /// reservations and next steps claim
-    /// (`magnitude_state::StoreBindings::shrink_by_pool`), moving no row or bank:
-    /// the bytes of the granules released in each state pool.
-    fn shrink_store(&mut self, bindings: &mut StateBindings, head: bool) -> Result<magnitude_state::ShrinkRelease, DomainError> {
+    fn shrink_next_steps(&self, head: bool) -> magnitude_state::NextSteps {
         // A live request's steps in flight (its next, and the one queued
         // behind it where the load pipelines or chains) each append a row
         // and take a successor bank, and every row its reservation holds is
@@ -1626,7 +1692,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 count += 1;
             }
         }
-        let next = magnitude_state::NextSteps { rows, banks: steps * count };
+        magnitude_state::NextSteps { rows, banks: steps * count }
+    }
+
+    /// Release one store's slabs beyond the room its live requests'
+    /// reservations and next steps claim
+    /// (`magnitude_state::StoreBindings::shrink_by_pool`), moving no row or bank:
+    /// the bytes of the granules released in each state pool.
+    fn shrink_store(&mut self, bindings: &mut StateBindings, head: bool) -> Result<magnitude_state::ShrinkRelease, DomainError> {
+        let next = self.shrink_next_steps(head);
         Ok(bindings.store(head).shrink_by_pool(&next)?)
     }
 
@@ -2005,19 +2079,34 @@ fn class_demand<F: ProgramFamily>(
     Ok(demand)
 }
 
-/// A failed slot allocation of `bytes`: a capacity deficit when the device
-/// refused the bytes, otherwise a device failure.
-fn growth_failure(error: seismic::TensorError, bytes: u64, growth: &str) -> DomainError {
+/// A failed slot allocation of `(device_bytes, host_bytes)`: a capacity deficit
+/// on the refusing store (`HostStaging` when a split-store device's driver
+/// reported `RefusalReading::Host`, else `DeviceMemory`), otherwise a device
+/// failure.
+fn growth_failure(
+    error: seismic::TensorError,
+    split_host: bool,
+    device_bytes: u64,
+    host_bytes: u64,
+    growth: &str,
+) -> DomainError {
     match error {
-        seismic::TensorError::Execution(ref execution)
-            if execution.capacity_refusal().is_some()
-                || matches!(execution, seismic::ExecutionError::AllocationFailed(_)) =>
-        {
-            DomainError::Capacity(CapacityError::new(
-                ResourceKind::DeviceMemory,
-                bytes,
-                execution.capacity_refusal().map_or(0, |(_, available)| available),
-            ))
+        seismic::TensorError::Execution(ref execution) => {
+            if let Some(capacity) = DomainError::execution_capacity_refusal(execution, split_host, device_bytes, host_bytes) {
+                tracing::warn!(
+                    growth,
+                    resource = ?capacity.resource,
+                    required = capacity.required,
+                    available = capacity.available,
+                    device_bytes,
+                    host_bytes,
+                    error = %execution,
+                    "growth allocation capacity refusal"
+                );
+                DomainError::Capacity(capacity)
+            } else {
+                DomainError::Device(crate::DeviceError::Execution(format!("{growth}: {error}")))
+            }
         }
         other => DomainError::Device(crate::DeviceError::Execution(format!("{growth}: {other}"))),
     }
@@ -2104,7 +2193,7 @@ mod group_demand_tests {
             required: 49152u64.into(),
             available: 49151,
         });
-        let mapped = super::feature_allocation_error(error);
+        let mapped = super::feature_allocation_error(error, false);
         assert!(
             matches!(
                 mapped,
@@ -2112,6 +2201,163 @@ mod group_demand_tests {
                     if cap.resource == ResourceKind::DeviceMemory && cap.required == 49152 && cap.available == 49151
             ),
             "49152/49151 AllocationCapacity must map to DomainError::Capacity for relief, got {mapped:?}"
+        );
+
+        let host_oom = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 64 << 20,
+            reading: seismic::RefusalReading::Host,
+        });
+        let split_mapped = super::feature_allocation_error(host_oom.clone(), true);
+        assert!(
+            matches!(
+                split_mapped,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::HostStaging && cap.required == (64 << 20) && cap.available == 0
+            ),
+            "split-store RefusalReading::Host must map to HostStaging, got {split_mapped:?}"
+        );
+        let unified_mapped = super::feature_allocation_error(host_oom, false);
+        assert!(
+            matches!(
+                unified_mapped,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::DeviceMemory && cap.required == (64 << 20) && cap.available == 0
+            ),
+            "unified RefusalReading::Host must map to DeviceMemory, got {unified_mapped:?}"
+        );
+    }
+
+    #[test]
+    fn growth_failure_attributes_host_refusal_to_host_staging_not_device_memory() {
+        let on_device = 661_787_396;
+        let on_host = 256 << 20;
+        let host_refusal = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 128 << 20,
+            reading: seismic::RefusalReading::Host,
+        });
+        let mapped = super::growth_failure(host_refusal.clone(), true, on_device, on_host, "a prompt group's class");
+        assert!(
+            matches!(
+                mapped,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::HostStaging
+                        && cap.required == on_host
+                        && cap.available == 0
+            ),
+            "split-store RefusalReading::Host must report HostStaging with host demand (never DeviceMemory with on_device), got {mapped:?}"
+        );
+
+        // When the refused host allocation exceeds `on_host` (e.g. an
+        // unclaimed shared allocation), report the actual refused host bytes.
+        let oversized_host = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 400 << 20,
+            reading: seismic::RefusalReading::Host,
+        });
+        let mapped_oversized = super::growth_failure(oversized_host, true, on_device, on_host, "a prompt group's class");
+        assert!(
+            matches!(
+                mapped_oversized,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::HostStaging
+                        && cap.required == (400 << 20)
+                        && cap.available == 0
+            ),
+            "oversized host refusal must preserve required bytes, got {mapped_oversized:?}"
+        );
+
+        // Unified memory has one store, so RefusalReading::Host targets DeviceMemory.
+        let unified = super::growth_failure(host_refusal, false, on_device, 0, "a prompt group's class");
+        assert!(
+            matches!(
+                unified,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::DeviceMemory
+                        && cap.required == on_device
+                        && cap.available == 0
+            ),
+            "unified RefusalReading::Host must target DeviceMemory, got {unified:?}"
+        );
+
+        // Real VRAM refusal still targets DeviceMemory with on_device.
+        let vram_refusal = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 64 << 20,
+            reading: seismic::RefusalReading::DeviceFree { free: 16 << 20, total: 12 << 30 },
+        });
+        let mapped_vram = super::growth_failure(vram_refusal, true, on_device, on_host, "a prompt group's class");
+        assert!(
+            matches!(
+                mapped_vram,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::DeviceMemory
+                        && cap.required == on_device
+                        && cap.available == (16 << 20)
+            ),
+            "VRAM DeviceFree refusal must target DeviceMemory, got {mapped_vram:?}"
+        );
+    }
+
+    #[test]
+    fn split_store_host_staging_relief_reclaims_host_bank_not_device_bank() {
+        use crate::memory::ledger::{CacheKind, CacheReclaimer, Reclaim, ReclaimError, Relief};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingReclaimer(Arc<AtomicU64>);
+        impl CacheReclaimer for CountingReclaimer {
+            fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+                self.0.fetch_add(need, Ordering::SeqCst);
+                Ok(need)
+            }
+        }
+
+        let (mut domain, _bindings) = super::super::fixtures::fixture(None);
+        let (split_ledgers, host_ledger) = domain.resources.ledgers().with_split_host_store(4 << 30, 4 << 30);
+        let device_ledger = split_ledgers.device().clone();
+        domain.resources.set_test_ledgers(split_ledgers);
+
+        let dev_reclaimed = Arc::new(AtomicU64::new(0));
+        let host_reclaimed = Arc::new(AtomicU64::new(0));
+        let dev_reclaimer: Arc<dyn CacheReclaimer> = Arc::new(CountingReclaimer(dev_reclaimed.clone()));
+        let host_reclaimer: Arc<dyn CacheReclaimer> = Arc::new(CountingReclaimer(host_reclaimed.clone()));
+        let _dev_bank = device_ledger
+            .cache(CacheKind::Bank, 512 << 20, Reclaim::Backed(Arc::downgrade(&dev_reclaimer)))
+            .expect("device bank cache");
+        let _host_bank = host_ledger
+            .cache(CacheKind::Bank, 512 << 20, Reclaim::Backed(Arc::downgrade(&host_reclaimer)))
+            .expect("host bank cache");
+
+        // Simulate `growth_failure` mapping a `RefusalReading::Host` refusal on
+        // a split-store device and passing it to `plan_relief_excluding` +
+        // `execute_relief` (the exact path `scheduler::owner::relieve` runs).
+        let err = super::growth_failure(
+            seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+                required: 256 << 20,
+                reading: seismic::RefusalReading::Host,
+            }),
+            domain.resources.ledgers().has_separate_host(),
+            661_787_396,
+            256 << 20,
+            "a prompt group's class",
+        );
+        let DomainError::Capacity(cap) = err else {
+            panic!("expected DomainError::Capacity, got {err:?}");
+        };
+        assert_eq!(cap.resource, ResourceKind::HostStaging);
+        assert_eq!(cap.required, 256 << 20);
+        let plan = domain
+            .plan_relief(cap.resource, cap.lacks(), Relief::CacheOnly)
+            .expect("host relief plan must cover HostStaging refusal");
+        let owed = domain.execute_relief(plan);
+        assert_eq!(owed.reclaimed, 256 << 20);
+        assert_eq!(
+            host_reclaimed.load(Ordering::SeqCst),
+            256 << 20,
+            "HostStaging relief must reclaim from the host bank"
+        );
+        assert_eq!(
+            dev_reclaimed.load(Ordering::SeqCst),
+            0,
+            "HostStaging relief must NEVER drain the device expert bank"
         );
     }
 }

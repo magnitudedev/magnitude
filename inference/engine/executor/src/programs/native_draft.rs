@@ -1796,28 +1796,35 @@ pub(crate) fn checked_draft_family_with_kernels(
         let max_slots = classes.iter().map(|c| c.slots).max().unwrap_or(1);
         let max_proposals = classes.iter().map(|c| c.proposals).max().unwrap_or(1);
         let hidden = geometry.definition.decoder.hidden;
-        let layers = geometry.draft.blocks.len() as u64;
-        let workspace = max_entry
-            .saturating_mul(hidden)
-            .saturating_mul(4)
-            .saturating_mul(layers + 4)
-            .saturating_add(max_slots.saturating_mul(max_proposals + 1).saturating_mul(hidden).saturating_mul(4));
+        let budget = super::native_draft_rnn::RnnDraftBudget::of(
+            geometry.draft,
+            hidden,
+            max_entry,
+            max_slots,
+            max_proposals,
+            geometry.segments,
+        );
+        let binding_constant_allocations = budget.allocations();
+        let binding_constant_bytes = budget.total_bytes().map_err(GraphError::from)?;
         let output = max_slots
             .saturating_mul(max_proposals)
             .saturating_mul(12)
             .max(64);
         let upload = max_entry.saturating_mul(64).max(64);
+        // `BoundRnnDraft` eagerly allocates its Markov GPU tensors and shared
+        // workspace arena directly from its binding `Charges`
+        // (`binding_constant_bytes`), not from the shared workspace arena.
         let resources = CheckedGraphResources {
             storage: seismic::NativeGraphStorageBytes {
-                workspace,
+                workspace: 0,
                 sync: 0,
                 output,
                 upload,
                 recorded: Default::default(),
             },
             graphs: seismic::LaunchGraphs::default(),
-            binding_constant_bytes: 0,
-            binding_constant_allocations: Vec::new(),
+            binding_constant_bytes,
+            binding_constant_allocations,
             host_heap: seismic::HostHeap::default(),
         };
         return Ok((resources, std::collections::HashSet::new(), Default::default()));
@@ -2776,14 +2783,8 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             weights,
                             constants,
                         )?;
-                        let zeros = GraphConstant::row_zeros(
-                            graph,
-                            Element::f32(),
-                            Dim::from(rows),
-                            &dense_numbers.hidden,
-                            None,
-                        )?;
-                        let branch = dense_graph::dense(
+                        let join = crate::operators::Join::streams(geometry, site.join, None);
+                        let joined = dense_graph::dense(
                             graph,
                             DenseGraphEntries {
                                 expand: dense_entries.expand,
@@ -2795,22 +2796,13 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             ffn_scope,
                             weights,
                             constants,
-                            &site.input,
-                            zeros.port().tensor(),
+                            crate::operators::SublayerInput::single(&site.input),
+                            &carry.rows,
+                            &join,
                             &Dim::from(rows),
                             None,
                             epsilon,
                             None,
-                        )?;
-                        constants.push(zeros);
-                        let joined = stream_join_op(
-                            graph,
-                            stream_entries.sinkhorn.join,
-                            geometry.clone(),
-                            &carry.rows,
-                            &branch,
-                            &site.join,
-                            Dim::from(rows),
                         )?;
                         carry = ResidualCarry { rows: joined, pre: site.pre };
                     }
@@ -2827,8 +2819,9 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             ffn_scope,
                             weights,
                             constants,
+                            crate::operators::SublayerInput::single(&carry.rows),
                             &carry.rows,
-                            &carry.rows,
+                            &crate::operators::Join::single(None),
                             &Dim::from(rows),
                             None,
                             epsilon,
@@ -3418,6 +3411,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     },
                 )?
                 .r0;
+            let inject = GraphConstant::absent_rows(graph, &Dim::from(slots), None, constants)?;
             let mut biased = graph
                 .enqueue(
                     G::pick(chain.projection, &Dim::from(outputs)),
@@ -3425,12 +3419,15 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         ("M", Dim::from(outputs)),
                         ("O", Dim::from(slots)),
                         ("H", vocabulary.clone()),
+                        ("SN", Dim::from(1)),
+                        ("IN", Dim::from(0)),
                         ("F", rank.clone()),
                         ("DS", markov_scale_extent.clone()),
                         ("DB", markov_bound.extent.clone()),
                     ],
                     dense_output::WorkflowArgs {
                         residual: (&projected.logits).into(),
+                        inject: (&inject).into(),
                         product: (&memory).into(),
                         down_weight: (&markov_projection).into(),
                         out_rows: rows_of_step.port().tensor().into(),
@@ -4725,6 +4722,9 @@ pub(crate) struct BoundDraftGraphs {
 
 impl PreparedDraftGraphs {
     pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        if let Some(rnn) = &self.dspark_rnn {
+            return Ok(rnn.binding_constant_allocations());
+        }
         crate::programs::native_constants::distinct_storage_allocations(
             self.classes
                 .values()
@@ -4733,6 +4733,9 @@ impl PreparedDraftGraphs {
     }
 
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
+        if let Some(rnn) = &self.dspark_rnn {
+            return rnn.binding_constant_bytes();
+        }
         distinct_storage_bytes(
             self.classes
                 .values()
@@ -4758,7 +4761,18 @@ impl PreparedDraftGraphs {
         ));
         let classes = classes.into_iter().collect::<Vec<_>>();
         if is_rnn_dspark(geometry.draft) {
+            let max_entry = classes.iter().map(|c| c.entry_rows).max().unwrap_or(1);
+            let max_slots = classes.iter().map(|c| c.slots).max().unwrap_or(1);
+            let max_proposals = classes.iter().map(|c| c.proposals).max().unwrap_or(1);
             let hidden = geometry.definition.decoder.hidden;
+            let budget = super::native_draft_rnn::RnnDraftBudget::of(
+                geometry.draft,
+                hidden,
+                max_entry,
+                max_slots,
+                max_proposals,
+                geometry.segments,
+            );
             let family = super::native_target_graph::block_attn_res::minimal_stream_join_family(
                 target_device,
                 hidden,
@@ -4772,8 +4786,9 @@ impl PreparedDraftGraphs {
                     target_device,
                     geometry.draft.clone(),
                     geometry.definition.decoder.active_vocabulary(),
-                    geometry.definition.decoder.hidden,
+                    hidden,
                     geometry.layers.clone(),
+                    budget,
                 )),
             });
         }
@@ -4924,11 +4939,20 @@ impl PreparedDraftGraphs {
 
 impl BoundDraftGraphs {
     fn constant_bytes(&self) -> Result<u64, &'static str> {
+        if let Some(rnn) = &self.dspark_rnn {
+            return rnn.constant_bytes();
+        }
         self.constants.iter().try_fold(0u64, |bytes, tensor| {
             bytes
                 .checked_add(tensor.storage_bytes())
                 .ok_or("draft graph constant charge overflows")
         })
+    }
+
+    fn runtime_scratch_bytes(&self) -> u64 {
+        self.dspark_rnn
+            .as_ref()
+            .map_or(0, BoundRnnDraft::runtime_scratch_bytes)
     }
 
     fn class(
@@ -5116,6 +5140,10 @@ pub struct NativeDraftProgram {
 impl NativeDraftProgram {
     pub(crate) fn constant_bytes(&self) -> Result<u64, &'static str> {
         self.graphs.constant_bytes()
+    }
+
+    pub(crate) fn runtime_scratch_bytes(&self) -> u64 {
+        self.graphs.runtime_scratch_bytes()
     }
 
     /// `unallocating`: charges of its device that allocate nothing

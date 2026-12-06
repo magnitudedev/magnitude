@@ -1011,6 +1011,12 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                     site_rows: site_rows_ref,
                                 },
                             )?;
+                            // When `POLICY_RESOLVED == 1 && POLICY_WHOLE == 0`,
+                            // `routed_land` is skipped and `routed_route_streamed`
+                            // already wrote the step's CPU site request inline:
+                            // publish immediately so CPU expert work overlaps
+                            // `routed_gate_up_part` and `routed_output_project`.
+                            layer.publish_site_early(graph, &ports.policy)?;
                             // The gate/up in two passes around the wait, the
                             // site request between them: the step's CPU
                             // choices of the snapshot, weighed by their scores

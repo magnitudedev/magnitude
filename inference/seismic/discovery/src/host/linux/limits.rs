@@ -432,7 +432,7 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
     if nodes.len() == with_memory.len() {
         return None;
     }
-    let (mut total, mut free, mut cache) = (0, 0, 0);
+    let (mut total, mut free, mut cache, mut misc_reclaimable) = (0u64, 0u64, 0u64, 0u64);
     for node in &nodes {
         // `Node <N> <field>: <kB> kB`: each line read as `/proc/meminfo`'s.
         let text = sys.text(&PathBuf::from(format!(
@@ -452,12 +452,16 @@ fn allowed_nodes(sys: &impl Sys, status: &str) -> Option<Limit> {
                 .unwrap_or(0)
                 .saturating_sub(kib_field(&meminfo, "Shmem:").unwrap_or(0)),
         );
+        misc_reclaimable = misc_reclaimable
+            .saturating_add(super::memory::kernel_misc_reclaimable(Some(&meminfo)));
     }
     let (zone_floor, _, cma_total, cma_free) = super::memory::nodes_info(sys, &nodes, total);
     let cma_total = cma_total.max(cma_free);
     let cma_used = cma_total.saturating_sub(cma_free);
     let free = free.saturating_sub(cma_free);
-    let cache = cache.saturating_sub(cma_used);
+    let cache = cache
+        .saturating_sub(cma_used)
+        .saturating_add(misc_reclaimable);
     let swap_disabled = sys
         .text(Path::new("/proc/meminfo"))
         .and_then(|meminfo| kib_field(&meminfo, "SwapTotal:"))

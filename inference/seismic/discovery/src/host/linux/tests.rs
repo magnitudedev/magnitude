@@ -1069,3 +1069,46 @@ fn v2_memory_high_does_not_apply_oom_floor_or_clamp_total_and_diagnostics_report
         "OOM-safety floor below hard memory.max binds when tighter than memory.high"
     );
 }
+
+#[test]
+fn kernel_misc_reclaimable_counts_as_clean_cache_outside_cma() {
+    // Regression for NVIDIA Linux driver 615+ `EnableSystemMemoryPools` (and
+    // ZFS ARC / DRM TTM): unloading a Vulkan/CUDA model returns pinned host
+    // pages into a shrinker-backed pool reported under `KReclaimable`
+    // (`NR_KERNEL_MISC_RECLAIMABLE = KReclaimable - SReclaimable`). Even when
+    // `cma_used` exceeds file cache (wiping movable file cache to 0), non-CMA
+    // kernel misc reclaimable pools must remain counted in `clean_cache`.
+    let machine = Machine::new("kernel-misc-reclaimable");
+    machine.file(
+        "/proc/meminfo",
+        "MemTotal:       65758800 kB\n\
+         MemFree:         3708032 kB\n\
+         Active(file):    1282096 kB\n\
+         Inactive(file):  2592036 kB\n\
+         Dirty:               348 kB\n\
+         Writeback:             0 kB\n\
+         Mapped:           717768 kB\n\
+         Shmem:            271852 kB\n\
+         KReclaimable:   15093416 kB\n\
+         SReclaimable:     360096 kB\n\
+         SwapTotal:       8388604 kB\n\
+         SwapFree:        8166140 kB\n\
+         CmaTotal:              0 kB\n\
+         CmaFree:           98172 kB\n",
+    );
+    // 4.63 GiB CMA in zone Normal (~4.60 GiB used) wipes file cache (3.27 GiB) to 0.
+    machine.file(
+        "/proc/zoneinfo",
+        "Node 0, zone Normal\n\
+                 low      31697\n\
+                 high     39621\n\
+                 cma      1213952\n\
+               nr_free_cma  8158\n",
+    );
+    let s = sample(&*machine);
+    let expected_misc = (15_093_416u64 - 360_096u64) * 1024;
+    assert_eq!(
+        s.supply.clean_cache, expected_misc,
+        "NR_KERNEL_MISC_RECLAIMABLE must survive CMA exclusion and count as clean_cache"
+    );
+}

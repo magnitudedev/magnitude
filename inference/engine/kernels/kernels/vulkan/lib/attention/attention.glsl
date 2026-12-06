@@ -197,14 +197,18 @@ void attention_append(Out history, int destination, uint kv_head, uint lane, flo
 // Span `span` of `row`'s keys: visible history spans 0..R-1, then the fresh
 // span R (rows of this batch; empty for a layer without fresh rows).
 void attention_span(uint64_t visible, uint64_t fresh, uint64_t row, uint64_t spans, uint64_t span, out int lo, out int hi) {
-    if (span == spans && !ATTENTION_FRESH) {
+    if (ATTENTION_FRESH) {
+        const uint64_t at = span < spans ? visible + ((row * spans + span) * 2ul) * 4ul : fresh + row * 8ul;
+        lo = element_i32_at(at);
+        hi = element_i32_at(at + 4ul);
+    } else if (span < spans) {
+        const uint64_t at = visible + ((row * spans + span) * 2ul) * 4ul;
+        lo = element_i32_at(at);
+        hi = element_i32_at(at + 4ul);
+    } else {
         lo = 0;
         hi = 0;
-        return;
     }
-    const uint64_t at = span < spans ? visible + ((row * spans + span) * 2ul) * 4ul : fresh + row * 8ul;
-    lo = element_i32_at(at);
-    hi = element_i32_at(at + 4ul);
 }
 
 // The number of keys of span `index` of `row` (none past the fresh span).

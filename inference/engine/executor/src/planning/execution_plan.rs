@@ -912,6 +912,7 @@ impl ExecutionPlanDraft {
                             pass = draft.bank().pass.get(),
                             direct_prefill_once = draft.bank().direct_prefill_once,
                             pass_chunk_div = draft.bank().pass_chunk_div,
+                            pass_experts_shared = draft.bank().pass_experts_shared,
                             "the bank's path records are settled"
                         );
                     }
@@ -1631,7 +1632,7 @@ impl ExecutionPlanDraft {
     /// for one `pass` width in [`Self::settle_bank`], keeping each function's
     /// stack frame well under the workspace 64 KiB `large_stack_frames` limit.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn fit_bank_pass_candidates(
         whole: &Self,
         floor_slots: u64,
@@ -1646,11 +1647,11 @@ impl ExecutionPlanDraft {
         linked_host: bool,
         fits_within: u64,
         slot_margin: u64,
-    ) -> Result<Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, u64, Option<u64>)>, PlanError> {
-        let mut fitted: Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, u64, Option<u64>)> = None;
+    ) -> Result<Option<FittedPassCandidate>, PlanError> {
+        let mut fitted: Option<FittedPassCandidate> = None;
         for &(direct, chunk_div, experts_shared) in candidates {
             // Always retain `Store::Device` wherever it fits.
-            if experts_shared && fitted.as_ref().is_some_and(|f| !f.2) {
+            if experts_shared && fitted.as_ref().is_some_and(|f| !f.experts_shared) {
                 break;
             }
             let candidate = whole.resized_with(
@@ -1713,10 +1714,17 @@ impl ExecutionPlanDraft {
             let serving_room = free.saturating_add(slack);
             // On split discrete devices (`HostTier::Linked`), post-open
             // driver/module overhead absorbs transient startup upload
-            // `slack`, so `free` matches actual runtime `dev_free` at
-            // `open_group`; on unified memory (`host == None`),
+            // `slack`, whereas lazy unloaded `B2-Vision` excess is physically
+            // free at `open_group`; on unified memory (`host == None`),
             // `serving_room` applies.
-            let pass_room = if linked_host { free } else { serving_room };
+            let vision_slack = charge
+                .vision_only_slack(candidate.device.topology(), candidate.device.executor())
+                .map_err(PlanError::ResourcePlanning)?;
+            let pass_room = if linked_host {
+                free.saturating_add(vision_slack)
+            } else {
+                serving_room
+            };
             // Prefill-phase hard safety invariant: opening a `pass`-place
             // prompt group claims `idle_class` additional allocation-store
             // bytes (and `idle_host` host upload/shared bytes on split devices)
@@ -1786,7 +1794,19 @@ impl ExecutionPlanDraft {
                 fits_within,
                 "settle_bank pass candidate fitted"
             );
-            fitted = Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, idle_class, total_host));
+            fitted = Some(FittedPassCandidate {
+                direct,
+                chunk_div,
+                experts_shared,
+                charge,
+                mandatory_bytes,
+                serving_room,
+                parks_drafter,
+                park_host,
+                idle_class,
+                total_idle_host,
+                total_host,
+            });
             // Keep stepping `chunk_div` while headroom above `idle_class` is
             // tighter than one bank slot, while keeping `(false, 1, false)`
             // on ample VRAM and never stepping into `experts_shared` once
@@ -1866,7 +1886,7 @@ impl ExecutionPlanDraft {
         let linked_host = mandatory.device.host == Some(HostTier::Linked);
         let graph_cost = mandatory.device.graph_cost();
         let mut most: Option<magnitude_cost_model::HeldSlots> = None;
-        let mut chosen: Option<(PassLaunches, bool, u64, bool, u64, u64, bool, u64, f64)> = None;
+        let mut chosen: Option<ChosenPassCandidate> = None;
         for pass in super::pass_ladder(*places) {
             // Try the fastest configuration first: recorded prefill graphs,
             // unchunked `routed_experts`, and device-resident `merged.experts`
@@ -1912,7 +1932,20 @@ impl ExecutionPlanDraft {
                 fits_within,
                 slot_margin,
             )?;
-            let Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, idle_class, total_host)) = fitted else {
+            let Some(FittedPassCandidate {
+                direct,
+                chunk_div,
+                experts_shared,
+                charge,
+                mandatory_bytes,
+                serving_room,
+                parks_drafter,
+                park_host,
+                idle_class,
+                total_idle_host,
+                total_host,
+            }) = fitted
+            else {
                 // A larger pass leaves no more room.
                 break;
             };
@@ -1962,14 +1995,41 @@ impl ExecutionPlanDraft {
                 break;
             }
             let park_seconds = park_restore_s(park_host);
+            let pass_form = magnitude_cost_model::PassForm {
+                chunk_div,
+                experts_shared,
+            };
             let seconds = rates.decode_steps_per_s * prices.step_seconds(&held)
-                + rates.requests_per_s * (prices.prompt_seconds(charge.held_pass.get() as u64, most_ref) + park_seconds);
-            if chosen.as_ref().is_none_or(|(_, _, _, _, _, _, _, _, least)| seconds <= *least) {
-                chosen = Some((pass, direct, chunk_div, experts_shared, mandatory_bytes, serving_room, parks_drafter, idle_class, seconds));
+                + rates.requests_per_s
+                    * (prices.prompt_seconds_for(charge.held_pass.get() as u64, most_ref, pass_form)
+                        + park_seconds);
+            if chosen.as_ref().is_none_or(|best| seconds <= best.seconds) {
+                chosen = Some(ChosenPassCandidate {
+                    pass,
+                    direct_prefill_once: direct,
+                    pass_chunk_div: chunk_div,
+                    pass_experts_shared: experts_shared,
+                    mandatory_bytes,
+                    serving_room,
+                    parks_drafter,
+                    idle_class,
+                    idle_host: total_idle_host,
+                    seconds,
+                });
             }
         }
-        let (pass, direct_prefill_once, pass_chunk_div, pass_experts_shared, mut priced, chosen_serving_room, parks_drafter_for_prefill, chosen_idle_class, _) =
-            chosen.expect("invariant violated: the ladder holds the smallest pass");
+        let ChosenPassCandidate {
+            pass,
+            direct_prefill_once,
+            pass_chunk_div,
+            pass_experts_shared,
+            mandatory_bytes: mut priced,
+            serving_room: chosen_serving_room,
+            parks_drafter: parks_drafter_for_prefill,
+            idle_class: chosen_idle_class,
+            idle_host: chosen_idle_host,
+            ..
+        } = chosen.expect("invariant violated: the ladder holds the smallest pass");
         // Physics-priced `DraftOutput` shortlist admission on streamed banks:
         // when the expert bank is streamed (`bank_slots < max_slots`), compare
         // the marginal decode-step miss time saved by returning `DraftOutput`'s
@@ -2051,6 +2111,7 @@ impl ExecutionPlanDraft {
             pass_chunk_div,
             pass_experts_shared,
             elide_shortlist,
+            chosen_idle_host,
             priced,
             definition,
             held,
@@ -2064,20 +2125,64 @@ impl ExecutionPlanDraft {
         }))
     }
 
-    /// Post-settlement, capacity-neutral UMA conveyor widening: widens the
-    /// settled bank's conveyor strictly inside its lender group's spare
-    /// resident envelope without changing `slots` or growing total allocation
-    /// bytes by even 1 byte (falls back to `(draft, charge)` only when the
-    /// widened charge exceeds the settled baseline's allocation bytes or
-    /// changes `slots`; planning/invariant errors propagate).
-    fn widen_uma_conveyor_capacity_neutral<C: HeldCharge>(
+    /// Post-settlement, capacity-neutral conveyor widening across both unified
+    /// memory (`HostTier::Unified`) and discrete devices (`HostTier::Linked`):
+    /// widens the settled bank's conveyor strictly without changing `slots`,
+    /// growing device VRAM allocation bytes by even 1 byte, displacing any
+    /// settled `HostTier` slot, consuming elastic prefill host headroom
+    /// (`idle_host`), or exceeding `budget.max_allocation_bytes`. Falls back
+    /// cleanly to `(draft, charge)` if certification violates any invariant;
+    /// planning/invariant errors propagate.
+    fn widen_conveyor_capacity_neutral<C: HeldCharge>(
         draft: Self,
         charge: C,
+        idle_host: u64,
         definition: &ModelDefinition,
         held: &mut HeldCharges<C>,
         budget: &super::MemoryBudget,
     ) -> Result<(Self, C), PlanError> {
-        let widened_bank = draft.bank().with_capacity_neutral_uma_conveyor();
+        let linked = draft.device.host == Some(HostTier::Linked);
+        let (base_host_slots, host_slack_bytes) = if linked {
+            match budget.host {
+                Some(_) => {
+                    if draft.host_left(charge.charge(), budget, 0)? <= 0 {
+                        (0, Some(0))
+                    } else {
+                        let base_host_slots = match draft
+                            .bank()
+                            .host_ceiling()
+                            .filter(|&ceiling| ceiling > 0 && !draft.bank().whole())
+                        {
+                            Some(ceiling) => {
+                                let bank = draft.bank();
+                                let host_charge = |slots: u64| {
+                                    bank.host_charge(slots).map_err(PlanError::ResourcePlanning)
+                                };
+                                let points = rising(0, ceiling, &host_charge)?;
+                                let mut most = points[0];
+                                for &host in &points {
+                                    if draft.host_left(charge.charge(), budget, host)? < 0 {
+                                        break;
+                                    }
+                                    most = host;
+                                }
+                                most
+                            }
+                            None => 0,
+                        };
+                        let left_above_tier = draft.host_left(charge.charge(), budget, base_host_slots)?;
+                        let left_above_prefill = budget.host_left(&draft, charge.charge(), idle_host)?;
+                        (base_host_slots, Some(left_above_tier.min(left_above_prefill).max(0) as u64))
+                    }
+                }
+                None => (0, None),
+            }
+        } else {
+            (0, None)
+        };
+        let widened_bank = draft
+            .bank()
+            .with_capacity_neutral_conveyor(host_slack_bytes, Some(budget.max_allocation_bytes));
         if widened_bank.conveyor_records() == draft.bank().conveyor_records() {
             return Ok((draft, charge));
         }
@@ -2097,7 +2202,15 @@ impl ExecutionPlanDraft {
             .store_demands(widened_draft.device.topology(), widened_draft.device.executor())
             .map_err(PlanError::ResourcePlanning)?
             .allocation_bytes();
-        if widened_bytes <= base_bytes && widened_draft.bank().slots == draft.bank().slots {
+        let vram_ok = widened_bytes <= base_bytes && widened_draft.bank().slots == draft.bank().slots;
+        let alloc_ok = budget.single_allocation_shortfall(widened_charge.charge()).is_none();
+        let host_ok = if linked {
+            widened_draft.host_left(widened_charge.charge(), budget, base_host_slots)? >= 0
+                && budget.host_left(&widened_draft, widened_charge.charge(), idle_host)? >= 0
+        } else {
+            true
+        };
+        if vram_ok && alloc_ok && host_ok {
             Ok((widened_draft, widened_charge))
         } else {
             Ok((draft, charge))
@@ -2112,6 +2225,7 @@ impl ExecutionPlanDraft {
         pass_chunk_div: u64,
         pass_experts_shared: bool,
         elide_shortlist: bool,
+        idle_host: u64,
         priced: u64,
         definition: &ModelDefinition,
         held: &mut HeldCharges<C>,
@@ -2217,7 +2331,8 @@ impl ExecutionPlanDraft {
                     continue;
                 }
             };
-            let (draft, charge) = Self::widen_uma_conveyor_capacity_neutral(draft, charge, definition, held, budget)?;
+            let (draft, charge) =
+                Self::widen_conveyor_capacity_neutral(draft, charge, idle_host, definition, held, budget)?;
             let deficit = match confirm(&draft, charge.charge())? {
                 Ok(found) => return Ok(Ok((draft, charge, found))),
                 Err(deficit) if at == 0 => {
@@ -3935,6 +4050,37 @@ struct BankCeiling {
     ceiling: u64,
     /// Its prompt groups' places: the most launches a pass covers.
     places: PassLaunches,
+}
+
+/// Fitted `(direct_prefill_once, chunk_div, experts_shared)` candidate for one
+/// `pass` width returned by [`ExecutionPlanDraft::fit_bank_pass_candidates`].
+struct FittedPassCandidate {
+    direct: bool,
+    chunk_div: u64,
+    experts_shared: bool,
+    charge: AssessmentMemoryCharge,
+    mandatory_bytes: u64,
+    serving_room: u64,
+    parks_drafter: bool,
+    park_host: u64,
+    idle_class: u64,
+    total_idle_host: u64,
+    total_host: Option<u64>,
+}
+
+/// Best-priced pass candidate selected across the pass ladder in
+/// [`ExecutionPlanDraft::settle_bank`].
+struct ChosenPassCandidate {
+    pass: PassLaunches,
+    direct_prefill_once: bool,
+    pass_chunk_div: u64,
+    pass_experts_shared: bool,
+    mandatory_bytes: u64,
+    serving_room: u64,
+    parks_drafter: bool,
+    idle_class: u64,
+    idle_host: u64,
+    seconds: f64,
 }
 
 /// Geometric scratch-window ladder from `widest` (`P = 1`) down to `floor`
@@ -7507,12 +7653,26 @@ mod tests {
                 settled_host <= tight_host,
                 "settled host demand {settled_host} must fit budget {tight_host}"
             );
-            assert!(
-                settled.draft().bank().pass < large_bank.pass,
-                "must back off below {:?}, got {:?}",
-                large_bank.pass,
-                settled.draft().bank().pass,
-            );
+            let ahead_inflated =
+                large_bank.paths.records().ahead > floor_draft.bank().paths.records().ahead;
+            if ahead_inflated {
+                assert!(
+                    settled.draft().bank().pass < large_bank.pass,
+                    "when ahead inflated, must back off below {:?}, got {:?}",
+                    large_bank.pass,
+                    settled.draft().bank().pass,
+                );
+            } else {
+                assert!(
+                    settled.draft().bank().pass < large_bank.pass
+                        || settled.draft().bank().conveyor_records() < large_bank.conveyor_records(),
+                    "must either back off pass ({:?} vs {:?}) or adapt optional discrete conveyor ({} vs {}) to fit {tight_host}",
+                    settled.draft().bank().pass,
+                    large_bank.pass,
+                    settled.draft().bank().conveyor_records(),
+                    large_bank.conveyor_records(),
+                );
+            }
         } else {
             let tight_budget = super::MemoryBudget::fixed(vram_budget, Some(floor_host_req));
             let (settled, ()) = draft
@@ -7569,15 +7729,24 @@ mod tests {
             host_at_low_slots > host_at_high_slots,
             "low-slot paths must demand more host RAM ({host_at_low_slots}) than high-slot paths ({host_at_high_slots})"
         );
-        // Set host budget strictly between high-slot host demand and low-slot
-        // host demand, and make `confirm` force any `pass > 1` down to floor
-        // slots while accepting `pass == 1` at high slots.
-        let base_host_overhead = floor_host_req.saturating_sub(
+        // Set host budget strictly between high-slot mandatory host demand and
+        // low-slot mandatory host demand (excluding optional post-settlement
+        // conveyor widening into 64 GiB spare host RAM), and make `confirm`
+        // force any `pass > 1` down to floor slots while accepting `pass == 1`
+        // at high slots.
+        let mandatory_1_host = structure
+            .charge(&definition, &mandatory_1)
+            .unwrap()
+            .store_demands(&topology, mandatory_1.device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap();
+        let base_host_overhead = mandatory_1_host.saturating_sub(
             host_bytes_for_paths(
-                floor_draft.bank(),
+                mandatory_1.bank(),
                 &topology,
-                floor_draft.device().executor(),
-                floor_draft.bank().paths,
+                mandatory_1.device().executor(),
+                mandatory_1.bank().paths,
             )
             .unwrap(),
         );
@@ -8257,5 +8426,246 @@ mod tests {
         assert_eq!(admit_err.resource, crate::ResourceKind::DeviceMemory);
         assert_eq!(admit_err.available, impossible_cap);
         assert!(admit_err.required >= 32 * MIB);
+    }
+
+    /// End-to-end discrete PCIe regression test matching RTX 3050 6 GB
+    /// (`Qwen4-35B-A3B` geometry: 40 layers, 256 experts, K=8, H=2048, F=512,
+    /// PCIe 4.0 x8 10 GB/s SM-pull vs 168 GB/s VRAM, 62 GiB host RAM, Plain
+    /// `decode_rows = 1`):
+    /// 1. When VRAM headroom fits `pass = 8` on `Store::Device` (`experts_shared=false,
+    ///    pass_chunk_div=1`) while `pass = 16` only fits via `experts_shared=true,
+    ///    pass_chunk_div=4`, `settle_bank` chooses VRAM-resident `pass = 8`
+    ///    rather than falsely preferring PCIe-spilled `pass = 16`.
+    /// 2. Post-settlement capacity-neutral conveyor widening widens Plain's
+    ///    discrete `conveyor_records()` well past the `decode_rows = 1`
+    ///    baseline (`8`) with zero extra VRAM charge and zero lost VRAM or
+    ///    `HostTier` slots.
+    /// 3. Under a tight host-RAM budget (zero spare host slack above settled
+    ///    `host_slots`), discrete widening stays cleanly within host RAM
+    ///    without triggering `HostStaging` shortfall.
+    #[test]
+    fn discrete_pcie_plain_prefers_vram_pass8_and_widens_conveyor_capacity_neutrally() {
+        use crate::assessment::executor_costs::{FormatRates, MeasuredCost, Placement, RouteCosts, WeightRate};
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        // Discrete CUDA GPU with realistic PCIe 4.0 x8 (10 GB/s SM zero-copy,
+        // 13.75 GB/s DMA) vs 168 GB/s VRAM bandwidth.
+        let (topology, _, device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Cuda,
+            62_u64 << 30,
+            RTX3090_CUDA_GRAPHS,
+        );
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 40,
+            experts: 256,
+            selected: 8,
+            hidden: 2048,
+            intermediate: 512,
+        });
+        definition.decoder.context_limit = 32_768;
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        let pcie_prices = {
+            let mut costs = crate::assessment::synthetic::costs();
+            let device_route = crate::assessment::synthetic::kind(0);
+            let host_route = crate::assessment::synthetic::kind(1);
+            let rate = |bps: f64| WeightRate {
+                bytes_per_second: MeasuredCost { value: bps, interval: None, samples: 1 },
+                features: 16_384,
+            };
+            let vram_bps = 168e9;
+            let host_bps = 10e9;
+            costs.first.activation = rate(vram_bps);
+            for (_, fr) in &mut costs.first.formats {
+                fr.pilot = rate(vram_bps);
+                fr.streamed = Some(rate(vram_bps));
+            }
+            let host_formats = costs
+                .first
+                .formats
+                .iter()
+                .map(|&(fmt, _)| (fmt, FormatRates { pilot: rate(host_bps), streamed: Some(rate(host_bps)) }))
+                .collect();
+            costs.routes.push(RouteCosts {
+                route: host_route,
+                activation: Some(rate(host_bps)),
+                formats: host_formats,
+            });
+            costs.placements.device = Placement::along(device_route);
+            costs.placements.host = Placement::along(host_route);
+            let mut figures = crate::assessment::synthetic::streamed_figures();
+            figures.transfer = Some(magnitude_cost_model::ReadLine::new(10e-6, 1.0 / 13.75e9).unwrap());
+            figures.sm_pull_bulk = Some(magnitude_cost_model::ReadLine::new(0.0, 1.0 / host_bps).unwrap());
+            let steps = costs.clone();
+            Priced::Measured(super::super::PlanPrices::new(
+                costs,
+                figures,
+                Box::new(move |def, banked| {
+                    let prices = crate::assessment::launch_prices(def, &banked.held_whole(def)?, banked, &steps)?;
+                    Ok(Box::new(move |rows, depth| {
+                        let forms = prices.launch(rows, depth)?;
+                        let resident = 10e-3 + f64::from(rows) * 100e-6 + f64::from(depth) * 10e-9;
+                        Ok(magnitude_cost_model::FormSeconds { resident, streamed: resident + forms.streamed - forms.resident })
+                    }))
+                }),
+            ))
+        };
+
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, capacity);
+        let BankCeiling { whole, ceiling, places } = draft.bank_ceiling(&definition, bound, Some(&pcie_prices)).unwrap().unwrap();
+        assert!(places.get() >= 16, "32K context must allow at least pass=16 in ladder");
+        assert_eq!(whole.bank().decode_rows(), 1, "Plain load must have decode_rows=1");
+        assert_eq!(whole.bank().conveyor_records(), 8, "Plain decode_rows=1 baseline conveyor is 8");
+
+        let floor_slots = whole.bank().floor();
+        let pass8 = PassLaunches::new(NonZeroUsize::new(8).unwrap());
+        let pass16 = PassLaunches::new(NonZeroUsize::new(16).unwrap());
+        let m1 = whole.resized(floor_slots, ceiling, PassLaunches::FLOOR).unwrap();
+        let s1 = crate::assessment::StructuralCharge::of(&definition, &m1).unwrap();
+
+        let m8_dev = whole.resized_with(floor_slots, ceiling, pass8, true, 1, false, false, &definition).unwrap();
+        let s8_dev = s1.at_pass(&definition, &m8_dev).unwrap();
+        let c8_dev = s8_dev.charge(&definition, &m8_dev).unwrap();
+        let m8_dev_bytes = c8_dev.store_demands(&topology, m8_dev.device().executor()).unwrap().allocation_bytes();
+        let idle_8_dev = s8_dev
+            .idle_class_bytes(pass8, m8_dev.policy().limits(), m8_dev.load(), m8_dev.device().graph_cost(), &topology, m8_dev.device().executor())
+            .unwrap();
+
+        let m16_dev_cd4 = whole.resized_with(floor_slots, ceiling, pass16, true, 4, false, false, &definition).unwrap();
+        let s16_dev_cd4 = s1.at_pass(&definition, &m16_dev_cd4).unwrap();
+        let idle_16_dev_cd4 = s16_dev_cd4
+            .idle_class_bytes(pass16, m16_dev_cd4.policy().limits(), m16_dev_cd4.load(), m16_dev_cd4.device().graph_cost(), &topology, m16_dev_cd4.device().executor())
+            .unwrap();
+
+        let m16_shared = whole.resized_with(floor_slots, ceiling, pass16, true, 4, true, false, &definition).unwrap();
+        let s16_shared = s1.at_pass(&definition, &m16_shared).unwrap();
+        let idle_16_shared = s16_shared
+            .idle_class_bytes(pass16, m16_shared.policy().limits(), m16_shared.load(), m16_shared.device().graph_cost(), &topology, m16_shared.device().executor())
+            .unwrap();
+
+        // Pick VRAM room strictly inside the RTX 3050 regime where:
+        // - pass=8 fits cleanly on Store::Device (`idle_8_dev`)
+        // - pass=16 does NOT fit on Store::Device (`idle_16_dev_cd4`)
+        // - pass=16 WOULD fit via `experts_shared=true, chunk_div=4` (`idle_16_shared`)
+        assert!(
+            idle_8_dev < idle_16_dev_cd4 && idle_16_shared < idle_16_dev_cd4,
+            "expected idle_8_dev ({idle_8_dev}) and idle_16_shared ({idle_16_shared}) < idle_16_dev_cd4 ({idle_16_dev_cd4})"
+        );
+        let slot_margin = whole.bank().slot_bytes().unwrap_or(0);
+        let target_room = idle_8_dev
+            .max(idle_16_shared)
+            .saturating_add(slot_margin)
+            .saturating_add(8 << 20)
+            .min(idle_16_dev_cd4.saturating_sub(1));
+        assert!(
+            target_room >= idle_8_dev && target_room >= idle_16_shared && target_room < idle_16_dev_cd4,
+            "target_room ({target_room}) must admit pass=8 device and pass=16 shared, but reject pass=16 device"
+        );
+        let ample_host_budget = super::MemoryBudget::fixed(
+            m8_dev_bytes.saturating_add(target_room),
+            Some(62_u64 << 30),
+        );
+
+        let (planned, ()) = draft
+            .with_held_experts(&definition, bound, &pcie_prices, &ample_host_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .unwrap();
+        let settled_bank = planned.draft().load().expert_bank().unwrap();
+
+        // Root cause 1 check: VRAM-resident pass=8 must beat PCIe-spilled pass=16.
+        assert_eq!(
+            settled_bank.pass, pass8,
+            "discrete PCIe settle_bank must prefer VRAM-resident pass=8 over PCIe-spilled pass=16 (got pass={:?}, shared={}, cd={})",
+            settled_bank.pass,
+            settled_bank.pass_experts_shared,
+            settled_bank.pass_chunk_div
+        );
+        assert!(
+            !settled_bank.pass_experts_shared,
+            "settled pass=8 must stay on Store::Device (pass_experts_shared=false)"
+        );
+        assert_eq!(
+            settled_bank.pass_chunk_div, 1,
+            "settled pass=8 with ample device room must keep pass_chunk_div=1"
+        );
+
+        // Root cause 2 check: discrete Plain load widens conveyor well past
+        // baseline 8 with ZERO extra VRAM charge!
+        assert!(
+            settled_bank.conveyor_records() >= 64,
+            "discrete Plain load with 62 GiB host RAM must widen conveyor_records >= 64 (got {})",
+            settled_bank.conveyor_records()
+        );
+        let widened_vram = planned
+            .charge()
+            .store_demands(&topology, planned.draft().device().executor())
+            .unwrap()
+            .allocation_bytes();
+        // Verify zero VRAM cost vs baseline conveyor_records = 8 at the exact same settled slots.
+        let base_bank = settled_bank.with_conveyor_records(8).unwrap();
+        let mut base_load = (*planned.draft().load()).clone();
+        base_load.bank = Some(base_bank);
+        let base_programs = base_load.program_plan(&definition, planned.draft().policy().codec).unwrap();
+        let base_draft = planned
+            .draft()
+            .clone()
+            .with_load_and_programs(base_load, base_programs)
+            .with_chain(settled_bank.places)
+            .unwrap();
+        let base_charge = crate::assessment::execution_memory_charge_for_budget(
+            &definition,
+            &base_draft,
+            &ample_host_budget,
+        )
+        .unwrap();
+        let base_vram = base_charge
+            .store_demands(&topology, base_draft.device().executor())
+            .unwrap()
+            .allocation_bytes();
+        assert_eq!(
+            widened_vram, base_vram,
+            "discrete conveyor widening must be strictly VRAM capacity-neutral ({widened_vram} vs {base_vram})"
+        );
+
+        // Tight host-RAM check: when host budget leaves zero slack above the
+        // baseline floor host demand, widening must not over-allocate host RAM
+        // or cause a HostStaging shortfall.
+        let base_host_bytes = base_charge
+            .store_demands(&topology, base_draft.device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap();
+        let tight_host_budget = super::MemoryBudget::fixed(
+            m8_dev_bytes.saturating_add(target_room),
+            Some(base_host_bytes.saturating_add(16 << 20)),
+        );
+        let (tight_planned, ()) = draft
+            .with_held_experts(&definition, bound, &pcie_prices, &tight_host_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .unwrap();
+        let tight_bank = tight_planned.draft().load().expert_bank().unwrap();
+        assert!(
+            tight_bank.conveyor_records() < settled_bank.conveyor_records(),
+            "tight host RAM must bound discrete conveyor widening ({} < {})",
+            tight_bank.conveyor_records(),
+            settled_bank.conveyor_records()
+        );
     }
 }

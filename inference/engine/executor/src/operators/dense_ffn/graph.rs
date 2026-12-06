@@ -9,7 +9,7 @@
 
 use crate::operators::output::{CheckedPostNormEntries, PostNorm, PostNormShape, TailEntries, post_norm};
 use crate::operators::routed::{Expansion, ExpansionForm};
-use crate::operators::scalar;
+use crate::operators::{Join, SublayerInput, scalar};
 use crate::programs::graph::facts::Numbers;
 use crate::programs::graph::{GraphError, draft::GraphDraft};
 use crate::programs::native_constants::GraphConstant;
@@ -127,10 +127,12 @@ pub(crate) fn split(
     ))
 }
 
-/// `input` is the rows the expansion normalizes, `sum` the rows the down
-/// projection sums onto. `tail` is the sublayer's post-norm tail's reals,
-/// none for a residual tail. Its row identity follows the class dimension
-/// `rows_class` (`GraphConstant::row_identity`), or is fixed without one.
+/// `input` is the rows the expansion forms (`form_input`: the residual under
+/// the sublayer's input norm, or a low-rank mix site's partials), `sum` the
+/// rows the down projection joins onto per `join` (`scatter`). `tail` is the
+/// sublayer's post-norm tail's reals, none for a residual/scatter tail. Its
+/// row identity follows the class dimension `rows_class`
+/// (`GraphConstant::row_identity`), or is fixed without one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dense<'a, G: GraphDraft + 'a>(
     graph: &mut G,
@@ -141,15 +143,20 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
     scope: WeightScope,
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
-    input: &WorkflowTensor,
+    input: SublayerInput<'_>,
     sum: &WorkflowTensor,
+    join: &Join,
     rows: &Dim,
     rows_class: Option<&'static str>,
     epsilon: Argument<f32>,
     tail: Option<&PostNorm>,
 ) -> Result<WorkflowTensor, GraphError> {
     let dimensions = numbers.dimensions(rows);
-    let norm = weight(graph, planned, scope, WeightKind::InputNorm, weights)?;
+    let norm = if input.form.normalized {
+        weight(graph, planned, scope, WeightKind::InputNorm, weights)?
+    } else {
+        GraphConstant::absent(graph, constants)?.tensor().clone()
+    };
     let mut packed =
         |graph: &mut G, kind| packed_weight(graph, planned, scope, kind, weights, constants);
     let gate = packed(graph, WeightKind::DenseGate)?;
@@ -158,6 +165,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
     let out_rows = GraphConstant::row_identity(graph, rows, rows_class)?;
     let expand_dimensions = [
         dimensions.as_slice(),
+        &input.form.dimensions(numbers.hidden.clone()),
         &[
             ("GS", gate.operands.scale.extent.clone()),
             ("US", up.operands.scale.extent.clone()),
@@ -169,6 +177,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
     .concat();
     let output_dimensions = [
         dimensions.as_slice(),
+        &join.dimensions(),
         &[("DS", down.operands.scale.extent.clone()), ("DB", down.operands.bound.extent.clone())],
     ]
     .concat();
@@ -177,7 +186,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
             G::pick(kernels.expand, rows),
             &expand_dimensions,
             dense_expand::WorkflowArgs {
-                residual: input.into(),
+                residual: input.rows.into(),
                 norm: (&norm).into(),
                 gate_weight: (&gate.weight).into(),
                 up_weight: (&up.weight).into(),
@@ -194,12 +203,14 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
         .value;
     let output = match (kernels.output, tail) {
         (TailEntries::Residual(output), None) => {
+            let inject = join.inject(graph, rows.clone(), constants)?;
             graph
                 .enqueue(
                     G::pick(output, rows),
                     &output_dimensions,
                     dense_output::WorkflowArgs {
                         residual: sum.into(),
+                        inject: (&inject).into(),
                         product: (&product).into(),
                         down_weight: (&down.weight).into(),
                         out_rows: out_rows.port().tensor().into(),
@@ -209,7 +220,7 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
                 )?
                 .value
         }
-        (TailEntries::PostNorm(entries), Some(tail)) => {
+        (TailEntries::PostNorm(entries), Some(tail)) if join.values.is_none() => {
             let post_norm_weight = weight(graph, planned, scope, WeightKind::PostNorm, weights)?;
             post_norm(
                 graph,

@@ -128,6 +128,13 @@ impl Pool {
     /// holds one of its slabs). An emptying waits for
     /// the pool's work in flight (at most one flight) and holds off new work
     /// on the pool while it copies. The bytes returned.
+    /// Whether [`Self::return_freed`] with `freed == 0` can return an empty
+    /// block or vacate a serving block right now without waiting for future
+    /// granule releases.
+    pub fn can_return_freed(&self) -> bool {
+        self.inner.can_return_freed()
+    }
+
     pub fn return_freed(&self, freed: u64) -> Result<u64, TensorError> {
         self.inner.return_freed(freed)
     }

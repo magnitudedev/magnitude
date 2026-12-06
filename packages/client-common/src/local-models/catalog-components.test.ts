@@ -70,6 +70,8 @@ describe("missing model part offers", () => {
     }
     expect(drafterWithheldNote({ ...model, drafterWithheld: true }))
       .toEqual(Option.some("Off - this model fits this computer only without it"))
+    expect(drafterWithheldNote({ ...model, drafterWithheld: true, drafterWithheldReason: "NotFasterOnThisMachine" }))
+      .toEqual(Option.some("Off - not faster on this computer"))
     expect(drafterWithheldNote(doesNotFit)).toEqual(Option.some("Off - this model doesn't fit this computer"))
     expect(drafterWithheldNote({ ...model, drafterWithheld: true, servingState: { _tag: "Assessing", profile: { contextLength: 32_768 } } }))
       .toEqual(Option.some("Off - this model doesn't fit this computer with it"))

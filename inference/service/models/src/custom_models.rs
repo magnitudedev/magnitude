@@ -16,8 +16,8 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use magnitude_service_contracts::models::{
     AddedModel, AttachedDrafter, AttachedDrafterState, ContextChoice, DrafterCandidate,
-    DrafterChoice,
-    DrafterPruning, DrafterReference, DrafterVerdict, EffectiveModel, FoundSource,
+    DrafterChoice, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
+    EffectiveModel, FoundSource,
     HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
     KnownUnsupportedReason, LoadedPackages, LocalModel, LocalModelFile, LocalModelOrigin,
     LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration, LocalModelsResponse,
@@ -38,7 +38,7 @@ use crate::developers::DeveloperEvidence;
 use crate::gguf::{GgufBaseModel, GgufRole};
 use crate::inventory::{
     InstalledPackageRecord, InstalledPackageSnapshot, InstalledPackagesObserver, ManagedModelStore,
-    UNSUPPORTED_FORMAT_CODE, UnreadableDirectory, catalog_target, hf_repo_dir, origin_precedence,
+    UNSUPPORTED_FORMAT_CODE, UnreadableDirectory, catalog_target, origin_precedence,
 };
 use crate::local_watch::{RootWatcher, watch_targets};
 use crate::model_domains::{ModelDomainResolver, domain_changes};
@@ -62,20 +62,25 @@ pub struct CustomModelFacts<'a> {
 }
 
 /// A local model's lineage hint, license, its automatic drafter candidates (every candidate the
-/// engine binds, in the order automatic choice takes them, the first being the recommended one),
-/// any curated drafters it matches, whether its recommended drafter was withheld because the model
-/// only fits without it, and the drafter file its configuration chooses by reference.
+/// engine binds and admits, in the order automatic choice takes them, the first being the
+/// recommended one), any curated drafters it matches, why its recommended drafter was withheld on
+/// this machine (if withheld), and the drafter file its configuration chooses by reference.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CustomModelEnrichmentResult {
     pub variant_of: Option<ModelId>,
     pub drafters: Vec<DrafterCandidate>,
     pub curated_drafters: Vec<(DrafterReference, SpeculativeMethod)>,
     pub chosen: Option<DrafterCandidate>,
-    pub drafter_withheld: bool,
+    pub drafter_withheld_reason: Option<DrafterWithheldReason>,
     pub license: Option<String>,
 }
 
 impl CustomModelEnrichmentResult {
+    #[must_use]
+    pub fn drafter_withheld(&self) -> bool {
+        self.drafter_withheld_reason.is_some()
+    }
+
     #[must_use]
     pub fn recommended_drafter(&self) -> Option<&DrafterCandidate> {
         self.drafters.first()
@@ -107,10 +112,14 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
     fn drafter_content(&self, _reference: &DrafterReference) -> Option<DrafterContent> {
         None
     }
-    /// Whether a not-yet-installed Explore model's recommended separate drafter is withheld because
-    /// the model only fits this computer without it.
-    fn explore_drafter_withheld(&self, _model_id: &ModelId) -> bool {
-        false
+    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine,
+    /// when withheld.
+    fn explore_drafter_withheld_reason(&self, _model_id: &ModelId) -> Option<DrafterWithheldReason> {
+        None
+    }
+    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
+    fn explore_drafter_withheld(&self, model_id: &ModelId) -> bool {
+        self.explore_drafter_withheld_reason(model_id).is_some()
     }
     /// Whether `explore_drafter_withheld` answers from knowledge rather than before fit completed.
     fn knows_explore_drafter_fit(&self, _model_id: &ModelId) -> bool {
@@ -231,13 +240,22 @@ impl ModelDomainResolver {
         self.custom_model_enrichment_changed();
     }
 
-    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
-    pub fn explore_drafter_withheld(&self, model_id: &ModelId) -> bool {
+    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine,
+    /// when withheld.
+    pub fn explore_drafter_withheld_reason(
+        &self,
+        model_id: &ModelId,
+    ) -> Option<DrafterWithheldReason> {
         self.local
             .enrichment
             .read()
-            .map(|enrichment| enrichment.explore_drafter_withheld(model_id))
-            .unwrap_or(false)
+            .ok()
+            .and_then(|enrichment| enrichment.explore_drafter_withheld_reason(model_id))
+    }
+
+    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
+    pub fn explore_drafter_withheld(&self, model_id: &ModelId) -> bool {
+        self.explore_drafter_withheld_reason(model_id).is_some()
     }
 
     /// Whether a not-yet-installed Explore model's drafter fit is known yet.
@@ -288,6 +306,16 @@ impl ModelDomainResolver {
         self.custom_serving_configuration(model_id)
     }
 
+    /// The configured drafter choice for `model_id` (`DrafterChoice::Auto` when unconfigured).
+    pub fn drafter_choice(&self, model_id: &ModelId) -> Result<DrafterChoice, InventoryError> {
+        let configuration = self.inventory.local_models_configuration()?;
+        Ok(configuration
+            .drafters
+            .iter()
+            .find(|attachment| attachment.model_id == *model_id)
+            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone()))
+    }
+
     /// The configuration to assess for `subject`: the local model's serving configuration if
     /// installed, else the Explore model's desired configuration (with its separate drafter
     /// stripped if withheld).
@@ -328,17 +356,17 @@ impl ModelDomainResolver {
                     explore_model_id(definition) == *model_id
                         && matches!(
                             definition.configuration.bundle,
-                            ServableModelBundle::SpeculativeDecoding {
-                                draft_source: SpeculativeDraftSource::Separate { .. },
-                                ..
-                            }
+                            ServableModelBundle::SpeculativeDecoding { .. }
                         )
                 })
             && !self.knows_explore_drafter_fit(model_id)
     }
 
-    /// Whether `model_id` is currently withheld from using its recommended drafter.
-    pub fn model_drafter_withheld(&self, model_id: &ModelId) -> bool {
+    /// Why `model_id` is currently withheld from using its recommended drafter, if withheld.
+    pub fn model_drafter_withheld_reason(
+        &self,
+        model_id: &ModelId,
+    ) -> Option<DrafterWithheldReason> {
         if let Ok(projection) = self.local_projection()
             && let Some(projected) = projection
                 .models
@@ -346,9 +374,19 @@ impl ModelDomainResolver {
                 .chain(&projection.hidden)
                 .find(|projected| projected.model.model_id == *model_id)
         {
-            return projected.model.drafter_withheld;
+            return projected.model.drafter_withheld_reason.or_else(|| {
+                projected
+                    .model
+                    .drafter_withheld
+                    .then_some(DrafterWithheldReason::DoesNotFit)
+            });
         }
-        self.explore_drafter_withheld(model_id)
+        self.explore_drafter_withheld_reason(model_id)
+    }
+
+    /// Whether `model_id` is currently withheld from using its recommended drafter.
+    pub fn model_drafter_withheld(&self, model_id: &ModelId) -> bool {
+        self.model_drafter_withheld_reason(model_id).is_some()
     }
 
     /// The serving context choice configured for `model_id` (`Auto` when none is configured).
@@ -761,26 +799,7 @@ impl Occurrence<'_> {
 }
 
 fn record_base(managed_root: &Path, record: &InstalledPackageRecord) -> Option<PathBuf> {
-    match (&record.model.location, &record.model.source) {
-        (
-            ModelLocation::MagnitudeCache { .. },
-            ModelSource::HuggingFace {
-                repository, commit, ..
-            },
-        ) => Some(
-            managed_root
-                .join("hub")
-                .join(hf_repo_dir(repository))
-                .join("snapshots")
-                .join(commit),
-        ),
-        (ModelLocation::HuggingFaceCache { cache_root, .. }, _) => Some(cache_root.clone()),
-        (ModelLocation::External { root, .. } | ModelLocation::Directory { root, .. }, _) => {
-            Some(root.clone())
-        }
-        (ModelLocation::File { path, .. }, _) => path.parent().map(Path::to_path_buf),
-        (ModelLocation::MagnitudeCache { .. }, ModelSource::Local { .. }) => None,
-    }
+    crate::service::location_base_path(managed_root, &record.model.location, &record.model.source)
 }
 
 fn hub_file(repository: &str, selector: &str) -> Option<HubFile> {
@@ -1359,12 +1378,14 @@ impl ModelContext<'_> {
             candidate_drafters.push(id);
         }
         let mut chosen_pending = false;
-        let explore_withheld = choice == DrafterChoice::Auto && enriched.drafter_withheld;
+        let explore_withheld_reason = (choice == DrafterChoice::Auto)
+            .then_some(enriched.drafter_withheld_reason)
+            .flatten();
         let (drafter, fetched_drafter) = match &choice {
             DrafterChoice::None => (None, None),
             DrafterChoice::Auto => match automatic.next() {
                 None => match explore_drafter {
-                    Some((reference, method)) if !explore_withheld => {
+                    Some((reference, method)) if explore_withheld_reason.is_none() => {
                         let resolved = resolve(reference, method);
                         let fetched = resolved.fetched();
                         (Some(resolved), fetched)
@@ -1398,7 +1419,8 @@ impl ModelContext<'_> {
                 (chosen, fetched)
             }
         };
-        let drafter_withheld = explore_withheld && drafter.is_none();
+        let drafter_withheld_reason = explore_withheld_reason.filter(|_| drafter.is_none());
+        let drafter_withheld = drafter_withheld_reason.is_some();
 
         let profile = explore_match
             .map(|definition| definition.configuration.profile.clone())
@@ -1527,6 +1549,7 @@ impl ModelContext<'_> {
                 projector,
                 drafter_pending: drafter_pending && drafter.is_none(),
                 drafter_withheld,
+                drafter_withheld_reason,
                 drafter: drafter.map(|drafter| drafter.attached),
                 recommended_drafter: enriched
                     .recommended_drafter()
@@ -1648,6 +1671,7 @@ impl ModelContext<'_> {
                 projector: None,
                 drafter_pending: drafter.is_none() && choice != DrafterChoice::None,
                 drafter_withheld: false,
+                drafter_withheld_reason: None,
                 drafter,
                 recommended_drafter: None,
                 license: explore_match
@@ -2206,7 +2230,7 @@ mod tests {
 
     use super::*;
     use crate::download::blob_key;
-    use crate::inventory::InventoryConfig;
+    use crate::inventory::{InventoryConfig, hf_repo_dir};
     use crate::test_gguf::{
         Meta, gguf_bytes, write_dflash_drafter, write_model, write_mtp_model, write_projector,
     };
@@ -2377,6 +2401,7 @@ mod tests {
                 memory_bytes: 1,
             },
             automatic: false,
+            withheld_reason: None,
             on_this_computer: true,
             method: Some(method),
         }
@@ -6068,6 +6093,7 @@ mod tests {
                             memory_bytes: 1,
                         },
                         automatic: true,
+                        withheld_reason: None,
                         on_this_computer: true,
                         method: Some(SpeculativeMethod::DFlash),
                     })
@@ -6369,6 +6395,7 @@ mod tests {
                         memory_bytes: 1,
                     },
                     automatic: true,
+                    withheld_reason: None,
                     on_this_computer: true,
                     method: Some(SpeculativeMethod::Mtp),
                 }],
@@ -6985,6 +7012,7 @@ mod tests {
                         memory_bytes: 1,
                     },
                     automatic: false,
+                    withheld_reason: None,
                     on_this_computer: true,
                     method: Some(self.method.clone()),
                 }],
@@ -7690,6 +7718,7 @@ mod tests {
                     memory_bytes: 1,
                 },
                 automatic: true,
+                withheld_reason: None,
                 on_this_computer: true,
                 method: Some(method),
             };
@@ -8111,5 +8140,82 @@ mod tests {
                 source: FoundSource::HuggingFaceCache,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn speed_withheld_drafter_reports_reason_and_preserves_manual_override() {
+        struct WithheldNotFaster(DrafterReference);
+
+        impl CustomModelEnrichment for WithheldNotFaster {
+            fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
+                CustomModelEnrichmentResult {
+                    drafter_withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+                    chosen: Some(bound(self.0.clone(), SpeculativeMethod::DFlash2)),
+                    ..CustomModelEnrichmentResult::default()
+                }
+            }
+        }
+
+        let fixture = Fixture::new().await;
+        let folder = fixture.root.join("models");
+        let target_path = folder.join("target.gguf");
+        let drafter_path = folder.join("drafter.gguf");
+        write_model(&target_path, "target");
+        write_dflash_drafter(&drafter_path, "drafter");
+        let id = local_id(&target_path);
+        let reference = DrafterReference::Local {
+            path: drafter_path.clone(),
+        };
+        fixture
+            .resolver
+            .set_custom_model_enrichment(Arc::new(WithheldNotFaster(reference.clone())));
+
+        let listed = fixture
+            .apply(roots(vec![root(ModelRootKind::Folder, &folder)]))
+            .await;
+        let model = listed
+            .models
+            .iter()
+            .find(|model| model.model_id == id)
+            .expect("listed model");
+        assert!(model.drafter_withheld);
+        assert_eq!(
+            model.drafter_withheld_reason,
+            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        );
+        assert!(model.drafter.is_none());
+        assert_eq!(
+            fixture.resolver.model_drafter_withheld_reason(&id),
+            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        );
+        assert!(matches!(
+            fixture.resolver.serving_configuration(&id).unwrap().bundle,
+            ServableModelBundle::Standalone { .. }
+        ));
+
+        // Manual override still attaches the drafter and clears withheld state.
+        let mut config = fixture.local.configuration().await.unwrap();
+        config.drafters.push(DrafterAttachment {
+            model_id: id.clone(),
+            drafter: DrafterChoice::Reference {
+                reference: reference.clone(),
+            },
+        });
+        let overridden = fixture.apply(config).await;
+        let model = overridden
+            .models
+            .iter()
+            .find(|model| model.model_id == id)
+            .expect("overridden model");
+        assert!(!model.drafter_withheld);
+        assert_eq!(model.drafter_withheld_reason, None);
+        assert_eq!(
+            model.drafter.as_ref().map(|d| (&d.reference, &d.state)),
+            Some((&reference, &AttachedDrafterState::Ready))
+        );
+        assert!(matches!(
+            fixture.resolver.serving_configuration(&id).unwrap().bundle,
+            ServableModelBundle::SpeculativeDecoding { .. }
+        ));
     }
 }

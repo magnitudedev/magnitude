@@ -133,12 +133,12 @@ const ServingStateJsonSchema = Schema.Union(
 
 /** A recommended Explore model as recommendation commands show it: curated and machine-specific evidence, nothing on disk. */
 export const ExploreModelJsonSchema = Schema.Struct({
-  ...Struct.omit(LocalModelSchema.fields, "acquisitionState", "servingState"),
+  ...Struct.omit(LocalModelSchema.from.fields, "acquisitionState", "servingState"),
   servingState: ServingStateJsonSchema,
 })
 
 export const LocalModelJsonSchema = Schema.Struct({
-  ...Struct.omit(LocalModelSchema.fields, "acquisitionState", "servingState"),
+  ...Struct.omit(LocalModelSchema.from.fields, "acquisitionState", "servingState"),
   servingState: ServingStateJsonSchema,
   acquisitionState: AcquisitionStateJsonSchema,
 })

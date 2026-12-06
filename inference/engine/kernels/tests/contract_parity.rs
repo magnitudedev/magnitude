@@ -353,6 +353,8 @@ fn dense_expand_parity_all_backends() {
         ("M", 1),
         ("O", 1),
         ("H", 2048),
+        ("PT", 1),
+        ("NM", 2048),
         ("F", 5632),
         ("GS", 0),
         ("US", 0),
@@ -364,6 +366,34 @@ fn dense_expand_parity_all_backends() {
         ("M", 128),
         ("O", 128),
         ("H", 2048),
+        ("PT", 1),
+        ("NM", 2048),
+        ("F", 5632),
+        ("GS", 0),
+        ("US", 0),
+        ("GB", 0),
+        ("UB", 0),
+        ("LB", 0),
+    ];
+    let dims_streams_decode = [
+        ("M", 1),
+        ("O", 1),
+        ("H", 2048),
+        ("PT", 4),
+        ("NM", 0),
+        ("F", 5632),
+        ("GS", 0),
+        ("US", 0),
+        ("GB", 0),
+        ("UB", 0),
+        ("LB", 0),
+    ];
+    let dims_streams_prefill = [
+        ("M", 128),
+        ("O", 128),
+        ("H", 2048),
+        ("PT", 4),
+        ("NM", 0),
         ("F", 5632),
         ("GS", 0),
         ("US", 0),
@@ -372,7 +402,12 @@ fn dense_expand_parity_all_backends() {
         ("LB", 0),
     ];
 
-    for (tag, dims) in [("decode", &dims_decode[..]), ("prefill", &dims_prefill[..])] {
+    for (tag, dims) in [
+        ("decode", &dims_decode[..]),
+        ("prefill", &dims_prefill[..]),
+        ("streams-decode", &dims_streams_decode[..]),
+        ("streams-prefill", &dims_streams_prefill[..]),
+    ] {
         assert_contract_parity::<magnitude_kernels::dense_expand::Entry>(
             &format!("dense_expand/{tag}/bf16"),
             &[("A", bf16), ("NW", f32), ("GW", bf16), ("UW", bf16)],
@@ -391,24 +426,38 @@ fn dense_output_parity_all_backends() {
     let bf16 = Element::bf16();
     let q4k = Element::named("q4k").expect("q4k registered");
 
-    let dims = [
+    let dims_single = [
         ("M", 32),
         ("O", 32),
         ("H", 2048),
+        ("SN", 1),
+        ("IN", 0),
         ("F", 5632),
         ("DS", 0),
         ("DB", 0),
     ];
-    assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
-        "dense_output/bf16",
-        &[("A", bf16), ("DW", bf16)],
-        &dims,
-    );
-    assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
-        "dense_output/q4k",
-        &[("A", bf16), ("DW", q4k)],
-        &dims,
-    );
+    let dims_streams = [
+        ("M", 32),
+        ("O", 32),
+        ("H", 2048),
+        ("SN", 4),
+        ("IN", 4),
+        ("F", 5632),
+        ("DS", 0),
+        ("DB", 0),
+    ];
+    for (tag, dims) in [("single", &dims_single[..]), ("streams", &dims_streams[..])] {
+        assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
+            &format!("dense_output/{tag}/bf16"),
+            &[("A", bf16), ("DW", bf16)],
+            dims,
+        );
+        assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
+            &format!("dense_output/{tag}/q4k"),
+            &[("A", bf16), ("DW", q4k)],
+            dims,
+        );
+    }
 }
 
 #[test]

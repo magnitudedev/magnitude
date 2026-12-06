@@ -498,3 +498,178 @@ fn release_load_bounds_reserve_by_actual_step_misses() {
         "verify reserve must stay max(single.reserve, verify.ahead): verify={verify:?} single={single:?}"
     );
 }
+
+/// On discrete PCIe hardware (RTX 3050 6 GB geometry: 40 layers, 256 experts,
+/// K=8, H=2048 BF16 `merged_row_bytes=4096`, ~1.77 MB NVFP4 expert, 168 GB/s
+/// VRAM vs 10 GB/s PCIe zero-copy host link, 33 VRAM slots + 256 HostTier
+/// slots), `BankPrices::prompt_seconds_for` must price `experts_shared=true`
+/// PCIe traffic and `chunk_div=4` overhead so VRAM-resident `pass=8` strictly
+/// beats PCIe-spilled `pass=16`.
+///
+/// Conversely, on a giant-expert NVMe-bound model (40 layers, 384 experts,
+/// H=4096, 10.6 MB expert, 5 GB/s NVMe), jumping from `pass=4` to `pass=8`
+/// with `experts_shared=true` still strictly wins because eliminating an extra
+/// pass of 140+ GB NVMe reads dwarfs ~2.5 s of PCIe `merged.experts` traffic.
+#[test]
+fn prompt_seconds_for_prices_pcie_experts_shared_and_chunk_div_physics() {
+    use crate::expert_lines::{GpuLines, HostLines, Moves, PassLine};
+    use crate::PassForm;
+
+    let device_bps = 168e9;
+    let pcie_bps = 10e9;
+    let nvfp4 = Format("nvfp4");
+    let discrete_rates = Rates {
+        activation: BF16,
+        weights: vec![
+            (Storage::Device, BF16, device_bps),
+            (Storage::Host, BF16, pcie_bps),
+            (Storage::Device, nvfp4, device_bps),
+            (Storage::Host, nvfp4, pcie_bps),
+        ],
+        flops: vec![(BF16, 30e12), (nvfp4, 30e12)],
+        history: Vec::new(),
+        launch: 5e-6,
+        decode: None,
+    };
+
+    // 1) Qwen4-35B-A3B NVFP4 on RTX 3050 6 GB (62 GB RAM -> full HostTier cover).
+    let expert_bytes = 1_770_000u64;
+    let expert_flops = 2 * 3 * 2048 * 512u64;
+    let num_layers = 40usize;
+    let pass = ExpertPass::new(
+        discrete_rates.clone(),
+        vec![
+            (
+                RoutedKind(0),
+                vec![Bytes { format: nvfp4, bytes: expert_bytes }],
+                vec![Flops { format: nvfp4, flops: expert_flops }],
+            );
+            num_layers
+        ],
+        HostReads::Read,
+    );
+    let gpu = GpuLines {
+        link: PassLine::of(expert_bytes as f64 / pcie_bps, expert_flops as f64 / 30e12).unwrap(),
+        resident: PassLine::of(expert_bytes as f64 / device_bps, expert_flops as f64 / 30e12).unwrap(),
+        moves: Moves::NONE,
+        baseline_dma: None,
+        contended_link: None,
+    };
+    let host = HostLines {
+        cpu: None,
+        memory: Some(Nanoseconds::try_from((expert_bytes as f64 / 40e9 * 1e9) as u32).unwrap()),
+        joint_memory: None,
+        landing: None,
+        record_bytes: expert_bytes,
+    };
+    let line = ExpertLines { gpu, host };
+    let layers = StreamedLayers::new(
+        vec![256u64; num_layers],
+        8,
+        std::sync::Arc::from(vec![line; num_layers]),
+    );
+    let routed = PassLayers::of_with_rows(&pass, vec![(256, 2048 * 2); num_layers], 8);
+    let read = ReadLine::new(2e-4, 1.0 / 5e9).unwrap();
+    let compute = FormSeconds { resident: 0.010, streamed: 0.012 };
+    let workload = WorkloadRates::prior(0.012, 16_384.0, 16_384.0, 20.0);
+    let prices = BankPrices::new(layers, pass, routed, 1, read, compute, workload, 512, 32_768, 1);
+
+    let held = HeldSlots::tiered(33, 256);
+    let pass8_device = prices.prompt_seconds_for(8, &held, PassForm::DEVICE);
+    let pass8_chunk4 = prices.prompt_seconds_for(8, &held, PassForm { chunk_div: 4, experts_shared: false });
+    let pass16_device = prices.prompt_seconds_for(16, &held, PassForm::DEVICE);
+    let pass16_shared = prices.prompt_seconds_for(16, &held, PassForm { chunk_div: 4, experts_shared: true });
+
+    assert!(
+        pass8_chunk4 > pass8_device,
+        "chunk_div=4 must strictly cost more than chunk_div=1 at same pass width ({pass8_chunk4} vs {pass8_device})"
+    );
+    assert!(
+        pass16_device < pass8_device,
+        "sanity: if pass=16 fit in VRAM it would beat pass=8 ({pass16_device} vs {pass8_device})"
+    );
+    assert!(
+        pass8_device < pass16_shared,
+        "VRAM-resident pass=8 ({pass8_device:.3}s) must strictly beat PCIe-spilled pass=16 ({pass16_shared:.3}s) on discrete PCIe hardware"
+    );
+
+    // 2) Unified memory (`host_bps == device_bps`): zero `experts_shared` penalty.
+    let mut uma_rates = discrete_rates.clone();
+    uma_rates.weights = vec![
+        (Storage::Device, BF16, device_bps),
+        (Storage::Host, BF16, device_bps),
+        (Storage::Device, nvfp4, device_bps),
+        (Storage::Host, nvfp4, device_bps),
+    ];
+    let uma_pass = ExpertPass::new(
+        uma_rates,
+        vec![
+            (
+                RoutedKind(0),
+                vec![Bytes { format: nvfp4, bytes: expert_bytes }],
+                vec![Flops { format: nvfp4, flops: expert_flops }],
+            );
+            num_layers
+        ],
+        HostReads::Read,
+    );
+    let uma_routed = PassLayers::of_with_rows(&uma_pass, vec![(256, 2048 * 2); num_layers], 8);
+    let uma_layers = StreamedLayers::new(
+        vec![256u64; num_layers],
+        8,
+        std::sync::Arc::from(vec![line; num_layers]),
+    );
+    let uma_prices = BankPrices::new(uma_layers, uma_pass, uma_routed, 1, read, compute, workload, 512, 32_768, 1);
+    close(
+        uma_prices.prompt_seconds_for(8, &held, PassForm { chunk_div: 1, experts_shared: true }),
+        uma_prices.prompt_seconds_for(8, &held, PassForm::DEVICE),
+    );
+
+    // 3) Giant-expert NVMe-bound model (DS4.1-Flash shape: 384 experts, H=4096,
+    //    10.6 MB expert, 5 GB/s NVMe, prompt=5120): jumping from pass=4 (3 passes)
+    //    to pass=8 (2 passes) saves ~30s of NVMe reads vs ~2.5s of PCIe merged.experts,
+    //    so pass=8 (`experts_shared=true, chunk_div=4`) still decisively beats pass=4.
+    let big_bytes = 10_600_000u64;
+    let big_flops = 2 * 3 * 4096 * 1536u64;
+    let big_pass = ExpertPass::new(
+        discrete_rates,
+        vec![
+            (
+                RoutedKind(0),
+                vec![Bytes { format: nvfp4, bytes: big_bytes }],
+                vec![Flops { format: nvfp4, flops: big_flops }],
+            );
+            num_layers
+        ],
+        HostReads::Read,
+    );
+    let big_gpu = GpuLines {
+        link: PassLine::of(big_bytes as f64 / pcie_bps, big_flops as f64 / 30e12).unwrap(),
+        resident: PassLine::of(big_bytes as f64 / device_bps, big_flops as f64 / 30e12).unwrap(),
+        moves: Moves::NONE,
+        baseline_dma: None,
+        contended_link: None,
+    };
+    let big_host = HostLines {
+        cpu: None,
+        memory: Some(Nanoseconds::try_from((big_bytes as f64 / 40e9 * 1e9) as u32).unwrap()),
+        joint_memory: None,
+        landing: None,
+        record_bytes: big_bytes,
+    };
+    let big_line = ExpertLines { gpu: big_gpu, host: big_host };
+    let big_layers = StreamedLayers::new(
+        vec![384u64; num_layers],
+        8,
+        std::sync::Arc::from(vec![big_line; num_layers]),
+    );
+    let big_routed = PassLayers::of_with_rows(&big_pass, vec![(384, 4096 * 2); num_layers], 8);
+    let big_prices = BankPrices::new(big_layers, big_pass, big_routed, 1, read, compute, workload, 512, 5_120, 1);
+    let big_held = HeldSlots::bank(32);
+    let big_pass4_dev = big_prices.prompt_seconds_for(4, &big_held, PassForm::DEVICE);
+    let big_pass8_shared = big_prices.prompt_seconds_for(8, &big_held, PassForm { chunk_div: 4, experts_shared: true });
+    assert!(
+        big_pass8_shared < big_pass4_dev,
+        "NVMe-bound giant-expert pass=8 shared ({big_pass8_shared:.3}s) must still beat pass=4 device ({big_pass4_dev:.3}s)"
+    );
+}

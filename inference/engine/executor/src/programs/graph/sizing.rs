@@ -1549,6 +1549,7 @@ pub(crate) struct SizingDraft {
     stores: Vec<(WorkflowResultRef, u32)>,
     carries: Vec<OperandCarrySpec>,
     timelines: Vec<(usize, TimelineNode)>,
+    timeline_conditions: Vec<(usize, (u32, u64, LaunchEncoding))>,
     marks: Vec<usize>,
 }
 
@@ -1781,6 +1782,7 @@ impl SizingDraft {
             stores: Vec::new(),
             carries: Vec::new(),
             timelines: Vec::new(),
+            timeline_conditions: Vec::new(),
             marks: Vec::new(),
         }
     }
@@ -1958,6 +1960,7 @@ impl SizingDraft {
                         total_results,
                         self.exports.len(),
                         self.timelines.len(),
+                        self.timeline_conditions.len(),
                         self.marks.len(),
                     );
                     let bound_heap = bindings_heap(self.ports.len(), self.timelines.len());
@@ -2171,6 +2174,7 @@ impl SizingDraft {
             launches: Arc::from(launches),
             kernels: Arc::from(kernels),
             timelines: self.timelines,
+            timeline_conditions: self.timeline_conditions,
             marks: self.marks,
             port_bytes,
             result_bytes,
@@ -2410,6 +2414,7 @@ pub(crate) struct SizingGroup {
     launches: Arc<[SizedCall]>,
     kernels: Arc<[KernelRequest]>,
     timelines: Vec<(usize, TimelineNode)>,
+    timeline_conditions: Vec<(usize, (u32, u64, LaunchEncoding))>,
     marks: Vec<usize>,
     port_bytes: Vec<u64>,
     result_bytes: Vec<Vec<Option<u64>>>,
@@ -2854,8 +2859,40 @@ impl GraphDraft for SizingBoundsDraft {
             Some((self.next_node, N::NODE)),
             "concrete class timeline diverged within certified group"
         );
+        assert!(
+            self.group.timeline_conditions.iter().all(|&(t, _)| t != idx),
+            "concrete class timeline conditions diverged within certified group"
+        );
         self.next_timeline += 1;
         make_timeline_port(self.group.identity, idx as u32)
+    }
+
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        let idx = self.next_timeline;
+        assert_eq!(
+            self.group.timelines.get(idx).copied(),
+            Some((self.next_node, TimelineNode::Publish)),
+            "concrete class timeline diverged within certified group"
+        );
+        let expected: Vec<_> = self
+            .group
+            .timeline_conditions
+            .iter()
+            .filter_map(|&(t, cond)| (t == idx).then_some(cond))
+            .collect();
+        let actual: Vec<_> = conditions
+            .iter()
+            .map(|&(port, index, encoded)| (port.ordinal(), index, encoded))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "concrete class timeline conditions diverged within certified group"
+        );
+        self.next_timeline += 1;
+        Ok(make_timeline_port(self.group.identity, idx as u32))
     }
 
     fn span_mark(&mut self) -> usize {
@@ -3047,6 +3084,16 @@ impl GraphDraft for SizingGroupDraft {
         match self {
             Self::Full(d) => d.timeline(node),
             Self::Bounds(d) => d.timeline(node),
+        }
+    }
+
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        match self {
+            Self::Full(d) => d.publish_under(conditions),
+            Self::Bounds(d) => d.publish_under(conditions),
         }
     }
 
@@ -3277,6 +3324,20 @@ impl GraphDraft for AxisProbeDraft {
         make_timeline_port(self.identity, ord)
     }
 
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        self.hasher.write_u8(b'T');
+        self.hasher.write_usize(conditions.len());
+        for &(_port, index, _encoded) in conditions {
+            self.hasher.write_u64(index);
+        }
+        let ord = self.timelines;
+        self.timelines += 1;
+        Ok(make_timeline_port(self.identity, ord))
+    }
+
     fn span_mark(&mut self) -> usize {
         let ord = self.marks;
         self.marks += 1;
@@ -3483,6 +3544,19 @@ impl GraphDraft for SizingDraft {
         let ordinal = u32::try_from(self.timelines.len()).expect("timeline ordinal exhausted");
         self.timelines.push((self.nodes.len(), N::NODE));
         make_timeline_port(self.identity, ordinal)
+    }
+
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        let ordinal = u32::try_from(self.timelines.len()).expect("timeline ordinal exhausted");
+        self.timelines.push((self.nodes.len(), TimelineNode::Publish));
+        for &(port, index, encoded) in conditions {
+            self.timeline_conditions
+                .push((ordinal as usize, (port.ordinal(), index, encoded)));
+        }
+        Ok(make_timeline_port(self.identity, ordinal))
     }
 
     fn span_mark(&mut self) -> usize {

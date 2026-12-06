@@ -156,6 +156,53 @@ impl ExpertPass {
         self.rates.weights(bytes, experts).max(self.rates.compute(flops, choices))
     }
 
+    /// Device-memory weight-read seconds for `experts` experts of kind `kind`.
+    pub(crate) fn kind_weight_seconds(&self, kind: RoutedKind, experts: f64) -> f64 {
+        let (bytes, _) = self.of(kind);
+        self.rates.weights(bytes, experts)
+    }
+
+    /// Measured per-kernel launch overhead in seconds (non-negative).
+    pub(crate) fn launch_seconds(&self) -> f64 {
+        if self.rates.launch.is_finite() && self.rates.launch > 0.0 {
+            self.rates.launch
+        } else {
+            0.0
+        }
+    }
+
+    /// Measured activation-element bandwidth in `storage` (`bytes/s`), if
+    /// present and positive.
+    pub(crate) fn activation_rate(&self, storage: Storage) -> Option<f64> {
+        self.rates
+            .weights
+            .iter()
+            .find(|(at, format, _)| *at == storage && *format == self.rates.activation)
+            .map(|&(_, _, bps)| bps)
+            .filter(|bps| bps.is_finite() && *bps > 0.0)
+    }
+
+    /// Net extra seconds per byte of accessing activation rows in host-mapped
+    /// shared memory (`Storage::Host`) instead of device memory
+    /// (`Storage::Device`), optionally overriding the host-mapped read rate
+    /// with a dedicated bulk SM-pull measurement (`shared_s_per_byte`).
+    ///
+    /// Zero on unified memory (`host == device`) or when host-mapped access is
+    /// not slower than device memory.
+    pub(crate) fn shared_activation_penalty_s_per_byte(&self, shared_s_per_byte: Option<f64>) -> f64 {
+        let device_spb = match self.activation_rate(Storage::Device) {
+            Some(bps) => 1.0 / bps,
+            None => return 0.0,
+        };
+        let host_spb = shared_s_per_byte
+            .filter(|spb| spb.is_finite() && *spb > 0.0)
+            .or_else(|| self.activation_rate(Storage::Host).map(|bps| 1.0 / bps));
+        match host_spb {
+            Some(host_spb) => (host_spb - device_spb).max(0.0),
+            None => 0.0,
+        }
+    }
+
     /// The seconds of a pass at streamed layer `layer` reading `experts`
     /// experts for `choices` choices.
     pub fn seconds(&self, layer: usize, experts: f64, choices: f64) -> f64 {

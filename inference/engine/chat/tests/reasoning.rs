@@ -477,6 +477,10 @@ fn pruned_and_unpruned_reasoning_inspection_are_identical() {
             "synthetic-ministral3.jinja",
             include_str!("../../templates/tests/assets/synthetic-ministral3.jinja"),
         ),
+        (
+            "qwen4-35b-a3b.jinja",
+            include_str!("../../templates/tests/assets/qwen4-35b-a3b.jinja"),
+        ),
     ];
     for &(label, source) in ASSETS {
         assert_parity(&format!("asset:{label}"), source);
@@ -515,6 +519,35 @@ fn lfm3_exposes_none_and_high_reasoning_efforts() {
     assert_eq!(
         profile.resolve(&effort("none")).unwrap().controls,
         BTreeMap::from([("enable_thinking".into(), json!(false))])
+    );
+    assert_eq!(
+        profile.resolve(&ReasoningIntent::Disabled).unwrap().controls,
+        BTreeMap::from([("enable_thinking".into(), json!(false))])
+    );
+}
+
+/// Qwen4 exposes `none` (via `enable_thinking: false`, rendering compact
+/// `<think></think>`), `low`, `high` (default), and `xhigh`, with a closed
+/// effort domain.
+#[test]
+fn qwen4_exposes_none_low_high_xhigh_reasoning_efforts() {
+    let profile = asset_profile(include_str!(
+        "../../templates/tests/assets/qwen4-35b-a3b.jinja"
+    ));
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|mapping| mapping.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "high", "xhigh"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("high"));
+    assert_eq!(profile.effort_domain, EffortDomain::Closed);
+    assert_eq!(profile.supports_reasoning_output, Some(true));
+    assert_eq!(
+        profile.resolve(&effort("off")).unwrap().effort.as_deref(),
+        Some("none")
     );
     assert_eq!(
         profile.resolve(&ReasoningIntent::Disabled).unwrap().controls,

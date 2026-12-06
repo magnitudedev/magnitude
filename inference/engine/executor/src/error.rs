@@ -280,6 +280,7 @@ impl error::Error for InvariantError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmitError {
+    Capacity(CapacityError),
     Device(DeviceError),
     Invariant(InvariantError),
 }
@@ -288,6 +289,65 @@ impl SubmitError {
     /// Whether the failure is a terminal device loss (dead GPU context).
     pub fn is_device_lost(&self) -> bool {
         matches!(self, Self::Device(DeviceError::Lost(_)))
+    }
+
+    /// Classify a Seismic [`seismic::ExecutionError`], preserving capacity
+    /// refusals (`AllocationCapacity`, `DeviceRefused`, `AllocationFailed`) as
+    /// [`Self::Capacity`] and terminal device loss as [`DeviceError::Lost`].
+    pub fn from_execution(error: seismic::ExecutionError) -> Self {
+        if let Some((required, available)) = error.capacity_refusal() {
+            return Self::Capacity(CapacityError::new(
+                ResourceKind::DeviceMemory,
+                required,
+                available,
+            ));
+        }
+        match error {
+            seismic::ExecutionError::AllocationFailed(_) => {
+                Self::Capacity(CapacityError::new(ResourceKind::DeviceMemory, 1, 0))
+            }
+            seismic::ExecutionError::DeviceLost(reason) => Self::Device(DeviceError::Lost(reason)),
+            other => Self::Device(DeviceError::Execution(other.to_string())),
+        }
+    }
+
+    /// Classify a Seismic [`seismic::TensorError`], preserving capacity
+    /// refusals and device loss instead of erasing them to an execution string.
+    pub fn from_tensor(error: seismic::TensorError) -> Self {
+        match error {
+            seismic::TensorError::Execution(execution) => Self::from_execution(execution),
+            other => Self::Device(DeviceError::Execution(other.to_string())),
+        }
+    }
+
+    /// Classify a Seismic [`seismic::WorkflowError`], preserving capacity
+    /// refusals and device loss instead of erasing them to an execution string.
+    pub fn from_workflow(error: seismic::WorkflowError) -> Self {
+        match error {
+            seismic::WorkflowError::TensorView(tensor) => Self::from_tensor(tensor),
+            other => Self::Device(DeviceError::Execution(other.to_string())),
+        }
+    }
+
+    /// Classify a Seismic [`seismic::CallError`], preserving capacity refusals
+    /// and device loss instead of erasing them to an execution string.
+    pub fn from_call(error: seismic::CallError) -> Self {
+        match error {
+            seismic::CallError::Execution(execution) => Self::from_execution(execution),
+            seismic::CallError::Workflow(workflow) => Self::from_workflow(workflow),
+            seismic::CallError::Invocation(seismic::InvocationError::AllocationCapacity {
+                required,
+                available,
+            }) => {
+                let required = u64::try_from(&required).unwrap_or(u64::MAX);
+                Self::Capacity(CapacityError::new(
+                    ResourceKind::DeviceMemory,
+                    required,
+                    available,
+                ))
+            }
+            other => Self::Device(DeviceError::from_call(other)),
+        }
     }
 }
 
@@ -310,6 +370,7 @@ pub enum ResourceKind {
 impl fmt::Display for SubmitError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Capacity(source) => source.fmt(formatter),
             Self::Device(source) => source.fmt(formatter),
             Self::Invariant(source) => source.fmt(formatter),
         }
@@ -317,3 +378,49 @@ impl fmt::Display for SubmitError {
 }
 
 impl error::Error for SubmitError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_error_preserves_allocation_capacity_distinct_from_device_lost() {
+        let cap = SubmitError::from_tensor(seismic::TensorError::Execution(
+            seismic::ExecutionError::AllocationCapacity {
+                required: 40_370_176u64.into(),
+                available: 34_000_000,
+            },
+        ));
+        assert!(!cap.is_device_lost());
+        assert_eq!(
+            cap,
+            SubmitError::Capacity(CapacityError::new(
+                ResourceKind::DeviceMemory,
+                40_370_176,
+                34_000_000,
+            ))
+        );
+
+        let inv_cap = SubmitError::from_call(seismic::CallError::Invocation(
+            seismic::InvocationError::AllocationCapacity {
+                required: 1_048_576u64.into(),
+                available: 512_000,
+            },
+        ));
+        assert!(!inv_cap.is_device_lost());
+        assert_eq!(
+            inv_cap,
+            SubmitError::Capacity(CapacityError::new(
+                ResourceKind::DeviceMemory,
+                1_048_576,
+                512_000,
+            ))
+        );
+
+        let lost = SubmitError::from_execution(seismic::ExecutionError::DeviceLost(
+            "CUDA_ERROR_LAUNCH_FAILED".into(),
+        ));
+        assert!(lost.is_device_lost());
+        assert!(matches!(lost, SubmitError::Device(DeviceError::Lost(_))));
+    }
+}

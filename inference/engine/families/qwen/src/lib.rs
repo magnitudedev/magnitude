@@ -318,6 +318,46 @@ impl Geometry {
             channels,
             self.convolution_width,
         )?;
+        let (query_key_value, gate_projection) = {
+            let merged_name = format!("{prefix}attn_qkv_gate.weight");
+            if tensors.contains(&merged_name) {
+                let total = channels
+                    .checked_add(inner)
+                    .ok_or_else(|| Error::invalid("Qwen recurrent qkv_gate dimensions overflow"))?;
+                let merged = tensors.bind(&merged_name, &[total, hidden])?;
+                let qkv = merged
+                    .slice_rows(0, channels)
+                    .map_err(|error| Error::invalid(error.to_string()))?;
+                let gate = merged
+                    .slice_rows(channels, inner)
+                    .map_err(|error| Error::invalid(error.to_string()))?;
+                (qkv, gate)
+            } else {
+                (
+                    tensors.bind(&format!("{prefix}attn_qkv.weight"), &[channels, hidden])?,
+                    tensors.bind(&format!("{prefix}attn_gate.weight"), &[inner, hidden])?,
+                )
+            }
+        };
+        let (beta, alpha) = {
+            let merged_name = format!("{prefix}ssm_beta_alpha.weight");
+            if tensors.contains(&merged_name) {
+                let total = product(&[2, value_heads])?;
+                let merged = tensors.bind(&merged_name, &[total, hidden])?;
+                let beta = merged
+                    .slice_rows(0, value_heads)
+                    .map_err(|error| Error::invalid(error.to_string()))?;
+                let alpha = merged
+                    .slice_rows(value_heads, value_heads)
+                    .map_err(|error| Error::invalid(error.to_string()))?;
+                (beta, alpha)
+            } else {
+                (
+                    tensors.bind(&format!("{prefix}ssm_beta.weight"), &[value_heads, hidden])?,
+                    tensors.bind(&format!("{prefix}ssm_alpha.weight"), &[value_heads, hidden])?,
+                )
+            }
+        };
         let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
             Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
         };
@@ -327,11 +367,11 @@ impl Geometry {
             value_heads,
             width: self.recurrent_width,
             head_mapping: RecurrentHeadMapping::Tiled,
-            query_key_value: weight("attn_qkv.weight", &[channels, hidden])?,
+            query_key_value,
             convolution,
-            beta: weight("ssm_beta.weight", &[value_heads, hidden])?,
+            beta,
             decay: RecurrentDecay::PerHead {
-                alpha: weight("ssm_alpha.weight", &[value_heads, hidden])?,
+                alpha,
                 time_bias: weight("ssm_dt.bias", &[value_heads])?,
                 decay: weight("ssm_a", &[value_heads])?,
             },
@@ -343,7 +383,7 @@ impl Geometry {
             key_norm_epsilon: self.epsilon * self.recurrent_width as f64,
             norm: self.rms(weight("ssm_norm.weight", &[self.recurrent_width])?),
             output_gate: RecurrentGate {
-                projection: GateProjection::Full(weight("attn_gate.weight", &[inner, hidden])?),
+                projection: GateProjection::Full(gate_projection),
                 function: output_gate,
             },
             output: weight("ssm_out.weight", &[hidden, inner])?,

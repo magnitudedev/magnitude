@@ -67,6 +67,13 @@ impl NativeDrafterProgram {
             Self::Draft(program) => program.constant_bytes(),
         }
     }
+
+    pub(crate) fn runtime_scratch_bytes(&self) -> u64 {
+        match self {
+            Self::Head(_) | Self::SharedHead(_) => 0,
+            Self::Draft(program) => program.runtime_scratch_bytes(),
+        }
+    }
 }
 
 impl HeadProgram for NativeDrafterProgram {

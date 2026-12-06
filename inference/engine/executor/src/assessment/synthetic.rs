@@ -138,7 +138,7 @@ pub fn streamed_figures() -> super::StreamedFigures {
         read: magnitude_cost_model::ReadLine::new(100e-6, 1.0 / 5e9).expect("a synthetic read line is valid"),
         memory: Some(1.0 / 50e9),
         site: None,
-        convert: 1.0 / 100e9,
+        convert: Some(1.0 / 100e9),
         transfer: None,
         routed_zerocopy: None,
         sm_pull_bulk: None,

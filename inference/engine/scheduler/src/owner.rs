@@ -1072,11 +1072,13 @@ impl Launch {
 
 fn classify_domain_error(error: DomainError) -> RequestError {
     match error {
-        DomainError::Capacity(error) => RequestError::Capacity(ServiceCapacityError {
-            resource: CapacityResource::Execution(error.resource),
-            required: error.required,
-            available: error.available,
-        }),
+        DomainError::Capacity(error) | DomainError::Submit(SubmitError::Capacity(error)) => {
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(error.resource),
+                required: error.required,
+                available: error.available,
+            })
+        }
         DomainError::Input(error) => RequestError::Input(error),
         DomainError::State(error) => RequestError::State(error),
         DomainError::Device(error) | DomainError::Submit(SubmitError::Device(error)) => {
@@ -3470,6 +3472,11 @@ impl<F: ProgramFamily> Service<F> {
                     bindings = returned;
                     match error {
                         DomainError::Input(error) => self.refuse(&mut round, &group_, RequestError::Input(error)),
+                        DomainError::Capacity(capacity) => self.refuse(
+                            &mut round,
+                            &group_,
+                            classify_domain_error(DomainError::Capacity(capacity)),
+                        ),
                         other => return Err((Some(round.members), classify_domain_error(other))),
                     }
                 }
@@ -6835,5 +6842,60 @@ mod front_rows_tests {
             Reservation::Returned(_) => panic!("must clamp allowance instead of stalling in AwaitingCredit"),
             Reservation::Composed(..) => panic!("unexpected composed work"),
         }
+    }
+
+    /// Regression test for Issue #370 (Root Cause 5 — Error Classification):
+    /// a Seismic `AllocationCapacity` refusal during submission must surface as
+    /// `SubmitError::Capacity` -> `DomainError::Capacity` -> non-fatal
+    /// `RequestError::Capacity(Execution(DeviceMemory))` and NEVER as
+    /// `DeviceError` / fatal model unload.
+    #[test]
+    fn allocation_capacity_submit_error_is_non_fatal_capacity_not_device_lost() {
+        let submit_err = magnitude_executor::SubmitError::Capacity(
+            magnitude_executor::CapacityError::new(
+                magnitude_executor::ResourceKind::DeviceMemory,
+                40_370_176,
+                34_000_000,
+            ),
+        );
+        assert!(
+            !submit_err.is_device_lost(),
+            "AllocationCapacity must never classify as DeviceLost"
+        );
+        assert!(
+            matches!(
+                submit_err,
+                magnitude_executor::SubmitError::Capacity(ref c)
+                    if c.resource == magnitude_executor::ResourceKind::DeviceMemory
+                        && c.required == 40_370_176
+                        && c.available == 34_000_000
+            ),
+            "expected SubmitError::Capacity(DeviceMemory), got {submit_err:?}"
+        );
+
+        let domain_err = magnitude_executor::DomainError::from(submit_err.clone());
+        assert!(
+            !super::is_fatal(&domain_err),
+            "DomainError::Capacity must NOT be fatal (must not unload the model)"
+        );
+        assert!(
+            !super::is_fatal(&magnitude_executor::DomainError::Submit(submit_err)),
+            "DomainError::Submit(SubmitError::Capacity) must NOT be fatal"
+        );
+
+        let classified = super::classify_domain_error(domain_err);
+        assert!(
+            matches!(
+                classified,
+                crate::publication::RequestError::Capacity(ref c)
+                    if c.resource
+                        == crate::publication::CapacityResource::Execution(
+                            magnitude_executor::ResourceKind::DeviceMemory
+                        )
+                        && c.required == 40_370_176
+                        && c.available == 34_000_000
+            ),
+            "AllocationCapacity must classify as RequestError::Capacity, got {classified:?}"
+        );
     }
 }

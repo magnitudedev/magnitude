@@ -559,6 +559,8 @@ impl SumBase {
                                 &[
                                     dimensions.as_slice(),
                                     &[
+                                        ("PT", Dim::from(1)),
+                                        ("NM", shape.hidden.clone()),
                                         ("GS", gate.operands.scale.extent.clone()),
                                         ("US", up.operands.scale.extent.clone()),
                                         ("GB", gate.operands.bound.extent.clone()),
@@ -605,16 +607,23 @@ impl SumBase {
                     _ => return Err("shared expert entries disagree with its weights".into()),
                 };
                 let down = packed_weight(graph, planned, scope, WeightKind::SharedDown, weights, constants)?;
+                let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
                 graph
                     .enqueue(
                         G::pick(output, rows),
                         &[
                             dimensions.as_slice(),
-                            &[("DS", down.operands.scale.extent.clone()), ("DB", down.operands.bound.extent.clone())],
+                            &[
+                                ("SN", Dim::from(1)),
+                                ("IN", Dim::from(0)),
+                                ("DS", down.operands.scale.extent.clone()),
+                                ("DB", down.operands.bound.extent.clone()),
+                            ],
                         ]
                         .concat(),
                         dense_output::WorkflowArgs {
                             residual: (&root).into(),
+                            inject: (&inject).into(),
                             product: (&product).into(),
                             down_weight: (&down.weight).into(),
                             out_rows: (&table).into(),
@@ -711,6 +720,7 @@ impl SumBase {
             (Some(entry), true) => {
                 let up = packed_weight(graph, planned, scope, WeightKind::LatentUp, weights, constants)?;
                 let table = self.row_table.as_ref().ok_or("general routed row table is absent")?.clone();
+                let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
                 graph
                     .enqueue(
                         G::pick(entry, rows),
@@ -718,12 +728,15 @@ impl SumBase {
                             ("M", rows.clone()),
                             ("O", rows.clone()),
                             ("H", shape.hidden.clone()),
+                            ("SN", Dim::from(1)),
+                            ("IN", Dim::from(0)),
                             ("F", shape.expert_hidden.clone()),
                             ("DS", up.operands.scale.extent.clone()),
                             ("DB", up.operands.bound.extent.clone()),
                         ],
                         dense_output::WorkflowArgs {
                             residual: (&self.base).into(),
+                            inject: (&inject).into(),
                             product: (&routed).into(),
                             down_weight: (&up.weight).into(),
                             out_rows: (&table).into(),

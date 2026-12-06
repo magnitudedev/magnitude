@@ -812,7 +812,7 @@ impl TierCopyCosts {
                 A: Element::bf16(),
                 DW: Element::bf16(),
             }),
-            &[("H", h), ("F", f), ("DS", 0), ("DB", 0)],
+            &[("H", h), ("SN", 1), ("IN", 0), ("F", f), ("DS", 0), ("DB", 0)],
         )
     }
 
@@ -1545,6 +1545,7 @@ fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_outp
     let (h, f) = STALL_GEMV_PROBE;
     let tensors = [
         Tensor::zeros(charges, Element::f32(), &[1, h]).map_err(|cause| error(&cause))?,
+        Tensor::zeros(charges, Element::f32(), &[1, 0]).map_err(|cause| error(&cause))?,
         Tensor::zeros(charges, Element::bf16(), &[1, f]).map_err(|cause| error(&cause))?,
         Tensor::zeros(charges, Element::bf16(), &[h, f]).map_err(|cause| error(&cause))?,
         Tensor::from_host(charges, Element::i32(), &[1], &0i32.to_le_bytes()).map_err(|cause| error(&cause))?,
@@ -1556,14 +1557,15 @@ fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_outp
     for tensor in &tensors {
         ports.push(graph.port(tensor.element(), &tensor.extents()).map_err(|cause| error(&cause))?);
     }
-    let [residual_port, product_port, weight_port, rows_port, scale_port, bound_port] = &mut ports[..] else {
-        unreachable!("six ports");
+    let [residual_port, inject_port, product_port, weight_port, rows_port, scale_port, bound_port] = &mut ports[..] else {
+        unreachable!("seven ports");
     };
     graph
         .enqueue(
             kernel,
             dense_output::WorkflowArgs {
                 residual: residual_port.tensor().into(),
+                inject: inject_port.tensor().into(),
                 product: product_port.tensor().into(),
                 down_weight: weight_port.tensor().into(),
                 out_rows: rows_port.tensor().into(),

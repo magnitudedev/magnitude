@@ -28,14 +28,14 @@ use magnitude_service_contracts::models::{
     CandidateInspectionProgressSink, CandidateInspectionRequest, ContextAttachment,
     ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, ContextDrafterEffect,
     ContextRungPreview, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning,
-    ExploreCatalog, ExploreResponse, FoundSource, LocalModel, LocalModelOrigin, LocalModelRemoval,
-    LocalModelState, LocalModels, LocalModelsConfiguration, LocalModelsResponse, ModelAssessment,
-    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessmentSubject,
-    ModelAssessments, ModelAssessmentsSnapshot, ModelCandidate, ModelCandidates, ModelCapabilities,
-    ModelDownload, ModelDownloadId, ModelDownloads, ModelDownloadsResponse, ModelId, ModelInstance,
-    ModelInstanceId, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice,
-    ModelLoadPlan, ParsedModelId, StartModelDownloadRequest, StartModelDownloadResponse,
-    TightFitContext,
+    DrafterWithheldReason, ExploreCatalog, ExploreResponse, FoundSource, LocalModel,
+    LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration,
+    LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
+    ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot, ModelCandidate,
+    ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId, ModelDownloads,
+    ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
+    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ParsedModelId,
+    StartModelDownloadRequest, StartModelDownloadResponse, TightFitContext,
 };
 use magnitude_service_contracts::{
     ExecutionBackend, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
@@ -1767,6 +1767,7 @@ mod document {
             ContextDrafterEffect,
             ContextRungPreview,
             ContextCandidatesResponse,
+            DrafterWithheldReason,
             ModelCandidate,
             ModelAssessment,
             ModelDownloadsResponse,
@@ -2873,6 +2874,7 @@ mod tests {
             drafter: None,
             drafter_pending: false,
             drafter_withheld: false,
+            drafter_withheld_reason: None,
             recommended_drafter: None,
             license: None,
             profile: ServingProfile {
@@ -3130,6 +3132,7 @@ mod tests {
                             memory_bytes: 900,
                         },
                         automatic: true,
+                        withheld_reason: None,
                         on_this_computer: false,
                         method: Some(SpeculativeMethod::DFlash),
                     }],
@@ -3712,6 +3715,7 @@ mod tests {
                 fingerprint: None,
                 drafter_withheld: false,
                 context_choice: ContextChoice::Auto,
+                drafter_withheld_reason: None,
                 profiles: vec![assessment],
             },
         }
@@ -3981,6 +3985,7 @@ mod tests {
             "HuggingFaceAccess",
             "CandidateInspection",
             "DrafterCandidate",
+            "DrafterWithheldReason",
         ] {
             assert!(
                 schemas[schema].is_object(),

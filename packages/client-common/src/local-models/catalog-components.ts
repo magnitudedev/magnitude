@@ -25,10 +25,13 @@ export const modelPartDownloadLabel = ({ downloadBytes }: MissingModelPart): str
   downloadBytes > 0 ? `Download (${formatStorageSize(downloadBytes)})` : "Download"
 
 /**
- * Why a model runs without its automatic drafter, installed or not: it doesn't fit this computer with it.
+ * Why a model runs without its automatic drafter, installed or not.
  */
 export const drafterWithheldNote = (model: LocalModel): Option.Option<string> => {
   if (!model.drafterWithheld) return Option.none()
+  if (model.drafterWithheldReason === "NotFasterOnThisMachine") {
+    return Option.some("Off - not faster on this computer")
+  }
   const serving = model.servingState
   if (serving._tag !== "Assessed") return Option.some("Off - this model doesn't fit this computer with it")
   return Option.some(serving.assessment._tag === "Fits"

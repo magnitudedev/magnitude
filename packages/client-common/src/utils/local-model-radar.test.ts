@@ -66,6 +66,35 @@ describe("local model radar", () => {
     expect(ladder).toEqual([0, 0.2, 0.4, 0.6, 0.8, 1].map(Option.some))
   })
 
+  it("scores a withheld Explore model as no speculation even when its catalog overlay lists a DFlash2 drafter", () => {
+    const base = makeSetupModel(false)
+    if (base.servingState._tag !== "Assessed" || Option.isNone(base.explore)) throw new Error("fixture is assessed explore")
+    const exploreWithDFlash2 = Option.some({
+      ...base.explore.value,
+      drafter: Option.some({
+        method: { _tag: "DFlash2" as const },
+        repository: base.explore.value.quant.repository,
+        commit: "dflash2rev",
+        path: base.explore.value.quant.path,
+        sizeBytes: 790_000_000,
+      }),
+    })
+    const withheld: LocalModel = {
+      ...base,
+      explore: exploreWithDFlash2,
+      drafterWithheld: true,
+      servingState: { ...base.servingState, speculativeMethod: Option.none() },
+    }
+    const active: LocalModel = {
+      ...base,
+      explore: exploreWithDFlash2,
+      drafterWithheld: false,
+      servingState: { ...base.servingState, speculativeMethod: Option.some({ _tag: "DFlash2" }) },
+    }
+    expect(axis(withheld, "SPECULATION")).toEqual({ label: "SPECULATION", value: Option.some(0), detail: "None" })
+    expect(axis(active, "SPECULATION")).toEqual({ label: "SPECULATION", value: Option.some(0.8), detail: "DFlash2" })
+  })
+
   it("keeps a catalog model's intelligence and rates its fidelity from its quant's bit width", () => {
     expect(axis(makeSetupModel(true), "INTELLIGENCE").detail).toBe("1%")
     expect(axis(makeSetupModel(true), "FIDELITY").detail).toBe("Medium (Q4)")

@@ -1,8 +1,8 @@
 import { FireIcon } from "@phosphor-icons/react"
-import { useRef, useState, type KeyboardEvent } from "react"
+import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type MouseEvent } from "react"
 import type { ServingUsageSnapshot } from "@magnitudedev/sdk"
-import { ActionTooltip, TooltipProvider } from "./ui/tooltip"
-import { Skeleton } from "./ui/skeleton"
+import { useNarrowViewport } from "../lib/viewport"
+import { Tooltip, TooltipContent, TooltipProvider } from "./ui/tooltip"
 
 type Activity = Extract<ServingUsageSnapshot, { _tag: "Available" }>["dailyActivity"]
 const colors = [
@@ -12,7 +12,14 @@ const colors = [
   "bg-blue-500 dark:bg-blue-500",
   "bg-blue-700 dark:bg-blue-300",
 ] as const
-const dateLabel = (date: string) => new Date(`${date}T12:00:00Z`).toLocaleDateString(undefined, { timeZone: "UTC", month: "long", day: "numeric", year: "numeric" })
+const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const
+const fullDateFormatter = new Intl.DateTimeFormat(undefined, { timeZone: "UTC", month: "long", day: "numeric", year: "numeric" })
+const monthFormatter = new Intl.DateTimeFormat(undefined, { timeZone: "UTC", month: "short" })
+const numberFormatter = new Intl.NumberFormat()
+
+const dateLabel = (date: string) => fullDateFormatter.format(new Date(`${date}T12:00:00Z`))
+const monthLabel = (date: string) => monthFormatter.format(new Date(`${date}T12:00:00Z`))
+const dayLabel = (day: Activity[number]) => `${numberFormatter.format(day.totalTokens)} ${day.totalTokens === 1 ? "token" : "tokens"} on ${dateLabel(day.date)}`
 
 export function activitySummary(days: Activity) {
   const totalTokens = days.reduce((total, day) => total + day.totalTokens, 0)
@@ -24,16 +31,65 @@ export function activitySummary(days: Activity) {
 export function activityLevel(tokens: number, maximum: number): 0 | 1 | 2 | 3 | 4 {
   return tokens === 0 ? 0 : Math.min(4, Math.max(1, Math.ceil(tokens / maximum * 4))) as 1 | 2 | 3 | 4
 }
+export function shouldStartScrolledToLatest(scrollWidth: number, clientWidth: number, narrowViewport: boolean): boolean {
+  return narrowViewport && scrollWidth > clientWidth
+}
 
 export function UsageActivity({ days }: { days: Activity | null }) {
-  const table = useRef<HTMLTableElement>(null)
+  const scrollContainer = useRef<HTMLDivElement>(null)
+  const grid = useRef<HTMLDivElement>(null)
+  const narrow = useNarrowViewport()
   const [focusedDate, setFocusedDate] = useState<string | null>(null)
+  const [tooltip, setTooltip] = useState<{ readonly open: boolean; readonly anchor: HTMLButtonElement; readonly index: number } | null>(null)
   const summary = days ? activitySummary(days) : null
   const maximum = Math.max(1, ...(days?.map(day => day.totalTokens) ?? []))
   const weeks = Array.from({ length: 53 }, (_, index) => days?.slice(index * 7, index * 7 + 7) ?? [])
   const focusDate = days?.some(day => day.date === focusedDate) ? focusedDate : days?.at(-1)?.date
+  const activeDay = tooltip && days ? days[tooltip.index] : undefined
+  const tooltipOpen = Boolean(tooltip?.open && activeDay)
+
+  // On narrow viewports (< md), start scrolled to the latest week on the right without CSS direction flipping.
+  useEffect(() => {
+    const element = scrollContainer.current
+    if (element && shouldStartScrolledToLatest(element.scrollWidth, element.clientWidth, narrow)) {
+      element.scrollLeft = element.scrollWidth
+    }
+  }, [narrow])
+
+  const showCellTooltip = (button: HTMLButtonElement) => {
+    const raw = button.dataset.dayIndex
+    if (raw === undefined) return
+    const index = Number(raw)
+    if (!Number.isInteger(index)) return
+    setTooltip(current => (current?.open && current.anchor === button && current.index === index ? current : { open: true, anchor: button, index }))
+  }
+  const hideTooltip = () => setTooltip(current => (current?.open ? { ...current, open: false } : current))
+
+  const handleMouseOver = (event: MouseEvent<HTMLDivElement>) => {
+    const target = event.target as Element | null
+    const button = target?.closest<HTMLButtonElement>("button[data-day-index]")
+    if (button) showCellTooltip(button)
+    else if (target?.closest("[data-activity-label]")) hideTooltip()
+  }
+  const handleFocus = (event: FocusEvent<HTMLDivElement>) => {
+    const button = (event.target as Element | null)?.closest<HTMLButtonElement>("button[data-day-index]")
+    if (!button || !days) return
+    const index = Number(button.dataset.dayIndex)
+    const day = days[index]
+    if (!day) return
+    setFocusedDate(day.date)
+    showCellTooltip(button)
+  }
+  const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) hideTooltip()
+  }
+
   const navigate = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (!days) return
+    if (event.key === "Escape") {
+      hideTooltip()
+      return
+    }
     const row = index % 7
     const lastInRow = row + Math.floor((days.length - 1 - row) / 7) * 7
     const target = { ArrowLeft: index - 7, ArrowRight: index + 7, ArrowUp: index - 1, ArrowDown: index + 1,
@@ -42,38 +98,72 @@ export function UsageActivity({ days }: { days: Activity | null }) {
     event.preventDefault()
     const next = Math.max(0, Math.min(days.length - 1, target))
     setFocusedDate(days[next]!.date)
-    table.current?.querySelector<HTMLButtonElement>(`[data-day-index="${next}"]`)?.focus()
+    const nextButton = grid.current?.querySelector<HTMLButtonElement>(`[data-day-index="${next}"]`)
+    if (nextButton) {
+      nextButton.focus()
+      showCellTooltip(nextButton)
+    }
   }
-  return <section aria-label="Token activity" aria-busy={!days}>
+
+  const cell = "block aspect-square w-full rounded-[3px]"
+  return <section aria-label="Token activity" aria-busy={!days} data-skeleton-pulse={!days ? "" : undefined} className={!days ? "motion-safe:animate-pulse" : undefined}>
     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
       <h2 className="text-sm font-medium">Token activity</h2>
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
-        {summary ? <span aria-label={`Current streak: ${summary.currentStreak} ${summary.currentStreak === 1 ? "day" : "days"}`} className="flex items-center gap-1.5 text-slate-500"><FireIcon aria-hidden="true" weight="fill" className="size-4 text-orange-500" /><span className="font-medium tabular-nums text-slate-900 dark:text-slate-100">{summary.currentStreak}</span> {summary.currentStreak === 1 ? "day" : "days"} streak</span> : <Skeleton className="h-5 w-28" />}
-        {summary ? <p className="text-slate-500"><strong className="font-medium tabular-nums text-slate-900 dark:text-slate-100">{summary.totalTokens.toLocaleString()}</strong> tokens · Past year</p> : <Skeleton className="h-5 w-40" />}
+        {summary ? <span aria-label={`Current streak: ${summary.currentStreak} ${summary.currentStreak === 1 ? "day" : "days"}`} className="flex items-center gap-1.5 text-slate-500"><FireIcon aria-hidden="true" weight="fill" className="size-4 text-orange-500" /><span className="font-medium tabular-nums text-slate-900 dark:text-slate-100">{summary.currentStreak}</span> {summary.currentStreak === 1 ? "day" : "days"} streak</span> : <span aria-hidden="true" data-slot="skeleton" className="block h-5 w-28 rounded-md bg-slate-200 dark:bg-slate-750" />}
+        {summary ? <p className="text-slate-500"><strong className="font-medium tabular-nums text-slate-900 dark:text-slate-100">{numberFormatter.format(summary.totalTokens)}</strong> tokens · Past year</p> : <span aria-hidden="true" data-slot="skeleton" className="block h-5 w-40 rounded-md bg-slate-200 dark:bg-slate-750" />}
       </div>
     </div>
-    <div className="overflow-x-auto pb-2 [direction:rtl] md:[direction:ltr]">
-      <TooltipProvider>
-        <table ref={table} aria-label="Daily token activity, Sunday through Saturday; use arrow keys to navigate" className="w-full min-w-[640px] table-fixed border-separate border-spacing-[3px] [direction:ltr]">
-          <thead><tr><td className="w-8" />{weeks.map((week, column) => {
+    <div ref={scrollContainer} className="overflow-x-auto pb-2">
+      <div
+        ref={grid}
+        role="grid"
+        aria-label="Daily token activity, Sunday through Saturday; use arrow keys to navigate"
+        onMouseOver={days ? handleMouseOver : undefined}
+        onMouseLeave={days ? hideTooltip : undefined}
+        onFocus={days ? handleFocus : undefined}
+        onBlur={days ? handleBlur : undefined}
+        className="grid w-full min-w-[640px] grid-cols-[2rem_repeat(53,minmax(0,1fr))] gap-[3px]"
+      >
+        <div role="row" className="contents">
+          <span aria-hidden="true" data-activity-label="" />
+          {weeks.map((week, column) => {
             const month = week.find(day => day.date.endsWith("-01"))
-            return <th key={column} scope="col" className="h-6 overflow-visible whitespace-nowrap text-left text-xs font-normal text-slate-500">{month && new Date(`${month.date}T12:00:00Z`).toLocaleDateString(undefined, { timeZone: "UTC", month: "short" })}</th>
-          })}</tr></thead>
-          <tbody>{["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((weekday, row) => <tr key={weekday}>
-            <th scope="row" className="text-left text-[10px] font-normal text-slate-500"><span className={row % 2 === 0 ? "sr-only" : ""}>{weekday}</span></th>
-            {weeks.map((week, column) => {
-              const day = week[row]
-              const cell = "block aspect-square w-full rounded-[3px]"
-              if (!days) return <td key={column}><Skeleton className={cell} /></td>
-              if (!day) return <td key={column}><span aria-hidden="true" className={`${cell} invisible`} /></td>
-              const label = `${day.totalTokens.toLocaleString()} ${day.totalTokens === 1 ? "token" : "tokens"} on ${dateLabel(day.date)}`
-              return <td key={column}><ActionTooltip label={label} trigger={<button type="button" aria-label={label} data-day-index={column * 7 + row} data-activity-level={activityLevel(day.totalTokens, maximum)} tabIndex={day.date === focusDate ? 0 : -1}
-                onFocus={() => setFocusedDate(day.date)} onKeyDown={event => navigate(event, column * 7 + row)}
-                className={`${cell} ${colors[activityLevel(day.totalTokens, maximum)]} outline-offset-2 focus-visible:outline-2 focus-visible:outline-blue-500`} />} /></td>
-            })}
-          </tr>)}</tbody>
-        </table>
-      </TooltipProvider>
+            return <div key={column} role="columnheader" data-activity-label="" className="relative h-6 whitespace-nowrap text-left text-xs font-normal text-slate-500">
+              {month && <span className={column >= 51 ? "absolute right-0" : "absolute left-0"}>{monthLabel(month.date)}</span>}
+            </div>
+          })}
+        </div>
+        {weekdays.map((weekday, row) => <div key={weekday} role="row" className="contents">
+          <div role="rowheader" data-activity-label="" className="flex items-center text-left text-[10px] font-normal leading-none text-slate-500"><span className={row % 2 === 0 ? "sr-only" : ""}>{weekday}</span></div>
+          {weeks.map((week, column) => {
+            const day = week[row]
+            if (!days) return <span key={column} aria-hidden="true" data-slot="skeleton" className={`${cell} bg-slate-200 dark:bg-slate-750`} />
+            if (!day) return <span key={column} aria-hidden="true" className={`${cell} invisible`} />
+            const index = column * 7 + row
+            const level = activityLevel(day.totalTokens, maximum)
+            const label = dayLabel(day)
+            return <div key={column} role="gridcell">
+              <button
+                type="button"
+                aria-label={label}
+                data-day-index={index}
+                data-activity-level={level}
+                tabIndex={day.date === focusDate ? 0 : -1}
+                onKeyDown={event => navigate(event, index)}
+                className={`${cell} ${colors[level]} outline-offset-2 focus-visible:outline-2 focus-visible:outline-blue-500`}
+              />
+            </div>
+          })}
+        </div>)}
+      </div>
+      {days && <TooltipProvider>
+        <Tooltip open={tooltipOpen} onOpenChange={open => { if (!open) hideTooltip() }} disableHoverablePopup>
+          <TooltipContent anchor={tooltip?.anchor ?? null}>
+            {activeDay ? dayLabel(activeDay) : null}
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>}
     </div>
     <div className="mt-2 flex justify-end text-xs text-slate-500">
       <div className="flex shrink-0 items-center gap-1.5" aria-label="Activity scale: no tokens, then four increasing levels relative to the busiest day"><span className="mr-1">Less</span>{colors.map(color => <span key={color} aria-hidden="true" className={`size-3 rounded-[3px] ${color}`} />)}<span className="ml-1">More</span></div>

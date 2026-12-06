@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::{FutureExt as _, StreamExt as _};
+use magnitude_engine::assessment::Measurements;
 use magnitude_engine::composition::{ReadinessMismatch, ReadyEngine};
 use magnitude_engine::error::{LoadError, PreviewError, RequestError};
 use magnitude_engine::host::HostArtifacts;
@@ -29,12 +30,12 @@ use magnitude_engine::worker::{
 };
 use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAnswer};
 use magnitude_service_contracts::models::{
-    ContextChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage, ModelAssessment,
-    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
-    ModelAssessments, ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId,
-    ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
-    ModelLoadStage, ModelOptimizationProgress, ModelOptimizer, ModelPackageId,
-    ModelServingConfiguration, PackageRemover, ServingProfile,
+    ContextChoice, DrafterChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage,
+    ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments,
+    ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
+    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelLoadStage,
+    ModelOptimizationProgress, ModelOptimizer, ModelPackageId, ModelServingConfiguration,
+    PackageRemover, ServableModelBundle, ServingProfile,
 };
 use magnitude_service_contracts::{HardwareDeviceId, InventoryError};
 use magnitude_service_models::{
@@ -52,6 +53,7 @@ use super::{
     ResidencyLease, ResidencyNotification, ResidencyWorker, ResolvedResidencyTarget,
 };
 use crate::assessment::assessor::ModelAssessor;
+use crate::assessment::environment::AssessmentEnvironment;
 use crate::assessment::measurement::{MeasurementStatus, StoredRecords};
 use crate::configurations::{HeldConfiguration, ResolvedConfiguration, ResolvedConfigurations};
 use crate::device_lock::{DeviceHold, DeviceLock, DeviceShare, IdleResident, ResidentRoom};
@@ -108,12 +110,25 @@ pub struct ResidencyEnvironment {
     pub instance_id_namespace: String,
 }
 
+/// Settles a model's automatic-drafter enrichment in a measured assessment environment before
+/// a cold load spawns its worker. Returns `true` when enrichment work ran (and cached
+/// assessment preparations may have been populated), `false` when already current.
+pub trait AutoDrafterSettler: Send + Sync {
+    fn settle_auto_drafter<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        environment: &'a Arc<AssessmentEnvironment>,
+    ) -> BoxFuture<'a, Result<bool, InventoryError>>;
+}
+
 #[derive(Clone)]
 struct EngineResidency {
     environment: Arc<ResidencyEnvironment>,
     client: ResidencyClient<ResidentEngine>,
     supervisor: MemorySupervisor,
     preparations: PreparationJobs,
+    assessments: Arc<std::sync::OnceLock<Arc<dyn ModelAssessments>>>,
+    drafter_settler: Arc<std::sync::OnceLock<Arc<dyn AutoDrafterSettler>>>,
     next_instance_id: Arc<AtomicU64>,
     /// Residency's share of the device while it has demand
     /// ([`ModelResidencyDriver::demand_ended`]): taken by the first load, held across each release
@@ -134,6 +149,8 @@ pub struct ModelInstances {
     /// The assessment pool whose verdicts admit loads. It is built from these instances, so it
     /// is attached once both exist.
     assessments: Arc<std::sync::OnceLock<Arc<dyn ModelAssessments>>>,
+    /// Settles measured automatic-drafter admission before a cold load imports weights.
+    drafter_settler: Arc<std::sync::OnceLock<Arc<dyn AutoDrafterSettler>>>,
     actor_task: Arc<std::sync::Mutex<Option<magnitude_service_utils::owner::Owner>>>,
 }
 
@@ -144,11 +161,15 @@ impl ModelInstances {
         let (client, inbox) = ResidencyClient::channel();
         let supervisor = MemorySupervisor::new(client.notifier());
         let preparations = PreparationJobs::default();
+        let assessments: Arc<std::sync::OnceLock<Arc<dyn ModelAssessments>>> = Arc::default();
+        let drafter_settler: Arc<std::sync::OnceLock<Arc<dyn AutoDrafterSettler>>> = Arc::default();
         let driver = EngineResidency {
             environment: Arc::clone(&environment),
             client: client.clone(),
             supervisor: supervisor.clone(),
             preparations: preparations.clone(),
+            assessments: Arc::clone(&assessments),
+            drafter_settler: Arc::clone(&drafter_settler),
             next_instance_id: Arc::new(AtomicU64::new(1)),
             demand: Arc::default(),
             last_release: Arc::default(),
@@ -159,7 +180,8 @@ impl ModelInstances {
             residency: client,
             supervisor,
             preparations,
-            assessments: Arc::default(),
+            assessments,
+            drafter_settler,
             actor_task: Arc::new(std::sync::Mutex::new(Some(task))),
         }
     }
@@ -176,6 +198,11 @@ impl ModelInstances {
         let _ = self.assessments.set(assessments);
     }
 
+    /// Settle measured automatic-drafter admission through `settler` before cold loads import weights.
+    pub fn attach_auto_drafter_settler(&self, settler: Arc<dyn AutoDrafterSettler>) {
+        let _ = self.drafter_settler.set(settler);
+    }
+
     /// The residency target serving `model_id`: its configuration at the context its assessment
     /// serves it at, so a change of that context is a different instance. A load the assessment
     /// says cannot fit or the engine cannot run is refused before the residency replaces anything.
@@ -183,7 +210,7 @@ impl ModelInstances {
     /// it would serve. A model whose assessment failed, or a service without an assessment pool,
     /// serves the full context, guarded only by the engine's own resource plan.
     async fn serving_target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let target = self.target(model_id)?;
+        let (target, drafter_choice) = self.target(model_id)?;
         let Some(assessments) = self.assessments.get() else {
             return Ok(target);
         };
@@ -208,6 +235,7 @@ impl ModelInstances {
                             profile,
                             ..target.configuration
                         },
+                        drafter_choice,
                     ));
                 }
                 ServedProfile::Refused(refusal) => return Err(refusal),
@@ -351,7 +379,7 @@ impl ModelInstances {
 
     /// The model's host chat semantics, for operations that never lease or load (§8.5).
     pub async fn host(&self, model_id: &str) -> Result<Arc<HostArtifacts>, InventoryError> {
-        let target = self.target(model_id)?;
+        let (target, _) = self.target(model_id)?;
         Ok(Arc::clone(
             &self
                 .environment
@@ -362,13 +390,20 @@ impl ModelInstances {
         ))
     }
 
-    fn target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
+    fn target(
+        &self,
+        model_id: &str,
+    ) -> Result<(ResolvedResidencyTarget, DrafterChoice), InventoryError> {
         let model_id = self
             .environment
             .model_variants
             .resolve_model_id(model_id)?;
         let configuration = self.environment.model_variants.serving_configuration(&model_id)?;
-        Ok(residency_target(model_id, configuration))
+        let drafter_choice = self.environment.model_variants.drafter_choice(&model_id)?;
+        Ok((
+            residency_target(model_id, configuration, drafter_choice.clone()),
+            drafter_choice,
+        ))
     }
 }
 
@@ -580,19 +615,33 @@ fn memory_size(bytes: u64) -> String {
 }
 
 /// Instance equality: the serving configuration fingerprint (bundle identity and serving
-/// profile). The engine policy is the service's single serving policy.
+/// profile), plus a target-and-profile-only compatibility key when `drafter_choice` is
+/// [`DrafterChoice::Auto`] so background `Auto` drafter flips do not tear down an in-flight
+/// or ready instance. The engine policy is the service's single serving policy.
 fn residency_target(
     model_id: ModelId,
     configuration: ModelServingConfiguration,
+    drafter_choice: DrafterChoice,
 ) -> ResolvedResidencyTarget {
     let configuration_key = serving_configuration_fingerprint(
         &servable_model_bundle_key_for_bundle(&configuration.bundle),
         &configuration.profile,
     );
+    let stable_auto_key = (drafter_choice == DrafterChoice::Auto).then(|| {
+        let target_package = match &configuration.bundle {
+            ServableModelBundle::Standalone { package }
+            | ServableModelBundle::SpeculativeDecoding { target: package, .. } => package.clone(),
+        };
+        let target_key = servable_model_bundle_key_for_bundle(&ServableModelBundle::Standalone {
+            package: target_package,
+        });
+        serving_configuration_fingerprint(&target_key, &configuration.profile)
+    });
     ResolvedResidencyTarget {
         model_id,
         configuration,
         configuration_key,
+        stable_auto_key,
     }
 }
 
@@ -989,6 +1038,17 @@ async fn release_worker_process(
     }
 }
 
+struct RefreshedAutoTarget {
+    target: ResolvedResidencyTarget,
+    resolved: Arc<HeldConfiguration>,
+    preview: LoadPreview,
+}
+
+type RefreshAutoResult = Result<
+    Option<Box<RefreshedAutoTarget>>,
+    PricedFailure<ModelOperationFailure, Option<Arc<EngineWorker>>, ()>,
+>;
+
 impl EngineResidency {
     async fn preview_for_load(
         &self,
@@ -1056,10 +1116,158 @@ impl EngineResidency {
         request_prices(&self.environment.catalog, resolved).await
     }
 
+    /// For an `Auto`-drafter load, settle the model's automatic drafter decision against measured
+    /// machine costs (either already adopted by `assessor` or newly stored on disk after
+    /// `settle_prices` / measurement preemption) before spawning the load worker. Never mutates
+    /// `assessor`'s watch channel (which `ManagedModelAssessments` owns exclusively); returns
+    /// `Some((updated_target, resolved, preview))` only when the settled `Auto` decision selects
+    /// a different serving bundle.
+    fn refresh_auto_target_if_measured<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        current_configuration: &'a ModelServingConfiguration,
+    ) -> BoxFuture<'a, RefreshAutoResult> {
+        Box::pin(async move {
+        let (Some(assessor), Some(settler)) =
+            (&self.environment.assessor, self.drafter_settler.get())
+        else {
+            return Ok(None);
+        };
+        if self.environment.model_variants.drafter_choice(model_id).ok() != Some(DrafterChoice::Auto)
+        {
+            return Ok(None);
+        }
+        let current_env = assessor.environment();
+        let env = if matches!(current_env.setup.measurements, Measurements::Pending(_)) {
+            let structure = Arc::clone(&current_env.setup.structure);
+            let kernels = self
+                .environment
+                .configurations
+                .kernel_directory()
+                .to_path_buf();
+            let storage = self.environment.models.root().to_path_buf();
+            let stored = magnitude_service_utils::blocking::run(move || {
+                structure.stored(&kernels, &storage)
+            })
+            .await;
+            if matches!(stored.measurements, Measurements::Pending(_)) {
+                return Ok(None);
+            }
+            Arc::new(current_env.stored(stored))
+        } else {
+            current_env
+        };
+
+        let mut caches_populated = match settler.settle_auto_drafter(model_id, &env).await {
+            Ok(ran) => ran,
+            Err(error) => {
+                tracing::warn!(
+                    model.id = %model_id.as_str(),
+                    %error,
+                    "measured automatic-drafter refresh failed; proceeding with current target"
+                );
+                return Ok(None);
+            }
+        };
+
+        let fresh_choice = self
+            .environment
+            .model_variants
+            .drafter_choice(model_id)
+            .ok();
+        if fresh_choice != Some(DrafterChoice::Auto) {
+            if caches_populated {
+                assessor.release_caches();
+            }
+            return Ok(None);
+        }
+        let Ok(fresh_config) = self
+            .environment
+            .model_variants
+            .serving_configuration(model_id)
+        else {
+            if caches_populated {
+                assessor.release_caches();
+            }
+            return Ok(None);
+        };
+
+        if servable_model_bundle_key_for_bundle(&fresh_config.bundle)
+            == servable_model_bundle_key_for_bundle(&current_configuration.bundle)
+        {
+            if caches_populated {
+                assessor.release_caches();
+            }
+            return Ok(None);
+        }
+
+        let served_profile = if self.assessments.get().is_some() {
+            caches_populated = true;
+            match assessor
+                .assess(ModelAssessor::work_for(
+                    &env,
+                    fresh_config.clone(),
+                    fresh_config.profile.clone(),
+                ))
+                .await
+            {
+                Ok(outcome) => match outcome.result {
+                    Ok(cached) => match cached.profile {
+                        ModelAssessment::Fits { served, .. } => served,
+                        _ => fresh_config.profile.clone(),
+                    },
+                    Err(_) => fresh_config.profile.clone(),
+                },
+                Err(_) => fresh_config.profile.clone(),
+            }
+        } else {
+            fresh_config.profile.clone()
+        };
+        if caches_populated {
+            assessor.release_caches();
+        }
+
+        let updated_config = ModelServingConfiguration {
+            profile: served_profile,
+            ..fresh_config
+        };
+        let updated_target =
+            residency_target(model_id.clone(), updated_config.clone(), DrafterChoice::Auto);
+        let fresh_resolved = Arc::new(
+            self.environment
+                .configurations
+                .resolve(&updated_config)
+                .await
+                .map_err(|error| PricedFailure::Host(ModelOperationFailure::from(error)))?,
+        );
+        let fresh_preview = match self.preview_for_load(&fresh_resolved.configuration).await {
+            Ok(preview) => preview,
+            Err(PreviewError::PricesPending { reason, pending }) => {
+                return Err(PricedFailure::Load(
+                    LoadError::PricesPending { reason, pending },
+                    None,
+                    (),
+                ));
+            }
+            Err(error) => {
+                return Err(PricedFailure::Host(preview_failure(
+                    error,
+                    &self.environment.measurement,
+                )));
+            }
+        };
+        Ok(Some(Box::new(RefreshedAutoTarget {
+            target: updated_target,
+            resolved: fresh_resolved,
+            preview: fresh_preview,
+        })))
+        })
+    }
+
     fn load<'a>(
         &'a self,
         instance_id: &'a ModelInstanceId,
-        configuration: ModelServingConfiguration,
+        target: ResolvedResidencyTarget,
         sequence: LoadSequence,
     ) -> BoxFuture<'a, Result<PreparedResidency<ResidentEngine>, ModelOperationFailure>> {
         Box::pin(async move {
@@ -1068,14 +1276,12 @@ impl EngineResidency {
                 assessor.release_caches();
             }
             seismic::reset_host_sample_history();
+            let model_id = target.model_id;
+            let configuration = target.configuration;
+            let auto_drafter = target.stable_auto_key.is_some();
             let resolved = Arc::new(environment.configurations.resolve(&configuration).await?);
-            let manifest = resolved.manifest.clone();
-            let preparation_key = PreparationKey::new(
-                servable_model_bundle_key_for_bundle(&configuration.bundle),
-                configuration.profile.context_length,
-            );
 
-            let ((worker, connection), preview, _device) = run_priced(
+            let ((worker, connection, effective_resolved, effective_preview), _initial_preview, _device) = run_priced(
                 || self.preview_for_load(&resolved.configuration),
                 || {
                     settle_prices(
@@ -1115,20 +1321,74 @@ impl EngineResidency {
                 },
                 sequence,
                 |preview, device, sequence| {
-                    let plan = load_plan(preview);
-                    let initial_form = preview.form;
+                    let initial_preview = Box::new(preview.clone());
                     let driver = self.clone();
                     let load_instance = instance_id.clone();
-                    let base_manifest = manifest.clone();
+                    let model_id = model_id.clone();
+                    let initial_configuration = configuration.clone();
+                    let initial_resolved = Arc::clone(&resolved);
                     let catalog = Arc::clone(&environment.catalog);
                     let worker_device = Arc::clone(device);
-                    let preparation_key = preparation_key.clone();
-                    async move {
-                        let plan = plan.map_err(PricedFailure::Host)?;
+                    Box::pin(async move {
+                        let (effective_configuration, effective_resolved, effective_preview) =
+                            if auto_drafter {
+                                match driver
+                                    .refresh_auto_target_if_measured(
+                                        &model_id,
+                                        &initial_configuration,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(refreshed)) => {
+                                        let RefreshedAutoTarget {
+                                            target: updated_target,
+                                            resolved: fresh_resolved,
+                                            preview: fresh_preview,
+                                        } = *refreshed;
+                                        tracing::info!(
+                                            model.id = %model_id.as_str(),
+                                            "refreshed automatic drafter target after standing measurements settled"
+                                        );
+                                        driver.client.notifier().send(
+                                            ResidencyNotification::LoadConfigurationUpdated {
+                                                instance_id: load_instance.clone(),
+                                                configuration: Box::new(
+                                                    updated_target.configuration.clone(),
+                                                ),
+                                                configuration_key: updated_target.configuration_key,
+                                                stable_auto_key: updated_target.stable_auto_key,
+                                            },
+                                        );
+                                        (
+                                            updated_target.configuration,
+                                            fresh_resolved,
+                                            Box::new(fresh_preview),
+                                        )
+                                    }
+                                    Ok(None) => {
+                                        (initial_configuration, initial_resolved, initial_preview)
+                                    }
+                                    Err(PricedFailure::Load(error, worker, ())) => {
+                                        return Err(PricedFailure::Load(error, worker, sequence));
+                                    }
+                                    Err(PricedFailure::Host(failure)) => {
+                                        return Err(PricedFailure::Host(failure));
+                                    }
+                                }
+                            } else {
+                                (initial_configuration, initial_resolved, initial_preview)
+                            };
+                        let plan = load_plan(&effective_preview).map_err(PricedFailure::Host)?;
+                        let initial_form = effective_preview.form;
+                        let base_manifest = effective_resolved.manifest.clone();
+                        let preparation_key = PreparationKey::new(
+                            servable_model_bundle_key_for_bundle(&effective_configuration.bundle),
+                            effective_configuration.profile.context_length,
+                        );
                         driver.progress(&load_instance, ModelLoadStage::Preparing, Some(&plan));
                         let preparation =
                             driver.preparations.load(preparation_key, plan.device.clone());
-                        magnitude_service_utils::blocking::run(move || {
+                        let (worker, connection) = magnitude_service_utils::blocking::run(move || {
                             let progression = RefCell::new(LoadProgression::default());
                             let notifier = driver.client.notifier();
                             let plan_cell = RefCell::new(plan);
@@ -1238,8 +1498,9 @@ impl EngineResidency {
                                 }),
                             }
                         })
-                        .await
-                    }
+                        .await?;
+                        Ok((worker, connection, effective_resolved, effective_preview))
+                    })
                 },
             )
             .await
@@ -1253,13 +1514,13 @@ impl EngineResidency {
                     ModelOperationFailure::new("worker_exited", error.to_string(), true)
                 }
             })?;
-            let plan = load_plan(&preview)?;
+            let plan = load_plan(&effective_preview)?;
 
             // The worker read its own package: it must agree with the host's resolution on the
             // package identity, the chat templates and the input modalities. This is the end of the
             // worker's finalizing stage.
             let ready =
-                ReadyEngine::new(Arc::clone(&resolved.host), connection).map_err(|mismatch| {
+                ReadyEngine::new(Arc::clone(&effective_resolved.host), connection).map_err(|mismatch| {
                     let code = match &mismatch {
                         ReadinessMismatch::Package { .. } => "worker_package_mismatch",
                         ReadinessMismatch::TemplateFingerprint { .. } => "worker_template_mismatch",
@@ -1278,7 +1539,7 @@ impl EngineResidency {
             let (host, client, _) = ready.into_parts();
             tracing::info!(device = %device.id, "model ready");
             Ok(PreparedResidency {
-                package_ids: resolved.package_ids.clone(),
+                package_ids: effective_resolved.package_ids.clone(),
                 allocation,
                 device,
                 worker,
@@ -1286,7 +1547,7 @@ impl EngineResidency {
                     host,
                     client,
                     context_window_tokens,
-                    _configuration: Arc::clone(&resolved),
+                    _configuration: Arc::clone(&effective_resolved),
                 },
             })
         })
@@ -1316,7 +1577,7 @@ impl ModelResidencyDriver for EngineResidency {
     ) -> Result<tokio::task::JoinHandle<()>, InventoryError> {
         let driver = self.clone();
         Ok(tokio::spawn(async move {
-            let result = std::panic::AssertUnwindSafe(driver.load(&instance_id, target.configuration, sequence))
+            let result = std::panic::AssertUnwindSafe(driver.load(&instance_id, target, sequence))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| {
@@ -2303,5 +2564,189 @@ mod tests {
             .await
             .expect("clean exit");
         assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 0);
+    }
+
+    fn test_package(id: &str) -> magnitude_service_contracts::models::ModelPackage {
+        magnitude_service_contracts::models::ModelPackage {
+            id: ModelPackageId(id.to_owned()),
+            source: magnitude_service_contracts::models::ModelPackageSource::Local {
+                path: std::path::PathBuf::from(format!("/models/{id}")),
+            },
+            files: Vec::new(),
+            relationships: Vec::new(),
+            properties: magnitude_service_contracts::models::ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "q4_k_m".to_owned(),
+                quantization_name: "Q4_K_M".to_owned(),
+                architecture: "test".to_owned(),
+                maximum_context_length: Some(65_536),
+                intrinsic_model_id: Some(id.to_owned()),
+                intrinsic_quality_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn residency_target_sets_stable_auto_key_only_for_auto_choice_and_tracks_target_and_profile() {
+        let id = model_id(MODEL);
+        let target_v1 = test_package("target-v1");
+        let target_v2 = test_package("target-v2");
+        let draft = test_package("draft-v1");
+        let profile_32k = ServingProfile { context_length: 32_768 };
+        let profile_64k = ServingProfile { context_length: 65_536 };
+
+        let standalone = ModelServingConfiguration {
+            bundle: ServableModelBundle::Standalone {
+                package: target_v1.clone(),
+            },
+            profile: profile_32k.clone(),
+        };
+        let drafted = ModelServingConfiguration {
+            bundle: ServableModelBundle::SpeculativeDecoding {
+                target: target_v1.clone(),
+                draft_source: magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                    draft: draft.clone(),
+                },
+                method: magnitude_service_contracts::models::SpeculativeMethod::DFlash,
+            },
+            profile: profile_32k.clone(),
+        };
+
+        let auto_plain = residency_target(id.clone(), standalone.clone(), DrafterChoice::Auto);
+        let auto_drafted = residency_target(id.clone(), drafted.clone(), DrafterChoice::Auto);
+        assert_ne!(auto_plain.configuration_key, auto_drafted.configuration_key);
+        assert!(auto_plain.stable_auto_key.is_some());
+        assert_eq!(auto_plain.stable_auto_key, auto_drafted.stable_auto_key);
+        assert!(auto_plain.matches(&auto_drafted));
+        assert!(auto_drafted.matches(&auto_plain));
+
+        // Explicit DrafterChoice::None and DrafterChoice::Reference clear stable_auto_key so
+        // explicit user changes replace a differently-configured resident immediately.
+        let explicit_none = residency_target(id.clone(), standalone.clone(), DrafterChoice::None);
+        assert!(explicit_none.stable_auto_key.is_none());
+        assert!(!auto_drafted.matches(&explicit_none));
+        assert!(auto_plain.matches(&explicit_none), "identical concrete bundle still matches");
+
+        let explicit_ref = residency_target(
+            id.clone(),
+            drafted.clone(),
+            DrafterChoice::Reference {
+                reference: magnitude_service_contracts::models::DrafterReference::Embedded,
+            },
+        );
+        assert!(explicit_ref.stable_auto_key.is_none());
+        assert!(!auto_plain.matches(&explicit_ref));
+
+        // Context profile change or target package change invalidates stable_auto_key.
+        let auto_64k = residency_target(
+            id.clone(),
+            ModelServingConfiguration {
+                profile: profile_64k,
+                ..standalone
+            },
+            DrafterChoice::Auto,
+        );
+        assert!(!auto_plain.matches(&auto_64k));
+
+        let auto_v2 = residency_target(
+            id,
+            ModelServingConfiguration {
+                bundle: ServableModelBundle::Standalone { package: target_v2 },
+                profile: profile_32k,
+            },
+            DrafterChoice::Auto,
+        );
+        assert!(!auto_plain.matches(&auto_v2));
+    }
+
+    /// Cold load arriving while the startup measurement job holds the device still preempts the
+    /// job (`served.py` `preempted=True`), settles standing prices, and refreshes an `Auto`
+    /// drafter target to the measured bundle before spawning its load worker.
+    #[tokio::test]
+    async fn cold_load_during_startup_job_preempts_settles_prices_and_refreshes_auto_target() {
+        use std::sync::atomic::AtomicBool;
+        let device = DeviceLock::default();
+        let (_tx, measurement) = test_measurement(TestRecords::Pending);
+        let stored = Arc::new(AtomicBool::new(false));
+        let preempted_job = Arc::new(AtomicBool::new(false));
+        let loaded_bundle = Arc::new(std::sync::Mutex::new(String::new()));
+
+        // Startup measurement job holds the device before the cold load arrives.
+        let mut startup_job = device.try_job().expect("startup measurement job takes device");
+        let job_task = tokio::spawn({
+            let device = device.clone();
+            let stored = Arc::clone(&stored);
+            let preempted_job = Arc::clone(&preempted_job);
+            async move {
+                // 1. Preempted by the incoming cold load's `acquire_device`.
+                startup_job.preempted().await;
+                preempted_job.store(true, Ordering::Release);
+                drop(startup_job);
+                // 2. Load hits PricesPending and calls settle_prices -> job runs again and stores
+                //    standing prices.
+                let mut changes = device.changes();
+                let second_job = loop {
+                    if let Some(job) = device.try_job() {
+                        break job;
+                    }
+                    changes.changed().await;
+                };
+                stored.store(true, Ordering::Release);
+                drop(second_job);
+            }
+        });
+
+        let outcome = run_priced(
+            || {
+                let priced = stored.load(Ordering::Acquire);
+                async move {
+                    if priced {
+                        Ok("pending-preview")
+                    } else {
+                        Err(PreviewError::PricesPending {
+                            reason: "standing prices missing".into(),
+                            pending: sample_pending_prices(),
+                        })
+                    }
+                }
+            },
+            || settle_prices(&device, &measurement, async { Ok(()) }),
+            || {
+                let device = device.clone();
+                async move {
+                    let share = match device.try_share() {
+                        Some(share) => share,
+                        None => device.share().await,
+                    };
+                    Ok::<_, ModelOperationFailure>(share)
+                }
+            },
+            drop,
+            (),
+            |_preview, _share, ()| {
+                let stored = Arc::clone(&stored);
+                let loaded_bundle = Arc::clone(&loaded_bundle);
+                async move {
+                    // Refresh Auto drafter decision after standing prices settled, before worker spawn.
+                    let bundle = if stored.load(Ordering::Acquire) {
+                        "standalone-measured"
+                    } else {
+                        "drafted-pending"
+                    };
+                    *loaded_bundle.lock().unwrap() = bundle.to_owned();
+                    Ok::<_, PricedFailure<ModelOperationFailure, ()>>(bundle)
+                }
+            },
+        )
+        .await
+        .expect("cold load succeeds");
+
+        job_task.await.expect("measurement job task finished");
+        assert!(
+            preempted_job.load(Ordering::Acquire),
+            "cold load must still preempt the running startup measurement job"
+        );
+        assert_eq!(outcome.0, "standalone-measured");
+        assert_eq!(*loaded_bundle.lock().unwrap(), "standalone-measured");
     }
 }

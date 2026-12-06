@@ -10,6 +10,8 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 // NVFP4 operands, which the GEMV forms at M = 1 and the stage launch above.
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
 using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
+using Output = projection::OutputOf<projection::Act, projection::SelectedRows, SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0),
+                                    (SEISMIC_DIM_IN > SEISMIC_DIM_SN)>;
 using Scaling = projection::scaling<(SEISMIC_DIM_DS != 0)>;
 
 #define PROJECTION_G 1
@@ -28,11 +30,13 @@ using Scaling = projection::scaling<(SEISMIC_DIM_DS != 0)>;
 #define PROJECTION_PARTIALS(g, parts) reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS))
 #define PROJECTION_WEIGHTS(g) KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_WEIGHT)), projection::NoWeight{}
 #define PROJECTION_EPILOGUE(g)                                                                               \
-    Scaling::wrap(                                                                                        \
-        projection::Residual<projection::Act, projection::SelectedRows>{                                  \
+    Scaling::wrap(                                                                                           \
+        Output::make(                                                                                        \
             reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL)), SEISMIC_RESIDUAL_STRIDE_0, \
-            projection::SelectedRows{reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS))},    \
-            SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0},     \
+            projection::SelectedRows{reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS))},   \
+            SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,                                                 \
+            reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)), SEISMIC_INJECT_STRIDE_0,    \
+            SEISMIC_DIM_H),                                                                                  \
         projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, 0, 0), 1.0f)
 
 #ifdef SEISMIC_FORMING_DENSE_OUTPUT_STAGE

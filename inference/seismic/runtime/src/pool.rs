@@ -626,6 +626,13 @@ impl Pool {
     /// blocks emptied, each released as its slabs' copies complete. No later
     /// call returns them again; the pool's entries are charged for each until
     /// it is released, so its ledger shows the return then.
+    /// Whether [`Self::return_freed`] with `freed == 0` can return an empty
+    /// block or vacate a serving block right now without waiting for future
+    /// granule releases.
+    pub fn can_return_freed(&self) -> bool {
+        self.0.state().granules.can_return_freed()
+    }
+
     pub fn return_freed(&self, freed: u64) -> Result<u64, TensorError> {
         self.return_freed_inner(freed, true)
     }

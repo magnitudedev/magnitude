@@ -109,23 +109,48 @@ impl PlanPrices {
             Priced::Unavailable(reason) => return Ok(Priced::Unavailable(reason)),
         };
         let pass = crate::assessment::expert_pass(bank, &self.costs).map_err(|error| priced(error.to_string()))?;
-        let routed = PassLayers::of(&pass, bank.layers().iter().map(|layer| layer.experts), bank.selected());
-        Ok(Priced::Measured(BankPrices::new(
-            layers,
-            pass,
-            routed,
-            bank.windows(),
-            self.figures.read,
-            compute,
-            rates,
-            prior.region_rows,
-            // A pass is sized for the prompts a load's chain takes, every
-            // chunk of a whole-context one (`ExecutionPlanDraft::prompt_places`):
-            // a pass the prior's half-context prompt fills would split
-            // longer prompts into more passes, each reading its misses again.
-            definition.decoder.context_limit,
-            bank.decode_rows(),
-        )))
+        let activation = crate::programs::native_target_graph::activation(&definition.decoder);
+        let routed_layers = bank
+            .layers()
+            .iter()
+            .map(|layer| {
+                let width = bank.groups()[layer.group].record.down.matrix[0];
+                let row_bytes = activation
+                    .canonical_byte_len(&[width])
+                    .map_err(|error| priced(error.to_string()))?;
+                Ok::<_, PlanError>((layer.experts, row_bytes))
+            })
+            .collect::<Result<Vec<_>, PlanError>>()?;
+        let routed = PassLayers::of_with_rows(&pass, routed_layers, bank.selected());
+        let shared_spb = [
+            self.figures.sm_pull_bulk.map(|line| line.seconds_per_byte()),
+            self.figures.routed_zerocopy,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|spb| spb.is_finite() && *spb > 0.0)
+        .reduce(f64::max);
+        let tier_dma = self.figures.transfer.filter(|_| bank.tier_copy_dma());
+        Ok(Priced::Measured(
+            BankPrices::new(
+                layers,
+                pass,
+                routed,
+                bank.windows(),
+                self.figures.read,
+                compute,
+                rates,
+                prior.region_rows,
+                // A pass is sized for the prompts a load's chain takes, every
+                // chunk of a whole-context one (`ExecutionPlanDraft::prompt_places`):
+                // a pass the prior's half-context prompt fills would split
+                // longer prompts into more passes, each reading its misses again.
+                definition.decoder.context_limit,
+                bank.decode_rows(),
+            )
+            .with_shared_s_per_byte(shared_spb)
+            .with_tier_dma(tier_dma),
+        ))
     }
 
     /// Measured per-layer miss cost in seconds per byte (`1 / B_miss,l`) for

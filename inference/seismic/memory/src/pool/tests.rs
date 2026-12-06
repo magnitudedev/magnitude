@@ -773,3 +773,45 @@ fn block_bytes_small_granule_coprime_to_large_granularity() {
         assert_eq!(block_bytes(sizing).unwrap(), brute(sizing), "mismatch for {sizing:?}");
     }
 }
+
+/// `can_return_freed()` reports whether `return_empty()` or `vacate_emptiest()`
+/// can currently make progress — returning `false` when owed granules sit in a
+/// partially-occupied block that cannot vacate anywhere else.
+#[test]
+fn can_return_freed_distinguishes_pinned_vs_empty_and_vacatable_blocks() {
+    // 1. Single block with 1 held + 3 free granules and 3 owed: neither empty
+    //    nor vacatable elsewhere -> `can_return_freed() == false`.
+    let (mut pool, _, tally) = pool(4);
+    grow(&mut pool, &tally).unwrap();
+    let g0 = pool.take(Holder::Kv(0)).unwrap();
+    let g1 = pool.take(Holder::Kv(1)).unwrap();
+    let g2 = pool.take(Holder::Kv(2)).unwrap();
+    let g3 = pool.take(Holder::Kv(3)).unwrap();
+    pool.release(g1.granule, None);
+    pool.release(g2.granule, None);
+    pool.release(g3.granule, None);
+    pool.owe(3 * GRANULE);
+    assert!(!pool.can_return_freed(), "single pinned block with owed free granules cannot return or vacate");
+
+    // Releasing the last held granule makes the block empty -> `true`.
+    pool.release(g0.granule, None);
+    assert!(pool.can_return_freed(), "empty block can return immediately");
+    assert_eq!(returned(&mut pool), 4 * GRANULE);
+    assert!(!pool.can_return_freed(), "pool with no blocks cannot return anything");
+
+    // 2. Two blocks of 2 granules each, 1 held in each:
+    //    - With `owed == 0`, no empty block and no vacation requested -> `false`.
+    //    - With `owed > 0`, second block can vacate into first -> `true`.
+    let (mut p2, _, tally2) = self::pool(2);
+    grow(&mut p2, &tally2).unwrap();
+    grow(&mut p2, &tally2).unwrap();
+    let a0 = p2.take(Holder::Bank(0)).unwrap();
+    let _a1 = p2.take(Holder::Bank(1)).unwrap();
+    let b0 = p2.take(Holder::Bank(2)).unwrap();
+    let _b1 = p2.take(Holder::Bank(3)).unwrap();
+    p2.release(a0.granule, None);
+    p2.release(b0.granule, None);
+    assert!(!p2.can_return_freed(), "unowed half-full blocks have nothing to return");
+    p2.owe(2 * GRANULE);
+    assert!(p2.can_return_freed(), "owed half-full blocks can vacate one into the other");
+}

@@ -1607,13 +1607,124 @@ inline void ordered_gemv_run(thread const In &in, thread const Out &out, thread 
     }
 }
 
+// Single-row fast path of `ordered_gemv_maxm_run`: stages the lone activation
+// row once into threadgroup memory (`ordered_stage_single_gemv_raw`) and walks
+// weight blocks in batches of `ordered_walk_batch<W>()`. Kept out-of-line from
+// the general multi-row fallback so Apple's AGX MachineFunctionPass does not
+// combine both barrier-bearing CFGs into one function frame.
+template <typename W, bool PUBLISH, uint SIMDGROUPS, typename In, typename Out, typename PubOut>
+inline bool ordered_gemv1_fast_run(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+    PubOut pub_out, ulong pub_stride0, ulong pub_stride1, bool publish_rows, uint k, uint local_tile,
+    uint w_row, bool sg_has_rows, bool has_row, uint p_own, uint s_own, uint u,
+    typename OrderedWeight<W>::fetched cur_w, threadgroup uchar *shared, uint sg, uint lane) {
+    typedef typename In::activation A;
+    typedef OrderedWeight<W> Ow;
+    float inv0 = 0.0f;
+    if (!ordered_stage_single_gemv_raw<PUBLISH, SIMDGROUPS>(
+            in, k, shared, pub_out, pub_stride0, pub_stride1, publish_rows, inv0, sg, lane))
+        return false;
+    if (sg_has_rows) {
+        threadgroup const uint4 *x_packed = reinterpret_cast<threadgroup const uint4 *>(shared);
+        float acc = 0.0f;
+        // The row's whole blocks in batches of WALK, the next
+        // batch's loads in flight while this one is summed, so
+        // the walk waits on memory once a batch, not once a
+        // block; the sum keeps the block order.
+        constexpr uint WALK = ordered_walk_batch<W>();
+        const uint blocks = k >> 6u;
+        // A block's fetch: lane u's own columns where the weights
+        // fetch in stride, else its eight consecutive ones, which
+        // `ordered_transpose8` exchanges.
+        const auto fetch_block = [&](uint block) {
+            if constexpr (Ow::strided)
+                return Ow::fetch_strided(w, w_row, block, u);
+            else
+                return Ow::fetch_full(w, w_row, 2u * block + p_own, s_own);
+        };
+        typename Ow::fetched cur[WALK];
+        cur[0] = Ow::strided ? (has_row && blocks > 0u ? fetch_block(0u) : Ow::empty()) : cur_w;
+        PROJECTION_UNROLL
+        for (uint d = 1u; d < WALK; ++d)
+            cur[d] = (has_row && d < blocks) ? fetch_block(d) : Ow::empty();
+        for (uint b = 0u; b < blocks; b += WALK) {
+            typename Ow::fetched next[WALK];
+            PROJECTION_UNROLL
+            for (uint d = 0u; d < WALK; ++d) {
+                const uint nb = b + WALK + d;
+                next[d] = (has_row && nb < blocks) ? fetch_block(nb) : Ow::empty();
+            }
+            PROJECTION_UNROLL
+            for (uint d = 0u; d < WALK; ++d) {
+                if (b + d < blocks) {
+                    float wt[8];
+                    if (has_row)
+                        Ow::decode_full(cur[d], s_own, wt);
+                    else {
+                        PROJECTION_UNROLL
+                        for (uint j = 0u; j < 8u; ++j)
+                            wt[j] = 0.0f;
+                    }
+                    if constexpr (!Ow::strided)
+                        ordered_transpose8(wt, u);
+                    float4 xe, xo;
+                    A::split8(x_packed[(b + d) * 8u + u], xe, xo);
+                    acc = metal::fma(xe.x, wt[0], acc);
+                    acc = metal::fma(xo.x, wt[1], acc);
+                    acc = metal::fma(xe.y, wt[2], acc);
+                    acc = metal::fma(xo.y, wt[3], acc);
+                    acc = metal::fma(xe.z, wt[4], acc);
+                    acc = metal::fma(xo.z, wt[5], acc);
+                    acc = metal::fma(xe.w, wt[6], acc);
+                    acc = metal::fma(xo.w, wt[7], acc);
+                }
+            }
+            PROJECTION_UNROLL
+            for (uint d = 0u; d < WALK; ++d)
+                cur[d] = next[d];
+        }
+        const uint col0 = blocks << 6u;
+        if (col0 < k)
+            cur_w = (has_row && col0 + 8u * u < k) ? Ow::fetch(w, w_row, (col0 >> 5u) + p_own, s_own)
+                                                   : Ow::empty();
+        if (col0 < k) {
+            float wt[8];
+            if (has_row && col0 + 8u * u < k)
+                Ow::decode(cur_w, s_own, col0 + 8u * u, k, wt);
+            else {
+                PROJECTION_UNROLL
+                for (uint j = 0u; j < 8u; ++j)
+                    wt[j] = 0.0f;
+            }
+            ordered_transpose8(wt, u);
+            float4 xe, xo;
+            A::split8(x_packed[(col0 >> 6u) * 8u + u], xe, xo);
+            const float xv[8] = {xe.x, xo.x, xe.y, xo.y, xe.z, xo.z, xe.w, xo.w};
+            PROJECTION_UNROLL
+            for (uint s = 0u; s < 8u; ++s) {
+                if (col0 + 8u * s + u < k)
+                    acc = metal::fma(xv[s], wt[s], acc);
+            }
+        }
+        const float sum = ordered_combine8(acc);
+        if (has_row && u == 0u)
+            out.store(0u, w_row, sum);
+    }
+    if (local_tile == 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane == 0u)
+            reinterpret_cast<threadgroup float *>(shared)[0] = inv0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return true;
+}
+
 // Row-specialized reference-order GEMV (`MAXM` in {1, 2, 4, 8, 16}) for mixed
 // ordered/unordered segmented launches (`ordered_gemv1..16`): each of the four
 // 8-lane quarters of a simdgroup owns a distinct weight row (`W_PER_SG == 4`),
 // fetches and decodes its weights once per 64-column block, and reuses them
 // across all `m <= MAXM` activation rows, reading lane-strided `uint4` staged
 // activations conflict-free.
-template <typename W, bool PUBLISH, uint MAXM, uint SIMDGROUPS, typename In, typename Out, typename PubOut>
+template <typename W, bool PUBLISH, uint MAXM, uint SIMDGROUPS, uint STATIC_K = 0u, typename In, typename Out, typename PubOut>
 __attribute__((noinline))
 static void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     PubOut pub_out, ulong pub_stride0, ulong pub_stride1, bool publish_rows, uint m, uint n, uint k, uint local_tile,
@@ -1634,107 +1745,15 @@ static void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, th
         cur_w = (k >= 64u) ? Ow::fetch_full(w, w_row, p_own, s_own)
                            : ((8u * u < k) ? Ow::fetch(w, w_row, p_own, s_own) : Ow::empty());
     }
-    if constexpr (MAXM == 1u) {
+    constexpr bool SINGLE_FAST = (MAXM == 1u) && (SIMDGROUPS >= 8u) && IsOrderedRms<In>::value
+        && (STATIC_K > 0u) && (STATIC_K <= 4096u) && (STATIC_K <= 512u || (STATIC_K & 63u) == 0u);
+    if constexpr (SINGLE_FAST) {
         if (m == 1u) {
-            float inv0 = 0.0f;
-            if (ordered_stage_single_gemv_raw<PUBLISH, SIMDGROUPS>(
-                    in, k, shared, pub_out, pub_stride0, pub_stride1, publish_rows, inv0, sg, lane)) {
-                if (sg_has_rows) {
-                    threadgroup const uint4 *x_packed = reinterpret_cast<threadgroup const uint4 *>(shared);
-                    float acc = 0.0f;
-                    // The row's whole blocks in batches of WALK, the next
-                    // batch's loads in flight while this one is summed, so
-                    // the walk waits on memory once a batch, not once a
-                    // block; the sum keeps the block order.
-                    constexpr uint WALK = ordered_walk_batch<W>();
-                    const uint blocks = k >> 6u;
-                    // A block's fetch: lane u's own columns where the weights
-                    // fetch in stride, else its eight consecutive ones, which
-                    // `ordered_transpose8` exchanges.
-                    const auto fetch_block = [&](uint block) {
-                        if constexpr (Ow::strided)
-                            return Ow::fetch_strided(w, w_row, block, u);
-                        else
-                            return Ow::fetch_full(w, w_row, 2u * block + p_own, s_own);
-                    };
-                    typename Ow::fetched cur[WALK];
-                    cur[0] = Ow::strided ? (has_row && blocks > 0u ? fetch_block(0u) : Ow::empty()) : cur_w;
-                    PROJECTION_UNROLL
-                    for (uint d = 1u; d < WALK; ++d)
-                        cur[d] = (has_row && d < blocks) ? fetch_block(d) : Ow::empty();
-                    for (uint b = 0u; b < blocks; b += WALK) {
-                        typename Ow::fetched next[WALK];
-                        PROJECTION_UNROLL
-                        for (uint d = 0u; d < WALK; ++d) {
-                            const uint nb = b + WALK + d;
-                            next[d] = (has_row && nb < blocks) ? fetch_block(nb) : Ow::empty();
-                        }
-                        PROJECTION_UNROLL
-                        for (uint d = 0u; d < WALK; ++d) {
-                            if (b + d < blocks) {
-                                float wt[8];
-                                if (has_row)
-                                    Ow::decode_full(cur[d], s_own, wt);
-                                else {
-                                    PROJECTION_UNROLL
-                                    for (uint j = 0u; j < 8u; ++j)
-                                        wt[j] = 0.0f;
-                                }
-                                if constexpr (!Ow::strided)
-                                    ordered_transpose8(wt, u);
-                                float4 xe, xo;
-                                A::split8(x_packed[(b + d) * 8u + u], xe, xo);
-                                acc = metal::fma(xe.x, wt[0], acc);
-                                acc = metal::fma(xo.x, wt[1], acc);
-                                acc = metal::fma(xe.y, wt[2], acc);
-                                acc = metal::fma(xo.y, wt[3], acc);
-                                acc = metal::fma(xe.z, wt[4], acc);
-                                acc = metal::fma(xo.z, wt[5], acc);
-                                acc = metal::fma(xe.w, wt[6], acc);
-                                acc = metal::fma(xo.w, wt[7], acc);
-                            }
-                        }
-                        PROJECTION_UNROLL
-                        for (uint d = 0u; d < WALK; ++d)
-                            cur[d] = next[d];
-                    }
-                    const uint col0 = blocks << 6u;
-                    if (col0 < k)
-                        cur_w = (has_row && col0 + 8u * u < k) ? Ow::fetch(w, w_row, (col0 >> 5u) + p_own, s_own)
-                                                               : Ow::empty();
-                    if (col0 < k) {
-                        float wt[8];
-                        if (has_row && col0 + 8u * u < k)
-                            Ow::decode(cur_w, s_own, col0 + 8u * u, k, wt);
-                        else {
-                            PROJECTION_UNROLL
-                            for (uint j = 0u; j < 8u; ++j)
-                                wt[j] = 0.0f;
-                        }
-                        ordered_transpose8(wt, u);
-                        float4 xe, xo;
-                        A::split8(x_packed[(col0 >> 6u) * 8u + u], xe, xo);
-                        const float xv[8] = {xe.x, xo.x, xe.y, xo.y, xe.z, xo.z, xe.w, xo.w};
-                        PROJECTION_UNROLL
-                        for (uint s = 0u; s < 8u; ++s) {
-                            if (col0 + 8u * s + u < k)
-                                acc = metal::fma(xv[s], wt[s], acc);
-                        }
-                    }
-                    const float sum = ordered_combine8(acc);
-                    if (has_row && u == 0u)
-                        out.store(0u, w_row, sum);
-                }
-                if (local_tile == 0u) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (sg == 0u && lane == 0u)
-                        reinterpret_cast<threadgroup float *>(shared)[0] = inv0;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                return;
-            }
+            ordered_gemv1_fast_run<W, PUBLISH, SIMDGROUPS>(
+                in, out, w, pub_out, pub_stride0, pub_stride1, publish_rows, k, local_tile,
+                w_row, sg_has_rows, has_row, p_own, s_own, u, cur_w, shared, sg, lane);
         }
-    }
+    } else {
     constexpr uint min_shared_bytes = (MAXM == 1u) ? 1024u : ((MAXM == 2u) ? 1536u : ((MAXM == 4u) ? 2560u : ((MAXM == 8u) ? 4608u : 8704u)));
     const uint packets = (k + 31u) >> 5u;
     const uint avail_bytes = metal::max(min_shared_bytes, metal::min(packets * MAXM, 256u) * 64u);
@@ -1871,6 +1890,7 @@ static void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, th
         if (sg == 0u && lane < MAXM && lane < m)
             reinterpret_cast<threadgroup float *>(shared)[lane] = inv_lane;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     }
 }
 
@@ -2325,6 +2345,10 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
         }                                                                                                       \
     }
 
+#ifndef PROJECTION_STATIC_K
+#define PROJECTION_STATIC_K 0u
+#endif
+
 #define PROJECTION_ORDERED_SEG_GEMV_MIXED_ORD(s, MAXM, ORD_PER)                                                 \
     else if (segment == s##u) {                                                                                 \
         if constexpr (SEISMIC_SEGMENT_ORDERED_##s != 0) {                                                       \
@@ -2335,7 +2359,8 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
                 PROJECTION_SEGMENT_INPUT(s, input_##s);                                                         \
                 projection::ordered_gemv_maxm_run<PROJECTION_PACKET(s),                                         \
                     (((s) == 0 || uint(PROJECTION_N0) == 0u) && PROJECTION_ORDERED_PUBLISH != 0),               \
-                    (MAXM), simdgroups>(input_##s, out##s, w##s, PROJECTION_ORDERED_PUB_OUT,                    \
+                    (MAXM), simdgroups, uint(PROJECTION_STATIC_K)>(input_##s, out##s, w##s,                     \
+                    PROJECTION_ORDERED_PUB_OUT,                                                                 \
                     PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1, position.x == 0u, m,                  \
                     uint(PROJECTION_N##s), k, local, shared, sg, lane);                                         \
             }                                                                                                   \
@@ -2351,7 +2376,8 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
             } else {                                                                                            \
                 PROJECTION_SEGMENT_INPUT(s, input_##s);                                                         \
                 projection::unordered_from_ordered_maxm_run<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), \
-                    PROJECTION_PAIRED(s), ROWS, (MAXM), LANES, PROJECTION_SEGMENT_RECIPE(s), simdgroups>(       \
+                    PROJECTION_PAIRED(s), ROWS, (MAXM), LANES, PROJECTION_SEGMENT_RECIPE(s), simdgroups,        \
+                    uint(PROJECTION_STATIC_K)>(                                                                 \
                     input_##s, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, local, shared, \
                     ordered_inv_smem, ordered_globals_smem, sg, lane);                                          \
             }                                                                                                   \

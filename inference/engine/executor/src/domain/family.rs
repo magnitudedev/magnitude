@@ -528,9 +528,16 @@ pub trait ProgramFamily: 'static {
 
     /// Unallocated runtime-scratch reserve kept committed inside the target's
     /// `CommittedKind::Arena` claim after load (non-zero for `BlockAttnRes`
-    /// lazy prefill/decode workspace slots).
+    /// lazy control upload regions).
     fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
         Ok(0)
+    }
+
+    /// Unallocated runtime-scratch reserve kept committed inside the bound
+    /// head component's `CommittedKind::Component` claim (non-zero for RNN
+    /// DSpark drafters' bounded per-graph I/O buffers).
+    fn head_runtime_scratch_bytes(&self) -> u64 {
+        0
     }
 
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {
@@ -919,6 +926,12 @@ impl ProgramFamily for NativeFamily {
 
     fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
         self.target.runtime_scratch_bytes()
+    }
+
+    fn head_runtime_scratch_bytes(&self) -> u64 {
+        self.head
+            .as_ref()
+            .map_or(0, crate::programs::native_drafter::NativeDrafterProgram::runtime_scratch_bytes)
     }
 
     /// A group's graph buffers and, of a streamed load, its places' bank

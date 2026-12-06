@@ -3156,21 +3156,26 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
     assert_eq!(addr1 - addr0, slot_bytes as usize, "different quant forms in distinct slots must never alias");
 }
 
-/// Non-circular capacity-neutral UMA conveyor widening:
-/// 1. With spare lender records above `scratch + reserve`, widens strictly
+/// Non-circular capacity-neutral conveyor widening across both UMA and discrete
+/// `HostTier::Linked`:
+/// 1. UMA with spare lender records above `scratch + reserve` widens strictly
 ///    inside that envelope without changing any group's `records_at(g, slots)`,
 ///    `needed_slots() <= slots`, or total charged bank bytes.
-/// 2. At the bank's floor (zero spare lender slack) or on discrete
-///    `HostTier::Linked`, leaves `conveyor_records()` unchanged.
+/// 2. UMA at the bank's floor (zero spare lender slack) or high residency
+///    (`E - V <= base`) keeps the baseline conveyor unchanged.
+/// 3. Discrete `HostTier::Linked` widens `conveyor_records()` capacity-neutrally
+///    with ZERO VRAM growth (`lent`, `seeded_from`, `records_at`, `resident_charge`
+///    all invariant), respects `host_slack_bytes`, respects `max_allocation_bytes`,
+///    and falls back cleanly when `host_slack_bytes == Some(0)` or `whole()`.
 #[test]
-fn capacity_neutral_uma_conveyor_uses_only_spare_envelope_and_falls_back_with_no_slack() {
+fn capacity_neutral_conveyor_uses_only_spare_envelope_and_falls_back_with_no_slack() {
     let base_unified = beside(bank(&[37, 3], 64), HostTier::Unified(Parking::InKernels));
     let base_records = base_unified.conveyor_records();
     let total_charge = |plan: &ExpertBankPlan| -> u64 {
         let lender = plan.lender_group();
         plan.resident_charge(plan.slots).unwrap() + plan.lent(lender) * plan.group_granule(lender)
     };
-    let widened = base_unified.with_capacity_neutral_uma_conveyor();
+    let widened = base_unified.with_capacity_neutral_conveyor(None, None);
     assert!(
         widened.conveyor_records() > base_records,
         "UMA bank with spare lender slots must widen conveyor above {base_records} (got {})",
@@ -3213,7 +3218,7 @@ fn capacity_neutral_uma_conveyor_uses_only_spare_envelope_and_falls_back_with_no
     let floor = base_unified.floor();
     let mut tight = base_unified.clone();
     tight.slots = floor;
-    let tight_after = tight.with_capacity_neutral_uma_conveyor();
+    let tight_after = tight.with_capacity_neutral_conveyor(None, None);
     assert_eq!(tight_after.conveyor_records(), base_records, "no-slack UMA bank must keep baseline conveyor");
 
     // High-residency UMA bank (V/E = 78%): conveyor loan must stay capped at
@@ -3221,7 +3226,7 @@ fn capacity_neutral_uma_conveyor_uses_only_spare_envelope_and_falls_back_with_no
     // over-leases lender bank records and evicts additional hot decode residents.
     let mut high_res = base_unified.clone();
     high_res.slots = 200; // 200 / 256 = 78% resident -> E - V = 56 < base (128)
-    let high_res_after = high_res.with_capacity_neutral_uma_conveyor();
+    let high_res_after = high_res.with_capacity_neutral_conveyor(None, None);
     let lender = high_res.lender_group();
     assert_eq!(
         high_res_after.conveyor_records(),
@@ -3234,9 +3239,36 @@ fn capacity_neutral_uma_conveyor_uses_only_spare_envelope_and_falls_back_with_no
         "high-residency UMA bank must retain exact baseline lender loan (zero extra hot-resident eviction)"
     );
 
-    // Discrete `HostTier::Linked` must never widen via UMA loan.
+    // Discrete `HostTier::Linked` widens capacity-neutrally with zero VRAM cost.
     let linked = beside(bank(&[37, 3], 64), HostTier::Linked);
-    assert_eq!(linked.with_capacity_neutral_uma_conveyor().conveyor_records(), linked.conveyor_records());
+    let linked_lender = linked.lender_group();
+    let linked_base = linked.conveyor_records();
+    let linked_wide = linked.with_capacity_neutral_conveyor(None, None);
+    assert!(
+        linked_wide.conveyor_records() > linked_base,
+        "discrete Linked bank with spare host slack must widen conveyor above {linked_base} (got {})",
+        linked_wide.conveyor_records()
+    );
+    assert_eq!(linked_wide.lent(linked_lender), linked.lent(linked_lender), "discrete widening must add 0 VRAM lent records");
+    assert_eq!(linked_wide.seeded_from(linked_lender), linked.seeded_from(linked_lender), "discrete widening must keep VRAM seeded_from unchanged");
+    assert_eq!(linked_wide.resident_charge(linked.slots).unwrap(), linked.resident_charge(linked.slots).unwrap(), "discrete widening must add 0 VRAM pooled bytes");
+    for g in 0..linked.groups().len() {
+        assert_eq!(linked_wide.records_at(g, linked.slots), linked.records_at(g, linked.slots));
+    }
+    assert!(linked_wide.host_lent(linked_lender) > linked.host_lent(linked_lender), "discrete widening expands HostTier conveyor");
+
+    // Discrete `HostTier::Linked` with zero host slack stays cleanly at baseline.
+    let linked_no_slack = linked.with_capacity_neutral_conveyor(Some(0), None);
+    assert_eq!(linked_no_slack.conveyor_records(), linked_base, "zero host slack must keep baseline conveyor");
+
+    // Discrete `HostTier::Linked` with bounded host slack respects exact byte cap.
+    let granule = linked.group_granule(linked_lender);
+    let slack_bytes = 4 * granule;
+    let linked_bounded = linked.with_capacity_neutral_conveyor(Some(slack_bytes), None);
+    assert!(linked_bounded.conveyor_records() > linked_base);
+    assert!(linked_bounded.conveyor_records() < linked_wide.conveyor_records());
+    let delta_records = linked_bounded.host_lent(linked_lender) - linked.host_lent(linked_lender);
+    assert!(delta_records * granule <= slack_bytes, "discrete widening must stay within host_slack_bytes");
 }
 
 /// DGX Spark GB10 candidate geometry (`E = 384`, `V = 303/384` resident ->
@@ -3252,7 +3284,7 @@ fn dgx_spark_high_residency_uma_has_no_bulk_extension_loan() {
     let lender = spark.lender_group();
     let base_conveyor = spark.conveyor_records();
     let base_lent = spark.lent(lender);
-    let after = spark.with_capacity_neutral_uma_conveyor();
+    let after = spark.with_capacity_neutral_conveyor(None, None);
     assert_eq!(
         after.conveyor_records(),
         base_conveyor,

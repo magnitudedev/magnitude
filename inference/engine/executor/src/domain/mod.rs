@@ -143,6 +143,41 @@ impl DomainError {
         };
         Self::Capacity(CapacityError::from_short(resource, &short))
     }
+
+    /// Classify a `seismic::ExecutionError` capacity or allocation refusal into
+    /// a typed [`CapacityError`] targeting the store that refused it:
+    /// [`ResourceKind::HostStaging`] when a split-store device's driver
+    /// reported [`seismic::RefusalReading::Host`], else
+    /// [`ResourceKind::DeviceMemory`].
+    pub(crate) fn execution_capacity_refusal(
+        execution: &seismic::ExecutionError,
+        split_host: bool,
+        device_bytes: u64,
+        host_bytes: u64,
+    ) -> Option<crate::CapacityError> {
+        let is_host = split_host
+            && matches!(
+                execution,
+                seismic::ExecutionError::DeviceRefused {
+                    reading: seismic::RefusalReading::Host,
+                    ..
+                }
+            );
+        let resource = if is_host {
+            ResourceKind::HostStaging
+        } else {
+            ResourceKind::DeviceMemory
+        };
+        let fallback = if is_host { host_bytes } else { device_bytes };
+        if let Some((required, available)) = execution.capacity_refusal() {
+            let required = if fallback > 0 { fallback.max(required) } else { required };
+            return Some(CapacityError::new(resource, required, available));
+        }
+        if matches!(execution, seismic::ExecutionError::AllocationFailed(_)) {
+            return Some(CapacityError::new(resource, fallback.max(1), 0));
+        }
+        None
+    }
 }
 
 impl std::fmt::Display for DomainError {
@@ -186,6 +221,7 @@ impl From<crate::CapacityError> for DomainError {
 impl From<crate::SubmitError> for DomainError {
     fn from(error: crate::SubmitError) -> Self {
         match error {
+            crate::SubmitError::Capacity(capacity) => Self::Capacity(capacity),
             crate::SubmitError::Device(device) => Self::Device(device),
             crate::SubmitError::Invariant(invariant) => Self::Invariant(invariant),
         }
@@ -704,6 +740,43 @@ impl RequestEntry {
             RequestResidency::Dormant => None,
         }
     }
+
+    /// Whether this resident request still has at least one image span ahead of
+    /// its current position whose features are not yet encoded in
+    /// `image_features`. Once all images ahead of `position` are encoded (or on
+    /// text-only / dormant requests), `vision_component` is no longer needed.
+    pub(super) fn has_pending_encodes(&self) -> bool {
+        let Some(resident) = self.resident() else {
+            return false;
+        };
+        if self.images.is_empty() {
+            return false;
+        }
+        let position = resident
+            .target
+            .as_ref()
+            .map_or(resident.tokens.len(), |state| state.position());
+        let spans = self.input.layout().spans();
+        self.images.keys().any(|identity| {
+            spans
+                .iter()
+                .any(|span| span.identity == *identity && position < span.end)
+                && !resident.image_features.contains_key(identity)
+        })
+    }
+}
+
+/// Host-RAM parking policy when evicting an optional component (`Drafter` or
+/// `Vision`) to free device VRAM for another phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParkPolicy {
+    /// On discrete GPUs, park to host RAM via `host.claim_units` (reclaiming
+    /// host cache or dropping a parked vision component if needed); fall back
+    /// to unloading on unified stores, unparkable weights, or host refusal.
+    PreferPark,
+    /// On discrete GPUs, park to host RAM only if strictly free host RAM holds
+    /// the weights (never evicting `HostTier` expert cache); otherwise unload.
+    ParkIfFreeHost,
 }
 
 impl ResidentRequest {
@@ -900,6 +973,10 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// class takes the slots again ([`Self::open_group`]). What claims took
     /// of it in process releases until then ([`state::IdleClass::taken`]).
     idle_class: state::IdleClass,
+    /// Set by [`Self::grow_expert_bank`] when `IdleClass` (`CacheKind::GraphSlots`)
+    /// should yield to a pending bank growth but a pipelined flight prevented
+    /// `self.quiet()`; cleared once `IdleClass` releases or becomes empty.
+    wants_idle_class_gap: bool,
 
     /// Identity of the next target flight.
     next_flight: u64,
@@ -1982,7 +2059,11 @@ impl ExecutorDomain<NativeFamily> {
         let family = constants.allocate(&device, |charges| {
             NativeFamily::new(charges, programs, resident, definition.decoder.clone(), resources.ledgers(), &mut recorded)
         })?;
-        recorded.record(constants);
+        let runtime_scratch = family
+            .target_runtime_scratch_bytes()
+            .map_err(DomainError::Input)?;
+        let device_store = resources.ledgers().device().store();
+        recorded.record_with_reserve(constants, &device_store, runtime_scratch);
         Self::with_family(
             execution,
             definition,
@@ -2865,13 +2946,116 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.family.begin_host_backing(self.resources.ledgers())
     }
 
+    /// Evict an optional component (`Drafter` or `Vision`) from device VRAM to
+    /// make room for another mutually-exclusive phase (`Vision`, `Head`, or
+    /// `IdleClass`). Depending on `policy` and whether host RAM is a separate
+    /// store, reversibly parks `Whole` weights to host RAM or unloads them
+    /// atomically. Returns `Ok(true)` if device VRAM was freed, `Ok(false)` if
+    /// the component was neither `Bound` nor `Idle`.
+    pub(super) fn evict_optional_component(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+        component: OptionalComponent,
+        policy: ParkPolicy,
+    ) -> Result<bool, DomainError> {
+        let is_active = match component {
+            OptionalComponent::Drafter => self.head_component.is_bound_or_idle(),
+            OptionalComponent::Vision => self.vision_component.is_bound_or_idle(),
+        };
+        if !is_active {
+            return Ok(false);
+        }
+        let separate_host = {
+            let ledgers = self.resources.ledgers();
+            ledgers.host().store() != ledgers.device().store()
+        };
+        if separate_host {
+            let own_bytes = match component {
+                OptionalComponent::Drafter => self.head_component.own_bytes()?,
+                OptionalComponent::Vision => self.vision_component.own_bytes()?,
+            };
+            if let Some(unit) = std::num::NonZeroU64::new(own_bytes) {
+                let can_try_park = match policy {
+                    ParkPolicy::PreferPark => {
+                        if component == OptionalComponent::Drafter
+                            && self.vision_component.is_parked()
+                            && self.resources.ledgers().host().estimate().free() < own_bytes
+                        {
+                            // Reclaim host RAM from parked vision before parking the
+                            // hotter drafter head so host budget stays bounded by one
+                            // parked component.
+                            self.vision_component.unload();
+                        }
+                        true
+                    }
+                    ParkPolicy::ParkIfFreeHost => {
+                        self.resources.ledgers().host().estimate().free() >= own_bytes
+                    }
+                };
+                if can_try_park {
+                    let (host_claim, units) = self.resources.ledgers().host().claim_units(
+                        claiming,
+                        crate::memory::ledger::CommittedKind::Component,
+                        unit,
+                        1,
+                    );
+                    if units == 1 {
+                        let began = std::time::Instant::now();
+                        self.family.unbind_optional(component);
+                        let parked = match component {
+                            OptionalComponent::Drafter => {
+                                self.head_component.park_to_host(Some(host_claim))
+                            }
+                            OptionalComponent::Vision => {
+                                self.vision_component.park_to_host(Some(host_claim))
+                            }
+                        };
+                        match parked {
+                            Ok(Some(bytes)) => {
+                                tracing::info!(
+                                    ?component,
+                                    bytes,
+                                    park_ms = began.elapsed().as_secs_f64() * 1000.0,
+                                    "parked optional component to host RAM for phase switch"
+                                );
+                                return Ok(true);
+                            }
+                            Ok(None) => {
+                                // Unparkable (e.g. streamed weights); fall through to unload.
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    ?component,
+                                    %error,
+                                    "failed to park optional component to host RAM; falling back to unload"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback (unified memory, tight host RAM, or unparkable weights):
+        // unbind and unload completely to free device VRAM immediately.
+        let idle = match component {
+            OptionalComponent::Drafter => self.head_component.take_idle_if(|_| true),
+            OptionalComponent::Vision => self.vision_component.take_idle_if(|_| true),
+        };
+        self.unload_component(component, idle);
+        tracing::info!(?component, "unloaded optional component to free VRAM for phase switch");
+        Ok(true)
+    }
+
     /// Import and bind the optional component `lane` needs when it is
     /// unbound, each allocation under its claim (`Self::claim_growth`), in
     /// one change that keeps nothing: the import's resident weights held by
     /// its loader for the import's life, its upload peak only while it
-    /// runs, and its graph constants for its binding's life. If binding fails
-    /// after a fresh import, the loader is unloaded so weight bytes are never
-    /// leaked on the ledger.
+    /// runs, and its graph constants for its binding's life. If device VRAM
+    /// refuses while the opposing optional component (`Drafter` XOR `Vision`)
+    /// is resident and idle for this lane, evicts (parks or unloads) the
+    /// opposing component and retries once. If binding fails after a fresh
+    /// import, the loader is unloaded so weight bytes are never leaked on the
+    /// ledger.
     fn bind_component(&mut self, lane: ReservationLane) -> Result<(), DomainError> {
         let needs_bind = match lane {
             ReservationLane::Head => !self.family.head_is_bound(),
@@ -2882,11 +3066,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(());
         }
         // When importing or restoring an optional component (`Head` or `Vision`),
-        // synchronously release `IdleClass` (and any still-open prompt group)
-        // BEFORE entering the change so physical VRAM never simultaneously holds
-        // `IdleClass` alongside transient component import staging
-        // (`head_upload_peak_bytes` / `vision_upload_peak_bytes`) or a restored
-        // `ResidentHead`.
+        // synchronously release `IdleClass` (and any still-open prompt group,
+        // plus idle `VisionGraphPool` activations/outputs) BEFORE entering the
+        // change so physical VRAM never simultaneously holds `IdleClass`
+        // alongside transient component import staging (`head_upload_peak_bytes`
+        // / `vision_upload_peak_bytes`) or a restored optional component.
         if self.group_class.is_some() {
             self.close_group()?;
         }
@@ -2894,128 +3078,177 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let claiming = &keeping.claims();
-            // Its import and binding allocate under the claims below, tables included.
-            let device = self.domain.device().clone();
-            match lane {
-                ReservationLane::Head if !self.family.head_is_bound() => {
-                    if let Some(parked) = self.head_component.take_parked() {
-                        let restore_began = std::time::Instant::now();
-                        let bytes = parked.total_bytes();
-                        let available_room = Some(
-                            self.memory
-                                .borrow()
-                                .settled_read_after(self.resources.ledgers(), false)
-                                .room_after(self.resources.ledgers())
-                                .device
-                                .room()
-                                .saturating_sub(bytes),
-                        );
-                        let constants = crate::planning::device_claim_bytes_for_allocations(
-                            device.backend(),
-                            self.head_component
-                                .loader()
-                                .ok_or_else(|| DomainError::Input("head component is disabled".into()))?
-                                .binding_constant_allocations()
-                                .map_err(DomainError::Input)?,
-                            available_room,
-                        )
-                        .map_err(DomainError::Input)?;
-                        let weights = match self.claim_growth(
+            match self.try_bind_component(claiming, lane) {
+                Ok(()) => Ok(()),
+                Err(DomainError::Capacity(capacity))
+                    if capacity.resource == ResourceKind::DeviceMemory =>
+                {
+                    let opposing = match lane {
+                        ReservationLane::Vision => {
+                            Some((OptionalComponent::Drafter, ParkPolicy::PreferPark))
+                        }
+                        ReservationLane::Head if self.vision_idle() => {
+                            Some((OptionalComponent::Vision, ParkPolicy::ParkIfFreeHost))
+                        }
+                        _ => None,
+                    };
+                    if let Some((component, policy)) = opposing {
+                        if self.evict_optional_component(claiming, component, policy)? {
+                            return self.try_bind_component(claiming, lane);
+                        }
+                    }
+                    Err(DomainError::Capacity(capacity))
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    fn try_bind_component(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+        lane: ReservationLane,
+    ) -> Result<(), DomainError> {
+        let device = self.domain.device().clone();
+        match lane {
+            ReservationLane::Head if !self.family.head_is_bound() => {
+                if let Some(parked) = self.head_component.take_parked() {
+                    let restore_began = std::time::Instant::now();
+                    let bytes = parked.total_bytes();
+                    let available_room = Some(
+                        self.memory
+                            .borrow()
+                            .settled_read_after(self.resources.ledgers(), false)
+                            .room_after(self.resources.ledgers())
+                            .device
+                            .room()
+                            .saturating_sub(bytes),
+                    );
+                    let constants = crate::planning::device_claim_bytes_for_allocations(
+                        device.backend(),
+                        self.head_component
+                            .loader()
+                            .ok_or_else(|| DomainError::Input("head component is disabled".into()))?
+                            .binding_constant_allocations()
+                            .map_err(DomainError::Input)?,
+                        available_room,
+                    )
+                    .map_err(DomainError::Input)?;
+                    // Claim both weights and binding constants before consuming
+                    // `parked` so a capacity refusal leaves `parked` intact for
+                    // retry after opposing-component eviction or bank relief.
+                    let (weights, mut binding) = match (|| -> Result<_, DomainError> {
+                        let weights = self.claim_growth(
                             claiming,
                             crate::memory::ledger::CommittedKind::Component,
                             crate::memory::ClaimDemand { device: bytes, ..Default::default() },
-                        ) {
-                            Ok(weights) => weights,
-                            Err(error) => {
-                                self.head_component.put_parked(parked);
-                                return Err(error);
-                            }
-                        };
-                        let loader = self
-                            .head_component
-                            .loader()
-                            .expect("parked head component holds a loader");
-                        let resident = match loader.restore_from_parked(weights, parked) {
-                            Ok(resident) => resident,
-                            Err((error, parked)) => {
-                                self.head_component.put_parked(parked);
-                                return Err(self.import_error(&error));
-                            }
-                        };
-                        let bound = (|| -> Result<(), DomainError> {
-                            let mut binding = self.claim_growth(
-                                claiming,
-                                crate::memory::ledger::CommittedKind::Component,
-                                crate::memory::ClaimDemand { device: constants, ..Default::default() },
-                            )?;
-                            binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
-                            let mut binding_claims = binding.into_claims();
-                            binding_claims
-                                .iter_mut()
-                                .for_each(crate::memory::ledger::Claim::fit_allocated);
-                            self.head_component.mark_bound(binding_claims);
-                            self.hold_bound_head(claiming)
-                        })();
-                        if bound.is_err() {
-                            self.head_component.unload();
-                        } else {
-                            tracing::info!(
-                                bytes,
-                                restore_ms = restore_began.elapsed().as_secs_f64() * 1000.0,
-                                "restored parked drafter head from host RAM"
-                            );
+                        )?;
+                        let binding = self.claim_growth(
+                            claiming,
+                            crate::memory::ledger::CommittedKind::Component,
+                            crate::memory::ClaimDemand { device: constants, ..Default::default() },
+                        )?;
+                        Ok((weights, binding))
+                    })() {
+                        Ok(claims) => claims,
+                        Err(error) => {
+                            self.head_component.put_parked(parked);
+                            return Err(error);
                         }
-                        return bound;
-                    }
+                    };
                     let loader = self
                         .head_component
                         .loader()
-                        .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
-                    let available_room = Some(
-                        self.memory
-                            .borrow()
-                            .settled_read_after(self.resources.ledgers(), false)
-                            .room_after(self.resources.ledgers())
-                            .device
-                            .room()
-                            .saturating_sub(self.execution.resources().bytes().head_weights),
-                    );
-                    let constants = crate::planning::device_claim_bytes_for_allocations(
-                        device.backend(),
-                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
-                        available_room,
-                    )
-                    .map_err(DomainError::Input)?;
-                    let (resident, fresh) = self.import_component(
-                        claiming,
-                        loader,
-                        self.execution.resources().bytes().head_weights,
-                        self.execution.load().head_upload_peak_bytes(),
-                    )?;
+                        .expect("parked head component holds a loader");
+                    let resident = match loader.restore_from_parked(weights, parked) {
+                        Ok(resident) => resident,
+                        Err((error, parked)) => {
+                            self.head_component.put_parked(parked);
+                            return Err(self.import_error(&error));
+                        }
+                    };
                     let bound = (|| -> Result<(), DomainError> {
-                        let mut binding = self.claim_growth(
-                            claiming,
-                            crate::memory::ledger::CommittedKind::Component,
-                            crate::memory::ClaimDemand { device: constants, ..Default::default() },
-                        )?;
                         binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
                         let mut binding_claims = binding.into_claims();
-                        binding_claims
-                            .iter_mut()
-                            .for_each(crate::memory::ledger::Claim::fit_allocated);
+                        let head_scratch = self.family.head_runtime_scratch_bytes();
+                        let device_store = self.resources.ledgers().device().store();
+                        for claim in &mut binding_claims {
+                            let reserve = if claim.store() == device_store {
+                                head_scratch
+                            } else {
+                                0
+                            };
+                            claim.fit_allocated_with_reserve(reserve);
+                        }
                         self.head_component.mark_bound(binding_claims);
                         self.hold_bound_head(claiming)
                     })();
-                    if bound.is_err() && fresh {
+                    if bound.is_err() {
                         self.head_component.unload();
+                    } else {
+                        tracing::info!(
+                            bytes,
+                            restore_ms = restore_began.elapsed().as_secs_f64() * 1000.0,
+                            "restored parked drafter head from host RAM"
+                        );
                     }
-                    bound
+                    return bound;
                 }
-                ReservationLane::Vision if !self.family.vision_is_bound() => {
-                    let loader = self
-                        .vision_component
-                        .loader()
-                        .ok_or_else(|| DomainError::Input("vision component is disabled".into()))?;
+                let loader = self
+                    .head_component
+                    .loader()
+                    .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
+                let available_room = Some(
+                    self.memory
+                        .borrow()
+                        .settled_read_after(self.resources.ledgers(), false)
+                        .room_after(self.resources.ledgers())
+                        .device
+                        .room()
+                        .saturating_sub(self.execution.resources().bytes().head_weights),
+                );
+                let constants = crate::planning::device_claim_bytes_for_allocations(
+                    device.backend(),
+                    loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                    available_room,
+                )
+                .map_err(DomainError::Input)?;
+                let (resident, fresh) = self.import_component(
+                    claiming,
+                    loader,
+                    self.execution.resources().bytes().head_weights,
+                    self.execution.load().head_upload_peak_bytes(),
+                )?;
+                let bound = (|| -> Result<(), DomainError> {
+                    let mut binding = self.claim_growth(
+                        claiming,
+                        crate::memory::ledger::CommittedKind::Component,
+                        crate::memory::ClaimDemand { device: constants, ..Default::default() },
+                    )?;
+                    binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
+                    let mut binding_claims = binding.into_claims();
+                    let head_scratch = self.family.head_runtime_scratch_bytes();
+                    let device_store = self.resources.ledgers().device().store();
+                    for claim in &mut binding_claims {
+                        let reserve = if claim.store() == device_store {
+                            head_scratch
+                        } else {
+                            0
+                        };
+                        claim.fit_allocated_with_reserve(reserve);
+                    }
+                    self.head_component.mark_bound(binding_claims);
+                    self.hold_bound_head(claiming)
+                })();
+                if bound.is_err() && fresh {
+                    self.head_component.unload();
+                }
+                bound
+            }
+            ReservationLane::Vision if !self.family.vision_is_bound() => {
+                if let Some(parked) = self.vision_component.take_parked() {
+                    let restore_began = std::time::Instant::now();
+                    let bytes = parked.total_bytes();
                     let available_room = Some(
                         self.memory
                             .borrow()
@@ -3023,26 +3256,49 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             .room_after(self.resources.ledgers())
                             .device
                             .room()
-                            .saturating_sub(self.execution.resources().bytes().vision_weights),
+                            .saturating_sub(bytes),
                     );
                     let constants = crate::planning::device_claim_bytes_for_allocations(
                         device.backend(),
-                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                        self.vision_component
+                            .loader()
+                            .ok_or_else(|| DomainError::Input("vision component is disabled".into()))?
+                            .binding_constant_allocations()
+                            .map_err(DomainError::Input)?,
                         available_room,
                     )
                     .map_err(DomainError::Input)?;
-                    let (resident, fresh) = self.import_component(
-                        claiming,
-                        loader,
-                        self.execution.resources().bytes().vision_weights,
-                        self.execution.load().vision_upload_peak_bytes(),
-                    )?;
-                    let bound = (|| -> Result<(), DomainError> {
-                        let mut binding = self.claim_growth(
+                    let (weights, mut binding) = match (|| -> Result<_, DomainError> {
+                        let weights = self.claim_growth(
+                            claiming,
+                            crate::memory::ledger::CommittedKind::Component,
+                            crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+                        )?;
+                        let binding = self.claim_growth(
                             claiming,
                             crate::memory::ledger::CommittedKind::Component,
                             crate::memory::ClaimDemand { device: constants, ..Default::default() },
                         )?;
+                        Ok((weights, binding))
+                    })() {
+                        Ok(claims) => claims,
+                        Err(error) => {
+                            self.vision_component.put_parked(parked);
+                            return Err(error);
+                        }
+                    };
+                    let loader = self
+                        .vision_component
+                        .loader()
+                        .expect("parked vision component holds a loader");
+                    let resident = match loader.restore_from_parked(weights, parked) {
+                        Ok(resident) => resident,
+                        Err((error, parked)) => {
+                            self.vision_component.put_parked(parked);
+                            return Err(self.import_error(&error));
+                        }
+                    };
+                    let bound = (|| -> Result<(), DomainError> {
                         binding.allocate(&device, |charges| self.family.bind_vision(charges, resident, &self.definition))?;
                         let mut binding_claims = binding.into_claims();
                         binding_claims
@@ -3051,14 +3307,63 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         self.vision_component.mark_bound(binding_claims);
                         Ok(())
                     })();
-                    if bound.is_err() && fresh {
+                    if bound.is_err() {
                         self.vision_component.unload();
+                    } else {
+                        tracing::info!(
+                            bytes,
+                            restore_ms = restore_began.elapsed().as_secs_f64() * 1000.0,
+                            "restored parked vision component from host RAM"
+                        );
                     }
-                    bound
+                    return bound;
                 }
-                _ => Ok(()),
+                let loader = self
+                    .vision_component
+                    .loader()
+                    .ok_or_else(|| DomainError::Input("vision component is disabled".into()))?;
+                let available_room = Some(
+                    self.memory
+                        .borrow()
+                        .settled_read_after(self.resources.ledgers(), false)
+                        .room_after(self.resources.ledgers())
+                        .device
+                        .room()
+                        .saturating_sub(self.execution.resources().bytes().vision_weights),
+                );
+                let constants = crate::planning::device_claim_bytes_for_allocations(
+                    device.backend(),
+                    loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                    available_room,
+                )
+                .map_err(DomainError::Input)?;
+                let (resident, fresh) = self.import_component(
+                    claiming,
+                    loader,
+                    self.execution.resources().bytes().vision_weights,
+                    self.execution.load().vision_upload_peak_bytes(),
+                )?;
+                let bound = (|| -> Result<(), DomainError> {
+                    let mut binding = self.claim_growth(
+                        claiming,
+                        crate::memory::ledger::CommittedKind::Component,
+                        crate::memory::ClaimDemand { device: constants, ..Default::default() },
+                    )?;
+                    binding.allocate(&device, |charges| self.family.bind_vision(charges, resident, &self.definition))?;
+                    let mut binding_claims = binding.into_claims();
+                    binding_claims
+                        .iter_mut()
+                        .for_each(crate::memory::ledger::Claim::fit_allocated);
+                    self.vision_component.mark_bound(binding_claims);
+                    Ok(())
+                })();
+                if bound.is_err() && fresh {
+                    self.vision_component.unload();
+                }
+                bound
             }
-        })
+            _ => Ok(()),
+        }
     }
 
     /// `loader`'s component, imported where it is not yet: its `resident`
@@ -3110,19 +3415,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 AllocationError::Tensor(error)
                 | AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
             )) => match error {
-                seismic::TensorError::Execution(execution)
-                    if execution.capacity_refusal().is_some()
-                        || matches!(execution, seismic::ExecutionError::AllocationFailed(_)) =>
-                {
-                    let (required, available) = execution.capacity_refusal().unwrap_or((1, 0));
-                    DomainError::Capacity(CapacityError::new(
-                        ResourceKind::DeviceMemory,
-                        required,
-                        available,
-                    ))
+                seismic::TensorError::Execution(execution) => {
+                    if let Some(capacity) = DomainError::execution_capacity_refusal(
+                        execution,
+                        ledgers.has_separate_host(),
+                        0,
+                        0,
+                    ) {
+                        DomainError::Capacity(capacity)
+                    } else {
+                        DomainError::Device(DeviceError::Execution(format!("component import: {error}")))
+                    }
                 }
                 other => DomainError::Device(DeviceError::Execution(format!("component import: {other}"))),
             },
+            ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
+                DomainError::Capacity(capacity.clone())
+            }
             ResidencyError::Import(WeightImportError::Submit(SubmitError::Device(error)))
             | ResidencyError::Import(WeightImportError::Completion(error)) => {
                 DomainError::Device(error.clone())
@@ -3424,10 +3733,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // them) as their allocations charged them, with groups of one
         // place; a group's class beyond it is claimed as the group opens
         // (`Self::open_group`).
-        let runtime_scratch = family
-            .target_runtime_scratch_bytes()
-            .map_err(DomainError::Input)?;
-        let arena = recorded.claim_arena(resources.ledgers().device(), runtime_scratch);
+        let arena = recorded.claim_arena(resources.ledgers().device());
         let id = resources.domain().clone();
         let domain = Box::new(Self {
             execution,
@@ -3456,6 +3762,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             measurement_claim: None,
             group_class: None,
             idle_class: state::IdleClass::default(),
+            wants_idle_class_gap: false,
             answered: RefCell::default(),
             next_flight: 0,
             host_turn: None,

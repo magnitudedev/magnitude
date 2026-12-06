@@ -122,7 +122,8 @@ class Qwen35Reference(Reference):
         if self.v_heads % self.k_heads:
             raise ValueError(f"{self.v_heads} value heads do not group over {self.k_heads} key heads")
         self.per_k = self.v_heads // self.k_heads
-        self.routed = self.ARCHITECTURES[self.architecture]
+        routed = self.ARCHITECTURES[self.architecture]
+        self.routed = package.key("expert_count", 0) > 0 if routed is None else routed
         if self.routed:
             self.experts = package.key("expert_count")
             self.experts_used = package.key("expert_used_count")
@@ -144,16 +145,33 @@ class Qwen35Reference(Reference):
 
     def qkv_weight(self, layer: int, name: str) -> torch.Tensor:
         """`attn_qkv` rows (or the conv kernel channels): q and k as stored, v restored to grouped."""
-        stored = self.weights(f"blk.{layer}.{name}")
         qk = 2 * self.k_heads * self.k_width
+        channels = qk + self.v_heads * self.v_width
+        merged = f"blk.{layer}.attn_qkv_gate.weight"
+        if name == "attn_qkv.weight" and self.weights.has(merged):
+            stored = self.weights(merged)[:channels]
+        else:
+            stored = self.weights(f"blk.{layer}.{name}")
         return torch.cat((stored[:qk], self.v_rows(stored[qk:], self.v_width)))
 
     def z_weight(self, layer: int) -> torch.Tensor:
-        return self.v_rows(self.weights(f"blk.{layer}.attn_gate.weight"), self.v_width)
+        merged = f"blk.{layer}.attn_qkv_gate.weight"
+        if self.weights.has(merged):
+            channels = 2 * self.k_heads * self.k_width + self.v_heads * self.v_width
+            stored = self.weights(merged)[channels:]
+        else:
+            stored = self.weights(f"blk.{layer}.attn_gate.weight")
+        return self.v_rows(stored, self.v_width)
 
     def head_rows(self, layer: int, name: str) -> torch.Tensor:
         """Per-v-head rows (`ssm_beta`, `ssm_alpha`) or vectors (`ssm_a`, `ssm_dt.bias`), grouped."""
-        stored = self.weights(f"blk.{layer}.{name}")
+        merged = f"blk.{layer}.ssm_beta_alpha.weight"
+        if name == "ssm_beta.weight" and self.weights.has(merged):
+            stored = self.weights(merged)[:self.v_heads]
+        elif name == "ssm_alpha.weight" and self.weights.has(merged):
+            stored = self.weights(merged)[self.v_heads:]
+        else:
+            stored = self.weights(f"blk.{layer}.{name}")
         return self.v_rows(stored.reshape(self.v_heads, -1), 1).reshape(stored.shape)
 
     def out_weight(self, layer: int) -> torch.Tensor:

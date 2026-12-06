@@ -246,6 +246,11 @@ impl Claim {
         self.kind
     }
 
+    /// The store this claim belongs to.
+    pub fn store(&self) -> seismic::StoreIdentity {
+        self.ledger().store()
+    }
+
     pub fn bytes(&self) -> u64 {
         self.ledger().state().entry(self.id()).bytes
     }

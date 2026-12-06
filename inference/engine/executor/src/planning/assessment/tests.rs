@@ -1857,6 +1857,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         staging_bytes,
         host_table_bytes: 0,
         weight_demand: ClaimDemand::default(),
+        components: None,
         deferred_bank_bytes: 0,
         binding_constant_allocations: Vec::new(),
         idle_class_demand: ClaimDemand::default(),
@@ -1878,6 +1879,7 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
         conversations: 1,
         host_table_bytes: 30,
         weight_demand: ClaimDemand::default(),
+        components: ComponentDemands::default(),
         deferred_bank_bytes: 0,
     };
     assert_eq!(terms.exact_resident_bytes(50).unwrap(), 100 + 20 + 5 + 50);
@@ -1902,31 +1904,34 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
         host_process: NO_HOST_PROCESS,
         device_process: NO_DEVICE_PROCESS,
     };
-    // The workload's state outgrows the load's startup state and target upload:
-    // the upload peak is not charged on top of it, and qualification (80 + 4)
-    // is disjoint from Phase B (125 + 40 + 90).
+    // Disjoint phases:
+    // - Phase A (qual)        = 80 + 4 = 84
+    // - Phase B1a (target)    = 100 + 40 + 10 + 60 = 210 (no head, no vision)
+    // - Phase B1b (head)      = 100 + 20 + 40 + 10 + 0 = 170 (no vision)
+    // - Phase B2-Decode       = 100 + 20 + 40 + 90 = 250 (no vision)
+    // - Phase B2-Vision       = 100 + 5 + 40 + 90 + 0 = 235 (no head)
     let charge = terms.charge(bounds, 90, 10, crate::PassLaunches::FLOOR).unwrap();
-    assert_eq!(charge.exact_resident_bytes, 100 + 20 + 5 + 90);
-    assert_eq!(charge.allocation_bytes, 125 + 40 + 90);
-    assert_eq!(charge.serving_bytes, 125 + 40 + 90);
+    assert_eq!(charge.exact_resident_bytes, 100 + 20 + 90);
+    assert_eq!(charge.allocation_bytes, 120 + 40 + 90);
+    assert_eq!(charge.serving_bytes, 120 + 40 + 90);
     assert_eq!(charge.staging_bytes, 60);
-    // The load's startup state and target upload exceed the workload's state:
-    // serving holds the workload's state, not the target upload peak.
-    let loading = terms.charge(bounds, 50, 10, crate::PassLaunches::FLOOR).unwrap();
-    assert_eq!(loading.allocation_bytes, 125 + 40 + (10 + 60));
-    assert_eq!(loading.serving_bytes, 125 + 40 + 50);
+    // When target upload dominates (state_slab = 40):
+    // - Phase B1a (target) = 100 + 40 + 10 + 60 = 210
+    // - Phase B2-Decode    = 100 + 20 + 40 + 40 = 200
+    let loading = terms.charge(bounds, 40, 10, crate::PassLaunches::FLOOR).unwrap();
+    assert_eq!(loading.allocation_bytes, 100 + 40 + (10 + 60));
+    assert_eq!(loading.serving_bytes, 120 + 40 + 40);
     assert!(terms.charge(bounds, u64::MAX, 10, crate::PassLaunches::FLOOR).is_err());
     assert!(terms.charge(bounds, 50, u64::MAX, crate::PassLaunches::FLOOR).is_err());
-    // An optional component a request loads at the fit depth claims its
-    // import uploads beside the workload's state: serving's peak, and a
-    // dedicated device stages the larger of the two.
+    // Lazy vision upload (`component_upload_bytes = 80`) runs in Phase B2-Vision
+    // with `head` parked/unloaded: 100 + 5 + 40 + 90 + 80 = 315 (no head = 20).
     let component = AssessmentMemoryBounds {
         component_upload_bytes: 80,
         ..bounds
     };
     let loaded = terms.charge(component, 90, 10, crate::PassLaunches::FLOOR).unwrap();
-    assert_eq!(loaded.allocation_bytes, 125 + 40 + 90 + 80);
-    assert_eq!(loaded.serving_bytes, 125 + 40 + 90);
+    assert_eq!(loaded.allocation_bytes, 105 + 40 + 90 + 80);
+    assert_eq!(loaded.serving_bytes, 120 + 40 + 90);
     assert_eq!(loaded.staging_bytes, 80);
     // When Phase A (qualification) exceeds Phase B, qualification alone sets
     // allocation_bytes (still never stacked on weights + prepared).
@@ -1939,7 +1944,7 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
         qual_bound.allocation_bytes,
         AttestedPrograms::DEVICE_BYTES + 500
     );
-    assert_eq!(qual_bound.phase_b_allocation_bytes, 125 + 40 + 90);
+    assert_eq!(qual_bound.phase_b_allocation_bytes, 120 + 40 + 90);
     assert!(
         AssessmentMemoryTerms {
             history_per_token: u64::MAX,
@@ -2490,7 +2495,7 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         BackendName::Vulkan,
         BackendName::Cuda,
     ] {
-        let costs = DeviceProcessCosts::of(backend);
+        let costs = DeviceProcessCosts::of(backend, None);
         let device = DeviceProcessBytes::derive(backend, 40, [], None).unwrap();
         assert_eq!(
             device,
@@ -2509,14 +2514,94 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         let device = DeviceProcessBytes::derive(unified, 40, [], None).unwrap();
         assert_eq!(device.bytes().unwrap(), 0);
     }
-    // A CUDA context is outside the usable capacity, and its blocks'
-    // free space beyond the weights' stranded tails is taken from room
-    // no charge needs.
+    // A CUDA context is outside the usable capacity, and both CUDA and Vulkan
+    // bound shared blocks to unused room via `charge_block_for` + replay so
+    // empty allocations carry zero flat slack.
     let cuda = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
     assert_eq!(cuda.bytes().unwrap(), 0);
-    let vulkan = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
-    assert!(vulkan.context > 0 && vulkan.programs > 0 && vulkan.slack > 0);
+    let vulkan_default = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
+    assert!(vulkan_default.context > 0 && vulkan_default.programs > 0 && vulkan_default.slack == 0);
+    let vulkan_radv = DeviceProcessBytes::derive_for_driver(
+        BackendName::Vulkan,
+        Some("vulkan driver 3 version 25.0.7"),
+        40,
+        [],
+        None,
+    )
+    .unwrap();
+    assert!(vulkan_radv.programs < vulkan_default.programs && vulkan_radv.slack == 0);
+    let vulkan_nvidia = DeviceProcessBytes::derive_for_driver(
+        BackendName::Vulkan,
+        Some("vulkan driver 4 version 580.178"),
+        40,
+        [],
+        None,
+    )
+    .unwrap();
+    assert!(
+        vulkan_nvidia.context < vulkan_radv.context
+            && vulkan_nvidia.programs < vulkan_radv.programs
+            && vulkan_nvidia.slack == 0
+    );
     assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, [], None).is_err());
+}
+
+/// On a non-ReBAR discrete Vulkan GPU whose `Contract::Upload` lands in host RAM
+/// (a small PCIe BAR window `<= WINDOW_BYTES`), `recorded_graph_upload_bytes`
+/// (argument chunks allocated from `pools.upload()`) is placed in host RAM
+/// rather than device VRAM, matching `ResourcePlan::recorded_graph_demand`.
+/// On a ReBAR discrete Vulkan GPU (`rtx3090`), it remains in device VRAM.
+#[test]
+fn recorded_graph_upload_bytes_follow_contract_upload_on_split_vulkan() {
+    let rtx3090 = recorded::rtx3090();
+    let rtx_vulkan = executor(&rtx3090, BackendName::Vulkan);
+
+    // Non-ReBAR discrete Vulkan (246 MiB BAR -> `Contract::Upload` lands in host RAM).
+    let mut non_rebar_reports = seismic::fixtures::rtx3090_host();
+    non_rebar_reports.vulkan.push(seismic::fixtures::vulkan(
+        seismic::fixtures::rtx3090_uuid(),
+        "NVIDIA GeForce GTX 1060 6GB",
+        "vulkan driver 4 version 580.178",
+        false,
+        &[(6 << 30, true), (18 << 30, false), (246 << 20, true)],
+        &[&["DL"], &["HV|HC", "HV|HC|C"], &["DL|HV|HC"]],
+        4 << 30,
+        None,
+    ));
+    let non_rebar = seismic::fixtures::topology(&non_rebar_reports);
+    let non_rebar_vulkan = executor(&non_rebar, BackendName::Vulkan);
+
+    let device_weights = 16 << 20;
+    let host_tables = 2 << 20;
+    let recorded_upload = 519 << 20;
+    let mut charge = fixture_charge(
+        device_weights + AttestedPrograms::DEVICE_BYTES + recorded_upload,
+        0,
+    );
+    charge.weight_demand = ClaimDemand {
+        device: device_weights,
+        ..Default::default()
+    };
+    charge.bounds.recorded_graph_bytes = recorded_upload;
+    charge.bounds.recorded_graph_upload_bytes = recorded_upload;
+    charge.host_table_bytes = host_tables;
+
+    // ReBAR Vulkan: `Contract::Upload` lands in VRAM.
+    assert_eq!(
+        charge.store_demands(&rtx3090, rtx_vulkan).unwrap(),
+        crate::StoreDemands::Split {
+            device: device_weights + AttestedPrograms::DEVICE_BYTES + recorded_upload,
+            host: host_tables,
+        }
+    );
+    // Non-ReBAR Vulkan: `Contract::Upload` lands in host RAM.
+    assert_eq!(
+        charge.store_demands(&non_rebar, non_rebar_vulkan).unwrap(),
+        crate::StoreDemands::Split {
+            device: device_weights + AttestedPrograms::DEVICE_BYTES,
+            host: host_tables + recorded_upload,
+        }
+    );
 }
 
 /// Regression test for tight-store CUDA block-allocator packing on binding
@@ -2606,11 +2691,11 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
     //   `spans > 1` crossing an upload alignment boundary.
     // - Propagates overflow cleanly as `Err` (never `Ok(0)` or `u64::MAX`).
     let bar_allocs_1 = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
-        16, 4096, 8, 4, 1, 40,
+        16, 1, 40,
     )
     .unwrap();
     let bar_allocs_frag = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
-        16, 4096, 8, 4, 16, 40,
+        16, 16, 40,
     )
     .unwrap();
     let ctrl_1 = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
@@ -2629,12 +2714,12 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
         bar_allocs_frag.contains(&ctrl_frag),
         "BlockAttnRes runtime scratch extents must include exact BarStepScratch::allocate control upload region ({ctrl_frag} B)"
     );
-    assert!(bar_allocs_frag.len() > 2, "BlockAttnRes runtime scratch must emit individual buffer extents");
+    assert!(bar_allocs_frag.len() >= 2, "BlockAttnRes runtime scratch must emit individual buffer extents");
     let bar_sum: u64 = bar_allocs_frag.iter().sum();
     assert_eq!(
         bar_sum,
         crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-            16, 4096, 8, 4, 16, 40,
+            16, 16, 40,
         )
         .unwrap()
     );
@@ -2642,11 +2727,22 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
         bar_sum > bar_allocs_1.iter().sum::<u64>(),
         "fragmented spans=16 runtime scratch total must strictly exceed spans=1"
     );
-    // Overflowing geometry through `block_attn_res_runtime_scratch_bytes` (the exact
-    // sum path `BoundTargetGraphs::constant_bytes` uses) must return `Err`, never `Ok(0)` or `u64::MAX`.
+    // Overflowing geometry through `bar_workspace_arena_bytes` / `block_attn_res_runtime_scratch_bytes`
+    // must return `Err`, never `Ok(0)` or `u64::MAX`.
+    let overflow_decoder = target_reading_head_fixture().0.decoder;
+    assert!(
+        crate::programs::native_target_graph::block_attn_res_graph::bar_workspace_arena_bytes(
+            BackendName::Cuda,
+            &overflow_decoder,
+            u64::MAX / 4,
+            &|_| None,
+        )
+        .is_err(),
+        "overflowing BlockAttnRes workspace arena geometry must propagate Err"
+    );
     assert!(
         crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-            u64::MAX / 4, 4096, 8, 4, 16, 40,
+            u64::MAX / 4, 16, 40,
         )
         .is_err(),
         "overflowing BlockAttnRes scratch geometry must propagate Err"
@@ -4010,4 +4106,237 @@ fn resident_store_demands_maxes_serving_plus_idle_against_qualification_and_plac
     assert_eq!(fit_serve.short, None, "serving-dominant split host fits at exact H + 130");
     assert_eq!(short_serve.short, std::num::NonZeroU64::new(1), "serving-dominant split host rejects 1 byte short");
     assert_eq!(short_serve.limiting, Some(DomainRole::Staging));
+}
+
+/// Phase-accurate auxiliary residency (`B2-Decode` XOR `B2-Vision`):
+/// - On a constrained 6 GB discrete GPU (`6.05 GB` usable VRAM), a multimodal
+///   drafted model where `target + head` and `target_floor + vision` each fit
+///   individually while `target + head + vision` would overflow 6.05 GB MUST
+///   report `Fits`, charge `head_park_host` in split host RAM, exclude lazy
+///   `vision` from `startup_store_demands`, and expose `bank_growth_slack` /
+///   `vision_only_slack` so elastic decode bank slots and `pass_room` recover
+///   full decode-phase VRAM.
+/// - On unified memory (where `head` cannot park to separate host RAM), the
+///   exact transition peak is `min(coexist, swap_reimport)`.
+#[test]
+fn disjoint_decode_and_vision_phases_fit_tight_6gb_vram_and_recover_bank_slots() {
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+
+    let target_floor: u64 = 3_600_000_000;
+    let deferred_bank: u64 = 200_000_000;
+    let target_total = target_floor + deferred_bank; // 3.80 GB
+    let head_bytes: u64 = 800_000_000; // 0.80 GB (DFlash2-class drafter)
+    let vision_bytes: u64 = 900_000_000; // 0.90 GB (mmproj-BF16-class projector)
+    let head_consts: u64 = 20_000_000;
+    let vision_consts: u64 = 25_000_000;
+    let prepared_target: u64 = 350_000_000;
+    let prepared_all = prepared_target + head_consts + vision_consts;
+    let state_slab: u64 = 500_000_000;
+    let startup_state: u64 = 20_000_000;
+    let target_upload: u64 = 250_000_000;
+    let head_upload: u64 = 300_000_000;
+    let vision_upload: u64 = 120_000_000;
+    let budget_6gb: u64 = 6_050_000_000;
+
+    // Coexistence would overflow the 6.05 GB VRAM budget.
+    let coexistent = target_total + head_bytes + vision_bytes + prepared_all + state_slab + vision_upload;
+    assert!(coexistent > budget_6gb, "sanity: coexistent {coexistent} > {budget_6gb}");
+
+    let components = ComponentDemands {
+        target: ClaimDemand { device: target_total, ..Default::default() },
+        head: ClaimDemand { device: head_bytes, ..Default::default() },
+        vision: ClaimDemand { device: vision_bytes, ..Default::default() },
+        head_binding_constants: head_consts,
+        vision_binding_constants: vision_consts,
+        head_parkable: true,
+    };
+    let bounds = AssessmentMemoryBounds {
+        graph_bytes: prepared_all - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
+        recorded_graph_bytes: 0,
+        recorded_graph_upload_bytes: 0,
+        qualification_peak_bytes: 1_000_000_000,
+        target_upload_peak_bytes: target_upload,
+        head_upload_peak_bytes: head_upload,
+        component_upload_bytes: vision_upload,
+        sealed_graph_host_bytes: SealedGraphHostBytes { at_most: 10_000_000, at_least: 10_000_000 },
+        bound_graph_host_bytes: 5_000_000,
+        drafter_graph_host_bytes: 2_000_000,
+        host_process: NO_HOST_PROCESS,
+        device_process: NO_DEVICE_PROCESS,
+    };
+    let charge = AssessmentMemoryCharge::compose_components(
+        components,
+        bounds,
+        state_slab,
+        startup_state,
+        0,
+        deferred_bank,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+
+    // Expected per-phase peaks on discrete GPU (head parks in host RAM during vision):
+    // B1a (target_loading) = 3.60 + 0.35 + 0.02 + 0.25 = 4.22 GB
+    // B1b (head_loading)   = 3.80 + 0.80 + 0.02 + 0.35 + 0.02 + 0.30 = 5.29 GB
+    // B2-Decode            = 3.80 + 0.80 + 0.02 + 0.35 + 0.50 = 5.47 GB
+    // B2-Vision (floor)    = 3.60 + 0.90 + 0.025 + 0.35 + 0.50 + 0.12 = 5.495 GB
+    let expected_head_loading = target_total + head_bytes + head_consts + prepared_target + startup_state + head_upload;
+    let expected_decode = target_total + head_bytes + head_consts + prepared_target + state_slab;
+    let expected_vision = target_floor + vision_bytes + vision_consts + prepared_target + state_slab + vision_upload;
+    assert_eq!(expected_decode, 5_470_000_000);
+    assert_eq!(expected_vision, 5_495_000_000);
+
+    let split = charge.store_demands(&cuda_topo, cuda_exec).unwrap();
+    let expected_host_common = charge.host_bytes().unwrap();
+    let expected_split_host = expected_host_common + (vision_upload + head_bytes);
+    assert_eq!(
+        split,
+        StoreDemands::Split {
+            device: expected_vision,
+            host: expected_split_host,
+        },
+        "discrete GPU maxes disjoint B2-Decode vs B2-Vision and budgets parked head in host RAM"
+    );
+
+    // Fits comfortably inside 6.05 GB VRAM + 32 GB host RAM.
+    let fit = crate::MemoryBudget::fixed(budget_6gb, Some(32_000_000_000))
+        .fit(&cuda_topo, cuda_exec, &charge)
+        .unwrap();
+    assert_eq!(fit.verdict, AssessmentFitVerdict::Fits);
+    let breakdown = charge.breakdown(&fit.domains).unwrap();
+    assert_eq!(
+        breakdown.weights_bytes,
+        (target_total + head_bytes).max(target_floor + vision_bytes),
+        "breakdown reports peak phase weight demand without underflow"
+    );
+    assert_eq!(breakdown.context_bytes, state_slab);
+
+    // Startup excludes lazy vision and state_slab.
+    let startup = charge.startup_store_demands(&cuda_topo, cuda_exec).unwrap();
+    assert_eq!(
+        startup,
+        StoreDemands::Split {
+            device: expected_head_loading,
+            host: expected_host_common + head_upload.max(target_upload),
+        }
+    );
+
+    // Elastic bank growth slack and vision-only pass slack recover the 25 MB
+    // by which lazy B2-Vision exceeds B2-Decode so decode bank slots grow to
+    // the full decode-phase ceiling.
+    assert_eq!(
+        charge.bank_growth_slack(&cuda_topo, cuda_exec).unwrap(),
+        expected_vision - expected_decode
+    );
+    assert_eq!(
+        charge.vision_only_slack(&cuda_topo, cuda_exec).unwrap(),
+        expected_vision - expected_decode
+    );
+
+    // Unified memory (Metal): head cannot park to a separate host store, so
+    // `decode_reimport = min(coexist, swap_reimport)`.
+    let expected_swap_reimport = target_floor + head_bytes + head_consts + prepared_target + state_slab + head_upload;
+    let expected_coexist = expected_vision + head_bytes + head_consts;
+    assert!(expected_swap_reimport < expected_coexist);
+    let unified = charge.store_demands(&metal_topo, metal_exec).unwrap();
+    assert_eq!(
+        unified,
+        StoreDemands::Unified {
+            device: expected_swap_reimport,
+            host: expected_host_common,
+        },
+        "unified memory uses swap_reimport when cheaper than coexisting head + vision"
+    );
+    assert_eq!(
+        charge.bank_growth_slack(&metal_topo, metal_exec).unwrap(),
+        expected_swap_reimport - expected_decode
+    );
+
+    // When `head_upload_peak` exceeds `vision + vision_consts + vision_upload`,
+    // keeping head resident (`coexist`) is strictly cheaper than unload+reimport,
+    // and `min(coexist, swap_reimport)` selects `coexist`.
+    let huge_head_upload = AssessmentMemoryCharge::compose_components(
+        components,
+        AssessmentMemoryBounds {
+            head_upload_peak_bytes: 1_500_000_000,
+            ..bounds
+        },
+        state_slab,
+        startup_state,
+        0,
+        deferred_bank,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+    let unified_coexist = huge_head_upload.store_demands(&metal_topo, metal_exec).unwrap();
+    // On unified, head_loading (B1b) is target_total + head + head_consts + prepared_target + startup_state + 1.5GB = 6.49 GB,
+    // while coexist is 6.315 GB and swap_reimport would be 6.77 GB (> both!).
+    let expected_b1b = target_total + head_bytes + head_consts + prepared_target + startup_state + 1_500_000_000;
+    assert_eq!(
+        unified_coexist.device_bytes(),
+        expected_b1b.max(expected_coexist),
+        "unified memory never overcharges swap_reimport above coexist"
+    );
+}
+
+/// `replayed_stranded_bytes` and `DeviceProcessBytes::derive` replay mutually
+/// exclusive Decode (`0,1,3,4`) and Vision (`0,2,3,5`) allocation streams
+/// separately and take `max`, rather than stacking head and vision allocations
+/// into the same block-packing stream.
+#[test]
+fn device_process_bytes_replays_decode_and_vision_streams_disjointly() {
+    let mib = 1u64 << 20;
+    // Distinct owners on CUDA's 2 MiB granules each pay 1 MiB of unavoidable
+    // shared-block granularity tail:
+    // - Decode stream (`0, 1, 3, 4`): 4 * 1 MiB = 4 MiB
+    // - Vision stream (`0, 2, 3, 5`): 4 * 1 MiB = 4 MiB
+    // - Combined (all 6 distinct owners if stacked): 6 * 1 MiB = 6 MiB
+    let combined = [
+        (0usize, mib),
+        (1, mib),
+        (2, mib),
+        (3, mib),
+        (4, mib),
+        (5, mib),
+    ];
+    let decode_only = [(0usize, mib), (1, mib), (3, mib), (4, mib)];
+    let six_coexisting = [(0usize, mib), (1, mib), (3, mib), (4, mib), (6, mib), (7, mib)];
+
+    let disjoint = replayed_stranded_bytes(BackendName::Cuda, combined, None).unwrap();
+    let single_phase = replayed_stranded_bytes(BackendName::Cuda, decode_only, None).unwrap();
+    let stacked_six = replayed_stranded_bytes(BackendName::Cuda, six_coexisting, None).unwrap();
+    assert_eq!(disjoint, 4 * mib);
+    assert_eq!(
+        disjoint, single_phase,
+        "disjoint head (owners 1,4) and vision (owners 2,5) must replay in separate streams"
+    );
+    assert_eq!(stacked_six, 6 * mib);
+    assert!(disjoint < stacked_six);
+
+    // Also verify `DeviceProcessBytes::derive` on CUDA where stranded tails
+    // exceed the spare-block allowance (`33 MiB + 1` strands `1 MiB - 1` each).
+    let granule_alloc = 33 * mib + 1;
+    let many_disjoint: Vec<(usize, u64)> = (0..1000)
+        .flat_map(|_| [(0usize, granule_alloc), (1, granule_alloc), (2, granule_alloc)])
+        .collect();
+    let many_decode: Vec<(usize, u64)> = (0..1000)
+        .flat_map(|_| [(0usize, granule_alloc), (1, granule_alloc)])
+        .collect();
+    let many_stacked: Vec<(usize, u64)> = (0..1000)
+        .flat_map(|_| [(0usize, granule_alloc), (0, granule_alloc), (0, granule_alloc)])
+        .collect();
+    let proc_disjoint = DeviceProcessBytes::derive(BackendName::Cuda, 0, many_disjoint, None).unwrap();
+    let proc_decode = DeviceProcessBytes::derive(BackendName::Cuda, 0, many_decode, None).unwrap();
+    let proc_stacked = DeviceProcessBytes::derive(BackendName::Cuda, 0, many_stacked, None).unwrap();
+    assert_eq!(proc_disjoint.slack, proc_decode.slack);
+    assert!(
+        proc_disjoint.slack < proc_stacked.slack,
+        "DeviceProcessBytes::derive slack ({}) must not stack head+vision tails ({})",
+        proc_disjoint.slack,
+        proc_stacked.slack
+    );
 }

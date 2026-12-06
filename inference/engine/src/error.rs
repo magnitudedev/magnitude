@@ -941,5 +941,22 @@ mod tests {
                 reason: "service worker: broken".into()
             }
         );
+
+        // A device-memory capacity refusal from submission (`AllocationCapacity`)
+        // must surface as `InsufficientMemory`, never `DeviceLost`.
+        let capacity = Scheduled::Capacity(magnitude_scheduler::publication::ServiceCapacityError {
+            resource: magnitude_scheduler::publication::CapacityResource::Execution(
+                magnitude_executor::ResourceKind::DeviceMemory,
+            ),
+            required: 40_370_176,
+            available: 34_000_000,
+        });
+        assert_eq!(
+            RequestError::from(capacity),
+            RequestError::InsufficientMemory(InsufficientMemory {
+                required: 40_370_176,
+                available: 34_000_000,
+            })
+        );
     }
 }

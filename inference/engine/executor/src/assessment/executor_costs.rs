@@ -2754,6 +2754,7 @@ impl ExpandCase {
 /// its down weight along one route.
 struct OutputCase {
     residual: Tensor,
+    inject: Tensor,
     product: Tensor,
     down: Tensor,
     out_rows: Tensor,
@@ -2783,6 +2784,7 @@ impl OutputCase {
             Tensor::zeros(charges, element, extents).map_err(|cause| error(&cause))
         };
         let residual = zeros(Element::f32(), &[rows, HIDDEN])?;
+        let inject = zeros(Element::f32(), &[rows, 0])?;
         let product = zeros(Element::bf16(), &[rows, features])?;
         let out_rows = every_row(charges, rows)?;
         let scale = zeros(Element::f32(), &[0])?;
@@ -2791,6 +2793,7 @@ impl OutputCase {
             .into_iter()
             .map(|down| Self {
                 residual: residual.clone(),
+                inject: inject.clone(),
                 product: product.clone(),
                 down,
                 out_rows: out_rows.clone(),
@@ -2803,6 +2806,7 @@ impl OutputCase {
     fn args(&mut self) -> dense_output::Args<'_> {
         dense_output::Args {
             residual: &self.residual,
+            inject: &self.inject,
             product: &self.product,
             down_weight: &self.down,
             out_rows: &self.out_rows,
@@ -2840,6 +2844,8 @@ fn expand(weight: Element, features: u64) -> Formation<dense_expand::Entry> {
         }),
         &[
             ("H", HIDDEN),
+            ("PT", 1),
+            ("NM", HIDDEN),
             ("F", features),
             ("GS", 0),
             ("US", 0),
@@ -3444,6 +3450,8 @@ fn output(weight: Element, features: u64) -> Formation<dense_output::Entry> {
         }),
         &[
             ("H", HIDDEN),
+            ("SN", 1),
+            ("IN", 0),
             ("F", features),
             ("DS", 0),
             ("DB", bound_extent(weight)),
@@ -3674,11 +3682,13 @@ fn composition_chain(
                 },
             )
             .map_err(|cause| error(&cause))?;
+        let inject = residual.tensor().slice_leading(0, 0).reshape(&[residual_tensor.extents()[0], 0]);
         let summed = graph
             .enqueue(
                 output_kernel,
                 dense_output::WorkflowArgs {
                     residual: residual.tensor().into(),
+                    inject: (&inject).into(),
                     product: (&product).into(),
                     down_weight: down.tensor().into(),
                     out_rows: rows.tensor().into(),
@@ -5397,6 +5407,7 @@ impl ExecutorCosts {
         let (backings, kernels) = Self::backings(topology, executor)?;
         let process = crate::planning::measurement_process_bytes(
             executor.backend(),
+            Some(executor.driver()),
             kernels,
             topology.shared_ranges_lie_in_device_memory(executor),
         )
@@ -5416,7 +5427,10 @@ impl ExecutorCosts {
         let chain = chain_element(backend).ok_or_else(|| {
             ExecutorCostsError(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
         })?;
-        let converts = ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>();
+        let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
+            true => ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>(),
+            false => Vec::new(),
+        };
         let programs = ProgramSet::new(
             backend,
             executor.forms_tensor_operations(),

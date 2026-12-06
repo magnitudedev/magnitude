@@ -1,5 +1,69 @@
 # @magnitudedev/cli
 
+## 0.3.18
+
+### Patch Changes
+
+- [`ea659e3`](https://github.com/magnitudedev/magnitude/commit/ea659e34050bf2e51aaeb4e9318bc1fa6c7ddcf3) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix post-long-prefill decode collapse and prompt-group VRAM/host-RAM stranding on streamed MoE models ([#194](https://github.com/magnitudedev/magnitude/issues/194)):
+
+  - Guard `ExecutorDomain::yield_state` with `StoreBindings::has_shrinkable` and `seismic::Pool::can_return_freed` so unvacatable `CacheKind::Spare` slabs in partially-occupied state pool blocks no longer call `Queue::conclude` on every flight boundary (eliminating per-token pipelined decode successor orphaning and `cuGraphExecKernelNodeSetParams` thrash that collapsed post-16k decode by 3–4×).
+  - Pause `Behind::Continuation` decode pipelining for a single quiet flight gap when an open `group_class` needs to close into `IdleClass` or a yielding `IdleClass` (`CacheKind::GraphSlots`) release is waiting for a quiet gap, so prompt-group buffers detach immediately at decode start and return VRAM/host RAM to the expert bank.
+  - Generalize `grow_expert_bank` and `value_cache` `CacheKind::GraphSlots` marginal valuation/eviction to `BankHolding::Host` on tiered discrete GPUs so host-tier expert slots can also reclaim yielding `IdleClass` host buffers.
+
+- [`f5d75aa`](https://github.com/magnitudedev/magnitude/commit/f5d75aa4f259f6e83859dfcc6cba96c7cdd4a19d) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Gate standing `ConvertForm::reference` measurement and `StreamedFigures.convert` on unified-memory executors so discrete GPUs (which place through their host tier and never execute `routed_land`'s device convert at runtime) neither run `routed_land` during standing assessment nor fail streamed MoE load preview on an unobtainable convert record ([#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`42d8db2`](https://github.com/magnitudedev/magnitude/commit/42d8db237decf505e74766261bc00b3bc8328b08) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix cold-start drafter reloads and UMA partial-lease deadlocks:
+
+  - Settle automatic drafter admission against measured standing records before locking the load target, and keep in-flight and ready instances stable across background `Auto` drafter transitions without triggering unnecessary replacement reloads.
+  - Bound partial host-record leases to `seeded_from` and scope extension membership to `lent_claimed` so released or seeding bulk-extension records cannot deadlock subsequent passes on unified-memory devices.
+
+- [#366](https://github.com/magnitudedev/magnitude/pull/366) [`92f86b1`](https://github.com/magnitudedev/magnitude/commit/92f86b1934f8a322e1ef95cf53d94860b85d2559) Thanks [@RishabhChangwani](https://github.com/RishabhChangwani)! - Give the DSpark draft block graph's `dense_output` an empty inject with one row per block row, so RNN DSpark drafters no longer fail the first draft with "parameter `product` axis 0 does not satisfy the call schema".
+
+- [#366](https://github.com/magnitudedev/magnitude/pull/366) [`07dac3c`](https://github.com/magnitudedev/magnitude/commit/07dac3c1ef2c40a88833f6b05e1265ab1234f68b) Thanks [@RishabhChangwani](https://github.com/RishabhChangwani)! - Prepare each DSpark draft kernel once per draft instead of again for every new inject/block graph, removing multi-second draft stalls on the first draft steps and as the context grows.
+
+- [`7db23d3`](https://github.com/magnitudedev/magnitude/commit/7db23d3ed71d6afe8af3308df6fa482047f1c371) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a Metal shader compilation failure in `per_layer_gate_stage` (`no member named 'form' in 'projection::operands<0>'`) that prevented Gemma 4 E2B/E4B models with non-NVFP4/MXFP8 weights (such as `q4g32s@rows32`) from loading on Apple Silicon Macs ([#367](https://github.com/magnitudedev/magnitude/issues/367)).
+
+- [`5b597c1`](https://github.com/magnitudedev/magnitude/commit/5b597c1ed7cb028de57dfee87e96d49ed968bade) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix pre-release QA issues across Vulkan, Linux worker allocation, Metal tuning, catalog downloads, and sharded local model paths:
+
+  - Run `DeadBranchElim` and `MergeReturn` before `InlineExhaustive` on Mesa RADV whenever a called helper has an early or loop return, eliminating 20+ minute SPIRV-Tools `PrettyPrint` shader compile hangs on models such as Inkling-2-Mini, Gemma 4 26B-A4B, and Qwen4-35B-A3B.
+  - Apply the `M_ARENA_MAX=2` glibc heap policy only to `serve`, not `inference-worker`, removing multi-core futex contention during parallel Linux shader compilation.
+  - Update the pinned revision for `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB` in `models.lock.json` after the upstream repo rewrite so downloads no longer fail with HTTP 403.
+  - Fix unsigned underflow (`max(0, G - 8)`) in Metal `attention_decode_k8v4` `WIDE_BANDED` launch conditions for `G < 8` models (such as Gemma 4 E4B and Qwen3.5-4B) and reject `max(0, a - b)` at check time in `seismic-lang`.
+  - Resolve `InstalledModelPackage.path` to the snapshot root consistently and join relative components natively so `/api/v1/local-models` `primaryPath` no longer duplicates subdirectories on sharded Hugging Face packages.
+
+- [`650c041`](https://github.com/magnitudedev/magnitude/commit/650c0416d67d8a0305e0dbd2af41a344a00e0159) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve tight-VRAM and older-GPU support across CUDA and Vulkan:
+
+  - Phase-accurate `Vision` XOR `Head` auxiliary residency and runtime `vision_idle` release so multimodal models with `mmproj` and `DFlash 2` fit together in 6 GB VRAM.
+  - Speed-aware drafter admission with `ModelAssessor::adopt` re-evaluation, plus CLI/ACN/OpenAPI single-source-of-truth wiring for `DrafterWithheldReason` and Explore storage sizing.
+  - `settle_bank` PCIe/chunk_div pricing and capacity-neutral conveyor widening on discrete GPUs to fix plain prefill regressions.
+  - Vulkan VRAM overcharge fixes (`recorded_graph_upload_bytes`, `VULKAN_BLOCK_SLACK`, driver-aware `VkDriverId` costs), `hard_least_object` allocator floor separation, Pascal SPIR-V workgroup reconvergence in `reduce_group_exclusive_add`, and Linux `KReclaimable` host-RAM accounting.
+
+- [`448476f`](https://github.com/magnitudedev/magnitude/commit/448476f4dddcc48afe96cae9c91ea91b64071367) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate early returns in Vulkan `attention_span`, separate static `ATTENTION_FRESH` guards across Vulkan attention shaders, and prune unreachable functions and dead instructions on `AMD_PROPRIETARY` Vulkan (`SEAL_VERSION` 13) so history-only (`F=0`) attention pipelines (such as Gemma 4 12B) do not ship dead fresh-row barriers or synthetic `MergeReturn` switches into `amdvlk64.dll` LLPC ([#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`01cbe55`](https://github.com/magnitudedev/magnitude/commit/01cbe55c2c469c333e8b0be81e6e3f68ee995fc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a deterministic Vulkan warm-up and decode deadlock on fused streamed MoE models (such as Qwen4-35B-A3B) when CPU sites are admitted and host RAM backs all routed experts (`POLICY_RESOLVED == 1 && POLICY_WHOLE == 0`):
+  - Add conditional `TimelineNode::Publish` (`publish_under`) to `seismic` with exact planned host-heap accounting so `Publish` nodes evaluate explicit launch conditions instead of inheriting an omitted `routed_land` launch.
+  - Emit mutually exclusive early (`WhileClear(POLICY_WHOLE) && WhileSet(POLICY_RESOLVED)` right after `routed_route_streamed`) and post-land (`WhileClear(POLICY_WHOLE) && WhileClear(POLICY_RESOLVED)`) site publications on Vulkan fused streamed MoE layers, unblocking `ParkKind::Site` and improving CPU/GPU overlap.
+
+## 0.3.17
+
+### Patch Changes
+
+- [`3c786e4`](https://github.com/magnitudedev/magnitude/commit/3c786e4a512c873051a5d3d813bb5454e574bea2) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Attribute host-memory allocation and admission refusals (`RefusalReading::Host` and host `claim_units` shortfalls) on discrete GPUs to `ResourceKind::HostStaging` instead of `ResourceKind::DeviceMemory`, and route `claim_group_class` synchronous reclaim to the refusing store so host pinned-memory refusals reclaim host-tier expert blocks instead of repeatedly draining GPU VRAM expert slots ([#194](https://github.com/magnitudedev/magnitude/issues/194)).
+
+- [`bfe9528`](https://github.com/magnitudedev/magnitude/commit/bfe9528b589261b20b4edbd099d36ccf21670e40) Thanks [@anerli](https://github.com/anerli)! - Fix Metal `MTLCompilerService` crash on Apple M5 / macOS 27 when loading MoE models with a shared expert (Qwen3.5, Qwen3.6, Qwen4, DeepSeek, GLM, Kimi, Nemotron, resident and streamed), and avoid a register-spill hazard in `gemv_prestaged_one` at `SIMDGROUPS=16, ROWS=4` on M5 Pro.
+
+## 0.3.16
+
+### Patch Changes
+
+- [`ee4ea8a`](https://github.com/magnitudedev/magnitude/commit/ee4ea8a2842048abecb9e3e0fab2a50b91ddf852) Thanks [@anerli](https://github.com/anerli)! - Add full Qwen4 support and register Qwen4 35B-A3B (`qwen4-35b-a3b`) in the release model catalog with calibrated NVFP4 weights, DFlash2 speculative decoding, BF16 vision projector, and Unsloth GGUF quants (Q2/Q3/Q6/Q8). Generalize dense FFN over hyper-connection streams across Metal, CUDA, Vulkan, and CPU; extend `qwen4exp` for dense variants, optional PLE n-gram tables, merged shared-input GGUF tensors, and QSA-selected MTP blocks; and add the `qwen4` tokenizer pre-type and compact `<think>` / tool role chat parsing.
+
+- [`c33f6e8`](https://github.com/magnitudedev/magnitude/commit/c33f6e8ed167e5c4361bed157136c55f00cf564e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix CPU kernel qualification for multi-stream hyper-connection models (including Qwen3.8 Flash Next with MTP drafter) by deriving readout partial counts and progressive code depth from the authoritative domain `InputForm` and `ProgressiveReadoutKernels` instead of backend specialization statics ([#359](https://github.com/magnitudedev/magnitude/issues/359)). Also fix Desktop Usage viewer compositor/DOM spikes and blank-window persistence: consolidate Usage loading skeletons to a single animated layer and replace 368 per-cell tooltip roots with a single shared tooltip on an LTR CSS grid, add React error boundaries at the app root and Settings modal, route Electron renderer console/preload/GPU/unresponsive events into `desktop.log`, and immediately recreate wedged or GPU-lost desktop windows on tray reopen ([#357](https://github.com/magnitudedev/magnitude/issues/357)).
+
+- [`a9cf3c2`](https://github.com/magnitudedev/magnitude/commit/a9cf3c29262ce8b10f6c633c2e1c5737b61c954f) Thanks [@anerli](https://github.com/anerli)! - Fix decode speed estimates across quantizations in Explore: stop applying the multi-row `DecodeLine` floor (measured at 4–8 rows) to single-row decode and `composition()`, restoring per-quant memory-bandwidth scaling, and compose a repository's preselected drafter consistently across all fitting quants instead of only the single recommended version.
+
+- [`0644a6c`](https://github.com/magnitudedev/magnitude/commit/0644a6c33df98bcca7d3171d4a621e9c36e24f20) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix four inference engine, Vulkan memory, and Windows NVMe I/O issues: prune dead split-K scratch partials on wide vocabulary projections across Vulkan, Metal, and CUDA while enforcing `max_allocation_bytes` across planning and DFlash drafting step-down ([#355](https://github.com/magnitudedev/magnitude/issues/355)); bound Vulkan allocator `least_object` when drivers report `u32::MAX` (`maxMemoryAllocationCount`), align `BlockSize::absent`, remove double-counted `driver_bound` from shared-heap reserves, skip full passable heaps on dual-heap UMA, and surface refusal reasons ([#347](https://github.com/magnitudedev/magnitude/issues/347)); open Windows `seismic-io` file handles with `FILE_FLAG_OVERLAPPED` and thread-local manual-reset events for true concurrent multi-QD NVMe reads ([#334](https://github.com/magnitudedev/magnitude/issues/334)); and isolate unprobed storage volume shapes from other requests' adopted curves while prioritizing `decode` probes ahead of `loads` ([#333](https://github.com/magnitudedev/magnitude/issues/333)).
+
 ## 0.3.15
 
 ### Patch Changes

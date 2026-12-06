@@ -3884,7 +3884,7 @@ impl Directory {
         copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
     ) -> Vec<Staged> {
         let before = self.host[lender].claimed();
-        let unmapped = if !self.host[lender].leased_records(target_records) {
+        let unmapped = if may_evict || !self.host[lender].leased_records(target_records) {
             let tier = self.host_tier();
             if copy.is_some() && self.host[lender].capacity() > 0 {
                 let reuse = Reuse::of(&self.ranking);
@@ -3892,7 +3892,7 @@ impl Directory {
                 let rank = store_rank(reuse.ranker(lender, tier, Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
                 self.host[lender].lease_records(scratch_group, target_records, rank, may_evict, copy).1
             } else {
-                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, false, None).1
+                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, may_evict, None).1
             }
         } else {
             Vec::new()
@@ -4005,6 +4005,13 @@ impl Directory {
     /// Number of lent host records `[0, lent)` in group `group`.
     pub fn host_lent(&self, group: usize) -> u32 {
         self.host[group].lent()
+    }
+
+    /// First seed-addressable host record (`<= host_lent`) in group `group`:
+    /// bounds the permanently lent core `[0, host_seeded_from)` when
+    /// `[host_seeded_from, host_lent)` is a phase-aware bulk conveyor extension.
+    pub fn host_seeded_from(&self, group: usize) -> u32 {
+        self.host[group].seeded_from()
     }
 
     /// Whether the prompt group's lease holds conveyor record `record` of

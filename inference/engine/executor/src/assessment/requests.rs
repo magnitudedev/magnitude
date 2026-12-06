@@ -12,10 +12,11 @@
 //!   graphs hold ([`PointRequest::GraphCost`]), the executor's costs
 //!   ([`PointRequest::Costs`]), whose required figures every load waits on,
 //!   then the model store's read line ([`PointRequest::Storage`]), the
-//!   device's convert at its reference form ([`PointRequest::Convert`]), and
-//!   the host memory's line ([`PointRequest::HostMemory`]) and a CPU site's
-//!   lines at its reference form ([`PointRequest::CpuSite`]) where a bank can
-//!   have a host tier, which a streamed load's bank is priced by, then the
+//!   device's convert at its reference form ([`PointRequest::Convert`]) on
+//!   unified memory where the bank places, or the host memory's line
+//!   ([`PointRequest::HostMemory`]) and a CPU site's lines at its reference
+//!   form ([`PointRequest::CpuSite`]) where a bank has a host tier (a
+//!   discrete device), which a streamed load's bank is priced by, then the
 //!   rest of the walk. They are measured first, whatever a load asks: their
 //!   samples share [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of sampling among them alone
 //!   ([`JobDeadlines`]), so no load moves them later or earlier, and
@@ -320,9 +321,10 @@ fn walk_outstanding(topology: &DeviceTopology, executor: &Executor, store: &dyn 
 /// and waits for once per machine, so nothing is measured ahead of them;
 /// then what a streamed load's bank is priced by: the read line of the
 /// volume the model store `storage` lies on, the device's convert at its
-/// reference form, and the host memory's line with every CPU reading and a
-/// CPU site's lines at its reference form where a bank can have a host tier
-/// (a discrete device); then the rest of the walk, whose figures are priced
+/// reference form on unified memory (where the bank places without a host
+/// tier), or the host memory's line with every CPU reading and a CPU site's
+/// lines at its reference form where a bank has a host tier (a discrete
+/// device); then the rest of the walk, whose figures are priced
 /// closer without it. Each is of the machine alone, so what is measured is
 /// fixed per backend, and their samples share [`MEASUREMENT_SECONDS`](super::executor_costs::MEASUREMENT_SECONDS) of
 /// sampling ([`JobDeadlines`]).
@@ -333,7 +335,10 @@ pub fn standing(topology: &DeviceTopology, executor: &Executor, storage: &Path) 
         true => CpuForm::reference(executor.backend()).map_err(|error| error.to_string())?,
         false => None,
     };
-    let convert = ConvertForm::reference(executor.backend()).map_err(|error| error.to_string())?;
+    let convert = match tiered {
+        true => None,
+        false => ConvertForm::reference(executor.backend()).map_err(|error| error.to_string())?,
+    };
     Ok([PointRequest::GraphCost, PointRequest::Costs(CostWalk::Required), PointRequest::Storage { directory: storage.to_owned() }]
         .into_iter()
         .chain(convert.map(PointRequest::Convert))
@@ -958,23 +963,41 @@ mod tests {
         assert!(outstanding.contains(&PointRequest::Storage { directory: storage.clone() }));
         let measured = standing(&topology, &executor, &storage).unwrap().into_iter().filter(|request| request.outstanding(&topology, &executor, &records, costs)).collect::<Vec<_>>();
         assert_eq!(outstanding, measured);
-        // A device that streams measures every streamed estimate's landing:
-        // on any recorded machine it stands, and on this host's own executors
-        // (only a host's toolchain derives their kernels' identities) it is
-        // outstanding until measured.
+        // A discrete device has a host tier (`Placer::Tier`), so its standing
+        // requests measure HostMemory and CpuSite and never `routed_land`'s
+        // Convert; a unified device has no host tier (`Placer::Bank`), so its
+        // standing requests measure Convert and never HostMemory or CpuSite.
         let recorded = seismic::fixtures::recorded::rtx3090();
         let cuda = recorded.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Cuda).unwrap();
         let convert = PointRequest::Convert(ConvertForm::reference(cuda.backend()).unwrap().unwrap());
-        assert!(standing(&recorded, cuda, &storage).unwrap().contains(&convert));
-        // A device that can hold a host tier also measures every streamed
-        // estimate's sited misses, at the reference CPU site.
+        assert!(!standing(&recorded, cuda, &storage).unwrap().contains(&convert));
         let site = PointRequest::CpuSite(CpuForm::reference(cuda.backend()).unwrap().unwrap());
         assert!(standing(&recorded, cuda, &storage).unwrap().contains(&site));
+
+        let unified = seismic::fixtures::recorded::m4_pro();
+        let metal = unified.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Metal).unwrap();
+        let metal_convert = PointRequest::Convert(ConvertForm::reference(metal.backend()).unwrap().unwrap());
+        assert!(standing(&unified, metal, &storage).unwrap().contains(&metal_convert));
+        let metal_site = PointRequest::CpuSite(CpuForm::reference(metal.backend()).unwrap().unwrap());
+        assert!(!standing(&unified, metal, &storage).unwrap().contains(&metal_site));
+
         for executor in topology.executors() {
             if let Some(form) = ConvertForm::reference(executor.backend()).unwrap() {
                 let convert = PointRequest::Convert(form);
-                assert!(standing(&topology, executor, &storage).unwrap().contains(&convert));
-                assert!(convert.outstanding(&topology, executor, &records, walk_outstanding(&topology, executor, &records)), "{:?}", executor.backend());
+                let is_unified = topology.shared_ranges_lie_in_device_memory(executor);
+                assert_eq!(
+                    standing(&topology, executor, &storage).unwrap().contains(&convert),
+                    is_unified,
+                    "{:?}",
+                    executor.backend()
+                );
+                if is_unified {
+                    assert!(
+                        convert.outstanding(&topology, executor, &records, walk_outstanding(&topology, executor, &records)),
+                        "{:?}",
+                        executor.backend()
+                    );
+                }
             }
         }
     }
