@@ -40,7 +40,7 @@ export function ModelRadar({ model }: { model: LocalModel }) {
         const [x,y] = [[180,20],[290,83],[258,238],[102,238],[70,83]][index]!
         const label = axis.label.charAt(0)+axis.label.slice(1).toLowerCase()
         const info = axis.label === "SPEED" ? <>{label} (est.)<SpeedInfo /></>
-          : axis.label === "FIT" && fits ? <>{label}<MemoryBreakdownInfo assessment={fits} /></>
+          : axis.label === "FIT" && fits ? <>{label}<MemoryBreakdownInfo assessment={fits} contextChoice={model.contextChoice} /></>
           : null
         // Speed's and fit's labels carry an info icon: an HTML row centered on the axis,
         // occupying the label line's box above the detail's baseline.

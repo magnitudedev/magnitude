@@ -30,4 +30,17 @@ describe("memory breakdown", () => {
     expect(html).toContain("256K context 4 GB")
     expect(html).toContain("(full 1M doesn’t fit)")
   })
+
+  it("omits the full-context-doesn't-fit note when a smaller context is an explicit user choice", () => {
+    const html = text(renderToStaticMarkup(<MemoryBreakdownSummary
+      assessment={{
+        ...fits,
+        profile: { contextLength: 262_144 },
+        served: { contextLength: 24_576 },
+      }}
+      contextChoice={{ _tag: "Fixed", tokens: 24_576 }}
+    />))
+    expect(html).toContain("24K context 4 GB")
+    expect(html).not.toContain("doesn’t fit")
+  })
 })

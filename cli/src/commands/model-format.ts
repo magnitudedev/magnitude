@@ -112,7 +112,7 @@ export const memoryBreakdownFields = (model: LocalModel): readonly (readonly [st
   const serving = Option.getOrUndefined(localModelServingState(model))
   if (serving?._tag !== "Assessed" || serving.assessment._tag !== "Fits") return []
   const parts = localModelMemoryParts(serving.assessment).map(({ label, bytes }) => `${label} ${formatMemorySize(bytes)}`).join(" · ")
-  return [["Breakdown", Option.match(localModelUnservedContext(serving.assessment), {
+  return [["Breakdown", Option.match(localModelUnservedContext(serving.assessment, model.contextChoice), {
     onNone: () => parts,
     onSome: (unserved) => `${parts} (${unserved})`,
   })]]
