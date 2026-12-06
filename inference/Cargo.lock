@@ -4445,6 +4445,7 @@ dependencies = [
  "seismic-ir",
  "seismic-lang",
  "seismic-memory",
+ "seismic-native-library",
  "seismic-native-target",
  "seismic-threads",
  "seismic-topology",
@@ -4545,6 +4546,9 @@ dependencies = [
 [[package]]
 name = "seismic-threads"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "seismic-threads-tokio"

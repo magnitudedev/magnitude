@@ -53,6 +53,21 @@ fn make_resident_excluded(uses_drafter: bool, needs_vision: bool) -> &'static [C
         (false, false) => &[],
     }
 }
+
+/// Cache kinds that must not be evicted while relieving a prompt group's own
+/// `provision()` / `submit_group()` capacity shortfall: a mandatory 1-place
+/// `IdleClass` (`CacheKind::GraphSlots`) would only be reallocated identically
+/// on retry and livelock.
+fn group_provision_excluded<F: ProgramFamily>(
+    domain: &ExecutorDomain<F>,
+    operations: &[Operation],
+) -> &'static [CacheKind] {
+    if domain.idle_class_required_by(operations) {
+        &[CacheKind::GraphSlots]
+    } else {
+        &[]
+    }
+}
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
@@ -2826,6 +2841,10 @@ trait MemoryStep: MemoryHost + Sized {
             let evictable = self.evictable();
             let excluded_kinds = excluded(self);
             let allow = match preempting {
+                true if !excluded_kinds.is_empty() => Relief::CacheAndRequestsExcluding {
+                    requests: &evictable,
+                    excluded: excluded_kinds,
+                },
                 true => Relief::CacheAndRequests(&evictable),
                 false if !excluded_kinds.is_empty() => Relief::CacheExcluding(excluded_kinds),
                 false => Relief::CacheOnly,
@@ -3595,6 +3614,11 @@ impl<F: ProgramFamily> Service<F> {
                 }
                 Err(SubmitFailure::Refused(error, returned)) => {
                     bindings = returned;
+                    // No chain started: close any unchained `GroupClass` opened
+                    // by `provision()` into `IdleClass` (`CacheKind::GraphSlots`)
+                    // before relief, parking, or refusal so it never leaks as
+                    // permanent `CommittedKind::GroupClass`.
+                    let _ = self.domain.close_unchained_group();
                     match error {
                         DomainError::Input(error) => {
                             submit_retries = 0;
@@ -3607,7 +3631,7 @@ impl<F: ProgramFamily> Service<F> {
                                     &mut bindings,
                                     &capacity,
                                     false,
-                                    |_| &[],
+                                    |this| group_provision_excluded(&this.domain, group_.operations()),
                                     &mut submit_exhausted,
                                 ) {
                                     Ok(step) => step,
@@ -3646,6 +3670,7 @@ impl<F: ProgramFamily> Service<F> {
                     }
                 }
                 Err(SubmitFailure::Failed(error)) => {
+                    let _ = self.domain.close_unchained_group();
                     return Err((Some(round.members), classify_domain_error(error)));
                 }
             }
@@ -3691,7 +3716,13 @@ impl<F: ProgramFamily> Service<F> {
                 current = self.fits(bindings, round, &group_);
             }
         }
-        let Relieved { mut current, mut pending } = self.relieve(bindings, current, true, |this, bindings| Ok(this.fits(bindings, round, &group_)))?;
+        let Relieved { mut current, mut pending } = self.relieve_excluding(
+            bindings,
+            current,
+            true,
+            |this| group_provision_excluded(&this.domain, group_.operations()),
+            |this, bindings| Ok(this.fits(bindings, round, &group_)),
+        )?;
         // A request's state growing short with nothing else to free: the
         // round's other members stand beside it only until they leave the
         // round. They leave it now, ready, so the relief may preempt them,
@@ -3704,9 +3735,16 @@ impl<F: ProgramFamily> Service<F> {
         let others = round.members.keys().copied().filter(|id| !own.contains(id)).collect::<BTreeSet<_>>();
         if growth(&current) && !pending && !others.is_empty() {
             self.withdraw(round, &others);
-            Relieved { current, pending } = self.relieve(bindings, current, true, |this, bindings| Ok(this.fits(bindings, round, &group_)))?;
+            Relieved { current, pending } = self.relieve_excluding(
+                bindings,
+                current,
+                true,
+                |this| group_provision_excluded(&this.domain, group_.operations()),
+                |this, bindings| Ok(this.fits(bindings, round, &group_)),
+            )?;
         }
         if short(&current) {
+            let _ = self.domain.close_unchained_group();
             group_ = match group_.split_last() {
                 Ok((leading, trailing)) => return Ok(Provisioned::Split(leading, trailing)),
                 Err(whole) => whole,
@@ -3714,9 +3752,18 @@ impl<F: ProgramFamily> Service<F> {
         }
         match current {
             Ok(()) => Ok(Provisioned::Fits(group_)),
-            Err(DomainError::Capacity(_)) if pending || self.others_stand(&group_) => Ok(Provisioned::Short(group_, Wait { at: self.epoch, on: WaitsOn::Memory })),
-            Err(error @ (DomainError::Capacity(_) | DomainError::Input(_))) => Ok(Provisioned::Refused(group_, refused_alone(error))),
-            Err(error) => Err(classify_domain_error(error)),
+            Err(DomainError::Capacity(_)) if pending || self.others_stand(&group_) => {
+                let _ = self.domain.close_unchained_group();
+                Ok(Provisioned::Short(group_, Wait { at: self.epoch, on: WaitsOn::Memory }))
+            }
+            Err(error @ (DomainError::Capacity(_) | DomainError::Input(_))) => {
+                let _ = self.domain.close_unchained_group();
+                Ok(Provisioned::Refused(group_, refused_alone(error)))
+            }
+            Err(error) => {
+                let _ = self.domain.close_unchained_group();
+                Err(classify_domain_error(error))
+            }
         }
     }
 
@@ -3736,10 +3783,12 @@ impl<F: ProgramFamily> Service<F> {
             .holds_unspared(&held)
             .then(|| self.prefix_cache.workload_state_bytes());
         self.domain.provision(bindings, group_.operations(), ceiling)?;
-        let requirement = requirements(&self.domain, group_)?;
-        self.domain
-            .can_reserve(&requirement)
-            .map_err(DomainError::from)
+        let checked = requirements(&self.domain, group_)
+            .and_then(|requirement| self.domain.can_reserve(&requirement).map_err(DomainError::from));
+        if checked.is_err() {
+            let _ = self.domain.close_unchained_group();
+        }
+        checked
     }
 
     /// Fail every request of a group the domain refused with `error`: what

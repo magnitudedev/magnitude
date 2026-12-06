@@ -4370,3 +4370,100 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     assert_eq!(ledger.estimate().shed(), 0);
     domain.close(live_req).unwrap();
 }
+
+/// Regression for issue #378 (Bug B runtime): on a `Window` history model with
+/// a wide `chain_capacity`, when physical memory cannot hold both the full
+/// chain's `GroupClass` AND all its unslid tentative `Window` state slabs,
+/// `open_group()` must step `places` down so `provision()` succeeds without
+/// failing `grant_state_growth` or leaking `CommittedKind::GroupClass`, and
+/// the long prompt executes smoothly across bounded chains as the window slides.
+#[test]
+fn window_domain_long_prompt_steps_down_chain_places_when_tentative_slabs_exceed_room() {
+    use crate::memory::ledger::CommittedKind;
+    use magnitude_family_contracts::{
+        HistoryRows, HistorySource, Operator, RowProducer, TokenDomain,
+    };
+
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 8192;
+    for block in &mut definition.decoder.blocks {
+        for sublayer in &mut block.sublayers {
+            if let Operator::Attention(attn) = &mut sublayer.op {
+                for src in &mut attn.history {
+                    if let HistorySource {
+                        rows: HistoryRows::Own(RowProducer::Projected(projected)),
+                        ..
+                    } = src
+                    {
+                        projected.domain = TokenDomain::Window { tokens: 128 };
+                    }
+                }
+            }
+        }
+    }
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 16, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        1,
+    );
+    let request = RequestId(902);
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .unwrap();
+    let unchained = domain.unchained(&mut bindings).expect("no chain is under way");
+    domain.open_state(unchained, request, None, 8192).unwrap();
+
+    let make_chunk = |position: usize| Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 512],
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let all_chunks: Vec<_> = (0..16).map(|i| make_chunk(i * 512)).collect();
+    domain.plan_successors(all_chunks[1..].to_vec());
+
+    // Measure how much state pool growth 16 chained chunks need vs 2 chunks.
+    let full_growth = domain
+        .min_chained_state_alloc_bytes(&mut bindings, &all_chunks[..1], 16)
+        .unwrap();
+    let small_growth = domain
+        .min_chained_state_alloc_bytes(&mut bindings, &all_chunks[..1], 2)
+        .unwrap();
+    assert!(
+        full_growth > small_growth,
+        "16 chained Window(128) chunks must demand more state pool blocks than 2 chunks ({full_growth} vs {small_growth})"
+    );
+
+    // Constrain free ledger room via a temporary Scratch claim so `small_growth`
+    // fits (with room for 1-place or small chain) while `full_growth` does not.
+    let ledger = domain.resources.ledgers().device().clone();
+    let free = ledger.estimate().allocatable();
+    let keep_room = small_growth.saturating_add(full_growth.saturating_sub(small_growth) / 4);
+    let _pin = (free > keep_room).then(|| {
+        ledger.change(|keeping| {
+            ledger
+                .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free - keep_room)
+                .expect("pin memory to bound free room")
+        })
+    });
+
+    // `provision()` must step `places` down below 16 and succeed cleanly!
+    domain.provision(&mut bindings, &all_chunks[..1], None).unwrap();
+    let chosen_places = domain.group_places().get();
+    assert!(
+        chosen_places < 16,
+        "open_group must step places down below 16 when tentative Window slabs exceed room (got {chosen_places})"
+    );
+    domain.close_unchained_group().unwrap();
+    assert!(domain.group_class.is_none());
+    drop(_pin);
+    domain.close(request).unwrap();
+}

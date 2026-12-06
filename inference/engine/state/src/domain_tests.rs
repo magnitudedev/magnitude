@@ -1175,3 +1175,78 @@ fn indexed_and_head_domains_budget_appended_spans_in_span_limit() {
     let head_pages = head_domains[0].pages(&head_domains, context, max_advance).unwrap();
     assert_eq!(head_pages.span_limit, expected.span_limit);
 }
+
+/// Regression for issue #378 (Bug B): `chained_window_state_bytes` prices the
+/// incremental slabs held simultaneously by a `places`-launch prompt chain in
+/// `Window` domains beyond `window_reservation_rows`, returning 0 for
+/// `places <= 1` and for non-window (`Token`) domains.
+#[test]
+fn chained_window_state_bytes_prices_incremental_tentative_window_slabs() {
+    let (context, max_advance) = (1_048_576usize, 512usize);
+    // 40 layers of Window(128) with ~53,760 B/row -> ~768 rows per 41,287,680 B slab
+    // (matching DeepSeek-V4.1-Flash's sliding-window geometry).
+    let window_components: Vec<_> = (0..40)
+        .map(|layer| {
+            ComponentDescriptor::new(
+                LayerRef::Target(layer),
+                CodecSpec::dense(DType::BF16, 128, 128),
+                2,
+            )
+            .unwrap()
+        })
+        .collect();
+    let token_component = ComponentDescriptor::new(
+        LayerRef::Target(40),
+        CodecSpec::dense(DType::BF16, 128, 128),
+        1,
+    )
+    .unwrap();
+    let domains = vec![
+        HistoryDomainLayout::Window {
+            rows: 128,
+            components: window_components,
+        },
+        HistoryDomainLayout::Token {
+            components: vec![token_component],
+        },
+    ];
+    let granule = 41_287_680u64;
+    let slab_rows = domains[0]
+        .geometry(&domains, context, max_advance, granule)
+        .unwrap()
+        .slab_rows;
+    assert!(slab_rows > 0);
+
+    // 1-launch pass adds zero incremental window slabs beyond `state_bytes`.
+    assert_eq!(
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 1).unwrap(),
+        0
+    );
+    // Token-only domains add zero incremental slabs at any pass width.
+    assert_eq!(
+        crate::chained_window_state_bytes(&domains[1..], context, max_advance, granule, 315)
+            .unwrap(),
+        0
+    );
+
+    let extra_8 =
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 8).unwrap();
+    let extra_16 =
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 16).unwrap();
+    let extra_315 =
+        crate::chained_window_state_bytes(&domains, context, max_advance, granule, 315).unwrap();
+    assert!(
+        extra_8 > 0 && extra_16 > extra_8 && extra_315 > extra_16,
+        "chained window slabs must grow monotonically with places: 8={extra_8}, 16={extra_16}, 315={extra_315}"
+    );
+    assert_eq!(extra_8 % granule, 0);
+    assert_eq!(extra_16 % granule, 0);
+    assert_eq!(extra_315 % granule, 0);
+    // At 315 launches (~161K tentative rows), demand reaches multi-GB scale.
+    let expected_min_slabs = ((315 * max_advance) / slab_rows).saturating_sub(2) as u64;
+    assert!(
+        extra_315 >= expected_min_slabs * granule,
+        "315-launch chain must demand at least {expected_min_slabs} window slabs, got {}",
+        extra_315 / granule
+    );
+}

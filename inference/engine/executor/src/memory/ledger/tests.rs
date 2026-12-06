@@ -1681,6 +1681,50 @@ fn relief_cache_excluding_skips_required_optional_components() {
     assert!(none.is_none(), "excluded drafter cannot cover shortfall beyond remaining bank");
 }
 
+/// `Relief::CacheAndRequestsExcluding` skips excluded cache kinds (such as a
+/// mandatory 1-place `CacheKind::GraphSlots` arena) while still taking
+/// non-excluded cache and evictable requests to cover the shortfall.
+#[test]
+fn relief_cache_and_requests_excluding_skips_excluded_kind_and_preempts_requests() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let slot = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::RequestSlot, GB))
+        .expect("slot");
+    let first = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &slot, RequestId(1), 1))
+        .expect("first");
+    let second = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &slot, RequestId(2), 1))
+        .expect("second");
+    let evictable = std::collections::BTreeSet::from([RequestId(1), RequestId(2)]);
+    let page = second.bytes();
+    assert!(page > 0);
+    let graph_slots = ledger
+        .cached_with(CacheKind::GraphSlots, 4 * GB, Reclaim::Deferred)
+        .expect("graph slots");
+    graph_slots.value(Value::NONE);
+
+    // Excluding `GraphSlots` must skip the 4 GB GraphSlots entry and preempt
+    // `RequestId(2)` instead (never `RequestId(1)`, the earliest admitted).
+    let plan = ledger
+        .plan_relief(
+            page,
+            Relief::CacheAndRequestsExcluding {
+                requests: &evictable,
+                excluded: &[CacheKind::GraphSlots],
+            },
+            crate::memory::ledger::Frees::RequestState,
+        )
+        .expect("evictable request covers shortfall when GraphSlots is excluded");
+    assert_eq!(plan.preempt(), &[RequestId(2)]);
+    let owed = ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+    assert_eq!(owed.yielded, 0, "excluded GraphSlots must not yield");
+    assert_eq!(graph_slots.bytes(), 4 * GB, "excluded GraphSlots remains untouched");
+    drop((first, second, slot));
+}
+
 /// A change keeps nothing once it claims: a change joined to one that
 /// claims already panics at a keep, so no claim of a change takes the cache
 /// it keeps.

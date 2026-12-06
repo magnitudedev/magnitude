@@ -318,12 +318,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         operations: &[Operation],
         ceiling: Option<u64>,
     ) -> Result<(), DomainError> {
-        fn primed(operation: &Operation) -> Option<&Priming> {
-            match operation {
-                Operation::Forward { prime, .. } => prime.as_ref(),
-                _ => None,
-            }
-        }
         // A group claiming the front queued step needs no rows of its own.
         // The step it queues next is optional and is queued only into space
         // already bound: growing now would change bindings under the claimed
@@ -358,6 +352,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.bind_component(ReservationLane::Head)?;
         }
         self.open_group(bindings, operations)?;
+        let outcome = self.provision_after_open(bindings, operations, ceiling, lane);
+        if outcome.is_err() {
+            // Roll back any unchained `GroupClass` opened above into `IdleClass`
+            // (`CacheKind::GraphSlots`) so a failed `provision()` can never leak
+            // permanent `CommittedKind::GroupClass` ("Overhead").
+            let _ = self.close_group();
+        }
+        outcome
+    }
+
+    fn provision_after_open(
+        &mut self,
+        bindings: &mut StateBindings,
+        operations: &[Operation],
+        ceiling: Option<u64>,
+        lane: ReservationLane,
+    ) -> Result<(), DomainError> {
+        fn primed(operation: &Operation) -> Option<&Priming> {
+            match operation {
+                Operation::Forward { prime, .. } => prime.as_ref(),
+                _ => None,
+            }
+        }
         for operation in operations {
             if let Operation::Forward { request, .. } | Operation::Head { request, .. } = operation
             {
@@ -701,30 +718,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(());
         }
         let granularity = self.domain.device().native_allocations().granularity.max(1);
-        let history_block_held = store
-            .pool()
-            .block_bytes()
-            .checked_next_multiple_of(granularity)
-            .expect("invariant violated: history pool block size overflows");
-        let recurrent_block_held = store
-            .recurrent_pool()
-            .map(|pool| {
-                pool.block_bytes()
-                    .checked_next_multiple_of(granularity)
-                    .expect("invariant violated: recurrent pool block size overflows")
-            })
-            .unwrap_or(0);
         for choice in [GrowthChoice::Preferred, GrowthChoice::Minimum] {
-            let (history_blocks, recurrent_blocks) =
-                store.growth_pool_blocks(demands, queued, banks, choice)?;
-            let alloc_bytes = history_blocks
-                .checked_mul(history_block_held)
-                .and_then(|history| {
-                    recurrent_blocks
-                        .checked_mul(recurrent_block_held)
-                        .and_then(|recurrent| history.checked_add(recurrent))
-                })
-                .expect("invariant violated: state pool block growth overflows");
+            let alloc_bytes = store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
             // Ensure both logical pooled coverage (`lacks == 0`) and physical
             // allocatable room (`allocatable >= alloc_bytes`) hold before the
             // store allocates its new pool block(s); preferred growth falls
@@ -1084,6 +1079,103 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// close waiting for a gap, serves the group as it stands. Nothing is claimed
     /// while the measurement job's claim stands, nor while a step of the
     /// bank runs (it takes a group's places only between flights).
+    /// Whether `operations` requires a 1-place prompt prefill arena (`min_places == 1`).
+    fn operations_need_prefill_arena(&self, operations: &[Operation]) -> bool {
+        operations.iter().any(|op| {
+            matches!(op, Operation::Forward { .. })
+                && u64::try_from(op.row_count()).unwrap_or(u64::MAX)
+                    > magnitude_kernels::constants::VERIFY_ROWS
+        }) && self.family.group_demand(1).is_ok_and(|d| d.device > 0)
+    }
+
+    /// Whether the currently held `IdleClass` (`CacheKind::GraphSlots`) is no
+    /// wider than the mandatory 1-place prefill arena required by `operations`,
+    /// so evicting it during relief would only force an identical reallocation
+    /// on retry.
+    pub fn idle_class_required_by(&self, operations: &[Operation]) -> bool {
+        self.operations_need_prefill_arena(operations)
+            && self
+                .idle_class
+                .held_places()
+                .is_some_and(|held| held.get() <= 1)
+    }
+
+    /// Close any open prompt-group class (`group_class`) when no chain is
+    /// active (`Queue::Chain` / `Queue::Opening`), moving its claims to
+    /// `IdleClass` (`CacheKind::GraphSlots`). Safe to call after any refused,
+    /// parked, split, or failed submission so unchained `GroupClass` bytes
+    /// never leak as permanent `CommittedKind::GroupClass`.
+    pub fn close_unchained_group(&mut self) -> Result<(), DomainError> {
+        self.close_group()
+    }
+
+    /// Minimum device pool-block bytes that `grant_state_growth` will require
+    /// for `operations` chained up to `places` launches (`behind_within`).
+    pub(super) fn min_chained_state_alloc_bytes(
+        &self,
+        bindings: &mut StateBindings,
+        operations: &[Operation],
+        places: usize,
+    ) -> Result<u64, DomainError> {
+        let [operation @ Operation::Forward { request, prime, .. }] = operations else {
+            return Ok(0);
+        };
+        let behind = self.behind_within(operations, places);
+        let queued = behind.of(*request).collect::<Vec<_>>();
+        let rows = operation.row_count();
+        let granularity = self.domain.device().native_allocations().granularity.max(1);
+        let mut total = 0u64;
+        if let Some(state) = self.target_state(*request) {
+            let ahead = queued.iter().copied().map(Operation::row_count).sum::<usize>();
+            let target = state.demands(rows);
+            let target_queued = state.queued_demands(rows, ahead);
+            let target_banks = 1 + queued.len().min(1);
+            let bytes = store_growth_alloc_bytes(
+                bindings.store(false),
+                granularity,
+                &target,
+                &target_queued,
+                target_banks,
+                GrowthChoice::Minimum,
+            )?;
+            total = total.saturating_add(bytes);
+        }
+        if self.head_store.is_some() {
+            let entry = prime.as_ref().map_or(0, |prime| prime.tokens.len());
+            let entries = std::iter::once(prime.as_ref())
+                .chain(queued.iter().copied().map(|op| match op {
+                    Operation::Forward { prime, .. } => prime.as_ref(),
+                    _ => None,
+                }))
+                .flatten()
+                .map(|prime| prime.tokens.len())
+                .filter(|&rows| rows > 0)
+                .collect::<Vec<_>>();
+            let fronts = std::iter::once(operation)
+                .chain(queued.iter().copied())
+                .filter(|operation| operation.chain().is_some())
+                .count();
+            if let (false, Some(state)) = (entries.is_empty() && fronts == 0, self.head_state(*request)) {
+                let own = entry + operation.entry_rows();
+                let ahead = entries.iter().sum::<usize>() - entry
+                    + queued.iter().copied().map(Operation::entry_rows).sum::<usize>();
+                let head = state.demands(own);
+                let head_queued = state.queued_demands(own, ahead);
+                let head_banks = entries.len() + fronts;
+                let bytes = store_growth_alloc_bytes(
+                    bindings.store(true),
+                    granularity,
+                    &head,
+                    &head_queued,
+                    head_banks,
+                    GrowthChoice::Minimum,
+                )?;
+                total = total.saturating_add(bytes);
+            }
+        }
+        Ok(total)
+    }
+
     pub(super) fn open_group(&mut self, bindings: &mut StateBindings, operations: &[Operation]) -> Result<(), DomainError> {
         // A class whose close waited for a gap between flights serves this
         // group as it stands.
@@ -1094,11 +1186,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .chain_capacity()
             .get()
             .min(self.execution.load().pass(self.execution.policy().limits()).get());
-        let needs_prefill_arena = operations.iter().any(|op| {
-            matches!(op, Operation::Forward { .. })
-                && u64::try_from(op.row_count()).unwrap_or(u64::MAX)
-                    > magnitude_kernels::constants::VERIFY_ROWS
-        }) && self.family.group_demand(1).map_or(false, |d| d.device > 0);
+        let needs_prefill_arena = self.operations_need_prefill_arena(operations);
         let (chunks, min_places) = match (operations, self.behind_within(operations, capacity)) {
             ([_], super::queue::Behind::Chain { chunks }) => (chunks.len() + 1, if needs_prefill_arena { 1 } else { 2 }),
             _ if needs_prefill_arena => (1, 1),
@@ -1144,7 +1232,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return Ok(());
             };
             let allow_park_drafter = self.can_park_drafter_for_prefill(operations);
-            let opened = self.claim_group_class(&keeping.claims(), chunks, min_places, idle_places, quiet, allow_park_drafter);
+            let opened = self.claim_group_class(
+                &keeping.claims(),
+                bindings,
+                operations,
+                chunks,
+                min_places,
+                idle_places,
+                quiet,
+                allow_park_drafter,
+            );
             match &mut self.group_class {
                 Some(class) => class.idle.extend(idle),
                 None => self.idle_class.idle(idle_places, idle),
@@ -1233,9 +1330,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// drafter to host RAM on discrete GPUs when wide single-stream prefill
     /// needs the VRAM, and on a physical device capacity refusal synchronously
     /// reclaims backed bank cache and retries before stepping down `places`.
+    #[allow(clippy::too_many_arguments)]
     fn claim_group_class(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
+        bindings: &mut StateBindings,
+        operations: &[Operation],
         chunks: usize,
         min_places: usize,
         idle_places: Option<std::num::NonZeroUsize>,
@@ -1256,10 +1356,34 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let outcome = 'try_places: {
             while places >= min_places {
                 let grown = std::num::NonZeroUsize::new(places).expect("a class of one place or more");
+                let state_alloc = if places > 1 {
+                    match self.min_chained_state_alloc_bytes(bindings, operations, places) {
+                        Ok(bytes) => bytes,
+                        Err(error) => break 'try_places Err(error),
+                    }
+                } else {
+                    0
+                };
+                let max_physical_room = |this: &Self, parked: bool| -> u64 {
+                    let est = this.resources.ledgers().device().estimate();
+                    let parkable = if allow_park_drafter && !parked {
+                        this.head_component.own_bytes().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    est.allocatable()
+                        .saturating_add(est.cache())
+                        .saturating_add(parkable)
+                };
                 // Reuse the warm class already allocated in `IdleClass` with zero
                 // allocations and zero frees when its held buffers and graph pools
-                // already cover `places`.
+                // already cover `places`, provided the chain's tentative state
+                // growth (`state_alloc`) can also fit in physical room + cache.
                 if let Some(held_places) = idle_places.filter(|held| held.get() >= places) {
+                    if state_alloc > 0 && state_alloc > max_physical_room(self, parked_drafter) {
+                        places -= 1;
+                        continue;
+                    }
                     if self.resources.rehold_class(limits.class_slots(places, fronts)) {
                         self.served.prompt_groups += 1;
                         self.group_class = Some(GroupClass {
@@ -1281,6 +1405,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // discrete GPU's slots hold their upload regions in host RAM.
                 // Short-circuit so a device refusal never reclaims host cache.
                 let (on_device, on_host) = ledgers.placed(&device, demand);
+                // Never allocate an oversized multi-place `GroupClass` that
+                // leaves insufficient room for its own chained tentative state
+                // slabs (e.g. `Window(128)` slabs across `places` chunks).
+                if places > 1
+                    && state_alloc > 0
+                    && on_device.saturating_add(state_alloc) > max_physical_room(self, parked_drafter)
+                {
+                    places -= 1;
+                    continue;
+                }
                 let mut yielded = true;
                 let mut device_refused = false;
                 let mut claims = Vec::with_capacity(2);
@@ -1749,6 +1883,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         Ok(())
     }
+}
+
+/// Physical device bytes of the pool blocks that `store` must allocate for
+/// `(demands, queued, banks)` under `choice`, rounded to `granularity`.
+fn store_growth_alloc_bytes(
+    store: &mut magnitude_state::StoreBindings,
+    granularity: u64,
+    demands: &[RowDemand],
+    queued: &[RowDemand],
+    banks: usize,
+    choice: GrowthChoice,
+) -> Result<u64, DomainError> {
+    let history_block_held = store
+        .pool()
+        .block_bytes()
+        .checked_next_multiple_of(granularity)
+        .expect("invariant violated: history pool block size overflows");
+    let recurrent_block_held = store
+        .recurrent_pool()
+        .map(|pool| {
+            pool.block_bytes()
+                .checked_next_multiple_of(granularity)
+                .expect("invariant violated: recurrent pool block size overflows")
+        })
+        .unwrap_or(0);
+    let (history_blocks, recurrent_blocks) =
+        store.growth_pool_blocks(demands, queued, banks, choice)?;
+    Ok(history_blocks
+        .checked_mul(history_block_held)
+        .and_then(|history| {
+            recurrent_blocks
+                .checked_mul(recurrent_block_held)
+                .and_then(|recurrent| history.checked_add(recurrent))
+        })
+        .expect("invariant violated: state pool block growth overflows"))
 }
 
 /// The bytes of the load `execution`'s request slot
@@ -2402,6 +2571,94 @@ mod group_demand_tests {
             dev_reclaimed.load(Ordering::SeqCst),
             0,
             "HostStaging relief must NEVER drain the device expert bank"
+        );
+    }
+
+    /// Regression for issue #378 (Bug C): if `provision()` fails at any step
+    /// after `open_group()` opens `self.group_class` (for example `StateCeiling`
+    /// or `grant_state_growth` capacity refusal), `provision()` MUST roll back
+    /// `self.group_class` into `IdleClass` (`CacheKind::GraphSlots`) so permanent
+    /// `CommittedKind::GroupClass` ("Overhead") never leaks and relief/bank
+    /// growth can reclaim 100% of its bytes.
+    #[test]
+    fn provision_failure_after_open_group_closes_group_class_and_keeps_it_reclaimable() {
+        use crate::memory::ledger::{CacheKind, Relief};
+
+        let mut definition = super::super::fixtures::tiny_definition();
+        definition.decoder.context_limit = 2048;
+        let (mut domain, mut bindings) = super::super::fixtures::fixture_with_state_block_granules(
+            definition,
+            super::super::fixtures::limits(512, 4, false),
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            16,
+        );
+        let request = RequestId(901);
+        domain
+            .install_input(request, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = domain.unchained(&mut bindings).expect("no chain is under way");
+        domain.open_state(unchained, request, None, 1).unwrap();
+
+        let make_chunk = |position: usize| Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(1); 512],
+            position,
+            conditioning: None,
+            demand: Demand::NONE,
+            select: Vec::new(),
+            committed: 512,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        domain.plan_successors(vec![make_chunk(512), make_chunk(1024)]);
+
+        // 1. Fail `provision()` after `open_group()` via a tight `StateCeiling`:
+        //    `group_class` MUST be rolled back to `None` (`IdleClass`).
+        let err = domain
+            .provision(&mut bindings, &[make_chunk(0)], Some(1))
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::StateCeiling { .. }),
+            "expected StateCeiling after open_group, got {err:?}"
+        );
+        assert!(
+            domain.group_class.is_none(),
+            "failed provision() must close group_class instead of leaking CommittedKind::GroupClass"
+        );
+        assert_eq!(domain.group_places().get(), 1);
+        let ledger = domain.resources.ledgers().device().clone();
+        let idle_bytes = domain.idle_class.bytes();
+        assert!(
+            idle_bytes > 0 && ledger.estimate().cache_of(CacheKind::GraphSlots) >= idle_bytes,
+            "rolled-back group_class must register as reclaimable CacheKind::GraphSlots (idle={idle_bytes})"
+        );
+        assert!(
+            domain
+                .plan_relief(ResourceKind::DeviceMemory, idle_bytes, Relief::CacheOnly)
+                .is_some(),
+            "relief must be able to reclaim 100% of rolled-back IdleClass bytes"
+        );
+
+        // 2. Directly opening an unchained `group_class` and calling
+        //    `close_unchained_group()` (the path `owner.rs` takes on
+        //    `can_reserve` / `submit_group` refusal) closes it cleanly.
+        domain.open_group(&mut bindings, &[make_chunk(0)]).unwrap();
+        assert!(domain.group_class.is_some());
+        domain.close_unchained_group().unwrap();
+        assert!(
+            domain.group_class.is_none(),
+            "close_unchained_group() must close unchained group_class"
+        );
+
+        // 3. Closing the last request also closes any residual unchained group_class.
+        domain.open_group(&mut bindings, &[make_chunk(0)]).unwrap();
+        assert!(domain.group_class.is_some());
+        domain.close(request).unwrap();
+        assert!(
+            domain.group_class.is_none(),
+            "closing the last request must not leave CommittedKind::GroupClass leaked"
         );
     }
 }

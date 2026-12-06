@@ -750,6 +750,22 @@ impl StateSizer {
         self.state_bytes_at_context_and_conversations(context_limit, self.limits.conversations)
     }
 
+    fn chained_window_state_bytes(
+        &self,
+        context_limit: u64,
+        pass: crate::PassLaunches,
+    ) -> Result<u64, AssessmentError> {
+        ResourcePlanner::chained_window_state_bytes_from_layout(
+            &self.target_history,
+            &self.head_history,
+            context_limit,
+            self.limits,
+            self.capacity_bytes,
+            pass.get(),
+        )
+        .map_err(AssessmentError::Memory)
+    }
+
     fn state_bytes_at_context_and_conversations(
         &self,
         context_limit: u64,
@@ -1177,6 +1193,18 @@ impl StructuralCharge {
             .map_err(AssessmentError::Plan)
     }
 
+    /// Incremental device state-pool bytes demanded by a `pass`-launch prompt
+    /// chain in `Window` history domains beyond what 1-launch `state_bytes`
+    /// reserves (`StateSizer::chained_window_state_bytes`).
+    pub fn chained_window_state_bytes(
+        &self,
+        context_limit: u64,
+        pass: crate::PassLaunches,
+    ) -> Result<u64, AssessmentError> {
+        self.state_sizer
+            .chained_window_state_bytes(context_limit, pass)
+    }
+
     /// Single-owner derivation of `DeviceProcessBytes` from a backend, driver
     /// identity, kernel count, certified graph binding constants, device
     /// allocations, per-component weight/state demand, and optional budget
@@ -1529,11 +1557,12 @@ impl StructuralCharge {
         pricing: crate::platform::GraphPricing,
     ) -> Result<AssessmentMemoryCharge, AssessmentError> {
         let state_bytes = self.state_bytes_at_context(context_limit)?;
-        self.charge_with_state_and_pricing(state_bytes, draft, pricing)
+        self.charge_with_state_and_pricing(context_limit, state_bytes, draft, pricing)
     }
 
     fn charge_with_state_and_pricing(
         &self,
+        context_limit: u64,
         state_bytes: (u64, u64),
         draft: &ExecutionPlanDraft,
         pricing: crate::platform::GraphPricing,
@@ -1593,10 +1622,11 @@ impl StructuralCharge {
                 load_largest_allocation,
             )
         };
-        let idle_class_demand = self
+        let held_pass = self.graph.target.group_demand.most();
+        let mut idle_class_demand = self
             .graph
             .idle_class_demand(
-                self.graph.target.group_demand.most(),
+                held_pass,
                 draft.policy().limits(),
                 load,
                 seismic::mirrors_upload_to_device(
@@ -1606,6 +1636,17 @@ impl StructuralCharge {
                 pricing.cost(),
             )
             .map_err(AssessmentError::Plan)?;
+        let chained_window = self.chained_window_state_bytes(context_limit, held_pass)?;
+        if chained_window > 0 {
+            idle_class_demand.device = idle_class_demand
+                .device
+                .checked_add(chained_window)
+                .ok_or_else(|| {
+                    AssessmentError::Memory(
+                        "idle class demand with chained window state overflows".to_owned(),
+                    )
+                })?;
+        }
         self.compose_charge(
             state_bytes,
             components,
@@ -2223,7 +2264,7 @@ pub fn assess_execution_fit_with_priced_bank(
         Some(resident) => {
             let charge = resident
                 .structure
-                .charge_with_state_and_pricing(state_bytes, &resident.draft, pricing)?;
+                .charge_with_state_and_pricing(context_limit, state_bytes, &resident.draft, pricing)?;
             let fit = budget.fit(topology, device, &charge)?;
             if holds(&fit) {
                 return fits_with_bank(&resident.structure, resident.draft.load(), None, &charge, fit);
