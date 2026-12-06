@@ -42,7 +42,7 @@ use crate::chat::{
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
 use crate::sampling::{SamplingRequest, sampling};
 use crate::source::{GenerationEvent, GenerationStream, LoadProgress, ModelLoadProgress};
-use crate::{Serving, include_progress, media, unix_timestamp, with_request_id};
+use crate::{Serving, include_progress, media, unix_timestamp, wire, with_request_id};
 
 pub use schema::{
     FunctionCallOutput, FunctionCallOutputPart, IncompleteDetails, ResponseContentPart,
@@ -75,14 +75,14 @@ mod schema {
         pub max_output_tokens: Option<u32>,
         pub temperature: Option<f32>,
         pub top_p: Option<f32>,
-        pub seed: Option<u32>,
+        pub seed: Option<i64>,
         pub tools: Option<Vec<ResponseTool>>,
         #[schema(value_type = Object, nullable = false)]
         pub tool_choice: Option<ResponseToolChoice>,
         pub parallel_tool_calls: Option<bool>,
         pub reasoning: Option<ResponseReasoning>,
         pub text: Option<ResponseText>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub stream: bool,
         pub store: Option<bool>,
         pub metadata: Option<Map<String, Value>>,
@@ -249,9 +249,9 @@ mod schema {
         pub id: Option<String>,
         #[serde(default)]
         pub status: Option<String>,
-        #[serde(default, deserialize_with = "null_as_empty")]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub content: Vec<ResponseReasoningInputContent>,
-        #[serde(default, deserialize_with = "null_as_empty")]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub summary: Vec<ResponseReasoningInputContent>,
         #[serde(default)]
         pub encrypted_content: Option<String>,
@@ -349,7 +349,7 @@ mod schema {
         },
         OutputText {
             text: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             annotations: Vec<Value>,
         },
         InputImage {
@@ -362,7 +362,8 @@ mod schema {
         pub r#type: ResponseFunctionType,
         pub name: String,
         pub description: Option<String>,
-        pub parameters: Map<String, Value>,
+        #[serde(default)]
+        pub parameters: Option<Value>,
         pub strict: Option<bool>,
     }
 
@@ -401,18 +402,20 @@ mod schema {
 
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct ResponseText {
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub format: ResponseTextFormat,
     }
 
-    #[derive(Debug, Deserialize, ToSchema)]
+    #[derive(Debug, Default, Deserialize, ToSchema)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ResponseTextFormat {
+        #[default]
         Text,
         JsonObject,
         JsonSchema {
             name: String,
             schema: Map<String, Value>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             strict: bool,
         },
     }
@@ -1078,16 +1081,6 @@ pub enum ResponseInputItem {
     FunctionCallOutput(ResponseFunctionCallOutput),
 }
 
-/// A replayed list that a client re-serialized as `null` (Codex does for the
-/// reasoning fields we omit) is empty.
-fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 impl PartialSchema for ResponseInputItem {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
         AnyOfBuilder::new()
@@ -1200,11 +1193,22 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
     let mut definitions = Vec::new();
     for tool in request.tools.unwrap_or_default() {
         match tool {
-            ResponseTool::Function(function) => definitions.push(ToolDefinition {
-                name: function.name,
-                description: function.description,
-                parameters: JsonSchema::new(function.parameters).map_err(invalid)?,
-            }),
+            ResponseTool::Function(function) => {
+                let parameters = match function.parameters {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(parameters)) => parameters,
+                    Some(_) => {
+                        return Err(ApiError::invalid(
+                            "tool function parameters must be a JSON Schema object",
+                        ));
+                    }
+                };
+                definitions.push(ToolDefinition {
+                    name: function.name,
+                    description: function.description,
+                    parameters: JsonSchema::new(parameters).map_err(invalid)?,
+                });
+            }
             // Opaque declarations are projection-only. The one guard: a
             // function-typed declaration that failed strict parsing must stay
             // a request error, never a silent demotion to non-executable.
@@ -1384,14 +1388,20 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
         match &items[index] {
             ResponseInputItem::Message(ResponseInputMessage { role, content, .. }) => match role {
                 ResponseRole::System | ResponseRole::Developer => {
-                    if !entries.is_empty() || !pending_reasoning.is_empty() {
-                        return Err(ApiError::invalid(
-                            "system and developer messages must precede conversation entries",
-                        ));
-                    }
                     let text = text_content(content)?;
                     if !text.is_empty() {
-                        system.push(text);
+                        if entries.is_empty() && pending_reasoning.is_empty() {
+                            system.push(text);
+                        } else {
+                            if !pending_reasoning.is_empty() {
+                                entries.push(Entry::Assistant(AssistantTurn {
+                                    reasoning: joined(&mut pending_reasoning),
+                                    text: None,
+                                    tool_calls: Vec::new(),
+                                }));
+                            }
+                            entries.push(Entry::User(vec![UserPart::Text(text)]));
+                        }
                     }
                 }
                 ResponseRole::User => {

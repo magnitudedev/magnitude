@@ -21,6 +21,7 @@ pub mod properties;
 pub mod responses;
 mod sampling;
 pub mod source;
+mod wire;
 #[cfg(test)]
 mod tests;
 

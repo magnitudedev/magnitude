@@ -885,7 +885,7 @@ fn responses_rejects_malformed_function_tools_instead_of_demoting_them() {
     let error = responses_request(json!({
         "model": "test-model",
         "input": "hello",
-        "tools": [{ "type": "function", "name": "broken" }]
+        "tools": [{ "type": "function" }]
     }))
     .unwrap_err();
     assert_eq!(error.body.message, "malformed function tool declaration");
@@ -1520,7 +1520,7 @@ fn every_protocol_samples_with_the_same_defaults() {
 // the same draws; a caller seed is kept, in every protocol.
 #[test]
 fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
-    let chat = |seed: Option<u32>| {
+    let chat = |seed: Option<i64>| {
         let mut body = json!({
             "model": "test-model",
             "messages": [{ "role": "user", "content": "hello" }]
@@ -1530,7 +1530,7 @@ fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
         }
         chat_request(body).unwrap().controls.sampling.seed
     };
-    let responses = |seed: Option<u32>| {
+    let responses = |seed: Option<i64>| {
         let mut body = json!({ "model": "test-model", "input": "hello" });
         if let Some(seed) = seed {
             body["seed"] = json!(seed);
@@ -1542,7 +1542,7 @@ fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
             .sampling
             .seed
     };
-    let anthropic = |seed: Option<u32>| {
+    let anthropic = |seed: Option<i64>| {
         let mut body = json!({
             "model": "test-model",
             "max_tokens": 16,
@@ -1558,10 +1558,12 @@ fn an_omitted_seed_is_fresh_per_request_and_an_explicit_seed_is_kept() {
             .sampling
             .seed
     };
-    for seeded in [&chat as &dyn Fn(Option<u32>) -> u64, &responses, &anthropic] {
+    for seeded in [&chat as &dyn Fn(Option<i64>) -> u64, &responses, &anthropic] {
         assert_ne!(seeded(None), seeded(None));
+        assert_ne!(seeded(Some(-1)), seeded(Some(-1)));
         assert_eq!(seeded(Some(7)), 7);
         assert_eq!(seeded(Some(7)), seeded(Some(7)));
+        assert_eq!(seeded(Some(5_000_000_000)), 5_000_000_000);
     }
 }
 
@@ -1703,6 +1705,363 @@ fn normalizes_disabled_aliases_to_the_none_effort() {
             effort: "none".into()
         }
     );
+}
+
+#[test]
+fn chat_reasoning_object_and_enable_thinking_share_single_reasoning_intent() {
+    let adapt = |patch: Value| {
+        let mut body = json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        for (key, value) in patch.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        chat_request(body)
+    };
+
+    // Valid reasoning object & enable_thinking combinations.
+    let effort_none = adapt(json!({"reasoning": {"effort": "none"}})).unwrap();
+    assert_eq!(
+        effort_none.input.reasoning,
+        ReasoningIntent::Effort {
+            effort: "none".into()
+        }
+    );
+    assert_eq!(effort_none.controls.reasoning_budget, None);
+
+    let effort_budget =
+        adapt(json!({"reasoning": {"effort": "extra-high", "max_tokens": 128}})).unwrap();
+    assert_eq!(
+        effort_budget.input.reasoning,
+        ReasoningIntent::Effort {
+            effort: "xhigh".into()
+        }
+    );
+    assert_eq!(
+        effort_budget.controls.reasoning_budget.map(|b| b.get()),
+        Some(128)
+    );
+
+    let disabled = adapt(json!({"reasoning": {"enabled": false}})).unwrap();
+    assert_eq!(disabled.input.reasoning, ReasoningIntent::Disabled);
+
+    let disabled_with_none =
+        adapt(json!({"reasoning": {"enabled": false, "effort": "none"}})).unwrap();
+    assert_eq!(
+        disabled_with_none.input.reasoning,
+        ReasoningIntent::Effort {
+            effort: "none".into()
+        }
+    );
+
+    let enabled = adapt(json!({"reasoning": {"enabled": true, "max_tokens": 64}})).unwrap();
+    assert_eq!(enabled.input.reasoning, ReasoningIntent::Enabled);
+    assert_eq!(enabled.controls.reasoning_budget.map(|b| b.get()), Some(64));
+
+    let enabled_effort =
+        adapt(json!({"reasoning": {"enabled": true, "effort": "low"}})).unwrap();
+    assert_eq!(
+        enabled_effort.input.reasoning,
+        ReasoningIntent::Effort {
+            effort: "low".into()
+        }
+    );
+
+    let qoder_off = adapt(json!({"enable_thinking": false})).unwrap();
+    assert_eq!(qoder_off.input.reasoning, ReasoningIntent::Disabled);
+
+    let qoder_on = adapt(json!({"enable_thinking": true, "thinking_budget_tokens": 32})).unwrap();
+    assert_eq!(qoder_on.input.reasoning, ReasoningIntent::Enabled);
+    assert_eq!(qoder_on.controls.reasoning_budget.map(|b| b.get()), Some(32));
+
+    let empty_reasoning = adapt(json!({"reasoning": {}})).unwrap();
+    assert_eq!(empty_reasoning.input.reasoning, ReasoningIntent::ModelDefault);
+
+    // Conflicting & invalid combinations.
+    for invalid in [
+        json!({"reasoning_effort": "high", "reasoning": {"effort": "high"}}),
+        json!({"enable_thinking": false, "reasoning": {"enabled": false}}),
+        json!({"enable_thinking": true, "reasoning_effort": "high"}),
+        json!({"thinking_budget_tokens": 64, "reasoning": {"max_tokens": 64}}),
+        json!({"reasoning": {"effort": "high"}, "chat_template_kwargs": {"enable_thinking": true}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"reasoning": {"enabled": false, "effort": "high"}}),
+        json!({"reasoning": {"enabled": false, "max_tokens": 64}}),
+        json!({"reasoning": {"enabled": false}, "thinking_budget_tokens": 64}),
+        json!({"reasoning": {"enabled": true, "effort": "none"}}),
+        json!({"reasoning": {"effort": "none", "max_tokens": 64}}),
+        json!({"enable_thinking": false, "thinking_budget_tokens": 64}),
+        json!({"reasoning": {"max_tokens": 0}}),
+    ] {
+        assert!(
+            adapt(invalid.clone()).is_err(),
+            "conflicting reasoning payload must be rejected: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn chat_accepts_qoder_and_go_sdk_compat_payload() {
+    let adapted = adapt_request(request_from_json(json!({
+        "model": "test-model",
+        "stream": null,
+        "n": null,
+        "cache_prompt": null,
+        "enable_thinking": false,
+        "seed": -1,
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    { "type": "text", "text": "You are Qoder. " },
+                    { "type": "text", "text": "Be precise." }
+                ]
+            },
+            {
+                "role": "developer",
+                "content": [{ "type": "text", "text": "Follow workspace rules." }]
+            },
+            { "role": "user", "content": "ping the server" },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "Calling ping." },
+                    { "type": "refusal", "refusal": " (no external network)" }
+                ],
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "ping", "arguments": "{}" }
+                }]
+            },
+            { "role": "tool", "tool_call_id": "call_1", "content": null },
+            {
+                "role": "developer",
+                "content": [{ "type": "text", "text": "Mid-turn reminder." }]
+            },
+            {
+                "role": "assistant",
+                "content": "Done.",
+                "tool_calls": null
+            },
+            { "role": "user", "content": "thanks" }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": { "name": "ping" }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "list_files",
+                    "parameters": {
+                        "type": "object",
+                        "properties": null,
+                        "required": null
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "noop",
+                    "parameters": null
+                }
+            }
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "reply",
+                "schema": { "type": "object", "required": null },
+                "strict": null
+            }
+        }
+    })))
+    .unwrap();
+
+    assert_eq!(adapted.delivery, ChatDelivery::Complete);
+    let request = adapted.request;
+    assert_eq!(request.input.reasoning, ReasoningIntent::Disabled);
+    assert_eq!(
+        request.controls.prompt_cache,
+        PromptCache::Allowed { partition: None }
+    );
+    assert_eq!(
+        request.input.conversation.system(),
+        Some("You are Qoder. Be precise.\nFollow workspace rules.")
+    );
+    assert_eq!(request.input.conversation.entries().len(), 5);
+    let first_assistant = assistant(&request, 1);
+    assert_eq!(
+        first_assistant.text.as_deref(),
+        Some("Calling ping. (no external network)")
+    );
+    assert!(first_assistant.tool_calls[0].result.is_empty());
+    assert_eq!(
+        user(&request, 2),
+        [UserPart::Text("Mid-turn reminder.".into())]
+    );
+    assert_eq!(assistant(&request, 3).text.as_deref(), Some("Done."));
+    assert_eq!(request.input.tools.definitions().len(), 3);
+    assert!(request.input.tools.definitions()[0]
+        .parameters
+        .source()
+        .is_empty());
+    assert!(request.input.tools.definitions()[2]
+        .parameters
+        .source()
+        .is_empty());
+}
+
+#[test]
+fn chat_validates_content_parts_by_role_and_rejects_bad_tool_parameters() {
+    // System, developer, and assistant reject image_url parts.
+    for role in ["system", "developer", "assistant"] {
+        let error = chat_request(json!({
+            "model": "test-model",
+            "messages": [
+                {
+                    "role": role,
+                    "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } }]
+                },
+                { "role": "user", "content": "hi" }
+            ]
+        }))
+        .unwrap_err();
+        assert!(error.body.message.contains("images are not valid"), "{role}: {}", error.body.message);
+    }
+
+    // Refusal parts are rejected outside assistant messages.
+    for role in ["system", "developer", "user"] {
+        let error = chat_request(json!({
+            "model": "test-model",
+            "messages": [
+                {
+                    "role": role,
+                    "content": [{ "type": "refusal", "refusal": "nope" }]
+                },
+                { "role": "user", "content": "hi" }
+            ]
+        }))
+        .unwrap_err();
+        assert!(error.body.message.contains("refusal"), "{role}: {}", error.body.message);
+    }
+
+    // Non-object tool parameters are still rejected.
+    let error = chat_request(json!({
+        "model": "test-model",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [{ "type": "function", "function": { "name": "bad", "parameters": "not-an-object" } }]
+    }))
+    .unwrap_err();
+    assert!(error.body.message.contains("JSON Schema object"));
+}
+
+#[test]
+fn responses_accepts_optional_parameters_nullable_defaults_text_without_format_and_mid_developer() {
+    let adapted = responses::adapt(
+        serde_json::from_value(json!({
+            "model": "test-model",
+            "stream": null,
+            "text": { "verbosity": "low" },
+            "tools": [
+                { "type": "function", "name": "ping" },
+                { "type": "function", "name": "reset", "parameters": null }
+            ],
+            "input": [
+                { "role": "user", "content": "start" },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "ok", "annotations": null }]
+                },
+                { "role": "developer", "content": "mid-turn rule" },
+                { "role": "user", "content": "continue" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(adapted.request.input.output, OutputFormat::Text);
+    assert_eq!(adapted.request.input.tools.definitions().len(), 2);
+    assert!(adapted.request.input.tools.definitions()[0]
+        .parameters
+        .source()
+        .is_empty());
+    assert_eq!(adapted.request.input.conversation.entries().len(), 4);
+    assert_eq!(
+        user(&adapted.request, 2),
+        [UserPart::Text("mid-turn rule".into())]
+    );
+
+    // Explicit null format and null strict on json_schema also work.
+    let null_format = responses_request(json!({
+        "model": "test-model",
+        "text": { "format": null },
+        "input": "hi"
+    }))
+    .unwrap();
+    assert_eq!(null_format.input.output, OutputFormat::Text);
+
+    let null_strict = responses_request(json!({
+        "model": "test-model",
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "ans",
+                "schema": { "type": "object", "required": null },
+                "strict": null
+            }
+        },
+        "input": "hi"
+    }))
+    .unwrap();
+    assert!(matches!(null_strict.input.output, OutputFormat::JsonSchema { .. }));
+
+    // Non-object parameters on Responses function tool are rejected.
+    assert!(responses_request(json!({
+        "model": "test-model",
+        "input": "hi",
+        "tools": [{ "type": "function", "name": "bad", "parameters": 42 }]
+    }))
+    .is_err());
+}
+
+#[test]
+fn anthropic_accepts_empty_system_nullable_defaults_and_empty_text_blocks() {
+    for system in [json!(""), json!([]), json!([{ "type": "text", "text": "" }])] {
+        let request = anthropic_request(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "system": system,
+            "stop_sequences": null,
+            "stream": null,
+            "tools": null,
+            "tool_choice": { "type": "auto", "disable_parallel_tool_use": null },
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "" }, { "type": "text", "text": "hello" }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "" }] },
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "" },
+                    { "type": "tool_use", "id": "toolu_1", "name": "ping", "input": {} }
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "", "is_error": null },
+                    { "type": "text", "text": "" }
+                ] }
+            ]
+        }))
+        .unwrap();
+        assert!(request.input.conversation.system().is_none());
+        assert_eq!(request.input.conversation.entries().len(), 2);
+        assert_eq!(user(&request, 0), [UserPart::Text("hello".into())]);
+        let turn = assistant(&request, 1);
+        assert!(turn.reasoning.is_none());
+        assert!(turn.tool_calls[0].result.is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
