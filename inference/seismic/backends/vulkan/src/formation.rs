@@ -1405,8 +1405,17 @@ impl DirectModule {
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
-        let (mut module, data) = Self::created(device, entries, &[], vk::PipelineCreateFlags::empty())?
-            .expect("a creation that may compile never reports that it would have to");
+        let (mut module, data) = Self::created(
+            device,
+            entries,
+            &[],
+            vk::PipelineCreateFlags::empty(),
+            |vulkan, cache| {
+                unsafe { vulkan.get_pipeline_cache_data(cache) }
+                    .map_err(|error| toolchain(format!("vkGetPipelineCacheData failed: {error}")))
+            },
+        )?
+        .expect("a creation that may compile never reports that it would have to");
         module.read_statistics()?;
         Ok((module, data))
     }
@@ -1422,11 +1431,12 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         pipelines: &[u8],
     ) -> Result<Option<Self>, NativeCompilationError> {
-        let Some((mut module, _)) = Self::created(
+        let Some((mut module, ())) = Self::created(
             device,
             entries,
             pipelines,
             vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            |_, _| Ok(()),
         )?
         else {
             return Ok(None);
@@ -1436,14 +1446,16 @@ impl DirectModule {
     }
 
     /// The pipelines of `entries`, created in a cache that starts as
-    /// `kept`, and what the cache then holds; `None` where `flags` forbid
-    /// compiling and a pipeline would need it.
-    fn created(
+    /// `kept`, with `after` run against the cache before it is destroyed
+    /// (only [`DirectModule::compile`] reads the serialized cache data back);
+    /// `None` where `flags` forbid compiling and a pipeline would need it.
+    fn created<T>(
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
         kept: &[u8],
         flags: vk::PipelineCreateFlags,
-    ) -> Result<Option<(Self, Vec<u8>)>, NativeCompilationError> {
+        after: impl FnOnce(&ash::Device, vk::PipelineCache) -> Result<T, NativeCompilationError>,
+    ) -> Result<Option<(Self, T)>, NativeCompilationError> {
         let mut module = Self {
             device: device.clone(),
             pipelines: Vec::with_capacity(entries.len()),
@@ -1459,12 +1471,11 @@ impl DirectModule {
         .map_err(|error| toolchain(format!("vkCreatePipelineCache failed: {error}")))?;
         let created = module.create(cache, entries, flags).and_then(|served| {
             served
-                .then(|| unsafe { vulkan.get_pipeline_cache_data(cache) })
+                .then(|| after(vulkan, cache))
                 .transpose()
-                .map_err(|error| toolchain(format!("vkGetPipelineCacheData failed: {error}")))
         });
         unsafe { vulkan.destroy_pipeline_cache(cache, None) };
-        Ok(created?.map(|data| (module, data)))
+        Ok(created?.map(|value| (module, value)))
     }
 
     /// Create every pipeline of `entries` in order; `false`, with the

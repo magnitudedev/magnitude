@@ -376,3 +376,173 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
         requests.len()
     );
 }
+
+/// Regression check for Issue #371: Qwen4 BF16 vision projector kernels
+/// (`vision_patch_stem` across all 3 launches, `vision_linear`) and `Q3_K`
+/// routed / attention / stream-mix kernels form cleanly with Vulkan Memory
+/// Model enabled under `AMD_PROPRIETARY` (`merge_maximal_reconvergence_returns`).
+#[test]
+fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
+    use seismic::coverage::{Formation, Forming, Target, Verdict};
+    use std::time::Instant;
+
+    struct AmdProprietaryVerifier;
+    impl Forming for AmdProprietaryVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(base) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let mut amd_proprietary = base;
+            amd_proprietary.maximal_reconvergence = true;
+            amd_proprietary.merge_maximal_reconvergence_returns = true;
+            amd_proprietary.inline_calls = false;
+
+            const OP_MEMORY_MODEL: u32 = 14;
+            const MEMORY_MODEL_VULKAN: u32 = 3;
+            for entry in &formation.program.entries {
+                let began = Instant::now();
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    amd_proprietary.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[AMD_PROPRIETARY] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[AMD_PROPRIETARY] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut at = 5;
+                let mut saw_vmm = false;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    if opcode == OP_MEMORY_MODEL && words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN {
+                        saw_vmm = true;
+                        break;
+                    }
+                    at += words;
+                }
+                if !saw_vmm {
+                    return Verdict::Failed(format!(
+                        "[AMD_PROPRIETARY] {} missing OpMemoryModel ... Vulkan",
+                        entry.symbol
+                    ));
+                }
+                eprintln!(
+                    "[AMD_PROPRIETARY] formed `{}`: {} words in {:.1} ms",
+                    entry.symbol,
+                    module.len(),
+                    began.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let g3 = Element::named("gguf_q3_k").unwrap();
+    let w3 = Element::named("q3k@rows16").unwrap();
+    let b = Element::bf16();
+    let h = Element::f16();
+    let f = Element::f32();
+
+    let requests = vec![
+        request(
+            "vision_patch_stem",
+            &[("W0", b), ("W1", b), ("B", f), ("PE", f)],
+            &[("C", 3), ("S", 1), ("P", 16), ("H", 1152), ("NB", 1), ("NT", 1)],
+        ),
+        request(
+            "vision_patch_stem",
+            &[("W0", b), ("W1", b), ("B", f), ("PE", f)],
+            &[("C", 3), ("S", 0), ("P", 16), ("H", 1152), ("NB", 1), ("NT", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", h), ("W", b), ("B", f), ("Y", h)],
+            &[("N", 3456), ("K", 1152), ("NB", 1), ("NR", 0), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", h), ("W", b), ("B", f), ("Y", f)],
+            &[("N", 1152), ("K", 1152), ("NB", 1), ("NR", 1), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "routed_route_shared",
+            &[("A", b), ("NW", b), ("RW", b), ("SRW", f), ("SGW", w3), ("SUW", w3)],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("E", 256), ("K", 8), ("S", 512), ("ES", 0)],
+        ),
+        request(
+            "routed_route_streamed",
+            &[("A", b), ("NW", b), ("RW", b), ("SRW", f), ("SGW", w3), ("SUW", w3)],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("E", 256), ("K", 8), ("S", 512), ("ES", 0), ("TM", 256)],
+        ),
+        request(
+            "routed_output",
+            &[("A", b), ("EDW", w3), ("SDW", w3), ("NW", b)],
+            &[("H", 2048), ("K", 8), ("F", 512), ("SN", 1), ("IN", 0), ("S", 512)],
+        ),
+        request(
+            "routed_gate_up_part",
+            &[("A", b), ("EGW", w3), ("EUW", w3)],
+            &[("H", 2048), ("K", 8), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "routed_experts",
+            &[("A", b), ("EGW", w3), ("EUW", w3), ("EDW", w3)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "attention_project",
+            &[
+                ("A", b), ("NW", b), ("QW", w3), ("GW", w3), ("KW", w3), ("VW", w3),
+                ("IQW", w3), ("IKW", w3), ("Y", b), ("IY", b),
+            ],
+            &[
+                ("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 4096), ("GR", 4096),
+                ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0),
+                ("KS", 0), ("VS", 0),
+            ],
+        ),
+        request(
+            "stream_mix_down",
+            &[("A", b), ("NW", b), ("DW", w3), ("IW", b)],
+            &[("H", 2048), ("S", 4), ("LR", 32), ("C", 0)],
+        ),
+        request(
+            "routed_round",
+            &[("SG", g3), ("SU", g3), ("SD", g3), ("UG", w3), ("UU", w3), ("UD", w3)],
+            &[],
+        ),
+        request(
+            "routed_land",
+            &[("SG", g3), ("SU", g3), ("SD", g3), ("UG", w3), ("UU", w3), ("UD", w3), ("A", b)],
+            &[("K", 8)],
+        ),
+    ];
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &AmdProprietaryVerifier,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed AMD_PROPRIETARY VMM formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}

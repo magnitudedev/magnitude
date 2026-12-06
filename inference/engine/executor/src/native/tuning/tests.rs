@@ -472,6 +472,112 @@ fn the_mandatory_phase_forms_the_untuned_entries_the_count_met() {
     assert!(tuner.search().unwrap().conclude().is_empty());
 }
 
+/// Regression check for Issue #371: `Specializer::form` in `Mode::CountUntuned`
+/// must collect zero-parameter `tuned*` entries (such as `vision_patch_stem` /
+/// `vision_linear` on Vulkan or `routed_group` on CPU) into `UntunedEntries`
+/// without duplicating parameterized units that `Tuner::tune` already tracks.
+#[test]
+fn count_untuned_records_zero_parameter_tuned_entries_without_duplicating_parameterized_units() {
+    use super::routed::{RoutedGroupTuning, RoutedShape};
+    use crate::native::specialization::{Specializer, Tuning};
+
+    let device = crate::test_support::open_backend(
+        &seismic::Devices::discover(&[]).unwrap(),
+        BackendName::Cpu,
+    )
+    .unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let recorder = Recorder::default();
+    let dense_impl = dense_output_implementation(&device);
+    let dense_statics = [("DS", 0)]
+        .into_iter()
+        .fold(NativeSpecialization::new(), |spec, (name, value)| {
+            spec.with_static(name, value)
+        });
+    let parameterized_case = FakeCase::new(&dense_impl, &dense_statics, "parameterized");
+    let invocations = fixture_invocations(&parameterized_case, &dense_statics, LIMITS);
+    let tuner = Tuner::count(
+        &charges,
+        TuningContext {
+            definition: &definition,
+            weights: &ZeroTuningWeights,
+            observer: &recorder,
+            cache: None,
+            numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+            settings: TuningSettings::STANDARD,
+        },
+        LIMITS,
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+        invocations,
+    );
+    let mut tuning = Tuning::Tuner(tuner);
+    let mut spec = Specializer::count_untuned(&device, Default::default());
+
+    let group_case = RoutedGroupTuning {
+        shape: RoutedShape {
+            hidden: 64,
+            experts: 8,
+            selected: 2,
+            features: 64,
+            shared: 0,
+        },
+        layers: 1,
+    };
+    // `routed_group` declares no tuning parameters on CPU: both `tuned` and
+    // `tuned_ranges` must collect it into `UntunedEntries` (deduplicated once).
+    assert!(spec.tuned(&mut tuning, &group_case).unwrap().is_none());
+    assert!(
+        spec.tuned_ranges(&mut tuning, 1..9, group_case)
+            .unwrap()
+            .is_none()
+    );
+    // `dense_output` (`FakeCase`) declares tuning parameters on CPU:
+    // `Tuner::count` tracks it, so `UntunedEntries` must NOT duplicate it.
+    assert!(
+        spec.tuned(&mut tuning, &parameterized_case)
+            .unwrap()
+            .is_none()
+    );
+
+    let untuned = spec.into_untuned();
+    assert_eq!(
+        untuned.len(),
+        1,
+        "expected exactly one untuned formation for zero-parameter routed_group"
+    );
+    assert!(
+        untuned
+            .formed()
+            .iter()
+            .any(|request| request.entry == "routed_group"),
+        "expected routed_group request in UntunedEntries"
+    );
+    assert!(
+        !untuned
+            .formed()
+            .iter()
+            .any(|request| request.entry == "dense_output"),
+        "parameterized dense_output must not be duplicated in UntunedEntries"
+    );
+    let tuner = tuning.into_tuner().census(untuned).unwrap();
+    assert!(
+        recorder
+            .0
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, TuningEvent::Untuned { programs: 1, .. })),
+        "expected census to form the zero-parameter tuned entry via UntunedEntries: {:?}",
+        recorder.0.borrow()
+    );
+    drop(tuner);
+}
+
 #[test]
 fn the_tuning_cache_key_is_what_a_result_is_valid_for() {
     let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
