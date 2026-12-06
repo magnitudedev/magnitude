@@ -10,9 +10,12 @@ import {
   bunTargetToRipgrepTarget,
   getTargetInfo,
 } from "../../../../scripts/release-target"
-import { run, windowsExecutableResources } from "./common"
+import { Effect } from "effect"
+import { BunContext } from "@effect/platform-bun"
+import { patchWindowsExecutableMetadata, run, windowsExecutableResources } from "./common"
 import { ACN_EXECUTABLE_NAME } from "../../src/executables"
 import { compileAppleBun, runAppleBuild } from "../apple/compile-bun"
+import { signWindowsCode } from "./windows-signing"
 
 const PROJECT_ROOT = resolve(import.meta.dirname, "../../../..")
 const RG_EMBED = resolve(PROJECT_ROOT, "packages/ripgrep/src/rg-embed.ts")
@@ -68,11 +71,16 @@ export const buildAcnBinary = async (target: string): Promise<string> => {
     `${ACN_EXECUTABLE_NAME}${info.executableExt}`,
   )
   await mkdir(resolve(PROJECT_ROOT, "bin"), { recursive: true })
-  await downloadRg(
+  const rgBinary = await downloadRg(
     resolve(PROJECT_ROOT, "packages/ripgrep/bin"),
     bunTargetToRipgrepTarget(target),
   )
   if (info.platform === "darwin") return withWebAppEmbed(() => withRipgrepEmbed(false, () => runAppleBuild(compileAppleBun(resolve(PROJECT_ROOT, "packages/acn/src/binary.ts"), binary, target, "acn"))))
+  // Sign ripgrep before Bun embeds it so both the `.bun` payload and the runtime-extracted
+  // `rg.exe` carry a valid Authenticode signature rather than dropping an unsigned binary.
+  if (info.platform === "windows") {
+    await Effect.runPromise(signWindowsCode(rgBinary).pipe(Effect.provide(BunContext.layer)))
+  }
   const resources = await windowsExecutableResources(info.platform, "Magnitude service")
   await withWebAppEmbed(() => withRipgrepEmbed(info.platform === "windows", () =>
     run([
@@ -85,5 +93,10 @@ export const buildAcnBinary = async (target: string): Promise<string> => {
       ...resources,
     ], { cwd: PROJECT_ROOT }),
   ))
+  await patchWindowsExecutableMetadata(info.platform, binary, {
+    description: "Magnitude service",
+    internalName: ACN_EXECUTABLE_NAME,
+    originalFilename: `${ACN_EXECUTABLE_NAME}.exe`,
+  })
   return binary
 }
