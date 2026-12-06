@@ -862,6 +862,13 @@ pub mod device {
         ) -> Result<crate::native::GraphHold, seismic_compiler::errors::ExecutionError> {
             crate::native::GraphHold::whole_step(self, launches_per_graph, graphs)
         }
+        /// Reserve an exact private [`GraphCensus`] in this device's graph ledger.
+        pub fn hold_whole_step_census(
+            self: &Arc<Self>,
+            census: seismic_compiler::graph_cost::GraphCensus,
+        ) -> Result<crate::native::GraphHold, seismic_compiler::errors::ExecutionError> {
+            crate::native::GraphHold::whole_step_census(self, census)
+        }
         /// Cumulative host wall time (seconds) spent recording/instantiating
         /// graphs on this device.
         pub fn graph_record_seconds(&self) -> f64 {

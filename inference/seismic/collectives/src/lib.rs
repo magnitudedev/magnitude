@@ -19,8 +19,10 @@ pub use dtype::{
 pub use group::{
     CollectiveError, CollectiveGraph, CollectiveGroup, CollectiveTransport,
     CollectiveWirePrecision, CudaCollectiveConfig, CudaCollectiveGraph, CudaCollectiveGroup,
-    FailedRankDisposition, FlightTicket, HostSyncMode, StreamCollectiveTicket, WholeStepGate,
-    LOW_LATENCY_THRESHOLD_BYTES,
+    FailedRankDisposition, FlightTicket, HostSyncMode, PipelinedAllReduceDagOps,
+    PipelinedRxChunkOp, PipelinedTxChunkOp, ReduceRounding, ReduceWriteMode,
+    StreamCollectiveTicket, StreamPhaseProfiler, WholeStepGate, LOW_LATENCY_THRESHOLD_BYTES,
+    PREFILL_PIPE_CHUNKS,
 };
 pub use links::{
     measure_links, DirectedLinkKey, GroupScheduleKey, LinkCurve, LinkMeasureError,

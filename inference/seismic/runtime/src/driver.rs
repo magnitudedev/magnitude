@@ -935,10 +935,12 @@ impl AllocationAccess {
             .chain(self.transfers.iter().map(|(_, fences)| fences))
             .filter_map(|fences| fences.last_use.clone())
             .collect();
-        for (tracker, _) in self.live_whole_steps() {
-            if let Some(ws_use) = tracker.last_use() {
-                if !uses.iter().any(|known| Arc::ptr_eq(known, &ws_use)) {
-                    uses.push(ws_use);
+        if !self.whole_steps.is_empty() {
+            for (tracker, _) in self.live_whole_steps() {
+                if let Some(ws_use) = tracker.last_use() {
+                    if !uses.iter().any(|known| Arc::ptr_eq(known, &ws_use)) {
+                        uses.push(ws_use);
+                    }
                 }
             }
         }
@@ -1158,7 +1160,11 @@ impl Allocation {
             .lock()
             .expect("tensor allocation access lock poisoned");
         loop {
-            let live_ws = state.live_whole_steps();
+            let live_ws = if !state.whole_steps.is_empty() {
+                state.live_whole_steps()
+            } else {
+                Vec::new()
+            };
             let ws_matches = ws_guards.len() == live_ws.len()
                 && ws_guards
                     .iter()
@@ -1239,7 +1245,7 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
-        if queue == DeviceQueue::Native(NativeQueue::Fill) {
+        if queue == DeviceQueue::Native(NativeQueue::Fill) && !state.whole_steps.is_empty() {
             for (tracker, _) in state.live_whole_steps() {
                 tracker.bump_fill_epoch();
             }
@@ -1391,8 +1397,12 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
-        let live_ws = state.live_whole_steps();
-        state.uses().is_empty() && !live_ws.iter().any(|(tracker, _)| tracker.is_quarantined())
+        let has_quarantined_ws = !state.whole_steps.is_empty()
+            && state
+                .live_whole_steps()
+                .iter()
+                .any(|(tracker, _)| tracker.is_quarantined());
+        state.uses().is_empty() && !has_quarantined_ws
     }
 
     /// The newest submitted work of each queue that still uses this
@@ -1434,11 +1444,16 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
-        let live_ws = state.live_whole_steps();
-        let mut ws_guards = Vec::with_capacity(live_ws.len());
-        for (tracker, ws_written) in live_ws {
-            ws_guards.push(tracker.try_acquire_host(write, ws_written)?);
-        }
+        let ws_guards = if !state.whole_steps.is_empty() {
+            let live_ws = state.live_whole_steps();
+            let mut guards = Vec::with_capacity(live_ws.len());
+            for (tracker, ws_written) in live_ws {
+                guards.push(tracker.try_acquire_host(write, ws_written)?);
+            }
+            guards
+        } else {
+            Vec::new()
+        };
         if state.host.conflict(write) || state.device.conflict(write) || state.conflicting_device(write).is_some() {
             return None;
         }

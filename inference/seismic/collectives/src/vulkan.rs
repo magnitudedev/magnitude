@@ -19,9 +19,12 @@
 //!   collapse directly to [`crate::CollectiveGroup::Local`] with zero staging
 //!   buffers, zero waits, zero host threads, and zero graph nodes.
 
-use crate::dtype::{reduce_allreduce_sum_into, CollectiveDType};
+use crate::dtype::{
+    bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits_rn, f32_to_f16_bits_rn,
+    reduce_allreduce_sum_into, CollectiveDType,
+};
 use crate::group::{
-    CollectiveError, CollectiveTransport, HostSyncMode, LOW_LATENCY_THRESHOLD_BYTES,
+    CollectiveError, CollectiveTransport, HostSyncMode, ReduceWriteMode, LOW_LATENCY_THRESHOLD_BYTES,
 };
 use crate::ring::{
     cyclic_geq, CollectiveRing, CommittedFlight, StagedFlight, DEFAULT_RING_SLOTS,
@@ -92,6 +95,34 @@ impl HostStagedParticipantInfo {
             backend: BackendName::Cuda,
             device_id: device_id.into(),
             uses_timeline_semaphore: false,
+        }
+    }
+
+    /// Construct a Metal participant descriptor.
+    pub fn metal(device_id: impl Into<String>) -> Self {
+        Self {
+            backend: BackendName::Metal,
+            device_id: device_id.into(),
+            uses_timeline_semaphore: false,
+        }
+    }
+
+    /// Construct a CPU participant descriptor.
+    pub fn cpu(device_id: impl Into<String>) -> Self {
+        Self {
+            backend: BackendName::Cpu,
+            device_id: device_id.into(),
+            uses_timeline_semaphore: false,
+        }
+    }
+
+    /// Construct a participant descriptor for any [`BackendName`].
+    pub fn for_backend(backend: BackendName, device_id: impl Into<String>) -> Self {
+        match backend {
+            BackendName::Vulkan => Self::vulkan(device_id),
+            BackendName::Cuda => Self::cuda(device_id),
+            BackendName::Metal => Self::metal(device_id),
+            BackendName::Cpu => Self::cpu(device_id),
         }
     }
 }
@@ -693,20 +724,11 @@ pub(crate) fn validate_participants(
                 "rank {rank} has empty device_id"
             )));
         }
-        match info.backend {
-            BackendName::Vulkan => {}
-            BackendName::Cuda if !require_vulkan_only => {}
-            other => {
-                let expected = if require_vulkan_only {
-                    "Vulkan"
-                } else {
-                    "Vulkan or CUDA"
-                };
-                return Err(CollectiveError::InvalidParticipant(format!(
-                    "rank {rank} ({}) uses unsupported backend {other:?} (expected {expected})",
-                    info.device_id
-                )));
-            }
+        if require_vulkan_only && info.backend != BackendName::Vulkan {
+            return Err(CollectiveError::InvalidParticipant(format!(
+                "rank {rank} ({}) uses unsupported backend {:?} (expected Vulkan)",
+                info.device_id, info.backend
+            )));
         }
         let key = (info.backend, info.device_id.clone());
         if !seen.insert(key) {
@@ -1085,6 +1107,69 @@ impl HostStagedCollectiveGroup {
         Ok(flight)
     }
 
+    /// Execute one deterministic FP32 rank-order `0..P-1` `AllReduce(SUM)`
+    /// over caller-supplied host byte slices, writing into `dsts` according to
+    /// `mode` (`OverwriteDst` or `AddResidual`).
+    ///
+    /// Reuses this group's host staging buffer so repeated decode/prefill steps
+    /// perform zero per-call heap allocations once sized.
+    pub fn all_reduce_slices_with_mode(
+        &mut self,
+        dtype: CollectiveDType,
+        count: usize,
+        partials: &[&[u8]],
+        dsts: &mut [&mut [u8]],
+        mode: ReduceWriteMode,
+    ) -> Result<(), CollectiveError> {
+        let ranks = self.ranks();
+        if partials.len() != ranks {
+            return Err(CollectiveError::RankCountMismatch {
+                expected: ranks,
+                actual: partials.len(),
+            });
+        }
+        if dsts.len() != ranks {
+            return Err(CollectiveError::RankCountMismatch {
+                expected: ranks,
+                actual: dsts.len(),
+            });
+        }
+        let payload_bytes = dtype
+            .payload_bytes(count)
+            .ok_or(CollectiveError::CountOverflow { count })?;
+        for (rank, slice) in partials.iter().enumerate() {
+            if slice.len() != payload_bytes {
+                return Err(CollectiveError::InvalidShape(format!(
+                    "rank {rank} partial byte length {} != expected {payload_bytes}",
+                    slice.len()
+                )));
+            }
+        }
+        for (rank, slice) in dsts.iter().enumerate() {
+            if slice.len() != payload_bytes {
+                return Err(CollectiveError::InvalidShape(format!(
+                    "rank {rank} dst byte length {} != expected {payload_bytes}",
+                    slice.len()
+                )));
+            }
+        }
+        if payload_bytes == 0 {
+            return Ok(());
+        }
+
+        // Ensure all in-flight DMA slots are quiescent before reusing or
+        // growing the shared staging buffer.
+        self.drain_all()?;
+        self.staging.ensure_capacity(payload_bytes);
+
+        let reduced = &mut self.staging.slots[0].reduced_stage[..payload_bytes];
+        reduce_allreduce_sum_into(dtype, partials, reduced);
+        for dst in dsts.iter_mut() {
+            apply_reduce_write_mode(dtype, reduced, dst, mode);
+        }
+        Ok(())
+    }
+
     /// Build a reusable low-latency decode replay descriptor capturing
     /// `steps_per_graph` `AllReduce(SUM)` steps across all `P` participants.
     pub fn build_decode_graph(
@@ -1197,6 +1282,81 @@ impl Drop for HostStagedCollectiveGroup {
             }
             if !quiescent {
                 self.staging.retain_slot_backing(slot);
+            }
+        }
+    }
+}
+
+/// Apply `mode` (`OverwriteDst`, `AddResidual`, `OverwriteDstRounded`, or
+/// `AddResidualRounded`) of `reduced` into `dst` in FP32 precision.
+pub(crate) fn apply_reduce_write_mode(
+    dtype: CollectiveDType,
+    reduced: &[u8],
+    dst: &mut [u8],
+    mode: ReduceWriteMode,
+) {
+    debug_assert_eq!(reduced.len(), dst.len());
+    match mode {
+        ReduceWriteMode::OverwriteDst => {
+            dst.copy_from_slice(reduced);
+        }
+        ReduceWriteMode::OverwriteDstRounded(rounding) => match dtype {
+            CollectiveDType::F32 => {
+                let count = dst.len() / 4;
+                for i in 0..count {
+                    let off = i * 4;
+                    let r = f32::from_le_bytes(reduced[off..off + 4].try_into().unwrap());
+                    let rounded = rounding.round_f32(r);
+                    dst[off..off + 4].copy_from_slice(&rounded.to_le_bytes());
+                }
+            }
+            CollectiveDType::F16 | CollectiveDType::Bf16 => {
+                dst.copy_from_slice(reduced);
+            }
+        },
+        ReduceWriteMode::AddResidual | ReduceWriteMode::AddResidualRounded(_) => {
+            let rounding = mode.rounding();
+            let elem_bytes = dtype.element_bytes();
+            let count = dst.len() / elem_bytes;
+            match dtype {
+                CollectiveDType::F32 => {
+                    for i in 0..count {
+                        let off = i * 4;
+                        let r = f32::from_le_bytes(reduced[off..off + 4].try_into().unwrap());
+                        let r = match rounding {
+                            Some(rnd) => rnd.round_f32(r),
+                            None => r,
+                        };
+                        let d = f32::from_le_bytes(dst[off..off + 4].try_into().unwrap());
+                        dst[off..off + 4].copy_from_slice(&(d + r).to_le_bytes());
+                    }
+                }
+                CollectiveDType::F16 => {
+                    for i in 0..count {
+                        let off = i * 2;
+                        let r = f16_bits_to_f32(u16::from_le_bytes(
+                            reduced[off..off + 2].try_into().unwrap(),
+                        ));
+                        let d = f16_bits_to_f32(u16::from_le_bytes(
+                            dst[off..off + 2].try_into().unwrap(),
+                        ));
+                        let out = f32_to_f16_bits_rn(d + r);
+                        dst[off..off + 2].copy_from_slice(&out.to_le_bytes());
+                    }
+                }
+                CollectiveDType::Bf16 => {
+                    for i in 0..count {
+                        let off = i * 2;
+                        let r = bf16_bits_to_f32(u16::from_le_bytes(
+                            reduced[off..off + 2].try_into().unwrap(),
+                        ));
+                        let d = bf16_bits_to_f32(u16::from_le_bytes(
+                            dst[off..off + 2].try_into().unwrap(),
+                        ));
+                        let out = f32_to_bf16_bits_rn(d + r);
+                        dst[off..off + 2].copy_from_slice(&out.to_le_bytes());
+                    }
+                }
             }
         }
     }
@@ -1646,21 +1806,25 @@ mod tests {
         );
         assert!(matches!(non_vk, Err(CollectiveError::InvalidParticipant(_))));
 
-        // 4. Unsupported backend (CPU) rejected by host_staged_cross_backend.
+        // 4. Non-Vulkan backend (CPU) rejected by vulkan_host_staged, but
+        //    accepted by host_staged_cross_backend.
         let (v1, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk-0"), 64);
-        let (cpu, _) = MockEndpoint::new(
-            HostStagedParticipantInfo {
-                backend: BackendName::Cpu,
-                device_id: "cpu-0".into(),
-                uses_timeline_semaphore: false,
-            },
-            64,
-        );
-        let bad_backend = CollectiveGroup::host_staged_cross_backend(
+        let (cpu, _) = MockEndpoint::new(HostStagedParticipantInfo::cpu("cpu-0"), 64);
+        let bad_vk = CollectiveGroup::vulkan_host_staged(
             HostStagedConfig::new(),
             vec![Box::new(v1), Box::new(cpu)],
         );
-        assert!(matches!(bad_backend, Err(CollectiveError::InvalidParticipant(_))));
+        assert!(matches!(bad_vk, Err(CollectiveError::InvalidParticipant(_))));
+
+        let (v2, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk-0"), 64);
+        let (cpu2, _) = MockEndpoint::new(HostStagedParticipantInfo::cpu("cpu-0"), 64);
+        let mixed_ok = CollectiveGroup::host_staged_cross_backend(
+            HostStagedConfig::new(),
+            vec![Box::new(v2), Box::new(cpu2)],
+        )
+        .expect("host_staged_cross_backend accepts mixed Vulkan + CPU");
+        assert_eq!(mixed_ok.rank_count(), 2);
+        assert!(mixed_ok.as_host_staged().unwrap().is_mixed_backend());
 
         // 5. Empty device_id rejected.
         let (empty_id, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("   "), 64);
@@ -2141,6 +2305,165 @@ mod tests {
                 !slot0_freed.load(Ordering::Acquire),
                 "Uncertain slot backing MUST be retained on drop"
             );
+        }
+    }
+
+    #[test]
+    fn host_staged_slices_with_mode_overwrite_and_add_residual_mixed_backends() {
+        let (e0, _) = MockEndpoint::new(HostStagedParticipantInfo::vulkan("vk-0"), 64);
+        let (e1, _) = MockEndpoint::new(HostStagedParticipantInfo::cuda("cuda:0"), 64);
+        let (e2, _) = MockEndpoint::new(HostStagedParticipantInfo::metal("metal-0"), 64);
+        let (e3, _) = MockEndpoint::new(HostStagedParticipantInfo::cpu("cpu:rank3"), 64);
+
+        let mut group = CollectiveGroup::host_staged_cross_backend(
+            HostStagedConfig::new(),
+            vec![Box::new(e0), Box::new(e1), Box::new(e2), Box::new(e3)],
+        )
+        .expect("4-backend mixed group");
+        assert_eq!(group.rank_count(), 4);
+        assert!(group.as_host_staged().unwrap().is_mixed_backend());
+
+        let count = 8usize;
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let decode_f32 = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        let p0 = encode_f32(&[1.0, -2.0, 0.5, 4.0, 1e-3, -0.25, 7.0, 0.0]);
+        let p1 = encode_f32(&[2.0, 5.0, -0.5, -1.0, 2e-3, 0.75, -3.0, 1.5]);
+        let p2 = encode_f32(&[-0.5, 1.0, 3.0, 0.25, -1e-3, 0.5, 2.0, -0.5]);
+        let p3 = encode_f32(&[0.25, -0.5, 1.0, 2.75, 4e-3, -1.0, -6.0, 3.0]);
+        let partials: Vec<&[u8]> = vec![&p0, &p1, &p2, &p3];
+
+        // OverwriteDst: even NaN in dst is completely overwritten by sum.
+        let nan_bytes = encode_f32(&[f32::NAN; 8]);
+        let mut dst_bufs = vec![nan_bytes.clone(); 4];
+        {
+            let mut dst_slices: Vec<&mut [u8]> =
+                dst_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+            group
+                .all_reduce_host_slices_with_mode(
+                    CollectiveDType::F32,
+                    count,
+                    &partials,
+                    &mut dst_slices,
+                    ReduceWriteMode::OverwriteDst,
+                )
+                .expect("OverwriteDst");
+        }
+        let expected_sum = reference_allreduce_sum(CollectiveDType::F32, &partials);
+        for dst in &dst_bufs {
+            assert_eq!(dst, &expected_sum);
+        }
+
+        // AddResidual: dst[r] = old_dst[r] + sum_r(partial_r).
+        let base_vals = [10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+        let mut res_bufs = vec![encode_f32(&base_vals); 4];
+        {
+            let mut res_slices: Vec<&mut [u8]> =
+                res_bufs.iter_mut().map(|b| b.as_mut_slice()).collect();
+            group
+                .all_reduce_host_slices_with_mode(
+                    CollectiveDType::F32,
+                    count,
+                    &partials,
+                    &mut res_slices,
+                    ReduceWriteMode::AddResidual,
+                )
+                .expect("AddResidual");
+        }
+        let sum_f32 = decode_f32(&expected_sum);
+        for dst in &res_bufs {
+            let got = decode_f32(dst);
+            for i in 0..count {
+                assert_eq!(got[i].to_bits(), (base_vals[i] + sum_f32[i]).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn reduce_write_mode_rounded_matches_single_rank_witness() {
+        let (e0, _) = MockEndpoint::new(HostStagedParticipantInfo::cpu("cpu:rank0"), 64);
+        let (e1, _) = MockEndpoint::new(HostStagedParticipantInfo::cpu("cpu:rank1"), 64);
+        let mut group = CollectiveGroup::host_staged_cross_backend(
+            HostStagedConfig::new(),
+            vec![Box::new(e0), Box::new(e1)],
+        )
+        .expect("2-rank host-staged group");
+
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let decode_f32 = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        // Exact BF16 witness: p0 = 1 + 2^-8, p1 = 2^-9, residual = 2^-10.
+        // Plus canceling large partials: O_0 = +10.03, O_1 = -10.03, residual = 0.0.
+        let p0_w = 1.0f32 + 2.0f32.powi(-8);
+        let p1_w = 2.0f32.powi(-9);
+        let res_w = 2.0f32.powi(-10);
+        let p0 = encode_f32(&[p0_w, 10.03]);
+        let p1 = encode_f32(&[p1_w, -10.03]);
+        let partials: Vec<&[u8]> = vec![&p0, &p1];
+
+        let mut dsts = vec![encode_f32(&[res_w, 0.0]); 2];
+        {
+            let mut slices: Vec<&mut [u8]> = dsts.iter_mut().map(|b| b.as_mut_slice()).collect();
+            group
+                .all_reduce_host_slices_with_mode(
+                    CollectiveDType::F32,
+                    2,
+                    &partials,
+                    &mut slices,
+                    ReduceWriteMode::AddResidualRounded(crate::ReduceRounding::Bf16),
+                )
+                .expect("AddResidualRounded(Bf16)");
+        }
+        let target_w = res_w + crate::ReduceRounding::Bf16.round_f32(p0_w + p1_w);
+        // Witness distinguishes all 3 wrong rounding orders:
+        let per_rank = res_w
+            + crate::ReduceRounding::Bf16.round_f32(p0_w)
+            + crate::ReduceRounding::Bf16.round_f32(p1_w);
+        let no_round = res_w + (p0_w + p1_w);
+        let round_after = crate::ReduceRounding::Bf16.round_f32(res_w + p0_w + p1_w);
+        assert_ne!(per_rank.to_bits(), target_w.to_bits());
+        assert_ne!(no_round.to_bits(), target_w.to_bits());
+        assert_ne!(round_after.to_bits(), target_w.to_bits());
+
+        for dst in &dsts {
+            let vals = decode_f32(dst);
+            assert_eq!(vals[0].to_bits(), target_w.to_bits());
+            assert!(vals[1].abs() < 1e-6);
+        }
+
+        // OverwriteDstRounded(Bf16): overwrites NaN with round_bf16(p0 + p1).
+        let mut ow_dsts = vec![encode_f32(&[f32::NAN, f32::NAN]); 2];
+        {
+            let mut slices: Vec<&mut [u8]> = ow_dsts.iter_mut().map(|b| b.as_mut_slice()).collect();
+            group
+                .all_reduce_host_slices_with_mode(
+                    CollectiveDType::F32,
+                    2,
+                    &partials,
+                    &mut slices,
+                    ReduceWriteMode::OverwriteDstRounded(crate::ReduceRounding::Bf16),
+                )
+                .expect("OverwriteDstRounded(Bf16)");
+        }
+        let expected_ow = crate::ReduceRounding::Bf16.round_f32(p0_w + p1_w);
+        for dst in &ow_dsts {
+            let vals = decode_f32(dst);
+            assert_eq!(vals[0].to_bits(), expected_ow.to_bits());
+            assert!(vals[1].abs() < 1e-6);
         }
     }
 }

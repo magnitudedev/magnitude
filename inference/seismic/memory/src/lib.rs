@@ -402,6 +402,75 @@ impl Drop for CodePages {
     }
 }
 
+/// Round `bytes` up to a positive multiple of `page`, returning `None` if
+/// `bytes == 0`, `page == 0`, or the product overflows `usize`.
+#[cfg(any(test, all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn align_to_page(bytes: usize, page: usize) -> Option<usize> {
+    if bytes == 0 || page == 0 {
+        return None;
+    }
+    let rem = bytes % page;
+    if rem == 0 {
+        Some(bytes)
+    } else {
+        bytes.checked_add(page - rem)
+    }
+}
+
+/// Page-aligned anonymous host memory bound to a Linux NUMA node via `mbind`.
+///
+/// Dropping unmaps the region; if an external DMA or pinning API fails to
+/// unregister the mapping, call [`Self::quarantine`] so the virtual address
+/// range is permanently retained instead of being unmapped and recycled.
+pub struct NumaAnonymousMapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+unsafe impl Send for NumaAnonymousMapping {}
+unsafe impl Sync for NumaAnonymousMapping {}
+
+impl NumaAnonymousMapping {
+    /// Allocate at least `bytes` rounded up to the OS page size, bind to
+    /// `numa_node` (`MPOL_BIND`), and fault every physical page to zero.
+    /// Returns `None` outside supported Linux targets, for out-of-range NUMA
+    /// nodes, or if the kernel refuses the mapping or `mbind`.
+    pub fn allocate_on_node(bytes: usize, numa_node: u32) -> Option<Self> {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            host::map_numa_bound(bytes, numa_node).map(|(ptr, len)| Self { ptr, len })
+        }
+        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        {
+            let _ = (bytes, numa_node);
+            None
+        }
+    }
+
+    /// Host pointer to the start of the zero-faulted mapping.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Page-aligned byte length of the mapping.
+    pub fn mapped_len(&self) -> usize {
+        self.len
+    }
+
+    /// Permanently retain the mapping without unmapping it.
+    pub fn quarantine(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for NumaAnonymousMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from `host::map_numa_bound`
+        // and have not been unmapped or quarantined.
+        unsafe { host::unmap(self.ptr, self.len) };
+    }
+}
+
 /// Back every page of a fresh block of `bytes`, whole pages of `page`
 /// bytes starting at a page, at once: a write to the first byte of each
 /// makes the kernel back it with a zero page, so from a page-aligned start
@@ -711,6 +780,64 @@ mod host {
     pub(super) unsafe fn unmap(base: NonNull<u8>, bytes: usize) {
         unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
     }
+
+    /// Map at least `bytes` (rounded up to the OS page size via
+    /// `sysconf(_SC_PAGESIZE)`), bind to `numa_node` with `SYS_mbind(MPOL_BIND)`,
+    /// and zero-fault every physical page on that node.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub(super) fn map_numa_bound(bytes: usize, numa_node: u32) -> Option<(NonNull<u8>, usize)> {
+        const MPOL_BIND: libc::c_int = 2;
+        const MPOL_MF_STRICT_MOVE: libc::c_uint = 1 | 2;
+
+        if numa_node >= libc::c_ulong::BITS {
+            return None;
+        }
+        let page = page().ok()?;
+        let map_len = super::align_to_page(bytes, page)?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let Some(non_null) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, map_len);
+            }
+            return None;
+        };
+        let mask: libc::c_ulong = 1 << numa_node;
+        let maxnode: libc::c_ulong = (libc::c_ulong::BITS as libc::c_ulong) + 1;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_mbind,
+                ptr,
+                map_len,
+                MPOL_BIND,
+                &mask as *const libc::c_ulong,
+                maxnode,
+                MPOL_MF_STRICT_MOVE,
+            )
+        };
+        if rc != 0 {
+            unsafe {
+                libc::munmap(ptr, map_len);
+            }
+            return None;
+        }
+        // Fault every physical page on `numa_node` before callers pin it.
+        unsafe {
+            std::ptr::write_bytes(non_null.as_ptr(), 0, map_len);
+        }
+        Some((non_null, map_len))
+    }
 }
 
 #[cfg(windows)]
@@ -948,5 +1075,21 @@ mod thp_policy_tests {
 
         assert_eq!(ThpDefrag::parse(""), ThpDefrag::Unknown);
         assert_eq!(ThpDefrag::Unknown.advice(), HugePageAdvice::Default);
+    }
+
+    #[test]
+    fn align_to_page_handles_arbitrary_page_sizes_and_overflow() {
+        use super::{align_to_page, NumaAnonymousMapping};
+
+        assert_eq!(align_to_page(0, 4096), None);
+        assert_eq!(align_to_page(4096, 0), None);
+        assert_eq!(align_to_page(1, 4096), Some(4096));
+        assert_eq!(align_to_page(4096, 4096), Some(4096));
+        assert_eq!(align_to_page(4097, 65536), Some(65536));
+        assert_eq!(align_to_page(65536, 65536), Some(65536));
+        assert_eq!(align_to_page(65537, 65536), Some(131072));
+        assert_eq!(align_to_page(usize::MAX, 4096), None);
+        assert_eq!(NumaAnonymousMapping::allocate_on_node(0, 0).map(|_| ()), None);
+        assert_eq!(NumaAnonymousMapping::allocate_on_node(4096, 64).map(|_| ()), None);
     }
 }

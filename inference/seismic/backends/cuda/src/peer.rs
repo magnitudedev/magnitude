@@ -7,7 +7,7 @@
 
 pub use crate::driver::DriverError;
 use crate::driver::{
-    BatchMemOpNodeParams, Context, Driver, Handle, KernelNodeParams, StreamMemOp,
+    BatchMemOpNodeParams, Context, Driver, Handle, KernelNodeParams, Memcpy3DParams, StreamMemOp,
     WordOperation,
 };
 use std::ffi::{c_int, c_uint, c_void, CString};
@@ -21,8 +21,49 @@ const CU_EVENT_BLOCKING_SYNC: c_uint = 1;
 const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 /// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`.
 const CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP: c_uint = 1 | 2;
+/// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_WRITECOMBINED`.
+const CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP_WC: c_uint = 1 | 2 | 4;
 /// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED`.
 const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
+
+/// `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`.
+const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
+/// `CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP`.
+const CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP: c_uint = 1 | 2;
+
+/// Backing storage for a [`PortableMapped`] pinned host allocation.
+enum PortableMappedBacking {
+    /// Allocated via `cuMemHostAlloc` and freed via `cuMemFreeHost`.
+    CudaHostAlloc,
+    /// Allocated via `seismic-memory` anonymous NUMA-bound mapping and pinned
+    /// via `cuMemHostRegister_v2(PORTABLE | DEVICEMAP)`.
+    MmapRegistered(seismic_memory::NumaAnonymousMapping),
+    /// Virtual mapping permanently retained because `cuMemHostUnregister` failed.
+    Quarantined,
+}
+
+/// `CUDA_ERROR_INVALID_VALUE`, `CUDA_ERROR_OPERATING_SYSTEM`, `CUDA_ERROR_NOT_SUPPORTED`:
+/// non-terminal `cuMemHostRegister` refusals where falling back to `cuMemHostAlloc` is safe.
+fn is_non_terminal_host_register_error(code: i32) -> bool {
+    matches!(code, 1 | 304 | 801)
+}
+
+/// Transition `MmapRegistered` teardown: `munmap` is ONLY invoked when
+/// `unregister` succeeds; on any indeterminate unregister failure the virtual
+/// mapping is quarantined (retained) so live GPU/IOMMU DMA mappings never
+/// alias recycled virtual pages.
+fn teardown_mmap_registered<U, M>(unregister: U, unmap: M) -> bool
+where
+    U: FnOnce() -> bool,
+    M: FnOnce(),
+{
+    if unregister() {
+        unmap();
+        true
+    } else {
+        false
+    }
+}
 
 /// A single 32-bit stream/graph memory operation in a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -219,17 +260,99 @@ impl PeerContext {
     /// Allocate `bytes` of portable, device-mapped pinned host memory
     /// (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`), zero-initialized.
     pub fn alloc_portable_mapped(&self, bytes: usize) -> Result<PortableMapped, DriverError> {
+        self.alloc_portable_mapped_flags(bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP)
+    }
+
+    /// Allocate write-combined portable device-mapped host memory (`WRITECOMBINED`)
+    /// for GPU-to-host-to-GPU data staging without CPU cache-snoop overhead.
+    pub fn alloc_portable_mapped_write_combined(
+        &self,
+        bytes: usize,
+    ) -> Result<PortableMapped, DriverError> {
+        self.alloc_portable_mapped_flags(bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP_WC)
+    }
+
+    /// Host NUMA node closest to this CUDA device, if reported by the driver
+    /// (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`) or Linux PCI sysfs
+    /// (`/sys/bus/pci/devices/<domain>:<bus>:<dev>.0/numa_node`).
+    pub fn host_numa_node(&self) -> Option<u32> {
+        let ord = self.context.ordinal();
+        if let Ok(n) = self.context.driver.attribute(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, ord) {
+            if let Ok(node) = u32::try_from(n) {
+                return Some(node);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const PCI_BUS_ID: c_int = 33;
+            const PCI_DEVICE_ID: c_int = 34;
+            const PCI_DOMAIN_ID: c_int = 50;
+            let domain = self.context.driver.attribute(PCI_DOMAIN_ID, ord).ok()?;
+            let bus = self.context.driver.attribute(PCI_BUS_ID, ord).ok()?;
+            let dev = self.context.driver.attribute(PCI_DEVICE_ID, ord).ok()?;
+            let path = format!(
+                "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.0/numa_node",
+                domain as u32, bus as u32, dev as u32
+            );
+            let text = std::fs::read_to_string(path).ok()?;
+            let parsed: i32 = text.trim().parse().ok()?;
+            return u32::try_from(parsed).ok();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn alloc_portable_mapped_flags(
+        &self,
+        bytes: usize,
+        flags: c_uint,
+    ) -> Result<PortableMapped, DriverError> {
         let _current = self.context.enter()?;
         let _changing = self.context.changing_memory();
         let alloc_bytes = bytes.max(1);
+        if flags == CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP {
+            if let Some(numa_node) = self.host_numa_node() {
+                if let Some(mapping) =
+                    seismic_memory::NumaAnonymousMapping::allocate_on_node(alloc_bytes, numa_node)
+                {
+                    let ptr = mapping.as_ptr();
+                    let map_len = mapping.mapped_len();
+                    let reg = unsafe {
+                        self.context.driver.check(
+                            (self.context.driver.host_register)(
+                                ptr.cast(),
+                                map_len,
+                                CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP,
+                            ),
+                            "portable mapped host register",
+                        )
+                    };
+                    match reg {
+                        Ok(()) => {
+                            return Ok(PortableMapped {
+                                host: ptr,
+                                bytes: alloc_bytes,
+                                backing: PortableMappedBacking::MmapRegistered(mapping),
+                                context: self.context.clone(),
+                            });
+                        }
+                        Err(err) if is_non_terminal_host_register_error(err.code) => {
+                            drop(mapping);
+                        }
+                        Err(err) => {
+                            drop(mapping);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
         let mut host = std::ptr::null_mut();
         unsafe {
             self.context.driver.check(
-                (self.context.driver.host_alloc)(
-                    &mut host,
-                    alloc_bytes,
-                    CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP,
-                ),
+                (self.context.driver.host_alloc)(&mut host, alloc_bytes, flags),
                 "portable mapped host allocation",
             )?;
             std::ptr::write_bytes(host.cast::<u8>(), 0, alloc_bytes);
@@ -237,6 +360,7 @@ impl PeerContext {
         Ok(PortableMapped {
             host: host.cast(),
             bytes: alloc_bytes,
+            backing: PortableMappedBacking::CudaHostAlloc,
             context: self.context.clone(),
         })
     }
@@ -403,6 +527,13 @@ impl PeerContext {
             })?;
             let status = unsafe { batch_fn(stream.raw, count, raw_ops.as_mut_ptr(), 0) };
             return self.context.driver.check(status, "stream batch mem op");
+        }
+        if !self.context.driver.enqueue.stream_values() {
+            return Err(DriverError {
+                operation: "stream mem op",
+                code: 0,
+                description: "CUDA driver lacks stream memory operations".into(),
+            });
         }
         for &(kind, addr, val) in ops {
             let status = match kind {
@@ -623,6 +754,7 @@ impl Drop for PeerDeviceBuffer {
 pub struct PortableMapped {
     host: *mut u8,
     bytes: usize,
+    backing: PortableMappedBacking,
     context: Arc<Context>,
 }
 
@@ -656,11 +788,43 @@ impl PortableMapped {
 
 impl Drop for PortableMapped {
     fn drop(&mut self) {
-        if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                (self.context.driver.free_host)(self.host.cast());
+        match std::mem::replace(&mut self.backing, PortableMappedBacking::Quarantined) {
+            PortableMappedBacking::CudaHostAlloc => {
+                if let Ok(_current) = self.context.enter() {
+                    let _changing = self.context.changing_memory();
+                    unsafe {
+                        (self.context.driver.free_host)(self.host.cast());
+                    }
+                }
             }
+            PortableMappedBacking::MmapRegistered(mapping) => {
+                let host = self.host;
+                let driver = &self.context.driver;
+                let context = &self.context;
+                let mut mapping = Some(mapping);
+                let unmapped = teardown_mmap_registered(
+                    || {
+                        let Ok(_current) = context.enter() else {
+                            return false;
+                        };
+                        let _changing = context.changing_memory();
+                        unsafe {
+                            driver
+                                .check((driver.host_unregister)(host.cast()), "host unregister")
+                                .is_ok()
+                        }
+                    },
+                    || {
+                        drop(mapping.take());
+                    },
+                );
+                if !unmapped {
+                    if let Some(retained) = mapping.take() {
+                        retained.quarantine();
+                    }
+                }
+            }
+            PortableMappedBacking::Quarantined => {}
         }
     }
 }
@@ -853,6 +1017,72 @@ impl PeerGraph {
         }
         self.tail = Some(raw);
         Ok(PeerGraphNode { raw })
+    }
+
+    fn add_memcpy_node(
+        &mut self,
+        operation: &'static str,
+        params: &Memcpy3DParams,
+    ) -> Result<PeerGraphNode, DriverError> {
+        let add = self
+            .context
+            .driver
+            .graph_add_memcpy_node
+            .ok_or_else(|| DriverError {
+                operation,
+                code: 0,
+                description: "CUDA driver lacks cuGraphAddMemcpyNode".into(),
+            })?;
+        let _current = self.context.enter()?;
+        let (deps_ptr, deps_len) = self.deps();
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            self.context.driver.check(
+                add(
+                    &mut raw,
+                    self.raw,
+                    deps_ptr,
+                    deps_len,
+                    params,
+                    self.context.raw(),
+                ),
+                operation,
+            )?;
+        }
+        self.tail = Some(raw);
+        Ok(PeerGraphNode { raw })
+    }
+
+    /// Append a device-to-host memcpy node (`cuGraphAddMemcpyNode`).
+    ///
+    /// # Safety
+    /// `dst_host` must point to at least `bytes` writable pinned host bytes
+    /// and `src_dev` to at least `bytes` readable device bytes, outliving all
+    /// replays of this graph.
+    pub unsafe fn add_memcpy_dtoh_node(
+        &mut self,
+        dst_host: *mut u8,
+        src_dev: u64,
+        bytes: usize,
+    ) -> Result<PeerGraphNode, DriverError> {
+        let params = Memcpy3DParams::device_to_host(dst_host, src_dev, bytes);
+        self.add_memcpy_node("peer graph memcpy DtoH node", &params)
+    }
+
+    /// Append a host-to-device memcpy node (`cuGraphAddMemcpyNode`).
+    ///
+    /// # Safety
+    /// `dst_dev` must point to at least `bytes` writable device bytes and
+    /// `src_host` to at least `bytes` readable pinned host bytes, outliving all
+    /// replays of this graph.
+    pub unsafe fn add_memcpy_htod_node(
+        &mut self,
+        dst_dev: u64,
+        src_host: *const u8,
+        bytes: usize,
+    ) -> Result<PeerGraphNode, DriverError> {
+        let params = Memcpy3DParams::host_to_device(dst_dev, src_host, bytes);
+        self.add_memcpy_node("peer graph memcpy HtoD node", &params)
     }
 
     /// Append an event-record node (`cuGraphAddEventRecordNode`).
@@ -1070,5 +1300,30 @@ impl Drop for PeerGraphExec {
                 destroy(self.raw);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::teardown_mmap_registered;
+
+    #[test]
+    fn mmap_registered_teardown_quarantines_mapping_on_unregister_failure() {
+        let mut unmapped = false;
+        assert!(!teardown_mmap_registered(|| false, || {
+            unmapped = true;
+        }));
+        assert!(
+            !unmapped,
+            "failed cuMemHostUnregister must retain/quarantine mmap instead of calling munmap"
+        );
+
+        assert!(teardown_mmap_registered(|| true, || {
+            unmapped = true;
+        }));
+        assert!(
+            unmapped,
+            "successful cuMemHostUnregister must release the mmap via munmap"
+        );
     }
 }

@@ -2016,7 +2016,6 @@ mod tests {
             mapped: std::ptr::null_mut(),
             owner: None,
             dedicated: false,
-            owner: None,
             free: Mutex::new(FreeRanges::new(bytes)),
             held: Held::Charged({
                 let entry = tally();
