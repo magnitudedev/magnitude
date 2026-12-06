@@ -55,10 +55,14 @@ pub use launch::{FrontRoutes, LaunchPrices, TargetCensus};
 pub use lines::{FileLine, ReadLine, RecordLine};
 pub use miss_model::MissModel;
 pub use placement::{
-    break_even, solve_placement, AttentionPlacement, BreakEvenAnalysis, DeviceCapability, DeviceFfnResidency, FfnPlacement, IndexRange,
-    RateSource,
-    LinkCurve, LinkRegime, ModelGeometry, MoeGeometry, PlacementError, PlacementInput, PlacementPlan, RowClassDispatch, SpareVramEntry, SpareVramKind,
-    SpareVramOrder, SublayerPlacement, VocabPlacement, WorkloadPrior, DISPATCH_ROW_CLASSES, LINK_REGIME_CROSSOVER_BYTES, VOCAB_BITMASK_ALIGN,
+    apportion_weighted, break_even, partition_experts, partition_recurrent_heads,
+    price_expert_owned, solve_placement, validate_expert_partition,
+    validate_recurrent_head_partition, AttentionPlacement, BreakEvenAnalysis, DeviceCapability,
+    DeviceFfnResidency, ExpertOwnedPrice, ExpertPlacement, FfnPlacement, IndexRange, LinkCurve,
+    LinkRegime, ModelGeometry, MoeGeometry, PlacementError, PlacementInput, PlacementPlan,
+    RateSource, RecurrentGeometry, RecurrentPlacement, RowClassDispatch, SpareVramEntry,
+    SpareVramKind, SpareVramOrder, SublayerPlacement, VocabPlacement, WorkloadPrior,
+    DISPATCH_ROW_CLASSES, LINK_REGIME_CROSSOVER_BYTES, VOCAB_BITMASK_ALIGN,
 };
 pub use regime::{
     pipeline_front_stall_saved, Bytes, BytesPerSecond, Form, Needed, NeededByForm, PathAdmission,
@@ -66,8 +70,8 @@ pub use regime::{
     VerifyRoutes, VramWorkingSet, Waste,
 };
 pub use speculative::{
-    expected_tokens, prior_expected_tokens, sigma_prior, DraftCensus, DraftMethod, DraftWidthCensus, DrafterPlacement, SpeculativePrice,
-    SpeculativeRate,
+    expected_tokens, prior_expected_tokens, sigma_prior, DraftCensus, DraftMethod, DraftWidthCensus,
+    SpeculativePrice, SpeculativeRate,
 };
 pub use step::{LayerLoad, LayerRun, Lead, ReadAhead, StepInputs, StepTime};
 pub use terms::{ContentionDomain, InterconnectKind, MeshContentionDomain, MeshTerms, PathKind, ResourceTerms, Terms};

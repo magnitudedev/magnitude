@@ -15,10 +15,9 @@
 //! When `P == 1`, every type stores its single rank inline (`PerRank::Single`)
 //! and delegates directly to [`StateStore`] with zero extra heap allocations
 //! and zero synchronization overhead. When `P > 1`, every fallible mutation
-//! (`provision_with_growth`, `prepare_advance`, `commit`, `relocate`,
-//! `attach`, etc.) either succeeds across all `P` ranks or unwinds every
-//! already-mutated rank `0..p` back to its exact pre-call state so no rank
-//! can ever drift out of lockstep.
+//! (`provision`, `prepare_advance`, `commit`, `relocate`, etc.) either succeeds
+//! across all `P` ranks or unwinds every already-mutated rank `0..p` back to
+//! its exact pre-call state so no rank can ever drift out of lockstep.
 
 #![allow(clippy::result_large_err)]
 
@@ -39,22 +38,25 @@ struct RequestLifecycleHooks {
 
 /// Single-owner RAII lease for one logical request ID on a [`MeshStateStore`].
 ///
-/// Dropping the last live sequence / advance handle owning this lease invokes
-/// `hooks.on_close(id)` exactly once, unless disarmed by
-/// [`MeshTransaction::commit`] right after `hooks.on_merge(from, into)` merges
-/// an ephemeral transactional working fork into its bound caller.
+/// Allocated only when request-lifecycle hooks are installed. Dropping the last
+/// live sequence / advance handle owning this lease invokes `hooks.on_close(id)`
+/// exactly once, unless disarmed by [`MeshTransaction::commit`] right after
+/// `hooks.on_merge(from, into)` merges an ephemeral transactional working fork
+/// into its bound caller.
 struct RequestLease {
     id: u64,
     disarmed: Cell<bool>,
-    hooks: Option<Rc<RequestLifecycleHooks>>,
+    hooks: Rc<RequestLifecycleHooks>,
 }
 
 impl RequestLease {
-    fn new(hooks: Option<Rc<RequestLifecycleHooks>>) -> Rc<Self> {
-        Rc::new(Self {
-            id: next_mesh_request_id(),
-            disarmed: Cell::new(false),
-            hooks,
+    fn new_if_needed(hooks: Option<&Rc<RequestLifecycleHooks>>) -> Option<Rc<Self>> {
+        hooks.map(|hooks| {
+            Rc::new(Self {
+                id: next_mesh_request_id(),
+                disarmed: Cell::new(false),
+                hooks: Rc::clone(hooks),
+            })
         })
     }
 
@@ -66,28 +68,22 @@ impl RequestLease {
 impl Drop for RequestLease {
     fn drop(&mut self) {
         if !self.disarmed.get() {
-            if let Some(hooks) = &self.hooks {
-                (hooks.on_close)(self.id);
-            }
+            (self.hooks.on_close)(self.id);
         }
     }
 }
 
 use super::{
-    BankHandle, Error, GrowthChoice, HistoryDomainId, HistoryDomainKind, LayoutError, NextSteps,
-    OwnedAdvanceBindings, OwnedAdvanceResolution, OwnedChainAdvance, OwnedChainedAdvance,
-    OwnedStateAdvance, OwnedSuccessorAdvance, OwnedTailRelocation, RowDemand, SequenceState,
-    ShrinkRelease, StateCheckpoint, StateGrowthClaim, StateStore, StoreBindings, StoreCopy,
+    BankHandle, Error, GrowthChoice, HistoryDomainId, HistoryDomainKind, OwnedAdvanceBindings,
+    OwnedAdvanceResolution, OwnedStateAdvance, OwnedTailRelocation, RowDemand, SequenceState,
+    StateCheckpoint, StateStore, StoreBindings, StoreCopy,
 };
 
-/// Logical geometry shared identically by all ranks for one stored history
-/// domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MeshDomainGeometry {
-    pub domain: HistoryDomainId,
-    pub kind: HistoryDomainKind,
-    pub page_rows: usize,
-    pub capacity: usize,
+struct DomainGeometry {
+    kind: HistoryDomainKind,
+    page_rows: usize,
+    capacity: usize,
 }
 
 /// Per-rank physical KV geometry bound into a [`MeshPlacement`].
@@ -104,7 +100,7 @@ pub struct RankPlacement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeshPlacement {
     context_capacity: usize,
-    domains: Vec<MeshDomainGeometry>,
+    domains: Vec<DomainGeometry>,
     ranks: Vec<RankPlacement>,
 }
 
@@ -114,9 +110,7 @@ impl MeshPlacement {
         let domains = r0
             .domains
             .iter()
-            .enumerate()
-            .map(|(index, domain)| MeshDomainGeometry {
-                domain: HistoryDomainId(index),
+            .map(|domain| DomainGeometry {
                 kind: domain.kind,
                 page_rows: domain.page_rows,
                 capacity: domain.capacity,
@@ -139,20 +133,8 @@ impl MeshPlacement {
         }
     }
 
-    pub fn rank_count(&self) -> usize {
+    fn rank_count(&self) -> usize {
         self.ranks.len()
-    }
-
-    pub fn context_capacity(&self) -> usize {
-        self.context_capacity
-    }
-
-    pub fn domains(&self) -> &[MeshDomainGeometry] {
-        &self.domains
-    }
-
-    pub fn ranks(&self) -> &[RankPlacement] {
-        &self.ranks
     }
 
     pub fn rank(&self, rank: usize) -> Option<&RankPlacement> {
@@ -269,24 +251,22 @@ pub struct MeshStateStore {
 }
 
 impl MeshStateStore {
-    /// Wrap `P == 1` [`StoreBindings`] with zero per-step allocation or
-    /// validation overhead.
-    pub fn single(bindings: StoreBindings) -> Self {
-        let placement = Rc::new(MeshPlacement::from_ranks(std::slice::from_ref(&bindings)));
-        Self {
-            ranks: PerRank::Single(bindings),
-            placement,
-            request_hooks: None,
-        }
-    }
-
     /// Wrap `P >= 1` per-rank [`StoreBindings`] under one logical owner.
     ///
-    /// Returns [`Error::Request`] if `ranks` is empty or if any rank disagrees
-    /// with rank 0 on `context_capacity`, logical stored domain count, domain
-    /// kind, `page_rows`, reserved row `capacity`, or recurrent presence.
+    /// Returns [`Error::Request`] if `ranks` is empty, if any rank holds a
+    /// non-pristine allocation (live claims, reserved/grown slabs), or if any
+    /// rank disagrees with rank 0 on `context_capacity`, `bank_capacity`,
+    /// logical stored domain count, domain kind, `page_rows`, reserved row
+    /// `capacity`, or recurrent presence.
     pub fn new(ranks: Vec<StoreBindings>) -> Result<Self, Error> {
         let ranks = PerRank::from_vec(ranks)?;
+        for (rank_index, rank) in ranks.as_slice().iter().enumerate() {
+            if !rank.store.is_pristine() {
+                return Err(Error::Request(format!(
+                    "mesh rank {rank_index} store allocation is not pristine and empty"
+                )));
+            }
+        }
         if let PerRank::Multi(items) = &ranks {
             let r0 = &items[0];
             for (rank_index, rank) in items.iter().enumerate().skip(1) {
@@ -294,6 +274,12 @@ impl MeshStateStore {
                     return Err(Error::Request(format!(
                         "mesh rank {rank_index} context_capacity {} disagrees with rank 0 ({})",
                         rank.context_capacity, r0.context_capacity
+                    )));
+                }
+                if rank.bank_capacity != r0.bank_capacity {
+                    return Err(Error::Request(format!(
+                        "mesh rank {rank_index} bank_capacity {:?} disagrees with rank 0 ({:?})",
+                        rank.bank_capacity, r0.bank_capacity
                     )));
                 }
                 if rank.domains.len() != r0.domains.len() {
@@ -359,39 +345,9 @@ impl MeshStateStore {
         &self.placement
     }
 
-    pub fn rank_count(&self) -> usize {
-        self.ranks.len()
-    }
-
-    pub fn is_single(&self) -> bool {
-        matches!(self.ranks, PerRank::Single(_))
-    }
-
-    /// Rank 0's [`StateStore`].
-    pub fn primary(&self) -> &Rc<StateStore> {
-        self.ranks.first()
-    }
-
-    /// Rank `rank`'s [`StateStore`], or `None` if out of range.
-    pub fn rank(&self, rank: usize) -> Option<&Rc<StateStore>> {
-        self.ranks.get(rank).map(|bindings| &bindings.store)
-    }
-
-    /// All ranks' [`StoreBindings`], in rank order.
-    pub fn ranks(&self) -> &[StoreBindings] {
-        self.ranks.as_slice()
-    }
-
-    pub fn context_capacity(&self) -> usize {
-        self.ranks.first().context_capacity
-    }
-
-    pub fn history_domains(&self) -> impl Iterator<Item = HistoryDomainId> {
-        self.ranks.first().history_domains()
-    }
-
-    pub fn sole_history_domain(&self) -> Result<HistoryDomainId, Error> {
-        self.ranks.first().sole_history_domain()
+    #[cfg(test)]
+    fn rank_store(&self, rank: usize) -> &Rc<StateStore> {
+        &self.ranks.get(rank).expect("rank in bounds").store
     }
 
     pub fn history_domain_kind(&self, domain: HistoryDomainId) -> HistoryDomainKind {
@@ -402,66 +358,8 @@ impl MeshStateStore {
         self.ranks.first().history_page_rows(domain)
     }
 
-    pub fn history_capacity(&self, domain: HistoryDomainId) -> usize {
-        self.ranks.first().history_capacity(domain)
-    }
-
     pub fn has_recurrent_components(&self) -> bool {
         self.ranks.first().has_recurrent_components()
-    }
-
-    pub fn max_span_limit(&self) -> usize {
-        match &self.ranks {
-            PerRank::Single(rank) => rank.max_span_limit(),
-            PerRank::Multi(ranks) => ranks
-                .iter()
-                .map(|rank| rank.max_span_limit())
-                .max()
-                .unwrap_or(1),
-        }
-    }
-
-    pub fn occupied_rows(&self, domain: HistoryDomainId) -> usize {
-        self.ranks.first().occupied_rows(domain)
-    }
-
-    /// Minimum free rows available across all ranks for `domain` (the bound
-    /// that every rank can satisfy without growth).
-    pub fn free_rows(&self, domain: HistoryDomainId) -> usize {
-        match &self.ranks {
-            PerRank::Single(rank) => rank.free_rows(domain),
-            PerRank::Multi(ranks) => ranks
-                .iter()
-                .map(|rank| rank.free_rows(domain))
-                .min()
-                .unwrap_or(0),
-        }
-    }
-
-    /// Minimum available recurrent banks across all ranks.
-    pub fn available_banks(&self) -> usize {
-        match &self.ranks {
-            PerRank::Single(rank) => rank.available_banks(),
-            PerRank::Multi(ranks) => ranks
-                .iter()
-                .map(|rank| rank.available_banks())
-                .min()
-                .unwrap_or(0),
-        }
-    }
-
-    pub fn committed_bytes(&self) -> u64 {
-        match &self.ranks {
-            PerRank::Single(rank) => rank.committed_bytes(),
-            PerRank::Multi(ranks) => ranks.iter().map(|rank| rank.committed_bytes()).sum(),
-        }
-    }
-
-    pub fn backed_slab_bytes(&self) -> u64 {
-        match &self.ranks {
-            PerRank::Single(rank) => rank.backed_slab_bytes(),
-            PerRank::Multi(ranks) => ranks.iter().map(|rank| rank.backed_slab_bytes()).sum(),
-        }
     }
 
     pub fn referenced_bytes(&self) -> u64 {
@@ -478,66 +376,29 @@ impl MeshStateStore {
         }
     }
 
-    /// Summed growth claim across all ranks.
-    pub fn growth_claim(
-        &self,
-        demands: &[RowDemand],
-        queued: &[RowDemand],
-        banks: usize,
-    ) -> Result<StateGrowthClaim, Error> {
-        match &self.ranks {
-            PerRank::Single(rank) => rank.growth_claim(demands, queued, banks),
-            PerRank::Multi(ranks) => {
-                let mut minimum_bytes = 0u64;
-                let mut preferred_bytes = 0u64;
-                for rank in ranks {
-                    let claim = rank.growth_claim(demands, queued, banks)?;
-                    minimum_bytes = minimum_bytes
-                        .checked_add(claim.minimum_bytes)
-                        .ok_or_else(|| Error::Request("mesh growth claim overflows".into()))?;
-                    preferred_bytes = preferred_bytes
-                        .checked_add(claim.preferred_bytes)
-                        .ok_or_else(|| Error::Request("mesh growth claim overflows".into()))?;
-                }
-                Ok(StateGrowthClaim {
-                    minimum_bytes,
-                    preferred_bytes,
-                })
-            }
-        }
-    }
-
     /// Provision backing slabs across all ranks for one step's `demands` and
-    /// `banks` free recurrent banks. Atomic: if any rank fails, all previously
-    /// provisioned ranks unwind to their exact pre-call state.
-    pub fn provision(&mut self, demands: &[RowDemand], banks: usize) -> Result<(), Error> {
-        self.provision_with_growth(demands, &[], banks, GrowthChoice::Preferred)
-    }
-
-    /// Provision backing slabs across all ranks for one step's `demands`,
-    /// `queued` reserve rows, and `banks` free recurrent banks.
+    /// `banks` free recurrent banks.
     ///
     /// For `P == 1`, delegates directly to `ranks[0]` with zero extra
     /// allocations. For `P > 1`, if rank `p` fails (e.g. [`Error::Capacity`],
     /// [`Error::BanksExhausted`], or [`Error::Tensor`]), every newly backed or
     /// admitted slab on ranks `0..=p` is unwound and returned to its pool
     /// before returning `Err`.
-    pub fn provision_with_growth(
-        &mut self,
-        demands: &[RowDemand],
-        queued: &[RowDemand],
-        banks: usize,
-        choice: GrowthChoice,
-    ) -> Result<(), Error> {
+    pub fn provision(&mut self, demands: &[RowDemand], banks: usize) -> Result<(), Error> {
         match &mut self.ranks {
-            PerRank::Single(rank) => rank.provision_with_growth(demands, queued, banks, choice),
+            PerRank::Single(rank) => {
+                rank.provision_with_growth(demands, &[], banks, GrowthChoice::Preferred)
+            }
             PerRank::Multi(ranks) => {
                 let mut snapshots = Vec::with_capacity(ranks.len());
                 for index in 0..ranks.len() {
                     let snapshot = ranks[index].store.provision_snapshot();
-                    if let Err(error) =
-                        ranks[index].provision_with_growth(demands, queued, banks, choice)
-                    {
+                    if let Err(error) = ranks[index].provision_with_growth(
+                        demands,
+                        &[],
+                        banks,
+                        GrowthChoice::Preferred,
+                    ) {
                         // Unwind rank `index` (in case it partially mutated) and all
                         // earlier ranks `0..index` in reverse order.
                         ranks[index].store.rollback_provision(snapshot)?;
@@ -553,46 +414,6 @@ impl MeshStateStore {
         }
     }
 
-    /// Release surplus slabs across all ranks, returning total freed bytes.
-    pub fn shrink(&mut self, next: &NextSteps) -> Result<u64, Error> {
-        self.shrink_by_pool(next).map(ShrinkRelease::total)
-    }
-
-    /// Release surplus slabs across all ranks, returning summed history and
-    /// recurrent freed bytes.
-    pub fn shrink_by_pool(&mut self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
-        match &mut self.ranks {
-            PerRank::Single(rank) => rank.shrink_by_pool(next),
-            PerRank::Multi(ranks) => {
-                validate_next_steps(ranks[0].domains.len(), next)?;
-                let mut total = ShrinkRelease::default();
-                for rank in ranks.iter_mut() {
-                    let released = rank.shrink_by_pool(next)?;
-                    total.history += released.history;
-                    total.recurrent += released.recurrent;
-                }
-                Ok(total)
-            }
-        }
-    }
-
-    /// Release surplus slabs across all ranks, returning per-rank
-    /// [`ShrinkRelease`] so callers with per-device pools can call
-    /// `Pool::return_freed` on each rank's pool(s).
-    pub fn shrink_by_rank(&mut self, next: &NextSteps) -> Result<Vec<ShrinkRelease>, Error> {
-        match &mut self.ranks {
-            PerRank::Single(rank) => Ok(vec![rank.shrink_by_pool(next)?]),
-            PerRank::Multi(ranks) => {
-                validate_next_steps(ranks[0].domains.len(), next)?;
-                let mut releases = Vec::with_capacity(ranks.len());
-                for rank in ranks.iter_mut() {
-                    releases.push(rank.shrink_by_pool(next)?);
-                }
-                Ok(releases)
-            }
-        }
-    }
-
     /// Create a fresh logical sequence across all `P` ranks, bound to this
     /// store's [`MeshPlacement`].
     pub fn create(&self) -> Result<MeshSequenceState, Error> {
@@ -600,7 +421,7 @@ impl MeshStateStore {
             ranks: self.ranks.try_map_ref(|rank| rank.create())?,
             placement: self.placement.clone(),
             committed_tokens: Vec::new(),
-            request_id: RequestLease::new(self.request_hooks.clone()),
+            request_id: RequestLease::new_if_needed(self.request_hooks.as_ref()),
         })
     }
 
@@ -669,26 +490,6 @@ impl MeshStateStore {
         advance.abort()
     }
 
-    /// Capture a frozen checkpoint across all `P` ranks without copying data.
-    pub fn checkpoint(&self, state: &MeshSequenceState) -> MeshCheckpoint {
-        state.checkpoint()
-    }
-
-    /// Fork a live sequence from `checkpoint` across all `P` ranks.
-    pub fn fork(&self, checkpoint: &MeshCheckpoint) -> MeshSequenceState {
-        checkpoint.fork()
-    }
-
-    /// Fork a live sequence from `checkpoint` at `position` across all `P`
-    /// ranks.
-    pub fn fork_at(
-        &self,
-        checkpoint: &MeshCheckpoint,
-        position: usize,
-    ) -> Result<MeshSequenceState, String> {
-        checkpoint.fork_at(position)
-    }
-
     /// Close a sequence, releasing its claims across all `P` ranks.
     pub fn close(&self, state: MeshSequenceState) {
         state.close();
@@ -721,20 +522,6 @@ impl MeshScratchBank {
     }
 }
 
-/// Validate `NextSteps` row sums before shrinking any rank so an overflow
-/// cannot leave earlier ranks shrunk while a later rank errors.
-fn validate_next_steps(domain_count: usize, next: &NextSteps) -> Result<(), Error> {
-    for index in 0..domain_count {
-        let id = HistoryDomainId(index);
-        next.rows
-            .iter()
-            .filter(|demand| demand.domain == id)
-            .try_fold(0usize, |total, demand| total.checked_add(demand.rows))
-            .ok_or(LayoutError::ArithmeticOverflow("shrink row demand"))?;
-    }
-    Ok(())
-}
-
 /// One logical sequence state spanning all `P >= 1` ranks of a
 /// [`MeshStateStore`], carrying its bound [`MeshPlacement`].
 pub struct MeshSequenceState {
@@ -745,21 +532,21 @@ pub struct MeshSequenceState {
     /// Owned per-sequence and updated strictly on commit (never before commit
     /// or shared across sequences).
     committed_tokens: Vec<u64>,
-    /// Stable logical request identity lease for per-request expert-watcher
-    /// isolation (distinct on `create` / `fork` / `fork_at`, preserved across
-    /// advances, aborts, relocations, and transactional commits; automatically
-    /// fires the store's retirement hook when the last live owner drops).
-    request_id: Rc<RequestLease>,
+    /// Optional logical request identity lease for per-request expert-watcher
+    /// isolation (`None` when lifecycle hooks are uninstalled).
+    request_id: Option<Rc<RequestLease>>,
 }
 
 impl MeshSequenceState {
-    /// Stable logical request ID owned by this sequence.
+    /// Stable logical request ID owned by this sequence (`0` when request
+    /// lifecycle hooks are uninstalled).
     pub fn request_id(&self) -> u64 {
-        self.request_id.id
+        self.request_id.as_ref().map_or(0, |lease| lease.id)
     }
 
-    /// Begin a transactional multi-step update bound to `self`: freezes a
-    /// checkpoint of `self` and returns `(transaction, working_fork)`.
+    /// Begin a transactional multi-step update bound to `self`: forks a
+    /// working sequence from `self`'s checkpoint and retains `self` inside the
+    /// returned [`MeshTransaction`].
     ///
     /// - Calling [`MeshTransaction::commit`] with `working_fork` (after all
     ///   chunks succeed) atomically runs the store's `on_merge(work_id, caller_id)`
@@ -768,17 +555,8 @@ impl MeshSequenceState {
     /// - Calling [`MeshTransaction::abort`] (or dropping `working_fork` + `tx`)
     ///   fires `on_close(work_id)` and returns `self` untouched.
     pub fn begin_transaction(self) -> (MeshTransaction, MeshSequenceState) {
-        let checkpoint = self.checkpoint();
-        let work = checkpoint.fork();
-        let work_lease = Rc::clone(&work.request_id);
-        (
-            MeshTransaction {
-                caller: self,
-                _checkpoint: checkpoint,
-                work_lease,
-            },
-            work,
-        )
+        let work = self.checkpoint().fork();
+        (MeshTransaction { caller: self }, work)
     }
 
     /// Full committed token history owned by this sequence.
@@ -786,9 +564,8 @@ impl MeshSequenceState {
         &self.committed_tokens
     }
 
-    /// Trailing up to `max_context` committed tokens for `Operator::NGramInput`
-    /// (`NGramHash::rows`).
-    pub fn recent_ngram_tokens(&self, max_context: usize) -> &[u64] {
+    #[cfg(test)]
+    fn recent_ngram_tokens(&self, max_context: usize) -> &[u64] {
         let start = self.committed_tokens.len().saturating_sub(max_context);
         &self.committed_tokens[start..]
     }
@@ -800,10 +577,6 @@ impl MeshSequenceState {
             .extend(tokens.iter().map(|&t| t as u64));
     }
 
-    pub fn placement(&self) -> &MeshPlacement {
-        &self.placement
-    }
-
     pub fn rank_count(&self) -> usize {
         self.ranks.len()
     }
@@ -812,11 +585,7 @@ impl MeshSequenceState {
         self.ranks.get(rank)
     }
 
-    pub fn ranks(&self) -> &[SequenceState] {
-        self.ranks.as_slice()
-    }
-
-    pub fn belongs_to(&self, store: &MeshStateStore) -> bool {
+    fn belongs_to(&self, store: &MeshStateStore) -> bool {
         if !Rc::ptr_eq(&self.placement, &store.placement) {
             return false;
         }
@@ -833,73 +602,12 @@ impl MeshSequenceState {
         self.ranks.first().position()
     }
 
-    pub fn expected_end(&self) -> usize {
-        self.ranks.first().expected_end()
-    }
-
-    pub fn tape_rows(&self) -> usize {
-        self.ranks.first().tape_rows()
-    }
-
-    pub fn history_start(&self, domain: HistoryDomainId) -> usize {
-        self.ranks.first().history_start(domain)
-    }
-
-    pub fn anticipate(&mut self, position: usize) -> Result<(), String> {
-        match &mut self.ranks {
-            PerRank::Single(state) => state.anticipate(position),
-            PerRank::Multi(states) => {
-                if position > self.placement.context_capacity {
-                    return Err("anticipated position exceeds context capacity".into());
-                }
-                for state in states {
-                    state.anticipate(position)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub fn trim_history(&mut self, before: usize) -> Result<(), String> {
-        match &mut self.ranks {
-            PerRank::Single(state) => state.trim_history(before),
-            PerRank::Multi(states) => {
-                let first = &states[0];
-                if before < first.snapshot.history_start || before > first.snapshot.position {
-                    return Err("history trim must lie within accepted logical positions".into());
-                }
-                for state in states {
-                    state.trim_history(before)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
     /// Page-rounded row demands for appending `rows` across all ranks
     /// (elementwise maximum so provisioning satisfies every rank).
     pub fn demands(&self, rows: usize) -> Vec<RowDemand> {
         match &self.ranks {
             PerRank::Single(state) => state.demands(rows),
             PerRank::Multi(states) => merge_demands(states.iter().map(|s| s.demands(rows))),
-        }
-    }
-
-    pub fn queued_demands(&self, rows: usize, queued: usize) -> Vec<RowDemand> {
-        match &self.ranks {
-            PerRank::Single(state) => state.queued_demands(rows, queued),
-            PerRank::Multi(states) => {
-                merge_demands(states.iter().map(|s| s.queued_demands(rows, queued)))
-            }
-        }
-    }
-
-    pub fn reservation_demands(&self, rows: usize) -> Vec<RowDemand> {
-        match &self.ranks {
-            PerRank::Single(state) => state.reservation_demands(rows),
-            PerRank::Multi(states) => {
-                merge_demands(states.iter().map(|s| s.reservation_demands(rows)))
-            }
         }
     }
 
@@ -937,7 +645,10 @@ impl MeshSequenceState {
             ranks: self.ranks.map_ref(SequenceState::checkpoint),
             placement: self.placement.clone(),
             committed_tokens: self.committed_tokens.clone(),
-            request_hooks: self.request_id.hooks.clone(),
+            request_hooks: self
+                .request_id
+                .as_ref()
+                .map(|lease| Rc::clone(&lease.hooks)),
         }
     }
 
@@ -950,13 +661,10 @@ impl MeshSequenceState {
 /// Bound transactional update handle created by
 /// [`MeshSequenceState::begin_transaction`].
 ///
-/// Enforces by construction that only the exact working fork created for this
-/// transaction can commit onto its bound caller, and owns the paired
-/// `on_merge` + ephemeral-lease disarm atomically.
+/// Retains the bound caller sequence and owns the paired `on_merge` +
+/// ephemeral-lease disarm atomically on [`Self::commit`].
 pub struct MeshTransaction {
     caller: MeshSequenceState,
-    _checkpoint: MeshCheckpoint,
-    work_lease: Rc<RequestLease>,
 }
 
 impl MeshTransaction {
@@ -966,13 +674,15 @@ impl MeshTransaction {
     /// and return `work` owning the caller's logical request ID.
     pub fn commit(mut self, mut work: MeshSequenceState) -> MeshSequenceState {
         assert!(
-            Rc::ptr_eq(&self.work_lease, &work.request_id),
-            "MeshTransaction::commit requires the exact working sequence created by begin_transaction"
+            Rc::ptr_eq(&self.caller.placement, &work.placement),
+            "MeshTransaction::commit requires working sequence from the same MeshStateStore"
         );
-        if let Some(hooks) = &work.request_id.hooks {
-            (hooks.on_merge)(work.request_id.id, self.caller.request_id.id);
+        if let (Some(work_lease), Some(caller_lease)) =
+            (&work.request_id, &self.caller.request_id)
+        {
+            (work_lease.hooks.on_merge)(work_lease.id, caller_lease.id);
+            work_lease.disarm();
         }
-        work.request_id.disarm();
         std::mem::swap(&mut self.caller.request_id, &mut work.request_id);
         drop(self);
         work
@@ -981,19 +691,8 @@ impl MeshTransaction {
     /// Abort the transaction, retiring `failed_work`'s ephemeral request lease
     /// and returning the bound caller sequence 100% untouched.
     pub fn abort(self, failed_work: MeshSequenceState) -> MeshSequenceState {
-        assert!(
-            Rc::ptr_eq(&self.work_lease, &failed_work.request_id),
-            "MeshTransaction::abort requires the exact working sequence created by begin_transaction"
-        );
-        let Self {
-            caller,
-            _checkpoint,
-            work_lease,
-        } = self;
         drop(failed_work);
-        drop(work_lease);
-        drop(_checkpoint);
-        caller
+        self.caller
     }
 }
 
@@ -1019,45 +718,12 @@ pub struct MeshCheckpoint {
 }
 
 impl MeshCheckpoint {
-    pub fn placement(&self) -> &MeshPlacement {
-        &self.placement
-    }
-
     pub fn rank_count(&self) -> usize {
         self.ranks.len()
     }
 
-    pub fn rank(&self, rank: usize) -> Option<&StateCheckpoint> {
-        self.ranks.get(rank)
-    }
-
-    pub fn ranks(&self) -> &[StateCheckpoint] {
-        self.ranks.as_slice()
-    }
-
-    pub fn belongs_to(&self, store: &MeshStateStore) -> bool {
-        if !Rc::ptr_eq(&self.placement, &store.placement) {
-            return false;
-        }
-        let checkpoints = self.ranks.as_slice();
-        let stores = store.ranks.as_slice();
-        checkpoints.len() == stores.len()
-            && checkpoints
-                .iter()
-                .zip(stores)
-                .all(|(checkpoint, bindings)| checkpoint.belongs_to(&bindings.store))
-    }
-
     pub fn position(&self) -> usize {
         self.ranks.first().position()
-    }
-
-    pub fn tape_rows(&self) -> usize {
-        self.ranks.first().tape_rows()
-    }
-
-    pub fn history_start(&self, domain: HistoryDomainId) -> usize {
-        self.ranks.first().history_start(domain)
     }
 
     pub fn fork(&self) -> MeshSequenceState {
@@ -1065,7 +731,7 @@ impl MeshCheckpoint {
             ranks: self.ranks.map_ref(StateCheckpoint::fork),
             placement: self.placement.clone(),
             committed_tokens: self.committed_tokens.clone(),
-            request_id: RequestLease::new(self.request_hooks.clone()),
+            request_id: RequestLease::new_if_needed(self.request_hooks.as_ref()),
         }
     }
 
@@ -1084,7 +750,7 @@ impl MeshCheckpoint {
                 ranks: PerRank::Single(checkpoint.fork_at(position)?),
                 placement: self.placement.clone(),
                 committed_tokens,
-                request_id: RequestLease::new(self.request_hooks.clone()),
+                request_id: RequestLease::new_if_needed(self.request_hooks.as_ref()),
             }),
             PerRank::Multi(checkpoints) => {
                 if position != checkpoints[0].position() && !self.can_fork_interior_at(position) {
@@ -1101,7 +767,7 @@ impl MeshCheckpoint {
                     ranks: PerRank::Multi(forked),
                     placement: self.placement.clone(),
                     committed_tokens,
-                    request_id: RequestLease::new(self.request_hooks.clone()),
+                    request_id: RequestLease::new_if_needed(self.request_hooks.as_ref()),
                 })
             }
         }
@@ -1120,28 +786,20 @@ pub struct MeshOwnedAdvance {
     ranks: PerRank<OwnedStateAdvance>,
     placement: Rc<MeshPlacement>,
     committed_tokens: Vec<u64>,
-    request_id: Rc<RequestLease>,
+    request_id: Option<Rc<RequestLease>>,
 }
 
 impl MeshOwnedAdvance {
-    /// Stable logical request ID carried by this tentative advance.
+    /// Stable logical request ID carried by this tentative advance (`0` when
+    /// request lifecycle hooks are uninstalled).
     pub fn request_id(&self) -> u64 {
-        self.request_id.id
-    }
-
-    /// Prepare an advance whose `count` rows all commit. Atomic across all
-    /// ranks: failure on rank `p` aborts ranks `0..p` before returning `Err`.
-    pub fn begin(
-        state: MeshSequenceState,
-        count: usize,
-    ) -> Result<Self, (MeshSequenceState, Error)> {
-        Self::begin_rows(state, count, 0, 0)
+        self.request_id.as_ref().map_or(0, |lease| lease.id)
     }
 
     /// Prepare an advance of `(committed, acceptable, front)` rows across all
     /// ranks. Atomic across ranks: failure on rank `p` aborts ranks `0..p`
     /// before returning `Err` with the original unchanged [`MeshSequenceState`].
-    pub fn begin_rows(
+    fn begin_rows(
         state: MeshSequenceState,
         committed: usize,
         acceptable: usize,
@@ -1217,25 +875,11 @@ impl MeshOwnedAdvance {
         &self.committed_tokens[start..]
     }
 
-    /// The immutable ranked placement bound at reservation and carried through
-    /// commit.
-    pub fn placement(&self) -> &MeshPlacement {
-        &self.placement
-    }
-
-    pub fn rank_count(&self) -> usize {
-        self.ranks.len()
-    }
-
     pub fn rank(&self, rank: usize) -> Option<&OwnedStateAdvance> {
         self.ranks.get(rank)
     }
 
-    pub fn ranks(&self) -> &[OwnedStateAdvance] {
-        self.ranks.as_slice()
-    }
-
-    pub fn belongs_to(&self, store: &MeshStateStore) -> bool {
+    fn belongs_to(&self, store: &MeshStateStore) -> bool {
         if !Rc::ptr_eq(&self.placement, &store.placement) {
             return false;
         }
@@ -1248,11 +892,7 @@ impl MeshOwnedAdvance {
                 .all(|(advance, bindings)| advance.belongs_to(&bindings.store))
     }
 
-    pub fn position(&self) -> usize {
-        self.ranks.first().position()
-    }
-
-    pub fn rows(&self) -> usize {
+    fn rows(&self) -> usize {
         self.ranks.first().rows()
     }
 
@@ -1263,9 +903,7 @@ impl MeshOwnedAdvance {
             .bindings()
     }
 
-    /// Abort across all `P` ranks, releasing every tentative claim and
-    /// returning the unchanged [`MeshSequenceState`].
-    pub fn abort(self) -> MeshSequenceState {
+    fn abort(self) -> MeshSequenceState {
         let Self {
             ranks,
             placement,
@@ -1280,18 +918,12 @@ impl MeshOwnedAdvance {
         }
     }
 
-    pub fn commit_all(self) -> Result<MeshAdvanceResolution, (MeshSequenceState, Error)> {
+    fn commit_all(self) -> Result<MeshAdvanceResolution, (MeshSequenceState, Error)> {
         let rows = self.rows();
         self.commit(rows)
     }
 
-    /// Atomically commit `accepted` rows across all `P` ranks.
-    ///
-    /// If `accepted == 0`, all ranks abort cleanly. If `accepted` is invalid
-    /// (exceeds rows, includes a front row, or ends before published recurrent
-    /// state), validation fails before any rank commits and all ranks abort
-    /// back to their unchanged source state.
-    pub fn commit(
+    fn commit(
         self,
         accepted: usize,
     ) -> Result<MeshAdvanceResolution, (MeshSequenceState, Error)> {
@@ -1401,377 +1033,6 @@ impl MeshOwnedAdvance {
             }
         }
     }
-
-    pub fn successor(&self, count: usize) -> Result<MeshOwnedSuccessorAdvance, Error> {
-        Ok(MeshOwnedSuccessorAdvance {
-            ranks: self
-                .ranks
-                .try_map_ref(|advance| advance.successor(count))?,
-            placement: self.placement.clone(),
-        })
-    }
-
-    pub fn chained(&self, count: usize) -> Result<MeshOwnedChainedAdvance, Error> {
-        Ok(MeshOwnedChainedAdvance {
-            ranks: self.ranks.try_map_ref(|advance| advance.chained(count))?,
-            placement: self.placement.clone(),
-        })
-    }
-}
-
-/// One logical queued successor advance spanning all `P >= 1` ranks.
-pub struct MeshOwnedSuccessorAdvance {
-    ranks: PerRank<OwnedSuccessorAdvance>,
-    placement: Rc<MeshPlacement>,
-}
-
-impl MeshOwnedSuccessorAdvance {
-    pub fn placement(&self) -> &MeshPlacement {
-        &self.placement
-    }
-
-    pub fn rank_count(&self) -> usize {
-        self.ranks.len()
-    }
-
-    pub fn rank(&self, rank: usize) -> Option<&OwnedSuccessorAdvance> {
-        self.ranks.get(rank)
-    }
-
-    pub fn ranks(&self) -> &[OwnedSuccessorAdvance] {
-        self.ranks.as_slice()
-    }
-
-    pub fn belongs_to(&self, store: &MeshStateStore) -> bool {
-        if !Rc::ptr_eq(&self.placement, &store.placement) {
-            return false;
-        }
-        let advances = self.ranks.as_slice();
-        let stores = store.ranks.as_slice();
-        advances.len() == stores.len()
-            && advances
-                .iter()
-                .zip(stores)
-                .all(|(advance, bindings)| advance.belongs_to(&bindings.store))
-    }
-
-    pub fn position(&self) -> usize {
-        self.ranks.first().position()
-    }
-
-    pub fn rows(&self) -> usize {
-        self.ranks.first().rows()
-    }
-
-    pub fn bindings(&self, rank: usize) -> OwnedAdvanceBindings<'_> {
-        self.ranks
-            .get(rank)
-            .expect("rank index within mesh rank count")
-            .bindings()
-    }
-
-    pub fn successor(&self, count: usize) -> Result<Self, Error> {
-        Ok(Self {
-            ranks: self
-                .ranks
-                .try_map_ref(|advance| advance.successor(count))?,
-            placement: self.placement.clone(),
-        })
-    }
-
-    /// Join the predecessor's committed [`MeshSequenceState`] across all ranks
-    /// atomically. If placement mismatches or any rank fails, every rank's
-    /// original [`SequenceState`] is recovered unchanged.
-    pub fn attach(
-        self,
-        state: MeshSequenceState,
-    ) -> Result<MeshOwnedAdvance, (MeshSequenceState, Error)> {
-        if !Rc::ptr_eq(&self.placement, &state.placement) {
-            return Err((
-                state,
-                Error::Request("successor placement does not match sequence placement".into()),
-            ));
-        }
-        let Self {
-            ranks: succ_ranks,
-            placement,
-        } = self;
-        let MeshSequenceState {
-            ranks: state_ranks,
-            placement: state_placement,
-            committed_tokens,
-            request_id,
-        } = state;
-        match (succ_ranks, state_ranks) {
-            (PerRank::Single(succ), PerRank::Single(single)) => match succ.attach(single) {
-                Ok(advance) => Ok(MeshOwnedAdvance {
-                    ranks: PerRank::Single(advance),
-                    placement,
-                    committed_tokens,
-                    request_id,
-                }),
-                Err((single, error)) => Err((
-                    MeshSequenceState {
-                        ranks: PerRank::Single(single),
-                        placement,
-                        committed_tokens,
-                        request_id,
-                    },
-                    error,
-                )),
-            },
-            (PerRank::Multi(succs), PerRank::Multi(states)) if succs.len() == states.len() => {
-                let total = states.len();
-                let mut attached = Vec::with_capacity(total);
-                let mut succ_iter = succs.into_iter();
-                let mut state_iter = states.into_iter();
-                while let (Some(succ), Some(rank_state)) = (succ_iter.next(), state_iter.next()) {
-                    match succ.attach(rank_state) {
-                        Ok(advance) => attached.push(advance),
-                        Err((failed_state, error)) => {
-                            let mut recovered = Vec::with_capacity(total);
-                            for advance in attached {
-                                recovered.push(advance.abort());
-                            }
-                            recovered.push(failed_state);
-                            recovered.extend(state_iter);
-                            drop(succ_iter);
-                            return Err((
-                                MeshSequenceState {
-                                    ranks: PerRank::Multi(recovered),
-                                    placement,
-                                    committed_tokens,
-                                    request_id,
-                                },
-                                error,
-                            ));
-                        }
-                    }
-                }
-                Ok(MeshOwnedAdvance {
-                    ranks: PerRank::Multi(attached),
-                    placement,
-                    committed_tokens,
-                    request_id,
-                })
-            }
-            (_, state_ranks) => Err((
-                MeshSequenceState {
-                    ranks: state_ranks,
-                    placement: state_placement,
-                    committed_tokens,
-                    request_id,
-                },
-                Error::Request("successor rank count does not match sequence rank count".into()),
-            )),
-        }
-    }
-}
-
-/// One logical chained chunk spanning all `P >= 1` ranks.
-pub struct MeshOwnedChainedAdvance {
-    ranks: PerRank<OwnedChainedAdvance>,
-    placement: Rc<MeshPlacement>,
-}
-
-impl MeshOwnedChainedAdvance {
-    pub fn placement(&self) -> &MeshPlacement {
-        &self.placement
-    }
-
-    pub fn rank_count(&self) -> usize {
-        self.ranks.len()
-    }
-
-    pub fn rank(&self, rank: usize) -> Option<&OwnedChainedAdvance> {
-        self.ranks.get(rank)
-    }
-
-    pub fn ranks(&self) -> &[OwnedChainedAdvance] {
-        self.ranks.as_slice()
-    }
-
-    pub fn chained(&self, count: usize) -> Result<Self, Error> {
-        Ok(Self {
-            ranks: self.ranks.try_map_ref(|chunk| chunk.chained(count))?,
-            placement: self.placement.clone(),
-        })
-    }
-}
-
-/// One logical prompt chain spanning all `P >= 1` ranks.
-pub struct MeshOwnedChainAdvance {
-    ranks: PerRank<OwnedChainAdvance>,
-    placement: Rc<MeshPlacement>,
-    committed_tokens: Vec<u64>,
-    request_id: Rc<RequestLease>,
-}
-
-impl MeshOwnedChainAdvance {
-    pub fn begin(first: MeshOwnedAdvance) -> Result<Self, (MeshOwnedAdvance, Error)> {
-        let MeshOwnedAdvance {
-            ranks,
-            placement,
-            committed_tokens,
-            request_id,
-        } = first;
-        match ranks {
-            PerRank::Single(advance) => match OwnedChainAdvance::begin(advance) {
-                Ok(chain) => Ok(Self {
-                    ranks: PerRank::Single(chain),
-                    placement,
-                    committed_tokens,
-                    request_id,
-                }),
-                Err((advance, error)) => Err((
-                    MeshOwnedAdvance {
-                        ranks: PerRank::Single(advance),
-                        placement,
-                        committed_tokens,
-                        request_id,
-                    },
-                    error,
-                )),
-            },
-            PerRank::Multi(advances) => {
-                let mut iter = advances.into_iter();
-                let first_rank = iter.next().expect("Multi has >= 2 ranks");
-                let first_chain = match OwnedChainAdvance::begin(first_rank) {
-                    Ok(chain) => chain,
-                    Err((advance, error)) => {
-                        let mut recovered = Vec::with_capacity(1 + iter.len());
-                        recovered.push(advance);
-                        recovered.extend(iter);
-                        return Err((
-                            MeshOwnedAdvance {
-                                ranks: PerRank::Multi(recovered),
-                                placement,
-                                committed_tokens,
-                                request_id,
-                            },
-                            error,
-                        ));
-                    }
-                };
-                let mut chains = Vec::with_capacity(1 + iter.len());
-                chains.push(first_chain);
-                for advance in iter {
-                    match OwnedChainAdvance::begin(advance) {
-                        Ok(chain) => chains.push(chain),
-                        Err((_, error)) => {
-                            panic!(
-                                "invariant violated: rank chain begin disagreed with rank 0: {error}"
-                            );
-                        }
-                    }
-                }
-                Ok(Self {
-                    ranks: PerRank::Multi(chains),
-                    placement,
-                    committed_tokens,
-                    request_id,
-                })
-            }
-        }
-    }
-
-    pub fn placement(&self) -> &MeshPlacement {
-        &self.placement
-    }
-
-    pub fn end(&self) -> usize {
-        self.ranks.first().end()
-    }
-
-    pub fn join(
-        &mut self,
-        chunk: MeshOwnedChainedAdvance,
-    ) -> Result<(), (MeshOwnedChainedAdvance, Error)> {
-        if !Rc::ptr_eq(&self.placement, &chunk.placement) {
-            return Err((
-                chunk,
-                Error::Request("chained chunk placement does not match chain placement".into()),
-            ));
-        }
-        let MeshOwnedChainedAdvance {
-            ranks: chunk_ranks,
-            placement: chunk_placement,
-        } = chunk;
-        match (&mut self.ranks, chunk_ranks) {
-            (PerRank::Single(chain), PerRank::Single(chunk)) => {
-                chain.join(chunk).map_err(|(chunk, error)| {
-                    (
-                        MeshOwnedChainedAdvance {
-                            ranks: PerRank::Single(chunk),
-                            placement: chunk_placement,
-                        },
-                        error,
-                    )
-                })
-            }
-            (PerRank::Multi(chains), PerRank::Multi(chunks)) if chains.len() == chunks.len() => {
-                let mut chunk_iter = chunks.into_iter();
-                let first_chunk = chunk_iter.next().expect("Multi has >= 2 ranks");
-                if let Err((first_chunk, error)) = chains[0].join(first_chunk) {
-                    let mut recovered = Vec::with_capacity(1 + chunk_iter.len());
-                    recovered.push(first_chunk);
-                    recovered.extend(chunk_iter);
-                    return Err((
-                        MeshOwnedChainedAdvance {
-                            ranks: PerRank::Multi(recovered),
-                            placement: chunk_placement,
-                        },
-                        error,
-                    ));
-                }
-                for (chain, rank_chunk) in chains[1..].iter_mut().zip(chunk_iter) {
-                    if let Err((_, error)) = chain.join(rank_chunk) {
-                        panic!(
-                            "invariant violated: rank chain join disagreed with rank 0: {error}"
-                        );
-                    }
-                }
-                Ok(())
-            }
-            (_, chunk_ranks) => Err((
-                MeshOwnedChainedAdvance {
-                    ranks: chunk_ranks,
-                    placement: chunk_placement,
-                },
-                Error::Request("chained chunk rank count does not match chain rank count".into()),
-            )),
-        }
-    }
-
-    pub fn commit(self) -> MeshSequenceState {
-        let Self {
-            ranks,
-            placement,
-            committed_tokens,
-            request_id,
-        } = self;
-        MeshSequenceState {
-            ranks: ranks.map(OwnedChainAdvance::commit),
-            placement,
-            committed_tokens,
-            request_id,
-        }
-    }
-
-    pub fn abort(self) -> MeshSequenceState {
-        let Self {
-            ranks,
-            placement,
-            committed_tokens,
-            request_id,
-        } = self;
-        MeshSequenceState {
-            ranks: ranks.map(OwnedChainAdvance::abort),
-            placement,
-            committed_tokens,
-            request_id,
-        }
-    }
 }
 
 /// One logical tail-page relocation spanning all `P >= 1` ranks.
@@ -1779,7 +1040,7 @@ pub struct MeshOwnedTailRelocation {
     ranks: PerRank<OwnedTailRelocation>,
     placement: Rc<MeshPlacement>,
     committed_tokens: Vec<u64>,
-    request_id: Rc<RequestLease>,
+    request_id: Option<Rc<RequestLease>>,
 }
 
 impl MeshOwnedTailRelocation {
@@ -1850,22 +1111,6 @@ impl MeshOwnedTailRelocation {
         }
     }
 
-    pub fn placement(&self) -> &MeshPlacement {
-        &self.placement
-    }
-
-    pub fn domain(&self) -> HistoryDomainId {
-        self.ranks.first().domain()
-    }
-
-    pub fn rank(&self, rank: usize) -> Option<&OwnedTailRelocation> {
-        self.ranks.get(rank)
-    }
-
-    pub fn ranks(&self) -> &[OwnedTailRelocation] {
-        self.ranks.as_slice()
-    }
-
     pub fn copy(&self, rank: usize) -> &StoreCopy {
         self.ranks
             .get(rank)
@@ -1902,168 +1147,6 @@ impl MeshOwnedTailRelocation {
             request_id,
         }
     }
-}
-
-/// The tentative rows of one multi-device launch slot: an advance of accepted
-/// state, a successor of an advance still in flight, or a chunk chained behind
-/// one.
-pub enum MeshTentativeAdvance {
-    Accepted(MeshOwnedAdvance),
-    Successor(MeshOwnedSuccessorAdvance),
-    Chained(MeshOwnedChainedAdvance),
-}
-
-impl MeshTentativeAdvance {
-    fn placement_rc(&self) -> &Rc<MeshPlacement> {
-        match self {
-            Self::Accepted(advance) => &advance.placement,
-            Self::Successor(advance) => &advance.placement,
-            Self::Chained(chunk) => &chunk.placement,
-        }
-    }
-
-    pub fn placement(&self) -> &MeshPlacement {
-        self.placement_rc()
-    }
-
-    pub fn rank_count(&self) -> usize {
-        match self {
-            Self::Accepted(advance) => advance.rank_count(),
-            Self::Successor(advance) => advance.rank_count(),
-            Self::Chained(chunk) => chunk.rank_count(),
-        }
-    }
-
-    pub fn position(&self) -> usize {
-        match self {
-            Self::Accepted(advance) => advance.position(),
-            Self::Successor(advance) => advance.position(),
-            Self::Chained(chunk) => chunk.ranks.first().advance.position(),
-        }
-    }
-
-    pub fn rows(&self) -> usize {
-        match self {
-            Self::Accepted(advance) => advance.rows(),
-            Self::Successor(advance) => advance.rows(),
-            Self::Chained(chunk) => chunk.ranks.first().advance.rows(),
-        }
-    }
-
-    pub fn belongs_to(&self, store: &MeshStateStore) -> bool {
-        if !Rc::ptr_eq(self.placement_rc(), &store.placement) {
-            return false;
-        }
-        match self {
-            Self::Accepted(advance) => advance.belongs_to(store),
-            Self::Successor(advance) => advance.belongs_to(store),
-            Self::Chained(chunk) => {
-                let chunks = chunk.ranks.as_slice();
-                let stores = store.ranks.as_slice();
-                chunks.len() == stores.len()
-                    && chunks
-                        .iter()
-                        .zip(stores)
-                        .all(|(c, bindings)| c.advance.belongs_to(&bindings.store))
-            }
-        }
-    }
-
-    pub fn bindings(&self, rank: usize) -> OwnedAdvanceBindings<'_> {
-        match self {
-            Self::Accepted(advance) => advance.bindings(rank),
-            Self::Successor(advance) => advance.bindings(rank),
-            Self::Chained(chunk) => chunk
-                .rank(rank)
-                .expect("rank index within mesh rank count")
-                .advance
-                .bindings(),
-        }
-    }
-
-    pub fn successor(&self, count: usize) -> Result<MeshOwnedSuccessorAdvance, Error> {
-        match self {
-            Self::Accepted(advance) => advance.successor(count),
-            Self::Successor(advance) => advance.successor(count),
-            Self::Chained(_) => Err(Error::from("only its chain follows a chained chunk")),
-        }
-    }
-
-    /// Build queued successors for a batch of slots spanning the same
-    /// [`MeshPlacement`]. Atomic across ranks: if rank `p` fails, ranks `0..p`
-    /// drop and release their rows, banks, and admitted slabs automatically.
-    pub fn successors<'a>(
-        slots: impl IntoIterator<Item = (&'a MeshTentativeAdvance, usize, usize)>,
-    ) -> Result<Vec<MeshOwnedSuccessorAdvance>, Error> {
-        let slots: Vec<_> = slots.into_iter().collect();
-        let Some((first, ..)) = slots.first() else {
-            return Ok(Vec::new());
-        };
-        let placement = first.placement_rc().clone();
-        if slots
-            .iter()
-            .any(|(advance, ..)| !Rc::ptr_eq(advance.placement_rc(), &placement))
-        {
-            return Err(Error::from(
-                "one step's successors must share the same mesh placement",
-            ));
-        }
-        let rank_count = placement.rank_count();
-        if rank_count == 1 {
-            let per_rank = follow_rank_slots(&slots, 0)?;
-            return Ok(per_rank
-                .into_iter()
-                .map(|advance| MeshOwnedSuccessorAdvance {
-                    ranks: PerRank::Single(advance),
-                    placement: placement.clone(),
-                })
-                .collect());
-        }
-        let mut by_rank: Vec<Vec<OwnedSuccessorAdvance>> = Vec::with_capacity(rank_count);
-        for rank in 0..rank_count {
-            by_rank.push(follow_rank_slots(&slots, rank)?);
-        }
-        let slot_count = slots.len();
-        let mut per_slot: Vec<Vec<OwnedSuccessorAdvance>> = (0..slot_count)
-            .map(|_| Vec::with_capacity(rank_count))
-            .collect();
-        for rank_slots in by_rank {
-            for (slot_idx, advance) in rank_slots.into_iter().enumerate() {
-                per_slot[slot_idx].push(advance);
-            }
-        }
-        Ok(per_slot
-            .into_iter()
-            .map(|ranks| MeshOwnedSuccessorAdvance {
-                ranks: PerRank::Multi(ranks),
-                placement: placement.clone(),
-            })
-            .collect())
-    }
-}
-
-fn follow_rank_slots(
-    slots: &[(&MeshTentativeAdvance, usize, usize)],
-    rank: usize,
-) -> Result<Vec<OwnedSuccessorAdvance>, Error> {
-    let mut rank_slots = Vec::with_capacity(slots.len());
-    for &(advance, committed, front) in slots {
-        let predecessor = match advance {
-            MeshTentativeAdvance::Accepted(adv) => adv
-                .rank(rank)
-                .expect("rank index within mesh rank count")
-                .predecessor()?,
-            MeshTentativeAdvance::Successor(adv) => adv
-                .rank(rank)
-                .expect("rank index within mesh rank count")
-                .predecessor(),
-            MeshTentativeAdvance::Chained(_) => {
-                return Err(Error::from("only its chain follows a chained chunk"));
-            }
-        };
-        rank_slots.push((predecessor, committed, front, None));
-    }
-    super::advance::follow(rank_slots)
 }
 
 #[cfg(test)]
@@ -2150,42 +1233,41 @@ mod tests {
             },
         )
         .unwrap();
-        let mut mesh = MeshStateStore::single(bindings);
-        assert_eq!(mesh.rank_count(), 1);
-        assert!(mesh.is_single());
+        let mut mesh = MeshStateStore::new(vec![bindings]).unwrap();
         assert_eq!(mesh.placement().rank_count(), 1);
-        assert_eq!(mesh.context_capacity(), 16);
-        assert_eq!(mesh.sole_history_domain().unwrap(), TOKEN);
+        assert!(matches!(mesh.ranks, PerRank::Single(_)));
+        assert_eq!(mesh.rank_store(0).context_capacity, 16);
+        assert_eq!(mesh.rank_store(0).domains.len(), 1);
         assert_eq!(
             mesh.history_page_rows(TOKEN),
-            mesh.primary().history_page_rows(TOKEN)
+            mesh.rank_store(0).history_page_rows(TOKEN)
         );
+        assert_eq!(mesh.history_domain_kind(TOKEN), HistoryDomainKind::Token);
         assert!(mesh.has_recurrent_components());
 
         let state = mesh.create().unwrap();
         assert!(state.belongs_to(&mesh));
-        assert_eq!(state.placement(), mesh.placement());
         assert_eq!(state.position(), 0);
         assert_eq!(state.rank_count(), 1);
 
         mesh.provision(&state.demands(4), 1).unwrap();
         let adv = mesh.prepare_advance(state, 4).ok().unwrap();
         assert!(adv.belongs_to(&mesh));
-        assert_eq!(adv.placement(), mesh.placement());
         assert_eq!(adv.rows(), 4);
         assert_eq!(adv.bindings(0).destinations[0].len(), 4);
-        assert_eq!(mesh.occupied_rows(TOKEN), 4);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 4);
+        assert_eq!(mesh.occupied_bytes(), mesh.rank_store(0).occupied_bytes());
 
         let MeshAdvanceResolution::Committed(state) = mesh.commit_all(adv).ok().unwrap() else {
             panic!("commit_all must commit");
         };
         assert_eq!(state.position(), 4);
-        assert_eq!(mesh.occupied_rows(TOKEN), 4);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 4);
 
-        let ckpt = mesh.checkpoint(&state);
-        assert!(ckpt.belongs_to(&mesh));
+        let ckpt = state.checkpoint();
+        assert_eq!(ckpt.rank_count(), 1);
         assert_eq!(ckpt.position(), 4);
-        let forked = mesh.fork(&ckpt);
+        let forked = ckpt.fork();
         assert_eq!(forked.position(), 4);
         // Sibling fork shares the partial last page; closing it unblocks in-place growth.
         assert_eq!(state.blocked_tails(), [TOKEN]);
@@ -2194,17 +1276,15 @@ mod tests {
 
         // Abort recovers state cleanly.
         let adv = mesh.prepare_advance(state, 2).ok().unwrap();
-        assert_eq!(mesh.occupied_rows(TOKEN), 6);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 6);
         let state = mesh.abort(adv);
         assert_eq!(state.position(), 4);
-        assert_eq!(mesh.occupied_rows(TOKEN), 4);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 4);
 
         mesh.close(state);
         drop(ckpt);
-        assert_eq!(mesh.occupied_rows(TOKEN), 0);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 0);
         assert_eq!(mesh.referenced_bytes(), 0);
-        assert_eq!(mesh.shrink(&NextSteps::default()).unwrap(), crate::TEST_GRANULE);
-        assert_eq!(mesh.shrink(&NextSteps::default()).unwrap(), 0);
     }
 
     #[test]
@@ -2221,6 +1301,66 @@ mod tests {
             in_flight: 1,
             retained: 0,
         };
+
+        // Non-pristine store rejected even for P == 1 (live sequence or bank claim or grown slab).
+        let live_r0 = make_rank_store(&dev0, 256, 256, 3, 64, vec![], banks).unwrap();
+        let _seq = live_r0.create().unwrap();
+        assert!(matches!(
+            MeshStateStore::new(vec![live_r0]),
+            Err(Error::Request(ref msg)) if msg.contains("pristine")
+        ));
+
+        let dev_small = OwnDevice::cpu_of(1 << 20);
+        let mut grown_r0 = make_rank_store(&dev_small, 256, 4096, 3, 64, vec![], banks).unwrap();
+        grown_r0
+            .provision_with_growth(
+                &[RowDemand {
+                    domain: TOKEN,
+                    rows: 4096,
+                }],
+                &[],
+                0,
+                GrowthChoice::Preferred,
+            )
+            .unwrap();
+        assert!(matches!(
+            MeshStateStore::new(vec![grown_r0]),
+            Err(Error::Request(ref msg)) if msg.contains("pristine")
+        ));
+
+        // Mismatched bank_capacity rejected across ranks.
+        let b0 = make_rank_store(
+            &dev0,
+            256,
+            256,
+            3,
+            64,
+            vec![],
+            BankCapacity {
+                active: 1,
+                in_flight: 2,
+                retained: 0,
+            },
+        )
+        .unwrap();
+        let b1 = make_rank_store(
+            &dev1,
+            256,
+            256,
+            5,
+            64,
+            vec![],
+            BankCapacity {
+                active: 1,
+                in_flight: 1,
+                retained: 0,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            MeshStateStore::new(vec![b0, b1]),
+            Err(Error::Request(ref msg)) if msg.contains("bank_capacity")
+        ));
 
         // Mismatched context_capacity / page_rows rejected.
         let r0 = make_rank_store(&dev0, 256, 256, 3, 64, vec![], banks).unwrap();
@@ -2360,18 +1500,18 @@ mod tests {
         assert_ne!(r0.history_row_bytes(TOKEN), r1.history_row_bytes(TOKEN));
 
         let mut mesh = MeshStateStore::new(vec![r0, r1]).unwrap();
-        assert_eq!(mesh.rank_count(), 2);
-        assert!(!mesh.is_single());
+        assert_eq!(mesh.placement().rank_count(), 2);
+        assert!(matches!(mesh.ranks, PerRank::Multi(_)));
         // Ranked placement binds exact rank order + per-rank KV geometry.
         assert_eq!(mesh.placement().rank(0).unwrap().rank, 0);
         assert_eq!(mesh.placement().rank(1).unwrap().rank, 1);
         assert_eq!(
             mesh.placement().rank(0).unwrap().domain_row_bytes[0],
-            mesh.rank(0).unwrap().history_row_bytes(TOKEN)
+            mesh.rank_store(0).history_row_bytes(TOKEN)
         );
         assert_eq!(
             mesh.placement().rank(1).unwrap().domain_row_bytes[0],
-            mesh.rank(1).unwrap().history_row_bytes(TOKEN)
+            mesh.rank_store(1).history_row_bytes(TOKEN)
         );
         assert_ne!(
             mesh.placement().rank(0).unwrap().domain_row_bytes,
@@ -2384,13 +1524,13 @@ mod tests {
         // Provision and commit 4 rows across both asymmetric ranks.
         mesh.provision(&state.demands(4), 1).unwrap();
         let adv = mesh.prepare_advance(state, 4).ok().unwrap();
-        assert_eq!(adv.placement(), mesh.placement());
+        assert!(adv.belongs_to(&mesh));
         assert_eq!(
             adv.bindings(0).destinations[0],
             adv.bindings(1).destinations[0]
         );
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 4);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 4);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 4);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 4);
 
         let MeshAdvanceResolution::Committed(state) = mesh.commit_all(adv).ok().unwrap() else {
             panic!("commit_all must commit on both ranks");
@@ -2405,7 +1545,7 @@ mod tests {
         let MeshAdvanceResolution::Committed(state) = mesh.commit(adv, 3).ok().unwrap() else {
             panic!("partial speculative prefix must commit on both ranks");
         };
-        assert_eq!((state.position(), state.tape_rows()), (7, 2));
+        assert_eq!((state.position(), state.rank(0).unwrap().tape_rows()), (7, 2));
         assert_eq!(
             (
                 state.rank(0).unwrap().position(),
@@ -2422,25 +1562,24 @@ mod tests {
         );
 
         // Checkpoint & fork share rows across both ranks.
-        let ckpt = mesh.checkpoint(&state);
-        assert!(ckpt.belongs_to(&mesh));
-        let forked = mesh.fork(&ckpt);
-        assert_eq!((forked.position(), forked.tape_rows()), (7, 2));
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 7);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 7);
+        let ckpt = state.checkpoint();
+        assert_eq!(ckpt.rank_count(), 2);
+        let forked = ckpt.fork();
+        assert_eq!((forked.position(), forked.rank(0).unwrap().tape_rows()), (7, 2));
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 7);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 7);
 
         // Sibling fork blocks both ranks' partial last page; relocate across both ranks.
         assert_eq!(state.blocked_tails(), [TOKEN]);
         mesh.provision(&state.relocation_demands(), 0).unwrap();
         let relocation = MeshOwnedTailRelocation::prepare(state, TOKEN).ok().unwrap();
-        assert_eq!(relocation.domain(), TOKEN);
         assert_eq!(relocation.copy(0).rows(), 7);
         assert_eq!(relocation.copy(1).rows(), 7);
         let state = relocation.commit();
         assert!(state.blocked_tails().is_empty());
         // Relocated state holds its own copy of the 7 rows while forked + ckpt share the original 7.
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 14);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 14);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 14);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 14);
 
         // Invalid commit prefix fails atomically on BOTH ranks with zero mutation.
         mesh.provision(&state.demands(3), 1).unwrap();
@@ -2450,23 +1589,23 @@ mod tests {
         assert_eq!(state.position(), 7);
         assert_eq!(state.rank(0).unwrap().position(), 7);
         assert_eq!(state.rank(1).unwrap().position(), 7);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 14);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 14);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 14);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 14);
 
         // Abort recovers both ranks.
         let adv = mesh.prepare_advance(state, 2).ok().unwrap();
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 16);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 16);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 16);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 16);
         let state = mesh.abort(adv);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 14);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 14);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 14);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 14);
 
         // Close all live states and drop checkpoint: both ranks return to 0 occupied rows.
         mesh.close(forked);
         mesh.close(state);
         drop(ckpt);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 0);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 0);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 0);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 0);
         assert_eq!(mesh.referenced_bytes(), 0);
     }
 
@@ -2491,22 +1630,20 @@ mod tests {
 
         let mut mesh = MeshStateStore::new(vec![r0, r1]).unwrap();
 
-        let r0_committed_before = mesh.rank(0).unwrap().committed_bytes();
-        let r0_backed_before = mesh.rank(0).unwrap().backed_slab_bytes();
-        let r0_free_before = mesh.rank(0).unwrap().free_rows(TOKEN);
+        let r0_committed_before = mesh.rank_store(0).committed_bytes();
+        let r0_backed_before = mesh.rank_store(0).backed_slab_bytes();
+        let r0_free_before = mesh.rank_store(0).free_rows(TOKEN);
         let r0_pool_held_before = dev0.pool.held_bytes();
-        let r1_committed_before = mesh.rank(1).unwrap().committed_bytes();
-        let r1_free_before = mesh.rank(1).unwrap().free_rows(TOKEN);
+        let r1_committed_before = mesh.rank_store(1).committed_bytes();
+        let r1_free_before = mesh.rank_store(1).free_rows(TOKEN);
 
         let err = mesh
-            .provision_with_growth(
+            .provision(
                 &[RowDemand {
                     domain: TOKEN,
                     rows: 2048,
                 }],
-                &[],
                 0,
-                GrowthChoice::Preferred,
             )
             .expect_err("rank 1 must fail allocation");
         assert!(
@@ -2515,16 +1652,16 @@ mod tests {
         );
 
         // Rank 0 MUST be completely unwound back to its exact pre-provision state.
-        assert_eq!(mesh.rank(0).unwrap().committed_bytes(), r0_committed_before);
-        assert_eq!(mesh.rank(0).unwrap().backed_slab_bytes(), r0_backed_before);
-        assert_eq!(mesh.rank(0).unwrap().free_rows(TOKEN), r0_free_before);
+        assert_eq!(mesh.rank_store(0).committed_bytes(), r0_committed_before);
+        assert_eq!(mesh.rank_store(0).backed_slab_bytes(), r0_backed_before);
+        assert_eq!(mesh.rank_store(0).free_rows(TOKEN), r0_free_before);
         let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while dev0.pool.releasing() && std::time::Instant::now() < release_deadline {
             std::thread::yield_now();
         }
         assert_eq!(dev0.pool.held_bytes(), r0_pool_held_before);
-        assert_eq!(mesh.rank(1).unwrap().committed_bytes(), r1_committed_before);
-        assert_eq!(mesh.rank(1).unwrap().free_rows(TOKEN), r1_free_before);
+        assert_eq!(mesh.rank_store(1).committed_bytes(), r1_committed_before);
+        assert_eq!(mesh.rank_store(1).free_rows(TOKEN), r1_free_before);
     }
 
     #[test]
@@ -2553,15 +1690,15 @@ mod tests {
         assert_eq!(state.position(), 256);
         let prefix_r0 = state.rank(0).unwrap().history_ranges(TOKEN);
         let prefix_r1 = state.rank(1).unwrap().history_ranges(TOKEN);
-        let r0_free_before = mesh.rank(0).unwrap().free_rows(TOKEN);
-        let r0_banks_before = mesh.rank(0).unwrap().available_banks();
-        let r0_ref_before = mesh.rank(0).unwrap().referenced_bytes();
+        let r0_free_before = mesh.rank_store(0).free_rows(TOKEN);
+        let r0_banks_before = mesh.rank_store(0).available_banks();
+        let r0_ref_before = mesh.rank_store(0).referenced_bytes();
 
         // Now request 768 more rows without provisioning:
         // Rank 0 has 1024 free rows (768 <= 1024 -> succeeds & reserves!);
         // Rank 1 has 512 free rows (768 > 512 -> refuses with Error::Capacity!).
-        assert!(mesh.rank(0).unwrap().free_rows(TOKEN) >= 768);
-        assert!(mesh.rank(1).unwrap().free_rows(TOKEN) < 768);
+        assert!(mesh.rank_store(0).free_rows(TOKEN) >= 768);
+        assert!(mesh.rank_store(1).free_rows(TOKEN) < 768);
 
         let (state, err) = mesh
             .prepare_advance(state, 768)
@@ -2578,11 +1715,11 @@ mod tests {
         assert_eq!(state.rank(1).unwrap().position(), 256);
         assert_eq!(state.rank(0).unwrap().history_ranges(TOKEN), prefix_r0);
         assert_eq!(state.rank(1).unwrap().history_ranges(TOKEN), prefix_r1);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 256);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 256);
-        assert_eq!(mesh.rank(0).unwrap().free_rows(TOKEN), r0_free_before);
-        assert_eq!(mesh.rank(0).unwrap().available_banks(), r0_banks_before);
-        assert_eq!(mesh.rank(0).unwrap().referenced_bytes(), r0_ref_before);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 256);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 256);
+        assert_eq!(mesh.rank_store(0).free_rows(TOKEN), r0_free_before);
+        assert_eq!(mesh.rank_store(0).available_banks(), r0_banks_before);
+        assert_eq!(mesh.rank_store(0).referenced_bytes(), r0_ref_before);
 
         // Provision the needed rows and retry cleanly from the exact same logical prefix!
         mesh.provision(&state.demands(768), 1).unwrap();
@@ -2593,8 +1730,8 @@ mod tests {
         assert_eq!(state.position(), 1024);
         assert_eq!(state.rank(0).unwrap().position(), 1024);
         assert_eq!(state.rank(1).unwrap().position(), 1024);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 1024);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 1024);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 1024);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 1024);
         mesh.close(state);
     }
 
@@ -2652,7 +1789,6 @@ mod tests {
         // Submit an in-flight advance of 8 rows across both ranks.
         mesh.provision(&state.demands(8), 1).unwrap();
         let in_flight = mesh.prepare_advance(state, 8).ok().unwrap();
-        let backed_while_in_flight = mesh.backed_slab_bytes();
         // Bindings pin the per-rank history plane buffers and recurrent arenas.
         assert!(!in_flight.bindings(0).history.is_empty());
         assert!(!in_flight.bindings(1).history.is_empty());
@@ -2660,16 +1796,8 @@ mod tests {
         assert!(!in_flight.bindings(1).recurrent.is_empty());
         assert_eq!(in_flight.bindings(0).destinations[0].len(), 8);
         assert_eq!(in_flight.bindings(1).destinations[0].len(), 8);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 24);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 24);
-
-        // Even if a shrink runs while the submission is in flight (cancelled
-        // before completion), slabs holding the pinned tentative rows & banks
-        // stay retained until physical completion and abort.
-        let _ = mesh.shrink(&NextSteps::default()).unwrap();
-        assert_eq!(mesh.backed_slab_bytes(), backed_while_in_flight);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 24);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 24);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 24);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 24);
 
         // Physical completion observed -> cancel/abort the in-flight advance.
         let state = mesh.abort(in_flight);
@@ -2682,8 +1810,8 @@ mod tests {
         assert_eq!(state.rank(1).unwrap().history_ranges(TOKEN), prefix_r1);
         assert_eq!(state.rank(0).unwrap().bank_index(), prefix_bank_r0);
         assert_eq!(state.rank(1).unwrap().bank_index(), prefix_bank_r1);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 16);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 16);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 16);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 16);
 
         // Clean retry from the exact same logical prefix succeeds on both ranks.
         let retry = mesh.prepare_advance(state, 8).ok().unwrap();
@@ -2693,15 +1821,25 @@ mod tests {
         assert_eq!(state.position(), 24);
         assert_eq!(state.rank(0).unwrap().position(), 24);
         assert_eq!(state.rank(1).unwrap().position(), 24);
-        assert_eq!(mesh.rank(0).unwrap().occupied_rows(TOKEN), 24);
-        assert_eq!(mesh.rank(1).unwrap().occupied_rows(TOKEN), 24);
+        assert_eq!(mesh.rank_store(0).occupied_rows(TOKEN), 24);
+        assert_eq!(mesh.rank_store(1).occupied_rows(TOKEN), 24);
         mesh.close(state);
     }
 
     #[test]
     fn partial_failure_on_rank1_bank_provision_unwinds_rank0_bank_slabs() {
-        let dev0 = OwnDevice::cpu();
-        let dev1 = OwnDevice::cpu();
+        // Identical BankCapacity on both ranks; rank 0 succeeds growing bank slabs
+        // (384 KiB/bank => 2 banks/slab) while rank 1 hits its pool limit while
+        // provisioning 5 free banks (1 MiB/bank => 1 bank/slab, startup = 2 MiB,
+        // pool cap = 3.25 MiB so 4 additional bank slabs fail).
+        let granule = 1 << 20;
+        let dev0 = OwnDevice::cpu_of(granule);
+        let dev1 = open_bounded_device(granule, 3 * granule + 256 * 1024);
+        let banks = BankCapacity {
+            active: 1,
+            in_flight: 1,
+            retained: 4,
+        };
         let r0 = make_rank_store(
             &dev0,
             256,
@@ -2709,14 +1847,10 @@ mod tests {
             3,
             64,
             vec![ComponentSpec {
-                shape: vec![3, 16, 16],
+                shape: vec![3, 64, 512],
                 dtype: DType::F32,
             }],
-            BankCapacity {
-                active: 2,
-                in_flight: 4,
-                retained: 0,
-            },
+            banks,
         )
         .unwrap();
         let r1 = make_rank_store(
@@ -2726,27 +1860,86 @@ mod tests {
             5,
             64,
             vec![ComponentSpec {
-                shape: vec![5, 16, 16],
+                shape: vec![512, 512],
                 dtype: DType::F32,
             }],
-            BankCapacity {
-                active: 1,
-                in_flight: 1,
-                retained: 0,
-            },
+            banks,
         )
         .unwrap();
 
         let mut mesh = MeshStateStore::new(vec![r0, r1]).unwrap();
-        let r0_banks_before = mesh.rank(0).unwrap().available_banks();
-        let r0_committed_before = mesh.rank(0).unwrap().committed_bytes();
+        let r0_banks_before = mesh.rank_store(0).available_banks();
+        let r0_committed_before = mesh.rank_store(0).committed_bytes();
+        let r0_backed_before = mesh.rank_store(0).backed_slab_bytes();
+        let r0_pool_held_before = dev0.pool.held_bytes();
+        let r1_banks_before = mesh.rank_store(1).available_banks();
+        let r1_committed_before = mesh.rank_store(1).committed_bytes();
 
         let err = mesh
             .provision(&[], 5)
-            .expect_err("rank 1 must fail BanksExhausted");
-        assert!(matches!(err, Error::BanksExhausted { .. }));
-        assert_eq!(mesh.rank(0).unwrap().available_banks(), r0_banks_before);
-        assert_eq!(mesh.rank(0).unwrap().committed_bytes(), r0_committed_before);
+            .expect_err("rank 1 must fail bank slab allocation");
+        assert!(
+            matches!(err, Error::Tensor(_) | Error::Capacity { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(mesh.rank_store(0).available_banks(), r0_banks_before);
+        assert_eq!(mesh.rank_store(0).committed_bytes(), r0_committed_before);
+        assert_eq!(mesh.rank_store(0).backed_slab_bytes(), r0_backed_before);
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while dev0.pool.releasing() && std::time::Instant::now() < release_deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(dev0.pool.held_bytes(), r0_pool_held_before);
+        assert_eq!(mesh.rank_store(1).available_banks(), r1_banks_before);
+        assert_eq!(mesh.rank_store(1).committed_bytes(), r1_committed_before);
+    }
+
+    #[test]
+    fn no_request_hooks_skips_request_lease_allocation_and_id_bump() {
+        let dev0 = OwnDevice::cpu();
+        let dev1 = OwnDevice::cpu();
+        let banks = BankCapacity {
+            active: 1,
+            in_flight: 1,
+            retained: 0,
+        };
+        let r0 = make_rank_store(&dev0, 64, 64, 4, 32, vec![], banks).unwrap();
+        let r1 = make_rank_store(&dev1, 64, 64, 4, 32, vec![], banks).unwrap();
+        let mut mesh = MeshStateStore::new(vec![r0, r1]).unwrap();
+
+        let seq = mesh.create().unwrap();
+        assert_eq!(seq.request_id(), 0);
+        assert!(seq.request_id.is_none());
+
+        mesh.provision(&seq.demands(4), 0).unwrap();
+        let adv = mesh.prepare_advance(seq, 4).ok().unwrap();
+        assert_eq!(adv.request_id(), 0);
+        assert!(adv.request_id.is_none());
+        let MeshAdvanceResolution::Committed(seq) = mesh.commit_all(adv).ok().unwrap() else {
+            panic!("expected commit");
+        };
+        assert_eq!(seq.request_id(), 0);
+        assert!(seq.request_id.is_none());
+
+        let cp = seq.checkpoint();
+        assert!(cp.request_hooks.is_none());
+        let forked = cp.fork();
+        assert_eq!(forked.request_id(), 0);
+        assert!(forked.request_id.is_none());
+        let forked_at = cp.fork_at(2).unwrap();
+        assert_eq!(forked_at.request_id(), 0);
+        assert!(forked_at.request_id.is_none());
+
+        let (tx, work) = seq.begin_transaction();
+        assert_eq!(work.request_id(), 0);
+        assert!(work.request_id.is_none());
+        let seq = tx.commit(work);
+        assert_eq!(seq.request_id(), 0);
+        assert!(seq.request_id.is_none());
+
+        mesh.close(forked_at);
+        mesh.close(forked);
+        mesh.close(seq);
     }
 
     /// Astra `mdmrpf`: saturating the NGram window and forking to an interior
@@ -2780,9 +1973,9 @@ mod tests {
         seq.record_committed_tokens(&full_tokens);
         assert_eq!(seq.position(), full_tokens.len());
 
-        let ckpt = mesh.checkpoint(&seq);
+        let ckpt = seq.checkpoint();
         assert!(ckpt.can_fork_interior_at(prefix_len));
-        let forked = mesh.fork_at(&ckpt, prefix_len).unwrap();
+        let forked = ckpt.fork_at(prefix_len).unwrap();
         assert_eq!(forked.position(), prefix_len);
 
         // 2. Independently commit only the first `prefix_len` tokens.
@@ -2889,7 +2082,7 @@ mod tests {
 
         // User fork gets a fresh distinct request_id and fires close hook on implicit Drop.
         let cp = seq_a.checkpoint();
-        let forked = mesh.fork(&cp);
+        let forked = cp.fork();
         let forked_id = forked.request_id();
         assert_ne!(forked_id, orig_a_id);
         assert_ne!(forked_id, orig_b_id);

@@ -21,10 +21,9 @@ pub use domain::{
     HistorySource, produced_domain, slab_regions, state_bytes,
 };
 pub use mesh::{
-    MeshAdvanceResolution, MeshCheckpoint, MeshDomainGeometry, MeshOwnedAdvance,
-    MeshOwnedChainAdvance, MeshOwnedChainedAdvance, MeshOwnedSuccessorAdvance,
-    MeshOwnedTailRelocation, MeshPlacement, MeshScratchBank, MeshSequenceState, MeshStateStore,
-    MeshTentativeAdvance, MeshTransaction, RankPlacement,
+    MeshAdvanceResolution, MeshCheckpoint, MeshOwnedAdvance, MeshOwnedTailRelocation,
+    MeshPlacement, MeshScratchBank, MeshSequenceState, MeshStateStore, MeshTransaction,
+    RankPlacement,
 };
 
 pub use codec::{
@@ -1623,8 +1622,8 @@ pub enum GrowthChoice {
 }
 
 /// Snapshot of one rank's pre-provision history slab states and recurrent
-/// bank backing, used by [`MeshStateStore::provision_with_growth`] to unwind
-/// ranks `0..p` atomically if rank `p` fails.
+/// bank backing, used by [`MeshStateStore::provision`] to unwind ranks `0..p`
+/// atomically if rank `p` fails.
 struct ProvisionSnapshot {
     history_slabs: Vec<BTreeMap<usize, SlabState>>,
     recurrent: Option<(BTreeSet<usize>, usize)>,
@@ -1753,6 +1752,45 @@ impl StateStore {
     }
     pub fn has_recurrent_components(&self) -> bool {
         !self.component_specs.is_empty()
+    }
+
+    /// True iff this store holds zero live sequence/checkpoint/bank claims, zero
+    /// reserved or extra slabs, and its exact startup empty allocation.
+    pub(crate) fn is_pristine(&self) -> bool {
+        if self.banks.claimed().len() != 1 {
+            return false;
+        }
+        let history_pristine = self.domains.iter().all(|domain| {
+            let arena = domain.arena.borrow();
+            arena.referenced == 0
+                && arena.entries.is_empty()
+                && arena.next_entry == 0
+                && arena.reserved_slabs().next().is_none()
+                && arena.slabs.len() == 1
+                && arena.is_admitted(0)
+        });
+        if !history_pristine {
+            return false;
+        }
+        if let Some(recurrent) = &self.backing.borrow().recurrent {
+            let Ok(reserved) = self.bank_capacity.storage_total() else {
+                return false;
+            };
+            let Ok(startup) = self.bank_capacity.startup_banks() else {
+                return false;
+            };
+            let expected_committed = if self.bank_slab_banks == 1 {
+                let writable = startup.saturating_sub(1);
+                (1 + writable).min(reserved)
+            } else {
+                let slabs = startup.div_ceil(self.bank_slab_banks);
+                (slabs * self.bank_slab_banks).min(reserved)
+            };
+            if recurrent.banks() != expected_committed {
+                return false;
+            }
+        }
+        true
     }
     /// One arena per recurrent component, `[banks, ..component shape]`. A
     /// bank index selects the same row of every arena. Kernels read a
