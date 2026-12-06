@@ -18,7 +18,7 @@ use super::target::{ExpertReads, qualify_general_routed, qualify_routed};
 use super::*;
 use crate::experts::{PooledRecords, pooled_records};
 use crate::planning::{
-    BankBinding, BankedFeedForward, RecordTensor, RecordTensors,
+    BankBinding, BankedFeedForward, RecordTensor, RecordTensors, RoutedTensor,
 };
 use magnitude_kernels::constants::{
     FILE_CHOICE, FILE_COUNT, FILE_RECORD, LANDING_DONE, LANDING_FROM, LANDING_HEAD, LANDING_TO, LIST_COUNT,
@@ -89,7 +89,7 @@ pub(super) fn qualify_bank(
     let served = Served::of(banked, route, feed_forward, label)?;
     let mut records = binding
         .record
-        .try_map(|_, tensor| RecordFixture::new(charges, tensor, binding.experts, label))?;
+        .try_map(|kind, tensor| RecordFixture::new(charges, kind, tensor, binding.experts, label))?;
     let selected = word(binding.selected, "routed_bank", label)?;
     let words = |extents: &[u64], set: &[(u64, i32)], entry| shared_words(charges, extents, set, entry, label);
 
@@ -272,7 +272,14 @@ pub(super) fn qualify_bank(
     require_words(&scratch_table, &[(first + SLOT_REQUEST, SEQUENCE)], entry, label)?;
     require_words(&round_list, &[(constants::LANDING_ENTRY(0) + LANDING_DONE, SEQUENCE)], entry, label)?;
     for fixture in records.as_ref() {
-        require_bytes(&fixture.scratch, &fixture.converted, entry, label)?;
+        require_bytes(
+            &fixture.scratch,
+            &fixture.converted,
+            &fixture.marker,
+            &format!("{:?} scratch", fixture.kind),
+            entry,
+            label,
+        )?;
     }
     let entry = "routed_scratch_grids";
     let rounds = binding.window_rounds;
@@ -782,6 +789,7 @@ const WHOLE_HOME: i32 = 3;
 /// `marker`, its complement, which every resident record holds until an
 /// entry writes it.
 struct RecordFixture {
+    kind: RoutedTensor,
     converted: Vec<u8>,
     marker: Vec<u8>,
     conveyor: Tensor,
@@ -792,7 +800,13 @@ struct RecordFixture {
 }
 
 impl RecordFixture {
-    fn new(charges: &seismic::Charges, tensor: RecordTensor, experts: u64, label: &str) -> Result<Self, CatalogFailure> {
+    fn new(
+        charges: &seismic::Charges,
+        kind: RoutedTensor,
+        tensor: RecordTensor,
+        experts: u64,
+        label: &str,
+    ) -> Result<Self, CatalogFailure> {
         let entry = "routed_bank";
         let failed = |error: &dyn fmt::Display| qualification_dynamic(entry, label, error);
         let [n, k] = tensor.matrix;
@@ -813,6 +827,7 @@ impl RecordFixture {
         let stacks = pooled(experts, 1)?;
         let records = pooled(RECORDS, RECORDS)?;
         let mut fixture = Self {
+            kind,
             conveyor: shared(&record)?,
             converted,
             marker,
@@ -831,7 +846,16 @@ impl RecordFixture {
 
     /// Require each record to hold `wanted`'s bytes, in order.
     fn require(&self, wanted: &[&[u8]], entry: &'static str, label: &str) -> Result<(), CatalogFailure> {
-        self.records.views.iter().zip(wanted).try_for_each(|(view, wanted)| require_bytes(view, wanted, entry, label))
+        self.records.views.iter().enumerate().zip(wanted).try_for_each(|((index, view), wanted)| {
+            require_bytes(
+                view,
+                wanted,
+                &self.marker,
+                &format!("{:?} record {index}", self.kind),
+                entry,
+                label,
+            )
+        })
     }
 }
 
@@ -943,12 +967,47 @@ fn require_words(
 }
 
 /// Fails unless `tensor` holds `wanted`, byte for byte.
-fn require_bytes(tensor: &Tensor, wanted: &[u8], entry: &'static str, label: &str) -> Result<(), CatalogFailure> {
+fn require_bytes(
+    tensor: &Tensor,
+    wanted: &[u8],
+    marker: &[u8],
+    tensor_label: &str,
+    entry: &'static str,
+    label: &str,
+) -> Result<(), CatalogFailure> {
     let bytes = tensor
         .read_to_host()
         .map_err(|error| qualification_dynamic(entry, label, error))?;
     if bytes != wanted {
-        return Err(qualification_dynamic(entry, label, "the records written differ from the conversion of what was staged"));
+        let detail = if bytes.len() != wanted.len() {
+            format!(
+                "{tensor_label}: length mismatch ({} bytes vs expected {})",
+                bytes.len(),
+                wanted.len(),
+            )
+        } else {
+            let first = bytes
+                .iter()
+                .zip(wanted)
+                .position(|(actual, expected)| actual != expected)
+                .expect("unequal slices of equal length differ at some byte");
+            let mismatched = bytes
+                .iter()
+                .zip(wanted)
+                .filter(|(actual, expected)| actual != expected)
+                .count();
+            let marker_byte = marker
+                .get(first)
+                .map_or_else(|| "none".to_owned(), |byte| format!("{byte:#04x}"));
+            format!(
+                "{tensor_label}: {mismatched}/{} bytes differ from the conversion of what was staged \
+                 (first at byte {first}: actual {:#04x}, expected {:#04x}, marker {marker_byte})",
+                wanted.len(),
+                bytes[first],
+                wanted[first],
+            )
+        };
+        return Err(qualification_dynamic(entry, label, detail));
     }
     Ok(())
 }

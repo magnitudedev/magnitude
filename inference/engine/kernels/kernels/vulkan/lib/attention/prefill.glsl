@@ -654,7 +654,8 @@ void prefill_list() {
             base += max(hi - lo, 0);
         }
     }
-    memoryBarrierBuffer();
+    memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
     barrier();
     const uint total = prefill_total_tiles(visible, fresh, tile_first, rows, spans);
     uint listed = 0u;
