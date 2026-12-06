@@ -5,6 +5,7 @@ import { resolve, join, dirname, basename } from "node:path"
 import { fileURLToPath } from "node:url"
 import { ACN_EXECUTABLE_NAME } from "../../src/executables"
 import { MACOS_DEPLOYMENT_TARGET } from "../../src/targets"
+import { windowsCompanyName } from "./common"
 
 export class DesktopBuildFailed extends Schema.TaggedError<DesktopBuildFailed>()("DesktopBuildFailed", { message: Schema.String }) {}
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..")
@@ -34,13 +35,14 @@ export const desktopPackagerOptions = (options: {
   readonly extraResource: ReadonlyArray<string>
 }): PackagerOptions => {
   const { platform, arch } = options.target
+  const company = windowsCompanyName()
   return {
     dir: options.app, out: options.outputDirectory, name: "Magnitude", executableName: platform === "linux" ? "magnitude" : "Magnitude",
     platform, arch, electronVersion: options.electronVersion,
-    appBundleId: "dev.magnitude.desktop", appVersion: options.version, appCopyright: "Copyright Magnitude",
+    appBundleId: "dev.magnitude.desktop", appVersion: options.version, appCopyright: `Copyright (c) ${company}`,
     buildVersion: platform === "win32" ? `${options.version.split(/[+-]/)[0]}.${options.revision}` : String(options.revision),
     ...(platform === "win32" ? { icon: join(root, "packages/release/resources/windows/Magnitude.ico"),
-      win32metadata: { CompanyName: "Magnitude", ProductName: "Magnitude", FileDescription: "Magnitude", InternalName: "Magnitude", OriginalFilename: "Magnitude.exe" } } : {}),
+      win32metadata: { CompanyName: company, ProductName: "Magnitude", FileDescription: "Magnitude", InternalName: "Magnitude", OriginalFilename: "Magnitude.exe" } } : {}),
     ...(platform === "darwin" ? { icon: join(root, "packages/release/resources/macos/Magnitude.icns"), extendInfo: { LSMinimumSystemVersion: MACOS_DEPLOYMENT_TARGET } } : {}),
     asar: true, prune: false, overwrite: true,
     extraResource: [...options.extraResource],

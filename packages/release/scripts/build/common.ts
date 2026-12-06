@@ -7,6 +7,7 @@ import {
   writeFile,
 } from "node:fs/promises"
 import { basename, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
 import { pipeline } from "node:stream/promises"
 import { createGzip } from "node:zlib"
 import { Effect, Schema } from "effect"
@@ -47,18 +48,74 @@ export const fileSha256 = async (file: string): Promise<string> => {
 
 class BuildCommandFailed extends Schema.TaggedError<BuildCommandFailed>()("BuildCommandFailed", { message: Schema.String }) {}
 
+/** Canonical legal company name stamped into Windows PE VersionInfo and installer metadata. */
+export const windowsCompanyName = (): string => {
+  const configured = process.env.MAGNITUDE_WINDOWS_PUBLISHER?.trim()
+  return configured && configured.length > 0 ? configured : "Magnitude AI Inc."
+}
+
 /**
  * Bun arguments that name a Windows executable as Magnitude's instead of Bun's. Bun writes version
- * resources only when compiling on Windows. The version is read when compiling because release
- * builds stamp the generated version file after this module loads.
+ * resources and icons only when compiling on Windows. The version is read when compiling because
+ * release builds stamp the generated version file after this module loads.
  */
 export const windowsExecutableResources = async (platform: string, description: string): Promise<ReadonlyArray<string>> => {
   if (platform !== "windows" || process.platform !== "win32") return []
   const generated = await Bun.file(new URL("../../../version/src/version.generated.ts", import.meta.url)).text()
   const version = /export const MAGNITUDE_VERSION = "([0-9]+)\.([0-9]+)\.([0-9]+)/.exec(generated)
   if (!version) throw new Error("The generated Magnitude version has no numeric release version")
-  return ["--windows-title=Magnitude", "--windows-publisher=Magnitude", `--windows-description=${description}`,
-    `--windows-version=${version.slice(1, 4).join(".")}.0`, "--windows-copyright=Copyright Magnitude"]
+  const company = windowsCompanyName()
+  const icon = fileURLToPath(new URL("../../resources/windows/Magnitude.ico", import.meta.url))
+  return [
+    `--windows-icon=${icon}`,
+    "--windows-title=Magnitude",
+    `--windows-publisher=${company}`,
+    `--windows-description=${description}`,
+    `--windows-version=${version.slice(1, 4).join(".")}.0`,
+    `--windows-copyright=Copyright (c) ${company}`,
+  ]
+}
+
+/**
+ * Stamp complete Windows PE `VS_VERSION_INFO` (`InternalName`, `OriginalFilename`, legal publisher)
+ * and a Windows 10/11 `asInvoker` `RT_MANIFEST` onto a Bun-compiled executable before signing.
+ * Bun's own `--windows-*` flags leave `InternalName=bun`, blank `OriginalFilename`, and no manifest.
+ */
+export const patchWindowsExecutableMetadata = async (
+  platform: string,
+  executable: string,
+  metadata: {
+    readonly description: string
+    readonly internalName: string
+    readonly originalFilename: string
+  },
+): Promise<void> => {
+  if (platform !== "windows" || process.platform !== "win32") return
+  const generated = await Bun.file(new URL("../../../version/src/version.generated.ts", import.meta.url)).text()
+  const version = /export const MAGNITUDE_VERSION = "([^"]+)"/.exec(generated)?.[1]
+  if (!version) throw new Error("The generated Magnitude version has no release version")
+  const script = fileURLToPath(new URL("../../../daemon-management/scripts/windows-version-resource.ps1", import.meta.url))
+  await run([
+    "powershell.exe",
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    script,
+    "-PatchExecutable",
+    executable,
+    "-FileDescription",
+    metadata.description,
+    "-InternalName",
+    metadata.internalName,
+    "-OriginalFilename",
+    metadata.originalFilename,
+    "-Version",
+    version,
+    "-CompanyName",
+    windowsCompanyName(),
+    "-EmbedManifest",
+  ])
 }
 
 export const run = (
