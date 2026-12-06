@@ -7412,6 +7412,7 @@ mod tests {
             deficit_bytes: 1_000_000,
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter,
+            tight_fit_context: None,
         }
     }
 

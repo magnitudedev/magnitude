@@ -1203,11 +1203,13 @@ impl EngineResidency {
 
         let served_profile = if self.assessments.get().is_some() {
             caches_populated = true;
+            let context_choice = assessor.model_context_choice(model_id);
             match assessor
                 .assess(ModelAssessor::work_for(
                     &env,
                     fresh_config.clone(),
                     fresh_config.profile.clone(),
+                    context_choice,
                 ))
                 .await
             {
