@@ -21,11 +21,14 @@ describe("Windows installer file contract", () => {
   })
   it("uses one payload list for extraction and handle-relative removal", async () => {
     const result = await Effect.runPromise(renderWindowsInstaller(template, input))
-    expect(result).toContain('File "/oname=app.asar" "payload\\000001.bin"')
+    expect(result).toContain('File "/oname=app.asar" "payload\\resources\\app.asar"')
     expect(result).toContain('RemovePayload(w "resources\\app.asar", i 0)')
     expect(result).toContain('RemovePayload(w "resources", i 1)')
     expect(result).toContain('VIProductVersion "1.2.3.36"')
+    expect(result).toContain('VIAddVersionKey "CompanyName" "Magnitude AI Inc."')
+    expect(result).toContain('VIAddVersionKey "OriginalFilename" "magnitude-desktop-windows-x64-1.2.3-alpha.1.exe"')
     expect(result).toContain('!define MAGNITUDE_VERSION "1.2.3-alpha.1"')
+    expect(result).toContain('!define MAGNITUDE_PUBLISHER "Magnitude AI Inc."')
     expect(result).not.toContain('Delete "$INSTDIR')
   })
   it("records the exact owned payload and generated records with directories in removal order", async () => {

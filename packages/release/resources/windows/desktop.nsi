@@ -146,7 +146,7 @@ Section "Magnitude"
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "Magnitude"
   IfErrors registrationFailed
   ClearErrors
-  WriteRegStr HKCU "${REGKEY}" "Publisher" "Magnitude"
+  WriteRegStr HKCU "${REGKEY}" "Publisher" "${MAGNITUDE_PUBLISHER}"
   IfErrors registrationFailed
   ClearErrors
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${MAGNITUDE_VERSION}"

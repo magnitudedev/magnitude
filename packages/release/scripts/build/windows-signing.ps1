@@ -1,4 +1,7 @@
-param([Parameter(Mandatory = $true)][string]$Path)
+param(
+  [Parameter(Mandatory = $true)][string]$Path,
+  [switch]$AllowExistingValidSignature
+)
 $ErrorActionPreference = 'Stop'
 
 foreach ($name in @('MAGNITUDE_WINDOWS_SIGNTOOL', 'MAGNITUDE_WINDOWS_SIGNING_DLIB', 'MAGNITUDE_WINDOWS_SIGNING_METADATA', 'MAGNITUDE_WINDOWS_PUBLISHER')) {
@@ -9,13 +12,16 @@ foreach ($file in @($Path, $env:MAGNITUDE_WINDOWS_SIGNTOOL, $env:MAGNITUDE_WINDO
   if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing signing input: $file" }
 }
 
-# Keep the desktop's bundled CLI and service byte-identical to their signed archives.
+# Keep already-signed owned binaries byte-identical, and optionally preserve valid timestamped
+# third-party vendor signatures (e.g. Microsoft's d3dcompiler_47.dll / dxil.dll in Electron).
 $existing = Get-AuthenticodeSignature -LiteralPath $Path
-if ($existing.Status -eq 'Valid' -and $existing.TimeStamperCertificate -and
-    $existing.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ceq $env:MAGNITUDE_WINDOWS_PUBLISHER) {
-  & $env:MAGNITUDE_WINDOWS_SIGNTOOL verify /pa /all /tw $Path
-  if ($LASTEXITCODE -ne 0) { throw "Existing signature verification failed for $Path." }
-  exit 0
+if ($existing.Status -eq 'Valid' -and $existing.TimeStamperCertificate) {
+  $existingSigner = $existing.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+  if ($existingSigner -ceq $env:MAGNITUDE_WINDOWS_PUBLISHER -or $AllowExistingValidSignature) {
+    & $env:MAGNITUDE_WINDOWS_SIGNTOOL verify /pa /all /tw $Path
+    if ($LASTEXITCODE -ne 0) { throw "Existing signature verification failed for $Path." }
+    exit 0
+  }
 }
 
 & $env:MAGNITUDE_WINDOWS_SIGNTOOL sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $env:MAGNITUDE_WINDOWS_SIGNING_DLIB /dmdf $env:MAGNITUDE_WINDOWS_SIGNING_METADATA $Path

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { syncInstallationScripts } from "./sync-installation-scripts"
+import { hasPowershellSignature, stripPowershellSignature, syncInstallationScripts } from "./sync-installation-scripts"
 
 const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
 const sourceCommit = "a".repeat(40)
@@ -106,5 +106,41 @@ describe("syncInstallationScripts", () => {
     const { clone } = createLandingFixture()
     await expect(runSync(baseOptions(clone, { version: "not-a-version" }))).rejects.toThrow("Invalid release version")
     await expect(runSync(baseOptions(clone, { sourceCommit: "deadbeef" }))).rejects.toThrow("Invalid source commit SHA")
+  })
+
+  it("signs install.ps1, upgrades an unsigned script, and stays idempotent across re-runs", async () => {
+    const { remote, clone } = createLandingFixture()
+    let signCalls = 0
+    const signWindowsScript = (scriptPath: string) => Effect.sync(() => {
+      signCalls += 1
+      const current = readFileSync(scriptPath, "utf8")
+      writeFileSync(
+        scriptPath,
+        `${current}\r\n# SIG # Begin signature block\r\n# MIItest${signCalls}\r\n# SIG # End signature block\r\n`,
+      )
+    })
+
+    const first = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(first.status).toBe("synced")
+    expect(signCalls).toBe(1)
+    const signedPs1 = git(remote, "show", "refs/heads/main:public/install.ps1")
+    expect(hasPowershellSignature(signedPs1)).toBe(true)
+    expect(stripPowershellSignature(signedPs1)).toContain("$publisher = 'Magnitude AI Inc.'")
+
+    // Re-running with identical unsigned script body must NOT re-sign or create a spurious commit.
+    const second = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(second).toEqual({ status: "up-to-date", changed: [] })
+    expect(signCalls).toBe(1)
+
+    // If the landing repo's copy was unsigned even with matching body, signing upgrades it.
+    writeFileSync(join(clone, "public", "install.ps1"), stripPowershellSignature(signedPs1))
+    git(clone, "add", "public/install.ps1")
+    git(clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Unsigned copy")
+    git(clone, "push", "origin", "main")
+
+    const third = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(third.status).toBe("synced")
+    expect(third.changed).toEqual(["install.ps1"])
+    expect(signCalls).toBe(2)
   })
 })
