@@ -182,7 +182,7 @@ pub mod memory {
         enter_no_blocking_allocation,
     };
 }
-pub use seismic_runtime::probes::{carry as carry_probe_results, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_LIMIT};
+pub use seismic_runtime::probes::{carry as carry_probe_results, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
 /// What a native declaration reads of the device it runs on, `device.NAME`,
 /// and how each backend establishes it.
 pub use seismic_lang::device;

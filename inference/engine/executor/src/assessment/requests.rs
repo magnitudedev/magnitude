@@ -100,6 +100,15 @@ pub enum PointRequest {
 }
 
 impl PointRequest {
+    /// Whether this standing request is background refinement (`CostWalk::Whole`)
+    /// rather than a prerequisite that loads block on. Waiting load requests are
+    /// measured ahead of refining requests so loads on external storage volumes
+    /// or needing site/tier/volume figures are never starved behind the whole
+    /// cost walk.
+    pub fn is_refining(&self) -> bool {
+        matches!(self, Self::Costs(CostWalk::Whole))
+    }
+
     /// Whether a job has anything of the request left to measure on
     /// `executor` beside `store`'s records: a point of it no record holds.
     /// A request whose records cannot be derived from otherwise (a walk's
@@ -494,9 +503,9 @@ impl PointRequests {
     }
 }
 
-/// What a measurement job measures, in order ([`measure`]): assessment's
-/// standing requests ([`standing`]), then the loads', while its time lasts
-/// ([`JobDeadlines`]).
+/// What a measurement job measures, in priority order ([`measure`]): required
+/// standing requests first, then waiting loads' requests, then refining
+/// standing requests (`CostWalk::Whole`), while its time lasts ([`JobDeadlines`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Outstanding {
     pub standing: Vec<PointRequest>,
@@ -504,9 +513,30 @@ pub struct Outstanding {
 }
 
 impl Outstanding {
+    /// Every request with its owner, in the priority order a job measures them:
+    /// required standing requests (`!request.is_refining()`), then waiting loads
+    /// (`self.loads`), then refining standing requests (`request.is_refining()`).
+    pub(crate) fn ordered(&self) -> impl Iterator<Item = (Whose, &PointRequest)> {
+        let required = self
+            .standing
+            .iter()
+            .filter(|request| !request.is_refining())
+            .map(|request| (Whose::Standing, request));
+        let loads = self
+            .loads
+            .iter()
+            .map(|request| (Whose::Loads, request));
+        let refining = self
+            .standing
+            .iter()
+            .filter(|request| request.is_refining())
+            .map(|request| (Whose::Standing, request));
+        required.chain(loads).chain(refining)
+    }
+
     /// Every request, in the order a job measures them.
     pub fn requests(&self) -> impl Iterator<Item = &PointRequest> {
-        self.standing.iter().chain(&self.loads)
+        self.ordered().map(|(_, request)| request)
     }
 
     /// Whether no request is outstanding.
@@ -723,9 +753,7 @@ pub fn measure_observed(
 ) -> Result<Measurement, ExecutorCostsError> {
     let device = &charges.device();
     let (topology, executor) = (device.topology(), device.info());
-    let requests = (requests.standing.iter().map(|request| (Whose::Standing, request)))
-        .chain(requests.loads.iter().map(|request| (Whose::Loads, request)))
-        .collect::<Vec<_>>();
+    let requests = requests.ordered().collect::<Vec<_>>();
     let mut ended = Vec::new();
     let points = requests
         .iter()
@@ -814,18 +842,79 @@ mod tests {
         let records = seismic::measure::HeldStore::default();
         let costs = walk_outstanding(&topology, &executor, &records);
         let standing = standing(&topology, &executor, &storage).unwrap();
+        let (required, refining): (Vec<_>, Vec<_>) = standing.into_iter().partition(|request| !request.is_refining());
         let order = |requests: &PointRequests| {
             requests.outstanding(&topology, &executor, &storage, &records, costs).unwrap().requests().cloned().collect::<Vec<_>>()
         };
-        // What the machine measures of them: a unified device has no tier copy.
+        // What the machine measures of them: required standing, then waiting loads,
+        // then refining standing (`Costs(Whole)`). A unified device has no tier copy.
         let measured = |listed: Vec<PointRequest>| listed.into_iter().filter(|request| request.outstanding(&topology, &executor, &records, costs)).collect::<Vec<_>>();
-        assert_eq!(order(&requests), measured([standing.clone(), vec![moves.clone(), tier.clone()]].concat()));
+        assert_eq!(order(&requests), measured([required.clone(), vec![moves.clone(), tier.clone()], refining.clone()].concat()));
         // A later touch moves the tier copy ahead; an earlier does not move
         // it back. Another reader sees the same.
         requests.request(&identity, tier.clone(), Waiter { touched: 8, rank: 0 }).unwrap();
         requests.request(&identity, tier.clone(), Waiter { touched: 1, rank: 0 }).unwrap();
-        assert_eq!(order(&PointRequests::new(&root)), measured([standing, vec![tier, moves]].concat()));
+        assert_eq!(order(&PointRequests::new(&root)), measured([required, vec![tier, moves], refining].concat()));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Waiting load requests (such as an external model folder's `Storage`
+    /// measurement) run after required standing prerequisites and strictly
+    /// before optional `Costs(Whole)` background refinement.
+    #[test]
+    fn waiting_loads_are_measured_before_refining_whole_cost_walk() {
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+        let (topology, executor) = (device.topology(), device.info());
+        let identity = topology.executor_identity(executor.id()).unwrap();
+        let root = std::env::temp_dir().join(format!("point-requests-priority-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let default_store = root.join("default-store");
+        let external_store = root.join("external-store");
+        std::fs::create_dir_all(&default_store).unwrap();
+        std::fs::create_dir_all(&external_store).unwrap();
+        let store = JsonFileStore::new(&root.join("records"));
+
+        let external_storage = PointRequest::Storage { directory: external_store.clone() };
+        let requests = PointRequests::new(&root);
+        requests.request(&identity, external_storage.clone(), Waiter { touched: 10, rank: 0 }).unwrap();
+        let costs = walk_outstanding(topology, executor, &store);
+        let outstanding = requests.outstanding(topology, executor, &default_store, &store, costs).unwrap();
+        let ordered: Vec<_> = outstanding.requests().cloned().collect();
+        let required_pos = ordered.iter().position(|r| matches!(r, PointRequest::Costs(CostWalk::Required))).expect("required costs");
+        let external_pos = ordered.iter().position(|r| *r == external_storage).expect("external storage load request");
+        let whole_pos = ordered.iter().position(|r| matches!(r, PointRequest::Costs(CostWalk::Whole))).expect("whole cost walk");
+        assert!(required_pos < external_pos, "required standing precedes waiting loads: {ordered:?}");
+        assert!(external_pos < whole_pos, "waiting loads precede refining Costs(Whole): {ordered:?}");
+
+        // Verify `measure_observed` executes the load's external Storage request
+        // before refining `Costs(Whole)` (even with a zero sampling budget so
+        // `Costs(Whole)` cannot starve it).
+        let subset = Outstanding {
+            standing: vec![PointRequest::Costs(CostWalk::Whole)],
+            loads: vec![external_storage.clone()],
+        };
+        let mut observed_order = Vec::new();
+        let mut measurer = Measurer::new(crate::SEARCH_SETTINGS.error_rate, crate::MIN_SAMPLE_SECONDS);
+        let deadlines = JobDeadlines::new(std::time::Instant::now(), std::time::Duration::ZERO);
+        measure_observed(
+            &mut measurer,
+            &seismic::Charges::tally(&device),
+            &store,
+            &subset,
+            deadlines,
+            &mut |whose, req| observed_order.push((whose, req.clone())),
+            &mut |_| Attempt::Proceed,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            observed_order,
+            vec![
+                (Whose::Loads, external_storage),
+                (Whose::Standing, PointRequest::Costs(CostWalk::Whole)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What a job records of a point never follows from how long its host

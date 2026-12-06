@@ -10,13 +10,27 @@
 /// before `program` runs. A panic anywhere in it ends the process at the
 /// panic.
 pub fn main<R: Send>(name: impl Into<String>, program: impl FnOnce() -> R + Send) -> R {
+    main_with_setup(name, || (), move |()| program())
+}
+
+/// [`main`] with single-threaded `setup` that runs before the program's
+/// thread is spawned (for CLI parsing and process-wide allocator policy that
+/// must configure before any thread starts). Probe invocations
+/// ([`seismic::is_probe_invocation`]) skip `setup` so every engine binary
+/// serves device probes regardless of its own CLI or heap policy.
+pub fn main_with_setup<S: Send, R: Send>(
+    name: impl Into<String>,
+    setup: impl FnOnce() -> S,
+    program: impl FnOnce(S) -> R + Send,
+) -> R {
     relax_gpu_watchdog();
+    let state = (!seismic::is_probe_invocation()).then(setup);
     seismic::threads::main(name, || {
         // The measurement job's device probes run in processes of the
         // engine's executables.
         seismic::serve_probe_if_asked();
         crate::diagnostics::install();
-        program()
+        program(state.expect("non-probe invocation ran setup"))
     })
 }
 

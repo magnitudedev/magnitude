@@ -25,7 +25,7 @@ use magnitude_engine::error::{LoadError, PreviewError, RequestError};
 use magnitude_engine::host::HostArtifacts;
 use magnitude_engine::preview::LoadPreview;
 use magnitude_engine::worker::{
-    EngineClient, Preparation, PricedError, PricedFailure, load_prepared,
+    EngineClient, Preparation, PricedError, PricedFailure, SettleProgress, load_prepared,
     run_priced,
 };
 use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAnswer};
@@ -616,15 +616,17 @@ fn unavailable_measurement<S: StoredRecords>(
         .map(|reason| ModelOperationFailure::new("device_unavailable", reason.to_owned(), false))
 }
 
-/// Ask the measurement job for pending figures via `defer` and wait for the next device release,
-/// holding nothing of the device. Subscribes to `device.releases()` before `defer` so a release
-/// that finishes during `defer` is never missed. Fails fast with `device_unavailable` if
-/// `measurement` is already or becomes permanently unavailable.
+/// Ask the measurement job for pending figures via `defer` and wait for the next measurement job
+/// release, holding nothing of the device. Subscribes to `device.releases()` before `defer` so a
+/// job release that finishes during `defer` is never missed. Returns [`SettleProgress::Progressed`]
+/// when the released job stored new measurements without failing, and [`SettleProgress::Unchanged`]
+/// otherwise. Fails fast with `device_unavailable` if `measurement` is already or becomes
+/// permanently unavailable.
 pub(super) async fn settle_prices<S: StoredRecords>(
     device: &DeviceLock,
     measurement: &tokio::sync::watch::Receiver<MeasurementStatus<S>>,
     defer: impl std::future::Future<Output = Result<(), ModelOperationFailure>>,
-) -> Result<(), ModelOperationFailure> {
+) -> Result<SettleProgress, ModelOperationFailure> {
     if let Some(failure) = unavailable_measurement(measurement) {
         return Err(failure);
     }
@@ -642,14 +644,17 @@ pub(super) async fn settle_prices<S: StoredRecords>(
             }
         }
     };
-    tokio::select! {
-        () = releases.released() => {}
+    let progressed = tokio::select! {
+        progressed = releases.released() => progressed,
         failure = unavailable => return Err(failure),
-    }
+    };
     if let Some(failure) = unavailable_measurement(measurement) {
         return Err(failure);
     }
-    Ok(())
+    Ok(match progressed {
+        true => SettleProgress::Progressed,
+        false => SettleProgress::Unchanged,
+    })
 }
 
 /// Ask the measurement job for the standing figures `resolved`'s plan is priced on.
@@ -1944,6 +1949,110 @@ mod tests {
         assert_eq!(failure.code(), "device_unavailable");
         assert_eq!(failure.message(), reason);
         assert!(!failure.retryable());
+    }
+
+    /// When a multi-job measurement (for example, `CostWalk::Required` or an external folder's
+    /// `Storage` behind required standing work) records progress in job 1 without yet satisfying
+    /// the load's pending set, `settle_prices` reports `Progressed` so `run_priced` waits for
+    /// job 2 instead of aborting with `prices_pending`, and still stops if a job later stalls
+    /// without progress.
+    #[tokio::test]
+    async fn an_unpriced_load_waits_across_multiple_progressing_jobs_and_stops_on_stall() {
+        use std::sync::atomic::AtomicBool;
+        let device = DeviceLock::default();
+        let (_tx, measurement) = test_measurement(TestRecords::Pending);
+        let stored = Arc::new(AtomicBool::new(false));
+        let previews = Arc::new(AtomicU64::new(0));
+        let (requested_tx, mut requested_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let load = tokio::spawn({
+            let (device, measurement, stored, previews, requested_tx) = (
+                device.clone(),
+                measurement.clone(),
+                Arc::clone(&stored),
+                Arc::clone(&previews),
+                requested_tx.clone(),
+            );
+            async move {
+                run_priced(
+                    || {
+                        previews.fetch_add(1, Ordering::Relaxed);
+                        let priced = stored.load(Ordering::Relaxed);
+                        async move {
+                            match priced {
+                                true => Ok("multi-job-plan"),
+                                false => Err(PreviewError::PricesPending {
+                                    reason: "still measuring".into(),
+                                    pending: sample_pending_prices(),
+                                }),
+                            }
+                        }
+                    },
+                    || {
+                        let requested_tx = requested_tx.clone();
+                        settle_prices(&device, &measurement, async move {
+                            requested_tx.send(()).expect("notify settle");
+                            Ok(())
+                        })
+                    },
+                    || std::future::ready(Ok(())),
+                    |()| {},
+                    (),
+                    |&plan, &(), ()| {
+                        std::future::ready(Ok::<_, PricedFailure<ModelOperationFailure, ()>>(plan))
+                    },
+                )
+                .await
+                .map(|(plan, _, _)| plan)
+            }
+        });
+
+        // Job 1 makes progress (`job.progressed()`), but required prices are not all done yet.
+        requested_rx.recv().await.expect("first settle");
+        let mut job1 = device.try_job().expect("job 1 takes device");
+        job1.progressed();
+        drop(job1);
+
+        // Load re-previews, sees same pending set, keeps waiting because job 1 progressed.
+        requested_rx.recv().await.expect("second settle");
+        assert!(!load.is_finished(), "load must keep waiting after progressing job");
+        let mut job2 = device.try_job().expect("job 2 takes device");
+        job2.progressed();
+        stored.store(true, Ordering::Relaxed);
+        drop(job2);
+
+        assert_eq!(load.await.expect("load").expect("priced"), "multi-job-plan");
+        assert_eq!(previews.load(Ordering::Relaxed), 3);
+
+        // Unrelated `DeviceShare` releases must not wake `settle_prices` and cause a spurious
+        // `PricesPending` abort before a measurement job has run.
+        let waiter = tokio::spawn({
+            let device = device.clone();
+            let measurement = measurement.clone();
+            let requested_tx = requested_tx.clone();
+            async move {
+                settle_prices(&device, &measurement, async move {
+                    requested_tx.send(()).expect("notify waiter");
+                    Ok(())
+                })
+                .await
+            }
+        });
+        requested_rx.recv().await.expect("waiter settle");
+        let share = device.try_share().expect("unrelated share");
+        drop(share);
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "unrelated DeviceShare release must not wake settle_prices"
+        );
+        let mut job3 = device.try_job().expect("job 3 takes device");
+        job3.progressed();
+        drop(job3);
+        assert_eq!(
+            waiter.await.expect("waiter").expect("settled"),
+            SettleProgress::Progressed
+        );
     }
 
     fn snapshot(model: &str, assessment: serde_json::Value) -> ModelAssessmentsSnapshot {

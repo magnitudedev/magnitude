@@ -365,6 +365,12 @@ fn drain(mut source: impl Read + Send + 'static) -> std::thread::JoinHandle<std:
     .expect("invariant violated: the host starts a thread")
 }
 
+/// Whether this process was started as a probe process (its first argument
+/// is [`PROBE_COMMAND`]).
+pub fn is_probe_invocation() -> bool {
+    std::env::args_os().nth(1).is_some_and(|first| first == PROBE_COMMAND)
+}
+
 /// Serve one probe and exit, where this process was started as a probe
 /// process (its first argument is [`PROBE_COMMAND`]); return at once
 /// otherwise. Every executable that runs the measurement job calls it first
@@ -372,11 +378,13 @@ fn drain(mut source: impl Read + Send + 'static) -> std::thread::JoinHandle<std:
 /// binary). An executable that does not starts again as itself,
 /// never writes [`PROBING`], and so keeps nothing ([`run`]).
 pub fn serve_probe_if_asked() {
-    let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().is_none_or(|first| first != PROBE_COMMAND) {
+    if !is_probe_invocation() {
         return;
     }
-    let arguments = arguments.map(|argument| argument.into_string()).collect::<Result<Vec<_>, _>>();
+    let arguments = std::env::args_os()
+        .skip(2)
+        .map(|argument| argument.into_string())
+        .collect::<Result<Vec<_>, _>>();
     std::process::exit(match arguments {
         Ok(arguments) => serve(&arguments),
         Err(argument) => {

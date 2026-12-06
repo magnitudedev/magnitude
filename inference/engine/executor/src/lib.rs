@@ -94,7 +94,7 @@ pub use programs::{
 };
 pub mod platform;
 mod process;
-pub use process::main;
+pub use process::{main, main_with_setup};
 mod residency;
 pub mod settle;
 mod resident_weights;

@@ -99,11 +99,17 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     // SAFETY: no other thread has started yet.
     unsafe { magnitude_service_server::isolate_hub_credentials() };
-    let cli = Cli::parse();
-    if uses_service_heap_policy(&cli.command) {
-        allocator::configure();
-    }
-    magnitude_executor::main("magnitude-main", move || serve(cli.command))
+    magnitude_executor::main_with_setup(
+        "magnitude-main",
+        || {
+            let cli = Cli::parse();
+            if uses_service_heap_policy(&cli.command) {
+                allocator::configure();
+            }
+            cli.command
+        },
+        serve,
+    )
 }
 
 /// Whether `command` uses the service process's capped-arena heap policy (`M_ARENA_MAX=2`).
