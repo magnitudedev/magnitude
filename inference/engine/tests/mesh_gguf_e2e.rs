@@ -27,8 +27,10 @@ use magnitude_engine::{
 };
 use magnitude_executor::{
     platform::{DeviceRequest, ReleaseRate},
-    Demand, ExecutionPath, MeshStepTiming, Operation, Outcome, PhysicalDecision, RequestId,
-    ReservedResources, Sampling, SelectSpec, Selected, Shaping, TokenId, UnpreparedUnits, WorkKind,
+    Demand, ExecutionPath, LayerRouterCapture, MeshStepTiming, Operation, Outcome,
+    PhysicalDecision, RankRouterCapture, RequestId, ReservedResources, RouterForceMask,
+    RouterProbeConfig, Sampling, SelectSpec, Selected, Shaping, TokenId, UnpreparedUnits,
+    WorkKind,
 };
 use magnitude_family_contracts::{InputLayout, Operator, PreparedModelInput, TokenPlan};
 use magnitude_scheduler::ServiceLimits;
@@ -62,43 +64,107 @@ fn strict_kl_divergence(ref_logits: &[f32], test_logits: &[f32]) -> f64 {
             );
         }
     }
-    let softmax = |logits: &[f32]| -> Vec<f64> {
+    let log_softmax = |logits: &[f32]| -> Vec<f64> {
         let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert!(max_l.is_finite(), "all logits masked out");
-        let exps: Vec<f64> = logits
+        let max_l_f64 = f64::from(max_l);
+        let sum_exp: f64 = logits
             .iter()
             .map(|&l| {
                 if l == f32::NEG_INFINITY {
                     0.0
                 } else {
-                    (f64::from(l) - f64::from(max_l)).exp()
+                    (f64::from(l) - max_l_f64).exp()
                 }
             })
-            .collect();
-        let sum: f64 = exps.iter().sum();
-        assert!(sum > 0.0 && sum.is_finite(), "invalid softmax denominator {sum}");
-        exps.into_iter().map(|e| e / sum).collect()
+            .sum();
+        assert!(
+            sum_exp > 0.0 && sum_exp.is_finite(),
+            "invalid softmax denominator {sum_exp}"
+        );
+        let log_sum_exp_shift = sum_exp.ln();
+        logits
+            .iter()
+            .map(|&l| {
+                if l == f32::NEG_INFINITY {
+                    f64::NEG_INFINITY
+                } else {
+                    (f64::from(l) - max_l_f64) - log_sum_exp_shift
+                }
+            })
+            .collect()
     };
-    let p = softmax(ref_logits);
-    let q = softmax(test_logits);
-    p.iter()
-        .zip(&q)
-        .filter(|(&pi, _)| pi > 1e-12)
-        .map(|(&pi, &qi)| pi * (pi / qi.max(1e-30)).ln())
-        .sum()
+    let log_p = log_softmax(ref_logits);
+    let log_q = log_softmax(test_logits);
+    let kl: f64 = log_p
+        .iter()
+        .zip(&log_q)
+        .filter_map(|(&lp, &lq)| {
+            if lp == f64::NEG_INFINITY {
+                return None;
+            }
+            let pi = lp.exp();
+            if pi == 0.0 {
+                None
+            } else {
+                Some(pi * (lp - lq))
+            }
+        })
+        .sum();
+    kl.max(0.0)
+}
+
+#[test]
+fn strict_kl_divergence_exact_log_softmax_without_tail_clipping() {
+    // Deep tail divergence must not be clipped by probability floors:
+    // P = softmax([0.0, ln(1e-5)]), Q = softmax([0.0, -200.0]) -> KL ≈ 0.00187485.
+    let kl = strict_kl_divergence(&[0.0, (1e-5_f32).ln()], &[0.0, -200.0]);
+    let expected = 0.00187485_f64;
+    assert!(
+        (kl - expected).abs() < 1e-5,
+        "expected exact tail KL ~{expected}, got {kl}"
+    );
+
+    // Identical distributions (including masked -inf tokens) produce exact 0.0.
+    assert_eq!(
+        strict_kl_divergence(
+            &[1.5, -2.0, f32::NEG_INFINITY, 0.25],
+            &[1.5, -2.0, f32::NEG_INFINITY, 0.25],
+        ),
+        0.0
+    );
+
+    // Large uniform shift must not lose `ln(sum_exp)` precision when subtracting
+    // `max_l` before `sum_exp.ln()` (`[0, -1]` vs `[1e30, 1e30]` -> KL ≈ 0.11094).
+    let kl_shifted = strict_kl_divergence(&[0.0, -1.0], &[1e30, 1e30]);
+    let expected_shifted = 0.11094_f64;
+    assert!(
+        (kl_shifted - expected_shifted).abs() < 1e-4,
+        "expected shifted KL ~{expected_shifted}, got {kl_shifted}"
+    );
 }
 
 fn argmax_token(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
-        .map(|(i, _)| i as u32)
-        .expect("non-empty logits")
+    assert!(!logits.is_empty(), "non-empty logits");
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_idx = u32::MAX;
+    for (idx, &v) in logits.iter().enumerate() {
+        assert!(
+            !v.is_nan() && v != f32::INFINITY,
+            "reference logit[{idx}] is non-finite ({v})"
+        );
+        if v.is_finite() && (best_idx == u32::MAX || v > best_val) {
+            best_val = v;
+            best_idx = idx as u32;
+        }
+    }
+    assert!(best_idx != u32::MAX, "all reference logits are masked (-inf)");
+    best_idx
 }
 
 fn open_cuda_devices(reversed: bool) -> Option<Vec<seismic::Device>> {
-    let catalog = Devices::discover(&[]).ok()?;
+    let catalog = Devices::discover(&[])
+        .unwrap_or_else(|e| panic!("failed to discover devices: {e}"));
     let mut cuda_ids: Vec<_> = catalog
         .topology()
         .executors()
@@ -122,7 +188,11 @@ fn open_cuda_devices(reversed: bool) -> Option<Vec<seismic::Device>> {
     }
     let mut devices = Vec::with_capacity(2);
     for id in cuda_ids {
-        devices.push(catalog.open(id).ok()?);
+        devices.push(
+            catalog
+                .open(id)
+                .unwrap_or_else(|e| panic!("failed to open discovered CUDA GPU {id:?}: {e}")),
+        );
     }
     Some(devices)
 }
@@ -196,6 +266,20 @@ fn build_custom_placement(
     plan.sublayers.attention.kv_replicated = kv_replicated;
     plan.sublayers.vocab.ranges = vec![IndexRange::new(0, v0), IndexRange::new(v0, vocab)];
     plan.sublayers.vocab.alignment = 32;
+    let fallback_kv = plan
+        .device_kv_bytes
+        .first()
+        .copied()
+        .filter(|&b| b > 0)
+        .unwrap_or(1 << 30);
+    if plan.device_kv_bytes.len() != 2 {
+        plan.device_kv_bytes.resize(2, fallback_kv);
+    }
+    for kv in &mut plan.device_kv_bytes {
+        if *kv == 0 {
+            *kv = fallback_kv;
+        }
+    }
     plan
 }
 
@@ -207,6 +291,43 @@ fn resolve_gguf_path() -> Option<PathBuf> {
     let raw = std::fs::read(&artifacts).ok()?;
     let acq: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     acq["target"].as_str().map(PathBuf::from)
+}
+
+fn resolve_test_kernel_cache(
+    weight_bound: Option<magnitude_executor::WeightBound>,
+) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE") {
+        Some(PathBuf::from(dir))
+    } else if weight_bound.is_some() {
+        let dir = std::env::temp_dir().join("magnitude-mesh-e2e-kcache");
+        std::fs::create_dir_all(&dir).expect("create shared test kernel cache");
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn settle_mesh_load_measurements(
+    manifest: &magnitude_engine::options::ExecutionManifest,
+    devices: &[seismic::Device],
+    label: &str,
+) {
+    if manifest.kernel_cache.is_none() {
+        return;
+    }
+    eprintln!("[{label}] settling load measurements for all mesh ranks...");
+    let t_settle = Instant::now();
+    for (r_idx, dev) in devices.iter().enumerate() {
+        let mut m = manifest.clone();
+        m.device = DeviceRequest::Selector(dev.info().selector());
+        magnitude_engine::composition::settle_load_measurements(&m).unwrap_or_else(|e| {
+            panic!("[{label}] settle load measurements for rank {r_idx}: {e}")
+        });
+    }
+    eprintln!(
+        "[{label}] settled load measurements in {:.2}s",
+        t_settle.elapsed().as_secs_f64()
+    );
 }
 
 #[test]
@@ -259,11 +380,13 @@ fn real_gguf_2gpu_symmetric_and_asymmetric_reversed_e2e() {
         service: limits,
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
-        kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
+        kernel_cache: resolve_test_kernel_cache(weight_bound),
         release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .expect("resolve GGUF manifest");
+
+    settle_mesh_load_measurements(&resolved.manifest, &sym_devices, "Wave2D");
 
     let package = Arc::new(
         magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
@@ -1656,11 +1779,13 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
         service: limits,
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
-        kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
+        kernel_cache: resolve_test_kernel_cache(weight_bound),
         release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .expect("resolve 32B GGUF manifest");
+
+    settle_mesh_load_measurements(&resolved.manifest, &sym_devices, "32B");
 
     let package = Arc::new(
         magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
@@ -1674,7 +1799,7 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
     let warmup_steps = 2usize;
 
     // 1. P = 1 SINGLE-GPU BASELINE
-    let (p1_weight_bytes, p1_prefill_logits, p1_decode_logits, p1_tokens, p1_prefill_tps, p1_prefill512_tps, p1_prefill512_ms, p1_decode_tps, p1_decode_ms) = {
+    let (p1_weight_bytes, p1_prefill_logits, p1_prefill512_logits, p1_decode_logits, p1_tokens, p1_prefill_tps, p1_prefill512_tps, p1_prefill512_ms, p1_decode_tps, p1_decode_ms) = {
         let (mut domain, mut bindings, plan) =
             build_native_domain(&resolved.manifest, Arc::clone(&package))
                 .expect("build P=1 32B native domain");
@@ -1908,6 +2033,7 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
             .map(|&t| TokenId(t as u32))
             .collect();
         let mut pf512_ms = 0.0f64;
+        let mut pf512_logits: Vec<f32> = Vec::new();
         for pass in 0..2usize {
             let req512 = RequestId(20 + pass as u64);
             let prep512 = PreparedModelInput::from_text_coordinates(
@@ -1928,16 +2054,20 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
                 tokens: token_ids_512.clone(),
                 kind: WorkKind::Prefill,
                 conditioning: None,
-                demand: Demand::SELECT,
-                select: vec![SelectSpec {
-                    sampling: Sampling::Greedy,
-                    seed: 0,
-                    position: token_ids_512.len() - 1,
-                    domain: 0,
-                    mask: None,
-                    shaping: Shaping::default(),
-                    history: None,
-                }],
+                demand: if pass == 0 { Demand::LOGITS } else { Demand::SELECT },
+                select: if pass == 0 {
+                    Vec::new()
+                } else {
+                    vec![SelectSpec {
+                        sampling: Sampling::Greedy,
+                        seed: 0,
+                        position: token_ids_512.len() - 1,
+                        domain: 0,
+                        mask: None,
+                        shaping: Shaping::default(),
+                        history: None,
+                    }]
+                },
                 committed: token_ids_512.len(),
                 prime: None,
                 front: Vec::new(),
@@ -1956,6 +2086,9 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
             let (mut done, b_back) = domain.finish_target(flight).unwrap();
             bindings = b_back;
             let pending = done.pop().unwrap();
+            if pass == 0 {
+                pf512_logits = extract_logits(pending.outcome());
+            }
             domain
                 .reconcile(pending, PhysicalDecision::rows(token_ids_512.len()))
                 .unwrap();
@@ -1974,6 +2107,7 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
         (
             weight_bytes,
             prefill_logits,
+            pf512_logits,
             decode_logits_all,
             generated,
             prefill_tps,
@@ -2006,8 +2140,49 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
             WorkloadPrior::default(),
         ))
         .expect("solve 32B 2-GPU placement");
-        let sym_placement =
+        let mut sym_placement =
             build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+        if std::env::var_os("MAGNITUDE_TEST_SHARD_RECURRENT").is_some() {
+            if let Some(delta) = resolved
+                .manifest
+                .definition
+                .decoder
+                .blocks
+                .iter()
+                .flat_map(|b| b.sublayers.iter())
+                .find_map(|s| match &s.op {
+                    magnitude_family_contracts::Operator::GatedDelta(d) => Some(d),
+                    _ => None,
+                })
+            {
+                let tiled = matches!(
+                    delta.head_mapping,
+                    magnitude_family_contracts::RecurrentHeadMapping::Tiled
+                );
+                if let Some(ranges) = magnitude_cost_model::partition_recurrent_heads(
+                    delta.key_heads,
+                    delta.value_heads,
+                    delta.width,
+                    tiled,
+                    &[1, 1],
+                    magnitude_executor::mesh::UNIVERSAL_K_ALIGN,
+                ) {
+                    sym_placement.recurrent_mixers =
+                        magnitude_cost_model::RecurrentPlacement::Sharded { ranges };
+                }
+            }
+        }
+
+        if std::env::var_os("MAGNITUDE_TEST_TUNE_SHARDED").is_some() {
+            let (searched, stored) = magnitude_engine::search_sharded_mesh(
+                &resolved.manifest,
+                &package,
+                &sym_placement,
+                sym_devices.clone(),
+            )
+            .expect("search 18.45B P=2 sharded mesh kernels");
+            eprintln!("[18.45B P=2 search_sharded_mesh] searched={searched} stored={stored}");
+        }
 
         let mut exec = load_sharded_mesh_executor(
             &resolved.manifest,
@@ -2135,12 +2310,29 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
             let n = bench_decode_steps as f64;
             exec.release_sequence(bseq).unwrap();
 
-            // Realistic M=512 prefill (warm once, then time)
+            // Realistic M=512 prefill (warm once with full logits for parity, then time)
             let warm512 = exec.create_sequence().unwrap();
             let t_pf512_inst = Instant::now();
-            let (warm512, _) = exec.step_tokens(warm512, &prompt_tokens_512, false).unwrap();
+            let (warm512, warm512_out) = exec.step_tokens(warm512, &prompt_tokens_512, true).unwrap();
             let pf512_inst_ms = t_pf512_inst.elapsed().as_secs_f64() * 1e3;
+            let kl512 = strict_kl_divergence(
+                &p1_prefill512_logits,
+                warm512_out.full_logits.as_ref().unwrap(),
+            );
+            let tok512_match = warm512_out.argmax_token == argmax_token(&p1_prefill512_logits);
             exec.release_sequence(warm512).unwrap();
+            let pf512_kl_limit = match wire_precision {
+                seismic_collectives::CollectiveWirePrecision::ExactF32 => 1e-3,
+                seismic_collectives::CollectiveWirePrecision::LossyBf16 => 5e-2,
+            };
+            assert!(
+                kl512.is_finite() && kl512 < pf512_kl_limit,
+                "18.45B P=2 {label} M=512 prefill KL {kl512:.3e} >= {pf512_kl_limit:.3e} (tok_match={tok512_match})"
+            );
+            assert!(
+                tok512_match,
+                "18.45B P=2 {label} M=512 prefill greedy token mismatch (KL={kl512:.3e})"
+            );
 
             let seq512 = exec.create_sequence().unwrap();
             let t_pf512 = Instant::now();
@@ -2151,7 +2343,7 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
             exec.release_sequence(seq512).unwrap();
 
             eprintln!(
-                "[18.45B P=2 {label} prefill(M=512) 4-row] inst={pf512_inst_ms:.2}ms | warmed wall={:.3}ms | first_launch_to_last_done={:.3}ms | host_enqueue={:.3}ms + device_drain={:.3}ms + readout={:.3}ms + other_host={:.3}ms",
+                "[18.45B P=2 {label} prefill(M=512) 4-row] inst={pf512_inst_ms:.2}ms | KL={kl512:.3e} tok_match={tok512_match} | warmed wall={:.3}ms | first_launch_to_last_done={:.3}ms | host_enqueue={:.3}ms + device_drain={:.3}ms + readout={:.3}ms + other_host={:.3}ms",
                 p5.wall_ms, p5.first_launch_to_last_done_ms, p5.host_enqueue_ms, p5.device_drain_ms, p5.readout_ms, p5.other_host_ms,
             );
             eprintln!(
@@ -2229,11 +2421,13 @@ fn real_gguf_2gpu_interleaved_multi_sequence_isolation() {
         service: limits,
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
-        kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
+        kernel_cache: resolve_test_kernel_cache(None),
         release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .expect("resolve GGUF manifest");
+
+    settle_mesh_load_measurements(&resolved.manifest, &devices, "InterleavedSeq");
 
     let package = Arc::new(
         magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
@@ -3161,6 +3355,115 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
     );
 }
 
+fn verify_streamed_bank_ep_invariants(
+    label: &str,
+    exec: &magnitude_executor::ShardedMeshExecutor,
+    require_misses: bool,
+) {
+    let rank_costs = exec.rank_bank_costs();
+    assert_eq!(
+        rank_costs.len(),
+        2,
+        "{label}: expected P=2 rank_bank_costs entries"
+    );
+    let last_issued = exec.mesh_bank_last_issued_gen();
+    let settled = exec.mesh_bank_settled_gen();
+    let mut total_misses = 0u64;
+    let mut total_hosted = 0u64;
+    let mut total_requests = 0u64;
+    for (r_idx, cost_opt) in rank_costs.iter().enumerate() {
+        let cost = cost_opt.as_ref().unwrap_or_else(|| {
+            panic!("{label}: rank {r_idx} missing streamed ExpertBank costs")
+        });
+        let r_misses: u64 = cost.layers.iter().map(|l| l.misses).sum();
+        let r_hosted: u64 = cost.layers.iter().map(|l| l.hosted).sum();
+        assert!(
+            cost.slots > 0,
+            "{label}: expected positive Tier-0 slots on rank {r_idx}"
+        );
+        assert!(
+            !cost.layers.is_empty(),
+            "{label}: expected non-empty streamed layers telemetry on rank {r_idx}"
+        );
+        total_misses += r_misses;
+        total_hosted += r_hosted;
+        total_requests += cost.reads.requests;
+        eprintln!(
+            "[{label} rank {r_idx} ExpertBank] slots={} layers={} misses={r_misses} hosted={r_hosted} reads.requests={}",
+            cost.slots,
+            cost.layers.len(),
+            cost.reads.requests,
+        );
+    }
+    eprintln!(
+        "[{label} MeshExpertBank gens] last_issued={last_issued} settled={settled} total_misses={total_misses} total_hosted={total_hosted} total_requests={total_requests}"
+    );
+    assert!(
+        settled >= last_issued,
+        "{label}: expected mesh_bank_settled_gen() ({settled}) >= last_issued ({last_issued})"
+    );
+    if require_misses {
+        assert!(total_misses > 0, "{label}: expected Tier-0 misses > 0");
+        assert!(
+            total_requests > 0 || total_hosted > 0,
+            "{label}: expected misses served via file reads or host tier"
+        );
+        assert!(
+            last_issued > 0,
+            "{label}: expected mesh_bank_last_issued_gen() > 0"
+        );
+    }
+
+    let shard_ranks = &exec.shard_plan().ranks;
+    assert_eq!(shard_ranks.len(), 2, "{label}: expected 2 ranks in ShardPlan");
+    let mut prev_end = 0u64;
+    for (r_idx, rank_plan) in shard_ranks.iter().enumerate() {
+        let exp = rank_plan
+            .expert
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: rank {r_idx} missing ExpertShard"));
+        assert!(
+            exp.streamed_bank,
+            "{label}: rank {r_idx} ExpertShard.streamed_bank must be true"
+        );
+        assert!(
+            exp.is_sharded(),
+            "{label}: rank {r_idx} ExpertShard.sharded must be true"
+        );
+        let owned = exp.owned_experts.unwrap_or_else(|| {
+            panic!("{label}: rank {r_idx} missing POLICY_OWN_* owned_experts range")
+        });
+        assert!(
+            owned.len() > 0,
+            "{label}: rank {r_idx} owned_experts range must be non-empty"
+        );
+        assert_eq!(
+            owned.start, prev_end,
+            "{label}: rank {r_idx} owned_experts {owned:?} not disjoint/contiguous after {prev_end}"
+        );
+        prev_end = owned.end;
+        if exp.total_shared_intermediate.is_some() {
+            assert_eq!(
+                exp.owns_shared,
+                r_idx == 0,
+                "{label}: rank {r_idx} owns_shared invariant mismatch"
+            );
+            assert_eq!(
+                exp.shared_intermediate.is_some(),
+                r_idx == 0,
+                "{label}: rank {r_idx} shared_intermediate invariant mismatch"
+            );
+        }
+        if r_idx + 1 == shard_ranks.len() {
+            assert_eq!(
+                prev_end, exp.total_experts,
+                "{label}: owned_experts union [0..{prev_end}) != total_experts {}",
+                exp.total_experts
+            );
+        }
+    }
+}
+
 /// Wave 9B Milestone 1: Real Resident MoE (`Qwen3.6-35B-A3B Q2` / `Qwen Flash 2-bit`)
 /// `P = 1` vs `P = 2` end-to-end proof on 2x RTX 5090.
 ///
@@ -3181,6 +3484,11 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         eprintln!("SKIP real_moe_2gpu_p1_vs_p2_e2e: MAGNITUDE_GGUF_PATH/MAGNITUDE_ARTIFACTS unset");
         return;
     };
+    run_moe_2gpu_p1_vs_p2(&gguf_path);
+}
+
+fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
+    let require_multi_gpu = std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
     let Some(sym_devices) = open_cuda_devices(false) else {
         if require_multi_gpu {
             panic!("MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but < 2 CUDA GPUs are available");
@@ -3201,7 +3509,11 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|mib| magnitude_executor::WeightBound::Room(mib << 20));
     let resolved = EngineConfiguration {
-        package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
+        package: PackageOptions::single(
+            gguf_path.to_path_buf(),
+            ProjectorSelection::Disabled,
+            None,
+        ),
         model: ModelPolicy {
             draft_policy: None,
             method: ModelMethod::Plain,
@@ -3217,11 +3529,13 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         service: limits,
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
-        kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
+        kernel_cache: resolve_test_kernel_cache(weight_bound),
         release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .expect("resolve MoE GGUF manifest");
+
+    settle_mesh_load_measurements(&resolved.manifest, &sym_devices, "MoE");
 
     let decoder = &resolved.manifest.definition.decoder;
     let hidden = decoder.hidden;
@@ -3290,6 +3604,7 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         p1_weight_bytes,
         p1_prefill_logits,
         p1_prefill512_logits,
+        p1_prefill1024_logits,
         p1_decode_logits,
         p1_tokens,
         p1_prefill512_tps,
@@ -3426,6 +3741,7 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         domain.close(req1).unwrap();
 
         // Pass 2: Timed M=1 decode (SELECT-only, warmed)
+        let (dec_ms, dec_tps, pf512_ms, prefill512_tps, pf512_logits, pf1024_ms, prefill1024_tps, pf1024_logits) = {
         let req2 = RequestId(101);
         let prep2 = PreparedModelInput::from_text_coordinates(
             TokenPlan::new(
@@ -3602,6 +3918,7 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             .map(|&t| TokenId(t as u32))
             .collect();
         let mut pf1024_ms = 0.0f64;
+        let mut pf1024_logits: Vec<f32> = Vec::new();
         for pass in 0..2usize {
             let req1024 = RequestId(120 + pass as u64);
             let prep1024 = PreparedModelInput::from_text_coordinates(
@@ -3622,16 +3939,20 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
                 tokens: token_ids_1024.clone(),
                 kind: WorkKind::Prefill,
                 conditioning: None,
-                demand: Demand::SELECT,
-                select: vec![SelectSpec {
-                    sampling: Sampling::Greedy,
-                    seed: 0,
-                    position: token_ids_1024.len() - 1,
-                    domain: 0,
-                    mask: None,
-                    shaping: Shaping::default(),
-                    history: None,
-                }],
+                demand: if pass == 0 { Demand::LOGITS } else { Demand::SELECT },
+                select: if pass == 0 {
+                    Vec::new()
+                } else {
+                    vec![SelectSpec {
+                        sampling: Sampling::Greedy,
+                        seed: 0,
+                        position: token_ids_1024.len() - 1,
+                        domain: 0,
+                        mask: None,
+                        shaping: Shaping::default(),
+                        history: None,
+                    }]
+                },
                 committed: token_ids_1024.len(),
                 prime: None,
                 front: Vec::new(),
@@ -3650,6 +3971,9 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             let (mut done, b_back) = domain.finish_target(flight).unwrap();
             bindings = b_back;
             let pending = done.pop().unwrap();
+            if pass == 0 {
+                pf1024_logits = extract_logits(pending.outcome());
+            }
             domain
                 .reconcile(pending, PhysicalDecision::rows(token_ids_1024.len()))
                 .unwrap();
@@ -3660,6 +3984,8 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             }
         }
         let prefill1024_tps = token_ids_1024.len() as f64 / (pf1024_ms / 1e3);
+        (dec_ms, dec_tps, pf512_ms, prefill512_tps, pf512_logits, pf1024_ms, prefill1024_tps, pf1024_logits)
+        };
 
         eprintln!(
             "[MoE P=1] weight_VRAM={:.2} GiB | prefill(M=512)={prefill512_tps:.1} tok/s ({pf512_ms:.2} ms) | prefill(M=1024)={prefill1024_tps:.1} tok/s ({pf1024_ms:.2} ms) | decode(M=1)={dec_tps:.1} tok/s ({dec_ms:.3} ms/tok)",
@@ -3669,6 +3995,7 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             weight_bytes,
             prefill_logits,
             pf512_logits,
+            pf1024_logits,
             decode_logits_all,
             generated,
             prefill512_tps,
@@ -3680,20 +4007,22 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         )
     };
 
-    // 2. P = 2 SYMMETRIC (50/50) RESIDENT MoE ON [GPU0, GPU1]
+    // 2. P = 2 SYMMETRIC (50/50) MoE ON [GPU0, GPU1]
     {
         let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 14.56e9, 15e-6);
         let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
-        let geom = ModelGeometry::dense(
-            hidden,
-            ffn_intermediate,
-            kv_heads,
-            q_heads,
-            layers,
-            vocab,
-            0.5,
-            head_dim,
+        let mut geom = magnitude_engine::planning::model_geometry_from_manifest(
+            &resolved.manifest.definition,
+            &resolved.manifest.package,
         );
+        let force_expert_owned =
+            std::env::var("MAGNITUDE_FORCE_EXPERT_OWNED").as_deref() == Ok("1");
+        let streamed_moe = weight_bound.is_some() && !force_expert_owned;
+        if streamed_moe {
+            if let Some(moe) = geom.moe.as_mut() {
+                moe.streamed_experts = true;
+            }
+        }
         let solved = solve_placement(&PlacementInput::two_device(
             [rtx5090.clone(), rtx5090],
             link,
@@ -3702,8 +4031,76 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             WorkloadPrior::default(),
         ))
         .expect("solve MoE 2-GPU placement");
-        let sym_placement =
+        eprintln!(
+            "[MoE P=2 solver] active_devices={:?} full_model_overlap_funded={} expert_placement={:?}",
+            solved.active_devices, solved.full_model_overlap_funded, solved.expert_placement,
+        );
+        let mut sym_placement =
             build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+        // When the solver chose P=1 (or full-resident replication) on 32 GiB
+        // GPUs in resident mode (or when explicitly requested via
+        // `MAGNITUDE_FORCE_EXPERT_OWNED=1`), force an explicit P=2 `ExpertOwned`
+        // parity arm for 2-GPU proof. In streamed MoE mode
+        // (`weight_bound.is_some()`), keep the solver's streamed
+        // `MeshExpertBank` placement (`FeatureSplit` / `Replicated`) since
+        // `ExpertOwned` is resident-only.
+        let forced_expert_owned =
+            !streamed_moe && !sym_placement.expert_placement.is_expert_owned();
+        if forced_expert_owned {
+            let expert_ranges = magnitude_cost_model::partition_experts(expert_count, &[1, 1])
+                .expect("partition_experts for P=2 ExpertOwned");
+            let shared_owner = shared_inter.is_some().then_some(0);
+            sym_placement.expert_placement =
+                magnitude_cost_model::ExpertPlacement::ExpertOwned {
+                    expert_ranges,
+                    shared_owner,
+                };
+        }
+        eprintln!(
+            "[MoE P=2 arm] weight_bound={weight_bound:?} streamed_moe={streamed_moe} forced_expert_owned={forced_expert_owned} expert_placement={:?}",
+            sym_placement.expert_placement,
+        );
+        if std::env::var_os("MAGNITUDE_TEST_SHARD_RECURRENT").is_some() {
+            if let Some(delta) = resolved
+                .manifest
+                .definition
+                .decoder
+                .blocks
+                .iter()
+                .flat_map(|b| b.sublayers.iter())
+                .find_map(|s| match &s.op {
+                    magnitude_family_contracts::Operator::GatedDelta(d) => Some(d),
+                    _ => None,
+                })
+            {
+                let tiled = matches!(
+                    delta.head_mapping,
+                    magnitude_family_contracts::RecurrentHeadMapping::Tiled
+                );
+                if let Some(ranges) = magnitude_cost_model::partition_recurrent_heads(
+                    delta.key_heads,
+                    delta.value_heads,
+                    delta.width,
+                    tiled,
+                    &[1, 1],
+                    magnitude_executor::mesh::UNIVERSAL_K_ALIGN,
+                ) {
+                    sym_placement.recurrent_mixers =
+                        magnitude_cost_model::RecurrentPlacement::Sharded { ranges };
+                }
+            }
+        }
+
+        if std::env::var_os("MAGNITUDE_TEST_TUNE_SHARDED").is_some() {
+            let (searched, stored) = magnitude_engine::search_sharded_mesh(
+                &resolved.manifest,
+                &package,
+                &sym_placement,
+                sym_devices.clone(),
+            )
+            .expect("search MoE P=2 sharded mesh kernels");
+            eprintln!("[MoE P=2 search_sharded_mesh] searched={searched} stored={stored}");
+        }
 
         let mut exec = load_sharded_mesh_executor(
             &resolved.manifest,
@@ -3714,6 +4111,37 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             2048,
         )
         .expect("load MoE P=2 ShardedMeshExecutor");
+
+        // Verify actual per-rank ExpertOwned ranges match sym_placement.
+        if let magnitude_cost_model::ExpertPlacement::ExpertOwned {
+            ref expert_ranges,
+            shared_owner,
+        } = sym_placement.expert_placement
+        {
+            assert_eq!(exec.shard_plan().ranks.len(), expert_ranges.len());
+            for (r_idx, (rank_plan, &expected_range)) in exec
+                .shard_plan()
+                .ranks
+                .iter()
+                .zip(expert_ranges.iter())
+                .enumerate()
+            {
+                let exp = rank_plan
+                    .expert
+                    .as_ref()
+                    .expect("MoE rank plan must have ExpertShard");
+                assert_eq!(
+                    exp.owned_experts,
+                    Some(expected_range),
+                    "rank {r_idx} owned_experts mismatch"
+                );
+                assert_eq!(
+                    exp.owns_shared,
+                    shared_owner == Some(r_idx),
+                    "rank {r_idx} owns_shared mismatch"
+                );
+            }
+        }
 
         for &(rank, ord, bytes, v_start, v_len) in &exec.rank_summaries() {
             eprintln!(
@@ -3769,7 +4197,8 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             );
         }
         for step in 0..kl_decode_steps {
-            let (next_seq, out) = exec.step_tokens(seq, &[cur_tok as i32], true).unwrap();
+            let tf_input = p1_tokens[step];
+            let (next_seq, out) = exec.step_tokens(seq, &[tf_input as i32], true).unwrap();
             seq = next_seq;
             let p2_l = out.full_logits.as_ref().unwrap();
             let kl = strict_kl_divergence(&p1_decode_logits[step], p2_l);
@@ -3800,7 +4229,7 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         }
         exec.release_sequence(seq).unwrap();
         eprintln!(
-            "[MoE P=2 sym KL] prefill_KL={pf_kl:.3e} | max_KL={max_kl:.3e} | tokens_matched={}/{} | first_5={:?} | decode_kls={:?}",
+            "[MoE P=2 sym KL (teacher-forced)] prefill_KL={pf_kl:.3e} | max_KL={max_kl:.3e} | tf_top1_matched={}/{} | first_5={:?} | decode_kls={:?}",
             p2_tokens.iter().zip(&p1_tokens).filter(|(a, b)| a == b).count(),
             p1_tokens.len(),
             &p2_tokens[..p2_tokens.len().min(5)],
@@ -3814,10 +4243,12 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         let mut t_dec = Instant::now();
         let mut accum = MeshStepTiming::default();
         let mut ws_before = Vec::new();
+        let mut rep_before = Vec::new();
         for step in 0..(warmup_steps + bench_decode_steps) {
             if step == warmup_steps {
                 t_dec = Instant::now();
                 ws_before = exec.rank_whole_step_graph_counts();
+                rep_before = exec.rank_graph_replays();
             }
             let (next_seq, out) = exec.step_tokens(bseq, &[tok as i32], false).unwrap();
             bseq = next_seq;
@@ -3835,10 +4266,16 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
             }
         }
         let ws_after = exec.rank_whole_step_graph_counts();
+        let rep_after = exec.rank_graph_replays();
         let ws_delta: Vec<(u64, u64)> = ws_after
             .iter()
             .zip(&ws_before)
             .map(|(&(r1, f1), &(r0, f0))| (r1 - r0, f1 - f0))
+            .collect();
+        let rep_delta: Vec<(u64, u64)> = rep_after
+            .iter()
+            .zip(&rep_before)
+            .map(|(&(r1, u1), &(r0, u0))| (r1 - r0, u1 - u0))
             .collect();
         let p2_dec_ms = t_dec.elapsed().as_secs_f64() * 1e3 / bench_decode_steps as f64;
         let p2_dec_tps = 1000.0 / p2_dec_ms;
@@ -3847,6 +4284,9 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
 
         // Timed M=512 and M=1024 Copy-Engine prefill: matched Unsplit (1xM) vs 2xM/2
         // for both ExactF32 and LossyBf16.
+        const EXACT_F32_KL_GATE: f64 = 1e-3;
+        const LOSSY_BF16_KL_GATE: f64 = 2.5e-1;
+        let mut prefill_gate_results: Vec<(String, f64, f64, bool)> = Vec::new();
         for (sched_label, sched) in [
             ("1xM", magnitude_executor::CopyEnginePrefillSchedule::Unsplit),
             ("2xM/2", magnitude_executor::CopyEnginePrefillSchedule::TwoMicrobatch),
@@ -3857,6 +4297,10 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
                 ("LossyBf16", seismic_collectives::CollectiveWirePrecision::LossyBf16),
             ] {
                 exec.set_collective_wire_precision(prec);
+                let pf_kl_limit = match prec {
+                    seismic_collectives::CollectiveWirePrecision::ExactF32 => EXACT_F32_KL_GATE,
+                    seismic_collectives::CollectiveWirePrecision::LossyBf16 => LOSSY_BF16_KL_GATE,
+                };
 
                 // Warm M=512 with full logits to check prefill KL vs P=1
                 let warm512 = exec.create_sequence().unwrap();
@@ -3868,6 +4312,14 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
                 );
                 let tok512_match = warm512_out.argmax_token == argmax_token(&p1_prefill512_logits);
                 exec.release_sequence(warm512).unwrap();
+                let pass512 = kl512.is_finite() && kl512 < pf_kl_limit;
+                let realized512 = exec.last_realized_prefill_schedule();
+                prefill_gate_results.push((
+                    format!("M=512 (requested={sched_label} realized={realized512}, {prec_label})"),
+                    kl512,
+                    pf_kl_limit,
+                    tok512_match,
+                ));
 
                 let bench512 = exec.create_sequence().unwrap();
                 let t_pf512 = Instant::now();
@@ -3876,9 +4328,11 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
                 let p2_pf512_ms = t_pf512.elapsed().as_secs_f64() * 1e3;
                 let p2_pf512_tps = prompt_tokens_512.len() as f64 / (p2_pf512_ms / 1e3);
                 exec.release_sequence(bench512).unwrap();
+                let realized512_bench = exec.last_realized_prefill_schedule();
                 eprintln!(
-                    "[MoE P=2 sym prefill(M=512, {sched_label}, {prec_label})] {p2_pf512_tps:.1} tok/s ({p2_pf512_ms:.2} ms; {:.2}x vs P=1 {p1_prefill512_tps:.1} tok/s / {p1_prefill512_ms:.2} ms) | KL={kl512:.3e} tok_match={tok512_match} | upload={:.2}ms submit={:.2}ms drain={:.2}ms readout={:.2}ms other={:.2}ms wall={:.2}ms",
+                    "[MoE P=2 sym prefill(M=512, requested={sched_label} realized={realized512_bench}, {prec_label})] {p2_pf512_tps:.1} tok/s ({p2_pf512_ms:.2} ms; {:.2}x vs P=1 {p1_prefill512_tps:.1} tok/s / {p1_prefill512_ms:.2} ms) | KL={kl512:.3e} gate={pf_kl_limit:.1e} ({}) tok_match={tok512_match} | upload={:.2}ms submit={:.2}ms drain={:.2}ms readout={:.2}ms other={:.2}ms wall={:.2}ms",
                     p2_pf512_tps / p1_prefill512_tps,
+                    if pass512 { "PASS" } else { "FAIL" },
                     pf512_out.timing.host_upload_ms,
                     pf512_out.timing.host_submit_ms,
                     pf512_out.timing.device_drain_ms,
@@ -3888,9 +4342,23 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
                 );
 
                 let warm1024 = exec.create_sequence().unwrap();
-                let (warm1024, _) =
-                    exec.step_tokens(warm1024, &prompt_tokens_1024, false).unwrap();
+                let (warm1024, warm1024_out) =
+                    exec.step_tokens(warm1024, &prompt_tokens_1024, true).unwrap();
+                let kl1024 = strict_kl_divergence(
+                    &p1_prefill1024_logits,
+                    warm1024_out.full_logits.as_ref().unwrap(),
+                );
+                let tok1024_match =
+                    warm1024_out.argmax_token == argmax_token(&p1_prefill1024_logits);
                 exec.release_sequence(warm1024).unwrap();
+                let pass1024 = kl1024.is_finite() && kl1024 < pf_kl_limit;
+                let realized1024 = exec.last_realized_prefill_schedule();
+                prefill_gate_results.push((
+                    format!("M=1024 (requested={sched_label} realized={realized1024}, {prec_label})"),
+                    kl1024,
+                    pf_kl_limit,
+                    tok1024_match,
+                ));
 
                 let bench1024 = exec.create_sequence().unwrap();
                 let t_pf1024 = Instant::now();
@@ -3899,9 +4367,11 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
                 let p2_pf1024_ms = t_pf1024.elapsed().as_secs_f64() * 1e3;
                 let p2_pf1024_tps = prompt_tokens_1024.len() as f64 / (p2_pf1024_ms / 1e3);
                 exec.release_sequence(bench1024).unwrap();
+                let realized1024_bench = exec.last_realized_prefill_schedule();
                 eprintln!(
-                    "[MoE P=2 sym prefill(M=1024, {sched_label}, {prec_label})] {p2_pf1024_tps:.1} tok/s ({p2_pf1024_ms:.2} ms; {:.2}x vs P=1 {p1_prefill1024_tps:.1} tok/s / {p1_prefill1024_ms:.2} ms) | upload={:.2}ms submit={:.2}ms drain={:.2}ms readout={:.2}ms other={:.2}ms wall={:.2}ms",
+                    "[MoE P=2 sym prefill(M=1024, requested={sched_label} realized={realized1024_bench}, {prec_label})] {p2_pf1024_tps:.1} tok/s ({p2_pf1024_ms:.2} ms; {:.2}x vs P=1 {p1_prefill1024_tps:.1} tok/s / {p1_prefill1024_ms:.2} ms) | KL={kl1024:.3e} gate={pf_kl_limit:.1e} ({}) tok_match={tok1024_match} | upload={:.2}ms submit={:.2}ms drain={:.2}ms readout={:.2}ms other={:.2}ms wall={:.2}ms",
                     p2_pf1024_tps / p1_prefill1024_tps,
+                    if pass1024 { "PASS" } else { "FAIL" },
                     pf1024_out.timing.host_upload_ms,
                     pf1024_out.timing.host_submit_ms,
                     pf1024_out.timing.device_drain_ms,
@@ -3915,9 +4385,10 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
         exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
 
         eprintln!(
-            "[MoE P=2 sym decode(M=1)] {p2_dec_tps:.1} tok/s ({p2_dec_ms:.3} ms/tok; {:.2}x vs P=1 {p1_decode_tps:.1} tok/s / {p1_decode_ms:.3} ms) | wall={:.3}ms | submit={:.3}ms | drain={:.3}ms | readout={:.3}ms | other={:.3}ms | ws_delta={ws_delta:?}",
+            "[MoE P=2 sym decode(M=1)] {p2_dec_tps:.1} tok/s ({p2_dec_ms:.3} ms/tok; {:.2}x vs P=1 {p1_decode_tps:.1} tok/s / {p1_decode_ms:.3} ms) | wall={:.3}ms | queue={:.3}ms | submit={:.3}ms | drain={:.3}ms | readout={:.3}ms | other={:.3}ms | ws_delta={ws_delta:?} | rep_delta={rep_delta:?}",
             p2_dec_tps / p1_decode_tps,
             accum.wall_ms / n,
+            accum.host_queue_ms / n,
             accum.host_submit_ms / n,
             accum.device_drain_ms / n,
             accum.readout_ms / n,
@@ -3935,20 +4406,1325 @@ fn real_moe_2gpu_p1_vs_p2_e2e() {
                 eprintln!("[MoE P=2 measured GPU VRAM (MiB)] {}", s.trim().replace('\n', " | "));
             }
         }
-        if let Some(stats) = exec.mesh_bank_stats() {
-            let traces = exec.mesh_bank_missed_traces();
-            eprintln!("[MoE P=2 MeshExpertBank stats] {stats:?}");
-            eprintln!(
-                "[MoE P=2 MeshExpertBank missed_traces (count={})] first={:?}",
-                traces.len(),
-                traces.first()
-            );
+        if exec.rank_bank_costs().iter().any(|c| c.is_some()) {
+            verify_streamed_bank_ep_invariants("MoE P=2", &exec, false);
         }
+
+        let dec_max_kl = decode_kls.iter().copied().fold(0.0f64, f64::max);
+        let tf_matched = p2_tokens.iter().zip(&p1_tokens).filter(|(a, b)| a == b).count();
+        eprintln!(
+            "\n[MoE P=2 KL GATE REPORT (ExactF32 gate={EXACT_F32_KL_GATE:.1e}, LossyBf16 gate={LOSSY_BF16_KL_GATE:.1e})]"
+        );
+        let pf64_pass = pf_kl.is_finite() && pf_kl < EXACT_F32_KL_GATE;
+        let dec_pass = dec_max_kl.is_finite() && dec_max_kl < EXACT_F32_KL_GATE;
+        eprintln!(
+            "  {:30} | KL={pf_kl:.3e} vs {EXACT_F32_KL_GATE:.1e} -> {} (tok_match={})",
+            "PF64 (ExactF32)",
+            if pf64_pass { "PASS" } else { "FAIL" },
+            p2_tokens[0] == p1_tokens[0],
+        );
+        eprintln!(
+            "  {:30} | max_KL={dec_max_kl:.3e} vs {EXACT_F32_KL_GATE:.1e} -> {} (tf_top1_matched={tf_matched}/{}, steps={:?})",
+            "decode_0..15 (ExactF32)",
+            if dec_pass { "PASS" } else { "FAIL" },
+            p1_tokens.len(),
+            decode_kls.iter().map(|v| format!("{v:.3e}")).collect::<Vec<_>>(),
+        );
+        let mut failed_gates: Vec<String> = Vec::new();
+        if !pf64_pass {
+            failed_gates.push(format!("PF64 ExactF32 KL={pf_kl:.3e} >= {EXACT_F32_KL_GATE:.1e}"));
+        }
+        if !dec_pass {
+            failed_gates.push(format!(
+                "decode_0..15 ExactF32 max_KL={dec_max_kl:.3e} >= {EXACT_F32_KL_GATE:.1e}"
+            ));
+        }
+        for (gate_label, kl, limit, tok_match) in &prefill_gate_results {
+            let pass = kl.is_finite() && *kl < *limit;
+            eprintln!(
+                "  {gate_label:30} | KL={kl:.3e} vs {limit:.1e} -> {} (tok_match={tok_match})",
+                if pass { "PASS" } else { "FAIL" },
+            );
+            if !pass {
+                failed_gates.push(format!(
+                    "{gate_label} KL={kl:.3e} >= {limit:.1e} (tok_match={tok_match})"
+                ));
+            }
+        }
+        assert!(
+            failed_gates.is_empty(),
+            "MoE P=2 KL gate(s) failed (ExactF32 gate={EXACT_F32_KL_GATE:.1e}, max_KL={max_kl:.3e}): {}",
+            failed_gates.join("; "),
+        );
         assert_eq!(
             p2_tokens, p1_tokens,
             "MoE P=2 ExactF32 greedy tokens diverged from P=1"
         );
-        assert!(max_kl < 1e-3, "MoE ExactF32 max_KL {max_kl:.3e} >= 1e-3");
+    }
+}
+
+struct MoeStepTrace {
+    pf64_logits: Vec<f32>,
+    decode_logits: Vec<Vec<f32>>,
+    tokens: Vec<u32>,
+    pf64_captures: Vec<LayerRouterCapture>,
+    decode_captures: Vec<Vec<LayerRouterCapture>>,
+}
+
+fn slice_max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn row_pre_ffn_max_diff(
+    a: &RankRouterCapture,
+    b: &RankRouterCapture,
+    row: usize,
+    hidden: usize,
+) -> f32 {
+    let start = row * hidden;
+    let end = start + hidden;
+    if a.pre_ffn_residual.len() >= end && b.pre_ffn_residual.len() >= end {
+        slice_max_abs_diff(&a.pre_ffn_residual[start..end], &b.pre_ffn_residual[start..end])
+    } else {
+        f32::NAN
+    }
+}
+
+fn sorted_ids(ids: &[i32]) -> Vec<i32> {
+    let mut s = ids.to_vec();
+    s.sort_unstable();
+    s
+}
+
+fn format_boundary_list(routes: &[i32], weights: &[f32], ref_set: Option<&[i32]>) -> String {
+    let items: Vec<String> = routes
+        .iter()
+        .zip(weights.iter())
+        .enumerate()
+        .map(|(slot, (&id, &w))| {
+            let marker = match ref_set {
+                Some(rs) if !rs.contains(&id) => "*",
+                _ => "",
+            };
+            if slot == 0 {
+                format!("[s0:e{id}{marker}={w:.6}]")
+            } else {
+                format!("e{id}{marker}={w:.6}")
+            }
+        })
+        .collect();
+    let gap = if weights.len() >= 2 {
+        format!("{:.3e}", weights[1] - weights[0])
+    } else {
+        "n/a".to_string()
+    };
+    format!("{} (gap01={gap})", items.join(", "))
+}
+
+fn captures_to_routes_map(
+    captures: &[LayerRouterCapture],
+) -> std::collections::BTreeMap<usize, Vec<i32>> {
+    captures
+        .iter()
+        .filter_map(|c| c.ranks.first().map(|r| (c.layer_index, r.routes.clone())))
+        .collect()
+}
+
+fn captures_to_weights_map(
+    captures: &[LayerRouterCapture],
+) -> std::collections::BTreeMap<usize, Vec<f32>> {
+    captures
+        .iter()
+        .filter_map(|c| c.ranks.first().map(|r| (c.layer_index, r.weights.clone())))
+        .collect()
+}
+
+fn try_run_p2_pf64_and_decode(
+    exec: &mut magnitude_executor::ShardedMeshExecutor,
+    prompt_tokens: &[i32],
+    p1_tokens: &[u32],
+    pf64_probe: Option<RouterProbeConfig>,
+    mut decode_probe_for_step: impl FnMut(usize) -> Option<RouterProbeConfig>,
+) -> Result<MoeStepTrace, String> {
+    let decode_steps = p1_tokens.len().saturating_sub(1);
+    exec.set_router_probe(pf64_probe);
+    let seq = exec
+        .create_sequence()
+        .map_err(|e| format!("create_sequence: {e}"))?;
+    let (mut seq, pf_out) = exec
+        .step_tokens(seq, prompt_tokens, true)
+        .map_err(|e| format!("PF64: {e}"))?;
+    let pf64_logits = pf_out
+        .full_logits
+        .ok_or_else(|| "PF64 missing full_logits".to_string())?;
+    let mut tokens = Vec::with_capacity(1 + decode_steps);
+    tokens.push(pf_out.argmax_token);
+    let pf64_captures = exec.take_router_captures();
+
+    let mut decode_logits = Vec::with_capacity(decode_steps);
+    let mut decode_captures = Vec::with_capacity(decode_steps);
+    for step in 0..decode_steps {
+        exec.set_router_probe(decode_probe_for_step(step));
+        let (next_seq, out) = exec
+            .step_tokens(seq, &[p1_tokens[step] as i32], true)
+            .map_err(|e| format!("decode step {step}: {e}"))?;
+        seq = next_seq;
+        let logits = out
+            .full_logits
+            .ok_or_else(|| format!("decode step {step} missing full_logits"))?;
+        tokens.push(out.argmax_token);
+        decode_logits.push(logits);
+        decode_captures.push(exec.take_router_captures());
+    }
+    exec.release_sequence(seq)
+        .map_err(|e| format!("release_sequence: {e}"))?;
+    Ok(MoeStepTrace {
+        pf64_logits,
+        decode_logits,
+        tokens,
+        pf64_captures,
+        decode_captures,
+    })
+}
+
+fn try_run_p2_pf64_only(
+    exec: &mut magnitude_executor::ShardedMeshExecutor,
+    prompt_tokens: &[i32],
+    probe: Option<RouterProbeConfig>,
+) -> Result<(Vec<f32>, u32, Vec<LayerRouterCapture>), String> {
+    exec.set_router_probe(probe);
+    let seq = exec
+        .create_sequence()
+        .map_err(|e| format!("create_sequence: {e}"))?;
+    let (seq, pf_out) = exec
+        .step_tokens(seq, prompt_tokens, true)
+        .map_err(|e| format!("PF64: {e}"))?;
+    let logits = pf_out
+        .full_logits
+        .ok_or_else(|| "PF64 missing full_logits".to_string())?;
+    let tok = pf_out.argmax_token;
+    let captures = exec.take_router_captures();
+    exec.release_sequence(seq)
+        .map_err(|e| format!("release_sequence: {e}"))?;
+    Ok((logits, tok, captures))
+}
+
+#[derive(Clone, Debug)]
+struct FirstDivergingLoc {
+    layer_index: usize,
+    row: usize,
+    row_diff_r0_p1: f32,
+    row_diff_r1_p1: f32,
+    row_diff_r0_r1: f32,
+}
+
+#[derive(Clone, Debug)]
+struct StepRouterReport {
+    r0_ordered_flips: usize,
+    r0_set_flips: usize,
+    r1_ordered_flips: usize,
+    r1_set_flips: usize,
+    r0_vs_r1_ordered_diffs: usize,
+    r0_vs_r1_set_diffs: usize,
+    max_pre_ffn_diff_r0_p1: f32,
+    max_pre_ffn_diff_r1_p1: f32,
+    max_pre_ffn_diff_r0_r1: f32,
+    first_div: Option<FirstDivergingLoc>,
+}
+
+fn inspect_step_captures(
+    step_label: &str,
+    arm_label: &str,
+    canonical: &[LayerRouterCapture],
+    test: &[LayerRouterCapture],
+    print_details: bool,
+) -> StepRouterReport {
+    let test_by_layer: std::collections::BTreeMap<usize, &LayerRouterCapture> =
+        test.iter().map(|c| (c.layer_index, c)).collect();
+    let mut report = StepRouterReport {
+        r0_ordered_flips: 0,
+        r0_set_flips: 0,
+        r1_ordered_flips: 0,
+        r1_set_flips: 0,
+        r0_vs_r1_ordered_diffs: 0,
+        r0_vs_r1_set_diffs: 0,
+        max_pre_ffn_diff_r0_p1: 0.0,
+        max_pre_ffn_diff_r1_p1: 0.0,
+        max_pre_ffn_diff_r0_r1: 0.0,
+        first_div: None,
+    };
+
+    for canon_layer in canonical {
+        let Some(&test_layer) = test_by_layer.get(&canon_layer.layer_index) else {
+            continue;
+        };
+        let layer_idx = canon_layer.layer_index;
+        let rows = canon_layer.rows;
+        let hidden = canon_layer.hidden;
+        let k = canon_layer.selected;
+        assert_eq!(test_layer.rows, rows, "layer {layer_idx} rows mismatch");
+        assert_eq!(test_layer.selected, k, "layer {layer_idx} selected K mismatch");
+        let p1_r0 = &canon_layer.ranks[0];
+        let t_r0 = &test_layer.ranks[0];
+        let t_r1_opt = test_layer.ranks.get(1);
+
+        let layer_diff_r0_p1 = slice_max_abs_diff(&p1_r0.pre_ffn_residual, &t_r0.pre_ffn_residual);
+        let layer_diff_r1_p1 = t_r1_opt
+            .map(|r1| slice_max_abs_diff(&p1_r0.pre_ffn_residual, &r1.pre_ffn_residual))
+            .unwrap_or(0.0);
+        let layer_diff_r0_r1 = t_r1_opt
+            .map(|r1| slice_max_abs_diff(&t_r0.pre_ffn_residual, &r1.pre_ffn_residual))
+            .unwrap_or(0.0);
+        report.max_pre_ffn_diff_r0_p1 = report.max_pre_ffn_diff_r0_p1.max(layer_diff_r0_p1);
+        report.max_pre_ffn_diff_r1_p1 = report.max_pre_ffn_diff_r1_p1.max(layer_diff_r1_p1);
+        report.max_pre_ffn_diff_r0_r1 = report.max_pre_ffn_diff_r0_r1.max(layer_diff_r0_r1);
+
+        let mut layer_r0_ord = 0usize;
+        let mut layer_r0_set = 0usize;
+        let mut layer_r1_ord = 0usize;
+        let mut layer_r1_set = 0usize;
+        let mut layer_r01_ord = 0usize;
+        let mut layer_r01_set = 0usize;
+        let was_first_found_before = report.first_div.is_some();
+
+        for row in 0..rows {
+            let s = row * k;
+            let e = s + k;
+            let p1_ids = &p1_r0.routes[s..e];
+            let p1_w = &p1_r0.weights[s..e];
+            let r0_ids = &t_r0.routes[s..e];
+            let r0_w = &t_r0.weights[s..e];
+            let p1_sorted = sorted_ids(p1_ids);
+            let r0_sorted = sorted_ids(r0_ids);
+
+            let r0_ord_flip = r0_ids != p1_ids;
+            let r0_set_flip = r0_sorted != p1_sorted;
+            if r0_ord_flip {
+                layer_r0_ord += 1;
+            }
+            if r0_set_flip {
+                layer_r0_set += 1;
+            }
+
+            let (r1_ord_flip, r1_set_flip, r01_ord_diff, r01_set_diff) = match t_r1_opt {
+                Some(t_r1) => {
+                    let r1_ids = &t_r1.routes[s..e];
+                    let r1_sorted = sorted_ids(r1_ids);
+                    (
+                        r1_ids != p1_ids,
+                        r1_sorted != p1_sorted,
+                        r0_ids != r1_ids,
+                        r0_sorted != r1_sorted,
+                    )
+                }
+                None => (false, false, false, false),
+            };
+            if r1_ord_flip {
+                layer_r1_ord += 1;
+            }
+            if r1_set_flip {
+                layer_r1_set += 1;
+            }
+            if r01_ord_diff {
+                layer_r01_ord += 1;
+            }
+            if r01_set_diff {
+                layer_r01_set += 1;
+            }
+
+            if report.first_div.is_none() && (r0_ord_flip || r1_ord_flip || r01_ord_diff) {
+                let row_diff_r0_p1 = row_pre_ffn_max_diff(p1_r0, t_r0, row, hidden);
+                let row_diff_r1_p1 = t_r1_opt
+                    .map(|r1| row_pre_ffn_max_diff(p1_r0, r1, row, hidden))
+                    .unwrap_or(0.0);
+                let row_diff_r0_r1 = t_r1_opt
+                    .map(|r1| row_pre_ffn_max_diff(t_r0, r1, row, hidden))
+                    .unwrap_or(0.0);
+                report.first_div = Some(FirstDivergingLoc {
+                    layer_index: layer_idx,
+                    row,
+                    row_diff_r0_p1,
+                    row_diff_r1_p1,
+                    row_diff_r0_r1,
+                });
+                if print_details {
+                    let cause = if row_diff_r0_p1 == 0.0 && row_diff_r1_p1 == 0.0 {
+                        "IDENTICAL_INPUT"
+                    } else {
+                        "UPSTREAM_RESIDUAL_DRIFT"
+                    };
+                    let r1_str = match t_r1_opt {
+                        Some(t_r1) => format_boundary_list(
+                            &t_r1.routes[s..e],
+                            &t_r1.weights[s..e],
+                            Some(p1_ids),
+                        ),
+                        None => "<no rank 1>".to_string(),
+                    };
+                    let r1_eq_p1_ord = t_r1_opt.is_some_and(|r1| &r1.routes[s..e] == p1_ids);
+                    let r1_eq_p1_set =
+                        t_r1_opt.is_some_and(|r1| sorted_ids(&r1.routes[s..e]) == p1_sorted);
+                    let r0_eq_r1_ord = !r01_ord_diff;
+                    let r0_eq_r1_set = !r01_set_diff;
+                    eprintln!(
+                        "  [{arm_label}] {step_label} FIRST DIVERGING (layer={layer_idx}, row={row}/{rows}): cause={cause} | row_pre_ffn_diff(R0-P1={row_diff_r0_p1:.3e}, R1-P1={row_diff_r1_p1:.3e}, R0-R1={row_diff_r0_r1:.3e}) | R0==R1(ord={r0_eq_r1_ord}, set={r0_eq_r1_set}) | R0_set==P1_set({}) R1_set==P1_set({r1_eq_p1_set}) R1_ord==P1_ord({r1_eq_p1_ord})",
+                        !r0_set_flip,
+                    );
+                    eprintln!(
+                        "    P1(Arm0): {}",
+                        format_boundary_list(p1_ids, p1_w, None),
+                    );
+                    eprintln!(
+                        "    P2_Rank0: {}",
+                        format_boundary_list(r0_ids, r0_w, Some(p1_ids)),
+                    );
+                    eprintln!("    P2_Rank1: {r1_str}");
+                }
+            }
+        }
+
+        if print_details && (!was_first_found_before || layer_r0_set > 0 || layer_r1_set > 0) {
+            eprintln!(
+                "    [{step_label} L{layer_idx:02}] pre_ffn_max_diff(R0-P1={layer_diff_r0_p1:.3e}, R1-P1={layer_diff_r1_p1:.3e}, R0-R1={layer_diff_r0_r1:.3e}) | flips_ord(R0={layer_r0_ord}/{rows}, R1={layer_r1_ord}/{rows}) | flips_set(R0={layer_r0_set}/{rows}, R1={layer_r1_set}/{rows}) | R0!=R1(ord={layer_r01_ord}/{rows}, set={layer_r01_set}/{rows})"
+            );
+        }
+
+        report.r0_ordered_flips += layer_r0_ord;
+        report.r0_set_flips += layer_r0_set;
+        report.r1_ordered_flips += layer_r1_ord;
+        report.r1_set_flips += layer_r1_set;
+        report.r0_vs_r1_ordered_diffs += layer_r01_ord;
+        report.r0_vs_r1_set_diffs += layer_r01_set;
+    }
+
+    report
+}
+
+fn inspect_frozen_input_layer(
+    step_label: &str,
+    arm_label: &str,
+    canon_layer: &LayerRouterCapture,
+    test_captures: &[LayerRouterCapture],
+    target_row: usize,
+) {
+    let layer_idx = canon_layer.layer_index;
+    let Some(test_layer) = test_captures.iter().find(|c| c.layer_index == layer_idx) else {
+        eprintln!("  [{arm_label}] FROZEN INPUT {step_label} L{layer_idx}: missing capture");
+        return;
+    };
+    let rows = canon_layer.rows;
+    let k = canon_layer.selected;
+    let p1_r0 = &canon_layer.ranks[0];
+    let t_r0 = &test_layer.ranks[0];
+    let t_r1_opt = test_layer.ranks.get(1);
+
+    let diff_r0 = slice_max_abs_diff(&p1_r0.pre_ffn_residual, &t_r0.pre_ffn_residual);
+    let diff_r1 = t_r1_opt
+        .map(|r1| slice_max_abs_diff(&p1_r0.pre_ffn_residual, &r1.pre_ffn_residual))
+        .unwrap_or(0.0);
+
+    let mut r0_ord_flips = 0usize;
+    let mut r0_set_flips = 0usize;
+    let mut r1_ord_flips = 0usize;
+    let mut r1_set_flips = 0usize;
+    let mut r01_ord_diffs = 0usize;
+    let mut r01_set_diffs = 0usize;
+    for row in 0..rows {
+        let s = row * k;
+        let e = s + k;
+        let p1_ids = &p1_r0.routes[s..e];
+        let p1_sorted = sorted_ids(p1_ids);
+        let r0_ids = &t_r0.routes[s..e];
+        let r0_sorted = sorted_ids(r0_ids);
+        if r0_ids != p1_ids {
+            r0_ord_flips += 1;
+        }
+        if r0_sorted != p1_sorted {
+            r0_set_flips += 1;
+        }
+        if let Some(r1) = t_r1_opt {
+            let r1_ids = &r1.routes[s..e];
+            let r1_sorted = sorted_ids(r1_ids);
+            if r1_ids != p1_ids {
+                r1_ord_flips += 1;
+            }
+            if r1_sorted != p1_sorted {
+                r1_set_flips += 1;
+            }
+            if r0_ids != r1_ids {
+                r01_ord_diffs += 1;
+            }
+            if r0_sorted != r1_sorted {
+                r01_set_diffs += 1;
+            }
+        }
+    }
+
+    let s = target_row * k;
+    let e = s + k;
+    let p1_ids = &p1_r0.routes[s..e];
+    let p1_w = &p1_r0.weights[s..e];
+    let r0_ids = &t_r0.routes[s..e];
+    let r0_w = &t_r0.weights[s..e];
+    let r1_str = match t_r1_opt {
+        Some(r1) => format_boundary_list(&r1.routes[s..e], &r1.weights[s..e], Some(p1_ids)),
+        None => "<no rank 1>".to_string(),
+    };
+    eprintln!(
+        "  [{arm_label}] FROZEN INPUT {step_label} L{layer_idx} (override pre_ffn_max_diff: R0={diff_r0:.3e}, R1={diff_r1:.3e}) | all_rows_flips ord(R0={r0_ord_flips}/{rows}, R1={r1_ord_flips}/{rows}) set(R0={r0_set_flips}/{rows}, R1={r1_set_flips}/{rows}) | R0!=R1 ord={r01_ord_diffs} set={r01_set_diffs}"
+    );
+    eprintln!("    target row={target_row} P1(Arm0): {}", format_boundary_list(p1_ids, p1_w, None));
+    eprintln!("    target row={target_row} P2_Rank0: {}", format_boundary_list(r0_ids, r0_w, Some(p1_ids)));
+    eprintln!("    target row={target_row} P2_Rank1: {r1_str}");
+}
+
+/// Fast opt-in diagnostic E2E test isolating `P = 2` MoE ExactF32 KL on
+/// `PF64` + `decode_0..15` across four controlled placement arms against `NativeP1`:
+///
+/// - **Arm 0 (`ReplicatedExperts + ReplicatedAttention + ReplicatedRecurrent`)**:
+///   Canonical P=1 math on both ranks of `ShardedMeshExecutor`, used both to verify
+///   zero replicated drift vs `NativeP1` and as the canonical router capture oracle.
+/// - **Arm 1 (`ReplicatedExperts + ShardedAttention`)**:
+///   `full_model_overlap_funded = false`, `ExpertPlacement::Replicated`,
+///   50/50 sharded `q_heads`/`kv_heads`, 50/50 `vocab`.
+/// - **Arm 2 (`ExpertOwned + ReplicatedAttention`)**:
+///   `full_model_overlap_funded = false`, `ExpertPlacement::ExpertOwned`,
+///   replicated `q_heads = [0..H_q, 0..H_q]`, `kv_heads = [0..H_kv, 0..H_kv]`,
+///   `kv_replicated = true` (`attention_sharded == false` on both ranks),
+///   50/50 `vocab`.
+/// - **Arm 3 (`ExpertOwned + ShardedAttention`)**:
+///   `full_model_overlap_funded = false`, `ExpertPlacement::ExpertOwned`,
+///   50/50 sharded Attention, 50/50 `vocab`.
+///
+/// Captures per-layer pre-FFN `F32` residuals, top-K `routes`, and `weights`,
+/// inspects the first diverging `(layer, row)` under both natural and frozen
+/// bit-identical inputs, and measures before-vs-after KL when forcing `P = 1`
+/// canonical routes (and scores) across `PF64` and `decode_0..15`.
+#[test]
+fn real_moe_2gpu_kl_isolation_e2e() {
+    let require_multi_gpu = std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
+    let Some(gguf_path) = resolve_gguf_path() else {
+        if require_multi_gpu {
+            panic!(
+                "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but neither MAGNITUDE_GGUF_PATH nor MAGNITUDE_ARTIFACTS is set"
+            );
+        }
+        eprintln!("SKIP real_moe_2gpu_kl_isolation_e2e: MAGNITUDE_GGUF_PATH/MAGNITUDE_ARTIFACTS unset");
+        return;
+    };
+    let Some(sym_devices) = open_cuda_devices(false) else {
+        if require_multi_gpu {
+            panic!("MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but < 2 CUDA GPUs are available");
+        }
+        eprintln!("SKIP real_moe_2gpu_kl_isolation_e2e: < 2 CUDA GPUs available");
+        return;
+    };
+
+    let limits = ServiceLimits {
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(128),
+        decode_tokens: 16,
+        decode_share: 0.5,
+        locality_seconds: 1.0,
+        conversations: std::num::NonZeroUsize::MIN,
+    };
+    let weight_bound = std::env::var("MAGNITUDE_WEIGHT_BOUND_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mib| magnitude_executor::WeightBound::Room(mib << 20));
+    let resolved = EngineConfiguration {
+        package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
+        model: ModelPolicy {
+            draft_policy: None,
+            method: ModelMethod::Plain,
+            mtp_proposals: None,
+            kv_codec: Some(KvCodec::Dense),
+            lookahead: false,
+            exported_logits_rows: 1,
+            numerical_profile: None,
+            weight_bound,
+            record_routes: false,
+        },
+        context_tokens: Some(512),
+        service: limits,
+        path: ExecutionPath::Native,
+        device: DeviceRequest::Automatic,
+        kernel_cache: resolve_test_kernel_cache(weight_bound),
+        release: ReleaseRate::of_machine(None),
+    }
+    .resolve()
+    .expect("resolve MoE GGUF manifest");
+
+    settle_mesh_load_measurements(&resolved.manifest, &sym_devices, "MoE KL isolation");
+
+    let decoder = &resolved.manifest.definition.decoder;
+    let hidden = decoder.hidden;
+    let vocab = decoder.vocabulary;
+    let layers = decoder.blocks.len() as u64;
+    let (q_heads, kv_heads, head_dim) = decoder
+        .blocks
+        .iter()
+        .flat_map(|b| b.sublayers.iter())
+        .find_map(|s| match &s.op {
+            Operator::Attention(a) => Some((a.heads, a.kv_heads, a.width)),
+            _ => None,
+        })
+        .expect("MoE model has Attention sublayer");
+    let (expert_count, expert_selected, expert_inter, shared_inter) = decoder
+        .blocks
+        .iter()
+        .flat_map(|b| b.sublayers.iter())
+        .find_map(|s| match &s.op {
+            Operator::RoutedFfn(r) => Some((
+                r.experts,
+                r.selected,
+                r.intermediate,
+                r.shared.as_ref().map(|sh| sh.intermediate),
+            )),
+            _ => None,
+        })
+        .expect("MoE model has RoutedFfn sublayer");
+    let ffn_intermediate = decoder
+        .blocks
+        .iter()
+        .flat_map(|b| b.sublayers.iter())
+        .find_map(|s| match &s.op {
+            Operator::DenseFfn(d) => Some(d.intermediate),
+            _ => None,
+        })
+        .unwrap_or(hidden.saturating_mul(4));
+
+    eprintln!(
+        "\n=== MoE 2-GPU KL + ROUTER DIVERGENCE ISOLATION (family={:?}, L={layers}, D={hidden}, H_q={q_heads}, H_kv={kv_heads}, head_dim={head_dim}, E={expert_count}, K={expert_selected}, F={expert_inter}, S={shared_inter:?}, V={vocab}) ===",
+        resolved.manifest.definition.family
+    );
+
+    let package = Arc::new(
+        magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
+            .expect("open MoE GGUF package"),
+    );
+
+    let prompt_tokens: Vec<i32> = (0..64)
+        .map(|i| ((i * 17 + 100) % (vocab as i32 - 10)) + 1)
+        .collect();
+    let kl_decode_steps = 16usize;
+
+    // 1. NativeP1 reference: PF64 + decode_0..15 logits + p1_tokens[0..=16]
+    let (p1_weight_bytes, p1_pf64_logits, p1_decode_logits, p1_tokens) = {
+        let t_p1 = Instant::now();
+        let (mut domain, mut bindings, plan) =
+            build_native_domain(&resolved.manifest, Arc::clone(&package))
+                .expect("build P=1 MoE native domain");
+        let weight_bytes: u64 = plan.bytes().target_weights;
+        let token_ids: Vec<TokenId> = prompt_tokens.iter().map(|&t| TokenId(t as u32)).collect();
+
+        let extract_logits = |outcome: &Outcome| -> Vec<f32> {
+            match outcome {
+                Outcome::Forward { rows, .. } => rows
+                    .last()
+                    .and_then(|r| r.logits.as_ref())
+                    .expect("P=1 logits")
+                    .read_to_host()
+                    .expect("read P=1 logits"),
+                other => panic!("unexpected P=1 outcome: {other:?}"),
+            }
+        };
+
+        let req = RequestId(200);
+        let prep = PreparedModelInput::from_text_coordinates(
+            TokenPlan::new(
+                token_ids.clone(),
+                InputLayout::new(token_ids.len(), vec![]).unwrap(),
+            )
+            .unwrap(),
+            (0..token_ids.len()).map(|r| [r as i32; 3]).collect(),
+        )
+        .unwrap();
+        domain.install_input(req, prep).unwrap();
+        domain.open_served(&mut bindings, req, None).unwrap();
+
+        let pf64_op = Operation::Forward {
+            request: req,
+            position: 0,
+            tokens: token_ids.clone(),
+            kind: WorkKind::Prefill,
+            conditioning: None,
+            demand: Demand::SELECT | Demand::LOGITS,
+            select: vec![SelectSpec {
+                sampling: Sampling::Greedy,
+                seed: 0,
+                position: token_ids.len() - 1,
+                domain: 0,
+                mask: None,
+                shaping: Shaping::default(),
+                history: None,
+            }],
+            committed: token_ids.len(),
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let ReservedResources::Target(res) = domain
+            .reserve(&mut bindings, std::slice::from_ref(&pf64_op))
+            .unwrap()
+            .into_resources()
+        else {
+            panic!("expected target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, std::slice::from_ref(&pf64_op), res)
+            .unwrap_or_else(|e| panic!("submit NativeP1 PF64 failed: {:?}", e.error()));
+        let (mut done, b_back) = domain.finish_target(flight).unwrap();
+        bindings = b_back;
+        let pending = done.pop().unwrap();
+        let pf64_logits = extract_logits(pending.outcome());
+        let mut cur_tok = argmax_token(&pf64_logits);
+        let mut p1_tokens = Vec::with_capacity(1 + kl_decode_steps);
+        p1_tokens.push(cur_tok);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(prompt_tokens.len()))
+            .unwrap();
+
+        let mut decode_logits_all = Vec::with_capacity(kl_decode_steps);
+        for step in 0..kl_decode_steps {
+            let dec_op = Operation::Forward {
+                request: req,
+                position: prompt_tokens.len() + step,
+                tokens: vec![TokenId(cur_tok)],
+                kind: WorkKind::Decode,
+                conditioning: None,
+                demand: Demand::SELECT | Demand::LOGITS,
+                select: vec![SelectSpec {
+                    sampling: Sampling::Greedy,
+                    seed: 0,
+                    position: 0,
+                    domain: 0,
+                    mask: None,
+                    shaping: Shaping::default(),
+                    history: None,
+                }],
+                committed: 1,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let ReservedResources::Target(res) = domain
+                .reserve(&mut bindings, std::slice::from_ref(&dec_op))
+                .unwrap()
+                .into_resources()
+            else {
+                panic!("expected target reservation");
+            };
+            let flight = domain
+                .submit_target(bindings, std::slice::from_ref(&dec_op), res)
+                .unwrap_or_else(|e| panic!("submit NativeP1 decode step {step} failed: {:?}", e.error()));
+            let (mut done, b_back) = domain.finish_target(flight).unwrap();
+            bindings = b_back;
+            let pending = done.pop().unwrap();
+            let dec_logits = extract_logits(pending.outcome());
+            cur_tok = argmax_token(&dec_logits);
+            p1_tokens.push(cur_tok);
+            decode_logits_all.push(dec_logits);
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        domain.close(req).unwrap();
+
+        eprintln!(
+            "[NativeP1] weight_VRAM={:.2} GiB | p1_tok0={} | first_5={:?} | elapsed={:.2}s",
+            weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            p1_tokens[0],
+            &p1_tokens[..p1_tokens.len().min(5)],
+            t_p1.elapsed().as_secs_f64(),
+        );
+        (weight_bytes, pf64_logits, decode_logits_all, p1_tokens)
+    };
+
+    // Base placement template for P = 2 ExactF32 control arms.
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 14.56e9, 15e-6);
+    let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
+    let geom = magnitude_engine::planning::model_geometry_from_manifest(
+        &resolved.manifest.definition,
+        &resolved.manifest.package,
+    );
+    let solved = solve_placement(&PlacementInput::two_device(
+        [rtx5090.clone(), rtx5090],
+        link,
+        geom,
+        2 << 30,
+        WorkloadPrior::default(),
+    ))
+    .expect("solve MoE 2-GPU base placement");
+
+    let expert_ranges = magnitude_cost_model::partition_experts(expert_count, &[1, 1])
+        .expect("partition_experts for P=2 ExpertOwned");
+    let shared_owner = shared_inter.is_some().then_some(0);
+
+    // Arm 0: canonical replicated baseline (ReplicatedExperts + ReplicatedAttention + ReplicatedRecurrent)
+    let mut arm0_placement =
+        build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+    arm0_placement.full_model_overlap_funded = false;
+    arm0_placement.expert_placement = magnitude_cost_model::ExpertPlacement::Replicated;
+    arm0_placement.sublayers.attention.q_head_ranges =
+        vec![IndexRange::new(0, q_heads), IndexRange::new(0, q_heads)];
+    arm0_placement.sublayers.attention.kv_head_ranges =
+        vec![IndexRange::new(0, kv_heads), IndexRange::new(0, kv_heads)];
+    arm0_placement.sublayers.attention.kv_replicated = true;
+    arm0_placement.recurrent_mixers = magnitude_cost_model::RecurrentPlacement::Replicated;
+
+    // 2. Capture canonical P=1 routing oracle from Arm 0 (then drop before Arms 1..=3).
+    let (arm0_pf64_captures, arm0_decode_captures, arm0_summary) = {
+        let label = "Arm0(CanonicalReplicatedAll)";
+        let t_arm = Instant::now();
+        let mut exec = load_sharded_mesh_executor(
+            &resolved.manifest,
+            Arc::clone(&package),
+            &arm0_placement,
+            sym_devices.clone(),
+            UnpreparedUnits::ServeDefaults,
+            512,
+        )
+        .unwrap_or_else(|e| panic!("[{label}] load_sharded_mesh_executor failed: {e}"));
+        exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+        let capture_probe = RouterProbeConfig {
+            capture: true,
+            ..Default::default()
+        };
+        let trace = try_run_p2_pf64_and_decode(
+            &mut exec,
+            &prompt_tokens,
+            &p1_tokens,
+            Some(capture_probe.clone()),
+            |_| Some(capture_probe.clone()),
+        )
+        .unwrap_or_else(|e| panic!("[{label}] capture run failed: {e}"));
+        exec.set_router_probe(None);
+
+        let pf_kl = strict_kl_divergence(&p1_pf64_logits, &trace.pf64_logits);
+        let dec_kls: Vec<f64> = trace
+            .decode_logits
+            .iter()
+            .zip(&p1_decode_logits)
+            .map(|(tl, p1)| strict_kl_divergence(p1, tl))
+            .collect();
+        let dec_max_kl = dec_kls.iter().copied().fold(0.0f64, f64::max);
+        let tf_match = trace
+            .tokens
+            .iter()
+            .zip(&p1_tokens)
+            .filter(|(a, b)| a == b)
+            .count();
+
+        let r01_pf64 = inspect_step_captures(
+            "PF64(Arm0 R0 vs R1)",
+            label,
+            &trace.pf64_captures,
+            &trace.pf64_captures,
+            false,
+        );
+        let (arm0_dec_r01_diffs, arm0_dec_r01_res_diff) = trace.decode_captures.iter().enumerate().fold(
+            (0usize, 0.0f32),
+            |(diffs, max_d), (s, caps)| {
+                let r = inspect_step_captures(&format!("DEC{s}(Arm0 R0 vs R1)"), label, caps, caps, false);
+                (diffs + r.r0_vs_r1_ordered_diffs, max_d.max(r.max_pre_ffn_diff_r0_r1))
+            },
+        );
+        eprintln!(
+            "\n--- [{label}] vs NativeP1: PF64_KL={pf_kl:.3e} | decode_0..15 max_KL={dec_max_kl:.3e} | tf_top1={tf_match}/{} | Arm0 R0!=R1 pf64(ord={}, diff={:.3e}) dec(ord={arm0_dec_r01_diffs}, diff={arm0_dec_r01_res_diff:.3e}) | layers_captured={} | elapsed={:.2}s ---",
+            p1_tokens.len(),
+            r01_pf64.r0_vs_r1_ordered_diffs,
+            r01_pf64.max_pre_ffn_diff_r0_r1,
+            trace.pf64_captures.len(),
+            t_arm.elapsed().as_secs_f64(),
+        );
+        let summary = (label, pf_kl, dec_max_kl, tf_match);
+        (trace.pf64_captures, trace.decode_captures, summary)
+    };
+
+    // Arm 1: ReplicatedExperts + ShardedAttention
+    let mut arm1_placement =
+        build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+    arm1_placement.full_model_overlap_funded = false;
+    arm1_placement.expert_placement = magnitude_cost_model::ExpertPlacement::Replicated;
+
+    // Arm 2: ExpertOwned + ReplicatedAttention
+    let mut arm2_placement =
+        build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+    arm2_placement.full_model_overlap_funded = false;
+    arm2_placement.expert_placement = magnitude_cost_model::ExpertPlacement::ExpertOwned {
+        expert_ranges: expert_ranges.clone(),
+        shared_owner,
+    };
+    arm2_placement.sublayers.attention.q_head_ranges =
+        vec![IndexRange::new(0, q_heads), IndexRange::new(0, q_heads)];
+    arm2_placement.sublayers.attention.kv_head_ranges =
+        vec![IndexRange::new(0, kv_heads), IndexRange::new(0, kv_heads)];
+    arm2_placement.sublayers.attention.kv_replicated = true;
+
+    // Arm 3: ExpertOwned + ShardedAttention
+    let mut arm3_placement =
+        build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+    arm3_placement.full_model_overlap_funded = false;
+    arm3_placement.expert_placement = magnitude_cost_model::ExpertPlacement::ExpertOwned {
+        expert_ranges,
+        shared_owner,
+    };
+
+    let arms: [(&str, PlacementPlan); 3] = [
+        ("Arm1(ReplicatedExperts+ShardedAttention)", arm1_placement),
+        ("Arm2(ExpertOwned+ReplicatedAttention)", arm2_placement),
+        ("Arm3(ExpertOwned+ShardedAttention)", arm3_placement),
+    ];
+
+    let arm0_pf64_routes = captures_to_routes_map(&arm0_pf64_captures);
+    let arm0_pf64_weights = captures_to_weights_map(&arm0_pf64_captures);
+    let arm0_dec_routes: Vec<std::collections::BTreeMap<usize, Vec<i32>>> = arm0_decode_captures
+        .iter()
+        .map(|caps| captures_to_routes_map(caps))
+        .collect();
+    let arm0_dec_weights: Vec<std::collections::BTreeMap<usize, Vec<f32>>> = arm0_decode_captures
+        .iter()
+        .map(|caps| captures_to_weights_map(caps))
+        .collect();
+
+    struct ArmDiagRow {
+        label: &'static str,
+        pf_base_kl: f64,
+        pf_single_row_kl: Option<f64>,
+        pf_first_layer_kl: Option<f64>,
+        pf_all_routes_kl: Option<f64>,
+        pf_all_rs_kl: Option<f64>,
+        dec_base_max_kl: f64,
+        dec_all_routes_max_kl: Option<f64>,
+        dec_all_rs_max_kl: Option<f64>,
+        tf_base_match: usize,
+        tf_all_routes_match: Option<usize>,
+        pf_first_div: Option<(usize, usize)>,
+        pf_first_div_diffs: Option<(f32, f32, f32)>,
+        pf_flips_set: usize,
+        dec_first_div: Option<(usize, usize)>,
+    }
+    let mut diag_rows: Vec<ArmDiagRow> = Vec::with_capacity(arms.len());
+
+    for &(label, ref placement) in &arms {
+        let t_arm = Instant::now();
+        eprintln!(
+            "\n=== [{label}] full_model_overlap_funded={} | expert_placement={:?} | Q={:?} | KV={:?} | kv_repl={} | vocab={:?} ===",
+            placement.full_model_overlap_funded,
+            placement.expert_placement,
+            placement.sublayers.attention.q_head_ranges,
+            placement.sublayers.attention.kv_head_ranges,
+            placement.sublayers.attention.kv_replicated,
+            placement.sublayers.vocab.ranges,
+        );
+
+        let mut exec = load_sharded_mesh_executor(
+            &resolved.manifest,
+            Arc::clone(&package),
+            placement,
+            sym_devices.clone(),
+            UnpreparedUnits::ServeDefaults,
+            512,
+        )
+        .unwrap_or_else(|e| panic!("[{label}] load_sharded_mesh_executor failed: {e}"));
+
+        for &(rank, ord, bytes, v_start, v_len) in &exec.rank_summaries() {
+            let rp = &exec.shard_plan().ranks[rank];
+            eprintln!(
+                "  [{label}] rank={rank} cuda_ordinal={ord:?} weight_VRAM={:.2} GiB ({:.1}% of P=1) | Q={:?} KV={:?} kv_repl={} expert={:?} Vocab=[{}..{})",
+                bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                100.0 * bytes as f64 / p1_weight_bytes as f64,
+                rp.attention.q_heads,
+                rp.attention.kv_heads,
+                rp.attention.kv_replicated,
+                rp.expert.as_ref().map(|e| (e.owned_experts, e.owns_shared)),
+                v_start,
+                v_start + v_len,
+            );
+        }
+
+        exec.set_collective_wire_precision(seismic_collectives::CollectiveWirePrecision::ExactF32);
+
+        // (a) Natural baseline (probe = None)
+        let base_trace = try_run_p2_pf64_and_decode(&mut exec, &prompt_tokens, &p1_tokens, None, |_| None)
+            .unwrap_or_else(|e| panic!("[{label}] baseline run failed: {e}"));
+        let base_pf_kl = strict_kl_divergence(&p1_pf64_logits, &base_trace.pf64_logits);
+        let base_pf_diff = slice_max_abs_diff(&p1_pf64_logits, &base_trace.pf64_logits);
+        let base_dec_kls: Vec<f64> = base_trace
+            .decode_logits
+            .iter()
+            .zip(&p1_decode_logits)
+            .map(|(tl, p1)| strict_kl_divergence(p1, tl))
+            .collect();
+        let base_dec_max_kl = base_dec_kls.iter().copied().fold(0.0f64, f64::max);
+        let base_tf_match = base_trace
+            .tokens
+            .iter()
+            .zip(&p1_tokens)
+            .filter(|(a, b)| a == b)
+            .count();
+        eprintln!(
+            "  [{label}] BASELINE(probe=None): PF64_KL={base_pf_kl:.3e} diff={base_pf_diff:.3e} tok={} (P1={}) | dec0_KL={:.3e} | decode_0..15 max_KL={base_dec_max_kl:.3e} | tf_top1={base_tf_match}/{} | dec_kls={:?}",
+            base_trace.tokens[0],
+            p1_tokens[0],
+            base_dec_kls.first().copied().unwrap_or(0.0),
+            p1_tokens.len(),
+            base_dec_kls.iter().map(|v| format!("{v:.2e}")).collect::<Vec<_>>(),
+        );
+
+        // (b) Natural router capture (capture = true)
+        let cap_cfg = RouterProbeConfig {
+            capture: true,
+            ..Default::default()
+        };
+        let cap_trace = try_run_p2_pf64_and_decode(
+            &mut exec,
+            &prompt_tokens,
+            &p1_tokens,
+            Some(cap_cfg.clone()),
+            |_| Some(cap_cfg.clone()),
+        )
+        .unwrap_or_else(|e| panic!("[{label}] capture run failed: {e}"));
+        let cap_pf_kl = strict_kl_divergence(&p1_pf64_logits, &cap_trace.pf64_logits);
+        let cap_dec_max_kl = cap_trace
+            .decode_logits
+            .iter()
+            .zip(&p1_decode_logits)
+            .map(|(tl, p1)| strict_kl_divergence(p1, tl))
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "  [{label}] PROBE SANITY(capture=true): PF64_KL={cap_pf_kl:.3e} (base={base_pf_kl:.3e}) | decode max_KL={cap_dec_max_kl:.3e} (base={base_dec_max_kl:.3e})"
+        );
+
+        let pf64_rep = inspect_step_captures(
+            "PF64",
+            label,
+            &arm0_pf64_captures,
+            &cap_trace.pf64_captures,
+            true,
+        );
+        if pf64_rep.first_div.is_none() {
+            eprintln!(
+                "  [{label}] PF64: ZERO router differences across all {} layers (max pre_ffn_diff R0-P1={:.3e}, R1-P1={:.3e}, R0-R1={:.3e})",
+                arm0_pf64_captures.len(),
+                pf64_rep.max_pre_ffn_diff_r0_p1,
+                pf64_rep.max_pre_ffn_diff_r1_p1,
+                pf64_rep.max_pre_ffn_diff_r0_r1,
+            );
+        } else {
+            eprintln!(
+                "  [{label}] PF64 TOTALS: flips_ord(R0={}, R1={}) flips_set(R0={}, R1={}) R0!=R1(ord={}, set={}) max_pre_ffn_diff(R0-P1={:.3e}, R1-P1={:.3e}, R0-R1={:.3e})",
+                pf64_rep.r0_ordered_flips,
+                pf64_rep.r1_ordered_flips,
+                pf64_rep.r0_set_flips,
+                pf64_rep.r1_set_flips,
+                pf64_rep.r0_vs_r1_ordered_diffs,
+                pf64_rep.r0_vs_r1_set_diffs,
+                pf64_rep.max_pre_ffn_diff_r0_p1,
+                pf64_rep.max_pre_ffn_diff_r1_p1,
+                pf64_rep.max_pre_ffn_diff_r0_r1,
+            );
+        }
+
+        let mut first_dec_div: Option<(usize, FirstDivergingLoc)> = None;
+        for step in 0..kl_decode_steps {
+            let print_this = first_dec_div.is_none();
+            let step_tag = format!("DEC{step}");
+            let dec_rep = inspect_step_captures(
+                &step_tag,
+                label,
+                &arm0_decode_captures[step],
+                &cap_trace.decode_captures[step],
+                false,
+            );
+            if first_dec_div.is_none() {
+                if let Some(div) = &dec_rep.first_div {
+                    let _ = inspect_step_captures(
+                        &step_tag,
+                        label,
+                        &arm0_decode_captures[step],
+                        &cap_trace.decode_captures[step],
+                        print_this,
+                    );
+                    first_dec_div = Some((step, div.clone()));
+                }
+            }
+            if dec_rep.r0_ordered_flips > 0 || dec_rep.r1_ordered_flips > 0 || dec_rep.r0_vs_r1_ordered_diffs > 0 {
+                eprintln!(
+                    "    [{label} DEC{step:02}] KL={:.3e} flips_ord(R0={}, R1={}) flips_set(R0={}, R1={}) R0!=R1(ord={}) pre_ffn_diff(R0-P1={:.3e}, R0-R1={:.3e})",
+                    base_dec_kls[step],
+                    dec_rep.r0_ordered_flips,
+                    dec_rep.r1_ordered_flips,
+                    dec_rep.r0_set_flips,
+                    dec_rep.r1_set_flips,
+                    dec_rep.r0_vs_r1_ordered_diffs,
+                    dec_rep.max_pre_ffn_diff_r0_p1,
+                    dec_rep.max_pre_ffn_diff_r0_r1,
+                );
+            }
+        }
+        if first_dec_div.is_none() {
+            eprintln!("  [{label}] decode_0..15: ZERO router differences across all steps");
+        }
+
+        // (c) Frozen-input check at first diverging PF64 (layer, row) and decode (step, layer)
+        if let Some(ref div) = pf64_rep.first_div {
+            let canon_l = arm0_pf64_captures
+                .iter()
+                .find(|c| c.layer_index == div.layer_index)
+                .expect("Arm0 PF64 layer present");
+            let frozen_cfg = RouterProbeConfig {
+                capture: true,
+                override_ffn_input: Some((div.layer_index, canon_l.ranks[0].pre_ffn_residual.clone())),
+                ..Default::default()
+            };
+            let (_, _, frozen_caps) =
+                try_run_p2_pf64_only(&mut exec, &prompt_tokens, Some(frozen_cfg))
+                    .unwrap_or_else(|e| panic!("[{label}] FROZEN INPUT PF64 failed: {e}"));
+            inspect_frozen_input_layer("PF64", label, canon_l, &frozen_caps, div.row);
+        }
+        if let Some((step_div, ref div)) = first_dec_div {
+            let canon_l = arm0_decode_captures[step_div]
+                .iter()
+                .find(|c| c.layer_index == div.layer_index)
+                .expect("Arm0 decode layer present");
+            let prompt_with_steps: Vec<u32> = p1_tokens[..=(step_div + 1)].to_vec();
+            let override_buf = canon_l.ranks[0].pre_ffn_residual.clone();
+            let frozen_dec_trace = try_run_p2_pf64_and_decode(
+                &mut exec,
+                &prompt_tokens,
+                &prompt_with_steps,
+                Some(RouterProbeConfig {
+                    capture: true,
+                    ..Default::default()
+                }),
+                |step| {
+                    Some(RouterProbeConfig {
+                        capture: true,
+                        override_ffn_input: (step == step_div)
+                            .then(|| (div.layer_index, override_buf.clone())),
+                        ..Default::default()
+                    })
+                },
+            )
+            .unwrap_or_else(|e| panic!("[{label}] FROZEN INPUT DEC{step_div} failed: {e}"));
+            inspect_frozen_input_layer(
+                &format!("DEC{step_div}"),
+                label,
+                canon_l,
+                &frozen_dec_trace.decode_captures[step_div],
+                div.row,
+            );
+        }
+
+        // (d) Canonical Route Freeze KL attribution: before -> after
+        let mut pf_single_row_kl = None;
+        let mut pf_first_layer_kl = None;
+        if let Some(ref div) = pf64_rep.first_div {
+            let l_idx = div.layer_index;
+            let canon_l = arm0_pf64_captures
+                .iter()
+                .find(|c| c.layer_index == l_idx)
+                .expect("Arm0 layer");
+            let nat_l = cap_trace
+                .pf64_captures
+                .iter()
+                .find(|c| c.layer_index == l_idx)
+                .expect("Arm natural layer");
+            let k = canon_l.selected;
+            let mut spliced_routes = nat_l.ranks[0].routes.clone();
+            let s = div.row * k;
+            let e = s + k;
+            spliced_routes[s..e].copy_from_slice(&canon_l.ranks[0].routes[s..e]);
+            let single_row_cfg = RouterProbeConfig {
+                force_routes_mask: RouterForceMask::Layers(vec![l_idx]),
+                forced_routes: std::collections::BTreeMap::from([(l_idx, spliced_routes)]),
+                ..Default::default()
+            };
+            let (logits, tok, _) =
+                try_run_p2_pf64_only(&mut exec, &prompt_tokens, Some(single_row_cfg))
+                    .unwrap_or_else(|e| panic!("[{label}] FREEZE single row failed: {e}"));
+            let kl = strict_kl_divergence(&p1_pf64_logits, &logits);
+            pf_single_row_kl = Some(kl);
+            eprintln!(
+                "  [{label}] FREEZE single (L={l_idx}, row={}) routes: PF64 KL {base_pf_kl:.3e} -> {kl:.3e} (ratio={:.3}) | tok={tok} (P1={})",
+                div.row,
+                if base_pf_kl > 0.0 { kl / base_pf_kl } else { 0.0 },
+                p1_tokens[0],
+            );
+
+            let layer_cfg = RouterProbeConfig {
+                force_routes_mask: RouterForceMask::Layers(vec![l_idx]),
+                forced_routes: std::collections::BTreeMap::from([(
+                    l_idx,
+                    canon_l.ranks[0].routes.clone(),
+                )]),
+                ..Default::default()
+            };
+            let (logits, tok, _) =
+                try_run_p2_pf64_only(&mut exec, &prompt_tokens, Some(layer_cfg))
+                    .unwrap_or_else(|e| panic!("[{label}] FREEZE single layer failed: {e}"));
+            let kl = strict_kl_divergence(&p1_pf64_logits, &logits);
+            pf_first_layer_kl = Some(kl);
+            eprintln!(
+                "  [{label}] FREEZE layer L={l_idx} all-rows routes: PF64 KL {base_pf_kl:.3e} -> {kl:.3e} (ratio={:.3}) | tok={tok} (P1={})",
+                if base_pf_kl > 0.0 { kl / base_pf_kl } else { 0.0 },
+                p1_tokens[0],
+            );
+        }
+
+        // All-layers canonical routes freeze (PF64 + decode_0..15)
+        let pf64_routes_cfg = RouterProbeConfig {
+            force_routes_mask: RouterForceMask::All,
+            forced_routes: arm0_pf64_routes.clone(),
+            ..Default::default()
+        };
+        let t_all_routes = try_run_p2_pf64_and_decode(
+            &mut exec,
+            &prompt_tokens,
+            &p1_tokens,
+            Some(pf64_routes_cfg),
+            |step| {
+                Some(RouterProbeConfig {
+                    force_routes_mask: RouterForceMask::All,
+                    forced_routes: arm0_dec_routes[step].clone(),
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap_or_else(|e| panic!("[{label}] FREEZE ALL routes failed: {e}"));
+        let (pf_all_routes_kl, dec_all_routes_max_kl, tf_all_routes_match) = {
+            let pf_kl = strict_kl_divergence(&p1_pf64_logits, &t_all_routes.pf64_logits);
+            let d_kls: Vec<f64> = t_all_routes
+                .decode_logits
+                .iter()
+                .zip(&p1_decode_logits)
+                .map(|(tl, p1)| strict_kl_divergence(p1, tl))
+                .collect();
+            let d_max = d_kls.iter().copied().fold(0.0f64, f64::max);
+            let tf_m = t_all_routes
+                .tokens
+                .iter()
+                .zip(&p1_tokens)
+                .filter(|(a, b)| a == b)
+                .count();
+            eprintln!(
+                "  [{label}] FREEZE ALL canonical routes: PF64 KL {base_pf_kl:.3e} -> {pf_kl:.3e} | decode max_KL {base_dec_max_kl:.3e} -> {d_max:.3e} | tf_top1 {base_tf_match}/{} -> {tf_m}/{} | dec_kls={:?}",
+                p1_tokens.len(),
+                p1_tokens.len(),
+                d_kls.iter().map(|v| format!("{v:.2e}")).collect::<Vec<_>>(),
+            );
+            (Some(pf_kl), Some(d_max), Some(tf_m))
+        };
+
+        // All-layers canonical routes + scores freeze (PF64 + decode_0..15)
+        let pf64_rs_cfg = RouterProbeConfig {
+            force_routes_mask: RouterForceMask::All,
+            forced_routes: arm0_pf64_routes.clone(),
+            force_scores_mask: RouterForceMask::All,
+            forced_scores: arm0_pf64_weights.clone(),
+            ..Default::default()
+        };
+        let t_all_rs = try_run_p2_pf64_and_decode(
+            &mut exec,
+            &prompt_tokens,
+            &p1_tokens,
+            Some(pf64_rs_cfg),
+            |step| {
+                Some(RouterProbeConfig {
+                    force_routes_mask: RouterForceMask::All,
+                    forced_routes: arm0_dec_routes[step].clone(),
+                    force_scores_mask: RouterForceMask::All,
+                    forced_scores: arm0_dec_weights[step].clone(),
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap_or_else(|e| panic!("[{label}] FREEZE ALL routes+scores failed: {e}"));
+        let (pf_all_rs_kl, dec_all_rs_max_kl) = {
+            let pf_kl = strict_kl_divergence(&p1_pf64_logits, &t_all_rs.pf64_logits);
+            let d_max = t_all_rs
+                .decode_logits
+                .iter()
+                .zip(&p1_decode_logits)
+                .map(|(tl, p1)| strict_kl_divergence(p1, tl))
+                .fold(0.0f64, f64::max);
+            let tf_m = t_all_rs
+                .tokens
+                .iter()
+                .zip(&p1_tokens)
+                .filter(|(a, b)| a == b)
+                .count();
+            eprintln!(
+                "  [{label}] FREEZE ALL canonical routes+scores: PF64 KL {base_pf_kl:.3e} -> {pf_kl:.3e} | decode max_KL {base_dec_max_kl:.3e} -> {d_max:.3e} | tf_top1 {base_tf_match}/{} -> {tf_m}/{} | elapsed={:.2}s",
+                p1_tokens.len(),
+                p1_tokens.len(),
+                t_arm.elapsed().as_secs_f64(),
+            );
+            (Some(pf_kl), Some(d_max))
+        };
+
+        exec.set_router_probe(None);
+        diag_rows.push(ArmDiagRow {
+            label,
+            pf_base_kl: base_pf_kl,
+            pf_single_row_kl,
+            pf_first_layer_kl,
+            pf_all_routes_kl,
+            pf_all_rs_kl,
+            dec_base_max_kl: base_dec_max_kl,
+            dec_all_routes_max_kl,
+            dec_all_rs_max_kl,
+            tf_base_match: base_tf_match,
+            tf_all_routes_match,
+            pf_first_div: pf64_rep.first_div.as_ref().map(|d| (d.layer_index, d.row)),
+            pf_first_div_diffs: pf64_rep
+                .first_div
+                .map(|d| (d.row_diff_r0_p1, d.row_diff_r1_p1, d.row_diff_r0_r1)),
+            pf_flips_set: pf64_rep.r0_set_flips,
+            dec_first_div: first_dec_div.map(|(st, d)| (st, d.layer_index)),
+        });
+    }
+
+    let fmt_opt_kl = |v: Option<f64>| -> String {
+        v.map_or_else(|| "n/a".to_string(), |x| format!("{x:.3e}"))
+    };
+    eprintln!(
+        "\n=== MoE 2-GPU KL & CANONICAL ROUTE FREEZE SUMMARY (ExactF32 vs NativeP1, tokens={}) ===",
+        p1_tokens.len()
+    );
+    eprintln!(
+        "  {:<42} | PF64={:.3e} | decode_0..15 max_KL={:.3e} | tf_top1={}/{}",
+        arm0_summary.0,
+        arm0_summary.1,
+        arm0_summary.2,
+        arm0_summary.3,
+        p1_tokens.len(),
+    );
+    for r in diag_rows {
+        let div_diff_str = r.pf_first_div_diffs.map_or_else(
+            || "n/a".to_string(),
+            |(d0, d1, d01)| format!("({d0:.2e},{d1:.2e},{d01:.2e})"),
+        );
+        eprintln!(
+            "  {:<42} | PF64: base={:.3e} -> 1row={} 1layer={} all_routes={} all_r+s={} (first_div={:?}, row_diff={div_diff_str}, set_flips={}) | decode_0..15: base={:.3e} -> all_routes={} all_r+s={} (first_div={:?}) | tf_top1={}/{}->{:?}",
+            r.label,
+            r.pf_base_kl,
+            fmt_opt_kl(r.pf_single_row_kl),
+            fmt_opt_kl(r.pf_first_layer_kl),
+            fmt_opt_kl(r.pf_all_routes_kl),
+            fmt_opt_kl(r.pf_all_rs_kl),
+            r.pf_first_div,
+            r.pf_flips_set,
+            r.dec_base_max_kl,
+            fmt_opt_kl(r.dec_all_routes_max_kl),
+            fmt_opt_kl(r.dec_all_rs_max_kl),
+            r.dec_first_div,
+            r.tf_base_match,
+            p1_tokens.len(),
+            r.tf_all_routes_match,
+        );
     }
 }
 
@@ -4351,13 +6127,9 @@ fn synthetic_qwen36_35b_a3b_q2k_2gpu_e2e() {
         t_gen.elapsed().as_secs_f64()
     );
 
-    // Reuse the exact same P=1 vs P=2 runner by pointing MAGNITUDE_GGUF_PATH to our generated file.
-    // SAFETY: test runs single-threaded with `--test-threads=1` or isolated filter.
-    unsafe {
-        std::env::set_var("MAGNITUDE_GGUF_PATH", &gguf_path);
-    }
+    // Reuse the exact same P=1 vs P=2 runner directly without mutating process env.
     drop(sym_devices);
-    real_moe_2gpu_p1_vs_p2_e2e();
+    run_moe_2gpu_p1_vs_p2(&gguf_path);
 }
 
 /// Finding 1 GPU proof (`mgrpvc` + `m7d2ht`): Teacher-forced full logits for
@@ -4436,11 +6208,13 @@ fn pipelined_prefill_fragmented_continuation_all_rows_and_decode_e2e() {
         service: limits,
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
-        kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
+        kernel_cache: resolve_test_kernel_cache(weight_bound),
         release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .expect("resolve small Llama GGUF manifest");
+
+    settle_mesh_load_measurements(&resolved.manifest, &devices, "FragPrefill");
 
     let package = Arc::new(
         magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
@@ -4688,11 +6462,12 @@ fn pipelined_prefill_fault_injection_quarantine_e2e() {
             service: limits,
             path: ExecutionPath::Native,
             device: DeviceRequest::Automatic,
-            kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
+            kernel_cache: resolve_test_kernel_cache(None),
             release: ReleaseRate::of_machine(None),
         }
         .resolve()
         .expect("resolve manifest");
+        settle_mesh_load_measurements(&resolved.manifest, &devices, "FragFault");
         let package = Arc::new(
             magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
                 .expect("open package"),
@@ -4717,8 +6492,38 @@ fn pipelined_prefill_fault_injection_quarantine_e2e() {
             WorkloadPrior::default(),
         ))
         .expect("solve placement");
-        let sym_placement =
+        let mut sym_placement =
             build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+        if std::env::var_os("MAGNITUDE_TEST_SHARD_RECURRENT").is_some() {
+            if let Some(delta) = resolved
+                .manifest
+                .definition
+                .decoder
+                .blocks
+                .iter()
+                .flat_map(|b| b.sublayers.iter())
+                .find_map(|s| match &s.op {
+                    magnitude_family_contracts::Operator::GatedDelta(d) => Some(d),
+                    _ => None,
+                })
+            {
+                let tiled = matches!(
+                    delta.head_mapping,
+                    magnitude_family_contracts::RecurrentHeadMapping::Tiled
+                );
+                if let Some(ranges) = magnitude_cost_model::partition_recurrent_heads(
+                    delta.key_heads,
+                    delta.value_heads,
+                    delta.width,
+                    tiled,
+                    &[1, 1],
+                    magnitude_executor::mesh::UNIVERSAL_K_ALIGN,
+                ) {
+                    sym_placement.recurrent_mixers =
+                        magnitude_cost_model::RecurrentPlacement::Sharded { ranges };
+                }
+            }
+        }
         load_sharded_mesh_executor(
             &resolved.manifest,
             package,
@@ -5491,15 +7296,7 @@ fn run_synthetic_2gpu_parity_and_bench(
         return;
     };
 
-    let kernel_cache = if let Some(dir) = std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE") {
-        Some(PathBuf::from(dir))
-    } else if weight_bound.is_some() {
-        let dir = std::env::temp_dir().join("magnitude-mesh-e2e-kcache");
-        std::fs::create_dir_all(&dir).expect("create shared test kernel cache");
-        Some(dir)
-    } else {
-        None
-    };
+    let kernel_cache = resolve_test_kernel_cache(weight_bound);
 
     let limits = ServiceLimits {
         prefill: magnitude_scheduler::PrefillAllowance::Explicit(128),
@@ -5531,21 +7328,7 @@ fn run_synthetic_2gpu_parity_and_bench(
     .resolve()
     .expect("resolve synthetic manifest");
 
-    if weight_bound.is_some() {
-        eprintln!("[{label}] settling load measurements for all mesh ranks...");
-        let t_settle = Instant::now();
-        for (r_idx, dev) in devices.iter().enumerate() {
-            let mut m = resolved.manifest.clone();
-            m.device = DeviceRequest::Selector(dev.info().selector());
-            magnitude_engine::composition::settle_load_measurements(&m).unwrap_or_else(|e| {
-                panic!("settle load measurements for rank {r_idx}: {e}")
-            });
-        }
-        eprintln!(
-            "[{label}] settled load measurements in {:.2}s",
-            t_settle.elapsed().as_secs_f64()
-        );
-    }
+    settle_mesh_load_measurements(&resolved.manifest, &devices, label);
 
     let package = Arc::new(
         magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
@@ -5935,95 +7718,7 @@ fn run_synthetic_2gpu_parity_and_bench(
     );
 
     if require_streamed_misses {
-        let stats = exec
-            .mesh_bank_stats()
-            .expect("streamed MeshExpertBank must report MeshBankStats");
-        let traces = exec.mesh_bank_missed_traces();
-        let pruned_through = exec.mesh_bank_pruned_through();
-        eprintln!(
-            "[{label} MeshExpertBank stats] {stats:?} | pruned_through={pruned_through}"
-        );
-        eprintln!(
-            "[{label} MeshExpertBank missed_traces (count={})] first={:?} last={:?}",
-            traces.len(),
-            traces.first(),
-            traces.last(),
-        );
-        assert!(stats.steps_resolved > 0, "expected steps_resolved > 0");
-        assert!(stats.tier0_hits > 0, "expected tier0_hits > 0");
-        assert!(stats.host_misses > 0, "expected host_misses > 0 (real misses served!)");
-        assert!(stats.transfers_served > 0, "expected transfers_served > 0");
-        assert!(stats.experts_consumed > 0, "expected experts_consumed > 0");
-        assert!(
-            pruned_through > 0,
-            "expected non-zero pruned_through watermark advancement across completed generations"
-        );
-        if !traces.is_empty() {
-            assert!(
-                traces.iter().any(|t| t.slot_generation > 0),
-                "expected non-zero real landed VRAM lease_generation in MissedExpertTrace"
-            );
-            // 1. Verify exact physical `(rank, group, slot_id)` reuse across two
-            //    distinct completed `slot_generation`s where `t2.completed_gen_at_issue >= t1.flight_gen`
-            //    (proving the earlier read completed BEFORE physical slot reissue).
-            let mut traces_by_phys: std::collections::BTreeMap<(usize, u32, u32), Vec<_>> =
-                std::collections::BTreeMap::new();
-            for &t in &traces {
-                traces_by_phys
-                    .entry((t.rank, t.group, t.slot_id))
-                    .or_default()
-                    .push(t);
-            }
-            let reused_slot = traces_by_phys.iter().find_map(|(&key, list)| {
-                for (i, t1) in list.iter().enumerate() {
-                    for t2 in &list[i + 1..] {
-                        if t2.slot_generation > t1.slot_generation
-                            && t2.completed_gen_at_issue >= t1.flight_gen
-                        {
-                            return Some((key, *t1, *t2));
-                        }
-                    }
-                }
-                None
-            });
-            // 2. Verify same-reactor flight-ring slot reuse: two traces on the same
-            //    `rank` sharing the same `flight_ring_slot` with `t2.flight_gen > t1.flight_gen`.
-            let mut traces_by_ring: std::collections::BTreeMap<(usize, usize), Vec<_>> =
-                std::collections::BTreeMap::new();
-            for &t in &traces {
-                traces_by_ring
-                    .entry((t.rank, t.flight_ring_slot))
-                    .or_default()
-                    .push(t);
-            }
-            let ring_wrap = traces_by_ring.iter().find_map(|(&key, list)| {
-                let first = list.first()?;
-                let later = list.iter().find(|t2| t2.flight_gen > first.flight_gen)?;
-                Some((key, first.flight_gen, later.flight_gen))
-            });
-            eprintln!(
-                "[{label} MeshExpertBank ring reuse (CE-DMA)] distinct_phys_slots={} | reused_slot={:?} | ring_wrap={:?} | pruned_through={pruned_through}",
-                traces_by_phys.len(),
-                reused_slot,
-                ring_wrap,
-            );
-            assert!(
-                reused_slot.is_some(),
-                "expected same physical (rank, group, slot_id) observed across >= 2 distinct completed lease_generations with t2.completed_gen_at_issue >= t1.flight_gen"
-            );
-            assert!(
-                ring_wrap.is_some(),
-                "expected same-reactor flight-ring slot reuse (same (rank, flight_ring_slot) with t2.flight_gen > t1.flight_gen)"
-            );
-        } else {
-            eprintln!(
-                "[{label} MeshExpertBank SM self-staged parity (CE-DMA slot reuse unverified on this workload)] host_misses={} transfers_served={} tier0_hits={} last_issued_gen={} pruned_through={pruned_through}",
-                stats.host_misses,
-                stats.transfers_served,
-                stats.tier0_hits,
-                exec.mesh_bank_last_issued_gen(),
-            );
-        }
+        verify_streamed_bank_ep_invariants(label, &exec, true);
     }
 
     assert!(max_kl < 1e-3, "{label}: ExactF32 max_KL {max_kl:.3e} >= 1e-3");
@@ -6318,11 +8013,7 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
     .expect("write synthetic streamed MoE GGUF");
 
     let tight_cap = magnitude_executor::WeightBound::Room(56 << 20);
-    let kernel_cache = {
-        let dir = std::env::temp_dir().join("magnitude-mesh-e2e-kcache");
-        std::fs::create_dir_all(&dir).expect("create shared test kernel cache");
-        Some(dir)
-    };
+    let kernel_cache = resolve_test_kernel_cache(Some(tight_cap));
     let resolved = EngineConfiguration {
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
@@ -6351,11 +8042,11 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
     }
     .resolve()
     .expect("resolve streamed-bank refusal manifest");
-    for dev in &devices {
-        let mut m = resolved.manifest.clone();
-        m.device = DeviceRequest::Selector(dev.info().selector());
-        magnitude_engine::composition::settle_load_measurements(&m).expect("settle load measurements");
-    }
+    settle_mesh_load_measurements(
+        &resolved.manifest,
+        &devices,
+        "streamed-bank-refusal",
+    );
     let package = Arc::new(
         magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
             .expect("open synthetic package"),
@@ -6404,10 +8095,16 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
         tok = out.argmax_token;
     }
     let pre_refusal_pos = seq.position();
-    let pre_refusal_pruned = exec.mesh_bank_pruned_through();
+    let pre_refusal_settled = exec.mesh_bank_settled_gen();
     let pre_refusal_issued = exec.mesh_bank_last_issued_gen();
-    assert!(pre_refusal_pruned > 0, "expected pruned_through > 0 before refusal");
-    assert!(pre_refusal_issued > 0, "expected last_issued_gen > 0 before refusal");
+    assert!(
+        pre_refusal_settled > 0,
+        "expected settled_gen > 0 before refusal"
+    );
+    assert!(
+        pre_refusal_issued > 0,
+        "expected last_issued_gen > 0 before refusal"
+    );
 
     // Partial-rank refusal: rank 0 begins flight and attaches entry while rank 1
     // refuses mid-step -> rank 1 cancels its flight and rank 0 drains/tears down
@@ -6434,25 +8131,25 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
     );
     assert_eq!(seq_back.position(), pre_refusal_pos, "sequence position must be unchanged on refusal");
 
-    // Clean recovery: next decode step succeeds and advances pruned_through
+    // Clean recovery: next decode step succeeds and advances settled_gen
     // to >= the actual `last_issued_gen` from the flight owner (proving
     // all-rank retirement through the recovery generation, including all-hit
     // and cancelled generations), and teardown (`drop(exec)`) completes bounded.
     let (seq_ok, out_ok) = exec
         .step_tokens_recoverable(seq_back, &[tok as i32], false)
         .unwrap_or_else(|(_, e)| panic!("recovery step after partial-rank refusal failed: {e}"));
-    let post_recovery_pruned = exec.mesh_bank_pruned_through();
+    let post_recovery_settled = exec.mesh_bank_settled_gen();
     let recovery_last_issued_gen = exec.mesh_bank_last_issued_gen();
     eprintln!(
-        "[streamed-bank partial-rank refusal] pruned_through: before={pre_refusal_pruned} -> after_recovery={post_recovery_pruned} | last_issued_gen: before={pre_refusal_issued} -> after_recovery={recovery_last_issued_gen}"
+        "[streamed-bank partial-rank refusal] settled_gen: before={pre_refusal_settled} -> after_recovery={post_recovery_settled} | last_issued_gen: before={pre_refusal_issued} -> after_recovery={recovery_last_issued_gen}"
     );
     assert!(
         recovery_last_issued_gen > pre_refusal_issued,
         "expected recovery step to issue new flight generations ({recovery_last_issued_gen} > {pre_refusal_issued})"
     );
     assert!(
-        post_recovery_pruned >= recovery_last_issued_gen,
-        "expected pruned_through ({post_recovery_pruned}) >= recovery_last_issued_gen ({recovery_last_issued_gen}) proving all-rank retirement through recovery generation"
+        post_recovery_settled >= recovery_last_issued_gen,
+        "expected settled_gen ({post_recovery_settled}) >= recovery_last_issued_gen ({recovery_last_issued_gen}) proving all-rank retirement through recovery generation"
     );
     assert_eq!(seq_ok.position(), pre_refusal_pos + 1);
     assert!(out_ok.argmax_token < vocab as u32);
@@ -6669,4 +8366,657 @@ fn deepseek41_engram_2gpu_interleaved_sequences_and_ngram_refusal_retry_e2e() {
     assert_eq!(seq_retry.position(), pre_pos + 1);
     assert_eq!(seq_retry.committed_tokens().last().copied(), Some(127u64));
     exec.release_sequence(seq_retry).unwrap();
+}
+
+// =============================================================================
+// Multi-vendor / Cross-API / Mixed-Device Opt-In Hardware E2E Receipts
+// =============================================================================
+
+struct DiscoveredRank {
+    id: seismic::ExecutorId,
+    physical_id: seismic::PhysicalDeviceId,
+    physical_identity: seismic::PhysicalIdentity,
+    selector: seismic::ExecutorSelector,
+    backend: BackendName,
+    kind: ExecutorKind,
+    name: String,
+    driver: String,
+}
+
+fn discover_available_executors(catalog: &Devices, backend: BackendName) -> Vec<DiscoveredRank> {
+    let topology = catalog.topology();
+    topology
+        .executors()
+        .iter()
+        .filter(|ex| {
+            ex.backend() == backend
+                && matches!(ex.availability(), Availability::Available)
+                && match backend {
+                    BackendName::Cpu => matches!(ex.kind(), ExecutorKind::Cpu),
+                    _ => matches!(
+                        ex.kind(),
+                        ExecutorKind::DiscreteGpu | ExecutorKind::IntegratedGpu
+                    ),
+                }
+        })
+        .map(|ex| {
+            let physical_id = ex.physical();
+            let physical_identity = topology
+                .physical_device(physical_id)
+                .expect("executor physical device exists in topology")
+                .identity()
+                .clone();
+            DiscoveredRank {
+                id: ex.id(),
+                physical_id,
+                physical_identity,
+                selector: ex.selector(),
+                backend: ex.backend(),
+                kind: ex.kind(),
+                name: ex.name().to_owned(),
+                driver: ex.driver().to_owned(),
+            }
+        })
+        .collect()
+}
+
+struct TempGgufCleanup(Option<PathBuf>);
+
+impl Drop for TempGgufCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn resolve_or_create_compact_gguf(tag: &str) -> (PathBuf, TempGgufCleanup, bool) {
+    if let Some(path) = resolve_gguf_path() {
+        return (path, TempGgufCleanup(None), false);
+    }
+    let path = std::env::temp_dir().join(format!("magnitude-{tag}-{}.gguf", std::process::id()));
+    write_synthetic_llama_q4k_gguf(&path, 4, 512, 8, 4, 64, 1024, 1024)
+        .expect("generate compact synthetic Llama Q4_K GGUF");
+    (path.clone(), TempGgufCleanup(Some(path)), true)
+}
+
+struct MultiBackendParityRef {
+    manifest: magnitude_engine::options::ExecutionManifest,
+    package: Arc<magnitude_artifacts::Package>,
+    prompt_tokens: Vec<i32>,
+    decode_steps: usize,
+    p1_prefill_logits: Vec<f32>,
+    p1_decode_logits: Vec<Vec<f32>>,
+    p1_tokens: Vec<u32>,
+    p1_prefill_tps: f64,
+    p1_decode_tps: f64,
+    q_heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    ffn_intermediate: u64,
+    vocab: u64,
+    hidden: u64,
+    layers: u64,
+}
+
+fn run_p1_reference_for_selector(
+    gguf_path: &std::path::Path,
+    ref_selector: seismic::ExecutorSelector,
+    prompt_len: usize,
+    decode_steps: usize,
+) -> MultiBackendParityRef {
+    let limits = ServiceLimits {
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(128),
+        decode_tokens: 16,
+        decode_share: 0.5,
+        locality_seconds: 1.0,
+        conversations: std::num::NonZeroUsize::MIN,
+    };
+    let resolved = EngineConfiguration {
+        package: PackageOptions::single(gguf_path.to_path_buf(), ProjectorSelection::Disabled, None),
+        model: ModelPolicy {
+            draft_policy: None,
+            method: ModelMethod::Plain,
+            mtp_proposals: None,
+            kv_codec: Some(KvCodec::Dense),
+            lookahead: false,
+            exported_logits_rows: 1,
+            numerical_profile: None,
+            weight_bound: None,
+            record_routes: false,
+        },
+        context_tokens: Some(512),
+        service: limits,
+        path: ExecutionPath::Native,
+        device: DeviceRequest::Selector(ref_selector),
+        kernel_cache: resolve_test_kernel_cache(None),
+        release: ReleaseRate::of_machine(None),
+    }
+    .resolve()
+    .expect("resolve GGUF manifest for P=1 reference");
+
+    magnitude_engine::composition::settle_load_measurements(&resolved.manifest)
+        .expect("settle P=1 cross-backend reference load measurements");
+
+    let package = Arc::new(
+        magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
+            .expect("open GGUF package"),
+    );
+    let tokenizer = resolved.host.shared_tokenizer();
+    let decoder = &resolved.manifest.definition.decoder;
+    let (q_heads, kv_heads, head_dim) = decoder
+        .blocks
+        .iter()
+        .flat_map(|b| b.sublayers.iter())
+        .find_map(|s| match &s.op {
+            Operator::Attention(a) => Some((a.heads, a.kv_heads, a.width)),
+            _ => None,
+        })
+        .expect("model must have Attention sublayer");
+    let ffn_intermediate = decoder
+        .blocks
+        .iter()
+        .flat_map(|b| b.sublayers.iter())
+        .find_map(|s| match &s.op {
+            Operator::DenseFfn(d) => Some(d.intermediate),
+            _ => None,
+        })
+        .unwrap_or(decoder.hidden * 2);
+    let vocab = decoder.vocabulary;
+    let hidden = decoder.hidden;
+    let layers = decoder.blocks.len() as u64;
+
+    let prompt_text = "In distributed multi-backend inference, tensor parallelism partitions attention heads and feed-forward columns across distinct physical devices.";
+    let mut prompt_tokens: Vec<i32> = tokenizer
+        .encode(prompt_text, SpecialTokens::Literal)
+        .expect("tokenize prompt")
+        .into_iter()
+        .map(|t| t.0 as i32)
+        .collect();
+    while prompt_tokens.len() < prompt_len {
+        let extra = prompt_tokens.clone();
+        prompt_tokens.extend(extra);
+    }
+    prompt_tokens.truncate(prompt_len);
+
+    let (mut domain, mut bindings, _plan) =
+        build_native_domain(&resolved.manifest, Arc::clone(&package))
+            .expect("build P=1 native reference domain");
+
+    let req_id = RequestId(1);
+    let token_ids: Vec<TokenId> = prompt_tokens.iter().map(|&t| TokenId(t as u32)).collect();
+    let prepared = PreparedModelInput::from_text_coordinates(
+        TokenPlan::new(
+            token_ids.clone(),
+            InputLayout::new(token_ids.len(), vec![]).expect("input layout"),
+        )
+        .expect("token plan"),
+        (0..token_ids.len()).map(|row| [row as i32; 3]).collect(),
+    )
+    .expect("prepared input");
+    domain
+        .install_input(req_id, prepared)
+        .expect("install P=1 input");
+    domain
+        .open_served(&mut bindings, req_id, None)
+        .expect("open P=1 request");
+
+    let extract_logits = |outcome: &Outcome| -> Vec<f32> {
+        match outcome {
+            Outcome::Forward { rows, .. } => rows
+                .last()
+                .and_then(|r| r.logits.as_ref())
+                .expect("P=1 logits present")
+                .read_to_host()
+                .expect("read P=1 logits"),
+            other => panic!("unexpected P=1 outcome: {other:?}"),
+        }
+    };
+
+    let t_pf = Instant::now();
+    let pf_op = Operation::Forward {
+        request: req_id,
+        position: 0,
+        tokens: token_ids.clone(),
+        kind: WorkKind::Prefill,
+        conditioning: None,
+        demand: Demand::SELECT | Demand::LOGITS,
+        select: vec![SelectSpec {
+            sampling: Sampling::Greedy,
+            seed: 0,
+            position: token_ids.len() - 1,
+            domain: 0,
+            mask: None,
+            shaping: Shaping::default(),
+            history: None,
+        }],
+        committed: token_ids.len(),
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let ReservedResources::Target(res) = domain
+        .reserve(&mut bindings, std::slice::from_ref(&pf_op))
+        .expect("reserve P=1 prefill")
+        .into_resources()
+    else {
+        panic!("expected target reservation");
+    };
+    let flight = domain
+        .submit_target(bindings, std::slice::from_ref(&pf_op), res)
+        .unwrap_or_else(|e| panic!("submit P=1 prefill failed: {:?}", e.error()));
+    let (mut done, b_back) = domain.finish_target(flight).expect("finish P=1 prefill");
+    bindings = b_back;
+    let pending = done.pop().expect("P=1 prefill outcome");
+    let p1_prefill_logits = extract_logits(pending.outcome());
+    let p1_prefill_tps = prompt_tokens.len() as f64 / t_pf.elapsed().as_secs_f64();
+    let mut cur_tok = argmax_token(&p1_prefill_logits);
+    let mut p1_tokens = vec![cur_tok];
+    let mut p1_decode_logits = Vec::with_capacity(decode_steps);
+    domain
+        .reconcile(pending, PhysicalDecision::rows(prompt_tokens.len()))
+        .expect("reconcile P=1 prefill");
+
+    let t_dec = Instant::now();
+    for step in 0..decode_steps {
+        let pos = prompt_tokens.len() + step;
+        let dec_op = Operation::Forward {
+            request: req_id,
+            position: pos,
+            tokens: vec![TokenId(cur_tok)],
+            kind: WorkKind::Decode,
+            conditioning: None,
+            demand: Demand::SELECT | Demand::LOGITS,
+            select: vec![SelectSpec {
+                sampling: Sampling::Greedy,
+                seed: 0,
+                position: 0,
+                domain: 0,
+                mask: None,
+                shaping: Shaping::default(),
+                history: None,
+            }],
+            committed: 1,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let ReservedResources::Target(res) = domain
+            .reserve(&mut bindings, std::slice::from_ref(&dec_op))
+            .expect("reserve P=1 decode")
+            .into_resources()
+        else {
+            panic!("expected target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, std::slice::from_ref(&dec_op), res)
+            .unwrap_or_else(|e| panic!("submit P=1 decode failed: {:?}", e.error()));
+        let (mut done, b_back) = domain.finish_target(flight).expect("finish P=1 decode");
+        bindings = b_back;
+        let pending = done.pop().expect("P=1 decode outcome");
+        let logits = extract_logits(pending.outcome());
+        cur_tok = argmax_token(&logits);
+        p1_tokens.push(cur_tok);
+        p1_decode_logits.push(logits);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(1))
+            .expect("reconcile P=1 decode");
+    }
+    let p1_decode_tps = decode_steps as f64 / t_dec.elapsed().as_secs_f64();
+    domain.close(req_id).expect("close P=1 request");
+
+    MultiBackendParityRef {
+        manifest: resolved.manifest,
+        package,
+        prompt_tokens,
+        decode_steps,
+        p1_prefill_logits,
+        p1_decode_logits,
+        p1_tokens,
+        p1_prefill_tps,
+        p1_decode_tps,
+        q_heads,
+        kv_heads,
+        head_dim,
+        ffn_intermediate,
+        vocab,
+        hidden,
+        layers,
+    }
+}
+
+fn run_p2_cross_backend_parity_arm(
+    receipt_label: &str,
+    reference: &MultiBackendParityRef,
+    ranks: [&DiscoveredRank; 2],
+    devices: Vec<seismic::Device>,
+) {
+    assert_eq!(devices.len(), 2, "P=2 arm requires exactly 2 opened devices");
+    assert_ne!(
+        ranks[0].physical_id, ranks[1].physical_id,
+        "[{receipt_label}] rank 0 and rank 1 must be distinct physical devices (both resolved to {:?})",
+        ranks[0].physical_id
+    );
+    assert_ne!(
+        ranks[0].physical_identity, ranks[1].physical_identity,
+        "[{receipt_label}] rank 0 and rank 1 share identical physical UUID/identity ({})",
+        ranks[0].physical_identity
+    );
+
+    eprintln!("\n[RECEIPT: {receipt_label}]");
+    for (idx, info) in ranks.iter().enumerate() {
+        eprintln!(
+            "  rank {idx}: name={:?} | backend={:?} | kind={:?} | driver={:?} | selector={} | physical_id={:?} | physical_identity={}",
+            info.name,
+            info.backend,
+            info.kind,
+            info.driver,
+            info.selector,
+            info.physical_id,
+            info.physical_identity,
+        );
+    }
+
+    // Explicitly verify DeviceGroup::from_devices selects HostStagedCrossBackend.
+    {
+        let probe_group = magnitude_executor::DeviceGroup::from_devices(devices.clone())
+            .unwrap_or_else(|e| panic!("[{receipt_label}] DeviceGroup::from_devices failed: {e}"));
+        assert!(
+            matches!(
+                probe_group.collectives(),
+                seismic_collectives::CollectiveGroup::HostStagedCrossBackend(_)
+            ),
+            "[{receipt_label}] expected HostStagedCrossBackend collective group"
+        );
+    }
+
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 12.0e9, 15e-6);
+    let cap = DeviceCapability::measured(500e9, 50e12, 16 << 30, 20e-6);
+    let geom = ModelGeometry::dense(
+        reference.hidden,
+        reference.ffn_intermediate,
+        reference.kv_heads,
+        reference.q_heads,
+        reference.layers,
+        reference.vocab,
+        0.5625,
+        reference.head_dim,
+    );
+    let solved = solve_placement(&PlacementInput::two_device(
+        [cap.clone(), cap],
+        link,
+        geom,
+        1 << 30,
+        WorkloadPrior::default(),
+    ))
+    .expect("solve 2-device placement");
+    let placement = build_custom_placement(
+        &solved,
+        reference.q_heads,
+        reference.kv_heads,
+        reference.ffn_intermediate,
+        reference.vocab,
+        0.5,
+    );
+
+    settle_mesh_load_measurements(&reference.manifest, &devices, receipt_label);
+
+    let mut exec = load_sharded_mesh_executor(
+        &reference.manifest,
+        Arc::clone(&reference.package),
+        &placement,
+        devices,
+        UnpreparedUnits::ServeDefaults,
+        512,
+    )
+    .unwrap_or_else(|e| panic!("[{receipt_label}] load_sharded_mesh_executor failed: {e}"));
+
+    // 1. Parity pass (full logits: KL < 1e-3 and exact argmax on prefill + decode).
+    let seq = exec.create_sequence().expect("create P=2 sequence");
+    let (mut seq, prefill_out) = exec
+        .step_tokens(seq, &reference.prompt_tokens, true)
+        .unwrap_or_else(|e| panic!("[{receipt_label}] P=2 prefill failed: {e}"));
+    let kl_prefill = strict_kl_divergence(
+        &reference.p1_prefill_logits,
+        prefill_out
+            .full_logits
+            .as_ref()
+            .expect("P=2 prefill full logits"),
+    );
+    assert!(
+        kl_prefill < 1e-3,
+        "[{receipt_label}] prefill KL {kl_prefill:.3e} >= 1e-3"
+    );
+    assert_eq!(
+        prefill_out.argmax_token, reference.p1_tokens[0],
+        "[{receipt_label}] prefill argmax mismatch"
+    );
+
+    let mut max_kl = kl_prefill;
+    let mut p2_tokens = vec![prefill_out.argmax_token];
+    let mut cur_tok = prefill_out.argmax_token;
+    for step in 0..reference.decode_steps {
+        let (next_seq, out) = exec
+            .step_tokens(seq, &[cur_tok as i32], true)
+            .unwrap_or_else(|e| panic!("[{receipt_label}] P=2 decode step {step} failed: {e}"));
+        seq = next_seq;
+        let kl = strict_kl_divergence(
+            &reference.p1_decode_logits[step],
+            out.full_logits.as_ref().expect("P=2 decode full logits"),
+        );
+        max_kl = max_kl.max(kl);
+        assert!(
+            kl < 1e-3,
+            "[{receipt_label}] decode step {step} KL {kl:.3e} >= 1e-3"
+        );
+        cur_tok = out.argmax_token;
+        p2_tokens.push(cur_tok);
+    }
+    exec.release_sequence(seq).expect("release P=2 parity sequence");
+    assert_eq!(
+        p2_tokens, reference.p1_tokens,
+        "[{receipt_label}] token sequence mismatch vs P=1"
+    );
+
+    // 2. Steady-state throughput pass (`collect_full_logits = false`).
+    let bench_seq = exec.create_sequence().expect("create P=2 bench sequence");
+    let t_pf = Instant::now();
+    let (mut bench_seq, pf_bench) = exec
+        .step_tokens(bench_seq, &reference.prompt_tokens, false)
+        .unwrap_or_else(|e| panic!("[{receipt_label}] P=2 bench prefill failed: {e}"));
+    let p2_prefill_tps = reference.prompt_tokens.len() as f64 / t_pf.elapsed().as_secs_f64();
+    let mut tok = pf_bench.argmax_token;
+    let mut fast_tokens = vec![tok];
+    let t_dec = Instant::now();
+    for step in 0..reference.decode_steps {
+        let (next_seq, out) = exec
+            .step_tokens(bench_seq, &[tok as i32], false)
+            .unwrap_or_else(|e| {
+                panic!("[{receipt_label}] P=2 bench decode step {step} failed: {e}")
+            });
+        bench_seq = next_seq;
+        tok = out.argmax_token;
+        fast_tokens.push(tok);
+    }
+    let p2_decode_tps = reference.decode_steps as f64 / t_dec.elapsed().as_secs_f64();
+    exec.release_sequence(bench_seq)
+        .expect("release P=2 bench sequence");
+    assert_eq!(
+        fast_tokens, reference.p1_tokens,
+        "[{receipt_label}] device-sampled token sequence mismatch vs P=1"
+    );
+
+    eprintln!(
+        "[RECEIPT: {receipt_label}] PASS | max_KL={max_kl:.3e} (< 1e-3) | exact_argmax={}/{} | P=1 prefill={:.1} tok/s decode={:.1} tok/s | P=2 prefill={:.1} tok/s decode={:.1} tok/s",
+        p2_tokens.len(),
+        reference.p1_tokens.len(),
+        reference.p1_prefill_tps,
+        reference.p1_decode_tps,
+        p2_prefill_tps,
+        p2_decode_tps,
+    );
+}
+
+#[test]
+fn dual_gpu_vulkan_and_cross_api_p2_parity_e2e() {
+    if std::env::var("MAGNITUDE_RUN_VULKAN_MULTI_GPU").as_deref() != Ok("1") {
+        eprintln!(
+            "SKIP dual_gpu_vulkan_and_cross_api_p2_parity_e2e: MAGNITUDE_RUN_VULKAN_MULTI_GPU!=1"
+        );
+        return;
+    }
+    let require_multi_gpu = std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
+    let catalog =
+        Devices::discover(&[]).unwrap_or_else(|e| panic!("failed to discover devices: {e}"));
+    let vulkan_devs = discover_available_executors(&catalog, BackendName::Vulkan);
+    if vulkan_devs.len() < 2 {
+        if require_multi_gpu {
+            panic!(
+                "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but only {} Vulkan GPU(s) available (need >= 2)",
+                vulkan_devs.len()
+            );
+        }
+        eprintln!(
+            "SKIP dual_gpu_vulkan_and_cross_api_p2_parity_e2e: < 2 Vulkan GPUs available (found {})",
+            vulkan_devs.len()
+        );
+        return;
+    }
+
+    let vk0 = &vulkan_devs[0];
+    let Some(vk1) = vulkan_devs
+        .iter()
+        .skip(1)
+        .find(|d| d.physical_id != vk0.physical_id && d.physical_identity != vk0.physical_identity)
+    else {
+        if require_multi_gpu {
+            panic!(
+                "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but discovered Vulkan executors do not map to 2 distinct physical GPUs"
+            );
+        }
+        eprintln!(
+            "SKIP dual_gpu_vulkan_and_cross_api_p2_parity_e2e: < 2 distinct physical Vulkan GPUs"
+        );
+        return;
+    };
+
+    let (gguf_path, _cleanup, is_synthetic) =
+        resolve_or_create_compact_gguf("vulkan-cross-api-p2");
+    eprintln!(
+        "\n=== dual_gpu_vulkan_and_cross_api_p2_parity_e2e: model={} (synthetic={is_synthetic}) ===",
+        gguf_path.display()
+    );
+
+    let reference = run_p1_reference_for_selector(&gguf_path, vk0.selector, 32, 8);
+
+    // Arm 1: Dual-GPU Vulkan ([Vulkan GPU 0, Vulkan GPU 1]).
+    let arm1_devices = vec![
+        catalog
+            .open(vk0.id)
+            .unwrap_or_else(|e| panic!("failed to open Vulkan GPU 0 ({}): {e}", vk0.selector)),
+        catalog
+            .open(vk1.id)
+            .unwrap_or_else(|e| panic!("failed to open Vulkan GPU 1 ({}): {e}", vk1.selector)),
+    ];
+    run_p2_cross_backend_parity_arm(
+        "dual-NVIDIA/same-vendor Vulkan",
+        &reference,
+        [vk0, vk1],
+        arm1_devices,
+    );
+
+    // Arm 2: Cross-API Dual-GPU ([CUDA GPU 0, Vulkan GPU != CUDA GPU 0]) when CUDA is present.
+    let cuda_devs = discover_available_executors(&catalog, BackendName::Cuda);
+    if let Some(cuda0) = cuda_devs.first() {
+        let Some(vk_other) = vulkan_devs.iter().find(|vk| {
+            vk.physical_id != cuda0.physical_id && vk.physical_identity != cuda0.physical_identity
+        }) else {
+            panic!(
+                "CUDA GPU 0 ({} / {}) is present alongside {} Vulkan GPU(s), but none has a distinct physical UUID",
+                cuda0.selector,
+                cuda0.physical_identity,
+                vulkan_devs.len()
+            );
+        };
+        assert_ne!(
+            cuda0.physical_id, vk_other.physical_id,
+            "cross-API dual-GPU must use distinct physical cards (cuda_id == vulkan_id)"
+        );
+        assert_ne!(
+            cuda0.physical_identity, vk_other.physical_identity,
+            "cross-API dual-GPU must use distinct physical GPU UUIDs (cuda={} vs vulkan={})",
+            cuda0.physical_identity, vk_other.physical_identity
+        );
+        let arm2_devices = vec![
+            catalog
+                .open(cuda0.id)
+                .unwrap_or_else(|e| panic!("failed to open CUDA GPU 0 ({}): {e}", cuda0.selector)),
+            catalog.open(vk_other.id).unwrap_or_else(|e| {
+                panic!("failed to open Vulkan GPU ({}): {e}", vk_other.selector)
+            }),
+        ];
+        run_p2_cross_backend_parity_arm(
+            "cross-API dual-GPU (CUDA + Vulkan, distinct physical GPUs)",
+            &reference,
+            [cuda0, vk_other],
+            arm2_devices,
+        );
+    } else {
+        eprintln!(
+            "[INFO] Arm 2 (cross-API CUDA + Vulkan) skipped: no available CUDA GPU on this host"
+        );
+    }
+}
+
+#[test]
+fn amd_radv_plus_cpu_mixed_p2_parity_e2e() {
+    if std::env::var("MAGNITUDE_RUN_MIXED_VULKAN_CPU").as_deref() != Ok("1") {
+        eprintln!(
+            "SKIP amd_radv_plus_cpu_mixed_p2_parity_e2e: MAGNITUDE_RUN_MIXED_VULKAN_CPU!=1"
+        );
+        return;
+    }
+    let require_multi_gpu = std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
+    let catalog =
+        Devices::discover(&[]).unwrap_or_else(|e| panic!("failed to discover devices: {e}"));
+    let vulkan_devs = discover_available_executors(&catalog, BackendName::Vulkan);
+    let cpu_devs = discover_available_executors(&catalog, BackendName::Cpu);
+
+    let (Some(vk0), Some(cpu0)) = (vulkan_devs.first(), cpu_devs.first()) else {
+        if require_multi_gpu {
+            panic!(
+                "MAGNITUDE_REQUIRE_MULTI_GPU=1 set, but missing Vulkan GPU ({}) or CPU ({})",
+                vulkan_devs.len(),
+                cpu_devs.len()
+            );
+        }
+        eprintln!(
+            "SKIP amd_radv_plus_cpu_mixed_p2_parity_e2e: missing Vulkan GPU ({}) or CPU ({})",
+            vulkan_devs.len(),
+            cpu_devs.len()
+        );
+        return;
+    };
+
+    let (gguf_path, _cleanup, is_synthetic) = resolve_or_create_compact_gguf("vulkan-cpu-mixed-p2");
+    eprintln!(
+        "\n=== amd_radv_plus_cpu_mixed_p2_parity_e2e: model={} (synthetic={is_synthetic}) ===",
+        gguf_path.display()
+    );
+
+    let reference = run_p1_reference_for_selector(&gguf_path, vk0.selector, 32, 8);
+    let mixed_devices = vec![
+        catalog
+            .open(vk0.id)
+            .unwrap_or_else(|e| panic!("failed to open Vulkan GPU 0 ({}): {e}", vk0.selector)),
+        catalog
+            .open(cpu0.id)
+            .unwrap_or_else(|e| panic!("failed to open CPU device ({}): {e}", cpu0.selector)),
+    ];
+    run_p2_cross_backend_parity_arm(
+        "Vulkan + CPU mixed-device",
+        &reference,
+        [vk0, cpu0],
+        mixed_devices,
+    );
 }

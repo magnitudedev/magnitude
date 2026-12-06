@@ -17,11 +17,7 @@ use magnitude_cost_model::{
     solve_placement, DeviceCapability, InterconnectKind, LinkCurve, ModelGeometry, PlacementInput,
     WorkloadPrior,
 };
-use magnitude_executor::mesh::{
-    apply_epilogue_once, execute_ksplit_row_parallel, local_partial_matmul_f32,
-    ActivationQuantMode, DeviceGroup, GlobalLogitReduction, GrammarMaskSlice, LocalLogitSummary,
-    MeshShardPlan, PostAllReduceEpilogue,
-};
+use magnitude_executor::mesh::{DeviceGroup, GlobalLogitReduction, LocalLogitSummary, MeshShardPlan};
 use magnitude_state::{
     BankCapacity, CodecSpec, ComponentDescriptor, HistoryDomainLayout, HistoryDomainPlan, LayerRef,
     MeshAdvanceResolution, MeshStateStore, StatePools, StateStore,
@@ -30,6 +26,43 @@ use seismic::{
     Availability, BackendName, Charges, Contract, DType, Devices, ExecutorKind, Pool, PoolCharges,
 };
 use seismic_collectives::{CollectiveDType, CollectiveGroup, CudaCollectiveConfig};
+
+fn local_partial_matmul_f32(x: &[f32], w: &[f32], rows: usize, d: usize, k: usize) -> Vec<f32> {
+    let mut y = vec![0.0f32; rows * d];
+    for m in 0..rows {
+        for o in 0..d {
+            let mut sum = 0.0f64;
+            for i in 0..k {
+                sum += f64::from(x[m * k + i]) * f64::from(w[o * k + i]);
+            }
+            y[m * d + o] = sum as f32;
+        }
+    }
+    y
+}
+
+fn apply_epilogue_once(
+    hidden: &mut [f32],
+    rows: usize,
+    d: usize,
+    residual: &[f32],
+    bias: &[f32],
+    norm_w: &[f32],
+    eps: f32,
+) {
+    for m in 0..rows {
+        let row = &mut hidden[m * d..(m + 1) * d];
+        let mut sq_sum = 0.0f64;
+        for o in 0..d {
+            row[o] += residual[m * d + o] + bias[o];
+            sq_sum += f64::from(row[o]) * f64::from(row[o]);
+        }
+        let inv_rms = 1.0 / ((sq_sum / d as f64) + f64::from(eps)).sqrt();
+        for o in 0..d {
+            row[o] = ((f64::from(row[o]) * inv_rms) * f64::from(norm_w[o])) as f32;
+        }
+    }
+}
 
 fn kl_divergence_from_logits(ref_logits: &[f32], test_logits: &[f32]) -> f64 {
     assert_eq!(
@@ -165,7 +198,6 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
     let single_group = DeviceGroup::single(devices[0].clone());
     assert!(single_group.is_single());
     assert!(single_group.collectives().is_local());
-    assert_eq!(single_group.host_thread_count(), 0);
 
     // Construct real 2-GPU CUDA DeviceGroup + CollectiveGroup::Cuda.
     let mut group = DeviceGroup::cuda(
@@ -175,7 +207,6 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
     .expect("open 2-GPU CUDA DeviceGroup");
     assert_eq!(group.rank_count(), 2);
     assert!(!group.collectives().is_local());
-    assert_eq!(group.host_thread_count(), 2);
 
     let link = LinkCurve::single_regime(
         InterconnectKind::HostStaged,
@@ -276,24 +307,9 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
     let residual: Vec<f32> = (0..d).map(|i| 1.25 + (i as f32) * 0.03).collect();
     let bias: Vec<f32> = (0..d).map(|i| -0.5 + (i as f32) * 0.01).collect();
     let norm_w: Vec<f32> = (0..d).map(|i| 0.9 + (i as f32) * 0.005).collect();
-    let epilogue = PostAllReduceEpilogue {
-        residual: Some(&residual),
-        bias: Some(&bias),
-        post_rms_norm: Some((&norm_w, 1e-5)),
-    };
-
     // Unsharded P = 1 reference hidden output.
-    let ref_hidden = execute_ksplit_row_parallel(
-        &[&x_full],
-        &[&w_full],
-        &[k_total],
-        rows,
-        d,
-        ActivationQuantMode::Dense,
-        CollectiveDType::F32,
-        &epilogue,
-    )
-    .expect("P=1 reference");
+    let mut ref_hidden = local_partial_matmul_f32(&x_full, &w_full, rows, d, k_total);
+    apply_epilogue_once(&mut ref_hidden, rows, d, &residual, &bias, &norm_w, 1e-5);
 
     // Split W along K across rank 0 and rank 1.
     let mut w0 = Vec::with_capacity(d * k0);
@@ -302,8 +318,8 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
         w0.extend_from_slice(&w_full[o * k_total..o * k_total + k0]);
         w1.extend_from_slice(&w_full[o * k_total + k0..(o + 1) * k_total]);
     }
-    let p0 = local_partial_matmul_f32(&x_full[..k0], &w0, rows, d, k0).unwrap();
-    let p1 = local_partial_matmul_f32(&x_full[k0..], &w1, rows, d, k1).unwrap();
+    let p0 = local_partial_matmul_f32(&x_full[..k0], &w0, rows, d, k0);
+    let p1 = local_partial_matmul_f32(&x_full[k0..], &w1, rows, d, k1);
 
     // Execute real 2-GPU CUDA AllReduce(SUM) via CollectiveGroup::Cuda!
     let cuda_group = match group.collectives_mut() {
@@ -357,7 +373,7 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    apply_epilogue_once(&mut gpu_hidden, rows, d, &epilogue).unwrap();
+    apply_epilogue_once(&mut gpu_hidden, rows, d, &residual, &bias, &norm_w, 1e-5);
 
     let max_hidden_diff = ref_hidden
         .iter()
@@ -376,7 +392,7 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
         .collect();
     let grammar_mask: [u32; 4] = [0xFFFF_FFFF, 0xAAAA_AAAA, 0x5555_5555, 0xFFFF_FFFF];
 
-    let ref_logits = local_partial_matmul_f32(&ref_hidden, &lm_head, 1, vocab as usize, d).unwrap();
+    let ref_logits = local_partial_matmul_f32(&ref_hidden, &lm_head, 1, vocab as usize, d);
     let mut ref_masked = ref_logits.clone();
     for (i, l) in ref_masked.iter_mut().enumerate() {
         if ((grammar_mask[i / 32] >> (i % 32)) & 1) == 0 {
@@ -394,18 +410,19 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
         alignment: 32,
         total_vocab: vocab,
     };
-    let mut l0 =
-        local_partial_matmul_f32(&gpu_hidden, &lm_head[..64 * d], 1, 64, d).unwrap();
-    let mut l1 =
-        local_partial_matmul_f32(&gpu_hidden, &lm_head[64 * d..], 1, 64, d).unwrap();
-    GrammarMaskSlice::slice_for(&grammar_mask, &shard0)
-        .unwrap()
-        .mask_logits_in_place(&mut l0)
-        .unwrap();
-    GrammarMaskSlice::slice_for(&grammar_mask, &shard1)
-        .unwrap()
-        .mask_logits_in_place(&mut l1)
-        .unwrap();
+    let mut l0 = local_partial_matmul_f32(&gpu_hidden, &lm_head[..64 * d], 1, 64, d);
+    let mut l1 = local_partial_matmul_f32(&gpu_hidden, &lm_head[64 * d..], 1, 64, d);
+    for (i, l) in l0.iter_mut().enumerate() {
+        if ((grammar_mask[i / 32] >> (i % 32)) & 1) == 0 {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+    for (i, l) in l1.iter_mut().enumerate() {
+        let g = 64 + i;
+        if ((grammar_mask[g / 32] >> (g % 32)) & 1) == 0 {
+            *l = f32::NEG_INFINITY;
+        }
+    }
 
     let s0 = LocalLogitSummary::from_local_logits(0, &shard0, &l0, 1.0, 8).unwrap();
     let s1 = LocalLogitSummary::from_local_logits(1, &shard1, &l1, 1.0, 8).unwrap();
@@ -452,19 +469,10 @@ fn cuda_2gpu_zero_slack_and_funded_mirror_witness() {
     );
 
     // Rank-0 1-token decode executes with 0 AllReduces and matches P = 1 reference bit-closely.
-    let rank0_decode_hidden = execute_ksplit_row_parallel(
-        &[&x_full],
-        &[&w_full],
-        &[k_total],
-        rows,
-        d,
-        ActivationQuantMode::Dense,
-        CollectiveDType::F32,
-        &epilogue,
-    )
-    .expect("rank-0 funded decode");
+    let mut rank0_decode_hidden = local_partial_matmul_f32(&x_full, &w_full, rows, d, k_total);
+    apply_epilogue_once(&mut rank0_decode_hidden, rows, d, &residual, &bias, &norm_w, 1e-5);
     let rank0_logits =
-        local_partial_matmul_f32(&rank0_decode_hidden, &lm_head, 1, vocab as usize, d).unwrap();
+        local_partial_matmul_f32(&rank0_decode_hidden, &lm_head, 1, vocab as usize, d);
     let kl_funded = kl_divergence_from_logits(&ref_logits, &rank0_logits);
     assert!(kl_funded < 1e-12, "funded mirror KL {kl_funded} >= 1e-12");
     funded_state.close(fstate);

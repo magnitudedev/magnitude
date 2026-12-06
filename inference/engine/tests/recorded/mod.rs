@@ -101,11 +101,14 @@ fn recorded_setup(
         .expect("the recorded machine has the backend's executor")
         .clone();
     let selected = magnitude_executor::platform::selected(&topology, &status, &release, info, magnitude_executor::platform::GraphPricing::Measured(graph_cost));
+    let device = DeviceRequest::Backend(backend);
     AssessmentSetup {
         structure: Arc::new(AssessmentStructure {
             topology,
             status,
-            device: DeviceRequest::Backend(backend),
+            device,
+            device_selection: magnitude_engine::options::DeviceSelection::Single(device),
+            devices: vec![selected.clone()],
             selected,
             release,
             policy,
