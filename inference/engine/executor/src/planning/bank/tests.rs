@@ -210,6 +210,7 @@ fn resident() -> WeightPlan {
         scale: None,
         bound: 0,
         holding: Holding::Whole,
+        slice: crate::mesh::AxisSlice::Full,
     }
 }
 

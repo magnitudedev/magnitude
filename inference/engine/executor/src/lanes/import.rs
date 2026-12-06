@@ -111,14 +111,25 @@ impl ValidatedImportLaunch {
         // tensor: the plan holds their logical shape and byte count.
         let stored = inputs.source.stored();
         let transformed = inputs.plan.host_prepared();
+        let sliced = !inputs.plan.slice.is_full();
         let valid = inputs.source.artifact() == inputs.plan.component.identity
             && inputs
                 .plan
                 .descriptor
                 .transformed_shape(stored.shape())
-                .is_ok_and(|shape| shape == inputs.plan.shape)
+                .is_ok_and(|shape| {
+                    if sliced {
+                        inputs
+                            .plan
+                            .slice
+                            .sliced_shape(&shape)
+                            .is_ok_and(|s| s == inputs.plan.shape)
+                    } else {
+                        shape == inputs.plan.shape
+                    }
+                })
             && stored.source_element() == Some(inputs.plan.source)
-            && (transformed || stored.source_bytes() == inputs.plan.source_bytes)
+            && (transformed || sliced || stored.source_bytes() == inputs.plan.source_bytes)
             && inputs.destination.identity() == &inputs.plan.storage_identity()
             && inputs.workspace.domain() == domain
             && inputs.workspace.class()

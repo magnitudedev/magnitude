@@ -55,6 +55,15 @@ impl RoutedShape {
         }
     }
 
+    /// The local expert-stack geometry of the fused form's `binding`
+    /// (`local_experts` equals `experts` when all experts live on one rank).
+    pub(crate) fn local_of(binding: &RoutedBinding) -> Self {
+        Self {
+            experts: binding.local_experts,
+            ..Self::of(binding)
+        }
+    }
+
     pub(crate) fn routed_work(&self, experts: u64, projections: u64) -> RoutedWork {
         RoutedWork {
             experts,

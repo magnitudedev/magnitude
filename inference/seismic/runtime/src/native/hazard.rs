@@ -875,58 +875,125 @@ impl DagOrder {
             self.sinks.clear();
             self.sinks.push(node);
         } else {
-            for access in accesses {
-                let Some(allocated) = self.reached.get(&access.allocation) else {
-                    continue;
-                };
-                allocated.writes.collect_overlap(&access.bytes, after);
-                if access.write {
-                    allocated.reads.collect_overlap(&access.bytes, after);
-                }
-            }
-            after.sort_unstable();
-            after.dedup();
-            // Transitive reduction: drop `p` if any later predecessor `q > p`
-            // already has `p` as a transitive ancestor. This keeps minimal
-            // edges and preserves single-predecessor PDL chains.
-            if after.len() > 1 {
-                let base = self.segment_base;
-                let mut reduced = Vec::with_capacity(after.len());
-                for (i, &p) in after.iter().enumerate() {
-                    let p_rel = p - base;
-                    let p_word = p_rel / 64;
-                    let p_bit = 1u64 << (p_rel % 64);
-                    let covered = after[i + 1..].iter().any(|&q| {
-                        let anc = &self.ancestors[q - base];
-                        anc.get(p_word).is_some_and(|&w| w & p_bit != 0)
-                    });
-                    if !covered {
-                        reduced.push(p);
-                    }
-                }
-                *after = reduced;
-            }
-            if after.is_empty() {
-                if let Some(floor) = self.floor {
-                    after.push(floor);
-                }
-            }
+            self.collect_hazard_after(accesses, self.floor, self.segment_base, after);
             self.sinks.retain(|s| !after.contains(s));
             self.sinks.push(node);
-            for access in accesses {
-                let allocated = self.reached.entry(access.allocation).or_default();
-                if access.write {
-                    allocated.reads.clear(&access.bytes);
-                    allocated.writes.set(access.bytes.clone(), node);
-                } else {
-                    allocated.reads.add(access.bytes.clone(), node);
+            self.record_accesses(node, accesses);
+        }
+        self.push_ancestors(node, after);
+    }
+
+    /// Place `node` in a multi-lane DAG where RAW/WAR/WAW hazards are tracked
+    /// globally across shared mutable allocations while `alone` barriers
+    /// (`scope_floor` / `scope_sinks`) remain scoped strictly to the owning run
+    /// so independent lanes never inherit false cross-lane barriers.
+    pub(crate) fn place_next_scoped(
+        &mut self,
+        node: usize,
+        accesses: &[Access],
+        alone: bool,
+        scope_base: usize,
+        scope_floor: &mut Option<usize>,
+        scope_sinks: &mut Vec<usize>,
+        after: &mut Vec<usize>,
+    ) {
+        debug_assert_eq!(
+            node,
+            self.segment_base + self.ancestors.len(),
+            "DagOrder nodes in a segment are placed sequentially"
+        );
+        after.clear();
+        self.collect_hazard_after(accesses, None, scope_base, after);
+        if alone {
+            after.extend_from_slice(scope_sinks);
+            self.sort_and_reduce_after(after);
+            *scope_floor = Some(node);
+            scope_sinks.clear();
+            scope_sinks.push(node);
+            self.sinks.retain(|s| !after.contains(s));
+            self.sinks.push(node);
+        } else {
+            if let Some(floor) = *scope_floor {
+                if !after.iter().any(|&p| p >= scope_base) && !after.contains(&floor) {
+                    after.push(floor);
+                    self.sort_and_reduce_after(after);
                 }
             }
+            scope_sinks.retain(|s| !after.contains(s));
+            scope_sinks.push(node);
+            self.sinks.retain(|s| !after.contains(s));
+            self.sinks.push(node);
         }
+        self.record_accesses(node, accesses);
+        self.push_ancestors(node, after);
+    }
+
+    fn collect_hazard_after(
+        &self,
+        accesses: &[Access],
+        floor: Option<usize>,
+        _scope_base: usize,
+        after: &mut Vec<usize>,
+    ) {
+        for access in accesses {
+            let Some(allocated) = self.reached.get(&access.allocation) else {
+                continue;
+            };
+            allocated.writes.collect_overlap(&access.bytes, after);
+            if access.write {
+                allocated.reads.collect_overlap(&access.bytes, after);
+            }
+        }
+        self.sort_and_reduce_after(after);
+        if after.is_empty() {
+            if let Some(floor) = floor {
+                after.push(floor);
+            }
+        }
+    }
+
+    fn sort_and_reduce_after(&self, after: &mut Vec<usize>) {
+        after.sort_unstable();
+        after.dedup();
+        // Transitive reduction: drop `p` if any later predecessor `q > p`
+        // already has `p` as a transitive ancestor. This keeps minimal
+        // edges and preserves single-predecessor PDL chains.
+        if after.len() > 1 {
+            let base = self.segment_base;
+            let mut reduced = Vec::with_capacity(after.len());
+            for (i, &p) in after.iter().enumerate() {
+                let p_rel = p - base;
+                let p_word = p_rel / 64;
+                let p_bit = 1u64 << (p_rel % 64);
+                let covered = after[i + 1..].iter().any(|&q| {
+                    let anc = &self.ancestors[q - base];
+                    anc.get(p_word).is_some_and(|&w| w & p_bit != 0)
+                });
+                if !covered {
+                    reduced.push(p);
+                }
+            }
+            *after = reduced;
+        }
+    }
+
+    fn record_accesses(&mut self, node: usize, accesses: &[Access]) {
+        for access in accesses {
+            let allocated = self.reached.entry(access.allocation).or_default();
+            if access.write {
+                allocated.reads.clear(&access.bytes);
+                allocated.writes.set(access.bytes.clone(), node);
+            } else {
+                allocated.reads.add(access.bytes.clone(), node);
+            }
+        }
+    }
+
+    fn push_ancestors(&mut self, node: usize, after: &[usize]) {
         let rel = node - self.segment_base;
         let words = (rel + 64) / 64;
         let mut anc = vec![0u64; words];
-        for &p in after.iter() {
+        for &p in after {
             let p_rel = p - self.segment_base;
             anc[p_rel / 64] |= 1u64 << (p_rel % 64);
             for (dst, &src) in anc.iter_mut().zip(&self.ancestors[p_rel]) {
@@ -1739,5 +1806,65 @@ mod tests {
                 LevelLaunch { offset: 1, ordinal: 0, barrier: false },
             ]
         );
+    }
+
+    #[test]
+    fn dag_order_place_next_scoped_isolates_lane_barriers_while_tracking_shared_hazards() {
+        let mut dag = DagOrder::default();
+        let mut after = Vec::new();
+        let shared = 100u64;
+
+        // Lane A (scope_base = 0): node 0 writes shared[0..64], node 1 is `alone = true`.
+        let mut floor_a = None;
+        let mut sinks_a = Vec::new();
+        dag.place_next_scoped(
+            0,
+            &[write(shared, 0..64)],
+            false,
+            0,
+            &mut floor_a,
+            &mut sinks_a,
+            &mut after,
+        );
+        assert!(after.is_empty());
+        dag.place_next_scoped(1, &[], true, 0, &mut floor_a, &mut sinks_a, &mut after);
+        assert_eq!(after, vec![0]);
+        assert_eq!(floor_a, Some(1));
+
+        // Lane B (scope_base = 2): disjoint allocation `shared + 1` MUST NOT
+        // be forced behind Lane A's `alone` barrier node 1!
+        let mut floor_b = None;
+        let mut sinks_b = Vec::new();
+        dag.place_next_scoped(
+            2,
+            &[write(shared + 1, 0..64)],
+            false,
+            2,
+            &mut floor_b,
+            &mut sinks_b,
+            &mut after,
+        );
+        assert!(
+            after.is_empty(),
+            "independent Lane B must not depend on Lane A's scoped barrier: got {after:?}"
+        );
+
+        // Node 3 in Lane B reads `shared[0..64]` (written by node 0 BEFORE node 1):
+        // global `reached` hazard MUST still force edge `0 -> 3`.
+        dag.place_next_scoped(
+            3,
+            &[read(shared, 0..64)],
+            false,
+            2,
+            &mut floor_b,
+            &mut sinks_b,
+            &mut after,
+        );
+        assert_eq!(after, vec![0]);
+
+        // Node 4 in Lane A has no data hazards, so it follows Lane A's `floor_a` (1),
+        // NEVER Lane B's nodes 2 or 3.
+        dag.place_next_scoped(4, &[], false, 0, &mut floor_a, &mut sinks_a, &mut after);
+        assert_eq!(after, vec![1]);
     }
 }

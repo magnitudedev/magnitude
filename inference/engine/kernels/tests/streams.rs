@@ -1010,6 +1010,7 @@ impl Projection {
                 inject: &tensor(device, DType::F32, &[rows, s + s * s], join),
                 gated: &tensor(device, DType::BF16, &[rows, self.q, self.w], &self.gated),
                 output_weight: &tensor(device, DType::BF16, &[h, self.q * self.w], &self.weight),
+                unrounded: 0,
                 output_scale: &tensor(device, DType::F32, &[0], &[]),
                 output_bound: &tensor(device, DType::F32, &[0], &[]),
             })

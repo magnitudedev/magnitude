@@ -804,6 +804,7 @@ impl EntryTuning for AttentionOutputTuning {
             inject: &case.inject,
             gated: &case.gated,
             output_weight: &case.output,
+            unrounded: 0,
             output_scale: &case.scale,
             output_bound: &case.bound,
         }

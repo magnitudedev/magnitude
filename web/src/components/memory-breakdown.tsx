@@ -10,15 +10,33 @@ import {
 } from "@magnitudedev/client-common"
 import { SkeletonLine } from "./page-skeletons"
 import { Skeleton } from "./ui/skeleton"
+import { interconnectLabel } from "./models/parts"
+import type { GpuInterconnect } from "./models/view"
 
-function DomainMemoryBar({ layout }: { readonly layout: MemoryDomainBarLayout }) {
+/** Optional multi-GPU placement metadata shown quietly on the Status card when 2+ GPUs exist. */
+export interface ActivePlacementSummary {
+  readonly activeGpuCount: number
+  readonly totalGpuCount: number
+  /** Per-domain percentage share keyed by `memoryDomainId` (shown when asymmetric). */
+  readonly domainShares?: Readonly<Record<string, number>>
+  /** Ordered split percentages (e.g. `[50, 50]` or `[66, 34]`). */
+  readonly splitPercents?: readonly number[]
+  readonly interconnect?: GpuInterconnect | null
+  /** Plain-English note when the solver deliberately ran on 1 GPU on a multi-GPU machine. */
+  readonly singleGpuReason?: string | null
+}
+
+function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDomainBarLayout; readonly sharePercent?: number }) {
   const { domain, modelBytes, leftSegments, rightSegment, freeBytes } = layout
   const visibleLeft = leftSegments.filter(segment => segment.bytes > 0)
   const hasRight = rightSegment !== null && rightSegment.bytes > 0
   const flushRight = hasRight && visibleLeft.length > 0 && freeBytes === 0
   return <div className="settings-memory-domain" data-memory-domain={domain.id}>
     <div className="settings-memory-header">
-      <span className="settings-memory-domain-label">{domain.label}</span>
+      <span className="settings-memory-domain-label">
+        {domain.label}
+        {sharePercent !== undefined && <span className="ml-1.5 font-normal text-slate-400 dark:text-slate-500">· {sharePercent}% share</span>}
+      </span>
       <span className="settings-memory-total">
         {modelBytes !== null
           ? <><strong data-memory-bytes={modelBytes}>{formatMemoryCapacity(modelBytes)}</strong><span>model · {formatMemoryCapacity(domain.totalBytes)} total</span></>
@@ -63,16 +81,40 @@ function DomainMemoryBar({ layout }: { readonly layout: MemoryDomainBarLayout })
   </div>
 }
 
-function StreamingSummaryRow({ status }: { readonly status: ModelStreamingStatus }) {
+function StreamingSummaryRow({ status, gpuCount = 1 }: { readonly status: ModelStreamingStatus; readonly gpuCount?: number }) {
   const summary = streamingResidencySummary(status)
+  const primary = gpuCount > 1 && summary.primary.endsWith(" GPU")
+    ? summary.primary.replace(/ GPU$/, ` across ${gpuCount} GPUs`)
+    : summary.primary
+  const breakdown = gpuCount > 1
+    ? summary.breakdown.replace(/ GPU\b/, " GPUs")
+    : summary.breakdown
   return <div className="settings-memory-streaming" data-streaming-summary="">
     <span className="settings-memory-streaming-share">
       <span>Experts in memory</span>
-      <strong>{summary.primary}</strong>
+      <strong>{primary}</strong>
       <span className="settings-memory-streaming-range">{summary.range}</span>
       {summary.secondary !== null && <span className="settings-memory-streaming-secondary">· {summary.secondary}</span>}
     </span>
-    <span className="settings-memory-streaming-bytes">{summary.breakdown}</span>
+    <span className="settings-memory-streaming-bytes">{breakdown}</span>
+  </div>
+}
+
+function PlacementSummaryRow({ placement }: { readonly placement: ActivePlacementSummary }) {
+  if (placement.totalGpuCount < 2) return null
+  const link = interconnectLabel(placement.interconnect)
+  if (placement.activeGpuCount > 1) {
+    const split = placement.splitPercents && placement.splitPercents.length > 1
+      ? placement.splitPercents.map(p => `${p}%`).join(" / ") + " split"
+      : null
+    const detail = [split, link].filter(Boolean).join(" · ")
+    return <div className="settings-memory-placement" data-placement-summary="">
+      <span><strong>Across {placement.activeGpuCount} GPUs</strong>{detail ? ` · ${detail}` : ""}</span>
+    </div>
+  }
+  return <div className="settings-memory-placement" data-placement-summary="">
+    <span>Running on <strong>GPU 1</strong> of {placement.totalGpuCount}</span>
+    {placement.singleGpuReason && <span className="settings-memory-placement-reason">{placement.singleGpuReason}</span>}
   </div>
 }
 
@@ -108,11 +150,12 @@ function ModelOnlyMemoryBar({ allocation }: { readonly allocation: Option.Option
   </>
 }
 
-export function MemoryFigures({ allocation, hardware, reading = false, pendingLabel = "Available once loaded" }: {
+export function MemoryFigures({ allocation, hardware, reading = false, pendingLabel = "Available once loaded", placement }: {
   readonly allocation: Option.Option<ModelInstanceAllocation> | null
   readonly hardware: Option.Option<LocalInferenceHardware>
   readonly reading?: boolean
   readonly pendingLabel?: string
+  readonly placement?: ActivePlacementSummary
 }) {
   if (allocation === null) {
     return <div className="settings-memory">
@@ -134,13 +177,20 @@ export function MemoryFigures({ allocation, hardware, reading = false, pendingLa
     onNone: () => null,
     onSome: hw => participatingMemoryDomains(deriveHardwareMemoryView(hw, allocation)).map(memoryDomainBarLayout),
   })
+  const activeGpuCount = placement?.activeGpuCount
+    ?? (layouts ? layouts.filter(layout => layout.domain.kind === "PhysicalDevice" && (layout.modelBytes ?? 0) > 0).length : 1)
 
   return <div className="settings-memory">
+    {placement && serving !== null && <PlacementSummaryRow placement={placement} />}
     {layouts !== null && layouts.length > 0
       ? <div className="settings-memory-domains">
-        {layouts.map(layout => <DomainMemoryBar key={layout.domain.id} layout={layout} />)}
+        {layouts.map(layout => <DomainMemoryBar
+          key={layout.domain.id}
+          layout={layout}
+          sharePercent={placement?.domainShares?.[layout.domain.id]}
+        />)}
       </div>
       : <ModelOnlyMemoryBar allocation={allocation} />}
-    {streaming !== null && <StreamingSummaryRow status={streaming} />}
+    {streaming !== null && <StreamingSummaryRow status={streaming} gpuCount={activeGpuCount} />}
   </div>
 }

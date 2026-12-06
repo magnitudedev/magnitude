@@ -512,7 +512,7 @@ impl SumBase {
         scope: WeightScope,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
-        residual: &WorkflowTensor,
+        residual: Option<&WorkflowTensor>,
         sum: RoutedSum,
         rows: &Dim,
         form: &GeneralRoutedForm,
@@ -530,7 +530,9 @@ impl SumBase {
             None
         };
         let root = match sum {
-            RoutedSum::Residual => residual.clone(),
+            RoutedSum::Residual => residual
+                .ok_or("a routed sum onto residual reads no residual")?
+                .clone(),
             RoutedSum::Branch => {
                 let zeros = GraphConstant::row_zeros(graph, Element::f32(), rows, &shape.hidden, Some("M"))?;
                 let tensor = zeros.port().tensor().clone();
@@ -540,6 +542,7 @@ impl SumBase {
         };
         let base = match (shared, form.shared, &shape.shared) {
             (Some((expansion, output)), Some(form), Some(SharedExpertNumbers { features, activation })) => {
+                let residual = residual.ok_or("a shared expert reads no residual")?;
                 let activation = scalar(activation, "a shared expert's activation code")?;
                 let norm = match norm {
                     Some(norm) => norm,
@@ -649,7 +652,7 @@ impl SumBase {
         scope: WeightScope,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
-        residual: &WorkflowTensor,
+        residual: Option<&WorkflowTensor>,
         sum: RoutedSum,
         rows: &Dim,
         form: &GeneralRoutedForm,
@@ -865,7 +868,7 @@ fn combine<'a, G: GraphDraft + 'a>(
     scope: WeightScope,
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
-    residual: &WorkflowTensor,
+    residual: Option<&WorkflowTensor>,
     sum: RoutedSum,
     pass: &ExpertsPass,
     route_weights: &WorkflowTensor,
@@ -938,12 +941,27 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     form: &GeneralRoutedForm,
     shape: &GeneralRoutedNumbers,
     epsilon: Argument<f32>,
+    probe: Option<super::RoutedProbeHook>,
+    probe_out: Option<&mut Option<super::RoutedProbePorts>>,
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
+    if probe.is_some_and(|p| p.force_routes || p.force_scores) {
+        return Err("streamed unified decode does not support forced router probe".into());
+    }
     let mut stacks = ExpertStacks::of(graph, planned, scope, weights, constants, form, part)?;
     let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
     let dimensions = selection.dimensions(shape, rows);
     let mut routes = graph.local_for(select, "routes", &dimensions)?;
     let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
+    let _ = super::apply_routed_probe(
+        graph,
+        select,
+        &dimensions,
+        &routes,
+        &route_weights,
+        "weights",
+        probe,
+        probe_out,
+    )?;
     let Selection { norm, router_norm, router, bias, expert_scale } = &selection;
     let BankRoute::General { select: route, .. } = layer.route() else {
         return Err("a general layer's bank holds another form's route".into());
@@ -1042,7 +1060,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         scope,
         weights,
         constants,
-        residual,
+        Some(residual),
         sum,
         rows,
         form,
@@ -1542,6 +1560,56 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
     epsilon: Argument<f32>,
     split: Option<Split<'_>>,
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
+    general_routed_with_ownership(
+        graph, entries, bank, topology, numbers, planned, scope, weights, constants, residual, sum,
+        rows, epsilon, split, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn general_routed_with_ownership<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entries: GeneralRoutedGraphEntries<'a, G>,
+    bank: LayerBank<'_, 'a, G>,
+    topology: &GeneralRoutedTopology,
+    numbers: &GeneralRoutedLayer,
+    planned: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+    residual: Option<&WorkflowTensor>,
+    sum: RoutedSum,
+    rows: &Dim,
+    epsilon: Argument<f32>,
+    split: Option<Split<'_>>,
+    owned: Option<super::OwnedExperts<'a, G>>,
+) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
+    general_routed_with_probe(
+        graph, entries, bank, topology, numbers, planned, scope, weights, constants, residual, sum,
+        rows, epsilon, split, owned, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entries: GeneralRoutedGraphEntries<'a, G>,
+    bank: LayerBank<'_, 'a, G>,
+    topology: &GeneralRoutedTopology,
+    numbers: &GeneralRoutedLayer,
+    planned: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+    residual: Option<&WorkflowTensor>,
+    sum: RoutedSum,
+    rows: &Dim,
+    epsilon: Argument<f32>,
+    split: Option<Split<'_>>,
+    owned: Option<super::OwnedExperts<'a, G>>,
+    probe: Option<super::RoutedProbeHook>,
+    probe_out: Option<&mut Option<super::RoutedProbePorts>>,
+) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
     let (form, shape) = (&topology.form, &numbers.shape);
     let part = bank.stacks();
     let mut streamed = StreamedLayer::of(planned, &topology.bank, numbers.bank.as_ref(), scope, bank)?;
@@ -1555,13 +1623,27 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
             let residual = residual.ok_or("a routed Front reads no residual")?;
             let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
             let Crossing { routes, weights: route_weights, normalized: into, .. } = crossing;
-            let normalized =
-                selection.select(graph, select, residual, [routes, route_weights], form, shape, rows, epsilon)?;
+            let (masked_routes, normalized) = if let Some(own) = owned {
+                if own.rebase {
+                    return Err("streamed general routed Front requires global-ID ownership (rebase = false)".into());
+                }
+                let dimensions = selection.dimensions(shape, rows);
+                let mut routes_local = graph.local_for(select, "routes", &dimensions)?;
+                let normalized =
+                    selection.select(graph, select, residual, [&mut routes_local, route_weights], form, shape, rows, epsilon)?;
+                let masked = own.filter_routes(graph, rows, &shape.selected, routes_local.tensor())?;
+                graph.store(&masked, routes)?;
+                (masked, normalized)
+            } else {
+                let normalized =
+                    selection.select(graph, select, residual, [routes, route_weights], form, shape, rows, epsilon)?;
+                (routes.tensor().clone(), normalized)
+            };
             let input =
                 expert_input(graph, latent_down, planned, scope, weights, constants, normalized, rows, form, shape)?;
             graph.store(&input, into)?;
             let sequence = match layer {
-                Some(layer) => layer.request(graph, routes.tensor(), rows, constants)?,
+                Some(layer) => layer.request(graph, &masked_routes, rows, constants)?,
                 None => None,
             };
             return Ok((residual.clone(), sequence));
@@ -1569,7 +1651,9 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
         // A back after its merge set's pass: its rows' experts are the pass's,
         // at the positions its rows of the merged positions name.
         (Some(Split::Combine(back, blocks)), _) if !decode => {
-            let residual = residual.ok_or("a routed Combine reads no residual")?;
+            if residual.is_none() && (shared.is_some() || !matches!(sum, RoutedSum::Branch)) {
+                return Err("a routed Combine reads no residual".into());
+            }
             let output = combine(
                 graph, shared, scatter, latent_up, planned, scope, weights, constants, residual, sum,
                 &back.pass(blocks), back.crossing.weights.tensor(), rows, form, shape, epsilon, None,
@@ -1583,7 +1667,7 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
             let residual = residual.ok_or("a routed unified decode layer reads no residual")?;
             return unified_decode_general(
                 graph, layer, select, experts, down, shared, latent_down, latent_up, planned, scope, part, weights,
-                constants, residual, sum, rows, form, shape, epsilon,
+                constants, residual, sum, rows, form, shape, epsilon, probe, probe_out,
             );
         }
     }
@@ -1594,6 +1678,16 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
         let dimensions = selection.dimensions(shape, rows);
         let mut routes = graph.local_for(select, "routes", &dimensions)?;
         let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
+        let (effective_routes, effective_weights) = super::apply_routed_probe(
+            graph,
+            select,
+            &dimensions,
+            &routes,
+            &route_weights,
+            "weights",
+            probe,
+            probe_out,
+        )?;
         let normalized = selection.select(
             graph,
             select,
@@ -1606,13 +1700,20 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
         )?;
         let input =
             expert_input(graph, latent_down, planned, scope, weights, constants, normalized, rows, form, shape)?;
+        let (group_routes, group_experts) = if let Some(own) = owned {
+            let local_routes = own.filter_routes(graph, rows, &shape.selected, &effective_routes)?;
+            let group_experts = if own.rebase { Dim::from(own.end - own.start) } else { shape.experts.clone() };
+            (local_routes, group_experts)
+        } else {
+            (effective_routes, shape.experts.clone())
+        };
         let pass = super::grouped::class(
             graph,
             group,
-            [routes.tensor(), &input],
+            [&group_routes, &input],
             stacks.tensors(),
             rows,
-            [&shape.experts, &shape.selected],
+            [&group_experts, &shape.selected],
             constants,
             |graph, grouped| expand(graph, experts, &stacks, grouped, form, shape, topology.chunk_div),
         )?;
@@ -1625,10 +1726,10 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
             scope,
             weights,
             constants,
-            residual,
+            Some(residual),
             sum,
             &pass,
-            route_weights.tensor(),
+            &effective_weights,
             rows,
             form,
             shape,
@@ -1637,18 +1738,31 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
         )?;
         return Ok((output, None));
     }
+    if streamed.is_some() && probe.is_some_and(|p| p.force_routes || p.force_scores) {
+        return Err("streamed general routed decode does not support forced router probe".into());
+    }
     let residual = residual.ok_or("a routed decode layer reads no residual")?;
     let (routes_tensor, weights_tensor, base, input, reads, experts_read, mut waiting) = {
             let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
             let dimensions = selection.dimensions(shape, rows);
             let mut routes = graph.local_for(select, "routes", &dimensions)?;
             let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
+            let (effective_routes, effective_weights) = super::apply_routed_probe(
+                graph,
+                select,
+                &dimensions,
+                &routes,
+                &route_weights,
+                "weights",
+                probe,
+                probe_out,
+            )?;
             // A bank-served launch selects, resolves and assigns each choice's
             // source, its landing launch sources the absent choices, and its decode reads
             // where the sources name (`E` = `BANK`); a resident one reads the expert
             // stacks by expert.
             // The streamed layer and what its route leaves its later entries.
-            let (normalized, reads, experts_read, waiting) = match &mut streamed {
+            let (routes_tensor, normalized, reads, experts_read, waiting) = match &mut streamed {
                 Some(layer) => {
                     let Selection { norm, router_norm, router, bias, expert_scale } = &selection;
                     let BankRoute::General { select: route, .. } = layer.route() else {
@@ -1708,7 +1822,7 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
                         },
                     )?;
                     let reads = layer.reads(graph, &ports, &locals, constants)?;
-                    (selected.value, reads, bank.records.clone(), Some((layer, RoutedStep { ports, locals, routing })))
+                    (effective_routes, selected.value, reads, bank.records.clone(), Some((layer, RoutedStep { ports, locals, routing })))
                 }
                 None => {
                     let normalized = selection.select(
@@ -1727,7 +1841,15 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
                         down: stacks.down.tensor(),
                     };
                     let reads = DecodeReads::resident(graph, rows, &shape.selected, stacks, constants)?;
-                    (normalized, reads, shape.experts.clone(), None)
+                    if let Some(own) = owned {
+                        if !own.rebase {
+                            return Err("resident ExpertOwned general decode requires rebase = true".into());
+                        }
+                        let local_routes = own.filter_routes(graph, rows, &shape.selected, &effective_routes)?;
+                        (local_routes, normalized, reads, Dim::from(own.end - own.start), None)
+                    } else {
+                        (effective_routes, normalized, reads, shape.experts.clone(), None)
+                    }
                 }
             };
             // Enqueue the shared expert (`SumBase::of`) immediately after
@@ -1740,7 +1862,7 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
                 scope,
                 weights,
                 constants,
-                residual,
+                Some(residual),
                 sum,
                 rows,
                 form,
@@ -1751,8 +1873,8 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
             let input =
                 expert_input(graph, latent_down, planned, scope, weights, constants, normalized, rows, form, shape)?;
             (
-                routes.tensor().clone(),
-                route_weights.tensor().clone(),
+                routes_tensor,
+                effective_weights,
                 base,
                 input,
                 reads,

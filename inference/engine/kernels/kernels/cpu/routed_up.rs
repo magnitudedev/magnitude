@@ -26,7 +26,6 @@ fn routed_up_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 
     let expert = cx.arg_routes().get([row, slot]);
     let sources = cx.arg_sources();
     let up_scale = cx.arg_up_scale();
-    let scale = routed::scale_factor(cx.dim_us(), |e| up_scale.get([e]), expert);
     // SAFETY: each work item writes its own features of its own choice.
     let mut out = unsafe { cx.result_0().span_mut([row, slot, rows.start], rows.len()) };
     // A choice its slot map names no record for reads none: a zero product.
@@ -34,6 +33,7 @@ fn routed_up_rows<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 
         out.fill(0.0);
         return;
     };
+    let scale = routed::scale_factor(cx.dim_us(), |e| up_scale.get([e]), expert);
     let (bank, tier) = (cx.arg_expert_up(), cx.arg_tier_up());
     let up = place.of(&bank, &tier);
     routed::activated_into::<E::A>(

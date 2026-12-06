@@ -56,7 +56,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .head_store
             .as_ref()
             .ok_or("a draft operation without a draft store")?;
-        let binding = advance.bindings();
+        build_block_slot(draft, store, tokens, position, proposals, advance, steps)
+    }
+}
+
+/// Build one block-drafter (DFlash / DSpark) [`BlockSlot`] for `tokens` at
+/// `position` and `steps` proposals over `store` and `advance`. Shared by
+/// single-device [`ExecutorDomain`] and rank-0 [`crate::mesh::ShardedDrafterRuntime`].
+pub(crate) fn build_block_slot(
+    draft: &magnitude_family_contracts::DraftDefinition,
+    store: &StateStore,
+    tokens: &[TokenId],
+    position: usize,
+    proposals: &[SelectSpec],
+    advance: &TentativeAdvance,
+    steps: usize,
+) -> Result<BlockSlot, String> {
+    let binding = advance.bindings();
         let i32_of = |value: usize, what: &str| {
             i32::try_from(value).map_err(|_| format!("draft {what} exceeds i32"))
         };
@@ -187,7 +203,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             block,
         })
     }
-}
 
 /// `spans` with each span merged into its predecessor when they are
 /// adjacent and the merged span stays within one `slab_rows`-row slab.

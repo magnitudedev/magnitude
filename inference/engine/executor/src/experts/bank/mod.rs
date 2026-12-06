@@ -155,6 +155,10 @@ pub(crate) struct ExpertBank {
     /// A host tier's records' stores and the host slots they commit; none
     /// on unified memory.
     host: Option<Mutex<HostTier>>,
+    /// Whether post-startup host-tier backing (`ExpertBank::begin_host_backing`)
+    /// has already been started; makes `begin_host_backing` idempotent across
+    /// both `P = 1` (`ServedBank`) and `P >= 2` (`ShardedMeshExecutor`).
+    host_backing_started: std::sync::atomic::AtomicBool,
     /// Each layer's slot map: its view of its group's map
     /// (`BankPart::SlotMap`).
     slot_maps: Vec<Tensor>,
@@ -283,6 +287,21 @@ impl ExpertBank {
         &self.transport
     }
 
+    /// Configure static Expert-Parallelism ownership `[start, end)` on every
+    /// target streamed layer (`!layer.draft`) so `streaming_resolve` serves only
+    /// `[start, end)` on this rank, or clear masking (`None`) for unsharded `P = 1`.
+    pub(crate) fn configure_owned_experts(&self, owned: Option<(u64, u64)>) -> Result<(), String> {
+        self.watcher.configure_owned_experts(owned)
+    }
+
+    /// Latest measured per-layer [`magnitude_cost_model::ExpertLines`] for this
+    /// bank, if pricing has completed.
+    pub(crate) fn priced_lines(
+        &self,
+    ) -> Option<std::sync::Arc<[magnitude_cost_model::ExpertLines]>> {
+        self.watcher.shared().priced()
+    }
+
     /// Prepare one unified zero-switch 3-tier streamed decode flight for
     /// streamed layer `layer` over `rows` rows.
     pub(crate) fn prepare_unified_decode_flight(
@@ -334,6 +353,24 @@ impl ExpertBank {
         match &self.decode_reactor {
             Some(reactor) => reactor.drain_through(target_gen),
             None => Ok(()),
+        }
+    }
+
+    /// Highest unified decode flight generation reserved/issued on this bank's
+    /// [`DecodeReactor`] (`0` when no reactor is active or no flight was issued).
+    pub(crate) fn decode_last_issued_gen(&self) -> u64 {
+        match &self.decode_reactor {
+            Some(reactor) => reactor.last_issued_gen(),
+            None => 0,
+        }
+    }
+
+    /// Highest unified decode flight generation settled on this bank's
+    /// [`DecodeReactor`] (`0` when no reactor is active or no flight has settled).
+    pub(crate) fn decode_settled_gen(&self) -> u64 {
+        match &self.decode_reactor {
+            Some(reactor) => reactor.settled_gen(),
+            None => 0,
         }
     }
 
@@ -419,6 +456,22 @@ impl ExpertBank {
         completion: seismic::NativeGraphCompletion,
     ) {
         self.transport.register_pass_reader(key, completion);
+    }
+
+    /// Retire per-request token history and pass counters in this bank's
+    /// watcher when a logical request/sequence is closed.
+    pub(crate) fn closed(&self, request: crate::operation::RequestId) {
+        self.watcher.shared().closed(request);
+    }
+
+    /// Commit an ephemeral transactional working request's per-request watcher
+    /// history into the caller's logical request ID.
+    pub(crate) fn commit_request(
+        &self,
+        from: crate::operation::RequestId,
+        into: crate::operation::RequestId,
+    ) {
+        self.watcher.shared().merge_request(from, into);
     }
 
     /// Track an in-flight prefill `Pass` completion emitted immediately after

@@ -250,20 +250,22 @@ struct gemv_emit<false> {
     template <bool PAIRED, uint R, uint MAXM, uint LANES, typename Out>
     static void run(thread const Out &out, thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
         uint m_rows, uint rows, uint first_row, uint sub, thread const typename early<Out>::values &loaded) {
-        for (uint r = 0; r < R; ++r) {
-            for (uint m = 0; m < MAXM; ++m) {
-                if (m < m_rows) {
-                    float total = gemv_group_sum<LANES>(acc[r][m]);
-                    float total2 = PAIRED ? gemv_group_sum<LANES>(acc2[r][m]) : 0.0f;
-                    if (sub == (r * MAXM + m) % LANES && first_row + r < rows) {
-                        if constexpr (ahead<PAIRED, R, MAXM, LANES>())
-                            early<Out>::store(out, m, first_row + r, total, loaded);
-                        else
-                            emit<PAIRED>::run(out, m, first_row + r, total, total2);
+        with_static_round(out, [&](auto resolved) {
+            for (uint r = 0; r < R; ++r) {
+                for (uint m = 0; m < MAXM; ++m) {
+                    if (m < m_rows) {
+                        float total = gemv_group_sum<LANES>(acc[r][m]);
+                        float total2 = PAIRED ? gemv_group_sum<LANES>(acc2[r][m]) : 0.0f;
+                        if (sub == (r * MAXM + m) % LANES && first_row + r < rows) {
+                            if constexpr (ahead<PAIRED, R, MAXM, LANES>())
+                                early<decltype(resolved)>::store(resolved, m, first_row + r, total, loaded);
+                            else
+                                emit<PAIRED>::run(resolved, m, first_row + r, total, total2);
+                        }
                     }
                 }
             }
-        }
+        });
     }
 };
 template <>
@@ -587,20 +589,22 @@ inline void gemv_recipe_rows(thread const In &x, thread const Out &out, thread c
             }
         }
     }
-    PROJECTION_UNROLL
-    for (uint r = 0; r < outputs; ++r) {
-        const uint row = first + r;
-        if (row >= n)
-            break;
+    with_static_round(out, [&](auto resolved) {
         PROJECTION_UNROLL
-        for (uint m = 0; m < gemv_recipe_rows_max; ++m) {
-            if (m >= rows)
+        for (uint r = 0; r < outputs; ++r) {
+            const uint row = first + r;
+            if (row >= n)
                 break;
-            const float sum = simd_sum(acc[r][m]);
-            if (lane == 0u)
-                out.store(m, row, sum);
+            PROJECTION_UNROLL
+            for (uint m = 0; m < gemv_recipe_rows_max; ++m) {
+                if (m >= rows)
+                    break;
+                const float sum = simd_sum(acc[r][m]);
+                if (lane == 0u)
+                    resolved.store(m, row, sum);
+            }
         }
-    }
+    });
 }
 
 // The row GEMV of a launch whose form parameter may select the class walk
@@ -831,33 +835,35 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
     // own: every thread publishes its ranges' sum and the row's first thread
     // adds them.
     threadgroup float *sums = reinterpret_cast<threadgroup float *>(shared);
-    PROJECTION_UNROLL
-    for (uint m = 0; m < MAXM; ++m) {
-        if (m < m_rows) {
-            float own[R], own2[R];
-            PROJECTION_UNROLL
-            for (uint j = 0; j < R; ++j) {
-                own[j] = acc[j][m];
-                own2[j] = acc2[j][m];
-            }
-            // The staged activations (and the previous round) are read
-            // before the sums overwrite them.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            sums[thread_index] = gemv_pair_sum<R>(own);
-            if (PAIRED)
-                sums[threads + thread_index] = gemv_pair_sum<R>(own2);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (active && share == 0u) {
-                float part[sharers], part2[sharers];
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL
+        for (uint m = 0; m < MAXM; ++m) {
+            if (m < m_rows) {
+                float own[R], own2[R];
                 PROJECTION_UNROLL
-                for (uint s = 0; s < sharers; ++s) {
-                    part[s] = sums[within + s * span];
-                    part2[s] = PAIRED ? sums[threads + within + s * span] : 0.0f;
+                for (uint j = 0; j < R; ++j) {
+                    own[j] = acc[j][m];
+                    own2[j] = acc2[j][m];
                 }
-                emit<PAIRED>::run(out, m, n, gemv_pair_sum<sharers>(part), gemv_pair_sum<sharers>(part2));
+                // The staged activations (and the previous round) are read
+                // before the sums overwrite them.
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sums[thread_index] = gemv_pair_sum<R>(own);
+                if (PAIRED)
+                    sums[threads + thread_index] = gemv_pair_sum<R>(own2);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active && share == 0u) {
+                    float part[sharers], part2[sharers];
+                    PROJECTION_UNROLL
+                    for (uint s = 0; s < sharers; ++s) {
+                        part[s] = sums[within + s * span];
+                        part2[s] = PAIRED ? sums[threads + within + s * span] : 0.0f;
+                    }
+                    emit<PAIRED>::run(resolved, m, n, gemv_pair_sum<sharers>(part), gemv_pair_sum<sharers>(part2));
+                }
             }
         }
-    }
+    });
 }
 
 // Whether a GEMV over `w` takes the tile form.

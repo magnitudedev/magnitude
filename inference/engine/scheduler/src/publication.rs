@@ -498,7 +498,7 @@ pub struct PublicationReceiver {
 pub struct Retirement(Arc<Shared>);
 
 impl Retirement {
-    pub(crate) fn retire(self) {
+    pub fn retire(self) {
         let wake = {
             let mut state = self.0.state.lock().unwrap();
             match std::mem::replace(&mut state.retirement, RetirementState::Retired) {

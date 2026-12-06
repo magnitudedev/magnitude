@@ -1175,6 +1175,10 @@ pub(in crate::experts) struct Answer {
     /// The request's absent experts not yet answered, shared by each of
     /// their answers: the last one answers the slot.
     pub pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Shared failure latch across all absent experts of this request: once
+    /// any choice is rejected (e.g. revoked raw GPU repack handoff), the final
+    /// `file.answer` fails the slot regardless of completion order.
+    pub failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Who placed what it answers (`Extents::placer`).
     pub placer: crate::planning::Placer,
     /// The watcher's steps, whose ownership of the step's slot an answer is
@@ -1207,7 +1211,8 @@ impl Answer {
             let _woke_decode = self.transport.publish_decode_file_ready(self.layer, sequence, &self.choices, source);
             let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
             if slot {
-                self.file.answer(sequence, 0, false);
+                let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
+                self.file.answer(sequence, 0, failed);
                 self.transport.notify_decode_file_ready();
                 self.steps.events().notify();
             }
@@ -1224,19 +1229,24 @@ impl Answer {
         let source = host_source(self.placer, record as usize);
         let sequence = self.sequence;
         self.steps.while_owned(sequence, |_| {
-            for &choice in &self.choices {
-                self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, source);
-            }
             let woke_decode = self.transport.publish_decode_file_ready_raw(self.layer, sequence, &self.choices, source, raw);
+            let effective_source = if woke_decode { source } else { -1 };
+            for &choice in &self.choices {
+                self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, effective_source);
+            }
+            if !woke_decode {
+                self.failed.store(true, std::sync::atomic::Ordering::Release);
+            }
             let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
             if slot {
-                self.file.answer(sequence, 0, false);
+                let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
+                self.file.answer(sequence, 0, failed);
                 self.transport.notify_decode_file_ready();
             }
             if slot || woke_decode {
                 self.steps.events().notify();
             }
-            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, 1, slot as i64));
+            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, i64::from(woke_decode), slot as i64));
         });
         self.parks.settle();
     }
@@ -1495,5 +1505,129 @@ mod tests {
         drop(hold);
         assert_eq!(ended.get(), Some(true), "dropping RawH2dHold must complete ended");
         assert_eq!(map.load(0), 0, "HostTier map must publish tier record once hold drops");
+    }
+
+    /// Astra `m957t4` #1: when one choice's `Answer::publish_raw` is rejected
+    /// (revoked/unauthorized raw handoff) in a multi-choice file request, the
+    /// final `file.answer` MUST fail the exchange slot regardless of whether
+    /// the rejected `publish_raw` completes before or after an ordinary
+    /// `Answer::publish`.
+    #[test]
+    fn answer_publish_raw_rejection_fails_slot_in_both_completion_orders() {
+        use crate::experts::compute::{ComputeThreads, HostCompute};
+        use crate::experts::exchange::{Answer as ExchangeAnswer, ExchangeTable, Pulse};
+        use crate::experts::transport::ExpertTransport;
+        use crate::experts::watcher::Steps;
+        use crate::experts::Parks;
+        use crate::planning::{FlightDepth, Placer};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let device =
+            crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
+                .unwrap();
+        let host_compute = HostCompute::start(Vec::new(), &ComputeThreads::placeable(1)).unwrap();
+        let compute = host_compute.handle();
+
+        for reject_first in [true, false] {
+            let charges = seismic::Charges::tally(&device);
+            let file_desc = magnitude_kernels::SlotTable::file(4, 2);
+            let file_tensor = Tensor::words(&charges, Element::i32(), &[file_desc.words()]).unwrap();
+            let file = ExchangeTable::new(file_tensor, file_desc, &Pulse::of(BackendName::Cpu)).unwrap();
+            let steps = Arc::new(Steps::new(FlightDepth::SERIAL, 1, Pulse::of(BackendName::Cpu)));
+            let events = steps.events().clone();
+            let parks = Arc::new(Parks::new(
+                seismic::Timeline::new(&device).unwrap(),
+                Vec::new(),
+                events.clone(),
+            ));
+            // Registry-only transport (no active unified decode flight):
+            // `publish_decode_file_ready_raw` always rejects and returns `false`.
+            let transport = ExpertTransport::new(None);
+            let seq = steps.begin_group(1, None);
+            steps.own_played(seq);
+
+            let mut host = HostRecords::new(
+                1,
+                1,
+                vec![(0, 2, None)],
+                Resolution::AfterStore,
+                (0, 0),
+                Arc::new(InboundTable::new(&[2])),
+            );
+            let crate::experts::host_records::Claim::Taken(grant) =
+                host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true))
+            else {
+                panic!("claim ready tier record");
+            };
+            let ended = Ended::new(&events);
+            let hold = RawH2dHold::direct(
+                grant,
+                Vec::new(),
+                Arc::new(LandingAccount::default()),
+                compute.clone(),
+                ended.clone(),
+                || {},
+            );
+            let raw = RawFileEntry {
+                tier_record: 0,
+                regions: Vec::new(),
+                hold: Some(hold),
+                urgency: Urgency::waited(),
+                ended: ended.clone(),
+            };
+
+            let pending = Arc::new(AtomicUsize::new(2));
+            let failed = Arc::new(AtomicBool::new(false));
+            let ans_raw = Answer {
+                layer: 0,
+                file: file.clone(),
+                sequence: seq,
+                choices: vec![0],
+                pending: Arc::clone(&pending),
+                failed: Arc::clone(&failed),
+                placer: Placer::Tier,
+                steps: Arc::clone(&steps),
+                parks: Arc::clone(&parks),
+                transport: Arc::clone(&transport),
+            };
+            let ans_plain = Answer {
+                layer: 0,
+                file: file.clone(),
+                sequence: seq,
+                choices: vec![1],
+                pending: Arc::clone(&pending),
+                failed: Arc::clone(&failed),
+                placer: Placer::Tier,
+                steps: Arc::clone(&steps),
+                parks: Arc::clone(&parks),
+                transport: Arc::clone(&transport),
+            };
+
+            if reject_first {
+                ans_raw.publish_raw(0, raw);
+                assert_eq!(file.answer_of(seq, 0), None, "slot must not answer while 1 choice pending");
+                ans_plain.publish(Some(1));
+            } else {
+                ans_plain.publish(Some(1));
+                assert_eq!(file.answer_of(seq, 0), None, "slot must not answer while 1 choice pending");
+                ans_raw.publish_raw(0, raw);
+            }
+
+            assert_eq!(
+                file.load(seq, 0, constants::FILE_ENTRY(0) + constants::FILE_RECORD),
+                -1,
+                "rejected raw choice must store -1 (reject_first={reject_first})"
+            );
+            assert_eq!(
+                file.answer_of(seq, 0),
+                Some(ExchangeAnswer::Failed),
+                "final slot answer must be Failed in both completion orders (reject_first={reject_first})"
+            );
+            assert_eq!(
+                ended.get(),
+                Some(false),
+                "rejected RawH2dHold must drop immediately (reject_first={reject_first})"
+            );
+        }
     }
 }

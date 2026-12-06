@@ -1304,7 +1304,7 @@ impl Prefetch {
                 let landing = core.landing_with_leads(grant, staged, ticket.tensor_leads());
                 let tensor_count = landing.tensors.len();
                 let group = core.layers[naming.layer].group;
-                let gpu_repack = serving.transport.has_gpu_repack(naming.layer, group);
+                let gpu_repack = serving.transport.has_gpu_repack(naming.layer, group, naming.sequence);
                 if gpu_repack {
                     // Direct raw-GGUF H2D + GPU `repack_weight` + full-duplex
                     // D2H HostTier warming path: publish raw pinned-staging

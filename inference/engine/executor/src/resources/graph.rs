@@ -157,6 +157,32 @@ impl NativeGraphPool {
         true
     }
 
+    /// Construct a single-activation, single-output-slot [`NativeGraphPool`]
+    /// backed by a tallied [`NativeExecutionArena`] for a standalone component
+    /// (such as rank-0 `ShardedDrafterRuntime`).
+    pub(crate) fn single_tallied(
+        domain: ResourceDomainId,
+        family: &NativeGraphFamily,
+        charges: &seismic::Charges,
+        outputs: Outputs,
+    ) -> Result<Self, super::AllocationError> {
+        let workspace_bytes = family.workspace_bytes();
+        let arena = NativeExecutionArena::new(charges, workspace_bytes)
+            .map_err(super::AllocationError::Tensor)?;
+        let charge = crate::NativeGraphCharge {
+            workspace_bytes,
+            sync_bytes: family.sync_bytes(),
+            output_bytes: family.output_bytes(),
+            upload_regions: vec![family.upload_bytes()],
+            mirrors_upload: family.mirrors_upload(),
+            activations: 1,
+            output_slots: 1,
+            committed_bytes: 0,
+            graphs: family.graphs(),
+        };
+        Self::new(domain, family, &charge, &arena, charges, outputs, 1)
+    }
+
     /// Per-contract claim demand [`Self::grow`] of `slots` allocates, from
     /// the single runtime footprint authority (`seismic::UploadRegionFootprint`),
     /// routing output arenas to `DeviceOnly` or `Shared` according to `self.outputs`.
@@ -519,6 +545,40 @@ impl VisionGraphPool {
         let class = self.class_mut(patch_rows).map_err(VisionGrowth::Class)?;
         let slot = Claimed::allocate(device, held, |charges| class.family.new_output_slot(charges).map_err(VisionGrowth::Device))?;
         class.output.borrow_mut().push(slot);
+        class.outputs += 1;
+        Ok(())
+    }
+
+    /// Allocate one more activation slot of the class of `patch_rows` directly
+    /// under `charges` (for sharded rank-0 vision runtime without a host ledger).
+    pub(crate) fn grow_activation_tallied(
+        &mut self,
+        charges: &seismic::Charges,
+        patch_rows: u64,
+    ) -> Result<(), VisionGrowth> {
+        let class = self.class_mut(patch_rows).map_err(VisionGrowth::Class)?;
+        let slot = class
+            .family
+            .new_slot(charges, &class.upload_regions())
+            .map_err(VisionGrowth::Device)?;
+        class.workspace.borrow_mut().push(Claimed::under_class(slot));
+        class.activations += 1;
+        Ok(())
+    }
+
+    /// Allocate one more output slot of the class of `patch_rows` directly
+    /// under `charges` (for sharded rank-0 vision runtime without a host ledger).
+    pub(crate) fn grow_output_tallied(
+        &mut self,
+        charges: &seismic::Charges,
+        patch_rows: u64,
+    ) -> Result<(), VisionGrowth> {
+        let class = self.class_mut(patch_rows).map_err(VisionGrowth::Class)?;
+        let slot = class
+            .family
+            .new_output_slot(charges)
+            .map_err(VisionGrowth::Device)?;
+        class.output.borrow_mut().push(Claimed::under_class(slot));
         class.outputs += 1;
         Ok(())
     }

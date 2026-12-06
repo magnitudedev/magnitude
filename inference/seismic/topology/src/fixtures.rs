@@ -285,6 +285,7 @@ pub fn uuid(hex: &str) -> [u8; 16] {
 /// (each one's size and whether it is device-local), its memory `layout`,
 /// and whose largest allocation is `max_allocation`: the report's
 /// `min(maxMemoryAllocationSize, maxBufferSize)`, as the backend reads it.
+#[allow(clippy::too_many_arguments)]
 pub fn vulkan(
     uuid: [u8; 16],
     name: &str,
@@ -399,6 +400,7 @@ fn rtx3090_cuda_of(uuid: [u8; 16], usable: u64) -> CudaReport {
             },
             kinds: Vec::new(),
             properties: None,
+            peers: Vec::new(),
         },
     )
 }
@@ -568,6 +570,7 @@ pub fn gb10() -> Reports {
             memory: CudaMemory::Host,
             kinds: Vec::new(),
             properties: None,
+            peers: Vec::new(),
         },
     ));
     reports.vulkan.push(vulkan(
@@ -788,6 +791,7 @@ pub fn a10_8q() -> Reports {
             },
             kinds: Vec::new(),
             properties: None,
+            peers: Vec::new(),
         },
     ));
     reports.vulkan.push(vulkan(

@@ -6,7 +6,6 @@ use crate::experts::derived::{BankShape, HoldingTarget};
 use crate::memory::ledger::{CacheReclaimer, Claim, CommittedKind, DeviceLedgers, ReclaimError, Recorded};
 use crate::CompletionWake;
 use std::time::{Duration, Instant};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Whether a banked stored table is small enough (`< 2%` of the bank's live
@@ -103,9 +102,6 @@ pub(crate) struct ServedBank {
     /// Its committed claims, held for the load: a linked tier's landing
     /// rows and each holding's floor.
     _floors: Vec<Claim>,
-    /// Whether post-startup host-tier backing ([`Self::begin_host_backing`])
-    /// has already been started; makes `begin_host_backing` idempotent.
-    host_backing_started: AtomicBool,
 }
 
 impl ServedBank {
@@ -142,7 +138,6 @@ impl ServedBank {
             tables,
             finished: Mutex::default(),
             _floors: Vec::new(),
-            host_backing_started: AtomicBool::new(false),
         };
         let mut floors = Vec::new();
         if let Some(need) = served.bank.plan.landing().map_err(DomainError::invariant)? {
@@ -180,76 +175,13 @@ impl ServedBank {
     /// Whether this bank has a linked host tier with planned load-time host
     /// slots awaiting post-domain backing ([`Self::begin_host_backing`]).
     pub(crate) fn has_planned_host_tier(&self) -> bool {
-        self.bank.plan.host_slots > 0 && self.bank.host_tier().is_some()
-    }
-
-    /// Most host slots in `[0, limit]` that fit within the host tier's current
-    /// charged bytes plus `device_room` additional bytes on the device's
-    /// host-tier heap.
-    fn device_host_slots(&self, limit: u64, device_room: u64) -> u64 {
-        let counts = &self.bank.counts;
-        let above_floor = self
-            .bank
-            .host_charged()
-            .saturating_add(device_room)
-            .saturating_sub(counts.host_charge(0));
-        let shape = BankShape::new(self.bank.plan.tier_block_bytes(BankTier::Host), 0, limit, limit);
-        crate::experts::derived::target_slots(above_floor, &shape, &|s| counts.host_charge(s))
+        self.bank.has_planned_host_tier()
     }
 
     /// Start background backing of the linked host tier after domain
-    /// allocation, clamped to what the fresh post-domain `HostRam` reading
-    /// and any device-side host-tier heap budget (such as Vulkan's GTT heap)
-    /// actually admit. Any slots trimmed below `plan.host_slots` are shed
-    /// from `BankCache` immediately so no phantom `CacheKind::Bank` bytes
-    /// remain in the ledger.
+    /// allocation, delegating to [`ExpertBank::begin_host_backing`].
     pub(crate) fn begin_host_backing(&self, ledgers: &DeviceLedgers) -> Result<(), DomainError> {
-        if !self.has_planned_host_tier() || self.host_backing_started.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
-        let trimmed = seismic::return_freed_pages();
-        if trimmed > 0 {
-            tracing::info!("returned {trimmed} freed host bytes before host tier backing");
-        }
-        let host_estimate = ledgers.host().estimate();
-        let planned = self.bank.plan.host_slots;
-        let device_room = self.bank.device.host_tier_headroom();
-        let mut clamped = crate::experts::derived::clamped_host_slots(&host_estimate, &self.bank.plan);
-        if let Some(device_room) = device_room {
-            clamped = clamped.min(self.device_host_slots(planned, device_room));
-        }
-        if self.bank.cache.host_opened() {
-            self.bank.cache.fit(BankHolding::Host, self.above_floor(BankHolding::Host, clamped)?);
-        } else if clamped > 0 {
-            let ledger = ledgers.host();
-            while clamped > 0 {
-                let bytes = self.above_floor(BankHolding::Host, clamped)?;
-                match ledger.change(|keeping| {
-                    ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)
-                }) {
-                    Ok(claim) => {
-                        self.bank.cache.open_host(clamped, Some(claim));
-                        break;
-                    }
-                    Err(_) => clamped -= 1,
-                }
-            }
-        }
-        if clamped < planned {
-            tracing::info!(
-                "host tier backing clamped from {planned} to {clamped} host slots after domain allocation \
-                 (live pinned host import room {} bytes, device host-tier headroom {:?} bytes)",
-                host_estimate.pinned_import_room(),
-                device_room,
-            );
-        }
-        if clamped > 0 {
-            if let Err(error) = self.bank.back_host_to(clamped, ledgers.host().clone()) {
-                self.bank.cache.fit(BankHolding::Host, 0);
-                return Err(error);
-            }
-        }
-        Ok(())
+        self.bank.begin_host_backing(ledgers)
     }
 
     /// The pool `holding` lies in (`ExpertBankPlan::holding_storage`).
@@ -633,7 +565,7 @@ impl ElasticBank for ServedBank {
                 false => ceiling.min(sat),
             };
             if let Some(device_room) = self.bank.device.host_tier_headroom() {
-                bound = bound.min(self.device_host_slots(ceiling, device_room).max(host));
+                bound = bound.min(self.bank.device_host_slots(ceiling, device_room).max(host));
             }
             targets.push(HoldingTarget {
                 holding: BankHolding::Host,

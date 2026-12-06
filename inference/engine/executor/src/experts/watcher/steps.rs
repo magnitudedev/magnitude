@@ -344,6 +344,8 @@ struct State {
     /// (`Parks::expired`), so their seeds are never mapped
     /// (`Core::advance`). Kept until residency is past their group.
     tainted: BTreeSet<Step>,
+    /// When `running` last dropped to zero; `None` before any step has ended.
+    last_ended: Option<Instant>,
 }
 
 impl Begun {
@@ -800,6 +802,7 @@ impl Steps {
                 tainted: BTreeSet::new(),
                 windows: BTreeMap::new(),
                 cut_runs: 0,
+                last_ended: None,
             }),
             events: Arc::default(),
             frontier: AtomicU64::new(1),
@@ -916,6 +919,7 @@ impl Steps {
         };
         state.running -= 1;
         if state.running == 0 {
+            state.last_ended = Some(Instant::now());
             self.pulse.set_active(false);
         }
         state.forget();
@@ -1185,6 +1189,15 @@ impl Steps {
         first
     }
 
+    /// Claim slot ownership for test-played step `sequence` so `while_owned`
+    /// authorizes exchange answers for it.
+    #[cfg(test)]
+    pub(in crate::experts) fn own_played(&self, sequence: Step) {
+        let mut state = self.lock();
+        let idx = self.slot(sequence);
+        state.slots[idx] = Some(NonZeroU64::new(sequence).expect("sequences begin at one"));
+    }
+
     /// Step `sequence` of a group a test began ([`Self::begin_group`])
     /// ended: the frontier advanced past it where it was the least
     /// running.
@@ -1201,6 +1214,7 @@ impl Steps {
         state.group(sequence).1.ended += 1;
         state.running -= 1;
         if state.running == 0 {
+            state.last_ended = Some(Instant::now());
             self.pulse.set_active(false);
         }
     }
@@ -1338,6 +1352,18 @@ impl Steps {
     /// Whether no step runs, as of now.
     pub(super) fn idle(&self) -> bool {
         self.lock().running == 0
+    }
+
+    /// How long the load has been continuously idle since the last step ended,
+    /// or `None` while any step is running. Returns `Some(Duration::MAX)`
+    /// before any step has ever ended so idle-debounced work proceeds at once
+    /// right after load.
+    pub(super) fn idle_since_end(&self) -> Option<std::time::Duration> {
+        let state = self.lock();
+        if state.running > 0 {
+            return None;
+        }
+        Some(state.last_ended.map_or(std::time::Duration::MAX, |t| t.elapsed()))
     }
 
     /// Whether a running group is scratch-served: its requests may come

@@ -67,6 +67,15 @@ mod inventory;
 mod kernel_cache;
 mod lanes;
 pub mod memory;
+pub mod mesh;
+pub use mesh::{
+    definition_for_readout_prepare, definition_for_readout_prepare_with_owned,
+    resolve_readout_vocab, AxisSlice, ConditioningOverlay, CopyEnginePrefillSchedule,
+    DeviceGroup, LayerRouterCapture, MeshShardPlan, MeshStepOutput, MeshStepTiming,
+    MeshVerifyOutput, PipelinedPrefillFault, RankReadoutVocab, RankRouterCapture, RankShardPlan,
+    RouterForceMask, RouterProbeConfig, ShardedDrafterRuntime, ShardedMeshExecutor,
+    ShardedRankInit, ShardedVisionRuntime,
+};
 mod native;
 #[cfg(test)]
 mod ngram_steps_tests;
@@ -75,6 +84,7 @@ mod windowed_conveyor_tests;
 #[cfg(any(test, feature = "fixtures"))]
 mod test_support;
 mod operation;
+pub use operation::LaunchWork;
 mod operators;
 mod planning;
 pub mod programs;
@@ -183,7 +193,7 @@ pub use planning::{
     CandidatePool, CandidatesBinding, HostTablePlan, ImportProgramSlot, IndexerBinding,
     LowRankQueryBinding, PickedBinding,
     PooledBinding, MAX_DRAFT_PROPOSALS, MAX_IMAGE_CELLS, MarkovBinding,
-    MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
+    MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
     PassLaunches, PlanForms, PlanPrices, PlanSteps, PerLayerBinding, PerLayerEntryBinding, PlannedDevice, PlannedMethod, ProgramPlan, StreamedPrefillCosts,
     ReadoutBinding, ReadoutClassChoice, ReadoutHead, RecurrentBinding, RecurrentForm, ResolvedPolicy,
     ResourceBytes, ResourceCapacity, ResourceLimits, StepAllowances, EVALUATION_PREFILL_ROWS, PrefillAllowance, ResourcePlan, ResourcePlanner, RoutedBinding,

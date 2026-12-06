@@ -713,10 +713,12 @@ impl ExpertLines {
         if let Some(contended) = self.gpu.contended_link {
             let t_link_u_ns = t_dma_ns + self.gpu.resident.weights.get();
             let t_link_c_ns = contended.get().max(t_link_u_ns);
-            if t_link_u_ns > 0. && t_link_c_ns > 0. && effective_one_ns > 0. {
-                if (1. / t_link_c_ns) + (1. / effective_one_ns) <= (1. / t_link_u_ns) {
-                    return None;
-                }
+            if t_link_u_ns > 0.
+                && t_link_c_ns > 0.
+                && effective_one_ns > 0.
+                && (1. / t_link_c_ns) + (1. / effective_one_ns) <= (1. / t_link_u_ns)
+            {
+                return None;
             }
         }
         let effective_one = Nanoseconds::saturating(effective_one_ns * 1e-9);
@@ -1011,7 +1013,6 @@ impl ExpertLines {
     }
 }
 
-#[cfg(any(test, feature = "fixtures"))]
 impl ExpertLines {
     /// The record bytes [`Self::reference`] states its bandwidth terms at.
     pub const REFERENCE_RECORD: u64 = 1_930_000;

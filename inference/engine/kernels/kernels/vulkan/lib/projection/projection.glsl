@@ -126,6 +126,7 @@ struct projection_epilogue {
     uint width;
     uint64_t outputs;   // the rows' outputs: 0, row m's at m y0; else row m's at the element offset
                         // outputs[m] (I32, `projection_gathered`)
+    bool unrounded;     // skip `element_round(act, value)` when publishing Residual/Scatter F32 partials
 };
 
 // A weight's second-level scale (NVFP4 `.scale`, per tensor or per expert)
@@ -139,6 +140,11 @@ projection_epilogue projection_scaled(projection_epilogue out_, float first, flo
     return out_;
 }
 
+projection_epilogue projection_unrounded(projection_epilogue out_, bool unrounded) {
+    out_.unrounded = unrounded;
+    return out_;
+}
+
 // A scale port's value at `index` along its expert axis (0 for a
 // per-tensor port; `stride` that axis' stride), or 1 for an absent port
 // (static `extent` 0: the port is never read).
@@ -148,25 +154,25 @@ float projection_scale_factor(uint64_t scale, uint64_t extent, uint64_t stride, 
 
 projection_epilogue projection_store(Out y, uint64_t stride0, uint64_t stride1, uint64_t column) {
     return projection_epilogue(PROJECTION_STORE, 0, y, y, stride0, stride1, column, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 projection_epilogue projection_residual(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t residual, uint64_t residual0, uint64_t residual1, uint64_t rows) {
     return projection_epilogue(PROJECTION_RESIDUAL, act, y, y, stride0, stride1, 0ul, residual, residual0, residual1,
-        rows, 0, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        rows, 0, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 // `scatter`: `streams` hyper-connection streams of `width` columns, each the
 // residual plus the output times the stream's inject value (`inject` rows of
 // stride `inject0`); `combed`, each target stream d the residual streams
 // mixed by the comb after the inject values (sum_s comb[s, d] residual[s],
-// sources ascending) plus the output times inject[d].
+// sources ascending) plus y inject[d].
 projection_epilogue projection_scatter(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t residual, uint64_t residual0, uint64_t residual1, uint64_t rows, uint64_t inject, uint64_t inject0,
     uint streams, uint width, const bool combed) {
     return projection_epilogue(combed ? PROJECTION_SCATTER_COMBED : PROJECTION_SCATTER, act, y, y, stride0, stride1,
-        0ul, residual, residual0, residual1, rows, 0, 0.0, 1.0, 1.0, inject, inject0, streams, width, 0ul);
+        0ul, residual, residual0, residual1, rows, 0, 0.0, 1.0, 1.0, inject, inject0, streams, width, 0ul, false);
 }
 
 // An output entry's epilogue by its inject extent `inject_extent`: the
@@ -186,13 +192,13 @@ projection_epilogue projection_output(const int act, Out y, uint64_t stride0, ui
 // constant across its branches.
 projection_epilogue projection_mix_low(Out low_y, Out inject_y, uint64_t stride0, uint64_t stride1, uint streams) {
     return projection_epilogue(PROJECTION_MIX_LOW, 0, low_y, inject_y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0,
-        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul);
+        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, false);
 }
 
 // A mix site's inject values (`stream_mix_down`): 2 sigmoid(v / streams), F32.
 projection_epilogue projection_mix_inject(Out low_y, Out inject_y, uint64_t stride0, uint64_t stride1, uint streams) {
     return projection_epilogue(PROJECTION_MIX_INJECT, 0, low_y, inject_y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0,
-        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul);
+        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, false);
 }
 
 // A mix site's per-stream partials (`stream_mix_up`): column n of stream
@@ -201,38 +207,38 @@ projection_epilogue projection_mix_inject(Out low_y, Out inject_y, uint64_t stri
 projection_epilogue projection_mix(Out y, uint64_t stride0, uint64_t stride1, uint64_t x, uint64_t x0,
     uint64_t x1, uint64_t inverse, uint64_t inverse0, uint64_t norm, const int norm_kind, uint streams, uint width) {
     return projection_epilogue(PROJECTION_MIX, 0, y, y, stride0, stride1, norm, x, x0, x1, 0ul, norm_kind,
-        0.0, 1.0, 1.0, inverse, inverse0, streams, width, 0ul);
+        0.0, 1.0, 1.0, inverse, inverse0, streams, width, 0ul, false);
 }
 
 projection_epilogue projection_silu_mul(const int act, Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_SILU_MUL, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 projection_epilogue projection_glu(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_GLU, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 projection_epilogue projection_activated(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function,
-        0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 projection_epilogue projection_mul(Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_MUL, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 projection_epilogue projection_activated_mul(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t multiplier, uint64_t multiplier0, uint64_t multiplier1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED_MUL, act, y, y, stride0, stride1, 0ul, multiplier, multiplier0,
-        multiplier1, 0ul, function, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        multiplier1, 0ul, function, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 projection_epilogue projection_logits(Out y, uint64_t stride0, uint64_t stride1, float cap) {
     return projection_epilogue(PROJECTION_LOGITS, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, cap, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
 }
 
 // Where row m's outputs start (element offset): m y0, or where the
@@ -249,8 +255,9 @@ projection_epilogue projection_gathered(projection_epilogue out_, uint64_t outpu
     return out_;
 }
 
-// Publishes one output of an unpaired epilogue.
-void projection_put(projection_epilogue out_, uint m, uint n, float value) {
+// Publishes one output of an unpaired epilogue, with compile-time `unrounded`
+// so `element_round(out_.act, value)` keeps `out_.act` constant when `unrounded` is false.
+void projection_put_as(projection_epilogue out_, const bool unrounded, uint m, uint n, float value) {
 #if defined(PROJECTION_SCALED)
     value *= out_.scale;
 #endif
@@ -267,10 +274,11 @@ void projection_put(projection_epilogue out_, uint m, uint n, float value) {
     } else if (out_.kind == PROJECTION_LOGITS) {
         out_put(out_.y_f32, at, out_.cap > 0.0 ? functions_softcap(out_.cap, value) : value);
     } else if (out_.kind == PROJECTION_SCATTER || out_.kind == PROJECTION_SCATTER_COMBED) {
+        const float published = unrounded ? value : element_round(out_.act, value);
         join_scatter(out_offset(out_.y, projection_out_row(out_, m)), out_.y1,
             out_.residual + uint64_t(projection_row(out_.rows, m)) * out_.r0 * 4ul, out_.r1,
             out_.inject + uint64_t(m) * out_.inject0 * 4ul, out_.streams, out_.width,
-            out_.kind == PROJECTION_SCATTER_COMBED, uint64_t(n), element_round(out_.act, value));
+            out_.kind == PROJECTION_SCATTER_COMBED, uint64_t(n), published);
     } else if (out_.kind == PROJECTION_MIX_LOW) {
         const float v = seismic_div_rn(value, float(out_.streams));
         out_put(out_.y, at, seismic_div_rn(v, 1.0 + exp(-v)));
@@ -284,9 +292,14 @@ void projection_put(projection_epilogue out_, uint m, uint n, float value) {
         const float gate = seismic_div_rn(1.0, 1.0 + exp(-value));
         out_put(out_.y_f32, at, seismic_div_rn(gate * normalized, float(out_.streams)));
     } else {
+        const float published = unrounded ? value : element_round(out_.act, value);
         const uint64_t source = uint64_t(projection_row(out_.rows, m)) * out_.r0 + uint64_t(n) * out_.r1;
-        out_put(out_.y, at, element_f32_at(out_.residual + source * 4ul) + element_round(out_.act, value));
+        out_put(out_.y, at, element_f32_at(out_.residual + source * 4ul) + published);
     }
+}
+
+void projection_put(projection_epilogue out_, uint m, uint n, float value) {
+    projection_put_as(out_, out_.unrounded, m, n, value);
 }
 
 // Publishes one paired feature from its gate and up sums.
@@ -330,11 +343,16 @@ void projection_put_pair(projection_epilogue out_, uint m, uint n, float gate_su
     out_put(out_.y, at, activated * up);
 }
 
-void projection_emit(projection_epilogue out_, const bool paired, uint m, uint n, float first, float second) {
+void projection_emit_as(projection_epilogue out_, const bool paired, const bool unrounded, uint m, uint n, float first,
+    float second) {
     if (paired)
         projection_put_pair(out_, m, n, first, second);
     else
-        projection_put(out_, m, n, first);
+        projection_put_as(out_, unrounded, m, n, first);
+}
+
+void projection_emit(projection_epilogue out_, const bool paired, uint m, uint n, float first, float second) {
+    projection_emit_as(out_, paired, out_.unrounded, m, n, first, second);
 }
 
 // Rows of one weight tensor from row `first` (expert-stacked weights start
@@ -902,11 +920,21 @@ void projection_gemv(const int wk, const int uk, const bool paired, const uint r
         totals, totals2);
     const uint sub = SEISMIC_LANE % lanes;
     const uint first_row = projection_gemv_first_row(r_rows, lanes, tile);
-    [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
-        [[unroll]] for (uint m = 0u; m < maxm; ++m) {
-            const uint at = r * PROJECTION_GEMV_MAX_M + m;
-            if (m < m_rows && sub == (r * maxm + m) % lanes && first_row + r < rows)
-                projection_emit(out_, paired, m, first_row + r, totals[at], totals2[at]);
+    if (!out_.unrounded) {
+        [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
+            [[unroll]] for (uint m = 0u; m < maxm; ++m) {
+                const uint at = r * PROJECTION_GEMV_MAX_M + m;
+                if (m < m_rows && sub == (r * maxm + m) % lanes && first_row + r < rows)
+                    projection_emit_as(out_, paired, false, m, first_row + r, totals[at], totals2[at]);
+            }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
+            [[unroll]] for (uint m = 0u; m < maxm; ++m) {
+                const uint at = r * PROJECTION_GEMV_MAX_M + m;
+                if (m < m_rows && sub == (r * maxm + m) % lanes && first_row + r < rows)
+                    projection_emit_as(out_, paired, true, m, first_row + r, totals[at], totals2[at]);
+            }
         }
     }
 }

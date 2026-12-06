@@ -311,13 +311,26 @@ impl<'a> QualificationView<'a> {
             (Some(binding), Some(kernel)) => Some((binding, kernel)),
             _ => None,
         };
+        let vocabulary = self
+            .load
+            .weights()
+            .find(|w| {
+                w.role
+                    == magnitude_family_contracts::WeightRole {
+                        scope: magnitude_family_contracts::WeightScope::Target,
+                        kind: magnitude_family_contracts::WeightKind::Output,
+                    }
+            })
+            .map_or(self.geometry.active_vocabulary(), |w| {
+                w.shape[0].min(self.geometry.active_vocabulary())
+            });
         qualify_exit_kernels(
             charges,
             exit,
             self.plan.target().readout(),
             &self.programs.target.readout,
             features,
-            self.geometry.active_vocabulary(),
+            vocabulary,
             fixture,
         )
     }
@@ -757,6 +770,7 @@ fn qualify_recurrent(
             inject: &rows.inject(charges, 1, "attention_output", label)?,
             gated: &gated,
             output_weight: &fixture.output,
+            unrounded: 0,
             output_scale: &unit_scale(charges, kernels.output.first(), "OS", "attention_output", label)?,
             output_bound: &any_row_bound(charges, kernels.output.first(), "OB", "attention_output", label)?,
         })
@@ -1121,8 +1135,27 @@ fn distinct_routes(
     entry: &'static str,
     label: &str,
 ) -> Result<Tensor, CatalogFailure> {
+    distinct_routes_bounded(charges, rows, selected, selected, entry, label)
+}
+
+/// `[rows, selected]` routes for `routed_group`, naming distinct local experts
+/// `0..min(selected, local_experts)` and `-1` (unowned sentinel) for any
+/// remaining slots when `local_experts < selected` (e.g. `ExpertOwned` with a
+/// small per-rank expert slice).
+fn distinct_routes_bounded(
+    charges: &seismic::Charges,
+    rows: u64,
+    selected: u64,
+    local_experts: u64,
+    entry: &'static str,
+    label: &str,
+) -> Result<Tensor, CatalogFailure> {
     let k = i32::try_from(selected).map_err(|error| qualification_dynamic(entry, label, error))?;
-    let values = (0..rows).flat_map(|_| 0..k).collect::<Vec<_>>();
+    let limit = i32::try_from(local_experts.min(selected))
+        .map_err(|error| qualification_dynamic(entry, label, error))?;
+    let values = (0..rows)
+        .flat_map(|_| (0..k).map(|choice| if choice < limit { choice } else { -1 }))
+        .collect::<Vec<_>>();
     semantic_i32(charges, &[rows, selected], &values, entry, label)
 }
 
@@ -1138,7 +1171,13 @@ pub(super) fn qualify_routed(
     reads: &ExpertReads,
 ) -> Result<(), CatalogFailure> {
     let label = format!("{binding:?}");
-    let (h, e, k, s) = (binding.hidden, binding.experts, binding.selected, binding.shared);
+    let (h, e, local_e, k, s) = (
+        binding.hidden,
+        binding.experts,
+        binding.local_experts,
+        binding.selected,
+        binding.shared,
+    );
     let zeros = |element: Element, extents: &[u64]| {
         semantic_zeros(charges, element, extents, "target_routed", &label)
     };
@@ -1184,10 +1223,16 @@ pub(super) fn qualify_routed(
                 })
                 .map_err(|error| qualification_dynamic("routed_route", &label, error))
         };
-        let chosen = distinct_routes(charges, rows, k, "target_routed", &label)?;
         let (map, step) = (&reads.map, &reads.step);
         let result = if rows <= VERIFY_ROWS {
             let sources = reads.sources(charges, rows, k, &label)?;
+            let decode_routes = if reads.decode_record.is_none()
+                && matches!(kernels.decode, RoutedDecodeKernels::SharedRoute { .. })
+            {
+                distinct_routes_bounded(charges, rows, k, local_e, "target_routed", &label)?
+            } else {
+                distinct_routes(charges, rows, k, "target_routed", &label)?
+            };
             let (expert_product, shared_product, coefficient) = match &kernels.decode {
                 RoutedDecodeKernels::Expand(expand) => {
                     let expand = expand.for_rows(&at);
@@ -1195,7 +1240,7 @@ pub(super) fn qualify_routed(
                     let expanded = expand
                         .call(charges, routed_expand::Args {
                             normalized: &routed.r0,
-                            routes: &chosen,
+                            routes: &decode_routes,
                             expert_gate: &records_gate,
                             expert_up: &reads.records.up,
                             shared_gate: &shared_gate,
@@ -1229,7 +1274,7 @@ pub(super) fn qualify_routed(
                     let product = choices
                         .call(charges, routed_gate_up::Args {
                             normalized: &routed.r0,
-                            routes: &chosen,
+                            routes: &decode_routes,
                             sources: &sources,
                             expert_gate: &records_gate,
                             expert_up: &reads.records.up,
@@ -1253,7 +1298,7 @@ pub(super) fn qualify_routed(
                     inject: &inject,
                     expert_product: &expert_product,
                     shared_product: &shared_product,
-                    routes: &chosen,
+                    routes: &decode_routes,
                     sources: &sources,
                     scores: &scores,
                     coefficient: &coefficient,
@@ -1268,12 +1313,14 @@ pub(super) fn qualify_routed(
                 .value
         } else {
             let routed = route(&mut routes, &mut scores)?;
-            let blocks = grouped_blocks(rows, e, k)
+            let group_chosen =
+                distinct_routes_bounded(charges, rows, k, local_e, "routed_group", &label)?;
+            let blocks = grouped_blocks(rows, local_e, k)
                 .map_err(|error| qualification_dynamic("routed_group", &label, error))?
                 .fixed();
             let grouped = semantic_i32(charges, &[1], &[rows as i32], "routed_group", &label)?;
             let from_row = semantic_i32(charges, &[1], &[0], "routed_group", &label)?;
-            let mut counts = zeros(Element::i32(), &[e])?;
+            let mut counts = zeros(Element::i32(), &[local_e])?;
             let mut order = zeros(Element::i32(), &[blocks, TILE_ROWS])?;
             let mut inverse = zeros(Element::i32(), &[rows, k])?;
             let mut block_experts = zeros(Element::i32(), &[blocks])?;
@@ -1283,7 +1330,7 @@ pub(super) fn qualify_routed(
                 .call(charges, routed_group::Args {
                     first: &from_row,
                     rows: &grouped,
-                    routes: &chosen,
+                    routes: &group_chosen,
                     counts: &mut counts,
                     order: &mut order,
                     inverse: &mut inverse,
@@ -1429,7 +1476,13 @@ pub(super) fn qualify_general_routed(
     let scale = |extent| semantic_ones(charges, Element::f32(), &[extent], entry, &label);
     let scales = binding.scales;
     let shape = binding.shape;
-    let (h, e, k, x) = (shape.hidden, shape.experts, shape.selected, shape.expert_hidden);
+    let (h, e, local_e, k, x) = (
+        shape.hidden,
+        shape.experts,
+        shape.local_experts,
+        shape.selected,
+        shape.expert_hidden,
+    );
     let zeros =
         |element: Element, extents: &[u64]| semantic_zeros(charges, element, extents, entry, &label);
     macro_rules! failed {
@@ -1567,8 +1620,12 @@ pub(super) fn qualify_general_routed(
             ),
             _ => (normalized, base.clone()),
         };
-        let chosen = distinct_routes(charges, rows, k, entry, &label)?;
         let routed = if rows <= VERIFY_ROWS {
+            let chosen = if reads.decode_record.is_none() {
+                distinct_routes_bounded(charges, rows, k, local_e, entry, &label)?
+            } else {
+                distinct_routes(charges, rows, k, entry, &label)?
+            };
             let sources = reads.sources(charges, rows, k, &label)?;
             let product = match &kernels.experts {
                 ExpertKernels::Gated { decode, .. } => {
@@ -1628,10 +1685,12 @@ pub(super) fn qualify_general_routed(
                 .map_err(failed!("routed_down"))?
                 .value
         } else {
-            let blocks = grouped_blocks(rows, e, k).map_err(failed!("routed_group"))?.fixed();
+            let group_chosen =
+                distinct_routes_bounded(charges, rows, k, local_e, "routed_group", &label)?;
+            let blocks = grouped_blocks(rows, local_e, k).map_err(failed!("routed_group"))?.fixed();
             let grouped_rows = semantic_i32(charges, &[1], &[rows as i32], "routed_group", &label)?;
             let from_row = semantic_i32(charges, &[1], &[0], "routed_group", &label)?;
-            let mut counts = zeros(Element::i32(), &[e])?;
+            let mut counts = zeros(Element::i32(), &[local_e])?;
             let mut order = zeros(Element::i32(), &[blocks, TILE_ROWS])?;
             let mut inverse = zeros(Element::i32(), &[rows, k])?;
             let mut block_experts = zeros(Element::i32(), &[blocks])?;
@@ -1641,7 +1700,7 @@ pub(super) fn qualify_general_routed(
                 .call(charges, routed_group::Args {
                     first: &from_row,
                     rows: &grouped_rows,
-                    routes: &chosen,
+                    routes: &group_chosen,
                     counts: &mut counts,
                     order: &mut order,
                     inverse: &mut inverse,
@@ -1813,6 +1872,7 @@ fn qualify_short_conv(
                     .reshape(&[1, 1, shape.channels])
                     .map_err(|error| qualification_dynamic("short_conv_rows", &label, error))?,
                 output_weight: &output,
+                unrounded: 0,
                 output_scale: &unit_scale(charges, output_kernel.first(), "OS", "attention_output", &label)?,
                 output_bound: &any_row_bound(charges, output_kernel.first(), "OB", "attention_output", &label)?,
             })
@@ -1962,6 +2022,7 @@ fn qualify_state_space(
             inject: &semantic_zeros(charges, Element::f32(), &[1, 0], "attention_output", &label)?,
             gated: &gated,
             output_weight: &output,
+            unrounded: 0,
             output_scale: &scale(binding.scales.output)?,
             output_bound: &any_row_bound(charges, kernels.output.first(), "OB", "attention_output", &label)?,
         })
@@ -2345,6 +2406,7 @@ mod tests {
             shape: GeneralRoutedShape {
                 hidden: HIDDEN,
                 experts: EXPERTS,
+                local_experts: EXPERTS,
                 selected: SELECTED,
                 intermediate: FEATURES,
                 expert_hidden: HIDDEN,
@@ -2399,6 +2461,7 @@ mod tests {
         let fused_binding = RoutedBinding {
             hidden: HIDDEN,
             experts: EXPERTS,
+            local_experts: EXPERTS,
             selected: SELECTED,
             features: FEATURES,
             shared: SHARED,
@@ -2506,6 +2569,7 @@ mod tests {
             shape: GeneralRoutedShape {
                 hidden: HIDDEN,
                 experts: EXPERTS,
+                local_experts: EXPERTS,
                 selected: SELECTED,
                 intermediate: FEATURES,
                 expert_hidden: HIDDEN,

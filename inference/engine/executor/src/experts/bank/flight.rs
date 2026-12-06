@@ -374,7 +374,6 @@ impl FlightSlotRing {
         self.submitted_gen.load(order)
     }
 
-    #[cfg(test)]
     pub(crate) fn next_gen_peek(&self) -> u64 {
         self.next_gen.load(Ordering::Acquire)
     }

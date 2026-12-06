@@ -14,9 +14,9 @@
 use crate::kind::{KindMemory, KindReport};
 use crate::model::{
     AllocationLimit, Availability, Builder, CacheSize, DeviceMemory, DeviceTopology, Diagnostic,
-    ExecutorBuilder, ExecutorKind, ExecutorReport, Grant, GrantKind, GrantSource, Host, Limits,
-    NativeAllocations, OwnKind, OwnPath, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy,
-    Revision, StoreId, StoreKind, VolumeId,
+    ExecutorBuilder, ExecutorKind, ExecutorReport, Grant, GrantKind, GrantSource, Host,
+    InterconnectKind, Limits, NativeAllocations, OwnKind, OwnPath, PhysicalDeviceId,
+    PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
 use crate::placement::{is_window, place, Contract};
 use crate::processors::{HostNode, Processors};
@@ -122,6 +122,39 @@ pub struct CudaReport {
     pub kinds: Vec<KindReport>,
     /// Hardware properties queried from the CUDA device, when reported.
     pub properties: Option<seismic_lang::device::DeviceProperties>,
+    /// Peer-to-peer capabilities to other discovered CUDA devices, queried via
+    /// `cuDeviceCanAccessPeer` and `cuDeviceGetP2PAttribute`.
+    pub peers: Vec<CudaPeerReport>,
+}
+
+/// Peer-to-peer capability from one CUDA device to `peer_uuid`, as reported
+/// by `cuDeviceCanAccessPeer` and `cuDeviceGetP2PAttribute`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaPeerReport {
+    /// Target peer device UUID (`cuDeviceGetUuid_v2`).
+    pub peer_uuid: [u8; 16],
+    /// `cuDeviceCanAccessPeer != 0`.
+    pub can_access_peer: bool,
+    /// `CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED != 0`.
+    pub native_atomic_supported: bool,
+    /// `CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK`, when reported.
+    pub performance_rank: Option<i32>,
+    /// `CU_DEVICE_P2P_ATTRIBUTE_CUDA_ARRAY_ACCESS_SUPPORTED != 0`.
+    pub cuda_array_access_supported: bool,
+}
+
+impl CudaPeerReport {
+    /// Classify the physical interconnect fabric from standard CUDA driver
+    /// P2P capability queries without vendor/model hardcoding.
+    pub fn interconnect_kind(&self) -> InterconnectKind {
+        if !self.can_access_peer {
+            InterconnectKind::HostStaged
+        } else if self.native_atomic_supported {
+            InterconnectKind::NvLink
+        } else {
+            InterconnectKind::PcieP2p
+        }
+    }
 }
 
 /// Whose memory a CUDA device reports its memory is.
@@ -731,8 +764,10 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     }
 
     // Transfer paths: each executor's copies between host RAM and the other
-    // stores it reaches, and the CPU's file reads from each volume.
-    let mut transfers = Vec::new();
+    // stores it reaches, the CPU's file reads from each volume, and pairwise
+    // GPU-to-GPU transfers between discrete device-memory stores.
+    let mut transfers: Vec<(StoreId, StoreId, crate::model::ExecutorId, Option<InterconnectKind>)> =
+        Vec::new();
     let topology = builder.topology();
     for executor in topology.executors() {
         let mut reached: Vec<StoreId> = Vec::new();
@@ -745,19 +780,52 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             }
         }
         for store in reached {
-            transfers.push((host_ram, store, executor.id()));
-            transfers.push((store, host_ram, executor.id()));
+            transfers.push((host_ram, store, executor.id(), None));
+            transfers.push((store, host_ram, executor.id(), None));
         }
     }
     if reports.cpu.availability == Availability::Available {
         for store in topology.stores() {
             if let StoreKind::Volume(_) = store.kind() {
-                transfers.push((store.id(), host_ram, cpu));
+                transfers.push((store.id(), host_ram, cpu, None));
             }
         }
     }
-    for (from, to, by) in transfers {
-        builder.transfer(from, to, by);
+    // Pairwise GPU-to-GPU transfer paths between available discrete GPU
+    // executors owning distinct `DeviceMemory` stores on the same backend.
+    let gpu_stores: Vec<(&crate::model::Executor, StoreId)> = topology
+        .executors()
+        .iter()
+        .filter(|executor| *executor.availability() == Availability::Available)
+        .filter_map(|executor| {
+            let store = topology.stores().iter().find(|store| {
+                matches!(store.kind(), StoreKind::DeviceMemory(physical) if *physical == executor.physical())
+            })?;
+            Some((executor, store.id()))
+        })
+        .collect();
+    for &(src_exec, src_store) in &gpu_stores {
+        for &(dst_exec, dst_store) in &gpu_stores {
+            if src_store == dst_store || src_exec.backend() != dst_exec.backend() {
+                continue;
+            }
+            let interconnect = match (src_exec.selector(), dst_exec.selector()) {
+                (
+                    ExecutorSelector::Cuda { uuid: src_uuid },
+                    ExecutorSelector::Cuda { uuid: dst_uuid },
+                ) => reports
+                    .cuda
+                    .iter()
+                    .find(|cuda| cuda.uuid == src_uuid)
+                    .and_then(|cuda| cuda.peers.iter().find(|peer| peer.peer_uuid == dst_uuid))
+                    .map_or(InterconnectKind::HostStaged, CudaPeerReport::interconnect_kind),
+                _ => InterconnectKind::HostStaged,
+            };
+            transfers.push((src_store, dst_store, src_exec.id(), Some(interconnect)));
+        }
+    }
+    for (from, to, by, interconnect) in transfers {
+        builder.transfer(from, to, by, interconnect);
     }
 
     for diagnostic in &reports.diagnostics {

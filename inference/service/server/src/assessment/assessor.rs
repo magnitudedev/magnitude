@@ -835,12 +835,7 @@ pub(crate) fn model_assessment_with_tight_fit(
                 context_bytes: breakdown.context_bytes,
                 overhead_bytes: breakdown.overhead_bytes,
             },
-            placement: ModelPlacement {
-                device_bytes: placement.device_bytes,
-                host_bytes: placement.host_bytes,
-                disk_bytes: placement.disk_bytes,
-                lookup_disk_bytes: placement.lookup_disk_bytes,
-            },
+            placement: map_model_placement(&placement, facts.mesh.as_ref()),
             residency: model_residency(residency, &performance_depths(fit_context_tokens))?,
             projector,
             drafter,
@@ -1103,12 +1098,25 @@ pub(crate) fn map_model_residency(
 
 pub(crate) fn map_model_placement(
     placement: &magnitude_executor::assessment::ModelPlacement,
+    mesh: Option<&magnitude_engine::assessment::MeshAssessmentSummary>,
 ) -> ModelPlacement {
     ModelPlacement {
         device_bytes: placement.device_bytes,
         host_bytes: placement.host_bytes,
         disk_bytes: placement.disk_bytes,
         lookup_disk_bytes: placement.lookup_disk_bytes,
+        mesh: mesh.map(|m| magnitude_service_contracts::models::ModelMeshPlacement {
+            gpu_count: u32::try_from(m.gpu_count).unwrap_or(1),
+            devices: m
+                .devices
+                .iter()
+                .map(|sel| magnitude_service_contracts::HardwareDeviceId::new(sel.to_string()))
+                .collect(),
+            split_percents: m.split_percents.clone(),
+            gpu_split_bytes: m.gpu_split_bytes.clone(),
+            interconnect: m.interconnect.map(crate::assessment::environment::hardware_interconnect),
+            single_gpu_reason: m.single_gpu_reason.clone(),
+        }),
     }
 }
 

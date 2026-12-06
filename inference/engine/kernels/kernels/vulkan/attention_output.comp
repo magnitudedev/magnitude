@@ -57,12 +57,16 @@ projection_prologue projected_rows(uint g) {
 }
 
 // The residual join after the weight's second-level scale, where it has one.
+// When `unrounded != 0`, `round_A` is skipped for sharded F32 partials while
+// keeping `OUTPUT_ACT` constant so GLSL folds `element_round(OUTPUT_ACT, ...)`.
 projection_epilogue projected_output(uint g) {
-    return projection_scaled(projection_output(OUTPUT_ACT, SEISMIC_RESULT_0_OUT,
+    return projection_unrounded(projection_scaled(projection_output(
+        OUTPUT_ACT, SEISMIC_RESULT_0_OUT,
         SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN),
         SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, 0ul, SEISMIC_PTR(SEISMIC_BUFFER_INJECT),
         SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_IN), uint(SEISMIC_DIM_SN), uint(SEISMIC_DIM_D)),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_OUTPUT_SCALE), SEISMIC_DIM_OS, 0ul, 0ul), 1.0);
+        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_OUTPUT_SCALE), SEISMIC_DIM_OS, 0ul, 0ul), 1.0),
+        SEISMIC_PARAM_UNROUNDED != 0);
 }
 
 projection_weights projected_weight(uint g) {

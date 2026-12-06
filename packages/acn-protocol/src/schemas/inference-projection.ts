@@ -134,6 +134,19 @@ export const projectInferenceHardware = (
     : hardware.architecture === "x86_64" || hardware.architecture === "amd64" || hardware.architecture === "x64"
       ? "X64"
       : yield* new InferenceHardwareProjectionError({ message: `Unsupported ICN architecture ${hardware.architecture}` })
+  const readyDevices = instances.instances.flatMap(({ lifecycle }) =>
+    lifecycle._tag === "Ready"
+      ? Option.getOrElse(lifecycle.devices ?? Option.none(), () => [lifecycle.device]).map((d) => d.id)
+      : [])
+  const selectedIds = Option.getOrElse(hardware.selected_executors ?? Option.none(), () => [])
+  const activeIds = (readyDevices.length > 0
+    ? readyDevices
+    : selectedIds.length > 0
+      ? selectedIds
+      : [active.executor.id]
+  ).map((id) => LocalInferenceDeviceIdSchema.make(id))
+  const deviceSelectionMode = Option.getOrElse(hardware.device_selection_mode ?? Option.none(), () => "automatic" as const)
+  const interconnect = Option.map(hardware.interconnect ?? Option.none(), (kind) => kind === "nv_link" ? "nvlink" as const : kind)
   return {
     platform,
     architecture,
@@ -146,6 +159,9 @@ export const projectInferenceHardware = (
     totalSystemMemoryBytes: host.store.allocation_capacity_bytes,
     accelerators,
     activeDeviceId: LocalInferenceDeviceIdSchema.make(active.executor.id),
+    activeDeviceIds: activeIds,
+    deviceSelectionMode,
+    ...(Option.isSome(interconnect) ? { interconnect: interconnect.value } : {}),
     memoryDomains,
     modelStorage: Option.map(
       Option.fromNullable(hardware.volumes.find(volume => volume.roles.includes("model_store"))),

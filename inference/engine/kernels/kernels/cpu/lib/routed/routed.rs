@@ -185,7 +185,7 @@ impl Place {
 #[inline(always)]
 pub fn decode_source(rows: u64, source: impl Fn() -> i32, expert: i32) -> Option<Place> {
     match rows {
-        0 => Some(Place::Bank(expert)),
+        0 => (expert >= 0).then_some(Place::Bank(expert)),
         _ => match source() {
             -1 => None,
             record @ 0.. => Some(Place::Bank(record)),

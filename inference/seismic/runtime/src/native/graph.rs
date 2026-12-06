@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 static NEXT_NATIVE_GRAPH: AtomicU64 = AtomicU64::new(1);
+static NEXT_DAG_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub const INPUT_NODE: u32 = u32::MAX;
 const _: () = assert!(BUFFER_ALIGNMENT == seismic_memory::BUFFER_ALIGNMENT);
 
@@ -7682,6 +7683,54 @@ impl ReadyNativeGraphRun<'_> {
     }
 }
 
+/// Opaque node handle inside a multi-lane CUDA [`NativeGraphSequence`]
+/// DAG constructed via [`NativeGraphSequence::dag_run`] and
+/// [`NativeGraphSequence::push_dag_kernel`] / `push_dag_batch_mem_op` /
+/// `push_dag_memcpy_dtoh` / `push_dag_memcpy_htod`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DagNode {
+    seq_id: u64,
+    index: u32,
+}
+
+#[derive(Clone)]
+pub(super) enum DagNodeSpec {
+    Run {
+        run_range: std::ops::Range<usize>,
+        deps: Vec<usize>,
+    },
+    PassThrough {
+        deps: Vec<usize>,
+    },
+    Kernel {
+        op: seismic_cuda::DirectExternalOp,
+        deps: Vec<usize>,
+    },
+    BatchMemOp {
+        ops: Vec<(seismic_cuda::BatchOpKind, u64, u32)>,
+        deps: Vec<usize>,
+    },
+    MemcpyDtoH {
+        dst_host: usize,
+        src_dev: u64,
+        bytes: usize,
+        deps: Vec<usize>,
+    },
+    MemcpyHtoD {
+        dst_dev: u64,
+        src_host: usize,
+        bytes: usize,
+        deps: Vec<usize>,
+    },
+}
+
+struct CompileSequenceViews {
+    nodes: Vec<(usize, usize)>,
+    boundaries: Vec<Vec<TimelineOperation>>,
+    stamps: Vec<Vec<Stamp>>,
+    run_starts: Vec<usize>,
+}
+
 /// Attached graph runs queued for one submission: on Metal one command
 /// buffer, on CUDA one stream submission (one graph launch once seen). The
 /// device executes the runs in queue order, each after the previous one's
@@ -7694,6 +7743,7 @@ impl ReadyNativeGraphRun<'_> {
 /// region a queued run reads is not idle until the sequence's work
 /// completes, so no later activation takes it.
 pub struct NativeGraphSequence {
+    dag_id: u64,
     device: Arc<DeviceInner>,
     /// The queue its submission runs on.
     queue: NativeQueue,
@@ -7714,12 +7764,25 @@ pub struct NativeGraphSequence {
     /// Same-stream device-to-device copies issued immediately before the
     /// sequence's graph launches (`cuMemcpyDtoDAsync` on CUDA).
     leading_copies: Vec<super::LeadingCopy>,
+    /// External CUDA operations inserted at `run_index` (before run `0`,
+    /// between runs, or after the last run) to fuse multi-GPU collectives and
+    /// readout into a single whole-step `DirectGraph`.
+    cuda_external_ops: Vec<(usize, seismic_cuda::DirectExternalOp)>,
+    /// Explicit multi-lane DAG node specifications (zero-cost empty when using
+    /// the standard linear submission / `compile_whole_step` path).
+    dag_ops: Vec<DagNodeSpec>,
+    /// True while inside `dag_run`, preventing nested DAG mutations.
+    in_dag_run: bool,
+    /// Optional fault-injection hook for testing direct-fallback partial
+    /// enqueue: fail after issuing `n` CUDA external ops in direct mode.
+    fail_direct_after_external_ops: Option<usize>,
 }
 
 impl NativeGraphSequence {
     /// An empty sequence whose submission runs on `queue`.
     pub fn new(device: &Arc<DeviceInner>, queue: NativeQueue) -> Self {
         Self {
+            dag_id: NEXT_DAG_SEQUENCE.fetch_add(1, Ordering::Relaxed),
             device: device.clone(),
             queue,
             runs: Vec::new(),
@@ -7728,6 +7791,10 @@ impl NativeGraphSequence {
             after_transfers: Vec::new(),
             gate_waits: Vec::new(),
             leading_copies: Vec::new(),
+            cuda_external_ops: Vec::new(),
+            dag_ops: Vec::new(),
+            in_dag_run: false,
+            fail_direct_after_external_ops: None,
         }
     }
 
@@ -7809,6 +7876,193 @@ impl NativeGraphSequence {
         Ok(())
     }
 
+    fn resolve_dag_deps(&self, deps: &[DagNode]) -> Vec<usize> {
+        let mut out = Vec::with_capacity(deps.len());
+        for &dep in deps {
+            assert_eq!(
+                dep.seq_id, self.dag_id,
+                "DagNode belongs to a different NativeGraphSequence"
+            );
+            let idx = dep.index as usize;
+            assert!(
+                idx < self.dag_ops.len(),
+                "DagNode index {idx} out of range ({})",
+                self.dag_ops.len()
+            );
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    fn push_dag_spec(&mut self, spec: DagNodeSpec) -> DagNode {
+        assert!(
+            !self.in_dag_run,
+            "cannot add DAG nodes while inside NativeGraphSequence::dag_run"
+        );
+        let index = u32::try_from(self.dag_ops.len()).expect("DAG node count exceeds u32");
+        self.dag_ops.push(spec);
+        DagNode {
+            seq_id: self.dag_id,
+            index,
+        }
+    }
+
+    /// Validate `deps` and enter a multi-lane `dag_run` scope returning the
+    /// starting run index. Callers MUST finish with [`Self::finish_dag_run`] on
+    /// `Ok` or [`Self::abort_dag_run`] on `Err`.
+    pub fn begin_dag_run(&mut self, deps: &[DagNode]) -> usize {
+        assert!(
+            !self.in_dag_run,
+            "nested NativeGraphSequence::dag_run is not supported"
+        );
+        let _ = self.resolve_dag_deps(deps);
+        self.in_dag_run = true;
+        self.runs.len()
+    }
+
+    /// Complete a multi-lane `dag_run` scope started at `start_run`, binding
+    /// the runs queued inside it behind `deps` and returning its [`DagNode`].
+    pub fn finish_dag_run(&mut self, start_run: usize, deps: &[DagNode]) -> DagNode {
+        assert!(self.in_dag_run, "finish_dag_run called outside dag_run");
+        self.in_dag_run = false;
+        let resolved = self.resolve_dag_deps(deps);
+        let end_run = self.runs.len();
+        self.push_dag_spec(DagNodeSpec::Run {
+            run_range: start_run..end_run,
+            deps: resolved,
+        })
+    }
+
+    /// Abort a failed `dag_run` scope started at `start_run`, clearing `in_dag_run`.
+    pub fn abort_dag_run(&mut self, _start_run: usize) {
+        self.in_dag_run = false;
+    }
+
+    /// Queue one or more compute runs inside a multi-lane DAG depending on
+    /// `deps`, returning `(output, sink_node)`. Shared mutable allocations across
+    /// runs (e.g. KV/recurrent buffers) remain ordered automatically by
+    /// `DagOrder`.
+    pub fn dag_run<T, E>(
+        &mut self,
+        deps: &[DagNode],
+        build: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(T, DagNode), E> {
+        let start_run = self.begin_dag_run(deps);
+        match build(self) {
+            Ok(out) => {
+                let node = self.finish_dag_run(start_run, deps);
+                Ok((out, node))
+            }
+            Err(err) => {
+                self.abort_dag_run(start_run);
+                Err(err)
+            }
+        }
+    }
+
+    /// Combine multiple [`DagNode`]s into a single dependency handle with zero
+    /// extra CUDA graph nodes.
+    pub fn dag_join(&mut self, deps: &[DagNode]) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::PassThrough { deps: resolved })
+    }
+
+    /// Append an external CUDA kernel node (`cuGraphAddKernelNode_v2`) depending
+    /// on explicit predecessors `deps`.
+    ///
+    /// # Safety
+    /// Every address, module owner, and launch dimension in `op` must remain
+    /// valid through GPU completion (including quarantine).
+    pub unsafe fn push_dag_kernel(
+        &mut self,
+        op: seismic_cuda::DirectExternalOp,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::Kernel { op, deps: resolved })
+    }
+
+    /// Append a `cuGraphAddBatchMemOpNode` depending on explicit predecessors `deps`.
+    ///
+    /// # Safety
+    /// Every address in `ops` must name a valid 4-byte-aligned device or
+    /// device-mapped allocation outliving GPU completion (including quarantine).
+    pub unsafe fn push_dag_batch_mem_op(
+        &mut self,
+        ops: Vec<(seismic_cuda::BatchOpKind, u64, u32)>,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::BatchMemOp { ops, deps: resolved })
+    }
+
+    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`DtoH`) depending on explicit
+    /// predecessors `deps`.
+    ///
+    /// # Safety
+    /// `dst_host` and `src_dev` must name valid allocations of at least `bytes`
+    /// bytes (`bytes > 0`) outliving GPU completion (including quarantine).
+    pub unsafe fn push_dag_memcpy_dtoh(
+        &mut self,
+        dst_host: *mut u8,
+        src_dev: u64,
+        bytes: usize,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::MemcpyDtoH {
+            dst_host: dst_host as usize,
+            src_dev,
+            bytes,
+            deps: resolved,
+        })
+    }
+
+    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`HtoD`) depending on explicit
+    /// predecessors `deps`.
+    ///
+    /// # Safety
+    /// `dst_dev` and `src_host` must name valid allocations of at least `bytes`
+    /// bytes (`bytes > 0`) outliving GPU completion (including quarantine).
+    pub unsafe fn push_dag_memcpy_htod(
+        &mut self,
+        dst_dev: u64,
+        src_host: *const u8,
+        bytes: usize,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::MemcpyHtoD {
+            dst_dev,
+            src_host: src_host as usize,
+            bytes,
+            deps: resolved,
+        })
+    }
+
+    /// Inject a direct-fallback enqueue failure right after issuing `after_ops`
+    /// CUDA external ops (e.g., `1` = right after `start_gate` is enqueued and
+    /// before the first barrier) to verify non-blocking partial-enqueue
+    /// quarantine.
+    pub fn fail_direct_after_external_ops(&mut self, after_ops: usize) {
+        self.fail_direct_after_external_ops = Some(after_ops);
+    }
+
+    /// Insert an external CUDA operation (`BatchMemOp` or raw `Kernel`) at the
+    /// current point in the sequence (before run 0, between any two runs, or
+    /// after the last run).
+    ///
+    /// # Safety
+    /// Every address, kernel handle, parameter layout, and backing allocation
+    /// referenced by `op` must be valid for this sequence's CUDA device and
+    /// outlive GPU completion (including permanent quarantine on drain/fence
+    /// failure).
+    pub unsafe fn push_cuda_external_op(&mut self, op: seismic_cuda::DirectExternalOp) {
+        self.cuda_external_ops.push((self.runs.len(), op));
+    }
+
     /// Insert a `TimelineHost<Gate>` wait at the current point in the sequence
     /// (before the next run queued into `self`), allowing the GPU compute queue
     /// to pause on `gate >= value` while an async host/DMA reactor populates
@@ -7855,7 +8109,325 @@ impl NativeGraphSequence {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.runs.is_empty()
+        self.runs.is_empty() && self.dag_ops.is_empty()
+    }
+
+    fn prepare_compile_views(&self) -> Option<CompileSequenceViews> {
+        let crate::backends::OpenedKind::Cuda(_) = &self.device.kind else {
+            return None;
+        };
+        if self.queue != NativeQueue::Compute
+            || self.in_dag_run
+            || !self.gate_waits.is_empty()
+            || !self.after_transfers.is_empty()
+            || !self.leading_copies.is_empty()
+        {
+            return None;
+        }
+        let nodes = self
+            .runs
+            .iter()
+            .enumerate()
+            .flat_map(|(run, queued)| {
+                (0..queued.plan.topology.nodes.len()).map(move |node| (run, node))
+            })
+            .collect::<Vec<_>>();
+        let mut boundaries = vec![Vec::new(); nodes.len() + 1];
+        let stamps = vec![Vec::new(); nodes.len() + 1];
+        let mut run_starts = Vec::with_capacity(self.runs.len() + 1);
+        let mut first = 0;
+        for run in &self.runs {
+            run_starts.push(first);
+            for (position, operation) in &run.timelines {
+                boundaries[first + position].push(operation.clone());
+            }
+            if !run.stamps.is_empty() {
+                return None;
+            }
+            first += run.plan.topology.nodes.len();
+        }
+        run_starts.push(first);
+        Some(CompileSequenceViews {
+            nodes,
+            boundaries,
+            stamps,
+            run_starts,
+        })
+    }
+
+    fn finalize_compiled_whole_step(
+        self,
+        cuda_device: seismic_cuda::Device,
+        reservation: super::WholeStepGraphReservation,
+        graph: seismic_cuda::direct::DirectGraph,
+    ) -> CompiledWholeStep {
+        let access: Box<[(Arc<Allocation>, bool)]> = merge_access(self.access)
+            .into_iter()
+            .filter(|(allocation, write)| *write || !allocation.storage().read_only())
+            .collect();
+        let tracker = Arc::new(crate::driver::WholeStepTracker::default());
+        let mut has_writes = false;
+        for (allocation, write) in &access {
+            has_writes |= *write;
+            allocation.attach_whole_step(&tracker, *write);
+        }
+        let graph = Arc::new(graph);
+        let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new((
+            Arc::clone(&graph),
+            Arc::clone(&tracker),
+            reservation,
+            self.runs,
+            self.binding_leases,
+        ));
+        CompiledWholeStep {
+            device: self.device,
+            cuda_device,
+            graph,
+            tracker,
+            has_writes,
+            clean_fill_epoch: AtomicU64::new(u64::MAX),
+            clean_quarantine_epoch: AtomicU64::new(u64::MAX),
+            access,
+            retained,
+            fail_next_event_record: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
+    /// to compile this CUDA sequence with [`Self::compile_whole_step`], or
+    /// `None` if ineligible (non-CUDA, empty, timelines, stamps, gates, or
+    /// transfer waits).
+    pub fn whole_step_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
+        if !self.dag_ops.is_empty() {
+            return self.whole_step_dag_census();
+        }
+        if self.runs.is_empty() {
+            return None;
+        }
+        let views = self.prepare_compile_views()?;
+        let mut by_boundary = vec![Vec::new(); views.nodes.len() + 1];
+        for (run_idx, op) in &self.cuda_external_ops {
+            let boundary = views.run_starts[(*run_idx).min(self.runs.len())];
+            by_boundary[boundary].push(op.clone());
+        }
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &by_boundary,
+            has_cuda_external_ops: !self.cuda_external_ops.is_empty(),
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        super::cuda::whole_sequence_census(&list)
+    }
+
+    /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
+    /// to compile this multi-lane DAG CUDA sequence with
+    /// [`Self::compile_whole_step_dag`], or `None` if ineligible.
+    pub fn whole_step_dag_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
+        if self.dag_ops.is_empty() || !self.cuda_external_ops.is_empty() {
+            return None;
+        }
+        let views = self.prepare_compile_views()?;
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &[],
+            has_cuda_external_ops: false,
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        super::cuda::whole_sequence_dag_census(&list, &self.dag_ops)
+    }
+
+    /// Compile this whole-step CUDA sequence into an immutable, zero-rebuild
+    /// [`CompiledWholeStep`] replay descriptor that retains all bound
+    /// allocations and the authorizing private [`super::GraphHold`], replaying
+    /// via a single `cuGraphLaunch`.
+    ///
+    /// Authorization is checked strictly against `hold`'s private census (NEVER
+    /// the device's unrelated total graph budget). Returns `Ok(Err(self))` if
+    /// `hold` is `None`, belongs to another device, the device is not CUDA, the
+    /// sequence is ineligible, or exceeds `hold`'s private census.
+    pub fn compile_whole_step(
+        self,
+        hold: Option<&Arc<super::GraphHold>>,
+    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
+        if !self.dag_ops.is_empty() {
+            return self.compile_whole_step_dag(hold);
+        }
+        let Some(hold) = hold else {
+            return Ok(Err(self));
+        };
+        if !hold.is_for_device(&self.device) {
+            tracing::warn!("compile_whole_step refused: GraphHold belongs to a different device");
+            return Ok(Err(self));
+        }
+        if self.runs.is_empty() {
+            tracing::warn!("compile_whole_step refused: sequence has no runs");
+            return Ok(Err(self));
+        }
+        let Some(views) = self.prepare_compile_views() else {
+            tracing::warn!(
+                runs = self.runs.len(),
+                in_dag_run = self.in_dag_run,
+                gate_waits = self.gate_waits.len(),
+                after_transfers = self.after_transfers.len(),
+                "compile_whole_step refused: prepare_compile_views returned None"
+            );
+            return Ok(Err(self));
+        };
+        let crate::backends::OpenedKind::Cuda(opened) = &self.device.kind else {
+            tracing::warn!("compile_whole_step refused: device backend is not CUDA");
+            return Ok(Err(self));
+        };
+        let cuda_device = opened.service().clone();
+        let mut by_boundary = vec![Vec::new(); views.nodes.len() + 1];
+        for (run_idx, op) in &self.cuda_external_ops {
+            let boundary = views.run_starts[(*run_idx).min(self.runs.len())];
+            by_boundary[boundary].push(op.clone());
+        }
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &by_boundary,
+            has_cuda_external_ops: !self.cuda_external_ops.is_empty(),
+            whole_step_hold_budget: Some(hold.census()),
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        let Some(required_census) = super::cuda::whole_sequence_census(&list) else {
+            tracing::warn!(
+                runs = self.runs.len(),
+                "compile_whole_step refused: whole_sequence_census returned None"
+            );
+            return Ok(Err(self));
+        };
+        let Some(reservation) = hold.try_reserve_whole_step(required_census) else {
+            tracing::warn!(
+                ?required_census,
+                debited = ?hold.debited_census(),
+                capacity = ?hold.census(),
+                "compile_whole_step refused: whole-step GraphHold capacity exhausted"
+            );
+            return Ok(Err(self));
+        };
+        let _order = self
+            .device
+            .native
+            .order
+            .lock()
+            .expect("native submission order lock is never poisoned");
+        let Some(graph) = super::cuda::compile_whole_sequence(&cuda_device, required_census, &list)? else {
+            drop(_order);
+            drop(reservation);
+            return Ok(Err(self));
+        };
+        drop(_order);
+        Ok(Ok(self.finalize_compiled_whole_step(
+            cuda_device,
+            reservation,
+            graph,
+        )))
+    }
+
+    /// Compile this multi-lane DAG CUDA sequence into one reusable
+    /// [`CompiledWholeStep`] replay descriptor authorized strictly against
+    /// `hold`'s private census.
+    pub fn compile_whole_step_dag(
+        self,
+        hold: Option<&Arc<super::GraphHold>>,
+    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
+        let Some(hold) = hold else {
+            return Ok(Err(self));
+        };
+        if !hold.is_for_device(&self.device) {
+            tracing::warn!("compile_whole_step_dag refused: GraphHold belongs to a different device");
+            return Ok(Err(self));
+        }
+        if self.dag_ops.is_empty() || !self.cuda_external_ops.is_empty() {
+            tracing::warn!(
+                dag_ops = self.dag_ops.len(),
+                cuda_external_ops = self.cuda_external_ops.len(),
+                "compile_whole_step_dag refused: invalid DAG op / external op configuration"
+            );
+            return Ok(Err(self));
+        }
+        let Some(views) = self.prepare_compile_views() else {
+            tracing::warn!(
+                runs = self.runs.len(),
+                dag_ops = self.dag_ops.len(),
+                in_dag_run = self.in_dag_run,
+                gate_waits = self.gate_waits.len(),
+                after_transfers = self.after_transfers.len(),
+                "compile_whole_step_dag refused: prepare_compile_views returned None"
+            );
+            return Ok(Err(self));
+        };
+        let crate::backends::OpenedKind::Cuda(opened) = &self.device.kind else {
+            tracing::warn!("compile_whole_step_dag refused: device backend is not CUDA");
+            return Ok(Err(self));
+        };
+        let cuda_device = opened.service().clone();
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &[],
+            has_cuda_external_ops: false,
+            whole_step_hold_budget: Some(hold.census()),
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        let Some(required_census) = super::cuda::whole_sequence_dag_census(&list, &self.dag_ops) else {
+            tracing::warn!(
+                dag_ops = self.dag_ops.len(),
+                runs = self.runs.len(),
+                "compile_whole_step_dag refused: whole_sequence_dag_census returned None"
+            );
+            return Ok(Err(self));
+        };
+        let Some(reservation) = hold.try_reserve_whole_step(required_census) else {
+            tracing::warn!(
+                ?required_census,
+                debited = ?hold.debited_census(),
+                capacity = ?hold.census(),
+                "compile_whole_step_dag refused: whole-step GraphHold capacity exhausted"
+            );
+            return Ok(Err(self));
+        };
+        let _order = self
+            .device
+            .native
+            .order
+            .lock()
+            .expect("native submission order lock is never poisoned");
+        let Some(graph) = super::cuda::compile_whole_dag_sequence(
+            &cuda_device,
+            required_census,
+            &list,
+            &self.dag_ops,
+        )?
+        else {
+            drop(_order);
+            drop(reservation);
+            return Ok(Err(self));
+        };
+        drop(_order);
+        Ok(Ok(self.finalize_compiled_whole_step(
+            cuda_device,
+            reservation,
+            graph,
+        )))
     }
 
     /// Submit every queued run without waiting. The completion reports the
@@ -7887,6 +8459,12 @@ impl NativeGraphSequence {
         observed: bool,
         signal: bool,
     ) -> Result<(NativeGraphCompletion, Option<super::transfer::TransferSync>), CallError> {
+        if !self.dag_ops.is_empty() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "multi-lane DAG NativeGraphSequence must be compiled via compile_whole_step_dag, not submit()"
+                    .into(),
+            )));
+        }
         let access = merge_access(self.access);
         for (_, operation) in &self.gate_waits {
             operation.timeline.await_at(operation.value);
@@ -7937,15 +8515,34 @@ impl NativeGraphSequence {
             let boundary = run_starts[(*run_idx).min(runs.len())];
             boundaries[boundary].push(operation.clone());
         }
+        let has_cuda_external_ops = !self.cuda_external_ops.is_empty();
+        let cuda_external_ops = has_cuda_external_ops.then(|| {
+            let mut by_boundary = vec![Vec::new(); nodes.len() + 1];
+            for (run_idx, op) in self.cuda_external_ops {
+                let boundary = run_starts[run_idx.min(runs.len())];
+                by_boundary[boundary].push(op);
+            }
+            Arc::new(by_boundary)
+        });
+        if let Some(ops) = &cuda_external_ops {
+            lease.push(ops.clone());
+        }
         let list = SequenceList {
             runs: &runs,
             nodes,
             boundaries,
             stamps,
+            cuda_external_ops: cuda_external_ops.as_deref().map_or(&[], Vec::as_slice),
+            has_cuda_external_ops,
+            // Direct `submit()` carries no private whole-step `GraphHold`;
+            // whole-step sequences without a compiled descriptor fall back to
+            // direct stream launch rather than borrowing unrelated device budget.
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: self.fail_direct_after_external_ops,
             access_summary: std::sync::OnceLock::new(),
         };
-        let (submission, fence) = if signal {
-            let (sub, fence) = super::submit_signaled_after_transfers_with_copies(
+        let submit_result = if signal {
+            super::submit_signaled_after_transfers_with_copies(
                 &list,
                 &access,
                 plan_retained,
@@ -7955,10 +8552,10 @@ impl NativeGraphSequence {
                 self.queue,
                 &self.after_transfers,
                 &self.leading_copies,
-            )?;
-            (sub, Some(fence))
+            )
+            .map(|(sub, fence)| (sub, Some(fence)))
         } else {
-            let sub = super::submit_after_transfers_with_copies(
+            super::submit_after_transfers_with_copies(
                 &list,
                 &access,
                 plan_retained,
@@ -7968,14 +8565,150 @@ impl NativeGraphSequence {
                 self.queue,
                 &self.after_transfers,
                 &self.leading_copies,
-            )?;
-            (sub, None)
+            )
+            .map(|sub| (sub, None))
         };
-        // The binding leases only fixed placement until the submission
-        // recorded its fences: they end here, and a slab freed or a region
-        // shrunk from now on is released physically once the work completes.
-        drop(self.binding_leases);
-        Ok((NativeGraphCompletion { submission }, fence))
+        match submit_result {
+            Ok((submission, fence)) => {
+                // The binding leases only fixed placement until the submission
+                // recorded its fences: they end here, and a slab freed or a
+                // region shrunk from now on is released physically once the
+                // work completes. `runs` and `cuda_external_ops` are owned by
+                // `submission`'s completion-bound `BindingLease`.
+                drop(self.binding_leases);
+                Ok((NativeGraphCompletion { submission }, fence))
+            }
+            Err(err) => {
+                if matches!(err, CallError::Unfenced { .. }) {
+                    // GPU work may already be in flight with no completion
+                    // fence: permanently retain binding leases across Drop so
+                    // unquiesced GPU work cannot touch freed storage.
+                    std::mem::forget(self.binding_leases);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Immutable, pre-validated whole-step CUDA `DirectGraph` replay descriptor
+/// retaining all bound allocations, external-op module owners, and its private
+/// `GraphHold`, launching in one `cuGraphLaunch` without per-step sequence
+/// reconstruction.
+pub struct CompiledWholeStep {
+    device: Arc<DeviceInner>,
+    cuda_device: seismic_cuda::Device,
+    graph: Arc<seismic_cuda::direct::DirectGraph>,
+    tracker: Arc<crate::driver::WholeStepTracker>,
+    has_writes: bool,
+    /// Last `WholeStepTracker::fill_epoch` verified to have zero active
+    /// `NativeQueue::Fill` fences across `access` (`u64::MAX` = unverified).
+    clean_fill_epoch: AtomicU64,
+    /// Last `WholeStepTracker::global_quarantine_epoch` verified to have zero
+    /// conflicting quarantined trackers attached to any allocation in `access`.
+    clean_quarantine_epoch: AtomicU64,
+    /// Pre-filtered merged allocation access list (excluding immutable
+    /// read-only storage) consulted only when `fill_epoch` or
+    /// `global_quarantine_epoch` advances.
+    access: Box<[(Arc<Allocation>, bool)]>,
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    fail_next_event_record: std::sync::atomic::AtomicBool,
+}
+
+impl CompiledWholeStep {
+    /// Inject a post-launch event-record failure on the next [`Self::launch`]
+    /// call to verify non-blocking `Unfenced` / `Uncertain` quarantine without
+    /// deadlocking on a parked `start_gate`.
+    pub fn fail_next_event_record(&self) {
+        self.fail_next_event_record
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Launch this compiled whole-step graph on the compute stream (1
+    /// `cuGraphLaunch` + 1 `cuEventRecord`), preserving cross-queue allocation
+    /// hazards in O(1) steady-state via [`crate::driver::WholeStepTracker`] and
+    /// never synchronizing the stream on post-launch event-record failure.
+    pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
+        let permit = self
+            .tracker
+            .acquire_for_launch(self.has_writes)
+            .map_err(CallError::Execution)?;
+        let _order = self
+            .device
+            .native
+            .order
+            .lock()
+            .expect("native submission order lock is never poisoned");
+        // Re-verify terminal quarantine under submission order so a second
+        // concurrent permit on this graph or a different graph sharing a
+        // mutable binding can never issue after an unfenced fault.
+        self.tracker
+            .check_not_quarantined()
+            .map_err(CallError::Execution)?;
+        let q_epoch = crate::driver::WholeStepTracker::global_quarantine_epoch();
+        if self.clean_quarantine_epoch.load(Ordering::Acquire) != q_epoch {
+            for (allocation, write) in &self.access {
+                allocation
+                    .check_whole_step_quarantine(*write)
+                    .map_err(CallError::Execution)?;
+            }
+            self.clean_quarantine_epoch.store(q_epoch, Ordering::Release);
+        }
+        let queue = NativeQueue::Compute;
+        let fill_epoch = self.tracker.fill_epoch();
+        let mut after: Vec<Arc<dyn crate::completion::DeviceCompletion>> = Vec::new();
+        if self.clean_fill_epoch.load(Ordering::Acquire) != fill_epoch {
+            for (allocation, write) in &self.access {
+                allocation
+                    .queue_order_into(queue, *write, &mut after)
+                    .map_err(CallError::Execution)?;
+            }
+            if after.is_empty() {
+                self.clean_fill_epoch.store(fill_epoch, Ordering::Release);
+            }
+        }
+        let after_subs: Vec<&seismic_cuda::direct::DirectSubmission> = after
+            .iter()
+            .map(|fence| super::cuda::cuda_submission(fence.as_ref()))
+            .collect();
+        let inject_fail = self
+            .fail_next_event_record
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        match seismic_cuda::direct::DirectBatch::launch_whole_step_no_sync(
+            &self.cuda_device,
+            seismic_cuda::NativeStream::Compute,
+            &self.graph,
+            &after_subs,
+            inject_fail,
+        ) {
+            Ok(committed) => {
+                self.device.native.record_whole_step_replay();
+                let submission = super::NativeSubmission::from_cuda_direct(
+                    committed,
+                    Arc::clone(&self.retained),
+                );
+                let completion = submission.completion();
+                permit.finish_ok(completion, self.has_writes);
+                Ok(NativeGraphCompletion { submission })
+            }
+            Err(seismic_cuda::direct::WholeStepLaunchError::NotSubmitted(e)) => {
+                drop(permit);
+                Err(CallError::Execution(e))
+            }
+            Err(seismic_cuda::direct::WholeStepLaunchError::IssuedUnfenced(fence)) => {
+                // The GPU graph was already launched and may be parked at
+                // `start_gate`: permanently retain the graph, module owners,
+                // private `WholeStepGraphReservation`, all bound allocations,
+                // AND the whole-step encoding permit across Drop so neither host
+                // reuse nor storage reclamation can race unquiesced GPU work.
+                std::mem::forget(Arc::clone(&self.retained));
+                permit.quarantine_unfenced(fence.clone());
+                Err(CallError::Unfenced {
+                    issue: Box::new(CallError::Execution(fence.clone())),
+                    fence,
+                })
+            }
+        }
     }
 }
 
@@ -8288,6 +9021,12 @@ struct SequenceList<'a> {
     boundaries: Vec<Vec<TimelineOperation>>,
     /// Per dispatch boundary, the sampled runs' stamps there, in run order.
     stamps: Vec<Vec<Stamp>>,
+    /// Per dispatch boundary, external CUDA ops (`DirectExternalOp`) placed
+    /// there, in order. Empty when `has_cuda_external_ops == false`.
+    cuda_external_ops: &'a [Vec<seismic_cuda::DirectExternalOp>],
+    has_cuda_external_ops: bool,
+    whole_step_hold_budget: Option<GraphCensus>,
+    fail_direct_after_external_ops: Option<usize>,
     /// Per-sequence access summary for hazard scheduling (Metal and Vulkan),
     /// computed lazily on first [`DispatchList::reaches`] call so CUDA pays
     /// zero per-step cost:
@@ -8759,6 +9498,26 @@ impl DispatchList for SequenceList<'_> {
 
     fn stamps(&self, boundary: usize) -> &[Stamp] {
         &self.stamps[boundary]
+    }
+
+    fn cuda_external_ops(&self, boundary: usize) -> &[seismic_cuda::DirectExternalOp] {
+        if self.has_cuda_external_ops {
+            &self.cuda_external_ops[boundary]
+        } else {
+            &[]
+        }
+    }
+
+    fn has_cuda_external_ops(&self) -> bool {
+        self.has_cuda_external_ops
+    }
+
+    fn whole_step_hold_budget(&self) -> Option<GraphCensus> {
+        self.whole_step_hold_budget
+    }
+
+    fn fail_direct_after_external_ops(&self) -> Option<usize> {
+        self.fail_direct_after_external_ops
     }
 
     fn upload_mirror(&self, call: usize) -> Option<(&Allocation, &Allocation, u64)> {
@@ -11522,6 +12281,44 @@ mod site_resolution_tests {
         let (lease_id, lease_dep) = resolved_direct.lease.expect("direct pooled view carries SlabHold lease");
         assert_eq!(lease_id, hold.identity());
         assert_eq!(lease_dep.strong_count(), 3, "hold + two externals keep SlabHold live");
+    }
+
+    #[test]
+    fn native_graph_sequence_dag_builder_census_and_submit_guard() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let mut seq = NativeGraphSequence::new(&device, NativeQueue::Compute);
+        assert!(seq.is_empty());
+
+        let mut host_buf = [0u8; 64];
+        let gate = unsafe {
+            seq.push_dag_batch_mem_op(vec![(seismic_cuda::BatchOpKind::WaitEq, 0x1000, 1)], &[])
+        };
+        assert!(!seq.is_empty());
+
+        let (val, run_a) = seq
+            .dag_run(&[gate], |s| {
+                assert!(s.in_dag_run);
+                Ok::<_, ()>(42usize)
+            })
+            .unwrap();
+        assert_eq!(val, 42);
+        let dtoh = unsafe { seq.push_dag_memcpy_dtoh(host_buf.as_mut_ptr(), 0x2000, 64, &[run_a]) };
+        let htod = unsafe { seq.push_dag_memcpy_htod(0x3000, host_buf.as_ptr(), 64, &[gate]) };
+        let joined = seq.dag_join(&[dtoh, htod]);
+        assert_ne!(gate, joined);
+        assert_eq!(seq.dag_ops.len(), 5);
+
+        // Non-CUDA device has None census and submit() refuses multi-lane DAGs.
+        assert!(seq.whole_step_census().is_none());
+        assert!(seq.whole_step_dag_census().is_none());
+        let err = seq.submit();
+        assert!(matches!(
+            err,
+            Err(CallError::Execution(ExecutionError::SubmissionFailed(_)))
+        ));
     }
 }
 

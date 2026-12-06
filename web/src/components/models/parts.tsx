@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from "react"
 import { Skeleton } from "../ui/skeleton"
 import { ActionTooltip } from "../ui/tooltip"
+import { Switch } from "../ui/switch"
 import { ArrowSquareOutIcon, CaretDownIcon, CheckIcon, CircleNotchIcon, CubeIcon, DesktopTowerIcon, DownloadSimpleIcon, GraphicsCardIcon, HardDrivesIcon, InfoIcon, LaptopIcon, MemoryIcon, MonitorIcon, SlidersHorizontalIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatContext, formatMemoryCapacity, formatStorageSize } from "@magnitudedev/client-common"
 import { cn } from "@/lib/utils"
 import { modelLabs, type ModelLab } from "../model-logo"
-import type { MachineView, PlacementTier, QuantView } from "./view"
+import type { GpuInterconnect, MachineGpu, MachineView, PlacementTier, QuantView } from "./view"
 
 export const cardClass = "rounded-xl border border-slate-200 bg-white dark:border-slate-750 dark:bg-slate-850"
 
@@ -129,6 +130,36 @@ export function PlacementBar({ quant }: { quant: QuantView }) {
   const total = tiers.reduce((sum, tier) => sum + tier.bytes, 0)
   if (total === 0) return null
   const bits = bitWidthLabel(quant.bits)
+  const multiGpu = (quant.gpuCount ?? 1) > 1
+  const devicePhrase = (kind: PlacementTier["kind"]) => {
+    if (kind !== "Device") return tierPhrase[kind]
+    if (multiGpu) return `held across ${quant.gpuCount} GPUs`
+    return quant.singleGpuReason ? "held in GPU 1" : tierPhrase[kind]
+  }
+  const deviceHint = (kind: PlacementTier["kind"]): ReactNode | undefined => {
+    if (kind === "Lookup") return tierHint.Lookup
+    if (kind !== "Device") return undefined
+    if (multiGpu && quant.gpuSplits && quant.gpuSplits.length > 1) {
+      const equal = quant.gpuSplits.every(slice => slice.percent === quant.gpuSplits![0]!.percent)
+      if (equal) return `Split evenly across ${quant.gpuSplits.length} GPUs (${formatStorageSize(quant.gpuSplits[0]!.bytes)} each).`
+      return <span className="flex flex-col gap-0.5 tabular-nums">
+        {quant.gpuSplits.map(slice => <span key={slice.label}>{slice.label}: {formatStorageSize(slice.bytes)} ({slice.percent}%)</span>)}
+      </span>
+    }
+    if (!multiGpu && quant.singleGpuReason) return quant.singleGpuReason
+    return undefined
+  }
+  const deviceHintLabel = (kind: PlacementTier["kind"]): string | undefined => {
+    if (kind === "Lookup") return tierHint.Lookup
+    if (kind !== "Device") return undefined
+    if (multiGpu && quant.gpuSplits && quant.gpuSplits.length > 1) {
+      const equal = quant.gpuSplits.every(slice => slice.percent === quant.gpuSplits![0]!.percent)
+      if (equal) return `Split evenly across ${quant.gpuSplits.length} GPUs (${formatStorageSize(quant.gpuSplits[0]!.bytes)} each).`
+      return quant.gpuSplits.map(slice => `${slice.label}: ${formatStorageSize(slice.bytes)} (${slice.percent}%)`).join(" · ")
+    }
+    if (!multiGpu && quant.singleGpuReason) return quant.singleGpuReason
+    return undefined
+  }
   return <div>
     <p className="mb-2 text-xs font-medium text-slate-700 dark:text-slate-300">{bits ? `How ${bits} runs on your machine` : "How this model runs on your machine"}</p>
     <div className="flex gap-0.5">
@@ -136,11 +167,17 @@ export function PlacementBar({ quant }: { quant: QuantView }) {
     </div>
     <p className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-slate-500">
       {tiers.map(tier => {
-        const hint = tierHint[tier.kind]
+        const hint = deviceHint(tier.kind)
+        const hintText = deviceHintLabel(tier.kind)
         return <span key={tier.kind} className="inline-flex items-center gap-1.5 whitespace-nowrap">
           <span className={cn("size-2 rounded-full", tierColor[tier.kind], "border-solid")} />
-          <span className="font-medium text-slate-700 dark:text-slate-300">{formatStorageSize(tier.bytes)}</span>{tierPhrase[tier.kind]}
-          {hint && <ActionTooltip label={hint} trigger={<button type="button" aria-label={hint} className="inline-flex rounded-sm text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>} />}
+          <span className="font-medium text-slate-700 dark:text-slate-300">{formatStorageSize(tier.bytes)}</span>{devicePhrase(tier.kind)}
+          {hint && hintText && <ActionTooltip
+            label={hint}
+            side="bottom"
+            align="start"
+            trigger={<button type="button" aria-label={hintText} className="inline-flex rounded-sm text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-500 dark:hover:text-slate-300"><InfoIcon aria-hidden="true" className="size-3" /></button>}
+          />}
         </span>
       })}
     </p>
@@ -292,19 +329,73 @@ function MachinePhoto({ photo }: { photo: NonNullable<MachineView["photo"]> }) {
   </div>
 }
 
+export const interconnectLabel = (interconnect: GpuInterconnect | null | undefined): string | null => {
+  switch (interconnect) {
+    case "nvlink": return "NVLink"
+    case "pcie_p2p": return "PCIe P2P"
+    case "pcie": return "PCIe"
+    default: return null
+  }
+}
+
+const activeMachineGpus = (machine: MachineView): readonly MachineGpu[] => {
+  if (machine.gpus.length === 0) return []
+  const explicit = machine.gpus.some(gpu => gpu.active !== undefined)
+  if (explicit) {
+    const active = machine.gpus.filter(gpu => gpu.active)
+    return active.length > 0 ? active : [machine.gpus[machine.servingGpu] ?? machine.gpus[0]!]
+  }
+  const single = machine.gpus[machine.servingGpu]
+  return single ? [single] : machine.gpus
+}
+
+const shortGpuName = (name: string) => name.replace(/^NVIDIA\s+GeForce\s+/i, "").replace(/^AMD\s+Radeon\s+/i, "")
+
+const formatMultiGpuLine = (machine: MachineView, active: readonly MachineGpu[]): string => {
+  const link = active.length > 1 ? interconnectLabel(machine.interconnect) : null
+  const withLink = (base: string) => link ? `${base} · ${link}` : base
+  if (active.length === 1) {
+    const only = active[0]!
+    const idx = machine.gpus.indexOf(only)
+    return `${only.name} · GPU ${idx + 1} of ${machine.gpus.length}`
+  }
+  const allSame = active.every(gpu => gpu.name === active[0]!.name && gpu.memoryBytes === active[0]!.memoryBytes)
+  if (allSame) {
+    return withLink(`${active.length}× ${shortGpuName(active[0]!.name)} · ${formatMemoryCapacity(active[0]!.memoryBytes)} each`)
+  }
+  return withLink(active.map(gpu => `${shortGpuName(gpu.name)} (${formatMemoryCapacity(gpu.memoryBytes)})`).join(" + "))
+}
+
+export interface MachineGpuPickerProps {
+  readonly mode: "automatic" | "custom"
+  readonly onModeChange: (mode: "automatic" | "custom") => void
+  readonly onToggleGpu: (gpuId: string, enabled: boolean) => void
+  readonly defaultExpanded?: boolean
+}
+
 /** Single-line summary of the machine for the Models page: name, memory tiers and free disk, separated by spacing. */
 export function MachineStrip({ machine, formFactor }: { machine: MachineView; formFactor?: string }) {
-  const gpu = machine.gpus[machine.servingGpu]
+  const active = activeMachineGpus(machine)
   const several = machine.gpus.length > 1
+  const pooledBytes = active.reduce((sum, gpu) => sum + gpu.memoryBytes, 0)
   const DeviceIcon = formFactor === "Laptop" ? LaptopIcon : formFactor === "Server" ? HardDrivesIcon : formFactor === "Desktop" ? DesktopTowerIcon : MonitorIcon
+  const gpuSpecLabel = active.length > 1
+    ? `${active.length} GPUs`
+    : several
+      ? `GPU ${machine.gpus.indexOf(active[0]!) + 1}`
+      : "GPU"
   const specs = [
     ...(machine.unifiedMemoryBytes !== null ? [{ icon: MemoryIcon, value: formatMemoryCapacity(machine.unifiedMemoryBytes), label: "memory" }] : []),
-    ...(machine.unifiedMemoryBytes === null && gpu ? [{ icon: GraphicsCardIcon, value: formatMemoryCapacity(gpu.memoryBytes), label: several ? `GPU ${machine.servingGpu + 1}` : "GPU" }] : []),
+    ...(machine.unifiedMemoryBytes === null && active.length > 0 ? [{ icon: GraphicsCardIcon, value: formatMemoryCapacity(pooledBytes), label: gpuSpecLabel }] : []),
     ...(machine.unifiedMemoryBytes === null ? [{ icon: MemoryIcon, value: formatMemoryCapacity(machine.ramBytes), label: "RAM" }] : []),
     ...(machine.freeDiskBytes !== null ? [{ icon: HardDrivesIcon, value: formatStorageSize(machine.freeDiskBytes), label: "free disk" }] : []),
   ]
   const chipDetail = machine.chip && machine.chip !== machine.name ? machine.chip : null
-  const subtitle = several ? `${machine.gpus.length} GPUs` : chipDetail
+  const subtitle = several
+    ? active.length === machine.gpus.length
+      ? null
+      : `${active.length} of ${machine.gpus.length} GPUs`
+    : chipDetail
   return <div aria-label={`Your machine: ${machine.name}`} className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-500">
     <span className="inline-flex min-w-0 items-center gap-1.5">
       <DeviceIcon aria-hidden="true" className="size-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
@@ -321,31 +412,131 @@ export function MachineStrip({ machine, formFactor }: { machine: MachineView; fo
 }
 
 /** The machine everything is measured against: what it is and its numbers. */
-export function MachineCard({ machine }: { machine: MachineView }) {
-  const gpu = machine.gpus[machine.servingGpu]
+export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuPicker?: MachineGpuPickerProps }) {
+  const [drawerOpen, setDrawerOpen] = useState(gpuPicker?.defaultExpanded ?? false)
+  const active = activeMachineGpus(machine)
   const several = machine.gpus.length > 1
+  const canManage = several && Boolean(gpuPicker)
+  const pooledBytes = active.reduce((sum, gpu) => sum + gpu.memoryBytes, 0)
+  const link = interconnectLabel(machine.interconnect)
   const chipDetail = machine.chip && machine.chip !== machine.name ? machine.chip : null
-  const subtitle = several ? `${machine.gpus.length} GPUs` : chipDetail
+  const subtitle = several
+    ? active.length === machine.gpus.length
+      ? `${machine.gpus.length} GPUs`
+      : `${active.length} of ${machine.gpus.length} GPUs`
+    : chipDetail
   const parts = [
-    ...(machine.unifiedMemoryBytes !== null ? [{ icon: MemoryIcon, name: "Memory", value: formatMemoryCapacity(machine.unifiedMemoryBytes), note: null }] : []),
-    ...(machine.unifiedMemoryBytes === null && gpu ? [{ icon: GraphicsCardIcon, name: "GPU memory", value: formatMemoryCapacity(gpu.memoryBytes), note: several ? `GPU ${machine.servingGpu + 1} · ${gpu.name}` : gpu.name }] : []),
-    ...(machine.unifiedMemoryBytes === null ? [{ icon: MemoryIcon, name: "RAM", value: formatMemoryCapacity(machine.ramBytes), note: null }] : []),
-    ...(machine.freeDiskBytes !== null ? [{ icon: HardDrivesIcon, name: "Free disk", value: formatStorageSize(machine.freeDiskBytes), note: null }] : []),
+    ...(machine.unifiedMemoryBytes !== null ? [{ icon: MemoryIcon, name: "Memory", value: formatMemoryCapacity(machine.unifiedMemoryBytes) }] : []),
+    ...(machine.unifiedMemoryBytes === null && active.length > 0 ? [{ icon: GraphicsCardIcon, name: "GPU memory", value: formatMemoryCapacity(pooledBytes) }] : []),
+    ...(machine.unifiedMemoryBytes === null ? [{ icon: MemoryIcon, name: "RAM", value: formatMemoryCapacity(machine.ramBytes) }] : []),
+    ...(machine.freeDiskBytes !== null ? [{ icon: HardDrivesIcon, name: "Free disk", value: formatStorageSize(machine.freeDiskBytes) }] : []),
   ]
-  return <div className={cn(cardClass, "flex flex-wrap items-center gap-x-4 gap-y-4 px-5 py-4")}>
-    {machine.photo && <MachinePhoto photo={machine.photo} />}
-    <div className="min-w-56 flex-1">
-      <h2 className="font-heading text-base font-semibold">Your machine</h2>
-      <p className="truncate text-[14px] text-slate-700 dark:text-slate-300">{machine.name}{subtitle && <span className="text-slate-500"> · {subtitle}</span>}</p>
-      {several && <p className="mt-0.5 text-xs text-slate-500">{machine.gpus.map(entry => entry.name).join(" + ")} · models run on GPU {machine.servingGpu + 1}</p>}
+  const usable = machine.gpus.filter(gpu => !gpu.unavailableReason)
+  const enabledCount = usable.filter(gpu => gpu.active !== false).length
+  const heterogeneous = active.length > 1 && !active.every(
+    gpu => gpu.name === active[0]!.name && gpu.memoryBytes === active[0]!.memoryBytes,
+  )
+
+  const singleGpuLine = !several && active.length === 1 ? active[0]!.name : null
+  const gpuLine = several ? formatMultiGpuLine(machine, active) : singleGpuLine
+
+  return <div className={cn(cardClass, "overflow-hidden")}>
+    <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-5 py-4">
+      <div className="flex min-w-52 flex-1 items-start gap-4">
+        {machine.photo && <MachinePhoto photo={machine.photo} />}
+        <div className="min-w-0 flex-1">
+          <h2 className="font-heading text-base font-semibold leading-snug">Your machine</h2>
+          <p className="mt-1 truncate text-[13px] text-slate-700 dark:text-slate-300">
+            {machine.name}
+            {subtitle && <span className="text-slate-500"> · {subtitle}</span>}
+          </p>
+          {gpuLine && (
+            <p className="mt-0.5 flex min-w-0 items-center gap-x-1.5 text-xs text-slate-500">
+              <span className="min-w-0 truncate">{gpuLine}</span>
+              {canManage && (
+                <>
+                  <span aria-hidden="true" className="shrink-0">·</span>
+                  <button
+                    type="button"
+                    aria-expanded={drawerOpen}
+                    onClick={() => setDrawerOpen(value => !value)}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 whitespace-nowrap font-medium text-slate-700 transition-colors hover:text-slate-900 hover:underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-300 dark:hover:text-slate-100"
+                  >
+                    <span>Manage</span>
+                    <CaretDownIcon aria-hidden="true" className={cn("size-3 transition-transform", drawerOpen && "rotate-180")} />
+                  </button>
+                </>
+              )}
+            </p>
+          )}
+        </div>
+      </div>
+      <div className={cn("grid shrink-0 items-start gap-6", parts.length >= 3 ? "grid-cols-3" : "grid-cols-2")}>
+        {parts.map(part => <div key={part.name}>
+          <p className="flex items-center gap-1.5 text-[11px] text-slate-500"><part.icon className="size-3.5" />{part.name}</p>
+          <p className="mt-0.5 font-heading text-[17px] font-semibold leading-tight tabular-nums">{part.value}</p>
+        </div>)}
+      </div>
     </div>
-    <div className={cn("grid shrink-0 items-start gap-8", parts.length >= 3 ? "grid-cols-3" : "grid-cols-2")}>
-      {parts.map(part => <div key={part.name}>
-        <p className="flex items-center gap-1.5 text-xs text-slate-500"><part.icon className="size-3.5" />{part.name}</p>
-        <p className="mt-0.5 font-heading text-xl font-semibold tabular-nums">{part.value}</p>
-        {part.note && <p className="mt-0.5 text-[11px] text-slate-500">{part.note}</p>}
-      </div>)}
-    </div>
+    {several && gpuPicker && drawerOpen && (
+      <div className="space-y-3 border-t border-slate-200 bg-slate-50/40 px-5 py-3.5 dark:border-slate-750 dark:bg-slate-900/25">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <p className="text-[13px] font-medium text-slate-800 dark:text-slate-200">Automatic</p>
+            <p className="text-xs text-slate-500">Use all compatible GPUs and split models automatically based on memory and speed.</p>
+          </div>
+          <Switch
+            aria-label="Automatic GPU selection"
+            checked={gpuPicker.mode === "automatic"}
+            onCheckedChange={checked => gpuPicker.onModeChange(checked ? "automatic" : "custom")}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-slate-500">
+            <span className="font-medium uppercase tracking-wide">Detected GPUs</span>
+            {link && active.length > 1 && <span>Connected via {link}</span>}
+          </div>
+          <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850">
+            {machine.gpus.map((gpu, index) => {
+              const id = gpu.id ?? `gpu-${index}`
+              const unavailable = Boolean(gpu.unavailableReason)
+              const checked = !unavailable && gpu.active !== false
+              const lastActive = checked && enabledCount <= 1
+              return <div key={id} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <GraphicsCardIcon className="size-4 shrink-0 text-slate-400" />
+                  <div className="min-w-0">
+                    <p className={cn("truncate text-[13px] font-medium", checked ? "text-slate-800 dark:text-slate-200" : "text-slate-400 dark:text-slate-500")}>
+                      GPU {index + 1} · {gpu.name}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {formatMemoryCapacity(gpu.memoryBytes)} VRAM
+                      {gpu.backend ? ` · ${gpu.backend}` : ""}
+                      {gpu.unavailableReason && <span className="text-orange-700 dark:text-orange-300"> · {gpu.unavailableReason}</span>}
+                    </p>
+                  </div>
+                </div>
+                {gpuPicker.mode === "automatic"
+                  ? <span className="text-xs font-medium text-slate-500 dark:text-slate-400">{unavailable ? "Not used" : "Active"}</span>
+                  : <Switch
+                      aria-label={`Use GPU ${index + 1} (${gpu.name})`}
+                      checked={checked}
+                      disabled={unavailable || lastActive}
+                      onCheckedChange={next => gpuPicker.onToggleGpu(id, next)}
+                    />}
+              </div>
+            })}
+          </div>
+        </div>
+        {gpuPicker.mode === "automatic" && heterogeneous && <p className="flex items-start gap-1.5 text-xs text-slate-500">
+          <InfoIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-slate-400" />
+          <span>Mismatched GPUs are balanced automatically. Faster or larger GPUs take a larger share of each model.</span>
+        </p>}
+        {gpuPicker.mode === "custom" && <p className="text-xs text-slate-500">
+          Toggle individual GPUs on or off. Model fit and speed estimates update immediately for your selected GPUs.
+        </p>}
+      </div>
+    )}
   </div>
 }
 

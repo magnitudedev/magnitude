@@ -719,10 +719,21 @@ pub(super) async fn request_prices(
 }
 
 pub(super) fn load_plan(preview: &LoadPreview) -> Result<ModelLoadPlan, ModelOperationFailure> {
+    let device = load_device(preview.device, preview.backend);
+    let devices = if preview.devices.is_empty() {
+        vec![device.clone()]
+    } else {
+        preview
+            .devices
+            .iter()
+            .map(|&sel| load_device(sel, preview.backend))
+            .collect()
+    };
     Ok(ModelLoadPlan {
         context_window_tokens: context_window_tokens(preview.context_tokens)?,
         required_memory_bytes: preview.required_bytes,
-        device: load_device(preview.device, preview.backend),
+        device,
+        devices,
     })
 }
 
@@ -1543,12 +1554,37 @@ impl EngineResidency {
                     ModelOperationFailure::new("worker_census_invalid", error.to_string(), false)
                 })?;
             let device = load_device(ready_info.device, ready_info.backend);
+            let devices: Vec<ModelLoadDevice> = if ready_info.active_devices.is_empty() {
+                vec![device.clone()]
+            } else {
+                ready_info
+                    .active_devices
+                    .iter()
+                    .map(|&sel| load_device(sel, ready_info.backend))
+                    .collect()
+            };
+            let mesh = if devices.len() > 1 || ready_info.single_gpu_reason.is_some() {
+                Some(magnitude_service_contracts::models::ModelMeshPlacement {
+                    gpu_count: u32::try_from(devices.len()).unwrap_or(1),
+                    devices: devices.iter().map(|d| d.id.clone()).collect(),
+                    split_percents: ready_info.split_percents.clone(),
+                    gpu_split_bytes: Vec::new(),
+                    interconnect: ready_info
+                        .interconnect
+                        .map(crate::assessment::environment::hardware_interconnect),
+                    single_gpu_reason: ready_info.single_gpu_reason.clone(),
+                })
+            } else {
+                None
+            };
             let (host, client, _) = ready.into_parts();
-            tracing::info!(device = %device.id, "model ready");
+            tracing::info!(device = %device.id, active_devices = devices.len(), "model ready");
             Ok(PreparedResidency {
                 package_ids: effective_resolved.package_ids.clone(),
                 allocation,
                 device,
+                devices,
+                mesh,
                 worker,
                 resident: ResidentEngine {
                     host,

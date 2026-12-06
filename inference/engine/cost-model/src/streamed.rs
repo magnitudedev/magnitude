@@ -488,6 +488,7 @@ impl StreamedLayers {
     /// multi-row verify bursts do not starve read-ahead staging, while
     /// `reserve` covers both `ahead` and the single-row decode step's victim
     /// release wait without wasting bank slots.
+    #[allow(clippy::too_many_arguments)]
     pub fn path_records(
         &self,
         read: ReadLine,

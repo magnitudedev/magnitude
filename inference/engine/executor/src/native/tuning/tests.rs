@@ -366,6 +366,32 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
             vocabulary
         );
     }
+
+    // Compute-sharded readout over a physically `AxisSlice::Full` output.weight:
+    // both `HeadRowsTuning` and `SelectedRowsTuning` must specialize `V` to the
+    // declared `rows` shard width (e.g. `active_vocabulary()`), never the full
+    // physical `output.weight` row count.
+    let shard_vocab = vocabulary / 2;
+    let sharded_head = readout::HeadRowsTuning {
+        rows: Some(shard_vocab),
+        ..separate
+    };
+    let sharded_selected = readout::SelectedRowsTuning {
+        norm: Element::f16(),
+        weight: Element::f16(),
+        activation: Element::bf16(),
+        epsilon: 1e-6,
+        rows: Some(shard_vocab),
+    };
+    for statics in [
+        sharded_head.statics(&inputs).unwrap(),
+        sharded_selected.statics(&inputs).unwrap(),
+    ] {
+        assert_eq!(
+            statics.iter().find(|(name, _)| *name == "V").unwrap().1,
+            shard_vocab
+        );
+    }
 }
 
 #[test]
@@ -5331,4 +5357,219 @@ fn shared_project_rows_and_segments_qualify_all_callers_and_stack_real_weights()
         );
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn expert_owned_routed_kernels_separate_global_and_local_experts() {
+    use crate::planning::fixtures::{RoutedShape as FixtureRoutedShape, routed_fixture_definition};
+    use crate::planning::RoutedBinding;
+    use crate::{Expansion, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape};
+    use super::general_routed::{
+        RoutedDownTuning, RoutedExpandDecodeTuning, RoutedExpertTilesTuning, RoutedGateUpTuning,
+        RoutedGatedTilesTuning, RoutedSelectTuning, RoutedUpTilesTuning, RoutedUpTuning,
+        routing_shape,
+    };
+    use super::routed::{
+        RoutedChoicesTuning, RoutedExpertsTuning, RoutedGroupTuning, RoutedOutputTuning,
+        RoutedRouteSharedTuning, RoutedRouteTuning, RoutedShape,
+    };
+
+    const GLOBAL_EXPERTS: u64 = 256;
+    const LOCAL_EXPERTS: u64 = 128;
+    const SELECTED: u64 = 8;
+    const HIDDEN: u64 = 128;
+    const FEATURES: u64 = 64;
+    const SHARED: u64 = 64;
+
+    let definition = routed_fixture_definition(FixtureRoutedShape {
+        layers: 1,
+        experts: GLOBAL_EXPERTS,
+        selected: SELECTED,
+        hidden: HIDDEN,
+        intermediate: FEATURES,
+    });
+    let manifest = fixture_manifest(&definition);
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let inputs = ModelInputs {
+        definition: &definition,
+        limits: LIMITS,
+        load: &load,
+    };
+    let scopes = vec![WeightScope::TargetSublayer(
+        magnitude_family_contracts::SublayerIndex {
+            block: 0,
+            sublayer: 1,
+        },
+    )];
+    let bf16 = Element::bf16();
+    let stat_e = |statics: &[(&'static str, u64)]| {
+        statics.iter().find(|(name, _)| *name == "E").map(|(_, v)| *v)
+    };
+
+    // 1. Fused Routed (`RoutedBinding` with experts = 256, local_experts = 128).
+    let fused_binding = RoutedBinding {
+        hidden: HIDDEN,
+        experts: GLOBAL_EXPERTS,
+        local_experts: LOCAL_EXPERTS,
+        selected: SELECTED,
+        features: FEATURES,
+        shared: SHARED,
+        normalize_selected: true,
+        norm: bf16,
+        router: bf16,
+        expert_gate: bf16,
+        expert_up: bf16,
+        expert_down: bf16,
+        shared_gate: bf16,
+        shared_up: bf16,
+        shared_down: bf16,
+        activation: bf16,
+        scales: ExpertScales::default(),
+    };
+    let route_shape = RoutedShape::of(&fused_binding);
+    let local_shape = RoutedShape::local_of(&fused_binding);
+    let route = RoutedRouteTuning {
+        norm: bf16,
+        router: bf16,
+        activation: bf16,
+        shape: route_shape,
+        scopes: scopes.clone(),
+        epsilon: 1e-5,
+        decode: false,
+    };
+    let route_shared = RoutedRouteSharedTuning {
+        route: route.clone(),
+        shared_gate: bf16,
+        shared_up: bf16,
+    };
+    let fused_group = RoutedGroupTuning {
+        shape: local_shape,
+        layers: scopes.len(),
+    };
+    let fused_gate_up = RoutedChoicesTuning {
+        expert_gate: bf16,
+        expert_up: bf16,
+        activation: bf16,
+        shape: local_shape,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let fused_output = RoutedOutputTuning {
+        expert_down: bf16,
+        shared_down: bf16,
+        norm: bf16,
+        activation: bf16,
+        shape: local_shape,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let fused_experts = RoutedExpertsTuning {
+        expert_gate: bf16,
+        expert_up: bf16,
+        expert_down: bf16,
+        activation: bf16,
+        shape: local_shape,
+        scopes: scopes.clone(),
+        chunk_div: 1,
+    };
+
+    assert_eq!(stat_e(&route.statics(&inputs).unwrap()), Some(GLOBAL_EXPERTS));
+    assert_eq!(stat_e(&route_shared.statics(&inputs).unwrap()), Some(GLOBAL_EXPERTS));
+    assert_eq!(stat_e(&fused_group.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(fused_gate_up.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(fused_output.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(fused_experts.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert!(!fused_gate_up.bindings().contains(",E="));
+    assert!(!fused_output.bindings().contains(",E="));
+
+    // 2. GeneralRouted (`GeneralRoutedShape` with experts = 256, local_experts = 128).
+    let general_binding = GeneralRoutedBinding {
+        shape: GeneralRoutedShape {
+            hidden: HIDDEN,
+            experts: GLOBAL_EXPERTS,
+            local_experts: LOCAL_EXPERTS,
+            selected: SELECTED,
+            intermediate: FEATURES,
+            expert_hidden: HIDDEN,
+            latent: false,
+            experts_expansion: Expansion {
+                gated: true,
+                activation: 0,
+                limit: None,
+            },
+            shared: None,
+            score: 0,
+            normalization: 1,
+            normalization_epsilon: 0,
+            scale: 1.0_f32.to_bits(),
+            bias: false,
+            expert_scale: false,
+            router_norm: false,
+        },
+        norm: bf16,
+        router_norm: bf16,
+        router: bf16,
+        expert_gate: Some(bf16),
+        expert_up: bf16,
+        expert_down: bf16,
+        latent: None,
+        shared: None,
+        activation: bf16,
+        scales: GeneralRoutedScales::default(),
+    };
+    let select = RoutedSelectTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        epsilon: 1e-5,
+    };
+    let general_group = RoutedGroupTuning {
+        shape: routing_shape(&general_binding),
+        layers: scopes.len(),
+    };
+    let decode = RoutedExpandDecodeTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let gate_up = RoutedGateUpTuning(decode.clone());
+    let up = RoutedUpTuning(decode);
+    let down = RoutedDownTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let tiles = RoutedExpertTilesTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        chunk_div: 1,
+    };
+    let gated_tiles = RoutedGatedTilesTuning(tiles.clone());
+    let up_tiles = RoutedUpTilesTuning(tiles);
+
+    assert_eq!(stat_e(&select.statics(&inputs).unwrap()), Some(GLOBAL_EXPERTS));
+    assert_eq!(stat_e(&general_group.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&gate_up.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&up.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&down.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&gated_tiles.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&up_tiles.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(gate_up.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(up.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(down.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(gated_tiles.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(up_tiles.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert!(!gate_up.bindings().contains(",E="));
+    assert!(!up.bindings().contains(",E="));
+    assert!(!down.bindings().contains(",E="));
 }

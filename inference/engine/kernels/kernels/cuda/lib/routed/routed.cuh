@@ -17,6 +17,31 @@ using element::u32;
 using element::u64;
 using element::u8;
 
+// L2-coherent loads for intra-launch sibling-block published activations
+// (coherent after `arrive::last`'s `__threadfence()`, unlike `ld.global.nc` or
+// L1-cached plain loads).
+template <class Act>
+__device__ __forceinline__ float load_published(const typename Act::storage *ptr) {
+    return Act::load(__ldcg(ptr));
+}
+
+template <class Act>
+__device__ __forceinline__ void load_published4(const typename Act::storage *ptr, float (&vals)[4]) {
+    if constexpr (Act::bytes == 4) {
+        const float4 raw = __ldcg(reinterpret_cast<const float4 *>(ptr));
+        vals[0] = raw.x;
+        vals[1] = raw.y;
+        vals[2] = raw.z;
+        vals[3] = raw.w;
+    } else {
+        const uint2 raw = __ldcg(reinterpret_cast<const uint2 *>(ptr));
+        vals[0] = Act::load(static_cast<typename Act::storage>(raw.x & 0xffffu));
+        vals[1] = Act::load(static_cast<typename Act::storage>(raw.x >> 16));
+        vals[2] = Act::load(static_cast<typename Act::storage>(raw.y & 0xffffu));
+        vals[3] = Act::load(static_cast<typename Act::storage>(raw.y >> 16));
+    }
+}
+
 // The live rows of a grouped block: its `order` entries are one expert's rows
 // followed by -1 padding, so the count is the index of the first -1.
 __device__ __forceinline__ u32 block_rows(const int *order, u64 stride, u32 rows) {
@@ -434,7 +459,7 @@ __device__ __noinline__ void finish_expand_nvfp4_quantize(u8 *dynamic_shared, u8
             u8 *row_ptr = product_base + global_row * F * 2ull;
             u32 amax_u = 0u;
             if (lane == 0u) {
-                amax_u = row_amax[global_row];
+                amax_u = __ldcg(row_amax + global_row);
                 row_amax[global_row] = 0u;
             }
             amax_u = __shfl_sync(0xffffffffu, amax_u, 0);
@@ -443,7 +468,7 @@ __device__ __noinline__ void finish_expand_nvfp4_quantize(u8 *dynamic_shared, u8
                 const u64 k = p * 128ull + (u64)lane * 4ull;
                 float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (k < F)
-                    element::span<Act, 4, true>(row_ptr, k, v);
+                    load_published4<Act>(reinterpret_cast<const typename Act::storage *>(row_ptr) + k, v);
                 u8 sf;
                 u16 packed4;
                 projection::nvfp4_stage::quad_quantize_16_packed<DOWN_RECIPE == 2>(v, g, sf, packed4);

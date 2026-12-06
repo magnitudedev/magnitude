@@ -16,6 +16,7 @@ pub mod model;
 mod nvml;
 pub mod nvrtc;
 mod open;
+pub mod peer;
 mod profile;
 mod ptx;
 mod registered;
@@ -140,6 +141,8 @@ pub use buffer::Buffer;
 pub use capability::CudaIntrinsic;
 pub use command::{CompiledKernel, OccupancyRelation};
 pub use compile::NativeCandidate;
+pub use direct::{DagToken, DirectExternalOp};
+pub use peer::BatchOpKind;
 pub use executor::{
     wddm_non_local_headroom, CudaStores, Device, Executor, MemoryInfo, NativeStream,
 };

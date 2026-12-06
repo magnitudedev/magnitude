@@ -112,8 +112,11 @@ fn routed_combine<L: Isa, E: Elements>(
         let mut selected = [0.0f32; projection::MAX_ROWS];
         let selected = &mut selected[..columns.len()];
         for slot in 0..k {
-            let position = usize::try_from(inverse.get([row, slot]))
-                .expect("a grouped position is non-negative");
+            let pos = inverse.get([row, slot]);
+            if pos < 0 {
+                continue;
+            }
+            let position = pos as usize;
             let score = scores.get([row, slot]);
             let published =
                 expert_output.span([position / t, position % t, columns.start], columns.len());

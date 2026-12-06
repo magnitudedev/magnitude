@@ -66,6 +66,7 @@ members = [
   "seismic/threads",
   "seismic/threads-tokio",
   "seismic/runtime",
+  "seismic/collectives",
   "seismic/measure",
   "seismic/topology",
   "seismic/io",
@@ -105,6 +106,7 @@ default-members = [
   "seismic/compiler",
   "seismic/memory",
   "seismic/runtime",
+  "seismic/collectives",
   "seismic/measure",
   "seismic/topology",
   "seismic/io",
@@ -161,6 +163,7 @@ seismic-memory = { path = "seismic/memory" }
 seismic-threads = { path = "seismic/threads" }
 seismic-threads-tokio = { path = "seismic/threads-tokio" }
 seismic-runtime = { path = "seismic/runtime" }
+seismic-collectives = { path = "seismic/collectives" }
 seismic = { path = "seismic/api" }
 seismic-build = { path = "seismic/build" }
 magnitude-service-contracts = { path = "service/contracts" }

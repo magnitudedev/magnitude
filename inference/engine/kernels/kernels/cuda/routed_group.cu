@@ -48,9 +48,11 @@ extern "C" __global__ void routed_group_count(SEISMIC_KERNEL_PARAMS) {
     for (unsigned blk = begin + warp * 32u; blk < end; blk += stride) {
         const unsigned flat = blk + lane;
         const bool act = flat < end;
-        const unsigned ex = act ? static_cast<unsigned>(GROUP_ROUTE(base + flat)) : 0xffffffffu;
+        const int raw = act ? GROUP_ROUTE(base + flat) : -1;
+        const bool valid = raw >= 0;
+        const unsigned ex = valid ? static_cast<unsigned>(raw) : 0xffffffffu;
         const unsigned same = __match_any_sync(0xffffffffu, ex);
-        if (act && (same & ((1u << lane) - 1u)) == 0u)
+        if (valid && (same & ((1u << lane) - 1u)) == 0u)
             atomicAdd(&histogram[ex], static_cast<unsigned>(__popc(same)));
     }
     __syncthreads();
@@ -101,9 +103,11 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
         for (unsigned blk = warp * 32u; blk < choices; blk += blockDim.x) {
             const unsigned flat = blk + lane;
             const bool act = flat < choices;
-            const unsigned ex = act ? static_cast<unsigned>(GROUP_ROUTE(base + first + flat)) : 0xffffffffu;
+            const int raw = act ? GROUP_ROUTE(base + first + flat) : -1;
+            const bool valid = raw >= 0;
+            const unsigned ex = valid ? static_cast<unsigned>(raw) : 0xffffffffu;
             const unsigned same = __match_any_sync(0xffffffffu, ex);
-            if (act && (same & ((1u << lane) - 1u)) == 0u)
+            if (valid && (same & ((1u << lane) - 1u)) == 0u)
                 atomicAdd(&bases[ex], static_cast<unsigned>(__popc(same)));
         }
         __syncthreads();
@@ -186,10 +190,12 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
         for (unsigned it = 0u; w_lo + it * 32u < w_hi; ++it) {
             const unsigned idx = w_lo + it * 32u + lane;
             const bool act = idx < w_hi;
-            const unsigned ex = act ? static_cast<unsigned>(GROUP_ROUTE(base + first + idx)) : 0xffffffffu;
+            const int raw = act ? GROUP_ROUTE(base + first + idx) : -1;
+            const bool valid = raw >= 0;
+            const unsigned ex = valid ? static_cast<unsigned>(raw) : 0xffffffffu;
             ex_cached[it] = ex;
             const unsigned same = __match_any_sync(0xffffffffu, ex);
-            if (act && (same & ((1u << lane) - 1u)) == 0u)
+            if (valid && (same & ((1u << lane) - 1u)) == 0u)
                 warp_hist[ex * 8u + warp] += static_cast<unsigned short>(__popc(same));
         }
         __syncthreads();
@@ -209,10 +215,11 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
             const unsigned idx = w_lo + it * 32u + lane;
             const bool act = idx < w_hi;
             const unsigned ex = ex_cached[it];
+            const bool valid = act && ex != 0xffffffffu;
             const unsigned same = __match_any_sync(0xffffffffu, ex);
             const unsigned r = __popc(same & ((1u << lane) - 1u));
-            const unsigned w_off = act ? static_cast<unsigned>(warp_hist[ex * 8u + warp]) : 0u;
-            if (act) {
+            const unsigned w_off = valid ? static_cast<unsigned>(warp_hist[ex * 8u + warp]) : 0u;
+            if (valid) {
                 const unsigned position = bases[ex] + w_off + r;
                 const unsigned flat = base + first + idx;
                 const unsigned row = flat / K;
@@ -220,9 +227,14 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
                       static_cast<unsigned long long>(position % tile) * SEISMIC_ORDER_STRIDE_1] = static_cast<int>(row);
                 inverse[static_cast<unsigned long long>(row) * SEISMIC_INVERSE_STRIDE_0 +
                         static_cast<unsigned long long>(flat % K) * SEISMIC_INVERSE_STRIDE_1] = static_cast<int>(position);
+            } else if (act) {
+                const unsigned flat = base + first + idx;
+                const unsigned row = flat / K;
+                inverse[static_cast<unsigned long long>(row) * SEISMIC_INVERSE_STRIDE_0 +
+                        static_cast<unsigned long long>(flat % K) * SEISMIC_INVERSE_STRIDE_1] = -1;
             }
             __syncwarp();
-            if (act && r == 0u)
+            if (valid && r == 0u)
                 warp_hist[ex * 8u + warp] = static_cast<unsigned short>(w_off + __popc(same));
             __syncwarp();
         }
@@ -235,28 +247,39 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
     unsigned short *hist = reinterpret_cast<unsigned short *>(keys1 + SUB_CHOICES);
 
     for (unsigned i = thread; i < choices; i += blockDim.x) {
-        const unsigned ex = static_cast<unsigned>(GROUP_ROUTE(base + first + i));
-        keys0[i] = (ex << 16u) | i;
+        const int raw = GROUP_ROUTE(base + first + i);
+        if (raw < 0) {
+            const unsigned flat = base + first + i;
+            const unsigned row = flat / K;
+            inverse[static_cast<unsigned long long>(row) * SEISMIC_INVERSE_STRIDE_0 +
+                    static_cast<unsigned long long>(flat % K) * SEISMIC_INVERSE_STRIDE_1] = -1;
+            keys0[i] = 0xffffffffu;
+        } else {
+            keys0[i] = (static_cast<unsigned>(raw) << 16u) | i;
+        }
     }
     __syncthreads();
 
-    const unsigned per_warp = (choices + warps - 1u) / warps;
-    const unsigned w_lo = min(warp * per_warp, choices);
-    const unsigned w_hi = min(w_lo + per_warp, choices);
+    unsigned active_choices = choices;
 
 #pragma unroll
     for (unsigned pass = 0u; pass < 2u; ++pass) {
         const unsigned shift = 16u + pass * 5u;
         const unsigned *src = (pass == 0u) ? keys0 : keys1;
         unsigned *dst = (pass == 0u) ? keys1 : keys0;
+        const unsigned per_warp = (active_choices + warps - 1u) / warps;
+        const unsigned w_lo = min(warp * per_warp, active_choices);
+        const unsigned w_hi = min(w_lo + per_warp, active_choices);
 
         for (unsigned i = thread; i < 32u * 32u; i += blockDim.x)
             hist[i] = 0u;
         __syncthreads();
 
         for (unsigned pos = w_lo; pos < w_hi; pos += 32u) {
-            const bool act = (pos + lane) < w_hi;
-            const unsigned bin = act ? ((src[pos + lane] >> shift) & 31u) : 32u;
+            const bool in_range = (pos + lane) < w_hi;
+            const unsigned key = in_range ? src[pos + lane] : 0xffffffffu;
+            const bool act = in_range && (key != 0xffffffffu);
+            const unsigned bin = act ? ((key >> shift) & 31u) : 32u;
             const unsigned same = __match_any_sync(0xffffffffu, bin);
             if (act && (same & ((1u << lane) - 1u)) == 0u)
                 hist[bin * 32u + warp] += static_cast<unsigned short>(__popc(same));
@@ -288,6 +311,8 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
                     inc += up;
             }
             sums[lane] = inc - val;
+            if (lane == 31u)
+                sub_end[0] = inc;
         }
         __syncthreads();
 
@@ -296,8 +321,9 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
         __syncthreads();
 
         for (unsigned pos = w_lo; pos < w_hi; pos += 32u) {
-            const bool act = (pos + lane) < w_hi;
-            const unsigned key = act ? src[pos + lane] : 0u;
+            const bool in_range = (pos + lane) < w_hi;
+            const unsigned key = in_range ? src[pos + lane] : 0xffffffffu;
+            const bool act = in_range && (key != 0xffffffffu);
             const unsigned bin = act ? ((key >> shift) & 31u) : 32u;
             const unsigned same = __match_any_sync(0xffffffffu, bin);
             const unsigned r = __popc(same & ((1u << lane) - 1u));
@@ -310,16 +336,17 @@ extern "C" __global__ void routed_group_place(SEISMIC_KERNEL_PARAMS) {
             __syncwarp();
         }
         __syncthreads();
+        active_choices = sub_end[0];
     }
 
-    for (unsigned i = thread; i < choices; i += blockDim.x) {
+    for (unsigned i = thread; i < active_choices; i += blockDim.x) {
         const unsigned ex = keys0[i] >> 16u;
         if (i == 0u || (keys0[i - 1u] >> 16u) != ex)
             sub_start[ex] = i;
     }
     __syncthreads();
 
-    for (unsigned i = thread; i < choices; i += blockDim.x) {
+    for (unsigned i = thread; i < active_choices; i += blockDim.x) {
         const unsigned key = keys0[i];
         const unsigned ex = key >> 16u;
         const unsigned local_flat = key & 0xffffu;

@@ -915,6 +915,7 @@ fn qualify_attention_output(
                     inject: &fixture.inject,
                     gated,
                     output_weight: &fixture.output,
+                    unrounded: 0,
                     output_scale: &unit_scale(charges, output_kernel, "OS", ATTENTION, label)?,
                     output_bound: &any_row_bound(charges, output_kernel, "OB", ATTENTION, label)?,
                 })

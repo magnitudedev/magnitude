@@ -29,6 +29,9 @@ Model and connection commands use a running service and never start one.
 
 ## Models and agents
 
+- `magnitude hardware` shows detected GPUs, memory, and active model placement. On multi-GPU
+  machines, `magnitude devices list` and `magnitude devices set <auto | device-numbers...>` inspect
+  and control which devices local inference pools.
 - `magnitude models recommend` lists the models that run well on this computer, and
   `magnitude models pull <model-id>` downloads one. See `magnitude docs recommendations` and
   `magnitude docs custom-models` for any other model from Hugging Face.

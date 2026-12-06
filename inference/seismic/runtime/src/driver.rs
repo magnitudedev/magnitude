@@ -431,6 +431,331 @@ pub(crate) struct AccessGroup {
     changed: Condvar,
 }
 
+/// Per-`CompiledWholeStep` hazard tracker attached to every non-read-only
+/// allocation bound into that compiled step. Replaces O(N_allocs) per-step
+/// mutex/fence walks in `CompiledWholeStep::launch` with O(1) acquire/record
+/// while isolating `IssuedUnfenced` quarantine strictly to the affected
+/// compiled step's allocations (failing fast on both host access and cross-queue
+/// `Fill` ordering without hanging unrelated compiled steps).
+#[derive(Default)]
+pub(crate) struct WholeStepTracker {
+    state: Mutex<WholeStepHazardState>,
+    changed: Condvar,
+    fill_epoch: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct WholeStepHazardState {
+    encoding: u64,
+    host_readers: u64,
+    host_writers: u64,
+    fences: QueueFences,
+    /// Terminal fault recorded on `IssuedUnfenced`: refuses subsequent launches,
+    /// conflicting host access, and conflicting cross-queue `Fill` ordering
+    /// without leaving `encoding` permanently nonzero.
+    quarantined: Option<ExecutionError>,
+}
+
+pub(crate) struct WholeStepLaunchPermit {
+    tracker: Arc<WholeStepTracker>,
+    armed: bool,
+}
+
+/// Global monotonic counter bumped whenever any [`WholeStepTracker`] enters
+/// terminal unfenced quarantine, allowing steady-state `CompiledWholeStep`
+/// launches to skip scanning `access` for cross-tracker faults in O(1) while
+/// immediately detecting shared-binding faults across graphs.
+static GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+impl WholeStepLaunchPermit {
+    pub(crate) fn finish_ok(
+        mut self,
+        completion: Arc<dyn DeviceCompletion>,
+        has_writes: bool,
+    ) {
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .expect("whole-step hazard lock poisoned");
+        if has_writes {
+            state.fences.last_write = Some(completion.clone());
+        }
+        state.fences.last_use = Some(completion);
+        state.encoding = state
+            .encoding
+            .checked_sub(1)
+            .expect("whole-step encoding count underflowed");
+        if state.encoding == 0 {
+            self.tracker.changed.notify_all();
+        }
+        self.armed = false;
+    }
+
+    /// Permanently quarantine this whole-step tracker on `IssuedUnfenced` so
+    /// conflicting host access and cross-queue `Fill` ordering on affected
+    /// allocations fail fast with `error` instead of hanging or racing
+    /// unquiesced GPU work, while releasing `encoding` and waking waiters.
+    pub(crate) fn quarantine_unfenced(mut self, error: ExecutionError) {
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .expect("whole-step hazard lock poisoned");
+        if state.quarantined.is_none() {
+            state.quarantined = Some(error);
+            GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.fetch_add(1, Ordering::Release);
+        }
+        state.encoding = state
+            .encoding
+            .checked_sub(1)
+            .expect("whole-step encoding count underflowed");
+        self.tracker.changed.notify_all();
+        drop(state);
+        // Retain the tracker permanently so Weak<WholeStepTracker> entries on
+        // affected allocations always observe the terminal fault state.
+        std::mem::forget(Arc::clone(&self.tracker));
+        self.armed = false;
+    }
+}
+
+impl Drop for WholeStepLaunchPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .tracker
+                .state
+                .lock()
+                .expect("whole-step hazard lock poisoned");
+            state.encoding = state
+                .encoding
+                .checked_sub(1)
+                .expect("whole-step encoding count underflowed");
+            if state.encoding == 0 {
+                self.tracker.changed.notify_all();
+            }
+        }
+    }
+}
+
+struct WholeStepHostGuard {
+    tracker: Arc<WholeStepTracker>,
+    write: bool,
+}
+
+impl Drop for WholeStepHostGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .expect("whole-step hazard lock poisoned");
+        let count = if self.write {
+            &mut state.host_writers
+        } else {
+            &mut state.host_readers
+        };
+        *count = count
+            .checked_sub(1)
+            .expect("whole-step host permit count underflowed");
+        self.tracker.changed.notify_all();
+    }
+}
+
+impl WholeStepTracker {
+    pub(crate) fn global_quarantine_epoch() -> u64 {
+        GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.load(Ordering::Acquire)
+    }
+
+    /// Re-verify under submission order (`native.order`) that this tracker has
+    /// not entered terminal unfenced quarantine since the caller obtained its
+    /// launch permit.
+    pub(crate) fn check_not_quarantined(&self) -> Result<(), ExecutionError> {
+        let state = self.state.lock().expect("whole-step hazard lock poisoned");
+        if let Some(err) = &state.quarantined {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    fn check_quarantine(&self, write: bool, ws_written: bool) -> Result<(), ExecutionError> {
+        if write || ws_written {
+            let state = self.state.lock().expect("whole-step hazard lock poisoned");
+            if let Some(err) = &state.quarantined {
+                return Err(err.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bump_fill_epoch(&self) {
+        self.fill_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn fill_epoch(&self) -> u64 {
+        self.fill_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn acquire_for_launch(
+        self: &Arc<Self>,
+        has_writes: bool,
+    ) -> Result<WholeStepLaunchPermit, ExecutionError> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        loop {
+            if let Some(err) = &state.quarantined {
+                return Err(err.clone());
+            }
+            if state.host_writers == 0 && (!has_writes || state.host_readers == 0) {
+                break;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .expect("whole-step hazard lock poisoned while waiting");
+        }
+        state.encoding = state
+            .encoding
+            .checked_add(1)
+            .expect("whole-step encoding count overflowed");
+        Ok(WholeStepLaunchPermit {
+            tracker: Arc::clone(self),
+            armed: true,
+        })
+    }
+
+    fn acquire_host(
+        self: &Arc<Self>,
+        write: bool,
+        ws_written: bool,
+    ) -> Result<WholeStepHostGuard, ExecutionError> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        loop {
+            if write || ws_written {
+                if let Some(err) = &state.quarantined {
+                    return Err(err.clone());
+                }
+            }
+            if state.encoding != 0 {
+                state = self
+                    .changed
+                    .wait(state)
+                    .expect("whole-step hazard lock poisoned while waiting");
+                continue;
+            }
+            state.fences.prune();
+            let fence = if write {
+                state.fences.last_use.clone()
+            } else if ws_written {
+                state.fences.last_write.clone()
+            } else {
+                None
+            };
+            if let Some(fence) = fence {
+                drop(state);
+                match write {
+                    true => fence.retire(),
+                    false => fence.ended()?,
+                }
+                state = self.state.lock().expect("whole-step hazard lock poisoned");
+                continue;
+            }
+            let count = if write {
+                &mut state.host_writers
+            } else {
+                &mut state.host_readers
+            };
+            *count = count
+                .checked_add(1)
+                .expect("whole-step host permit count overflowed");
+            return Ok(WholeStepHostGuard {
+                tracker: Arc::clone(self),
+                write,
+            });
+        }
+    }
+
+    fn try_acquire_host(
+        self: &Arc<Self>,
+        write: bool,
+        ws_written: bool,
+    ) -> Option<WholeStepHostGuard> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        if (write || ws_written) && state.quarantined.is_some() {
+            return None;
+        }
+        if state.encoding != 0 {
+            return None;
+        }
+        state.fences.prune();
+        let conflict = if write {
+            state.fences.last_use.is_some()
+        } else if ws_written {
+            state.fences.last_write.is_some()
+        } else {
+            false
+        };
+        if conflict {
+            return None;
+        }
+        let count = if write {
+            &mut state.host_writers
+        } else {
+            &mut state.host_readers
+        };
+        *count = count
+            .checked_add(1)
+            .expect("whole-step host permit count overflowed");
+        Some(WholeStepHostGuard {
+            tracker: Arc::clone(self),
+            write,
+        })
+    }
+
+    fn queue_order_into(
+        &self,
+        write: bool,
+        ws_written: bool,
+        out: &mut Vec<Arc<dyn DeviceCompletion>>,
+    ) -> Result<(), ExecutionError> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        if write || ws_written {
+            if let Some(err) = &state.quarantined {
+                return Err(err.clone());
+            }
+        }
+        state.fences.prune();
+        let fence = if write {
+            state.fences.last_use.as_ref()
+        } else if ws_written {
+            state.fences.last_write.as_ref()
+        } else {
+            None
+        };
+        if let Some(fence) = fence {
+            let _ = fence.completed()?;
+            if !out.iter().any(|known| Arc::ptr_eq(known, fence)) {
+                out.push(Arc::clone(fence));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_quarantined(&self) -> bool {
+        self.state
+            .lock()
+            .expect("whole-step hazard lock poisoned")
+            .quarantined
+            .is_some()
+    }
+
+    fn last_use(&self) -> Option<Arc<dyn DeviceCompletion>> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        state.fences.prune();
+        state.fences.last_use.clone()
+    }
+}
+
 /// A queue of one device on which work can use an allocation. Each runs
 /// its work in submission order; they run beside each other.
 ///
@@ -535,6 +860,12 @@ struct AllocationAccess {
     /// Whether the protocol of the work that uses it orders its accesses
     /// across device queues ([`Allocation::order_by_protocol`]).
     protocol: bool,
+    /// Per-`CompiledWholeStep` hazard trackers attached when this allocation is
+    /// bound into compiled whole-steps, paired with whether that whole-step
+    /// writes this allocation. Kept sorted by `Weak::as_ptr` for deadlock-free
+    /// multi-tracker host acquisition and pruned automatically as compiled steps
+    /// and their submissions drop (quarantined trackers remain alive forever).
+    whole_steps: Vec<(Weak<WholeStepTracker>, bool)>,
 }
 
 impl AllocationAccess {
@@ -565,6 +896,20 @@ impl AllocationAccess {
             fences.prune();
             fences.last_use.is_some() || fences.last_write.is_some()
         });
+        self.whole_steps.retain(|(w, _)| w.strong_count() > 0);
+    }
+
+    fn live_whole_steps(&mut self) -> Vec<(Arc<WholeStepTracker>, bool)> {
+        let mut live = Vec::with_capacity(self.whole_steps.len());
+        self.whole_steps.retain(|(w, written)| {
+            if let Some(tracker) = w.upgrade() {
+                live.push((tracker, *written));
+                true
+            } else {
+                false
+            }
+        });
+        live
     }
 
     /// A device fence host access of the given kind must wait for: a host
@@ -584,12 +929,21 @@ impl AllocationAccess {
     /// The newest use of each active queue (native and transfer).
     fn uses(&mut self) -> DeviceUses {
         self.prune();
-        let uses = self
+        let mut uses: Vec<Arc<dyn DeviceCompletion>> = self
             .native
             .iter()
             .chain(self.transfers.iter().map(|(_, fences)| fences))
             .filter_map(|fences| fences.last_use.clone())
             .collect();
+        if !self.whole_steps.is_empty() {
+            for (tracker, _) in self.live_whole_steps() {
+                if let Some(ws_use) = tracker.last_use() {
+                    if !uses.iter().any(|known| Arc::ptr_eq(known, &ws_use)) {
+                        uses.push(ws_use);
+                    }
+                }
+            }
+        }
         DeviceUses(uses)
     }
 }
@@ -762,18 +1116,75 @@ impl Allocation {
         Arc::ptr_eq(self.access_group(), other.access_group())
     }
 
+    /// Attach this allocation's access group to `tracker` once at
+    /// `compile_whole_step` time so steady-state `CompiledWholeStep::launch`
+    /// can track hazards in O(1) while isolating `IssuedUnfenced` quarantine
+    /// strictly to the affected compiled step. Waits for any active host
+    /// permits so no live host permit lacks a `WholeStepHostGuard`.
+    pub(crate) fn attach_whole_step(&self, tracker: &Arc<WholeStepTracker>, write: bool) {
+        let group = self.access_group();
+        let mut state = group
+            .state
+            .lock()
+            .expect("tensor allocation access lock poisoned");
+        while state.host.any() {
+            state = group
+                .changed
+                .wait(state)
+                .expect("tensor allocation access lock poisoned while waiting");
+        }
+        state.whole_steps.retain(|(w, _)| w.strong_count() > 0);
+        let target_ptr = Arc::as_ptr(tracker) as usize;
+        match state
+            .whole_steps
+            .binary_search_by_key(&target_ptr, |(w, _)| Weak::as_ptr(w) as usize)
+        {
+            Ok(idx) => {
+                state.whole_steps[idx].1 |= write;
+            }
+            Err(idx) => {
+                state.whole_steps.insert(idx, (Arc::downgrade(tracker), write));
+            }
+        }
+    }
+
     /// Host access: waits for conflicting host permits and for submitted
     /// device work that conflicts with the access (a host read waits for
     /// device writes; a host write waits for every device use). A read
     /// after a device write that faulted reports its fault.
     pub(crate) fn acquire(self: &Arc<Self>, write: bool) -> Result<AllocationPermit, ExecutionError> {
         let group = self.access_group();
+        let mut ws_guards: Vec<(Arc<WholeStepTracker>, WholeStepHostGuard, bool)> = Vec::new();
         let mut state = group
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
         loop {
+            let live_ws = if !state.whole_steps.is_empty() {
+                state.live_whole_steps()
+            } else {
+                Vec::new()
+            };
+            let ws_matches = ws_guards.len() == live_ws.len()
+                && ws_guards
+                    .iter()
+                    .zip(&live_ws)
+                    .all(|((g_t, _, g_w), (t, w))| Arc::ptr_eq(g_t, t) && *g_w == *w);
+            if !ws_matches {
+                drop(state);
+                ws_guards.clear();
+                for (tracker, ws_written) in live_ws {
+                    let guard = tracker.acquire_host(write, ws_written)?;
+                    ws_guards.push((tracker, guard, ws_written));
+                }
+                state = group
+                    .state
+                    .lock()
+                    .expect("tensor allocation access lock poisoned");
+                continue;
+            }
             if state.host.conflict(write) || state.device.conflict(write) {
+                ws_guards.clear();
                 state = group
                     .changed
                     .wait(state)
@@ -784,6 +1195,7 @@ impl Allocation {
                 break;
             };
             drop(state);
+            ws_guards.clear();
             match write {
                 true => fence.retire(),
                 false => fence.ended()?,
@@ -793,7 +1205,8 @@ impl Allocation {
                 .lock()
                 .expect("tensor allocation access lock poisoned");
         }
-        Ok(self.grant(state, Holder::Host, write))
+        let guards: Vec<WholeStepHostGuard> = ws_guards.into_iter().map(|(_, g, _)| g).collect();
+        Ok(self.grant(state, Holder::Host, write, guards))
     }
 
     /// Access by device work being encoded for one queue. It excludes host
@@ -819,7 +1232,7 @@ impl Allocation {
                 .wait(state)
                 .expect("tensor allocation access lock poisoned while waiting");
         }
-        self.grant(state, Holder::Device, write)
+        self.grant(state, Holder::Device, write, Vec::new())
     }
 
     /// Record work submitted to `queue` so later host access, and the
@@ -832,6 +1245,11 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
+        if queue == DeviceQueue::Native(NativeQueue::Fill) && !state.whole_steps.is_empty() {
+            for (tracker, _) in state.live_whole_steps() {
+                tracker.bump_fill_epoch();
+            }
+        }
         let fences = state.queue(queue);
         if write {
             fences.last_write = Some(completion.clone());
@@ -854,27 +1272,105 @@ impl Allocation {
         queue: NativeQueue,
         write: bool,
     ) -> Result<Vec<Arc<dyn DeviceCompletion>>, ExecutionError> {
+        let mut out = Vec::new();
+        self.queue_order_into(queue, write, &mut out)?;
+        Ok(out)
+    }
+
+    /// Check whether any attached [`WholeStepTracker`] that conflicts with
+    /// `write` has entered terminal unfenced quarantine.
+    pub(crate) fn check_whole_step_quarantine(&self, write: bool) -> Result<(), ExecutionError> {
+        if WholeStepTracker::global_quarantine_epoch() == 0 {
+            return Ok(());
+        }
+        let live_ws = {
+            let mut state = self
+                .access_group()
+                .state
+                .lock()
+                .expect("tensor allocation access lock poisoned");
+            if state.whole_steps.is_empty() {
+                return Ok(());
+            }
+            state.live_whole_steps()
+        };
+        for (tracker, ws_written) in live_ws {
+            tracker.check_quarantine(write, ws_written)?;
+        }
+        Ok(())
+    }
+
+    /// Append cross-queue fences that `queue` must follow into `out` without
+    /// duplicating fences already present or allocating when no other queue
+    /// has active uses.
+    pub(crate) fn queue_order_into(
+        &self,
+        queue: NativeQueue,
+        write: bool,
+        out: &mut Vec<Arc<dyn DeviceCompletion>>,
+    ) -> Result<(), ExecutionError> {
         let mut state = self
             .access_group()
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
-        if state.protocol {
-            return Ok(Vec::new());
+        let is_protocol = state.protocol;
+        // Ordinary `Compute` and protocol-ordered allocations (`Fill` or `Compute`)
+        // only consult `live_whole_steps()` for terminal quarantine checks. When
+        // `GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH == 0`, no whole-step tracker has ever
+        // been quarantined, so skip collecting a `Vec` completely while preserving
+        // ordinary `Fill` cross-queue dependency fences.
+        let need_whole_step_fences = !is_protocol && queue != NativeQueue::Compute;
+        let live_ws = if !state.whole_steps.is_empty()
+            && (need_whole_step_fences || WholeStepTracker::global_quarantine_epoch() != 0)
+        {
+            Some(state.live_whole_steps())
+        } else {
+            None
+        };
+        if is_protocol {
+            drop(state);
+            // Protocol-ordered allocations skip cross-queue fences, but MUST
+            // never bypass terminal whole-step quarantine on affected storage.
+            if let Some(live_ws) = live_ws {
+                for (tracker, ws_written) in live_ws {
+                    tracker.check_quarantine(write, ws_written)?;
+                }
+            }
+            return Ok(());
         }
         state.prune();
-        NativeQueue::ALL
-            .into_iter()
-            .filter(|&other| other != queue)
-            .filter_map(|other| {
-                let fences = &state.native[other as usize];
-                match write {
-                    true => fences.last_use.clone(),
-                    false => fences.last_write.clone(),
+        for other in NativeQueue::ALL {
+            if other == queue {
+                continue;
+            }
+            let fences = &state.native[other as usize];
+            let fence = match write {
+                true => fences.last_use.as_ref(),
+                false => fences.last_write.as_ref(),
+            };
+            if let Some(fence) = fence {
+                let _ = fence.completed()?;
+                if !out.iter().any(|known| Arc::ptr_eq(known, fence)) {
+                    out.push(Arc::clone(fence));
                 }
-            })
-            .map(|fence| fence.completed().map(|_| fence))
-            .collect()
+            }
+        }
+        drop(state);
+        if let Some(live_ws) = live_ws {
+            if queue == NativeQueue::Compute {
+                // Same-queue Compute skips redundant self-queue fences, but
+                // MUST reject terminal whole-step quarantine on shared bindings.
+                for (tracker, ws_written) in live_ws {
+                    tracker.check_quarantine(write, ws_written)?;
+                }
+            } else {
+                for (tracker, ws_written) in live_ws {
+                    tracker.queue_order_into(write, ws_written, out)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Order this fresh allocation's device accesses across queues by the
@@ -901,7 +1397,12 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
-        state.uses().is_empty()
+        let has_quarantined_ws = !state.whole_steps.is_empty()
+            && state
+                .live_whole_steps()
+                .iter()
+                .any(|(tracker, _)| tracker.is_quarantined());
+        state.uses().is_empty() && !has_quarantined_ws
     }
 
     /// The newest submitted work of each queue that still uses this
@@ -919,6 +1420,7 @@ impl Allocation {
         mut state: MutexGuard<'_, AllocationAccess>,
         holder: Holder,
         write: bool,
+        ws_guards: Vec<WholeStepHostGuard>,
     ) -> AllocationPermit {
         let holders = state.holders(holder);
         let count = if write { &mut holders.writers } else { &mut holders.readers };
@@ -928,6 +1430,7 @@ impl Allocation {
             allocation: self.clone(),
             holder,
             write,
+            _ws_guards: ws_guards,
         }
     }
 
@@ -941,10 +1444,20 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
+        let ws_guards = if !state.whole_steps.is_empty() {
+            let live_ws = state.live_whole_steps();
+            let mut guards = Vec::with_capacity(live_ws.len());
+            for (tracker, ws_written) in live_ws {
+                guards.push(tracker.try_acquire_host(write, ws_written)?);
+            }
+            guards
+        } else {
+            Vec::new()
+        };
         if state.host.conflict(write) || state.device.conflict(write) || state.conflicting_device(write).is_some() {
             return None;
         }
-        Some(self.grant(state, Holder::Host, write))
+        Some(self.grant(state, Holder::Host, write, ws_guards))
     }
 }
 
@@ -973,6 +1486,7 @@ pub(crate) struct AllocationPermit {
     allocation: Arc<Allocation>,
     holder: Holder,
     write: bool,
+    _ws_guards: Vec<WholeStepHostGuard>,
 }
 
 impl AllocationPermit {
@@ -1951,5 +2465,189 @@ mod physical_slot_tests {
             .expect("completed run released its exclusive access");
         drop(read);
         drop(published);
+    }
+
+    #[test]
+    fn whole_step_quarantine_unfenced_fails_fill_and_host_without_hanging_unrelated() {
+        let affected_tracker = Arc::new(WholeStepTracker::default());
+        let unrelated_tracker = Arc::new(WholeStepTracker::default());
+
+        let affected_rw = Allocation::new(10, 64, Box::new(EmptyStorage));
+        let affected_ro = Allocation::new(11, 64, Box::new(EmptyStorage));
+        let unrelated = Allocation::new(12, 64, Box::new(EmptyStorage));
+
+        affected_rw.attach_whole_step(&affected_tracker, true);
+        affected_ro.attach_whole_step(&affected_tracker, false);
+        unrelated.attach_whole_step(&unrelated_tracker, true);
+
+        // Start a launch on the affected tracker, spawn a host reader that
+        // blocks while encoding != 0, then quarantine unfenced.
+        let permit = affected_tracker
+            .acquire_for_launch(true)
+            .expect("initial launch permit succeeds");
+        let affected_rw_for_thread = Arc::clone(&affected_rw);
+        let waiter = std::thread::spawn(move || affected_rw_for_thread.acquire(false));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        permit.quarantine_unfenced(ExecutionError::DeviceLost(
+            "simulated unfenced launch fault".into(),
+        ));
+
+        // 1. Blocked host reader wakes up and returns Err immediately (no hang).
+        let waiter_res = waiter.join().expect("waiter thread must not panic");
+        assert!(
+            matches!(waiter_res, Err(ExecutionError::DeviceLost(_))),
+            "blocked host read must fail with DeviceLost, got {:?}",
+            waiter_res.err()
+        );
+
+        // 2. Subsequent host access on affected storage fails immediately;
+        //    try_acquire returns None; device_idle is false; relaunch fails.
+        assert!(matches!(
+            affected_rw.acquire(true),
+            Err(ExecutionError::DeviceLost(_))
+        ));
+        assert!(matches!(
+            affected_rw.acquire(false),
+            Err(ExecutionError::DeviceLost(_))
+        ));
+        assert!(affected_rw.try_acquire(true).is_none());
+        assert!(affected_rw.try_acquire(false).is_none());
+        assert!(!affected_rw.device_idle());
+        assert!(matches!(
+            affected_tracker.acquire_for_launch(true),
+            Err(ExecutionError::DeviceLost(_))
+        ));
+
+        // 3. Corollary (mjympc): Fill (`queue_order_into`) on affected storage
+        //    is refused with an explicit error instead of proceeding past the
+        //    uncertain compute issue!
+        let mut fences = Vec::new();
+        assert!(
+            matches!(
+                affected_rw.queue_order_into(NativeQueue::Fill, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "Fill write on affected_rw must be refused after quarantine_unfenced"
+        );
+        assert!(
+            matches!(
+                affected_rw.queue_order_into(NativeQueue::Fill, false, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "Fill read on affected_rw must be refused after quarantine_unfenced"
+        );
+        assert!(
+            matches!(
+                affected_ro.queue_order_into(NativeQueue::Fill, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "Fill write on affected_ro must be refused after quarantine_unfenced"
+        );
+
+        // 4. Unrelated compiled step and its allocations terminate cleanly
+        //    without hanging on host access, Fill ordering, or launch!
+        let unrelated_host = unrelated
+            .acquire(true)
+            .expect("unrelated host write must succeed without hanging");
+        drop(unrelated_host);
+        unrelated
+            .queue_order_into(NativeQueue::Fill, true, &mut fences)
+            .expect("unrelated Fill ordering must succeed");
+        let unrelated_permit = unrelated_tracker
+            .acquire_for_launch(true)
+            .expect("unrelated compiled step launch must succeed");
+        drop(unrelated_permit);
+        assert!(unrelated.device_idle());
+    }
+
+    #[test]
+    fn whole_step_quarantine_recheck_blocks_concurrent_same_graph_overlapping_graph_and_protocol_fill() {
+        let shared_rw = Allocation::new(20, 64, Box::new(EmptyStorage));
+        let proto_rw = Allocation::new(21, 64, Box::new(EmptyStorage));
+        proto_rw.order_by_protocol();
+        let disjoint_proto = Allocation::new(22, 64, Box::new(EmptyStorage));
+        disjoint_proto.order_by_protocol();
+        let disjoint_rw = Allocation::new(23, 64, Box::new(EmptyStorage));
+
+        let tracker_a = Arc::new(WholeStepTracker::default());
+        let tracker_b = Arc::new(WholeStepTracker::default());
+        let tracker_c = Arc::new(WholeStepTracker::default());
+
+        shared_rw.attach_whole_step(&tracker_a, true);
+        proto_rw.attach_whole_step(&tracker_a, true);
+        shared_rw.attach_whole_step(&tracker_b, true);
+        disjoint_rw.attach_whole_step(&tracker_c, true);
+
+        let epoch_before = WholeStepTracker::global_quarantine_epoch();
+
+        // (a) Two concurrent permits on the same graph A: permit 1 enters
+        //     submission order and quarantines; permit 2 rechecks under
+        //     submission order and MUST be rejected before issuing.
+        let permit_a1 = tracker_a.acquire_for_launch(true).unwrap();
+        let permit_a2 = tracker_a.acquire_for_launch(true).unwrap();
+        permit_a1.quarantine_unfenced(ExecutionError::DeviceLost(
+            "simulated post-launch event failure on graph A".into(),
+        ));
+        assert!(WholeStepTracker::global_quarantine_epoch() > epoch_before);
+        assert!(
+            matches!(tracker_a.check_not_quarantined(), Err(ExecutionError::DeviceLost(_))),
+            "second concurrent permit on same graph A must fail recheck under submission order"
+        );
+        drop(permit_a2);
+
+        // (b) Overlapping graph B sharing `shared_rw` with quarantined graph A:
+        //     B's own tracker is not quarantined, but `check_whole_step_quarantine`
+        //     and `Compute` `queue_order_into` on `shared_rw` MUST fail fast,
+        //     while disjoint graph C continues making progress.
+        assert!(tracker_b.check_not_quarantined().is_ok());
+        assert!(
+            matches!(
+                shared_rw.check_whole_step_quarantine(true),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "overlapping graph B must see graph A quarantine on shared mutable binding"
+        );
+        let mut fences = Vec::new();
+        assert!(
+            matches!(
+                shared_rw.queue_order_into(NativeQueue::Compute, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "ordinary Compute on shared_rw must not bypass graph A quarantine"
+        );
+        assert!(
+            matches!(
+                shared_rw.queue_order_into(NativeQueue::Compute, false, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "ordinary Compute read on shared_rw written by quarantined graph A must fail"
+        );
+
+        // (c) Protocol-ordered Fill on affected `proto_rw` MUST fail fast,
+        //     while protocol-ordered Fill on `disjoint_proto` and graph C succeed.
+        assert!(
+            matches!(
+                proto_rw.queue_order_into(NativeQueue::Fill, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "protocol Fill write on affected storage must not bypass quarantine"
+        );
+        assert!(
+            matches!(
+                proto_rw.queue_order_into(NativeQueue::Fill, false, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "protocol Fill read on affected storage written by quarantined graph must fail"
+        );
+        disjoint_proto
+            .queue_order_into(NativeQueue::Fill, true, &mut fences)
+            .expect("protocol Fill on disjoint storage must proceed");
+        disjoint_rw
+            .check_whole_step_quarantine(true)
+            .expect("disjoint graph C must proceed");
+        let permit_c = tracker_c.acquire_for_launch(true).unwrap();
+        tracker_c.check_not_quarantined().unwrap();
+        drop(permit_c);
     }
 }

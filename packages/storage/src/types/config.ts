@@ -33,6 +33,12 @@ export type NetworkAccessConfig = Schema.Schema.Type<typeof NetworkAccessConfigS
  */
 export const ChatModelDefaultsConfigSchema = Schema.Record({ key: Schema.String, value: Schema.Unknown })
 
+export const GpuDevicesConfigSchema = Schema.Struct({
+  mode: Schema.Literal("automatic", "custom"),
+  deviceIds: Schema.optionalWith(Schema.Array(Schema.NonEmptyTrimmedString), { default: () => [] }),
+})
+export type GpuDevicesConfig = Schema.Schema.Type<typeof GpuDevicesConfigSchema>
+
 const SemverVersionSchema = Schema.String.pipe(
   Schema.maxLength(96),
   Schema.pattern(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/),
@@ -45,6 +51,7 @@ export const MagnitudeConfigSchema = Schema.Struct({
   pinnedVersion: SerializableOptional(SemverVersionSchema),
   appearance: SerializableOptional(Schema.Literal("system", "light", "dark")),
   modelsDirectory: SerializableOptional(Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(4_096))),
+  devices: SerializableOptional(GpuDevicesConfigSchema),
   network: SerializableOptional(NetworkAccessConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),

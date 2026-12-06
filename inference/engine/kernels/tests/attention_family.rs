@@ -1952,6 +1952,7 @@ fn check_cpu_decode_to_output_fusion(
                 inject: &inject,
                 gated: &attended,
                 output_weight,
+                unrounded: 0,
                 output_scale: &absent,
                 output_bound: &absent,
             })
@@ -2065,6 +2066,7 @@ fn check_cpu_decode_to_output_fusion(
                     inject: inject_port.tensor().into(),
                     gated: (&attended_in_graph).into(),
                     output_weight: output_weight_port.tensor().into(),
+                    unrounded: 0.into(),
                     output_scale: absent_port.tensor().into(),
                     output_bound: absent_port.tensor().into(),
                 },

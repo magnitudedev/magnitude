@@ -952,6 +952,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         gate_up_choice,
         guess_chain,
         name_entry,
+        owned_expert,
         publish_front,
         routed_gate_up_part,
         routed_stage_host,

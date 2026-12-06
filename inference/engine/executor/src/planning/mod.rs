@@ -46,7 +46,7 @@ pub use components::{ArtifactComponent, ArtifactComponentKind, ComponentPlan, Co
 #[cfg(test)]
 pub(crate) use execution_plan::bank_substrate;
 pub(crate) use execution_plan::settle_bank_paths;
-pub use budget::{MemoryBudget, PlanForm, StoreBudget, WholeFit};
+pub use budget::{MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit};
 pub use execution_plan::{
     BackendPlan, BankForm, ChargedDraft, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FloorForms, HeldForm, HeldBound, HeldCharge, NoBank, Placed, Unplaced, WeightBound, PlannedDevice,
     ResolvedPolicy, prompt_places_at,
@@ -133,6 +133,7 @@ pub(crate) mod tests {
             scale: None,
             bound: 0,
             holding: Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
         }
     }
 

@@ -151,7 +151,7 @@ pub(crate) struct EntryNotice {
 
 impl PreparedTargetEntryGraph {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         device: &Device,
         embedding: &seismic::NativeKernel<embedding_rows::Entry>,
         entry_norm: Option<&seismic::NativeKernel<post_norm_residual::Entry>>,

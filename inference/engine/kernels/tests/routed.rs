@@ -8042,6 +8042,25 @@ fn a_scratch_request_counts_every_choice_of_every_row() {
         }
         assert_eq!(read_i32(&flags), expected, "{rows} rows of {k} choices");
     }
+
+    // Masked routes (`-1` for unowned EP choices) are skipped without OOB atomic writes.
+    let masked = vec![-1i32, 3, -1, 17, -1, -1, -1, 3];
+    let mut flags = shared_i32(&device, &[experts], &vec![-3; experts as usize]);
+    let mut scratch_table = shared_i32(&device, &table.extents(), &vec![0; table.words() as usize]);
+    declared::prepared(&device, &routed_scratch_request::native_entry(), &specialize(&[("K", 4), ("E", experts)], &[]))
+        .unwrap()
+        .call(&charges, routed_scratch_request::Args {
+            routes: &i32_tensor(&device, &[2, 4], &masked),
+            step: &step,
+            flags: &mut flags,
+            scratch: &mut scratch_table,
+            resident: &shared_i32(&device, &[1], &[0]),
+        })
+        .unwrap();
+    let mut expected_masked = vec![0; experts as usize];
+    expected_masked[3] = 2;
+    expected_masked[17] = 1;
+    assert_eq!(read_i32(&flags), expected_masked, "masked -1 routes");
 }
 
 /// A scratch-served layer's step and non-zero window (`w = 1` of two windows)
@@ -11321,6 +11340,426 @@ fn a_whole_layers_front_rows_compute_every_choice() {
     assert_eq!(read_i32(&resolved.sources), magnitude_kernels::source_words(&records, &sites), "{case}: sources");
     assert!(read_i32(&resolved.file).iter().all(|&word| word == 0), "{case}: file table");
     assert_eq!(read_i32(&resolved.land_grid), [0, 1, 1], "{case}: landing grid");
+}
+
+/// Static EP ownership `[POLICY_OWN_START, POLICY_OWN_END)` with
+/// `POLICY_OWN_MASKED != 0` isolates unowned experts across both `POLICY_WHOLE = 0`
+/// and `POLICY_WHOLE = 1` in `streaming_resolve` and `routed.seismic::resolve`:
+/// - unowned choices skip `map`/`tier`, never set `missing`, zero-mask
+///   `SOURCE_RECORD` / `SOURCE_SITE` / `ROUTING_SOURCE` to `-1` while keeping
+///   `ROUTING_EXPERT >= 0`, emit `-1 - expert` in `file` when owned misses
+///   occur, are ignored by CPU-site `assign`, and are omitted from `front`;
+/// - matches `routed.seismic` bit-for-bit across native GPU (`routed_select_streamed`
+///   and `routed_route_streamed`) and CPU interpreter.
+#[test]
+fn streaming_resolve_masks_unowned_experts_by_ep_range() {
+    let (m, h, e, k) = THREE_ROWS;
+    let (mu, hu, eu, ku) = (m as usize, h as usize, e as usize, k as usize);
+    let choices = mu * ku;
+    let s = 64u64;
+    let su = s as usize;
+    let (residual, router) = three_rows();
+    let shared_router: Vec<f32> = (0..hu).map(|i| (i % 7) as f32 / 64.0).collect();
+    let shared_w: Vec<f32> = (0..su * hu).map(|i| ((i * 5) % 11) as f32 / 128.0).collect();
+    let ones = vec![1.0f32; hu];
+    let slot = (STREAMING_SEQUENCE as u64 % FLIGHT) as usize;
+    let routing_words = constants::ROUTING_WORDS(choices as u64) as usize;
+    let table = SlotTable::file(FLIGHT, choices as u64);
+    let [slots, width] = table.extents().map(|extent| extent as usize);
+
+    let ep_policy = |whole: i32, home: i32, lines: [i32; 3], own: (i32, i32)| {
+        let mut p = policy_words(whole, home, lines);
+        p[constants::POLICY_OWN_MASKED as usize] = 1;
+        p[constants::POLICY_OWN_START as usize] = own.0;
+        p[constants::POLICY_OWN_END as usize] = own.1;
+        p
+    };
+    let weightless = |ring: Vec<i32>| -> Vec<i32> {
+        ring.into_iter()
+            .enumerate()
+            .map(|(word, value)| {
+                let entry = word.checked_sub(constants::HINT_ENTRY(0) as usize);
+                match entry.map(|at| at % constants::HINT_ENTRY_WORDS as usize) {
+                    Some(at) if at == constants::HINT_WEIGHT as usize => 0,
+                    _ => value,
+                }
+            })
+            .collect()
+    };
+
+    // Case 1 (`POLICY_WHOLE = 0`, `own = [0, 4)`):
+    // Even with unowned expert 6 held in `map` at record 99, unowned experts [4, 5, 6, 7] must
+    // resolve to `-1` everywhere (`sources`, `ROUTING_SOURCE`, skipped from `front`, `-1 - expert` in `file`).
+    let mut map_rank0 = one_held(e);
+    map_rank0[6] = (99, 0, u64::MAX);
+    // Case 2 (`POLICY_WHOLE = 0`, `own = [4, 8)`):
+    // Owned exact expert 6 held, owned 5/7 held (front only), owned 4 missing (front-only!).
+    // Exact row's misses [1, 2, 3] are UNOWNED -> must emit `missing == 0` (no `file` request, `land_grid == [0, 1, 1]`).
+    let mut map_rank1_no_req = vec![(-1i32, 0u64, 0u64); eu];
+    map_rank1_no_req[5] = (15, 0, u64::MAX);
+    map_rank1_no_req[6] = (16, 0, u64::MAX);
+    map_rank1_no_req[7] = (17, 0, u64::MAX);
+    // Case 3 (`POLICY_WHOLE = 0`, `own = [4, 8)`, `sited = 1`, `front = 0`):
+    // Owned experts 4, 5, 7 are held in `map`, owned expert 6 is held in host tier `3`
+    // (`tier[6] = 3`) with CPU cheaper than link (`10 < 100`), and unowned [1, 2, 3] are absent.
+    // Unowned misses [1, 2, 3] must be ignored (`missing == 0`, `SOURCE_SITE == -1`); owned `6`
+    // must offload to CPU site `3`.
+    let mut map_sited = vec![(-1i32, 0u64, 0u64); eu];
+    map_sited[4] = (14, 0, u64::MAX);
+    map_sited[5] = (15, 0, u64::MAX);
+    map_sited[7] = (17, 0, u64::MAX);
+    let mut tier_sited = vec![-1i32; eu];
+    tier_sited[6] = 3;
+    // Case 4 (`POLICY_WHOLE = 1`, `home = 100`, `own = [4, 8)`, `front = 0b110`):
+    // `is_whole` branch must compute owned `[4, 8)` (respecting `computes` on front rows: `4` and `5` and `7` vs `6`)
+    // and zero-mask unowned `[1, 2, 3]` to `-1` in `sources` and `ROUTING_SOURCE` while keeping `ROUTING_EXPERT >= 0`.
+    let tier_empty = vec![-1i32; eu];
+
+    struct EpCase<'a> {
+        name: &'static str,
+        policy: Vec<i32>,
+        own: (i32, i32),
+        front: i32,
+        sited: i32,
+        map: Vec<(i32, u64, u64)>,
+        tier: &'a [i32],
+        expect_missing: bool,
+    }
+    let cases = [
+        EpCase {
+            name: "partial-own-0-4-with-owned-misses",
+            policy: ep_policy(0, 0, [0; 3], (0, 4)),
+            own: (0, 4),
+            front: 0b110,
+            sited: 0,
+            map: map_rank0,
+            tier: &tier_empty,
+            expect_missing: true,
+        },
+        EpCase {
+            name: "partial-own-4-8-unowned-exact-misses-emit-no-request",
+            policy: ep_policy(0, 0, [0; 3], (4, 8)),
+            own: (4, 8),
+            front: 0b110,
+            sited: 0,
+            map: map_rank1_no_req.clone(),
+            tier: &tier_empty,
+            expect_missing: false,
+        },
+        EpCase {
+            name: "partial-own-4-8-sited-cpu-ignores-unowned-misses",
+            policy: ep_policy(0, 0, [10, 100, 1], (4, 8)),
+            own: (4, 8),
+            front: 0b000,
+            sited: 1,
+            map: map_sited,
+            tier: &tier_sited,
+            expect_missing: false,
+        },
+        EpCase {
+            name: "whole-own-4-8-masks-unowned",
+            policy: ep_policy(1, 100, [0; 3], (4, 8)),
+            own: (4, 8),
+            front: 0b110,
+            sited: 0,
+            map: vec![(-1i32, 0u64, 0u64); eu],
+            tier: &tier_empty,
+            expect_missing: false,
+        },
+    ];
+
+    let gpu = streaming_device();
+    for tc in &cases {
+        let step = guessed_step(tc.front);
+        let held = map_words(&tc.map);
+        let run_select_ref = || {
+            let inputs = vec![
+                floats(&[mu, hu], &residual),
+                floats(&[hu], &ones),
+                floats(&[hu], &ones),
+                floats(&[eu, hu], &router),
+                floats(&[eu], &vec![0.0; eu]),
+                floats(&[0], &[]),
+                ints(&[mu, ku], &vec![0; choices]),
+                floats(&[mu, ku], &vec![0.0; choices]),
+                Input::F32(1e-6),
+                Input::I32(0),
+                Input::I32(0),
+                Input::F32(1e-6),
+                Input::F32(1.0),
+                ints(&[eu, constants::MAP_WORDS as usize], &held),
+                ints(&[eu], tc.tier),
+                ints(&[constants::POLICY_WORDS as usize], &tc.policy),
+                Input::I32(tc.sited),
+                ints(&[constants::STEP_WORDS as usize], &step),
+                ints(&[slots, width], &vec![0; slots * width]),
+                ints(&[constants::SOURCE_ROWS as usize, mu, ku], &vec![0; constants::SOURCE_ROWS as usize * choices]),
+                ints(&[FLIGHT as usize, routing_words], &vec![0; FLIGHT as usize * routing_words]),
+                ints(&[FLIGHT as usize, constants::VERIFY_ROWS as usize, eu], &vec![0; FLIGHT as usize * constants::VERIFY_ROWS as usize * eu]),
+                ints(&[constants::HINT_ENTRY(choices as u64) as usize], &vec![0; constants::HINT_ENTRY(choices as u64) as usize]),
+                ints(&[3], &[7; 3]),
+                Input::I32(LANDING),
+            ];
+            let bindings = [("NW", DType::F32), ("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)];
+            let outcome = interpret(crate::common::kernels(), "routed_select_streamed", &bindings, inputs);
+            (
+                as_i32(input(&outcome, 6)),
+                as_i32(input(&outcome, 18)),
+                as_i32(input(&outcome, 19)),
+                as_i32(input(&outcome, 20)),
+                as_i32(input(&outcome, 22)),
+                as_i32(input(&outcome, 23)),
+            )
+        };
+        let (ref_routes, ref_file, ref_sources, ref_routing, ref_front, ref_grid) = run_select_ref();
+
+        // Check core EP ownership invariants directly on interpreter outputs.
+        let rec_base = slot * routing_words;
+        assert_eq!(ref_routing[rec_base + constants::RING_COUNT as usize], choices as i32, "{}: ring count", tc.name);
+        assert_eq!(
+            ref_grid,
+            if tc.expect_missing { [LANDING, 1, 1] } else { [0, 1, 1] },
+            "{}: land_grid",
+            tc.name
+        );
+        if !tc.expect_missing {
+            assert!(ref_file.iter().all(|&w| w == 0), "{}: unrequested case must leave file zeroed", tc.name);
+        } else {
+            let f_slot = table.lane(STREAMING_SEQUENCE as u64, 0) as usize;
+            assert_eq!(ref_file[f_slot + constants::FILE_COUNT as usize], choices as i32);
+            for (c, &expert) in ref_routes.iter().enumerate() {
+                let word = ref_file[f_slot + (constants::FILE_ENTRY(c as u64) + constants::FILE_CHOICE) as usize];
+                let owned = expert >= tc.own.0 && expert < tc.own.1;
+                if !owned {
+                    assert_eq!(word, -1 - expert, "{}: unowned FILE_CHOICE[{c}]", tc.name);
+                }
+            }
+        }
+        for (c, &expert) in ref_routes.iter().enumerate() {
+            assert_eq!(
+                ref_routing[rec_base + constants::ROUTING_EXPERT(c as u64) as usize],
+                expert,
+                "{}: ROUTING_EXPERT[{c}] must stay >= 0",
+                tc.name
+            );
+            let r_src = ref_routing[rec_base + constants::ROUTING_SOURCE(choices as u64, c as u64) as usize];
+            let s_rec = ref_sources[c];
+            let s_site = ref_sources[choices + c];
+            let owned = expert >= tc.own.0 && expert < tc.own.1;
+            if !owned {
+                assert_eq!(r_src, -1, "{}: unowned ROUTING_SOURCE[{c}]", tc.name);
+                assert_eq!(s_rec, -1, "{}: unowned SOURCE_RECORD[{c}]", tc.name);
+                assert_eq!(s_site, -1, "{}: unowned SOURCE_SITE[{c}]", tc.name);
+            } else if tc.sited != 0 && expert == 6 {
+                assert_eq!(s_rec, -1, "{}: sited expert 6 must not run on GPU", tc.name);
+                assert_eq!(s_site, 3, "{}: sited expert 6 must take tier site 3", tc.name);
+            } else if tc.policy[constants::POLICY_WHOLE as usize] != 0 {
+                assert_eq!(r_src, 100 + expert, "{}: whole owned ROUTING_SOURCE[{c}]", tc.name);
+            }
+        }
+        // Front ring must omit every unowned expert when `front != 0` and `!whole`.
+        if tc.front != 0 && tc.policy[constants::POLICY_WHOLE as usize] == 0 {
+            let ring_count = ref_front[constants::RING_COUNT as usize] as usize;
+            let expected_front: Vec<i32> = (0..ku)
+                .flat_map(|rank| (0..mu).map(move |row| (rank, row)))
+                .filter(|&(_, row)| (tc.front >> row) & 1 != 0)
+                .map(|(rank, row)| ref_routes[row * ku + ku - 1 - rank])
+                .filter(|&expert| expert >= tc.own.0 && expert < tc.own.1)
+                .collect();
+            assert_eq!(ring_count, expected_front.len(), "{}: front ring filtered count", tc.name);
+            for (idx, &exp) in expected_front.iter().enumerate() {
+                assert_eq!(
+                    ref_front[(constants::HINT_ENTRY(idx as u64) + constants::HINT_EXPERT) as usize],
+                    exp,
+                    "{}: front ring entry {idx}",
+                    tc.name
+                );
+            }
+        }
+
+        // Verify routed_route_streamed interpreter agrees on `sources`, `file`, `routing`, `front`, `land_grid`.
+        let bf16s = |shape: &[usize], values: &[f32]| {
+            Input::Tensor(DType::BF16, shape.to_vec(), values.iter().map(|&v| f64::from(v)).collect())
+        };
+        let route_inputs = vec![
+            floats(&[mu, hu], &residual),
+            bf16s(&[hu], &ones),
+            bf16s(&[eu, hu], &router),
+            floats(&[hu], &shared_router),
+            bf16s(&[su, hu], &shared_w),
+            bf16s(&[su, hu], &shared_w),
+            ints(&[mu, ku], &vec![0; choices]),
+            floats(&[mu, ku], &vec![0.0; choices]),
+            Input::F32(1e-6),
+            Input::I32(1),
+            floats(&[0], &[]),
+            ints(&[eu, constants::MAP_WORDS as usize], &held),
+            ints(&[eu], tc.tier),
+            ints(&[constants::POLICY_WORDS as usize], &tc.policy),
+            Input::I32(tc.sited),
+            ints(&[constants::STEP_WORDS as usize], &step),
+            ints(&[slots, width], &vec![0; slots * width]),
+            ints(&[constants::SOURCE_ROWS as usize, mu, ku], &vec![0; constants::SOURCE_ROWS as usize * choices]),
+            ints(&[FLIGHT as usize, routing_words], &vec![0; FLIGHT as usize * routing_words]),
+            ints(&[FLIGHT as usize, constants::VERIFY_ROWS as usize, eu], &vec![0; FLIGHT as usize * constants::VERIFY_ROWS as usize * eu]),
+            ints(&[constants::HINT_ENTRY(choices as u64) as usize], &vec![0; constants::HINT_ENTRY(choices as u64) as usize]),
+            ints(&[3], &[7; 3]),
+            Input::I32(LANDING),
+            ints(&[0, 0], &[]),
+            floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+        ];
+        let route_bindings = [
+            ("NW", DType::BF16),
+            ("RW", DType::BF16),
+            ("SRW", DType::F32),
+            ("SGW", DType::BF16),
+            ("SUW", DType::BF16),
+            ("A", DType::BF16),
+        ];
+        let route_out = interpret(crate::common::kernels(), "routed_route_streamed", &route_bindings, route_inputs);
+        assert_eq!(as_i32(input(&route_out, 6)), ref_routes, "{}: routed_route_streamed routes", tc.name);
+        assert_eq!(as_i32(input(&route_out, 16)), ref_file, "{}: routed_route_streamed file", tc.name);
+        assert_eq!(as_i32(input(&route_out, 17)), ref_sources, "{}: routed_route_streamed sources", tc.name);
+        assert_eq!(as_i32(input(&route_out, 18)), ref_routing, "{}: routed_route_streamed routing", tc.name);
+        assert_eq!(weightless(as_i32(input(&route_out, 20))), weightless(ref_front.clone()), "{}: routed_route_streamed front", tc.name);
+        assert_eq!(as_i32(input(&route_out, 21)), ref_grid, "{}: routed_route_streamed grid", tc.name);
+
+        // Verify native GPU (`routed_select_streamed` and `routed_route_streamed`) bit-for-bit against reference.
+        if let Some(device) = gpu.as_ref() {
+            let charges = seismic::Charges::tally(device);
+            let (f32_el, bf16_el, i32_el) = (seismic::Element::f32(), seismic::Element::bf16(), seismic::Element::i32());
+            let zeros = |element, shape: &[u64]| seismic::Tensor::zeros(&charges, element, shape).unwrap();
+            let words = |shape: &[u64]| shared_i32(device, shape, &vec![0; shape.iter().product::<u64>() as usize]);
+
+            // 1. Native `routed_select_streamed`
+            let entry = routed_select_streamed::native_entry_with(routed_select_streamed::Elements {
+                NW: f32_el,
+                RNW: f32_el,
+                RW: f32_el,
+                A: bf16_el,
+            });
+            let imp = entry.offered(device).unwrap().unwrap();
+            let statics = imp.statics.iter().fold(seismic::NativeSpecialization::new(), |spec, name| {
+                let val = [("H", h), ("E", e), ("K", k), ("ES", 0), ("TM", e)]
+                    .into_iter()
+                    .find(|(cand, _)| *cand == name.as_str())
+                    .unwrap()
+                    .1;
+                spec.with_static(name.clone(), val)
+            });
+            let sel_kernel = entry.prepare(device, &imp.default_specialization(&statics).unwrap()).unwrap();
+            let (mut file, mut sources, mut routing, mut front_ring, mut land_grid) = (
+                words(&table.extents()),
+                zeros(i32_el, &[constants::SOURCE_ROWS, m, k]),
+                words(&[FLIGHT, routing_words as u64]),
+                words(&[constants::HINT_ENTRY(choices as u64)]),
+                shared_i32(device, &[3], &[7; 3]),
+            );
+            let (mut routes, mut weights) = (zeros(i32_el, &[m, k]), zeros(f32_el, &[m, k]));
+            sel_kernel
+                .call(&charges, routed_select_streamed::Args {
+                    residual: &f32_tensor(device, &[m, h], &residual),
+                    norm: &f32_tensor(device, &[h], &ones),
+                    router_norm: &f32_tensor(device, &[h], &ones),
+                    router: &f32_tensor(device, &[e, h], &router),
+                    bias: &zeros(f32_el, &[e]),
+                    expert_scale: &zeros(f32_el, &[0]),
+                    routes: &mut routes,
+                    weights: &mut weights,
+                    epsilon: 1e-6,
+                    score: 0,
+                    normalization: 0,
+                    normalization_epsilon: 1e-6,
+                    scale: 1.0,
+                    map: &shared_i32(device, &[e, constants::MAP_WORDS], &held),
+                    tier: &shared_i32(device, &[e], tc.tier),
+                    policy: &shared_i32(device, &[constants::POLICY_WORDS], &tc.policy),
+                    sited: tc.sited,
+                    step: &i32_tensor(device, &[constants::STEP_WORDS], &step),
+                    file: &mut file,
+                    sources: &mut sources,
+                    routing: &mut routing,
+                    keys: &mut key_records(device, e),
+                    front: &mut front_ring,
+                    land_grid: &mut land_grid,
+                    land_groups: LANDING,
+                })
+                .unwrap();
+            assert_eq!(read_i32(&routes), ref_routes, "{}: gpu select routes", tc.name);
+            assert_eq!(read_i32(&file), ref_file, "{}: gpu select file", tc.name);
+            assert_eq!(read_i32(&sources), ref_sources, "{}: gpu select sources", tc.name);
+            assert_eq!(read_i32(&routing), ref_routing, "{}: gpu select routing", tc.name);
+            assert_eq!(weightless(read_i32(&front_ring)), weightless(ref_front.clone()), "{}: gpu select front", tc.name);
+            assert_eq!(read_i32(&land_grid), ref_grid, "{}: gpu select grid", tc.name);
+
+            // 2. Native `routed_route_streamed`
+            let entry = routed_route_streamed::native_entry_with(routed_route_streamed::Elements {
+                NW: bf16_el,
+                RW: bf16_el,
+                SRW: f32_el,
+                SGW: bf16_el,
+                SUW: bf16_el,
+                A: bf16_el,
+            });
+            let imp = entry.offered(device).unwrap().unwrap();
+            let statics = imp.statics.iter().fold(seismic::NativeSpecialization::new(), |spec, name| {
+                let val = [("H", h), ("PT", 1), ("NM", h), ("E", e), ("K", k), ("S", s), ("ES", 0), ("TM", e)]
+                    .into_iter()
+                    .find(|(cand, _)| *cand == name.as_str())
+                    .unwrap()
+                    .1;
+                spec.with_static(name.clone(), val)
+            });
+            let route_kernel = entry.prepare(device, &imp.default_specialization(&statics).unwrap()).unwrap();
+            let (mut file, mut sources, mut routing, mut front_ring, mut land_grid) = (
+                words(&table.extents()),
+                zeros(i32_el, &[constants::SOURCE_ROWS, m, k]),
+                words(&[FLIGHT, routing_words as u64]),
+                words(&[constants::HINT_ENTRY(choices as u64)]),
+                shared_i32(device, &[3], &[7; 3]),
+            );
+            let (mut routes, mut scores) = (zeros(i32_el, &[m, k]), zeros(f32_el, &[m, k]));
+            let (mut empty_site, mut empty_site_rows) = (
+                zeros(i32_el, &[0, 0]),
+                zeros(f32_el, &[0, constants::VERIFY_ROWS, h]),
+            );
+            route_kernel
+                .call(&charges, routed_route_streamed::Args {
+                    residual: &f32_tensor(device, &[m, h], &residual),
+                    norm: &bf16_tensor(device, &[h], &ones),
+                    router: &bf16_tensor(device, &[e, h], &router),
+                    shared_router: &f32_tensor(device, &[h], &shared_router),
+                    shared_gate: &bf16_tensor(device, &[s, h], &shared_w),
+                    shared_up: &bf16_tensor(device, &[s, h], &shared_w),
+                    routes: &mut routes,
+                    scores: &mut scores,
+                    eps: 1e-6,
+                    normalize: 1,
+                    expert_scale: &absent(device),
+                    map: &shared_i32(device, &[e, constants::MAP_WORDS], &held),
+                    tier: &shared_i32(device, &[e], tc.tier),
+                    policy: &shared_i32(device, &[constants::POLICY_WORDS], &tc.policy),
+                    sited: tc.sited,
+                    step: &i32_tensor(device, &[constants::STEP_WORDS], &step),
+                    file: &mut file,
+                    sources: &mut sources,
+                    routing: &mut routing,
+                    keys: &mut key_records(device, e),
+                    front: &mut front_ring,
+                    land_grid: &mut land_grid,
+                    land_groups: LANDING,
+                    site: &mut empty_site,
+                    site_rows: &mut empty_site_rows,
+                })
+                .unwrap();
+            assert_eq!(read_i32(&routes), ref_routes, "{}: gpu route routes", tc.name);
+            assert_eq!(read_i32(&file), ref_file, "{}: gpu route file", tc.name);
+            assert_eq!(read_i32(&sources), ref_sources, "{}: gpu route sources", tc.name);
+            assert_eq!(read_i32(&routing), ref_routing, "{}: gpu route routing", tc.name);
+            assert_eq!(weightless(read_i32(&front_ring)), weightless(ref_front), "{}: gpu route front", tc.name);
+            assert_eq!(read_i32(&land_grid), ref_grid, "{}: gpu route grid", tc.name);
+        }
+    }
 }
 
 /// A streamed route writes each row's selection

@@ -97,6 +97,20 @@ pub(crate) fn fill_staged_source(
     upload: &mut Tensor,
 ) -> Result<(), SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
+    if !plan.slice.is_full() {
+        let bytes = if plan.host_prepared() {
+            let raw = stored_source_bytes(stored)?;
+            let transformed =
+                crate::import_transforms::upload_bytes(plan, stored, raw).map_err(transfer)?;
+            slice_transformed_upload_bytes(plan, stored, &transformed).map_err(transfer)?
+        } else {
+            crate::mesh::slice_stored_upload_bytes(stored, &plan.slice).map_err(transfer)?
+        };
+        if upload.byte_len() != bytes.len() as u64 {
+            return Err(transfer("sliced source byte length differs from its tensor".into()));
+        }
+        return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
+    }
     if plan.host_prepared() {
         let bytes = stored_source_bytes(stored)?;
         let bytes = crate::import_transforms::upload_bytes(plan, stored, bytes).map_err(transfer)?;
@@ -121,6 +135,54 @@ pub(crate) fn fill_staged_source(
         return source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
     }
     upload.write_chunks(|write| stream_stored(stored, write)).map_err(|error| transfer(error.to_string()))
+}
+
+/// Apply `plan.slice` to already host-transformed upload bytes (e.g. a fused
+/// tensor sliced via `ImportTransform::Rows` prior to rank sharding).
+fn slice_transformed_upload_bytes(
+    plan: &crate::WeightPlan,
+    stored: &Stored,
+    transformed: &[u8],
+) -> Result<Vec<u8>, String> {
+    let shape = &plan.descriptor.shape;
+    if plan.upload != plan.source {
+        return crate::mesh::slice_raw_bytes(
+            transformed,
+            shape,
+            magnitude_artifacts::gguf::Encoding::F32,
+            &plan.slice,
+        );
+    }
+    match stored {
+        Stored::Dense { tensor, .. } => {
+            let encoding = match tensor.dtype {
+                seismic::DType::F32 => magnitude_artifacts::gguf::Encoding::F32,
+                seismic::DType::F16 => magnitude_artifacts::gguf::Encoding::F16,
+                seismic::DType::BF16 => magnitude_artifacts::gguf::Encoding::BF16,
+                other => return Err(format!("unsupported dense dtype {other:?} for axis slice")),
+            };
+            crate::mesh::slice_raw_bytes(transformed, shape, encoding, &plan.slice)
+        }
+        Stored::GgmlBlocks { encoding, grid, .. } => {
+            let Some(stored_grid) = grid else {
+                return crate::mesh::slice_raw_bytes(transformed, shape, *encoding, &plan.slice);
+            };
+            let (block_elems, block_bytes) = crate::mesh::block_geometry(*encoding)?;
+            let k = *shape.last().ok_or("empty shape for transformed slice")?;
+            let leading: u64 = shape[..shape.len() - 1].iter().copied().product();
+            let codes_len = usize::try_from(leading * (k / block_elems) * block_bytes)
+                .map_err(|_| "transformed codes byte length overflows usize".to_owned())?;
+            if transformed.len() < codes_len {
+                return Err("transformed buffer shorter than expected codes plane".into());
+            }
+            let (codes, grid_bytes) = transformed.split_at(codes_len);
+            let mut out = crate::mesh::slice_raw_bytes(codes, shape, *encoding, &plan.slice)?;
+            let sliced_grid =
+                crate::mesh::slice_grid_bytes(grid_bytes, shape, stored_grid.grid, &plan.slice)?;
+            out.extend_from_slice(&sliced_grid);
+            Ok(out)
+        }
+    }
 }
 
 /// The artifact bytes of one stored source tensor ([`stream_stored`]).
@@ -462,6 +524,7 @@ mod tests {
             scale: None,
             bound: 0,
             holding: crate::Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
         };
         // SAFETY: fill_staged_source writes every physical upload byte.
         let mut upload =
@@ -631,6 +694,7 @@ mod tests {
             scale: None,
             bound: 0,
             holding: crate::Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
         };
         let source = crate::resources::filled_import(&weight, &stored, &charges).unwrap();
         // SAFETY: the packed import writes every resident byte before readback.

@@ -109,6 +109,35 @@ impl ExpertBank {
         pools: LoadPools,
         (changes, host_backing): (std::sync::Arc<crate::memory::ledger::Changes>, Option<crate::memory::ledger::Claim>),
     ) -> Result<Arc<Self>, crate::residency::WeightImportError> {
+        Self::open_with_placement(
+            charges,
+            plan,
+            artifact,
+            draft,
+            sites,
+            rounds,
+            lines,
+            cpu,
+            pools,
+            (changes, host_backing),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_placement(
+        charges: &seismic::Charges,
+        plan: &ExpertBankPlan,
+        artifact: &GgufArtifact,
+        draft: Option<&GgufArtifact>,
+        sites: &[Option<crate::native::BankSite>],
+        rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
+        lines: std::sync::Arc<[crate::assessment::BankLines]>,
+        cpu: &crate::assessment::StoredCpuSite,
+        pools: LoadPools,
+        (changes, host_backing): (std::sync::Arc<crate::memory::ledger::Changes>, Option<crate::memory::ledger::Claim>),
+        place_process: bool,
+    ) -> Result<Arc<Self>, crate::residency::WeightImportError> {
         // A layer whose CPU site its qualification refused serves every miss
         // over the link: never silently, and with why.
         for (layer, reason) in plan.refused_sites() {
@@ -471,6 +500,7 @@ impl ExpertBank {
             slots.clone(),
             host_slots.clone(),
             mirror.clone(),
+            place_process,
         )?;
         let host_stores_direct = host_stores.clone();
         let host = host_stores
@@ -505,6 +535,7 @@ impl ExpertBank {
             stores: bank_stores,
             host_stores: host_stores_direct,
             host,
+            host_backing_started: std::sync::atomic::AtomicBool::new(false),
             slot_maps,
             layer_residents,
             watcher,
@@ -571,6 +602,7 @@ fn watch(
     slots: Arc<AtomicU64>,
     host_slots: Arc<AtomicU64>,
     mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
+    place_process: bool,
 ) -> Result<
     (
         Watcher,
@@ -959,8 +991,9 @@ fn watch(
             Ok((tensor, words))
         };
         // Size source-table ring slots from model/plan geometry:
-        // `max_in_flight_flights * streamed_layers`, capped to avoid overflowing
-        // CUDA's `cuLaunchHostFunc` queue.
+        // `max_in_flight_flights * streamed_layers`, bounded by
+        // `MAX_HOST_GATED_DECODE_SLOTS` (64; `DirectBatch::replay` drains
+        // `HostGatedFlightGuard` via pooled `cuEventQuery`).
         let source_slot_count =
             crate::experts::transport::decode_source_slots_for(watched.len(), plan.flights.groups());
         let front_sources_dev_pool = Tensor::zeros(
@@ -1227,7 +1260,7 @@ fn watch(
         } else {
             None
         };
-    let compute = super::HostCompute::serving(site_layers, &threads)?;
+    let compute = super::HostCompute::serving_with_placement(site_layers, &threads, place_process)?;
     let tables = watched.iter().map(|layer| layer.scratch.clone()).collect();
     if let Some(m) = &mirror {
         m.sync_initial()?;

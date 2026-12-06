@@ -3,6 +3,8 @@ import { atMostOnce, replaySafe } from "../transport/recovery"
 import { Schema } from "effect"
 import {
   DirectoryListing,
+  GpuDevicesChange,
+  GpuDevicesSettings,
   ModelStorageChange,
   ModelStorageSettings,
   NetworkAccessChange,
@@ -70,9 +72,24 @@ const CompleteOnboarding = Rpc.make("CompleteOnboarding", {
   error: ServerSettingsFailed,
 }).pipe(replaySafe)
 
+const GetGpuDevices = Rpc.make("GetGpuDevices", {
+  payload: Schema.Struct({}),
+  success: GpuDevicesSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates which GPUs the inference engine pools without restarting the service. */
+const SetGpuDevices = Rpc.make("SetGpuDevices", {
+  payload: GpuDevicesChange,
+  success: GpuDevicesSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
 export const Configuration = {
   getModelStorage: GetModelStorage,
   setModelStorage: SetModelStorage,
+  getGpuDevices: GetGpuDevices,
+  setGpuDevices: SetGpuDevices,
   browseDirectories: BrowseDirectories,
   getNetworkAccess: GetNetworkAccess,
   setNetworkAccess: SetNetworkAccess,

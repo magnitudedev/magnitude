@@ -36,7 +36,7 @@ pub use schema::{
     ModelFingerprint, ModelId, ModelInstallation, ModelInstallationOwnership, ModelInstance,
     ModelInstanceAllocation, ModelInstanceFailure, ModelInstanceId, ModelInstanceLifecycle,
     ModelInstanceMemoryDomain, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice,
-    ModelLoadPlan, ModelLoadStage, ModelMetadata, ModelOptimizationProgress,
+    ModelLoadPlan, ModelLoadStage, ModelMeshPlacement, ModelMetadata, ModelOptimizationProgress,
     ModelOptimizationStage, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin,
     ModelPackageOperand, ModelPackageProperties, ModelPackageSource, ModelParameterization,
     ModelPerformance, ModelPlacement, ModelReasoningCapabilities, ModelReleaseDate,
@@ -331,8 +331,15 @@ mod schema {
         },
         Ready {
             allocation: ModelInstanceAllocation,
-            /// The device the worker opened and serves on.
+            /// The primary device the worker opened and serves on (rank 0 for multi-GPU).
             device: ModelLoadDevice,
+            /// All active devices the worker opened and serves on, in rank order.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            devices: Vec<ModelLoadDevice>,
+            /// Multi-GPU placement summary when assessed or loaded on a multi-GPU host.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            mesh: Option<ModelMeshPlacement>,
         },
         #[serde(rename_all = "camelCase")]
         Stopping {
@@ -1680,14 +1687,37 @@ mod schema {
     /// rows of tables read by row (an embedding) that host RAM has no room to cache beside the model,
     /// which each token looks up a few rows of on disk. What it holds beside its weights is its memory
     /// breakdown's.
+    /// Multi-GPU placement details for an assessed or loaded model.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelMeshPlacement {
+        pub gpu_count: u32,
+        #[serde(default)]
+        pub devices: Vec<crate::HardwareDeviceId>,
+        #[serde(default)]
+        pub split_percents: Vec<u8>,
+        #[serde(default)]
+        pub gpu_split_bytes: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<crate::HardwareInterconnect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub single_gpu_reason: Option<String>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct ModelPlacement {
         pub device_bytes: u64,
         pub host_bytes: u64,
         pub disk_bytes: u64,
         pub lookup_disk_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub mesh: Option<ModelMeshPlacement>,
     }
 
     /// An estimated decode speed at one context depth, in tokens per second per conversation, from
@@ -2027,6 +2057,8 @@ mod schema {
         /// dedicated VRAM). It excludes future context growth, which is claimed as history grows.
         pub required_memory_bytes: u64,
         pub device: ModelLoadDevice,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub devices: Vec<ModelLoadDevice>,
     }
 
     /// The execution device a model load uses.

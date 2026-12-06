@@ -2,12 +2,16 @@
 //! discovery before assessment, and what the measurement job has stored of this machine.
 
 use magnitude_engine::assessment::{AssessmentSetup, AssessmentStructure, Measurements};
-use magnitude_engine::options::{ModelPolicy, standard_service_limits};
+use magnitude_engine::options::{DeviceSelection, ModelPolicy, standard_service_limits};
 use magnitude_engine::worker::protocol::EngineBuild;
 use magnitude_executor::ExecutionPath;
-use magnitude_executor::platform::{DeviceRequest, ReleaseRate, SelectionError, select};
+use magnitude_executor::platform::{DeviceRequest, ReleaseRate, SelectionError, select, unusable_reason};
 use magnitude_service_contracts::models::AssessmentEnvironmentId;
-use seismic::{Devices, ExecutorSelector};
+use magnitude_service_contracts::{
+    DeviceSelectionMode, HardwareDeviceId, HardwareDeviceSelection, HardwareInterconnect,
+    SetHardwareDevicesRequest,
+};
+use seismic::{Devices, ExecutorKind, ExecutorSelector, InterconnectKind};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -17,56 +21,229 @@ pub fn serving_policy() -> ModelPolicy {
     ModelPolicy::default()
 }
 
-/// The request the service's device is selected by: the engine's automatic selection.
+/// The request the service's primary device is selected by: the engine's automatic selection.
 const SERVING_REQUEST: DeviceRequest = DeviceRequest::Automatic;
 
-/// The device the service assesses, loads and reports every model on: [`SERVING_REQUEST`]
-/// selected once over the service's topology. The service discovers its device inventory once
-/// and never refreshes it, so the topology has one revision for the service's lifetime and the
-/// serving device is decided once, at startup. Assessment, every load preview (and so every
-/// load) and the hardware report read this value; none of them selects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ServingDevice(ExecutorSelector);
+pub fn hardware_interconnect(kind: InterconnectKind) -> HardwareInterconnect {
+    match kind {
+        InterconnectKind::NvLink => HardwareInterconnect::NvLink,
+        InterconnectKind::PcieP2p => HardwareInterconnect::PcieP2p,
+        InterconnectKind::HostStaged => HardwareInterconnect::Pcie,
+    }
+}
+
+/// The active serving device set the service assesses, loads and reports every model on.
+/// In `Automatic` mode, all usable GPUs on the best backend are pooled automatically (so
+/// single-GPU machines hold `[gpu0]` and multi-GPU machines hold `[gpu0, gpu1, ...]`).
+/// In `Custom` mode, only the user's selected usable GPUs are active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServingDevice {
+    primary: ExecutorSelector,
+    active: Vec<ExecutorSelector>,
+    mode: DeviceSelectionMode,
+    interconnect: Option<HardwareInterconnect>,
+}
 
 impl ServingDevice {
-    /// Select the serving device over `devices`' topology.
+    /// Select the serving device set automatically over `devices`' topology.
     pub fn select(devices: &Devices) -> Result<Self, SelectionError> {
-        let executor = select(&devices.topology(), ExecutionPath::Native, SERVING_REQUEST)?;
+        Self::select_with(devices, None)
+    }
+
+    /// Select the serving device set over `devices`' topology, honoring an optional
+    /// user preference (`Automatic` or `Custom` device IDs).
+    pub fn select_with(
+        devices: &Devices,
+        preference: Option<&SetHardwareDevicesRequest>,
+    ) -> Result<Self, SelectionError> {
+        let topology = devices.topology();
+        let (mode, active) = match preference {
+            Some(pref) if pref.mode == DeviceSelectionMode::Custom && !pref.device_ids.is_empty() => {
+                let mut resolved = Vec::new();
+                for id in &pref.device_ids {
+                    if let Some(ex) = topology.executors().iter().find(|ex| {
+                        ex.selector().to_string() == id.as_str() && unusable_reason(ex).is_none()
+                    }) {
+                        let sel = ex.selector();
+                        if !resolved.contains(&sel) {
+                            resolved.push(sel);
+                        }
+                    }
+                }
+                if resolved.is_empty() {
+                    // Saved custom IDs no longer match any usable device; fall back safely to automatic.
+                    let primary = select(&topology, ExecutionPath::Native, SERVING_REQUEST)?;
+                    (DeviceSelectionMode::Automatic, auto_pool(&topology, primary.selector()))
+                } else {
+                    (DeviceSelectionMode::Custom, resolved)
+                }
+            }
+            _ => {
+                let primary = select(&topology, ExecutionPath::Native, SERVING_REQUEST)?;
+                (DeviceSelectionMode::Automatic, auto_pool(&topology, primary.selector()))
+            }
+        };
+        let primary = active[0];
+        let interconnect = detect_interconnect(&topology, &active);
         tracing::info!(
-            device = %executor.selector(),
-            device.name = %executor.name(),
-            backend = executor.backend().as_str(),
-            "serving device selected"
+            device = %primary,
+            device_count = active.len(),
+            mode = ?mode,
+            interconnect = ?interconnect,
+            "serving device selection established"
         );
-        Ok(Self(executor.selector()))
+        Ok(Self {
+            primary,
+            active,
+            mode,
+            interconnect,
+        })
     }
 
     /// The serving device named by `selector`, for tests that serve on a chosen device.
     #[cfg(test)]
     pub(crate) fn of(selector: ExecutorSelector) -> Self {
-        Self(selector)
+        Self {
+            primary: selector,
+            active: vec![selector],
+            mode: DeviceSelectionMode::Custom,
+            interconnect: None,
+        }
     }
 
-    pub fn selector(self) -> ExecutorSelector {
-        self.0
+    pub fn selector(&self) -> ExecutorSelector {
+        self.primary
     }
 
-    /// The engine request that opens exactly this device or fails.
-    pub fn request(self) -> DeviceRequest {
-        DeviceRequest::Selector(self.0)
+    pub fn active_selectors(&self) -> &[ExecutorSelector] {
+        &self.active
     }
+
+    pub fn mode(&self) -> DeviceSelectionMode {
+        self.mode
+    }
+
+    pub fn interconnect(&self) -> Option<HardwareInterconnect> {
+        self.interconnect
+    }
+
+    pub fn as_contract(&self) -> HardwareDeviceSelection {
+        HardwareDeviceSelection {
+            mode: self.mode,
+            device_ids: self
+                .active
+                .iter()
+                .map(|sel| HardwareDeviceId::new(sel.to_string()))
+                .collect(),
+        }
+    }
+
+    pub fn as_preference(&self) -> SetHardwareDevicesRequest {
+        SetHardwareDevicesRequest {
+            mode: self.mode,
+            device_ids: match self.mode {
+                DeviceSelectionMode::Automatic => Vec::new(),
+                DeviceSelectionMode::Custom => self
+                    .active
+                    .iter()
+                    .map(|sel| HardwareDeviceId::new(sel.to_string()))
+                    .collect(),
+            },
+        }
+    }
+
+    /// The engine request that opens the primary device.
+    pub fn request(&self) -> DeviceRequest {
+        DeviceRequest::Selector(self.primary)
+    }
+
+    /// The unified single- or multi-device selection passed to engine assessment,
+    /// preview, and worker loading.
+    pub fn device_selection(&self) -> DeviceSelection {
+        if self.active.len() <= 1 {
+            DeviceSelection::Single(DeviceRequest::Selector(self.primary))
+        } else {
+            match self.mode {
+                DeviceSelectionMode::Automatic => DeviceSelection::AutoMesh {
+                    backend: Some(self.primary.backend()),
+                },
+                DeviceSelectionMode::Custom => DeviceSelection::Mesh(self.active.clone()),
+            }
+        }
+    }
+}
+
+fn auto_pool(topology: &seismic::DeviceTopology, primary: ExecutorSelector) -> Vec<ExecutorSelector> {
+    let backend = primary.backend();
+    let gpus: Vec<ExecutorSelector> = topology
+        .executors()
+        .iter()
+        .filter(|ex| {
+            ex.backend() == backend
+                && unusable_reason(ex).is_none()
+                && matches!(ex.kind(), ExecutorKind::DiscreteGpu)
+        })
+        .map(|ex| ex.selector())
+        .collect();
+    if gpus.len() >= 2 {
+        // Put the primary selector first if present, preserving relative order for the rest.
+        let mut ordered = Vec::with_capacity(gpus.len());
+        if gpus.contains(&primary) {
+            ordered.push(primary);
+        }
+        for sel in gpus {
+            if !ordered.contains(&sel) {
+                ordered.push(sel);
+            }
+        }
+        ordered
+    } else {
+        vec![primary]
+    }
+}
+
+fn detect_interconnect(
+    topology: &seismic::DeviceTopology,
+    active: &[ExecutorSelector],
+) -> Option<HardwareInterconnect> {
+    if active.len() < 2 {
+        return None;
+    }
+    let active_ids: Vec<_> = topology
+        .executors()
+        .iter()
+        .filter(|ex| active.contains(&ex.selector()))
+        .map(|ex| ex.id())
+        .collect();
+    let mut best: Option<InterconnectKind> = None;
+    for path in topology.transfer_paths() {
+        if active_ids.contains(&path.by()) {
+            if let Some(kind) = path.interconnect() {
+                best = Some(match (best, kind) {
+                    (Some(InterconnectKind::NvLink), _) | (_, InterconnectKind::NvLink) => {
+                        InterconnectKind::NvLink
+                    }
+                    (Some(InterconnectKind::PcieP2p), _) | (_, InterconnectKind::PcieP2p) => {
+                        InterconnectKind::PcieP2p
+                    }
+                    _ => InterconnectKind::HostStaged,
+                });
+            }
+        }
+    }
+    Some(hardware_interconnect(best.unwrap_or(InterconnectKind::HostStaged)))
 }
 
 /// The structure every model is assessed on: the [`ServingDevice`], its graphs priced as a load
 /// prices them from the kernel cache at `kernels`. Opens no device and measures nothing.
 pub fn assessment_structure(
     devices: &Devices,
-    serving: ServingDevice,
+    serving: &ServingDevice,
     kernels: Option<&std::path::Path>,
 ) -> anyhow::Result<AssessmentStructure> {
-    let structure = AssessmentStructure::discover(
+    let structure = AssessmentStructure::discover_selection(
         devices,
-        serving.request(),
+        serving.device_selection(),
         kernels,
         ReleaseRate::of_machine(kernels.zip(Some(&*devices.topology()))),
         serving_policy(),
@@ -75,6 +252,7 @@ pub fn assessment_structure(
     tracing::info!(
         device = %structure.selected.info.selector(),
         device.name = %structure.selected.info.name(),
+        device_count = structure.devices.len(),
         backend = structure.selected.info.backend().as_str(),
         "assessment structure established"
     );
@@ -157,9 +335,15 @@ fn structure_id(structure: &AssessmentStructure) -> Arc<str> {
 /// limit that binds), and the configuration models are assessed with. Its graphs' cost, which the records price, enters
 /// the environment's ([`AssessmentEnvironment::of`]).
 fn structure_identity(structure: &AssessmentStructure) -> serde_json::Value {
+    let devices: Vec<String> = structure
+        .devices
+        .iter()
+        .map(|dev| dev.info.selector().to_string())
+        .collect();
     json!({
         "engine_build": EngineBuild::current().0,
         "device": structure.selected.info.selector().to_string(),
+        "devices": devices,
         "topology": structure.topology.normalized(),
         "host_scope_bytes": structure.status.sample.host.total,
         "policy": structure.policy,
@@ -175,7 +359,7 @@ mod tests {
     fn cpu_structure() -> AssessmentStructure {
         assessment_structure(
             &seismic::Devices::discover(&[]).expect("device catalog"),
-            ServingDevice::of(ExecutorSelector::HostCpu),
+            &ServingDevice::of(ExecutorSelector::HostCpu),
             None,
         )
         .expect("the host CPU is usable")
@@ -197,7 +381,7 @@ mod tests {
             .filter(|executor| magnitude_executor::platform::unusable_reason(executor).is_none())
         {
             let serving = ServingDevice::of(executor.selector());
-            let structure = assessment_structure(&devices, serving, None).unwrap();
+            let structure = assessment_structure(&devices, &serving, None).unwrap();
             assert_eq!(structure.selected.info.selector(), serving.selector());
             assert_eq!(structure.device, serving.request());
         }

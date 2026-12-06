@@ -26,6 +26,44 @@
 //! the regime's depth weighs the GPU's term against every other one
 //! ([`Terms::each_path`], `crate::Regime`).
 
+use serde::{Deserialize, Serialize};
+
+/// Physical GPU-to-GPU interconnect kind governing which contention domains
+/// inter-device collectives share with host/storage streaming:
+/// - `NvLink`: dedicated GPU↔GPU fabric, isolated from each device's PCIe
+///   `link[g]` and from shared `host_memory` (DDR5).
+/// - `PcieP2p`: direct peer-to-peer over PCIe, sharing each device's `link[g]`
+///   but bypassing `host_memory`.
+/// - `HostStaged`: staged through pinned host RAM (`PORTABLE | DEVICEMAP` or
+///   DMA bounce), sharing BOTH each device's `link[g]` and shared `host_memory`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InterconnectKind {
+    NvLink,
+    PcieP2p,
+    #[default]
+    HostStaged,
+}
+
+impl InterconnectKind {
+    /// Whether collectives on this interconnect share each device's PCIe / host
+    /// `link[g]` contention domain.
+    pub const fn shares_device_link(self) -> bool {
+        match self {
+            Self::NvLink => false,
+            Self::PcieP2p | Self::HostStaged => true,
+        }
+    }
+
+    /// Whether collectives on this interconnect share the host RAM (`host_memory`
+    /// / DDR5) contention domain.
+    pub const fn shares_host_memory(self) -> bool {
+        match self {
+            Self::NvLink | Self::PcieP2p => false,
+            Self::HostStaged => true,
+        }
+    }
+}
+
 /// A physical bandwidth or execution contention domain shared across tiers and
 /// paths on a machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +72,25 @@ pub enum ContentionDomain {
     Drive,
     Link,
     HostMemory,
+    Cpu,
+}
+
+/// A physical contention domain on a `P >= 1` multi-device mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MeshContentionDomain {
+    /// Device `g`'s local compute / HBM pass.
+    Compute(usize),
+    /// Device `g`'s PCIe / host-to-device link (plus `collective` when
+    /// `interconnect.shares_device_link()`).
+    Link(usize),
+    /// The inter-device collective fabric itself (independent on `NvLink`).
+    Collective,
+    /// Shared storage read path.
+    Drive,
+    /// Shared host RAM / DDR5 (plus `collective` when
+    /// `interconnect.shares_host_memory()`).
+    HostMemory,
+    /// Shared host CPU execution.
     Cpu,
 }
 
@@ -146,6 +203,196 @@ impl Terms {
     }
 }
 
+/// Multi-device resource contention terms for a `P >= 1` device mesh:
+/// per-device `compute[g]` and host↔device `link[g]`, inter-device `collective`
+/// governed by `interconnect`, and shared `drive`, `cpu`, and `host_memory`.
+///
+/// Contention domain charging:
+/// - `InterconnectKind::NvLink`: `collective` is isolated on its own fabric;
+///   `effective_link(g) = link[g]` and `effective_host_memory() = host_memory`.
+/// - `InterconnectKind::PcieP2p`: `collective` shares each device's PCIe link;
+///   `effective_link(g) = link[g] + collective` and
+///   `effective_host_memory() = host_memory`.
+/// - `InterconnectKind::HostStaged`: `collective` traverses both PCIe and host
+///   DDR5; `effective_link(g) = link[g] + collective` and
+///   `effective_host_memory() = host_memory + collective`.
+///
+/// On `P = 1` (`collective == 0.0`), [`MeshTerms::from_single`] and
+/// [`MeshTerms::to_single_device`] preserve exact parity with [`Terms`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshTerms {
+    /// Per-device local compute / HBM busy seconds (`len == P`).
+    pub compute: Vec<f64>,
+    /// Per-device host↔device / PCIe link busy seconds (`len == P`).
+    pub link: Vec<f64>,
+    /// Inter-device collective busy seconds on `interconnect`.
+    pub collective: f64,
+    /// Physical interconnect governing which domains `collective` contends with.
+    pub interconnect: InterconnectKind,
+    /// Shared storage read busy seconds.
+    pub drive: f64,
+    /// Shared host CPU execution busy seconds.
+    pub cpu: f64,
+    /// Shared host RAM / DDR5 busy seconds (excluding `collective`, which is
+    /// added in [`Self::effective_host_memory`] when `interconnect.shares_host_memory()`).
+    pub host_memory: f64,
+}
+
+impl MeshTerms {
+    /// Construct zero-initialized terms for `devices` GPUs (`devices >= 1`)
+    /// connected by `interconnect`.
+    pub fn zeros(devices: usize, interconnect: InterconnectKind) -> Self {
+        assert!(devices >= 1, "invariant violated: MeshTerms requires at least 1 device");
+        Self {
+            compute: vec![0.0; devices],
+            link: vec![0.0; devices],
+            collective: 0.0,
+            interconnect,
+            drive: 0.0,
+            cpu: 0.0,
+            host_memory: 0.0,
+        }
+    }
+
+    /// Lift single-device [`Terms`] into a `P = 1` [`MeshTerms`] with zero
+    /// collective traffic.
+    pub fn from_single(terms: Terms) -> Self {
+        Self {
+            compute: vec![terms.compute],
+            link: vec![terms.link],
+            collective: 0.0,
+            interconnect: InterconnectKind::NvLink,
+            drive: terms.drive,
+            cpu: terms.cpu,
+            host_memory: terms.memory,
+        }
+    }
+
+    /// Collapse into a single-device summary [`Terms`] using peak compute, peak
+    /// effective link (including `collective`), and effective host memory.
+    /// Exact identity for `P = 1` with `collective == 0.0`.
+    pub fn to_single_device(&self) -> Terms {
+        Terms {
+            compute: self.max_compute(),
+            drive: self.drive,
+            link: self.max_effective_link().max(self.collective),
+            cpu: self.cpu,
+            memory: self.effective_host_memory(),
+        }
+    }
+
+    /// Number of devices in this mesh.
+    pub fn devices(&self) -> usize {
+        assert_eq!(
+            self.compute.len(),
+            self.link.len(),
+            "invariant violated: MeshTerms compute and link device counts must match"
+        );
+        self.compute.len()
+    }
+
+    /// Effective PCIe / host-link busy seconds on device `device`, charging
+    /// `collective` when `interconnect.shares_device_link()`.
+    pub fn effective_link(&self, device: usize) -> f64 {
+        let base = self.link[device];
+        if self.interconnect.shares_device_link() {
+            base + self.collective
+        } else {
+            base
+        }
+    }
+
+    /// Effective shared host memory (DDR5) busy seconds, charging `collective`
+    /// when `interconnect.shares_host_memory()` (`HostStaged`).
+    pub fn effective_host_memory(&self) -> f64 {
+        if self.interconnect.shares_host_memory() {
+            self.host_memory + self.collective
+        } else {
+            self.host_memory
+        }
+    }
+
+    /// Busy seconds of physical contention domain `domain`.
+    pub fn domain(&self, domain: MeshContentionDomain) -> f64 {
+        match domain {
+            MeshContentionDomain::Compute(g) => self.compute[g],
+            MeshContentionDomain::Link(g) => self.effective_link(g),
+            MeshContentionDomain::Collective => self.collective,
+            MeshContentionDomain::Drive => self.drive,
+            MeshContentionDomain::HostMemory => self.effective_host_memory(),
+            MeshContentionDomain::Cpu => self.cpu,
+        }
+    }
+
+    /// Slowest device compute term across the mesh.
+    pub fn max_compute(&self) -> f64 {
+        self.compute.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// Slowest effective device link term across the mesh.
+    pub fn max_effective_link(&self) -> f64 {
+        (0..self.devices())
+            .map(|g| self.effective_link(g))
+            .fold(0.0, f64::max)
+    }
+
+    /// Busiest non-compute term across drive, per-device effective links,
+    /// collective fabric, CPU, and effective host memory.
+    pub fn paths(&self) -> f64 {
+        self.drive
+            .max(self.max_effective_link())
+            .max(self.collective)
+            .max(self.cpu)
+            .max(self.effective_host_memory())
+    }
+
+    /// `T`: the token's wall-clock time with all independent domains overlapped.
+    pub fn time(&self) -> f64 {
+        self.max_compute().max(self.paths())
+    }
+
+    /// Duration of the non-drive portions of the pass that overlap with
+    /// `PathKind::Drive` storage I/O.
+    pub fn non_drive_time(&self) -> f64 {
+        self.max_compute()
+            .max(self.max_effective_link())
+            .max(self.collective)
+            .max(self.cpu)
+            .max(self.effective_host_memory())
+    }
+
+    /// `self + sign · other`, term by term across matching device meshes.
+    pub fn add(&mut self, other: &Self, sign: f64) {
+        let n = self.devices();
+        assert_eq!(n, other.devices(), "invariant violated: MeshTerms::add device count mismatch");
+        assert_eq!(
+            self.interconnect, other.interconnect,
+            "invariant violated: MeshTerms::add interconnect mismatch"
+        );
+        for g in 0..n {
+            self.compute[g] += sign * other.compute[g];
+            self.link[g] += sign * other.link[g];
+        }
+        self.collective += sign * other.collective;
+        self.drive += sign * other.drive;
+        self.cpu += sign * other.cpu;
+        self.host_memory += sign * other.host_memory;
+    }
+
+    /// Every term divided by `count`.
+    pub fn over(&self, count: f64) -> Self {
+        Self {
+            compute: self.compute.iter().map(|&v| v / count).collect(),
+            link: self.link.iter().map(|&v| v / count).collect(),
+            collective: self.collective / count,
+            interconnect: self.interconnect,
+            drive: self.drive / count,
+            cpu: self.cpu / count,
+            host_memory: self.host_memory / count,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +429,61 @@ mod tests {
         sum.add(&short, 1.);
         sum.add(&fits, -1.);
         assert_eq!(sum.over(1.), short);
+    }
+
+    /// `MeshTerms` preserves exact `P = 1` parity with `Terms` and accurately
+    /// models interconnect contention: `NvLink` isolated from `link[g]` and
+    /// `host_memory`, `PcieP2p` sharing `link[g]`, and `HostStaged` sharing
+    /// both `link[g]` and `host_memory` (DDR5).
+    #[test]
+    fn mesh_terms_interconnect_contention_and_single_device_parity() {
+        let single = Terms {
+            compute: 0.020,
+            drive: 0.015,
+            link: 0.012,
+            cpu: 0.010,
+            memory: 0.014,
+        };
+        let lifted = MeshTerms::from_single(single);
+        assert_eq!(lifted.devices(), 1);
+        assert_eq!(lifted.time(), single.time());
+        assert_eq!(lifted.paths(), single.paths());
+        assert_eq!(lifted.non_drive_time(), single.non_drive_time());
+        assert_eq!(lifted.to_single_device(), single);
+
+        let base = |interconnect| MeshTerms {
+            compute: vec![0.012, 0.011],
+            link: vec![0.010, 0.008],
+            collective: 0.007,
+            interconnect,
+            drive: 0.005,
+            cpu: 0.006,
+            host_memory: 0.014,
+        };
+
+        // NvLink: collective runs on isolated fabric -> link[0]=0.010, host_memory=0.014, collective=0.007.
+        let nvlink = base(InterconnectKind::NvLink);
+        assert!((nvlink.effective_link(0) - 0.010).abs() < 1e-12);
+        assert!((nvlink.effective_host_memory() - 0.014).abs() < 1e-12);
+        assert!((nvlink.time() - 0.014).abs() < 1e-12);
+
+        // PcieP2p: collective contends on link[g] (0.010 + 0.007 = 0.017) but NOT host_memory (0.014).
+        let p2p = base(InterconnectKind::PcieP2p);
+        assert!((p2p.effective_link(0) - 0.017).abs() < 1e-12);
+        assert!((p2p.effective_link(1) - 0.015).abs() < 1e-12);
+        assert!((p2p.effective_host_memory() - 0.014).abs() < 1e-12);
+        assert!((p2p.time() - 0.017).abs() < 1e-12);
+
+        // HostStaged: collective contends on BOTH link[g] (0.017) AND host_memory DDR5 (0.014 + 0.007 = 0.021).
+        let staged = base(InterconnectKind::HostStaged);
+        assert!((staged.effective_link(0) - 0.017).abs() < 1e-12);
+        assert!((staged.effective_host_memory() - 0.021).abs() < 1e-12);
+        assert!((staged.domain(MeshContentionDomain::HostMemory) - 0.021).abs() < 1e-12);
+        assert!((staged.time() - 0.021).abs() < 1e-12);
+
+        // Arithmetic round-trip on MeshTerms.
+        let mut acc = MeshTerms::zeros(2, InterconnectKind::HostStaged);
+        acc.add(&staged, 2.0);
+        assert_eq!(acc.over(2.0), staged);
     }
 }

@@ -5,9 +5,11 @@
 //! 3. CUDA `routed_experts` / `routed_experts_up` single descriptor list when `BM == DOWN_BM`.
 //! 4. `attention_rel_bias` partition doubling scoped to CUDA verify (`M > 1`).
 
+mod common;
+
 use magnitude_kernels::{
-    attention_rel_bias, dense_expand, dense_up, project_rows, project_segments, routed_experts,
-    routed_experts_up,
+    attention_output, attention_rel_bias, constants, dense_expand, dense_up, project_rows,
+    project_segments, routed_experts, routed_experts_up,
 };
 use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
 use seismic::{BackendName, Charges, Element, Entry as _, EntryContract, KernelRequest, NativeSpecialization};
@@ -631,4 +633,174 @@ fn attention_rel_bias_partition_doubling_scoped_to_cuda_verify() {
         .evaluate(&dim_lookup(&m4_dims), &no_params)
         .unwrap();
     assert_eq!(cuda_m4_y, 32, "CUDA M=4 verify partitions must be 32");
+}
+
+#[test]
+fn vulkan_attention_output_unrounded_forms() {
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let implementation =
+        seismic::generated::native_implementation_for_backend::<attention_output::Entry>(
+            BackendName::Vulkan,
+        )
+        .unwrap()
+        .expect("attention_output has a Vulkan implementation");
+    let bf16 = Element::bf16();
+    let f16 = Element::f16();
+    let q8 = Element::stored("q8g32s", Layout::Rows16).unwrap();
+    let nvfp4 = Element::stored("nvfp4g16", Layout::Rows16).unwrap();
+    let requests: Vec<KernelRequest> = [
+        (bf16, bf16, 0u64, 1u64, 0u64),
+        (f16, q8, 0u64, 4u64, 4u64),
+        (bf16, nvfp4, 1u64, 4u64, 20u64),
+    ]
+    .into_iter()
+    .map(|(act, weight, os, sn, in_dim)| {
+        let values = [
+            ("D", 256u64),
+            ("SN", sn),
+            ("IN", in_dim),
+            ("Q", 4u64),
+            ("W", 64u64),
+            ("OS", os),
+        ];
+        let statics = implementation
+            .statics
+            .iter()
+            .map(|name| {
+                let (_, v) = values
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .unwrap_or_else(|| panic!("missing static `{name}`"));
+                (name.clone(), *v)
+            })
+            .collect();
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: attention_output::Entry::NAME,
+            elements: [("A".to_owned(), act), ("OW".to_owned(), weight)]
+                .into_iter()
+                .collect(),
+            statics,
+        }
+    })
+    .collect();
+    let results = form_requests(&module, &toolchain, &InProcess, &requests, &Progress::default());
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Vulkan attention_output formation failures: {failed:#?}"
+    );
+}
+
+#[test]
+fn routed_gate_up_part_late_4_matches_sourced_non_hits() {
+    use seismic_lang::{
+        entry::ElementBindings,
+        failure::SourceTermination,
+        interp::{Arg, Interpreter, OutcomeValue, TensorData},
+        reference_math::ReferenceScalar,
+        types::DType,
+    };
+
+    let module = common::kernels();
+    let (m, h, e, k, f, tr) = (1usize, 4usize, 2usize, 4usize, 4usize, 1usize);
+    let flight = 2usize;
+    let p = m * k;
+    let routing_words = constants::ROUTING_WORDS(p as u64) as usize;
+    let seq = 1u64;
+    let slot = (seq as usize) % flight;
+    let mut step = vec![0i32; constants::STEP_WORDS as usize];
+    step[constants::STEP_LOW as usize] = seq as u32 as i32;
+    step[constants::STEP_HIGH as usize] = (seq >> 32) as u32 as i32;
+
+    let normalized = vec![1.0f32, -0.5, 0.25, 0.75];
+    let routes = vec![0i32, 1, 0, 1];
+    // Choice 0: hit (routing_source=0, record=0) -> skipped by late=4 (keeps sentinel)
+    // Choice 1: missed at route, landed to bank (routing_source=-1, record=1) -> computed by late=4
+    // Choice 2: tier-held (routing_source=-2, record=-2) -> computed by late=4 from tier[0]
+    // Choice 3: unsourced/CPU-sited (routing_source=-1, record=-1) -> skipped by late=4 (keeps sentinel)
+    let sources = vec![
+        0i32, 1, -2, -1, // SOURCE_RECORD
+        -1, -1, -1, -1, // SOURCE_SITE
+    ];
+    let routing_sources = [0i32, -1, -2, -1];
+    let mut routing = vec![0i32; flight * routing_words];
+    for (c, &src) in routing_sources.iter().enumerate() {
+        routing[slot * routing_words + constants::ROUTING_SOURCE(p as u64, c as u64) as usize] =
+            src;
+    }
+    let expert_gate: Vec<f32> = (0..e * f * h).map(|i| 0.25 + 0.05 * (i as f32)).collect();
+    let expert_up: Vec<f32> = (0..e * f * h).map(|i| -0.125 + 0.03 * (i as f32)).collect();
+    let tier_gate: Vec<f32> = (0..tr * f * h).map(|i| 0.5 - 0.04 * (i as f32)).collect();
+    let tier_up: Vec<f32> = (0..tr * f * h).map(|i| 0.3 + 0.02 * (i as f32)).collect();
+    let sentinel = 7.5f32;
+    let initial_product = vec![sentinel; m * k * f];
+
+    let elements = [
+        ("A", registry::dense(DType::F32)),
+        ("EGW", registry::dense(DType::F32)),
+        ("EUW", registry::dense(DType::F32)),
+    ]
+    .into_iter()
+    .fold(ElementBindings::new(), |b, (n, t)| b.bind(n, t));
+
+    let run = |entry_name: &str, late: Option<i32>| -> Vec<f32> {
+        let logical = module
+            .entry(module.entry_named(entry_name).unwrap(), &elements)
+            .unwrap();
+        let flt = |s: &[usize], v: &[f32]| {
+            TensorData::dense(DType::F32, s.to_vec(), v.iter().map(|&x| f64::from(x)).collect())
+        };
+        let int = |s: &[usize], v: &[i32]| {
+            TensorData::dense(DType::I32, s.to_vec(), v.iter().map(|&x| f64::from(x)).collect())
+        };
+        let mut interp = Interpreter::new(&logical);
+        let mut args = vec![
+            Arg::Tensor(interp.add_tensor(flt(&[m, h], &normalized))),
+            Arg::Tensor(interp.add_tensor(int(&[m, k], &routes))),
+            Arg::Tensor(interp.add_tensor(int(&[constants::SOURCE_ROWS as usize, m, k], &sources))),
+            Arg::Tensor(interp.add_tensor(flt(&[e, f, h], &expert_gate))),
+            Arg::Tensor(interp.add_tensor(flt(&[e, f, h], &expert_up))),
+            Arg::Tensor(interp.add_tensor(flt(&[tr, f, h], &tier_gate))),
+            Arg::Tensor(interp.add_tensor(flt(&[tr, f, h], &tier_up))),
+            Arg::Scalar(ReferenceScalar::I32(0)),
+            Arg::Tensor(interp.add_tensor(flt(&[0], &[]))),
+            Arg::Tensor(interp.add_tensor(flt(&[0], &[]))),
+            Arg::Tensor(interp.add_tensor(int(&[0, 0], &[]))),
+        ];
+        if let Some(late_val) = late {
+            args.push(Arg::Tensor(interp.add_tensor(int(&[flight, routing_words], &routing))));
+            args.push(Arg::Tensor(interp.add_tensor(int(&[step.len()], &step))));
+            args.push(Arg::Scalar(ReferenceScalar::I32(late_val)));
+            args.push(Arg::Tensor(interp.add_tensor(flt(&[m, k, f], &initial_product))));
+        }
+        let outcome = interp.run(&args).unwrap();
+        if let SourceTermination::Failed(failure) = outcome.termination() {
+            panic!("{entry_name} failed: {failure:?}");
+        }
+        if late.is_some() {
+            let input_arg = outcome.inputs().find(|i| i.ordinal() == 14).unwrap();
+            let tensor = input_arg.tensor();
+            (0..tensor.element_count()).map(|i| tensor.read(i).unwrap() as f32).collect()
+        } else {
+            let result_arg = outcome.results().next().unwrap();
+            let OutcomeValue::Tensor(tensor) = result_arg.value() else {
+                panic!("expected tensor result");
+            };
+            (0..tensor.element_count()).map(|i| tensor.read(i).unwrap() as f32).collect()
+        }
+    };
+
+    let part = run("routed_gate_up_part", Some(4));
+    let whole = run("routed_gate_up", None);
+    // Choices 0 (hit) and 3 (record == -1) must keep sentinel; choices 1 and 2 must match routed_gate_up.
+    assert_eq!(&part[0..f], &vec![sentinel; f][..], "late=4 must not touch hit choice 0");
+    assert_eq!(&part[f..2 * f], &whole[f..2 * f], "late=4 must compute landed miss choice 1");
+    assert_eq!(&part[2 * f..3 * f], &whole[2 * f..3 * f], "late=4 must compute tier-held choice 2");
+    assert_eq!(&part[3 * f..4 * f], &vec![sentinel; f][..], "late=4 must not touch record==-1 choice 3");
 }

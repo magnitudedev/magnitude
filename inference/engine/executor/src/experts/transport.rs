@@ -213,31 +213,35 @@ pub(crate) enum DemandBatchState {
     Retired,
 }
 
-/// Hard CUDA driver safety ceiling on concurrent host-gated (`WAIT_VALUE_32`)
-/// decode flights in the `DecodeReactor` ring.
+/// Soft ring-size cap on concurrent host-gated (`WAIT_VALUE_32`) decode flights
+/// in the `DecodeReactor` ring.
 ///
-/// Each host-gated `WAIT_VALUE_32` flight enqueues a `cuLaunchHostFunc`
-/// callback on `stream.wakes()` (`release_host_gated_behind`) to release its
-/// `HostGatedFlightGuard`. Exceeding the CUDA driver's internal pending
-/// `cuLaunchHostFunc` queue depth (~16-32 per stream) causes `cuLaunchHostFunc`
-/// on the submitter thread to block while holding the CUDA driver context lock,
-/// deadlocking AB-BA against `DecodeReactor`'s `cuEventCreate` on the Copy
-/// stream. Capping the ring to 8 slots (2x the 4-layer GPU-CPU flush cadence)
-/// guarantees back-pressure in `DecodeReactor::prepare_flight` before the
-/// driver callback queue can ever fill.
-pub(crate) const MAX_HOST_GATED_DECODE_SLOTS: usize = 8;
+/// `DirectBatch::replay` releases `HostGatedFlightGuard` via pooled
+/// `cuEventQuery` instead of enqueueing per-flight `cuLaunchHostFunc` callbacks,
+/// removing the 8-slot CUDA callback queue limit so a full decoder depth (e.g.
+/// 48-64 streamed layers per step) never stalls mid-step in `wait_slot_reusable`.
+pub(crate) const MAX_HOST_GATED_DECODE_SLOTS: usize = 64;
 
 /// Compute the number of independent per-flight source-table slots
 /// (`front_sources` + `back_sources` + `ready_slot`) owned by [`DecodeDmaState`]
 /// from the model's streamed routed layer count and maximum concurrent in-flight
 /// decode flights, bounded by `[1, MAX_HOST_GATED_DECODE_SLOTS]`.
 ///
+/// When `streamed_layers <= MAX_HOST_GATED_DECODE_SLOTS`, rounds down to a
+/// whole multiple of `streamed_layers` (at least `1x`, e.g. `40` for a
+/// 40-layer model rather than `64`) so every layer hits the exact same
+/// `DecodeSourceSlot` across consecutive tokens instead of rotating through
+/// slots (`40 % 64 != 0`) and invalidating `DirectGraph` pointer bindings on
+/// every token.
+///
 /// Generation-scoped leasing ensures a new flight never overwrites a slot while
 /// an earlier flight's `DecodeHits` or `DecodeBack` is still reading it.
 pub(crate) fn decode_source_slots_for(streamed_layers: usize, max_in_flight_flights: usize) -> usize {
-    streamed_layers
-        .max(1)
-        .saturating_mul(max_in_flight_flights.max(1))
+    let layers = streamed_layers.max(1);
+    let flights = max_in_flight_flights.max(1);
+    let max_flights = (MAX_HOST_GATED_DECODE_SLOTS / layers).max(1);
+    layers
+        .saturating_mul(flights.min(max_flights))
         .clamp(1, MAX_HOST_GATED_DECODE_SLOTS)
 }
 
@@ -1600,6 +1604,16 @@ pub(in crate::experts) struct GpuRepackPlan {
 #[derive(Clone, Default)]
 struct FileReadySlot {
     sequence: u64,
+    /// Step sequence for which `DecodeReactor::prepare_flight` prepared a
+    /// unified decode flight on this layer (`0` when no unified decode flight
+    /// owns this slot). Gates `has_gpu_repack` so non-unified `StepRoute::Decode`
+    /// steps (e.g. multi-GPU prefill) never stash unconsumed `RawFileEntry`
+    /// holds in `file_ready` and always repack into `HostTier`.
+    unified_sequence: u64,
+    /// Permanently closed by `revoke_all_unified_decode_sequences` on reactor
+    /// terminal fault or teardown, serialized under the slot lock so a paused
+    /// `prepare_flight` can never reauthorize raw staging on a dead reactor.
+    closed: bool,
     ready: Vec<(usize, i32, Option<super::landing::RawFileEntry>)>,
 }
 
@@ -2290,8 +2304,30 @@ impl ExpertTransport {
             .ok_or_else(|| format!("decode_ready_slot_words: slot {slot} out of bounds"))
     }
 
+    /// Count unique host-RAM miss records (`src <= -2`) across `words`,
+    /// bounded by the shared ABI cap `DECODE_STAGE_SLOTS_MAX`.
+    pub(crate) fn count_unique_host_ram_records(
+        words: impl IntoIterator<Item = i32>,
+        layer: usize,
+    ) -> u64 {
+        const CAP: usize = magnitude_cost_model::DECODE_STAGE_SLOTS_MAX as usize;
+        let mut seen = [0i32; CAP];
+        let mut n = 0usize;
+        for w in words {
+            if w <= -2 && !seen[..n].contains(&w) {
+                assert!(
+                    n < CAP,
+                    "self-gated SM host-RAM staging exceeded DECODE_STAGE_SLOTS_MAX ({CAP}) on layer {layer}"
+                );
+                seen[n] = w;
+                n += 1;
+            }
+        }
+        n as u64
+    }
+
     /// Count unique host-RAM miss records (`src <= -2`) in `front_sources` for
-    /// diagnostic self-gated SM-staging accounting.
+    /// self-gated SM-staging accounting (exact per-rank physical staging units).
     pub(crate) fn count_unique_host_ram_front(&self, slot: usize, layer: usize, rows: u64) -> u64 {
         let Some(dma) = &self.decode else {
             return 0;
@@ -2300,18 +2336,10 @@ impl ExpertTransport {
             return 0;
         };
         let count = (rows as usize) * dma.layer_selected(layer);
-        let mut seen = [0i32; 64];
-        let mut n = 0usize;
-        for idx in 0..count {
-            let w = s.front_sources_words.load(idx);
-            if w <= -2 && !seen[..n].contains(&w) {
-                if n < seen.len() {
-                    seen[n] = w;
-                }
-                n += 1;
-            }
-        }
-        n as u64
+        Self::count_unique_host_ram_records(
+            (0..count).map(|idx| s.front_sources_words.load(idx)),
+            layer,
+        )
     }
 
     /// Bound `(front_sources, back_sources, file_sources, ready_slot)` tensor
@@ -2358,19 +2386,117 @@ impl ExpertTransport {
         Ok((front, front_host, back, file, s.ready_slot.clone()))
     }
 
+    /// Record that `DecodeReactor::prepare_flight` prepared a unified decode
+    /// flight for `(layer, sequence)`, authorizing raw-GGUF GPU `repack_weight`
+    /// handoff through `file_ready` for this `(layer, sequence)`.
+    ///
+    /// Returns `Err` if `revoke_all_unified_decode_sequences` has already
+    /// closed the slot so a paused `prepare_flight` can never reauthorize raw
+    /// staging on a dead/faulted reactor.
+    pub(crate) fn mark_unified_decode_sequence(
+        &self,
+        layer: usize,
+        sequence: u64,
+    ) -> Result<(), String> {
+        let Some(dma) = &self.decode else {
+            return Ok(());
+        };
+        let Some(layer_slots) = dma.file_ready.get(layer) else {
+            return Ok(());
+        };
+        let mut slots = layer_slots.lock().expect("decode file_ready");
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let slot_idx = (sequence as usize) % slots.len();
+        let slot = &mut slots[slot_idx];
+        if slot.closed {
+            return Err(format!(
+                "unified decode flight refused for layer {layer} sequence {sequence}: decode reactor closed"
+            ));
+        }
+        if slot.sequence != sequence {
+            slot.sequence = sequence;
+            slot.ready.clear();
+        }
+        slot.unified_sequence = sequence;
+        Ok(())
+    }
+
+    /// Clear unified decode authorization and drop any staged `RawFileEntry`
+    /// holds for `(layer, sequence)` on flight cancellation or terminal fault.
+    pub(crate) fn clear_unified_decode_sequence(&self, layer: usize, sequence: u64) {
+        let Some(dma) = &self.decode else {
+            return;
+        };
+        let Some(layer_slots) = dma.file_ready.get(layer) else {
+            return;
+        };
+        let mut slots = layer_slots.lock().expect("decode file_ready");
+        if slots.is_empty() {
+            return;
+        }
+        let slot_idx = (sequence as usize) % slots.len();
+        let slot = &mut slots[slot_idx];
+        if slot.unified_sequence == sequence {
+            slot.unified_sequence = 0;
+        }
+        if slot.sequence == sequence {
+            slot.ready.clear();
+        }
+    }
+
+    /// Revoke all prepared unified decode authorizations across every layer
+    /// and ring slot, dropping any staged `RawFileEntry` holds immediately so
+    /// terminal reactor shutdown or fault never leaves `StagingPool` slots
+    /// trapped.
+    pub(crate) fn revoke_all_unified_decode_sequences(&self) {
+        let Some(dma) = &self.decode else {
+            return;
+        };
+        for layer_slots in &dma.file_ready {
+            let mut slots = layer_slots.lock().expect("decode file_ready");
+            for slot in slots.iter_mut() {
+                slot.closed = true;
+                slot.unified_sequence = 0;
+                slot.ready.clear();
+            }
+        }
+        dma.file_ready_events.notify();
+    }
+
     /// Whether direct raw-GGUF H2D + GPU `repack_weight` is active for
-    /// non-draft decode layer `layer` in `group`.
-    pub(crate) fn has_gpu_repack(&self, layer: usize, group: usize) -> bool {
+    /// non-draft unified decode flight `(layer, group, sequence)`.
+    ///
+    /// Returns `false` when `sequence` was not prepared as a unified decode
+    /// flight via `DecodeReactor::prepare_flight` (e.g. non-unified
+    /// `StepRoute::Decode` prefill), ensuring `Prefetch::demand` repacks into
+    /// `HostTier` and never traps `StagingPool` slots in unconsumed
+    /// `file_ready` entries.
+    pub(crate) fn has_gpu_repack(&self, layer: usize, group: usize, sequence: u64) -> bool {
         let Some(dma) = &self.decode else {
             return false;
         };
         if dma.draft_layers.get(layer).copied().unwrap_or(false) {
             return false;
         }
-        dma.gpu_repack
+        let has_plan = dma
+            .gpu_repack
             .as_ref()
             .and_then(|plan| plan.groups.get(group))
-            .is_some_and(Option::is_some)
+            .is_some_and(Option::is_some);
+        if !has_plan {
+            return false;
+        }
+        let Some(layer_slots) = dma.file_ready.get(layer) else {
+            return false;
+        };
+        let slots = layer_slots.lock().expect("decode file_ready");
+        if slots.is_empty() {
+            return false;
+        }
+        let slot = &slots[(sequence as usize) % slots.len()];
+        !slot.closed && slot.unified_sequence == sequence
     }
 
     /// Record newly landed Phase B choices for `(layer, sequence)` so
@@ -2435,17 +2561,23 @@ impl ExpertTransport {
         };
         {
             let mut slots = layer_slots.lock().expect("decode file_ready");
+            if slots.is_empty() {
+                drop(raw);
+                return false;
+            }
             let slot_idx = (sequence as usize) % slots.len();
             let slot = &mut slots[slot_idx];
+            if slot.closed || slot.unified_sequence != sequence || slot.sequence > sequence {
+                drop(raw);
+                return false;
+            }
             if slot.sequence < sequence {
                 slot.sequence = sequence;
                 slot.ready.clear();
             }
-            if slot.sequence == sequence {
-                for (idx, &choice) in choices.iter().enumerate() {
-                    let entry = if idx == 0 { Some(raw.clone()) } else { None };
-                    slot.ready.push((choice, source, entry));
-                }
+            for (idx, &choice) in choices.iter().enumerate() {
+                let entry = if idx == 0 { Some(raw.clone()) } else { None };
+                slot.ready.push((choice, source, entry));
             }
         }
         dma.file_ready_events.notify();
@@ -2693,7 +2825,6 @@ impl ExpertTransport {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn front_sources_words(&self, slot: usize) -> Words {
         self.decode
             .as_ref()
@@ -2703,7 +2834,6 @@ impl ExpertTransport {
             .clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn back_sources_words(&self, slot: usize) -> Words {
         self.decode
             .as_ref()
@@ -2711,6 +2841,10 @@ impl ExpertTransport {
             .slots[slot]
             .back_sources_words
             .clone()
+    }
+
+    pub(crate) fn decode_selected(&self) -> usize {
+        self.decode.as_ref().map_or(0, |dma| dma.selected)
     }
 
     #[cfg(test)]
@@ -3660,11 +3794,20 @@ impl ExpertTransport {
         let mut unique_a: Vec<(usize, usize)> = Vec::new(); // (tier_record, hit_count)
         let mut unique_gpu_tiers: Vec<usize> = Vec::new();
         let mut unique_cpu_sites: Vec<i32> = Vec::new();
+        let is_resident_slot = |w: i32| -> Option<usize> {
+            if w < 0 {
+                return None;
+            }
+            let s = w as usize;
+            if stage_slots > 0 && s >= stage_base && s < stage_base + stage_slots {
+                return None;
+            }
+            Some(s)
+        };
         for idx in 0..count {
             let word = front.load(idx);
             let site_word = front.load(site_base + idx);
-            if word >= 0 {
-                let slot = word as usize;
+            if let Some(slot) = is_resident_slot(word) {
                 if !pinned_hits.contains(&slot) {
                     pinned_hits.push(slot);
                 }
@@ -3672,7 +3815,8 @@ impl ExpertTransport {
             let effective_word = if preserve_back_sources {
                 // `routed_stage_host` already wrote `back_sources`: VRAM hits
                 // (masked to `-1` if `split_hits`), SM-staged experts
-                // (`stage_base + s`), and `SOURCE_SITE`. Only entries still
+                // (`stage_base + s`), and `SOURCE_SITE` — or `resolve_mesh_back_sources`
+                // bound `BindTier0Slot(slot_id)` on `P >= 2`. Only entries still
                 // `<= -2` require residual Phase A CE DMA.
                 let w = back.load(idx);
                 if stage_slots > 0 && w >= 0 {
@@ -3688,6 +3832,11 @@ impl ExpertTransport {
                 back.store(site_base + idx, if split_hits && site_word == -2 { -1 } else { site_word });
                 word
             };
+            if let Some(slot) = is_resident_slot(effective_word) {
+                if !pinned_hits.contains(&slot) {
+                    pinned_hits.push(slot);
+                }
+            }
             dma_sources.push(effective_word);
             if effective_word <= -2 {
                 let tier_record = (-2i64 - i64::from(effective_word)) as usize;
@@ -8245,5 +8394,505 @@ mod tests {
         inline_drop.claim_own_batch(vec![], vec![], vec![], vec![t4]);
         let _ = inline_drop.retire_completed();
         assert!(rx.try_recv().is_err(), "cleared sink must drop inline without sending");
+    }
+
+    /// Non-unified `StepRoute::Decode` steps (e.g. `ShardedMeshExecutor` prefill
+    /// with `rows > VERIFY_ROWS`) never run `DecodeReactor`, so `has_gpu_repack`
+    /// MUST return `false` unless `mark_unified_decode_sequence(layer, seq)` was
+    /// called by `DecodeReactor::prepare_flight` — otherwise `Prefetch::demand`
+    /// skips `HostTier` repacking and traps `StagingPool` records in unconsumed
+    /// `file_ready` entries.
+    #[test]
+    fn has_gpu_repack_requires_prepared_unified_decode_sequence() {
+        use crate::experts::events::Events;
+        use crate::experts::exchange::{ExchangeTable, Pulse};
+
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).expect("discover devices"),
+            seismic::BackendName::Cpu,
+        )
+        .expect("CPU device");
+        let regions = [seismic::SlabRegion { element: Element::bool(), row_shape: vec![64] }];
+        let layout = seismic::SlabLayout::for_regions(1, 8, &regions).expect("slab layout");
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let scope = crate::memory::ledger::Ledgers::strict();
+        let _owner = scope.changes().own();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+        );
+        ledger.read(
+            ledger.sampled(std::time::Instant::now()),
+            crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG),
+        );
+        let changes = scope.changes().clone();
+        let entries = ledger.pool_block(
+            crate::memory::ledger::PoolClass::Records,
+            std::num::NonZeroU64::new(granule).expect("granule"),
+        );
+        let pool_charges = entries.charges(&device, seismic::Contract::Shared);
+        let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, granule)
+            .expect("pool");
+        let make_stores = || {
+            let charges = Charges::tally(&device);
+            let slab = seismic::SlabTensor::in_pool(&charges, &pool, 1, 2, &regions).expect("slab");
+            let stores = Arc::new(Stores::new(
+                vec![(pool.clone(), seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+                vec![0],
+                vec![(slab, 0, vec![64])],
+            ));
+            changes.change(|_| {
+                stores.claim_to(0, 2).expect("claim_to");
+            });
+            stores
+        };
+        let host_stores = make_stores();
+        let bank_stores = make_stores();
+        let charges = Charges::tally(&device);
+        let file_table_desc = magnitude_kernels::SlotTable::file(4, 4);
+        let file_tensor =
+            Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
+        let file = ExchangeTable::new(
+            file_tensor,
+            file_table_desc,
+            &Pulse::of(seismic::BackendName::Cpu),
+        )
+        .expect("ExchangeTable");
+        let words_count = magnitude_kernels::constants::SOURCE_ROWS * 4;
+        let front = Tensor::words(&charges, Element::i32(), &[words_count]).expect("front");
+        let back = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back");
+        let file_src = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_src");
+        let ready_len = magnitude_kernels::constants::READY_RING_WORDS;
+        let ready = Tensor::words(&charges, Element::i32(), &[ready_len]).expect("ready");
+        let slot = DecodeSourceSlot {
+            front_sources_words: Words::new(front.clone(), words_count, 0).unwrap(),
+            front_sources: front,
+            front_sources_dev: None,
+            back_sources_words: Words::new(back.clone(), words_count, 0).unwrap(),
+            back_sources: back,
+            back_sources_dev: None,
+            file_sources_words: Words::new(file_src.clone(), words_count, 0).unwrap(),
+            file_sources: file_src,
+            file_sources_dev: None,
+            ready_slot_words: Words::new(ready.clone(), ready_len, 0).unwrap(),
+            ready_slot: ready,
+        };
+        let mut decode = DecodeDmaState::new(
+            Transfer::new(&device).expect("transfer"),
+            host_stores,
+            bank_stores,
+            vec![slot],
+            vec![0],
+            vec![0],
+            &[4],
+            &[false],
+            vec![file],
+            Arc::new(Events::default()),
+        );
+        decode.gpu_repack = Some(GpuRepackPlan {
+            groups: vec![Some(Vec::new())],
+            d2h_transfer: Transfer::new(&device).expect("d2h transfer"),
+        });
+        let transport = ExpertTransport::new(Some(decode));
+
+        // Non-unified step 1 (e.g. ShardedMeshExecutor prefill): never marked.
+        assert!(
+            !transport.has_gpu_repack(0, 0, 1),
+            "unprepared sequence must NOT authorize raw GPU repack handoff"
+        );
+
+        // Unified decode step 2: prepared via mark_unified_decode_sequence.
+        transport.mark_unified_decode_sequence(0, 2).unwrap();
+        assert!(
+            transport.has_gpu_repack(0, 0, 2),
+            "prepared unified decode sequence must authorize raw GPU repack handoff"
+        );
+        assert!(
+            !transport.has_gpu_repack(0, 0, 1),
+            "other unprepared sequence must remain false"
+        );
+        assert!(
+            !transport.has_gpu_repack(0, 0, 6),
+            "aliasing ring slot with newer unprepared sequence must remain false"
+        );
+
+        // Cancellation / fault clears authorization.
+        transport.clear_unified_decode_sequence(0, 2);
+        assert!(
+            !transport.has_gpu_repack(0, 0, 2),
+            "cleared sequence must revoke raw GPU repack authorization"
+        );
+    }
+
+    /// Astra `m9cdum` #1: `prepare -> read starts -> cancel/fault -> delayed
+    /// raw callback while step remains owned` MUST reject insertion atomically
+    /// under the slot lock, immediately drop `RawH2dHold` (setting `ended =
+    /// Some(false)` so `StagingPool` is immediately reusable), and
+    /// `revoke_all_unified_decode_sequences` MUST revoke every other prepared
+    /// flight and drop any staged raw holds.
+    #[test]
+    fn delayed_raw_callback_after_cancel_or_revoke_never_reinserts_and_releases_hold() {
+        use crate::experts::compute::{ComputeThreads, HostCompute, Urgency};
+        use crate::experts::events::Events;
+        use crate::experts::exchange::{ExchangeTable, Pulse};
+        use crate::experts::host_records::{Claim, HostRecords, InboundTable, Resolution, Taking};
+        use crate::experts::landing::{Ended, LandingAccount, RawFileEntry, RawH2dHold};
+
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).expect("discover devices"),
+            seismic::BackendName::Cpu,
+        )
+        .expect("CPU device");
+        let regions = [seismic::SlabRegion { element: Element::bool(), row_shape: vec![64] }];
+        let layout = seismic::SlabLayout::for_regions(1, 8, &regions).expect("slab layout");
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let scope = crate::memory::ledger::Ledgers::strict();
+        let _owner = scope.changes().own();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+        );
+        ledger.read(
+            ledger.sampled(std::time::Instant::now()),
+            crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG),
+        );
+        let changes = scope.changes().clone();
+        let entries = ledger.pool_block(
+            crate::memory::ledger::PoolClass::Records,
+            std::num::NonZeroU64::new(granule).expect("granule"),
+        );
+        let pool_charges = entries.charges(&device, seismic::Contract::Shared);
+        let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, granule)
+            .expect("pool");
+        let make_stores = || {
+            let charges = Charges::tally(&device);
+            let slab = seismic::SlabTensor::in_pool(&charges, &pool, 1, 2, &regions).expect("slab");
+            let stores = Arc::new(Stores::new(
+                vec![(pool.clone(), seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+                vec![0],
+                vec![(slab, 0, vec![64])],
+            ));
+            changes.change(|_| {
+                stores.claim_to(0, 2).expect("claim_to");
+            });
+            stores
+        };
+        let charges = Charges::tally(&device);
+        let file_table_desc = magnitude_kernels::SlotTable::file(4, 4);
+        let file_tensor =
+            Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
+        let file = ExchangeTable::new(
+            file_tensor,
+            file_table_desc,
+            &Pulse::of(seismic::BackendName::Cpu),
+        )
+        .expect("ExchangeTable");
+        let words_count = magnitude_kernels::constants::SOURCE_ROWS * 4;
+        let front = Tensor::words(&charges, Element::i32(), &[words_count]).expect("front");
+        let back = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back");
+        let file_src = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_src");
+        let ready_len = magnitude_kernels::constants::READY_RING_WORDS;
+        let ready = Tensor::words(&charges, Element::i32(), &[ready_len]).expect("ready");
+        let slot = DecodeSourceSlot {
+            front_sources_words: Words::new(front.clone(), words_count, 0).unwrap(),
+            front_sources: front,
+            front_sources_dev: None,
+            back_sources_words: Words::new(back.clone(), words_count, 0).unwrap(),
+            back_sources: back,
+            back_sources_dev: None,
+            file_sources_words: Words::new(file_src.clone(), words_count, 0).unwrap(),
+            file_sources: file_src,
+            file_sources_dev: None,
+            ready_slot_words: Words::new(ready.clone(), ready_len, 0).unwrap(),
+            ready_slot: ready,
+        };
+        let events = Arc::new(Events::default());
+        let mut decode = DecodeDmaState::new(
+            Transfer::new(&device).expect("transfer"),
+            make_stores(),
+            make_stores(),
+            vec![slot],
+            vec![0],
+            vec![0],
+            &[4],
+            &[false],
+            vec![file],
+            Arc::clone(&events),
+        );
+        decode.gpu_repack = Some(GpuRepackPlan {
+            groups: vec![Some(Vec::new())],
+            d2h_transfer: Transfer::new(&device).expect("d2h transfer"),
+        });
+        let transport = ExpertTransport::new(Some(decode));
+
+        let mut host = HostRecords::new(
+            3,
+            3,
+            vec![(0, 4, None)],
+            Resolution::AfterStore,
+            (0, 0),
+            Arc::new(InboundTable::new(&[4])),
+        );
+        let host_compute = HostCompute::start(Vec::new(), &ComputeThreads::placeable(1)).unwrap();
+        let compute = host_compute.handle();
+        let mut make_raw = |expert: usize| -> (RawFileEntry, Ended) {
+            let Claim::Taken(grant) = host.claim((0, expert), 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+                panic!("claim ready tier record");
+            };
+            let ended = Ended::new(&events);
+            let hold = RawH2dHold::direct(
+                grant,
+                Vec::new(),
+                Arc::new(LandingAccount::default()),
+                compute.clone(),
+                ended.clone(),
+                || {},
+            );
+            (
+                RawFileEntry {
+                    tier_record: expert,
+                    regions: Vec::new(),
+                    hold: Some(hold),
+                    urgency: Urgency::waited(),
+                    ended: ended.clone(),
+                },
+                ended,
+            )
+        };
+
+        // 1. Prepare seq 2, start async read, then cancel seq 2 while step 2 is still owned.
+        transport.mark_unified_decode_sequence(0, 2).unwrap();
+        let (raw2, ended2) = make_raw(0);
+        transport.clear_unified_decode_sequence(0, 2);
+        assert!(
+            !transport.publish_decode_file_ready_raw(0, 2, &[0], -2, raw2),
+            "delayed raw callback after cancel must be rejected atomically"
+        );
+        assert_eq!(
+            ended2.get(),
+            Some(false),
+            "rejected raw callback must drop RawH2dHold immediately so staging is reusable"
+        );
+        assert!(
+            transport.decode.as_ref().unwrap().drain_file_ready(0, 2).is_empty(),
+            "no raw entry may be reinserted after cancel"
+        );
+
+        // 2. Prepare seq 3, enqueue a staged raw entry, then trigger terminal revocation.
+        transport.mark_unified_decode_sequence(0, 3).unwrap();
+        let (raw3_staged, ended3_staged) = make_raw(1);
+        assert!(transport.publish_decode_file_ready_raw(0, 3, &[0], -3, raw3_staged));
+        assert_eq!(ended3_staged.get(), None);
+
+        transport.revoke_all_unified_decode_sequences();
+        assert!(!transport.has_gpu_repack(0, 0, 3));
+        assert_eq!(
+            ended3_staged.get(),
+            Some(false),
+            "terminal revocation must drop all staged RawFileEntry holds across all slots"
+        );
+        // 3. Astra `m957t4` #2b: a `prepare_flight` paused just before `mark`
+        //    resuming after terminal revocation MUST be refused with `Err`, and
+        //    any late raw callback releases its hold without inserting.
+        let err = transport
+            .mark_unified_decode_sequence(0, 4)
+            .expect_err("mark_unified_decode_sequence after revoke must be refused");
+        assert!(err.contains("closed"), "unexpected refusal error: {err}");
+        assert!(!transport.has_gpu_repack(0, 0, 4));
+        let (raw3_late, ended3_late) = make_raw(2);
+        assert!(
+            !transport.publish_decode_file_ready_raw(0, 3, &[1], -4, raw3_late),
+            "late raw callback after terminal revocation must be rejected"
+        );
+        assert_eq!(ended3_late.get(), Some(false));
+        assert!(
+            transport.decode.as_ref().unwrap().drain_file_ready(0, 3).is_empty(),
+            "no raw entry may be inserted after terminal revocation"
+        );
+    }
+
+    /// Astra `m9cdum` #2: when `preserve_back_sources = true` and a front
+    /// `HostTier` miss (`front[0] <= -2`) was rebound to a resident Tier-0 slot
+    /// (`back[0] = 3`) by `resolve_mesh_back_sources`, `land_decode_misses_slot`
+    /// MUST pin the union of resident `front` AND effective `back` Tier-0 slots
+    /// (excluding transient stage slots) BEFORE competing `claim_slots` eviction,
+    /// and keep them pinned until `DecodeLanding::release_transport`.
+    #[test]
+    fn preserve_back_sources_pins_rebound_tier0_slot_against_eviction() {
+        use crate::experts::directory::DemandSlotClaim;
+        use crate::experts::events::Events;
+        use crate::experts::exchange::{ExchangeTable, Pulse};
+        use magnitude_kernels::constants;
+
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).expect("discover devices"),
+            seismic::BackendName::Cpu,
+        )
+        .expect("CPU device");
+        let regions = [seismic::SlabRegion { element: Element::bool(), row_shape: vec![64] }];
+        let layout = seismic::SlabLayout::for_regions(1, 8, &regions).expect("slab layout");
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let scope = crate::memory::ledger::Ledgers::strict();
+        let _owner = scope.changes().own();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+        );
+        ledger.read(
+            ledger.sampled(std::time::Instant::now()),
+            crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG),
+        );
+        let changes = scope.changes().clone();
+        let entries = ledger.pool_block(
+            crate::memory::ledger::PoolClass::Records,
+            std::num::NonZeroU64::new(granule).expect("granule"),
+        );
+        let pool_charges = entries.charges(&device, seismic::Contract::Shared);
+        let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, granule)
+            .expect("pool");
+        let make_stores = |count: u64| {
+            let charges = Charges::tally(&device);
+            let slab = seismic::SlabTensor::in_pool(&charges, &pool, 1, count, &regions).expect("slab");
+            let stores = Arc::new(Stores::new(
+                vec![(pool.clone(), seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+                vec![0],
+                vec![(slab, 0, vec![64])],
+            ));
+            changes.change(|_| {
+                stores.claim_to(0, count).expect("claim_to");
+            });
+            stores
+        };
+        let host_stores = make_stores(8);
+        let bank_stores = make_stores(12);
+        let charges = Charges::tally(&device);
+        let k = 4usize;
+        let words_count = constants::SOURCE_ROWS * (k as u64);
+        let front = Tensor::words(&charges, Element::i32(), &[words_count]).expect("front");
+        let back = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back");
+        let file_src = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_src");
+        let ready_len = constants::READY_RING_WORDS;
+        let ready = Tensor::words(&charges, Element::i32(), &[ready_len]).expect("ready");
+        let slot = DecodeSourceSlot {
+            front_sources_words: Words::new(front.clone(), words_count, 0).unwrap(),
+            front_sources: front,
+            front_sources_dev: None,
+            back_sources_words: Words::new(back.clone(), words_count, 0).unwrap(),
+            back_sources: back,
+            back_sources_dev: None,
+            file_sources_words: Words::new(file_src.clone(), words_count, 0).unwrap(),
+            file_sources: file_src,
+            file_sources_dev: None,
+            ready_slot_words: Words::new(ready.clone(), ready_len, 0).unwrap(),
+            ready_slot: ready,
+        };
+        let file_table_desc = magnitude_kernels::SlotTable::file(4, k as u64);
+        let file_tensor =
+            Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
+        let file = ExchangeTable::new(
+            file_tensor,
+            file_table_desc,
+            &Pulse::of(seismic::BackendName::Cpu),
+        )
+        .expect("ExchangeTable");
+        let stage_base = 8u64;
+        let decode = DecodeDmaState::new(
+            Transfer::new(&device).expect("transfer"),
+            host_stores,
+            bank_stores,
+            vec![slot],
+            vec![stage_base],
+            vec![4],
+            &[k],
+            &[false],
+            vec![file],
+            Arc::new(Events::default()),
+        );
+        let transport = ExpertTransport::new(Some(decode));
+
+        // Choice 0: front HostTier miss (-2 - 0) rebound to resident Tier-0 slot 3 in `back`.
+        // Choice 1: front VRAM hit (slot 1), masked to -1 in `back`.
+        // Choice 2: transient SM-stage slot (`stage_base + 0 = 8`) in `back` (must NOT be pinned).
+        // Choice 3: residual HostTier miss (-2 - 2) in both `front` and `back` (triggers `claim_slots`).
+        let f = transport.front_sources_words(0);
+        let b = transport.back_sources_words(0);
+        let site_base = (constants::SOURCE_SITE as usize) * k;
+        for i in 0..k {
+            f.store(site_base + i, -1);
+            b.store(site_base + i, -1);
+        }
+        f.store(0, -2);
+        b.store(0, 3);
+        f.store(1, 1);
+        b.store(1, -1);
+        f.store(2, -3);
+        b.store(2, stage_base as i32);
+        f.store(3, -4);
+        b.store(3, -4);
+
+        let mut checked_during_claim = false;
+        let landing = transport
+            .land_decode_misses_slot(
+                0,
+                0,
+                1,
+                1,
+                true,
+                0,
+                None,
+                true,
+                true,
+                false,
+                |_group, tier_records, _replenish, _nonblocking| {
+                    // Under eviction pressure during competing admission, BOTH
+                    // resident `front` hit (slot 1) AND rebound `back` Tier-0
+                    // slot (slot 3) MUST already be pinned, while transient
+                    // stage slot 8 MUST NOT be pinned as a resident hit.
+                    assert!(
+                        !transport.can_reuse_slot(DestSlot { group: 0, slot: 3 }),
+                        "rebound BindTier0Slot(3) in back_sources must be pinned before claim_slots"
+                    );
+                    assert!(
+                        !transport.can_reuse_slot(DestSlot { group: 0, slot: 1 }),
+                        "resident front hit slot 1 must be pinned before claim_slots"
+                    );
+                    assert!(
+                        transport.can_reuse_slot(DestSlot { group: 0, slot: stage_base as usize }),
+                        "transient stage slot must not be pinned as a resident hit"
+                    );
+                    checked_during_claim = true;
+                    tier_records
+                        .iter()
+                        .map(|_| DemandSlotClaim::Allocated { slot: 5, staged: None })
+                        .collect()
+                },
+                |_| {},
+                || {},
+                || {},
+                || false,
+                |_, _, _, _| {},
+                |_, _| Ok(()),
+                || Ok(()),
+            )
+            .expect("land_decode_misses_slot");
+
+        assert!(checked_during_claim, "claim_slots must have run for choice 3");
+        assert!(
+            !transport.can_reuse_slot(DestSlot { group: 0, slot: 3 }),
+            "rebound Tier-0 slot 3 must stay pinned until landing completion"
+        );
+        assert!(
+            !transport.can_reuse_slot(DestSlot { group: 0, slot: 1 }),
+            "front hit slot 1 must stay pinned until landing completion"
+        );
+        let _ = landing.release_transport(&transport);
+        assert!(
+            transport.can_reuse_slot(DestSlot { group: 0, slot: 3 }),
+            "rebound Tier-0 slot 3 must be reusable after completion"
+        );
+        assert!(
+            transport.can_reuse_slot(DestSlot { group: 0, slot: 1 }),
+            "front hit slot 1 must be reusable after completion"
+        );
     }
 }

@@ -161,11 +161,23 @@ __device__ __forceinline__ void gemm(u8 *shared, const u8 *rows, u64 stride, con
 // The finalize launch of a split GEMM (SPLIT shares): each element summed
 // over the K shares in part order, into the epilogue.
 template <class Epi>
-__device__ __forceinline__ void finalize(const float *partials, u64 parts, u32 M, u64 N, const Epi &epi) {
-    seismic_dependency_start();
+__device__ __forceinline__ void finalize_emit(const float *partials, u64 parts, u32 M, u64 N, const Epi &epi) {
     split_finalize<1>(partials, parts, M, N, [&](unsigned m, unsigned long long n, float value, float) {
         epi(m, n, value, 0.0f);
     });
+}
+
+template <class Epi>
+__device__ __forceinline__ void finalize(const float *partials, u64 parts, u32 M, u64 N, const Epi &epi) {
+    seismic_dependency_start();
+    if constexpr (EpilogueRound<Epi>::CONDITIONAL) {
+        if (!EpilogueRound<Epi>::is_unrounded(epi))
+            finalize_emit(partials, parts, M, N, EpilogueRound<Epi>::static_rounded(epi));
+        else
+            finalize_emit(partials, parts, M, N, EpilogueRound<Epi>::unrounded(epi));
+    } else {
+        finalize_emit(partials, parts, M, N, epi);
+    }
 }
 
 

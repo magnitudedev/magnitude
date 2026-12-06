@@ -595,14 +595,25 @@ void projection_gemm(const int wk, projection_prologue in_, projection_epilogue 
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, live_rows);
     if (m0 + projection_gemm_row0() >= m_rows)
         return;
-    PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
-        const uint m = m0 + pr;
-        const uint n = first + pc;
-        if (m < m_rows && n < rows)
-            projection_put(out_, m, n, c.x);
-        if (m < m_rows && n + 1u < rows)
-            projection_put(out_, m, n + 1u, c.y);
-    });
+    if (!out_.unrounded) {
+        PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+            const uint m = m0 + pr;
+            const uint n = first + pc;
+            if (m < m_rows && n < rows)
+                projection_put_as(out_, false, m, n, c.x);
+            if (m < m_rows && n + 1u < rows)
+                projection_put_as(out_, false, m, n + 1u, c.y);
+        });
+    } else {
+        PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+            const uint m = m0 + pr;
+            const uint n = first + pc;
+            if (m < m_rows && n < rows)
+                projection_put_as(out_, true, m, n, c.x);
+            if (m < m_rows && n + 1u < rows)
+                projection_put_as(out_, true, m, n + 1u, c.y);
+        });
+    }
 }
 
 // Split-K. Part `part` of `split` runs the K steps [part * steps / split,
@@ -634,7 +645,10 @@ void projection_gemm_finalize(projection_epilogue out_, uint64_t partials, uint 
     float total = 0.0;
     for (uint part = 0u; part < split; ++part)
         total += element_f32_at(partials + (uint64_t(part) * m_rows * rows + index) * 4ul);
-    projection_put(out_, m, n, total);
+    if (!out_.unrounded)
+        projection_put_as(out_, false, m, n, total);
+    else
+        projection_put_as(out_, true, m, n, total);
 }
 
 // One GEMM tile of a paired projection: TN / 2 features of gate and up, the

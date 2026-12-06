@@ -78,12 +78,127 @@ pub(crate) struct ExpansionForm {
     pub limit: Option<GluLimit>,
 }
 
+/// Per-rank Expert Ownership (E-split) filter bindings for a routed layer:
+/// keeps global `E` for routing and preserves global expert IDs in `[start, end)`
+/// (remapping to local `[0, end - start)` when `rebase` is true for physically
+/// sliced resident stacks, or preserving global IDs when `rebase` is false for
+/// streamed expert banks), mapping unowned experts to `-1`.
+pub(crate) struct OwnedExperts<'a, G: crate::programs::graph::draft::GraphDraft + 'a> {
+    pub start: u64,
+    pub end: u64,
+    pub rebase: bool,
+    pub own_routes: G::Binding<'a, magnitude_kernels::routed_own_routes::Entry>,
+}
+
+impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> OwnedExperts<'a, G> {
+    /// Mask `routes` (`[rows, selected]`) to `[self.start, self.end)`, rebasing
+    /// to local `[0, self.end - self.start)` when `self.rebase` is true or
+    /// preserving global IDs otherwise, and mapping unowned choices to `-1`.
+    pub(super) fn filter_routes(
+        self,
+        graph: &mut G,
+        rows: &Dim,
+        selected: &Dim,
+        routes: &seismic::WorkflowTensor,
+    ) -> Result<seismic::WorkflowTensor, crate::programs::graph::GraphError> {
+        Ok(graph
+            .enqueue(
+                self.own_routes,
+                &[("M", rows.clone()), ("K", selected.clone())],
+                magnitude_kernels::routed_own_routes::WorkflowArgs {
+                    routes: routes.into(),
+                    e_start: (self.start as i32).into(),
+                    e_end: (self.end as i32).into(),
+                    rebase: i32::from(self.rebase).into(),
+                },
+            )?
+            .value)
+    }
+}
+
+impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> Copy for OwnedExperts<'a, G> {}
+impl<'a, G: crate::programs::graph::draft::GraphDraft + 'a> Clone for OwnedExperts<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Opt-in router probe configuration for building a single routed layer graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct RoutedProbeHook {
+    /// Export the router's computed `routes` (`[M, K] i32`) and `scores`/`weights`
+    /// (`[M, K] f32`) local tensors after selection.
+    pub export_routes: bool,
+    /// Bind an external `[M, K] i32` input port for `routes` and feed it to
+    /// downstream expert consumers instead of the router's computed `routes`.
+    pub force_routes: bool,
+    /// Bind an external `[M, K] f32` input port for `scores`/`weights` and feed
+    /// it to downstream combine consumers instead of the router's computed values.
+    pub force_scores: bool,
+}
+
+/// Optional graph ports and exported tensors captured while building one
+/// routed FFN graph under [`RoutedProbeHook`].
+#[derive(Clone, Default)]
+pub(crate) struct RoutedProbePorts {
+    pub forced_routes_in: Option<seismic::NativePort>,
+    pub forced_scores_in: Option<seismic::NativePort>,
+    pub routes_out: Option<seismic::WorkflowTensor>,
+    pub scores_out: Option<seismic::WorkflowTensor>,
+}
+
+/// Optionally attach external forced `routes`/`scores` ports and record the
+/// computed local `routes`/`scores` workflow tensors for export.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_routed_probe<'a, G: crate::programs::graph::draft::GraphDraft + 'a, E: seismic::EntryContract + 'a>(
+    graph: &mut G,
+    entry: G::Binding<'a, E>,
+    dimensions: &[(&str, impl Clone + Into<Dim>)],
+    routes_local: &seismic::NativePort,
+    scores_local: &seismic::NativePort,
+    weights_param: &str,
+    probe: Option<RoutedProbeHook>,
+    probe_out: Option<&mut Option<RoutedProbePorts>>,
+) -> Result<(seismic::WorkflowTensor, seismic::WorkflowTensor), crate::programs::graph::GraphError> {
+    let Some(hook) = probe else {
+        return Ok((routes_local.tensor().clone(), scores_local.tensor().clone()));
+    };
+    let forced_routes_in = hook
+        .force_routes
+        .then(|| graph.port_for(entry, "routes", dimensions))
+        .transpose()?;
+    let forced_scores_in = hook
+        .force_scores
+        .then(|| graph.port_for(entry, weights_param, dimensions))
+        .transpose()?;
+    let effective_routes = forced_routes_in
+        .as_ref()
+        .map_or_else(|| routes_local.tensor().clone(), |p| p.tensor().clone());
+    let effective_scores = forced_scores_in
+        .as_ref()
+        .map_or_else(|| scores_local.tensor().clone(), |p| p.tensor().clone());
+    if let Some(slot) = probe_out {
+        *slot = Some(RoutedProbePorts {
+            forced_routes_in,
+            forced_scores_in,
+            routes_out: hook.export_routes.then(|| routes_local.tensor().clone()),
+            scores_out: hook.export_routes.then(|| scores_local.tensor().clone()),
+        });
+    }
+    Ok((effective_routes, effective_scores))
+}
+
 /// Every static axis and numerical parameter of a general routed operator
 /// over a `hidden`-wide residual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GeneralRoutedShape {
     pub hidden: u64,
     pub experts: u64,
+    /// Physical local expert stack extent (`routed.expert_down.shape[0]`, equal
+    /// to `experts` on `P=1` / `FeatureSplit`, or `owned.len()` on `ExpertOwned`).
+    /// Included in `Eq`/`Hash` so preparation and kernel caches distinguish
+    /// asymmetric expert ownership ranges.
+    pub local_experts: u64,
     pub selected: u64,
     pub intermediate: u64,
     /// The width the experts act in: the latent width, or `hidden`.
@@ -123,6 +238,7 @@ impl GeneralRoutedShape {
         Ok(Self {
             hidden,
             experts: routed.experts,
+            local_experts: routed.expert_down.shape.first().copied().unwrap_or(routed.experts),
             selected: routed.selected,
             intermediate: routed.intermediate,
             expert_hidden: routed.expert_hidden(hidden),
@@ -483,9 +599,16 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
 /// Every numerical parameter of Qwen's fused form a sealed graph holds apart
 /// from its weights.
 pub(super) fn fused_shape_key(routed: &RoutedFfn) -> String {
+    let local_experts = routed
+        .expert_down
+        .shape
+        .first()
+        .copied()
+        .unwrap_or(routed.experts);
     format!(
-        "routed {} {} {} {:?} {:?}",
+        "routed {} {} {} {} {:?} {:?}",
         routed.experts,
+        local_experts,
         routed.selected,
         routed.intermediate,
         routed.shared.as_ref().map(|shared| shared.intermediate),
@@ -509,9 +632,16 @@ pub(super) fn fused_binding(
         scalable(WeightKind::ExpertUp)?,
         scalable(WeightKind::ExpertDown)?,
     );
+    let local_experts = routed
+        .expert_down
+        .shape
+        .first()
+        .copied()
+        .unwrap_or(routed.experts);
     Ok(RoutedBinding {
         hidden,
         experts: routed.experts,
+        local_experts,
         selected: routed.selected,
         features: routed.intermediate,
         shared: routed
@@ -708,6 +838,7 @@ mod tests {
             GeneralRoutedShape {
                 hidden: 5120,
                 experts: 384,
+                local_experts: 384,
                 selected: 6,
                 intermediate: 2304,
                 expert_hidden: 5120,

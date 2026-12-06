@@ -40,6 +40,8 @@ magnitude app open
 magnitude serve
 magnitude status
 magnitude hardware
+magnitude devices list
+magnitude devices set <auto | device-numbers...>
 magnitude models list [--all]
 magnitude models recommend [--country <code>] [--limit <count>]
 magnitude models search <query> [--limit <count>] [--more <cursor>]

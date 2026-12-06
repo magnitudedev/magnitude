@@ -6,6 +6,7 @@ use crate::buffer::Buffer;
 use crate::driver::{self, DriverError, Event, Handle, JitError, Module};
 use crate::executor::Device;
 use crate::nvrtc::NvrtcError;
+use crate::peer::{BatchOpKind, PeerFunction};
 use seismic_compiler::direct_launch::{DirectLaunchRequest, LaunchGrid, ValidatedLaunch};
 use seismic_compiler::errors::ExecutionError;
 use seismic_compiler::graph_cost::GraphCensus;
@@ -276,6 +277,15 @@ impl DirectLaunch<'_> {
 
 static NEXT_HOST_WORD_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_STAMPS_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DAG_BUILDER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque token identifying a node previously added to a
+/// [`DirectGraphBuilder`] for wiring explicit CUDA graph DAG dependencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DagToken {
+    builder_id: u64,
+    id: driver::DagNodeId,
+}
 
 /// Quarantine for CUDA `GraphExec` executables whose submission ended without
 /// a completion fence or synchronization, ensuring `cuGraphExecDestroy` never
@@ -462,6 +472,525 @@ impl GraphMarks {
     }
 }
 
+/// An external CUDA operation embedded directly inside a [`DirectGraph`] (or
+/// issued on a [`DirectBatch`] stream in the direct fallback path), used to
+/// inline cross-device collective barriers, staging copies, reductions, and
+/// device-side readout into a single whole-step graph.
+///
+/// Construction is `unsafe` because the caller must uphold valid device/mapped
+/// addresses, exact kernel ABI parameter layout, and backing/module lifetimes
+/// outliving GPU completion.
+#[derive(Clone)]
+pub struct DirectExternalOp {
+    inner: DirectExternalOpInner,
+}
+
+#[derive(Clone)]
+enum DirectExternalOpInner {
+    /// A batched stream memory operation node (`cuGraphAddBatchMemOpNode` /
+    /// `cuStreamBatchMemOp_v2`).
+    BatchMemOp(Vec<(BatchOpKind, u64, u32)>),
+    /// An external PTX/CUDA kernel launch (`cuGraphAddKernelNode_v2` /
+    /// `cuLaunchKernel`), with packed argument bytes, per-parameter byte
+    /// offsets into `param_bytes`, and an owning handle (e.g. `Arc<PeerModule>`)
+    /// keeping the kernel's backing module alive.
+    Kernel {
+        function: PeerFunction,
+        _owner: Arc<dyn std::any::Any + Send + Sync>,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        param_bytes: Vec<u8>,
+        param_offsets: Vec<usize>,
+        host_gated: bool,
+    },
+    /// A Copy-Engine device-to-host memcpy node (`cuGraphAddMemcpyNode` /
+    /// `cuMemcpyDtoHAsync_v2`).
+    MemcpyDtoH {
+        dst_host: usize,
+        src_dev: u64,
+        bytes: usize,
+    },
+    /// A Copy-Engine host-to-device memcpy node (`cuGraphAddMemcpyNode` /
+    /// `cuMemcpyHtoDAsync_v2`).
+    MemcpyHtoD {
+        dst_dev: u64,
+        src_host: usize,
+        bytes: usize,
+    },
+}
+
+impl std::fmt::Debug for DirectExternalOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                f.debug_tuple("DirectExternalOp::BatchMemOp").field(ops).finish()
+            }
+            DirectExternalOpInner::Kernel {
+                function,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                ..
+            } => f
+                .debug_struct("DirectExternalOp::Kernel")
+                .field("function", function)
+                .field("grid", grid)
+                .field("block", block)
+                .field("shared_bytes", shared_bytes)
+                .field("param_bytes_len", &param_bytes.len())
+                .field("param_offsets", param_offsets)
+                .finish(),
+            DirectExternalOpInner::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+            } => f
+                .debug_struct("DirectExternalOp::MemcpyDtoH")
+                .field("dst_host", dst_host)
+                .field("src_dev", src_dev)
+                .field("bytes", bytes)
+                .finish(),
+            DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+            } => f
+                .debug_struct("DirectExternalOp::MemcpyHtoD")
+                .field("dst_dev", dst_dev)
+                .field("src_host", src_host)
+                .field("bytes", bytes)
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for DirectExternalOp {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (DirectExternalOpInner::BatchMemOp(a), DirectExternalOpInner::BatchMemOp(b)) => a == b,
+            (
+                DirectExternalOpInner::Kernel {
+                    function: fa,
+                    grid: ga,
+                    block: ba,
+                    shared_bytes: sa,
+                    param_bytes: pba,
+                    param_offsets: poa,
+                    ..
+                },
+                DirectExternalOpInner::Kernel {
+                    function: fb,
+                    grid: gb,
+                    block: bb,
+                    shared_bytes: sb,
+                    param_bytes: pbb,
+                    param_offsets: pob,
+                    ..
+                },
+            ) => fa == fb && ga == gb && ba == bb && sa == sb && pba == pbb && poa == pob,
+            (
+                DirectExternalOpInner::MemcpyDtoH {
+                    dst_host: da,
+                    src_dev: sa,
+                    bytes: ba,
+                },
+                DirectExternalOpInner::MemcpyDtoH {
+                    dst_host: db,
+                    src_dev: sb,
+                    bytes: bb,
+                },
+            ) => da == db && sa == sb && ba == bb,
+            (
+                DirectExternalOpInner::MemcpyHtoD {
+                    dst_dev: da,
+                    src_host: sa,
+                    bytes: ba,
+                },
+                DirectExternalOpInner::MemcpyHtoD {
+                    dst_dev: db,
+                    src_host: sb,
+                    bytes: bb,
+                },
+            ) => da == db && sa == sb && ba == bb,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DirectExternalOp {}
+
+impl DirectExternalOp {
+    /// Construct a batched stream memory operation (`cuGraphAddBatchMemOpNode`
+    /// / `cuStreamBatchMemOp_v2`).
+    ///
+    /// # Safety
+    /// Every `(kind, addr, val)` must name a valid, 4-byte-aligned
+    /// device-mapped or device memory address belonging to the target CUDA
+    /// context whose backing allocation outlives GPU completion of any graph
+    /// or batch executing this op.
+    pub unsafe fn batch_mem_op(ops: Vec<(BatchOpKind, u64, u32)>) -> Self {
+        Self {
+            inner: DirectExternalOpInner::BatchMemOp(ops),
+        }
+    }
+
+    /// Construct an external PTX/CUDA kernel launch (`cuGraphAddKernelNode_v2`
+    /// / `cuLaunchKernel`).
+    ///
+    /// # Safety
+    /// - `function` must be a valid `CUfunction` loaded in the target CUDA
+    ///   context, and `owner` (typically `Arc<PeerModule>`) must keep its
+    ///   backing `CUmodule` alive for as long as `owner` is held.
+    /// - `param_bytes` and `param_offsets` must match the exact parameter
+    ///   count, alignment, and byte widths expected by `function`'s PTX ABI,
+    ///   with every pointer parameter naming valid device/mapped memory that
+    ///   outlives GPU completion.
+    /// - `grid`, `block`, and `shared_bytes` must be valid launch dimensions
+    ///   for `function` on the target device.
+    pub unsafe fn kernel(
+        function: PeerFunction,
+        owner: Arc<dyn std::any::Any + Send + Sync>,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        param_bytes: Vec<u8>,
+        param_offsets: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: DirectExternalOpInner::Kernel {
+                function,
+                _owner: owner,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                host_gated: false,
+            },
+        }
+    }
+
+    /// Construct a host-gated external CUDA kernel op (e.g. a device-side
+    /// `start_gate` spin-wait kernel that parks the stream until the host
+    /// signals), preserving [`DirectGraph::is_host_gated`] and `MemoryGate`
+    /// exclusion provenance.
+    ///
+    /// # Safety
+    /// Same safety contract as [`Self::kernel`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn host_gated_kernel(
+        function: PeerFunction,
+        owner: Arc<dyn std::any::Any + Send + Sync>,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        param_bytes: Vec<u8>,
+        param_offsets: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: DirectExternalOpInner::Kernel {
+                function,
+                _owner: owner,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                host_gated: true,
+            },
+        }
+    }
+
+    /// Construct a device-to-host memcpy operation (`cuGraphAddMemcpyNode` /
+    /// `cuMemcpyDtoHAsync_v2`).
+    ///
+    /// # Safety
+    /// `dst_host` must point to at least `bytes` writable bytes of pinned host
+    /// memory and `src_dev` must point to at least `bytes` readable device
+    /// bytes; both allocations must outlive GPU completion of any graph or
+    /// batch executing this op (`bytes > 0` for graph nodes).
+    pub unsafe fn memcpy_dtoh(dst_host: *mut u8, src_dev: u64, bytes: usize) -> Self {
+        Self {
+            inner: DirectExternalOpInner::MemcpyDtoH {
+                dst_host: dst_host as usize,
+                src_dev,
+                bytes,
+            },
+        }
+    }
+
+    /// Construct a host-to-device memcpy operation (`cuGraphAddMemcpyNode` /
+    /// `cuMemcpyHtoDAsync_v2`).
+    ///
+    /// # Safety
+    /// `dst_dev` must point to at least `bytes` writable device bytes and
+    /// `src_host` must point to at least `bytes` readable bytes of pinned host
+    /// memory; both allocations must outlive GPU completion of any graph or
+    /// batch executing this op (`bytes > 0` for graph nodes).
+    pub unsafe fn memcpy_htod(dst_dev: u64, src_host: *const u8, bytes: usize) -> Self {
+        Self {
+            inner: DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host: src_host as usize,
+                bytes,
+            },
+        }
+    }
+
+    /// True iff this external op parks the compute stream waiting on a host or
+    /// cross-rank signal (`BatchMemOp` wait or host-gated spin kernel).
+    pub fn is_host_gated(&self) -> bool {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => ops.iter().any(|&(kind, _, _)| kind.is_wait()),
+            DirectExternalOpInner::Kernel { host_gated, .. } => *host_gated,
+            DirectExternalOpInner::MemcpyDtoH { .. } | DirectExternalOpInner::MemcpyHtoD { .. } => {
+                false
+            }
+        }
+    }
+
+    /// Access the embedded stream memory operations if this op is a `BatchMemOp`.
+    pub fn as_batch_mem_ops(&self) -> Option<&[(BatchOpKind, u64, u32)]> {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => Some(ops.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Issue this external op directly onto a [`crate::peer::PeerStream`]
+    /// belonging to `ctx` (useful for standalone collective verification).
+    ///
+    /// # Safety
+    /// - `ctx` and `stream` must belong to the same CUDA context for which this
+    ///   [`DirectExternalOp`] was constructed.
+    /// - Every device or device-mapped address referenced by this op must
+    ///   remain valid and allocated until `stream` completes execution.
+    pub unsafe fn launch_on_peer_stream(
+        &self,
+        ctx: &crate::peer::PeerContext,
+        stream: &crate::peer::PeerStream,
+    ) -> Result<(), crate::peer::DriverError> {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                if ops.is_empty() {
+                    return Ok(());
+                }
+                ctx.stream_batch_mem_op(stream, ops)
+            }
+            DirectExternalOpInner::Kernel {
+                function,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                ..
+            } => {
+                let mut params: Vec<*mut c_void> = param_offsets
+                    .iter()
+                    .map(|&off| unsafe { param_bytes.as_ptr().add(off) as *mut c_void })
+                    .collect();
+                // SAFETY: `DirectExternalOp::kernel` caller upheld ABI, module
+                // ownership, and buffer lifetimes.
+                unsafe {
+                    ctx.launch_kernel(
+                        function,
+                        *grid,
+                        *block,
+                        *shared_bytes,
+                        stream,
+                        &mut params,
+                    )
+                }
+            }
+            DirectExternalOpInner::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+            } => unsafe { ctx.memcpy_dtoh_async(*dst_host as *mut u8, *src_dev, *bytes, stream) },
+            DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+            } => unsafe { ctx.memcpy_htod_async(*dst_dev, *src_host as *const u8, *bytes, stream) },
+        }
+    }
+
+    /// Append this external op as a node to a [`crate::peer::PeerGraph`].
+    ///
+    /// # Safety
+    /// Same requirements as [`Self::launch_on_peer_stream`]; every address
+    /// referenced by this op must outlive all replays of the instantiated graph.
+    pub unsafe fn add_to_peer_graph(
+        &self,
+        graph: &mut crate::peer::PeerGraph,
+    ) -> Result<(), crate::peer::DriverError> {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                if !ops.is_empty() {
+                    graph.add_batch_mem_op_node(ops)?;
+                }
+                Ok(())
+            }
+            DirectExternalOpInner::Kernel {
+                function,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                ..
+            } => {
+                let mut params: Vec<*mut c_void> = param_offsets
+                    .iter()
+                    .map(|&off| unsafe { param_bytes.as_ptr().add(off) as *mut c_void })
+                    .collect();
+                unsafe {
+                    graph.add_kernel_node(function, *grid, *block, *shared_bytes, &mut params)?;
+                }
+                Ok(())
+            }
+            DirectExternalOpInner::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+            } => {
+                if *bytes > 0 {
+                    unsafe {
+                        graph.add_memcpy_dtoh_node(*dst_host as *mut u8, *src_dev, *bytes)?;
+                    }
+                }
+                Ok(())
+            }
+            DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+            } => {
+                if *bytes > 0 {
+                    unsafe {
+                        graph.add_memcpy_htod_node(*dst_dev, *src_host as *const u8, *bytes)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Structural tag `(kind_tag, subcount)` included in a graph's layout key
+    /// so graphs with different external-op structures never collide.
+    pub fn structure_key(&self) -> (u64, u64) {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => (1, ops.len() as u64),
+            DirectExternalOpInner::Kernel { param_offsets, .. } => (2, param_offsets.len() as u64),
+            DirectExternalOpInner::MemcpyDtoH { .. } => (3, 1),
+            DirectExternalOpInner::MemcpyHtoD { .. } => (4, 1),
+        }
+    }
+
+    /// Append exact parameter binding words to `into` for `Replays` exact-match
+    /// caching (so steady-state decode with fixed addresses does zero updates).
+    pub fn encode_binding_words(&self, into: &mut Vec<u64>) {
+        match &self.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                into.push(1);
+                into.push(ops.len() as u64);
+                for &(kind, addr, val) in ops {
+                    into.push(kind.tag());
+                    into.push(addr);
+                    into.push(u64::from(val));
+                }
+            }
+            DirectExternalOpInner::Kernel {
+                function,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                ..
+            } => {
+                into.push(2);
+                into.push(function.raw() as usize as u64);
+                into.push((u64::from(grid[0]) << 32) | u64::from(grid[1]));
+                into.push((u64::from(grid[2]) << 32) | u64::from(block[0]));
+                into.push((u64::from(block[1]) << 32) | u64::from(block[2]));
+                into.push((u64::from(*shared_bytes) << 32) | (param_bytes.len() as u64));
+                for &off in param_offsets {
+                    into.push(off as u64);
+                }
+                for chunk in param_bytes.chunks(8) {
+                    let mut word = [0u8; 8];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    into.push(u64::from_le_bytes(word));
+                }
+            }
+            DirectExternalOpInner::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+            } => {
+                into.push(3);
+                into.push(*dst_host as u64);
+                into.push(*src_dev);
+                into.push(*bytes as u64);
+            }
+            DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+            } => {
+                into.push(4);
+                into.push(*dst_dev);
+                into.push(*src_host as u64);
+                into.push(*bytes as u64);
+            }
+        }
+    }
+
+    fn with_kernel_params<R>(
+        function: PeerFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        param_bytes: &[u8],
+        param_offsets: &[usize],
+        f: impl FnOnce(&driver::KernelNodeParams) -> Result<R, driver::DriverError>,
+    ) -> Result<Result<R, driver::DriverError>, ExecutionError> {
+        let mut params = Self::kernel_param_ptrs(param_bytes, param_offsets)?;
+        let node_params = driver::KernelNodeParams {
+            function: function.raw(),
+            grid,
+            block,
+            shared_bytes,
+            parameters: params.as_mut_ptr(),
+            extra: std::ptr::null_mut(),
+            kernel: std::ptr::null_mut(),
+            context: std::ptr::null_mut(),
+        };
+        Ok(f(&node_params))
+    }
+
+    fn kernel_param_ptrs(param_bytes: &[u8], param_offsets: &[usize]) -> Result<Vec<*mut c_void>, ExecutionError> {
+        let base = param_bytes.as_ptr() as *mut u8;
+        let mut ptrs = Vec::with_capacity(param_offsets.len());
+        for &off in param_offsets {
+            if off >= param_bytes.len() {
+                return Err(ExecutionError::SubmissionFailed(format!(
+                    "external kernel param offset {off} out of bounds for {} bytes",
+                    param_bytes.len()
+                )));
+            }
+            // SAFETY: `off < param_bytes.len()`; driver only reads the pointed bytes.
+            ptrs.push(unsafe { base.add(off).cast::<c_void>() });
+        }
+        Ok(ptrs)
+    }
+}
+
 /// Leading host-to-device upload-mirror memcpy node of a [`DirectGraph`].
 #[derive(PartialEq, Eq)]
 struct UploadNode {
@@ -480,10 +1009,11 @@ struct UploadNode {
 /// Forms a [`DirectGraph`]: the launches of one submission, each after the
 /// earlier ones it depends on.
 pub struct DirectGraphBuilder {
+    builder_id: u64,
     device: Device,
     graph: driver::Graph,
-    /// Leading upload-mirror memcpy node, where present.
-    upload: Option<UploadNode>,
+    /// Host-to-device upload-mirror memcpy nodes, in order of addition.
+    uploads: Vec<UploadNode>,
     /// Each kernel node as formed, in order of addition.
     nodes: Vec<GraphNode>,
     /// What its marks record until a sampled run sets its own
@@ -491,6 +1021,12 @@ pub struct DirectGraphBuilder {
     rest: Option<Arc<Event>>,
     /// Each word-operation node as bound now, in order of addition.
     words: Vec<WordNode>,
+    /// Each external op node as bound now, in order of addition.
+    external_ops: Vec<DirectExternalOp>,
+    /// Owning handles (e.g. `Arc<PeerModule>`) for external kernel nodes added
+    /// via either `external_op` or `push_kernel_deps`, transferred into
+    /// `GraphExecOwner` so loaded modules outlive replays and quarantine.
+    retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     /// Whether this graph waits on a host signal — either via a stream memory
     /// wait (`WordKind::Wait` / `BatchMemOp(WAIT_VALUE_32)`) or via an
     /// in-kernel spinning park (`TimelineNode::Park`).
@@ -527,22 +1063,44 @@ impl WordKind {
 impl DirectGraphBuilder {
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
         Ok(Self {
+            builder_id: NEXT_DAG_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
             device: device.clone(),
             graph: driver::Graph::new(device.context()).map_err(submission)?,
-            upload: None,
+            uploads: Vec::new(),
             nodes: Vec::new(),
             rest: None,
             words: Vec::new(),
+            external_ops: Vec::new(),
+            retained_owners: Vec::new(),
             host_gated: false,
             launches: GraphCensus::default(),
         })
     }
 
-    /// Add the leading host-to-device memcpy node mirroring pinned host upload
-    /// storage (`src_host`) into device VRAM (`dst_device`) for `bytes` bytes,
-    /// ordered before every subsequent node in the graph. A replay binds its
-    /// run's actual upload addresses and byte length ([`DirectGraph::bind_upload`]).
-    /// It counts as a launch of the graph's memory.
+    fn resolve_deps(&self, deps: &[DagToken]) -> Result<Vec<driver::DagNodeId>, ExecutionError> {
+        let mut ids = Vec::with_capacity(deps.len());
+        for &tok in deps {
+            if tok.builder_id != self.builder_id {
+                return Err(ExecutionError::SubmissionFailed(
+                    "DAG dependency token belongs to a different CUDA graph builder".into(),
+                ));
+            }
+            if !ids.contains(&tok.id) {
+                ids.push(tok.id);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn retain_owner(&mut self, owner: &Arc<dyn std::any::Any + Send + Sync>) {
+        if !self.retained_owners.iter().any(|o| Arc::ptr_eq(o, owner)) {
+            self.retained_owners.push(Arc::clone(owner));
+        }
+    }
+
+    /// Add a host-to-device memcpy node mirroring pinned host upload storage
+    /// (`src_host`) into device VRAM (`dst_device`) for `bytes` bytes, ordered
+    /// after every current sink and before every subsequent node in the graph.
     pub fn upload(&mut self, dst_device: u64, src_host: *const u8, bytes: u64) -> Result<(), ExecutionError> {
         let count = usize::try_from(bytes).map_err(|_| {
             ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
@@ -551,7 +1109,7 @@ impl DirectGraphBuilder {
         self.graph
             .push_upload(dst_device, src_host, count)
             .map_err(|error| self.driver_error(0, error))?;
-        self.upload = Some(UploadNode {
+        self.uploads.push(UploadNode {
             placeholder_dst: dst_device,
             placeholder_src: src_host as usize,
             dst_id: 0,
@@ -561,6 +1119,205 @@ impl DirectGraphBuilder {
             bytes: count,
             enabled: true,
         });
+        self.count_launch()
+    }
+
+    /// Add a host-to-device upload-mirror memcpy node with explicit DAG
+    /// predecessors `deps` (without setting or consulting global barriers).
+    pub fn upload_deps(
+        &mut self,
+        dst_device: u64,
+        src_host: *const u8,
+        bytes: u64,
+        deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        let dep_ids = self.resolve_deps(deps)?;
+        let count = usize::try_from(bytes).map_err(|_| {
+            ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
+        })?;
+        assert!(count > 0, "a graph upload mirror placeholder must copy at least one byte");
+        let id = self
+            .graph
+            .push_upload_deps(dst_device, src_host, count, &dep_ids)
+            .map_err(|error| self.driver_error(0, error))?;
+        self.uploads.push(UploadNode {
+            placeholder_dst: dst_device,
+            placeholder_src: src_host as usize,
+            dst_id: 0,
+            dst_device,
+            src_id: 0,
+            src_host: src_host as usize,
+            bytes: count,
+            enabled: true,
+        });
+        self.count_launch()?;
+        Ok(DagToken { builder_id: self.builder_id, id })
+    }
+
+    /// Add a device-to-host Copy-Engine memcpy node (`cuGraphAddMemcpyNode`)
+    /// with explicit DAG predecessors `deps`.
+    pub fn push_memcpy_dtoh(
+        &mut self,
+        dst_host: *mut u8,
+        src_dev: u64,
+        bytes: usize,
+        deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        let dep_ids = self.resolve_deps(deps)?;
+        let id = self
+            .graph
+            .push_memcpy_dtoh_deps(dst_host, src_dev, bytes, &dep_ids)
+            .map_err(|error| self.driver_error(0, error))?;
+        self.count_launch()?;
+        Ok(DagToken { builder_id: self.builder_id, id })
+    }
+
+    /// Add a host-to-device Copy-Engine memcpy node (`cuGraphAddMemcpyNode`)
+    /// with explicit DAG predecessors `deps`.
+    pub fn push_memcpy_htod(
+        &mut self,
+        dst_dev: u64,
+        src_host: *const u8,
+        bytes: usize,
+        deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        let dep_ids = self.resolve_deps(deps)?;
+        let id = self
+            .graph
+            .push_memcpy_htod_deps(dst_dev, src_host, bytes, &dep_ids)
+            .map_err(|error| self.driver_error(0, error))?;
+        self.count_launch()?;
+        Ok(DagToken { builder_id: self.builder_id, id })
+    }
+
+    /// Add a batched stream memory-operation node (`cuGraphAddBatchMemOpNode`)
+    /// with explicit DAG predecessors `deps`.
+    pub fn push_batch_mem_op_deps(
+        &mut self,
+        ops: &[(BatchOpKind, u64, u32)],
+        deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        let dep_ids = self.resolve_deps(deps)?;
+        let raw_ops: Vec<driver::StreamMemOp> = ops
+            .iter()
+            .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+            .collect();
+        if ops.iter().any(|&(kind, _, _)| kind.is_wait()) {
+            self.host_gated = true;
+        }
+        let id = self
+            .graph
+            .push_batch_mem_ops_deps(&raw_ops, &dep_ids)
+            .map_err(|error| self.driver_error(0, error))?;
+        self.count_launch()?;
+        Ok(DagToken { builder_id: self.builder_id, id })
+    }
+
+    /// Add an external CUDA kernel node (`cuGraphAddKernelNode_v2`) with
+    /// explicit DAG predecessors `deps`.
+    pub fn push_kernel_deps(
+        &mut self,
+        op: &DirectExternalOp,
+        deps: &[DagToken],
+    ) -> Result<DagToken, ExecutionError> {
+        let DirectExternalOpInner::Kernel {
+            function,
+            _owner,
+            grid,
+            block,
+            shared_bytes,
+            param_bytes,
+            param_offsets,
+            host_gated,
+        } = &op.inner
+        else {
+            return Err(ExecutionError::SubmissionFailed(
+                "push_kernel_deps requires a Kernel DirectExternalOp".into(),
+            ));
+        };
+        let dep_ids = self.resolve_deps(deps)?;
+        if *host_gated {
+            self.host_gated = true;
+        }
+        let id = DirectExternalOp::with_kernel_params(
+            *function,
+            *grid,
+            *block,
+            *shared_bytes,
+            param_bytes,
+            param_offsets,
+            |node_params| self.graph.push_raw_kernel_deps(node_params, &dep_ids),
+        )?
+        .map_err(|error| self.driver_error(0, error))?;
+        self.retain_owner(_owner);
+        self.count_launch()?;
+        Ok(DagToken { builder_id: self.builder_id, id })
+    }
+
+    /// Add an external CUDA operation (`BatchMemOp`, raw `Kernel`, or `Memcpy`)
+    /// as a DAG barrier after every current sink in the graph.
+    pub fn external_op(&mut self, op: DirectExternalOp) -> Result<(), ExecutionError> {
+        match &op.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                let raw_ops: Vec<driver::StreamMemOp> = ops
+                    .iter()
+                    .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+                    .collect();
+                let has_wait = ops.iter().any(|&(kind, _, _)| kind.is_wait());
+                if has_wait {
+                    self.host_gated = true;
+                }
+                self.graph
+                    .push_batch_mem_ops(&raw_ops, has_wait)
+                    .map_err(|error| self.driver_error(0, error))?;
+            }
+            DirectExternalOpInner::Kernel {
+                function,
+                _owner,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                host_gated,
+            } => {
+                if *host_gated {
+                    self.host_gated = true;
+                }
+                DirectExternalOp::with_kernel_params(
+                    *function,
+                    *grid,
+                    *block,
+                    *shared_bytes,
+                    param_bytes,
+                    param_offsets,
+                    |node_params| self.graph.push_raw_kernel(node_params).map(|_| ()),
+                )?
+                .map_err(|error| self.driver_error(0, error))?;
+                self.retain_owner(_owner);
+            }
+            DirectExternalOpInner::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+            } => {
+                let params = driver::Memcpy3DParams::device_to_host(*dst_host as *mut u8, *src_dev, *bytes);
+                self.graph
+                    .push_external_memcpy(&params)
+                    .map_err(|error| self.driver_error(0, error))?;
+            }
+            DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+            } => {
+                let params = driver::Memcpy3DParams::host_to_device(*dst_dev, *src_host as *const u8, *bytes);
+                self.graph
+                    .push_external_memcpy(&params)
+                    .map_err(|error| self.driver_error(0, error))?;
+            }
+        }
+        self.external_ops.push(op);
         self.count_launch()
     }
 
@@ -644,6 +1401,34 @@ impl DirectGraphBuilder {
         self.count_launch()
     }
 
+    /// Add a launch after intra-run kernel predecessors `after` (indexing kernel
+    /// nodes) and explicit DAG predecessors `external_deps`, returning `(node_index, DagToken)`.
+    pub fn launch_deps(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        after: &[usize],
+        external_deps: &[DagToken],
+        allow_programmatic: bool,
+        enabled: bool,
+    ) -> Result<(usize, DagToken), ExecutionError> {
+        let dep_ids = self.resolve_deps(external_deps)?;
+        let mut formed = FormedLaunch::form(&self.device, launch, enabled)?;
+        let mut parameters = formed.parameters();
+        let node = formed.node(&mut parameters);
+        let id = self
+            .graph
+            .push_kernel_deps(&node, formed.edge, after, &dep_ids, allow_programmatic)
+            .map_err(|error| self.driver_error(0, error))?;
+        let index = self.nodes.len();
+        self.nodes.push(GraphNode {
+            placeholder: formed.clone(),
+            launch: formed,
+            enabled,
+        });
+        self.count_launch()?;
+        Ok((index, DagToken { builder_id: self.builder_id, id }))
+    }
+
     /// Instantiate the graph and upload it to the device
     /// (`GraphExec::upload`), so its first launch does no setup. The driver
     /// memory both take, which no allocation charges, is its census priced
@@ -679,15 +1464,17 @@ impl DirectGraphBuilder {
             exec: Some(exec),
             census,
             device: self.device.clone(),
+            _retained_owners: self.retained_owners,
         });
         Ok(DirectGraph {
             exec,
             launched,
             marks: self.rest.map(GraphMarks::new),
             graph: self.graph,
-            upload: self.upload,
+            uploads: self.uploads,
             nodes: self.nodes,
             words: self.words,
+            external_ops: self.external_ops,
             host_gated: self.host_gated,
             census,
         })
@@ -696,12 +1483,14 @@ impl DirectGraphBuilder {
 
 /// Shared owner of an instantiated CUDA `GraphExec` and its graph-pool census.
 /// Retained by both [`DirectGraph`] and every in-flight [`DirectSubmission`]
-/// that replayed it, so `cuGraphExecDestroy` and `GraphPool::dropped` never
-/// run until every replaying submission has completed (or been quarantined).
+/// that replayed it, so `cuGraphExecDestroy`, module unloads, and
+/// `GraphPool::dropped` never run until every replaying submission has
+/// completed (or been quarantined).
 struct GraphExecOwner {
     exec: Option<driver::GraphExec>,
     census: GraphCensus,
     device: Device,
+    _retained_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl GraphExecOwner {
@@ -734,12 +1523,14 @@ pub struct DirectGraph {
     /// The graph `exec` was instantiated from, whose nodes name the
     /// launches a parameter update sets ([`Self::bind`]).
     graph: driver::Graph,
-    /// Leading upload-mirror memcpy node as the executable binds it now.
-    upload: Option<UploadNode>,
+    /// Host-to-device upload-mirror memcpy nodes as the executable binds them now.
+    uploads: Vec<UploadNode>,
     /// Each kernel node as the executable binds it now.
     nodes: Vec<GraphNode>,
     /// Each word-operation node as the executable binds it now.
     words: Vec<WordNode>,
+    /// Each external op node as the executable binds it now.
+    external_ops: Vec<DirectExternalOp>,
     /// Whether this graph waits on a host signal (via `WordKind::Wait` or an
     /// in-kernel spinning `TimelineNode::Park`).
     host_gated: bool,
@@ -857,6 +1648,78 @@ impl DirectGraph {
         self.set_enabled(node, enabled)
     }
 
+    /// The graph's external-op nodes ([`DirectGraphBuilder::external_op`]).
+    pub fn external_ops(&self) -> usize {
+        self.external_ops.len()
+    }
+
+    /// Update external-op node `index` (by order of addition) ONLY if its
+    /// parameters differ from the currently bound op (zero CUDA driver calls
+    /// on steady-state decode with fixed buffer addresses).
+    pub fn bind_external_op(&mut self, index: usize, op: &DirectExternalOp) -> Result<(), ExecutionError> {
+        let current = &mut self.external_ops[index];
+        if current == op {
+            return Ok(());
+        }
+        let handle = self.graph.external_op(index);
+        match &op.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                let raw_ops: Vec<driver::StreamMemOp> = ops
+                    .iter()
+                    .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+                    .collect();
+                self.exec
+                    .raw()
+                    .set_batch_mem_ops(handle, &raw_ops)
+                    .map_err(submission)?;
+            }
+            DirectExternalOpInner::Kernel {
+                function,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                ..
+            } => {
+                DirectExternalOp::with_kernel_params(
+                    *function,
+                    *grid,
+                    *block,
+                    *shared_bytes,
+                    param_bytes,
+                    param_offsets,
+                    |node_params| self.exec.raw().set_kernel(handle, node_params),
+                )?
+                .map_err(submission)?;
+            }
+            DirectExternalOpInner::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+            } => {
+                let params = driver::Memcpy3DParams::device_to_host(*dst_host as *mut u8, *src_dev, *bytes);
+                self.exec
+                    .raw()
+                    .set_memcpy(handle, &params)
+                    .map_err(submission)?;
+            }
+            DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+            } => {
+                let params = driver::Memcpy3DParams::host_to_device(*dst_dev, *src_host as *const u8, *bytes);
+                self.exec
+                    .raw()
+                    .set_memcpy(handle, &params)
+                    .map_err(submission)?;
+            }
+        }
+        *current = op.clone();
+        Ok(())
+    }
+
     /// Bind the leading host-to-device upload-mirror memcpy node to copy
     /// `bytes` bytes from pinned host `src_host` (monotonic `src_id`) to
     /// device VRAM `dst_device` (monotonic `dst_id`) on every subsequent
@@ -870,15 +1733,29 @@ impl DirectGraph {
         src_host: *const u8,
         bytes: u64,
     ) -> Result<(), ExecutionError> {
-        let Some(current) = &mut self.upload else {
-            panic!("DirectGraph::bind_upload: graph has no upload mirror node");
+        self.bind_upload_at(0, dst_id, dst_device, src_id, src_host, bytes)
+    }
+
+    /// Bind upload-mirror memcpy node `index` to copy `bytes` bytes from
+    /// pinned host `src_host` (`src_id`) to device VRAM `dst_device` (`dst_id`).
+    pub fn bind_upload_at(
+        &mut self,
+        index: usize,
+        dst_id: u64,
+        dst_device: u64,
+        src_id: u64,
+        src_host: *const u8,
+        bytes: u64,
+    ) -> Result<(), ExecutionError> {
+        let Some(current) = self.uploads.get_mut(index) else {
+            panic!("DirectGraph::bind_upload_at: graph has no upload mirror node {index}");
         };
         let handle = self
             .graph
-            .upload_node()
-            .expect("upload mirror handle matches DirectGraph::upload");
+            .upload_node_at(index)
+            .expect("upload mirror handle matches DirectGraph::uploads");
         if bytes == 0 {
-            return self.disable_upload();
+            return self.disable_upload_at(index);
         }
         let count = usize::try_from(bytes).map_err(|_| {
             ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
@@ -908,13 +1785,18 @@ impl DirectGraph {
     /// upload bytes, resetting its endpoints to the permanent 4-byte
     /// placeholder if it previously bound a dynamic allocation.
     pub fn disable_upload(&mut self) -> Result<(), ExecutionError> {
-        let Some(current) = &mut self.upload else {
+        self.disable_upload_at(0)
+    }
+
+    /// Disable upload-mirror memcpy node `index`.
+    pub fn disable_upload_at(&mut self, index: usize) -> Result<(), ExecutionError> {
+        let Some(current) = self.uploads.get_mut(index) else {
             return Ok(());
         };
         let handle = self
             .graph
-            .upload_node()
-            .expect("upload mirror handle matches DirectGraph::upload");
+            .upload_node_at(index)
+            .expect("upload mirror handle matches DirectGraph::uploads");
         if (current.dst_id, current.src_id) != (0, 0) {
             self.exec
                 .raw()
@@ -1452,24 +2334,36 @@ impl DirectBatch {
         // If `self.host_gated` is already held (via `mark_host_gated()`), it
         // already guards the entire batch through `DirectBatch::end()`, so we
         // skip acquiring a redundant permit and deferred event.
-        let per_wait = if self.host_gated.is_none() {
+        let acquired_host_gated = if self.host_gated.is_none() {
             let unblocked = self
                 .device
                 .event_pool()
                 .acquire_stream_sync(self.stream.context())
                 .map_err(submission)?;
-            let guard = self.device.begin_host_gated_flight();
-            Some((guard, unblocked))
+            self.host_gated = Some(self.device.begin_host_gated_flight());
+            Some(unblocked)
         } else {
             None
         };
-        self.word_operation(word, value, driver::WordOperation::Wait.flags(), |issue, stream, address, value, flags| unsafe {
-            issue.wait_value_32(stream, address, value, flags)
-        })?;
-        if let Some((guard, unblocked)) = per_wait {
+        if let Err(err) = self.word_operation(
+            word,
+            value,
+            driver::WordOperation::Wait.flags(),
+            |issue, stream, address, value, flags| unsafe {
+                issue.wait_value_32(stream, address, value, flags)
+            },
+        ) {
+            if acquired_host_gated.is_some() {
+                self.host_gated = None;
+            }
+            return Err(err);
+        }
+        if let Some(unblocked) = acquired_host_gated {
             unblocked.record(&self.stream).map_err(submission)?;
             self.stream.flush_submission().map_err(submission)?;
-            guard.release_when(move || unblocked.query().unwrap_or(true));
+            if let Some(guard) = self.host_gated.take() {
+                guard.release_when(move || unblocked.query().unwrap_or(true));
+            }
         } else {
             self.stream.flush_submission().map_err(submission)?;
         }
@@ -1510,6 +2404,127 @@ impl DirectBatch {
         Ok(())
     }
 
+    /// Issue an external CUDA operation (`BatchMemOp` or raw `Kernel`) directly
+    /// onto this batch's stream (used by the direct-launch fallback path).
+    pub fn external_op(&mut self, op: &DirectExternalOp) -> Result<(), ExecutionError> {
+        if op.is_host_gated() {
+            self.mark_host_gated();
+        }
+        self.ensure_started()?;
+        let context = self.device.context();
+        let _current = context.enter().map_err(submission)?;
+        match &op.inner {
+            DirectExternalOpInner::BatchMemOp(ops) => {
+                if ops.is_empty() {
+                    return Ok(());
+                }
+                if let Some(batch_fn) = context.driver.stream_batch_mem_op {
+                    let mut raw_ops: Vec<driver::StreamMemOp> = ops
+                        .iter()
+                        .map(|&(kind, addr, val)| kind.to_raw(addr, val))
+                        .collect();
+                    let count = std::ffi::c_uint::try_from(raw_ops.len()).map_err(|_| {
+                        ExecutionError::SubmissionFailed("batch mem op count exceeds u32".into())
+                    })?;
+                    let status = unsafe { batch_fn(self.stream.raw(), count, raw_ops.as_mut_ptr(), 0) };
+                    context
+                        .driver
+                        .check(status, "stream batch mem op")
+                        .map_err(submission)?;
+                } else {
+                    for &(kind, addr, val) in ops {
+                        let status = match kind {
+                            BatchOpKind::WaitGeq => unsafe {
+                                context.enqueue().wait_value_32(self.stream.raw(), addr, val, 0)
+                            },
+                            BatchOpKind::WaitEq => unsafe {
+                                context.enqueue().wait_value_32(self.stream.raw(), addr, val, 1)
+                            },
+                            BatchOpKind::Write => unsafe {
+                                context.enqueue().write_value_32(self.stream.raw(), addr, val, 0)
+                            },
+                        }
+                        .ok_or_else(|| {
+                            ExecutionError::SubmissionFailed(
+                                "CUDA driver lacks stream memory operations".into(),
+                            )
+                        })?;
+                        context
+                            .driver
+                            .check(status, "stream mem op")
+                            .map_err(submission)?;
+                    }
+                }
+            }
+            DirectExternalOpInner::Kernel {
+                function,
+                grid,
+                block,
+                shared_bytes,
+                param_bytes,
+                param_offsets,
+                ..
+            } => {
+                let mut params = DirectExternalOp::kernel_param_ptrs(param_bytes, param_offsets)?;
+                let status = unsafe {
+                    context.enqueue().launch(
+                        false,
+                        function.raw(),
+                        *grid,
+                        *block,
+                        *shared_bytes,
+                        self.stream.raw(),
+                        params.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                context
+                    .driver
+                    .check(status, "external kernel launch")
+                    .map_err(submission)?;
+            }
+            DirectExternalOpInner::MemcpyDtoH {
+                dst_host,
+                src_dev,
+                bytes,
+            } => {
+                if *bytes > 0 {
+                    let status = unsafe {
+                        context
+                            .enqueue()
+                            .download_async((*dst_host as *mut u8).cast(), *src_dev, *bytes, self.stream.raw())
+                    };
+                    context
+                        .driver
+                        .check(status, "external memcpy DtoH")
+                        .map_err(submission)?;
+                }
+            }
+            DirectExternalOpInner::MemcpyHtoD {
+                dst_dev,
+                src_host,
+                bytes,
+            } => {
+                if *bytes > 0 {
+                    let status = unsafe {
+                        context.enqueue().upload_async(
+                            *dst_dev,
+                            (*src_host as *const u8).cast(),
+                            *bytes,
+                            self.stream.raw(),
+                        )
+                    };
+                    context
+                        .driver
+                        .check(status, "external memcpy HtoD")
+                        .map_err(submission)?;
+                }
+            }
+        }
+        self.fence.arm(&self.stream);
+        Ok(())
+    }
+
     /// Queue every launch of `graph`, in its order, and behind each of its
     /// writes of a word the wake of that word's waiters, as the write lands
     /// ([`DirectGraphBuilder::write_word`]), not as the graph ends. A timed
@@ -1528,9 +2543,16 @@ impl DirectBatch {
         // held for this batch, it covers this replay through `end()`, so skip
         // acquiring a redundant permit while still flushing immediately.
         let is_host_gated = graph.is_host_gated();
-        let host_gated = (is_host_gated && self.host_gated.is_none())
-            .then(|| self.device.begin_host_gated_flight());
-        graph.exec.raw().launch(&self.stream).map_err(submission)?;
+        let acquired_host_gated = is_host_gated && self.host_gated.is_none();
+        if acquired_host_gated {
+            self.host_gated = Some(self.device.begin_host_gated_flight());
+        }
+        if let Err(err) = graph.exec.raw().launch(&self.stream) {
+            if acquired_host_gated {
+                self.host_gated = None;
+            }
+            return Err(submission(err));
+        }
         if !self
             .replayed
             .iter()
@@ -1540,7 +2562,7 @@ impl DirectBatch {
         }
         self.fence.arm(&self.stream);
         graph.launched.record(&self.stream).map_err(submission)?;
-        if let Some(guard) = host_gated {
+        if acquired_host_gated {
             // Track flight completion with a pooled `CU_EVENT_DISABLE_TIMING`
             // event (`cuEventQuery`) instead of `cuLaunchHostFunc` (which
             // takes the driver context write-lock and can deadlock on WDDM).
@@ -1555,7 +2577,9 @@ impl DirectBatch {
             // before later layers in the same batch spin on `completed_gen`
             // ahead of `DirectBatch::commit()`.
             self.stream.flush_submission().map_err(submission)?;
-            guard.release_when(move || done.query().unwrap_or(true));
+            if let Some(guard) = self.host_gated.take() {
+                guard.release_when(move || done.query().unwrap_or(true));
+            }
         } else if is_host_gated {
             self.stream.flush_submission().map_err(submission)?;
         }
@@ -1564,7 +2588,15 @@ impl DirectBatch {
 
     /// Record completion without waiting.
     pub fn commit(self) -> Result<DirectSubmission, ExecutionError> {
-        self.end()
+        self.end(true)
+    }
+
+    /// Record completion without waiting, and NEVER call `stream.synchronize()`
+    /// if post-launch event recording fails (used for whole-step sequences
+    /// parked on a cross-rank host `start_gate` that the coordinator has not
+    /// released yet).
+    pub fn commit_no_sync(self) -> Result<DirectSubmission, ExecutionError> {
+        self.end(false)
     }
 
     /// End a batch that failed: if any work was issued (`self.started`), it
@@ -1578,16 +2610,117 @@ impl DirectBatch {
             return Ok(None);
         }
         self.marks = None;
-        self.end().map(Some)
+        self.end(true).map(Some)
+    }
+
+    /// Like [`Self::abandon`], but never synchronizes the stream if event
+    /// recording fails (so a worker thread launching a host-gated multi-GPU
+    /// sequence never deadlocks waiting on a parked `start_gate`).
+    pub fn abandon_no_sync(mut self) -> Result<Option<DirectSubmission>, ExecutionError> {
+        if !self.started {
+            self.fence.disarm();
+            return Ok(None);
+        }
+        self.marks = None;
+        self.end(false).map(Some)
+    }
+
+    /// Launch a pre-compiled whole-step `DirectGraph` and record its completion
+    /// event WITHOUT ever calling `stream.synchronize()` on a post-launch
+    /// event-record or flush failure.
+    ///
+    /// Acquires the completion event *before* `cuGraphLaunch` so any failure
+    /// before launch returns [`WholeStepLaunchError::NotSubmitted`]. Once
+    /// `cuGraphLaunch` succeeds, any subsequent event-record or flush failure
+    /// returns [`WholeStepLaunchError::IssuedUnfenced`] immediately so the
+    /// coordinator can abort/quarantine without deadlocking on a parked
+    /// `start_gate`.
+    pub fn launch_whole_step_no_sync(
+        device: &Device,
+        stream_kind: crate::NativeStream,
+        graph: &DirectGraph,
+        after: &[&DirectSubmission],
+        inject_post_launch_event_fail: bool,
+    ) -> Result<DirectSubmission, WholeStepLaunchError> {
+        let stream = device.native_stream(stream_kind).clone();
+        let pool = device.event_pool().clone();
+        let context = device.context();
+        let _current = context
+            .enter()
+            .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+        let end = pool
+            .acquire_sync(context)
+            .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+        if !after.is_empty() {
+            for other in after {
+                // SAFETY: `stream` and `other.end()` belong to `context`, and
+                // `other.end()` was recorded on its producing stream before this call.
+                let status = unsafe {
+                    context
+                        .enqueue()
+                        .stream_wait_event(stream.raw(), other.end().raw())
+                };
+                context
+                    .driver
+                    .check(status, "whole-step cross-stream wait")
+                    .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+            }
+        }
+        let host_gated = graph.host_gated.then(|| device.begin_host_gated_flight());
+        let done_event = if host_gated.is_some() {
+            Some(
+                pool.acquire_stream_sync(device.context())
+                    .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?,
+            )
+        } else {
+            None
+        };
+        graph
+            .exec
+            .raw()
+            .launch(&stream)
+            .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+        // --- GPU graph is now in flight (may be parked at start_gate). ---
+        // NEVER synchronize the stream from this point on.
+        let replayed = vec![Arc::clone(&graph.exec)];
+        let post_launch: Result<(), ExecutionError> = (|| {
+            if inject_post_launch_event_fail {
+                return Err(ExecutionError::SubmissionFailed(
+                    "injected post-launch event record failure on whole-step graph".into(),
+                ));
+            }
+            if let Some(done) = &done_event {
+                done.record(&stream).map_err(submission)?;
+            }
+            end.record(&stream).map_err(submission)?;
+            stream.flush_submission().map_err(submission)?;
+            Ok(())
+        })();
+        if let Err(e) = post_launch {
+            quarantine_execs(replayed);
+            std::mem::forget(host_gated);
+            return Err(WholeStepLaunchError::IssuedUnfenced(e));
+        }
+        if let (Some(guard), Some(done)) = (host_gated, done_event) {
+            guard.release_when(move || matches!(done.query(), Ok(true)));
+        }
+        Ok(DirectSubmission {
+            pool,
+            start: None,
+            end: Some(end),
+            end_timed: false,
+            marks: None,
+            complete: std::sync::atomic::AtomicBool::new(false),
+            replayed,
+        })
     }
 
     /// The submission an end event recorded behind every issued launch
-    /// completes. Where the event cannot be recorded the stream is waited
-    /// for first, and the error returned: the issued launches have
-    /// finished, or (the wait failing too, both errors returned) the
-    /// context's sticky error lets nothing more run, so no storage they
-    /// reach is reused while they run.
-    fn end(self) -> Result<DirectSubmission, ExecutionError> {
+    /// completes. When `sync_on_error` is `true` and the event cannot be
+    /// recorded, the stream is waited for first; when `false`, the error is
+    /// returned immediately without synchronizing (for host-gated multi-GPU
+    /// sequences where synchronizing would deadlock on a parked `start_gate`).
+    fn end(self, sync_on_error: bool) -> Result<DirectSubmission, ExecutionError> {
         let Self {
             fence,
             device,
@@ -1646,14 +2779,23 @@ impl DirectBatch {
             }
             Err(error) => {
                 fence.disarm();
+                if !sync_on_error {
+                    std::mem::forget(host_gated);
+                    quarantine_execs(replayed);
+                    return Err(submission(error));
+                }
                 let sync = stream.synchronize();
-                drop(host_gated);
                 Err(match sync {
-                    Ok(()) => submission(error),
+                    Ok(()) => {
+                        drop(host_gated);
+                        submission(error)
+                    }
                     Err(waited) => {
                         // Stream could not be fenced or synchronized: quarantine
-                        // replayed graph executables so they are never destroyed
-                        // while unfenced work may still execute.
+                        // replayed graph executables and retain host-gated flight
+                        // permit so neither is released while unfenced work may
+                        // still execute.
+                        std::mem::forget(host_gated);
                         quarantine_execs(replayed);
                         ExecutionError::IssueAndCompletionFailed {
                             issue: Box::new(submission(error)),
@@ -1664,6 +2806,17 @@ impl DirectBatch {
             }
         }
     }
+}
+
+/// Outcome of [`DirectBatch::launch_whole_step_no_sync`].
+#[derive(Debug)]
+pub enum WholeStepLaunchError {
+    /// Failed before `cuGraphLaunch` succeeded (nothing submitted on stream).
+    NotSubmitted(ExecutionError),
+    /// `cuGraphLaunch` succeeded, but post-launch event recording or flush
+    /// failed. The stream was NOT synchronized; the caller must treat the
+    /// launch as `Uncertain` and retain all graph/backing resources across `Drop`.
+    IssuedUnfenced(ExecutionError),
 }
 
 /// A completed stream event paired with the host clock time read just after
@@ -2214,6 +3367,43 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
     /// in `CUgraphExec` before disabling, so retiring the previously bound
     /// dynamic buffers and replaying the graph never leaves a freed pointer
     /// inside the executable.
+    #[test]
+    fn direct_external_op_memcpy_and_dag_token_roundtrip() {
+        let mut host = [0u8; 64];
+        let dtoh = unsafe { DirectExternalOp::memcpy_dtoh(host.as_mut_ptr(), 0x1000, 64) };
+        let htod = unsafe { DirectExternalOp::memcpy_htod(0x2000, host.as_ptr(), 32) };
+        assert!(!dtoh.is_host_gated());
+        assert!(!htod.is_host_gated());
+        assert_ne!(dtoh, htod);
+        assert_eq!(dtoh.structure_key(), (3, 1));
+        assert_eq!(htod.structure_key(), (4, 1));
+        let mut words = Vec::new();
+        dtoh.encode_binding_words(&mut words);
+        htod.encode_binding_words(&mut words);
+        assert_eq!(
+            words,
+            vec![
+                3,
+                host.as_mut_ptr() as usize as u64,
+                0x1000,
+                64,
+                4,
+                0x2000,
+                host.as_ptr() as usize as u64,
+                32,
+            ]
+        );
+        let t0 = DagToken {
+            builder_id: 1,
+            id: driver::DagNodeId(0),
+        };
+        let t1 = DagToken {
+            builder_id: 2,
+            id: driver::DagNodeId(0),
+        };
+        assert_ne!(t0, t1);
+    }
+
     #[test]
     fn disabled_kernel_nodes_restore_placeholder_before_retiring_bound_buffer() {
         const SOURCE: &str = r#"

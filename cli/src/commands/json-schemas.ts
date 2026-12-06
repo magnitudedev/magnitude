@@ -18,6 +18,7 @@ import {
   ModelInstanceAllocationSchema,
   ModelLoadDeviceSchema,
   ModelLoadPlanSchema,
+  ModelMeshPlacementSchema,
   ModelOptimizationProgressSchema,
   ModelResidencySchema,
   ModelStoppingAllocationSchema,
@@ -41,9 +42,16 @@ const optional = <A, I>(schema: Schema.Schema<A, I, never>) => Schema.optionalWi
 
 const MemoryJsonSchema = Schema.Struct(Struct.pick(LocalModelMemorySchema.from.fields, "totalRequiredBytes", "requiredSystemMemoryBytes", "breakdown"))
 
+const MeshPlacementJsonSchema = Schema.Struct(Struct.omit(ModelMeshPlacementSchema.fields, "devices"))
+const PlacementJsonSchema = Schema.Struct({
+  ...LocalModelFitsAssessmentSchema.fields.placement.fields,
+  mesh: Schema.optional(MeshPlacementJsonSchema),
+})
+
 const FitsJsonSchema = Schema.Struct({
-  ...Struct.omit(LocalModelFitsAssessmentSchema.fields, "assessmentId", "environmentId"),
+  ...Struct.omit(LocalModelFitsAssessmentSchema.fields, "assessmentId", "environmentId", "placement"),
   memory: MemoryJsonSchema,
+  placement: PlacementJsonSchema,
 })
 const DoesNotFitJsonSchema = Schema.Struct(Struct.omit(
   LocalModelDoesNotFitAssessmentSchema.from.fields,
@@ -57,7 +65,11 @@ const UnsupportedJsonSchema = Schema.Struct(Struct.omit(LocalModelUnsupportedAss
 export const LocalModelAssessmentJsonSchema = Schema.Union(FitsJsonSchema, DoesNotFitJsonSchema, UnsupportedJsonSchema)
 
 const LoadDeviceJsonSchema = Schema.Struct(Struct.omit(ModelLoadDeviceSchema.fields, "deviceId"))
-const LoadPlanJsonSchema = Schema.Struct({ ...ModelLoadPlanSchema.fields, device: LoadDeviceJsonSchema })
+const LoadPlanJsonSchema = Schema.Struct({
+  ...ModelLoadPlanSchema.fields,
+  device: LoadDeviceJsonSchema,
+  devices: Schema.optional(Schema.Array(LoadDeviceJsonSchema)),
+})
 const StreamingJsonSchema = Schema.Struct({
   ...ModelStreamingStatusSchema.fields,
   tiers: Schema.Array(Schema.Struct(Struct.omit(StreamingTierStatusSchema.fields, "memoryDomainId"))),
@@ -81,7 +93,13 @@ const ResidencyJsonSchema = Schema.Union(
   stopped,
   requested,
   Schema.Struct({ ...loading.fields, plannedAllocation: optional(LoadPlanJsonSchema) }),
-  Schema.Struct({ ...ready.fields, allocation: AllocationJsonSchema, device: LoadDeviceJsonSchema }),
+  Schema.Struct({
+    ...ready.fields,
+    allocation: AllocationJsonSchema,
+    device: LoadDeviceJsonSchema,
+    devices: Schema.optional(Schema.Array(LoadDeviceJsonSchema)),
+    mesh: Schema.optional(MeshPlacementJsonSchema),
+  }),
   Schema.Struct({ ...stopping.fields, allocation: StoppingAllocationJsonSchema }),
   residencyFailed,
 )
@@ -144,7 +162,7 @@ export const LocalModelJsonSchema = Schema.Struct({
 })
 
 export const LocalInferenceHardwareJsonSchema = Schema.Struct({
-  ...Struct.omit(LocalInferenceHardwareSchema.from.fields, "activeDeviceId"),
+  ...Struct.omit(LocalInferenceHardwareSchema.from.fields, "activeDeviceId", "activeDeviceIds"),
   accelerators: Schema.Array(Schema.Struct({
     ...Struct.omit(LocalInferenceAcceleratorSchema.fields, "acceleratorId", "executors"),
     executors: Schema.Array(Schema.Struct(Struct.omit(LocalInferenceAcceleratorSchema.fields.executors.value.fields, "deviceId", "memoryDomainIds"))),

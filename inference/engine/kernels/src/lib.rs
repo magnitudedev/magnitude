@@ -298,4 +298,222 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn attention_output_unrounded_partials_and_single_round_witness() {
+        let devices = seismic_native_tests::devices(&[
+            seismic::BackendName::Metal,
+            seismic::BackendName::Cuda,
+            seismic::BackendName::Vulkan,
+            seismic::BackendName::Cpu,
+        ]);
+        assert!(!devices.is_empty(), "expected at least one device (CPU)");
+        for device in devices {
+            attention_output_unrounded_witness_on(&device);
+        }
+    }
+
+    fn attention_output_unrounded_witness_on(device: &seismic::Device) {
+        let charges = seismic::Charges::tally(device);
+        let bf16 = seismic::Element::bf16();
+        let f32_el = seismic::Element::f32();
+        let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| {
+                    let bits = v.to_bits();
+                    let lsb = (bits >> 16) & 1;
+                    let rounded = (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16;
+                    rounded.to_le_bytes()
+                })
+                .collect()
+        };
+        let round_bf16 = |v: f32| -> f32 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            let rounded = (bits.wrapping_add(0x7FFF + lsb) >> 16) as u32;
+            f32::from_bits(rounded << 16)
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let read_f32 = |t: &seismic::Tensor| -> Vec<f32> {
+            t.read_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        // D = 16, W = 32; full P = 1 has Q = 2 heads (K = 64), P = 2 splits Q = 1 per rank (K = 32).
+        let (m, d, w) = (1u64, 16u64, 32u64);
+        let run = |q: u64, hidden: &[f32], gated: &[f32], weight: &[f32], unrounded: i32| -> Vec<f32> {
+            let entry = attention_output::native_entry_with(attention_output::Elements {
+                OW: bf16,
+                A: bf16,
+            });
+            let offered = entry.offered(device).unwrap().unwrap();
+            let statics = offered.statics.iter().fold(
+                seismic::NativeSpecialization::new(),
+                |acc, name| {
+                    let v = match name.as_str() {
+                        "D" => d,
+                        "SN" => 1,
+                        "IN" => 0,
+                        "Q" => q,
+                        "W" => w,
+                        "OS" | "OB" => 0,
+                        other => panic!("unexpected static {other}"),
+                    };
+                    acc.with_static(name.clone(), v)
+                },
+            );
+            let mut spec = offered.default_specialization(&statics).unwrap();
+            if offered.params.iter().any(|p| p.name == "INT8") {
+                spec = spec.with_param("INT8", 0);
+            }
+            let compiled = entry.prepare(device, &spec).unwrap();
+            let hidden_t = seismic::Tensor::from_host(&charges, f32_el, &[m, d], &f32_bytes(hidden)).unwrap();
+            let inject_t = seismic::Tensor::from_host(&charges, f32_el, &[m, 0], &[]).unwrap();
+            let gated_t = seismic::Tensor::from_host(&charges, bf16, &[m, q, w], &to_bf16_bytes(gated)).unwrap();
+            let weight_t = seismic::Tensor::from_host(&charges, bf16, &[d, q * w], &to_bf16_bytes(weight)).unwrap();
+            let absent_t = seismic::Tensor::from_host(&charges, f32_el, &[0], &[]).unwrap();
+            let out = compiled
+                .call(
+                    &charges,
+                    attention_output::Args {
+                        hidden: &hidden_t,
+                        inject: &inject_t,
+                        gated: &gated_t,
+                        output_weight: &weight_t,
+                        unrounded,
+                        output_scale: &absent_t,
+                        output_bound: &absent_t,
+                    },
+                )
+                .unwrap()
+                .value;
+            read_f32(&out)
+        };
+
+        // Construct gated [1, 2, 32] (head 0 = rank 0, head 1 = rank 1) and weight [16, 64]:
+        // - Channel 0: canceling large partials O_0 = +(10.0 + 2^-5 + 2^-10) = +10.0322265625,
+        //   O_1 = -(10.0 + 2^-5) + 2^-10 = -10.0302734375.
+        //   Exact F32 sum = +2^-9 = 0.001953125; BF16 partial sum = +10.0625 + (-10.0) = +0.0625 (~6e-2 error!).
+        // - Channel 1: Astra's exact rounding witness:
+        //   p0 = 1.0 + 2^-8, p1 = 2^-9, residual = 2^-10.
+        //   Distinguishes per-rank rounding, missing final round, and rounding after residual!
+        let mut gated_r0 = vec![0.0f32; w as usize];
+        let mut gated_r1 = vec![0.0f32; w as usize];
+        // Rank 0 inputs: [10.0, 2^-5, 2^-10, 1.0, 2^-8]
+        gated_r0[0] = 10.0;
+        gated_r0[1] = 2.0f32.powi(-5);
+        gated_r0[2] = 2.0f32.powi(-10);
+        gated_r0[3] = 1.0;
+        gated_r0[4] = 2.0f32.powi(-8);
+        // Rank 1 inputs: [-10.0, -2^-5, 2^-10, 2^-9]
+        gated_r1[0] = -10.0;
+        gated_r1[1] = -(2.0f32.powi(-5));
+        gated_r1[2] = 2.0f32.powi(-10);
+        gated_r1[3] = 2.0f32.powi(-9);
+
+        let mut gated_full = Vec::with_capacity(2 * w as usize);
+        gated_full.extend_from_slice(&gated_r0);
+        gated_full.extend_from_slice(&gated_r1);
+
+        let mut weight_r0 = vec![0.0f32; (d * w) as usize];
+        let mut weight_r1 = vec![0.0f32; (d * w) as usize];
+        // Channel 0: dot with indices 0, 1, 2
+        weight_r0[0] = 1.0;
+        weight_r0[1] = 1.0;
+        weight_r0[2] = 1.0;
+        weight_r1[0] = 1.0;
+        weight_r1[1] = 1.0;
+        weight_r1[2] = 1.0;
+        // Channel 1: rank 0 dot with indices 3, 4 (-> 1 + 2^-8); rank 1 dot with index 3 (-> 2^-9)
+        weight_r0[w as usize + 3] = 1.0;
+        weight_r0[w as usize + 4] = 1.0;
+        weight_r1[w as usize + 3] = 1.0;
+
+        let mut weight_full = vec![0.0f32; (d * 2 * w) as usize];
+        for row in 0..d as usize {
+            let dst = row * (2 * w as usize);
+            let src = row * (w as usize);
+            weight_full[dst..dst + w as usize].copy_from_slice(&weight_r0[src..src + w as usize]);
+            weight_full[dst + w as usize..dst + 2 * w as usize]
+                .copy_from_slice(&weight_r1[src..src + w as usize]);
+        }
+
+        let mut residual = vec![0.0f32; d as usize];
+        residual[1] = 2.0f32.powi(-10);
+        let zeros = vec![0.0f32; d as usize];
+
+        // 1. P = 1 (`unrounded = 0`): rounds scaled projection to BF16 before adding residual.
+        let p1_out = run(2, &residual, &gated_full, &weight_full, 0);
+        let expected_c0 = 2.0f32.powi(-9);
+        let p0_w = 1.0f32 + 2.0f32.powi(-8);
+        let p1_w = 2.0f32.powi(-9);
+        let res_w = 2.0f32.powi(-10);
+        let expected_c1 = res_w + round_bf16(p0_w + p1_w);
+        assert_eq!(
+            p1_out[0].to_bits(),
+            expected_c0.to_bits(),
+            "backend={:?} p1_out[0]={} ({:#x}) expected={} ({:#x}) p1_out[1]={} ({:#x}) expected_c1={} ({:#x})",
+            device.backend(),
+            p1_out[0],
+            p1_out[0].to_bits(),
+            expected_c0,
+            expected_c0.to_bits(),
+            p1_out[1],
+            p1_out[1].to_bits(),
+            expected_c1,
+            expected_c1.to_bits(),
+        );
+        assert_eq!(p1_out[1].to_bits(), expected_c1.to_bits());
+
+        // 2. Old buggy P = 2 (`unrounded = 0` per rank): exhibits ~6e-2 cancellation error on ch 0
+        //    and wrong BF16 rounding on ch 1!
+        let old_r0 = run(1, &zeros, &gated_r0, &weight_r0, 0);
+        let old_r1 = run(1, &zeros, &gated_r1, &weight_r1, 0);
+        let old_err_c0 = ((old_r0[0] + old_r1[0]) - expected_c0).abs();
+        assert!(
+            old_err_c0 > 5.0e-2,
+            "expected ~6e-2 BF16 double-rounding cancellation error, got {old_err_c0}"
+        );
+        assert_ne!(
+            (residual[1] + old_r0[1] + old_r1[1]).to_bits(),
+            p1_out[1].to_bits(),
+            "per-rank BF16 rounding must differ on the witness"
+        );
+
+        // 3. Fixed P = 2 (`unrounded = 1` per rank + one round_bf16 after F32 sum, before residual):
+        let new_r0 = run(1, &zeros, &gated_r0, &weight_r0, 1);
+        let new_r1 = run(1, &zeros, &gated_r1, &weight_r1, 1);
+        let new_c0 = residual[0] + round_bf16(new_r0[0] + new_r1[0]);
+        let new_c1 = residual[1] + round_bf16(new_r0[1] + new_r1[1]);
+        assert!(
+            (new_c0 - expected_c0).abs() < 1e-6,
+            "unrounded F32 partials must cancel cleanly: got {new_c0} vs {expected_c0}"
+        );
+        assert_eq!(
+            new_c0.to_bits(),
+            p1_out[0].to_bits(),
+            "P = 2 must match P = 1 bit-for-bit on canceling partials"
+        );
+        assert_eq!(
+            new_c1.to_bits(),
+            p1_out[1].to_bits(),
+            "P = 2 must match P = 1 bit-for-bit on witness (p0=1+2^-8, p1=2^-9, residual=2^-10)"
+        );
+        // Verify witness also distinguishes missing final round and rounding after residual:
+        assert_ne!(
+            (residual[1] + (new_r0[1] + new_r1[1])).to_bits(),
+            p1_out[1].to_bits(),
+            "missing final round_bf16 must differ on the witness"
+        );
+        assert_ne!(
+            round_bf16(residual[1] + new_r0[1] + new_r1[1]).to_bits(),
+            p1_out[1].to_bits(),
+            "rounding after residual must differ on the witness"
+        );
+    }
 }

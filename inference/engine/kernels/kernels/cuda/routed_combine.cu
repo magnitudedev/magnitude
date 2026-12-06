@@ -175,7 +175,10 @@ struct CombineEpi {
         const float coeff = __ldg(&coefficient[m]);
         float selected = 0.0f;
         for (projection::u64 k = 0; k < SEISMIC_DIM_K; ++k) {
-            const projection::u32 position = (projection::u32)__ldg(&inv_row[k]);
+            const int pos = __ldg(&inv_row[k]);
+            if (pos < 0)
+                continue;
+            const projection::u32 position = (projection::u32)pos;
             projection::u32 bucket, lane;
             tile_div.divmod(position, bucket, lane);
             const float projected = element::at<Act>(
@@ -193,7 +196,10 @@ struct CombineEpi {
         float selected0 = 0.0f;
         float selected1 = 0.0f;
         for (projection::u64 k = 0; k < SEISMIC_DIM_K; ++k) {
-            const projection::u32 position = (projection::u32)__ldg(&inv_row[k]);
+            const int pos = __ldg(&inv_row[k]);
+            if (pos < 0)
+                continue;
+            const projection::u32 position = (projection::u32)pos;
             projection::u32 bucket, lane;
             tile_div.divmod(position, bucket, lane);
             const projection::u64 base = (projection::u64)bucket * block_stride + (projection::u64)lane * lane_stride + n;

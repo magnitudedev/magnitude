@@ -27,6 +27,8 @@ pub use seismic_lang::checked::{
 };
 pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
+pub use seismic_runtime::native::graph::DagNode;
+pub use seismic_runtime::{BatchOpKind, DirectExternalOp};
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
@@ -434,6 +436,8 @@ pub use seismic_runtime::native::{LaunchProgram, ProgramStatistic, StatisticValu
 /// sustained clock, the statistics and the records of measured points. The
 /// runtime's measurable work is [`KernelPoint`] and [`GraphPoint`].
 pub use seismic_measure as measure;
+/// Native multi-device collectives and link curve measurement (`seismic-collectives`).
+pub use seismic_collectives as collectives;
 pub use seismic_runtime::devices::{OpenError, ResolveError};
 pub use seismic_runtime::native::{
     GraphPending, GraphPoint, GraphTiming, KernelPoint, NativeSpans, Point, PointPending,
@@ -441,10 +445,10 @@ pub use seismic_runtime::native::{
 pub use seismic_topology::{
     mirrors_upload_to_device, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
     Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId,
-    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, Kind, KindId,
-    KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reach,
-    Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity, StoreKind, TransferPath,
-    TransferPathId, VolumeId,
+    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, InterconnectKind,
+    Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId,
+    PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity,
+    StoreKind, TransferPath, TransferPathId, VolumeId,
 };
 mod measurer;
 pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};
@@ -743,6 +747,32 @@ impl Device {
     pub fn graph_replays(&self) -> GraphReplays {
         self.inner.graph_replays()
     }
+    /// `(replayed, direct_fallback)` counts for whole-step `DirectGraph`
+    /// submissions on this device.
+    pub fn whole_step_graph_counts(&self) -> (u64, u64) {
+        self.inner.whole_step_graph_counts()
+    }
+    /// Reserve budget in this device's graph ledger for `graphs` whole-step
+    /// graphs of `launches_per_graph` launches each (including embedded
+    /// external ops).
+    pub fn hold_whole_step_graph(
+        &self,
+        launches_per_graph: u64,
+        graphs: u64,
+    ) -> Result<WholeStepGraphHold, ExecutionError> {
+        self.inner
+            .hold_whole_step_graph(launches_per_graph, graphs)
+            .map(|h| WholeStepGraphHold(Arc::new(h)))
+    }
+    /// Reserve an exact private [`GraphCensus`] in this device's graph ledger.
+    pub fn hold_whole_step_census(
+        &self,
+        census: GraphCensus,
+    ) -> Result<WholeStepGraphHold, ExecutionError> {
+        self.inner
+            .hold_whole_step_census(census)
+            .map(|h| WholeStepGraphHold(Arc::new(h)))
+    }
     /// Cumulative host wall time (seconds) spent recording/instantiating
     /// graphs on this device.
     pub fn graph_record_seconds(&self) -> f64 {
@@ -911,6 +941,15 @@ impl Device {
     /// (CPU, Metal) rather than being held by a driver beside it.
     pub fn allocations_in_process_footprint(&self) -> bool {
         self.inner.allocations_in_process_footprint()
+    }
+    /// Raw CUDA driver `CUstream` handle for this device's compute stream, or
+    /// `None` on non-CUDA backends.
+    pub fn cuda_compute_stream_raw(&self) -> Option<*mut std::ffi::c_void> {
+        self.inner.cuda_compute_stream_raw()
+    }
+    /// CUDA device ordinal for this device, or `None` on non-CUDA backends.
+    pub fn cuda_ordinal(&self) -> Option<u32> {
+        self.inner.cuda_ordinal()
     }
     /// The store device storage is placed on first.
     pub fn device_store(&self) -> StoreId {
@@ -1288,6 +1327,12 @@ impl Element {
     /// logical extents, including per-row packets and packet alignment.
     pub fn canonical_byte_len(self, extents: &[u64]) -> Result<u64, TensorError> {
         seismic_runtime::api::tensor::TensorInner::canonical_byte_len(self.id(), extents)
+    }
+    /// Whether a canonical tensor of this element and `extents` admits
+    /// `Tensor::slice_leading(start, end)`, evaluated through the runtime's
+    /// single-owner layout rule without allocating storage.
+    pub fn can_slice_leading(self, extents: &[u64], start: u64, end: u64) -> bool {
+        seismic_runtime::api::tensor::TensorInner::can_leading_slice(self.id(), extents, start, end)
     }
     /// Whether this is a source under a companion grid of scales, which a
     /// file keeps apart from its codes (`ExternalPacketLayout::planes`).
@@ -1972,11 +2017,6 @@ impl Tensor {
         self.inner.record_placement()
     }
 
-    #[cfg(test)]
-    pub(crate) fn device_address(&self) -> u64 {
-        self.inner.device_address()
-    }
-
     /// Allocate without initializing storage. A pure-output kernel can use
     /// this to avoid a host zero-fill before writing the result.
     ///
@@ -2303,6 +2343,16 @@ impl Tensor {
             inner: Arc::new(inner),
         })
     }
+    /// A plain (non-slab) view over a contiguous range `[start, end)` within a
+    /// single backing slab, even when the range spans an entire slab (suitable
+    /// for `Device::submit_fill_copies` and direct host reads/writes).
+    pub fn physical_slab_slice(&self, start: u64, end: u64) -> Result<Tensor, TensorError> {
+        self.inner
+            .physical_slab_slice(start, end)
+            .map(|inner| Tensor {
+                inner: Arc::new(inner),
+            })
+    }
     /// A canonical-layout view with different logical extents and identical
     /// physical byte coverage.
     pub fn reshape(&self, extents: &[u64]) -> Result<Tensor, TensorError> {
@@ -2315,6 +2365,11 @@ impl Tensor {
     }
     pub fn storage_bytes(&self) -> u64 {
         self.inner.storage_bytes()
+    }
+    /// Raw device virtual address for this tensor's backing allocation (for
+    /// native cross-device collectives).
+    pub fn device_address(&self) -> u64 {
+        self.inner.device_address()
     }
     /// What this tensor's allocation is charged, the record tables its
     /// storage holds included.
@@ -5200,6 +5255,24 @@ impl ReadyNativeGraphRun<'_> {
     }
 }
 
+/// Ledger reservation for whole-step `DirectGraph`s on a [`Device`]; released
+/// automatically when this hold and all [`CompiledWholeStep`] / in-flight
+/// completions authorized by it drop.
+pub struct WholeStepGraphHold(Arc<seismic_runtime::native::GraphHold>);
+
+impl WholeStepGraphHold {
+    /// The private graph census reserved by this hold.
+    pub fn census(&self) -> GraphCensus {
+        self.0.census()
+    }
+
+    /// The portion of [`Self::census`] currently debited by live compiled
+    /// whole-step descriptors.
+    pub fn debited_census(&self) -> GraphCensus {
+        self.0.debited_census()
+    }
+}
+
 /// Graph runs queued for one submission (one Metal command buffer, one
 /// CUDA graph launch), executed in queue order as if submitted one by one.
 pub struct NativeGraphSequence {
@@ -5238,6 +5311,249 @@ impl NativeGraphSequence {
     pub fn wait_gate(&mut self, gate: &Timeline<timeline::Gate>, value: u64) -> Result<(), CallError> {
         self.inner.wait_gate(&gate.host, value)
     }
+    /// Insert an external CUDA operation (`BatchMemOp` or raw `Kernel`) at the
+    /// current point in the sequence (before run 0, between any two runs, or
+    /// after the last run).
+    ///
+    /// # Safety
+    /// Every address, kernel handle, parameter layout, and backing allocation
+    /// referenced by `op` must be valid for this sequence's CUDA device and
+    /// outlive GPU completion (including permanent quarantine on drain/fence
+    /// failure).
+    pub unsafe fn push_cuda_external_op(&mut self, op: seismic_runtime::DirectExternalOp) {
+        unsafe { self.inner.push_cuda_external_op(op) };
+    }
+    /// Inject a direct-fallback enqueue failure right after issuing `after_ops`
+    /// CUDA external ops to verify non-blocking partial-enqueue quarantine.
+    pub fn fail_direct_after_external_ops(&mut self, after_ops: usize) {
+        self.inner.fail_direct_after_external_ops(after_ops);
+    }
+    /// Compile this whole-step CUDA sequence into an immutable, zero-rebuild
+    /// [`CompiledWholeStep`] replay descriptor authorized strictly by `hold`'s
+    /// private ledger census. Returns `Ok(Err(self))` if `hold` is `None`,
+    /// not eligible, or the sequence exceeds `hold`'s private census.
+    /// Exact [`GraphCensus`] required to compile this sequence with
+    /// [`Self::compile_whole_step`], or `None` if ineligible.
+    /// Return the exact [`GraphCensus`] required by [`Self::compile_whole_step`].
+    pub fn whole_step_census(&self) -> Option<GraphCensus> {
+        self.inner.whole_step_census()
+    }
+
+    /// Return the exact [`GraphCensus`] required by [`Self::compile_whole_step_dag`].
+    pub fn whole_step_dag_census(&self) -> Option<GraphCensus> {
+        self.inner.whole_step_dag_census()
+    }
+
+    pub fn compile_whole_step(
+        self,
+        hold: Option<&WholeStepGraphHold>,
+    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
+        match self.inner.compile_whole_step(hold.map(|h| &h.0))? {
+            Ok(inner) => Ok(Ok(CompiledWholeStep { inner })),
+            Err(inner) => Ok(Err(Self { inner })),
+        }
+    }
+
+    /// Compile this multi-lane DAG sequence into one reusable [`CompiledWholeStep`].
+    pub fn compile_whole_step_dag(
+        self,
+        hold: Option<&WholeStepGraphHold>,
+    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
+        match self.inner.compile_whole_step_dag(hold.map(|h| &h.0))? {
+            Ok(inner) => Ok(Ok(CompiledWholeStep { inner })),
+            Err(inner) => Ok(Err(Self { inner })),
+        }
+    }
+
+    /// Queue one or more compute runs inside a multi-lane DAG depending on
+    /// `deps`, returning `(output, sink_node)`.
+    pub fn dag_run<T, E>(
+        &mut self,
+        deps: &[DagNode],
+        build: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(T, DagNode), E> {
+        let start_run = self.inner.begin_dag_run(deps);
+        match build(self) {
+            Ok(out) => {
+                let node = self.inner.finish_dag_run(start_run, deps);
+                Ok((out, node))
+            }
+            Err(err) => {
+                self.inner.abort_dag_run(start_run);
+                Err(err)
+            }
+        }
+    }
+
+    /// Combine multiple [`DagNode`]s into a single dependency handle with zero
+    /// extra CUDA graph nodes.
+    pub fn dag_join(&mut self, deps: &[DagNode]) -> DagNode {
+        self.inner.dag_join(deps)
+    }
+
+    /// Append an external CUDA kernel node depending on explicit `deps`.
+    ///
+    /// # Safety
+    /// Same safety contract as [`DirectExternalOp::kernel`].
+    pub unsafe fn push_dag_kernel(&mut self, op: DirectExternalOp, deps: &[DagNode]) -> DagNode {
+        unsafe { self.inner.push_dag_kernel(op, deps) }
+    }
+
+    /// Append a `cuGraphAddBatchMemOpNode` depending on explicit `deps`.
+    ///
+    /// # Safety
+    /// Same safety contract as [`DirectExternalOp::batch_mem_op`].
+    pub unsafe fn push_dag_batch_mem_op(
+        &mut self,
+        ops: Vec<(BatchOpKind, u64, u32)>,
+        deps: &[DagNode],
+    ) -> DagNode {
+        unsafe { self.inner.push_dag_batch_mem_op(ops, deps) }
+    }
+
+    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`DtoH`) depending on `deps`.
+    ///
+    /// # Safety
+    /// `dst_host` and `src_dev` must name valid live allocations of at least
+    /// `bytes` bytes (`bytes > 0`) outliving GPU completion.
+    pub unsafe fn push_dag_memcpy_dtoh(
+        &mut self,
+        dst_host: *mut u8,
+        src_dev: u64,
+        bytes: usize,
+        deps: &[DagNode],
+    ) -> DagNode {
+        unsafe { self.inner.push_dag_memcpy_dtoh(dst_host, src_dev, bytes, deps) }
+    }
+
+    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`HtoD`) depending on `deps`.
+    ///
+    /// # Safety
+    /// `dst_dev` and `src_host` must name valid live allocations of at least
+    /// `bytes` bytes (`bytes > 0`) outliving GPU completion.
+    pub unsafe fn push_dag_memcpy_htod(
+        &mut self,
+        dst_dev: u64,
+        src_host: *const u8,
+        bytes: usize,
+        deps: &[DagNode],
+    ) -> DagNode {
+        unsafe { self.inner.push_dag_memcpy_htod(dst_dev, src_host, bytes, deps) }
+    }
+
+    /// Emit all CUDA Graph DAG nodes for one Copy-Engine pipelined `AllReduce`
+    /// barrier with explicit TX/RX/reduce concurrency dependencies.
+    ///
+    /// # Safety
+    /// `ops` must have been produced by `collectives::CollectiveGroup::pipelined_all_reduce_dag_ops`
+    /// for this rank's prepared flight, with all referenced buffers outliving
+    /// GPU completion (including quarantine).
+    pub unsafe fn push_pipelined_all_reduce_dag(
+        &mut self,
+        ops: &seismic_collectives::PipelinedAllReduceDagOps,
+        graph_entry: DagNode,
+        compute_ready: DagNode,
+        prev_tx_done: Option<DagNode>,
+        prev_reduce_done: Option<DagNode>,
+    ) -> PipelinedAllReduceDagTokens {
+        let tx_src_ready = if let Some(ref pack_op) = ops.pack_op {
+            let mut pack_deps = Vec::with_capacity(2);
+            pack_deps.push(compute_ready);
+            if let Some(prev_tx) = prev_tx_done {
+                pack_deps.push(prev_tx);
+            }
+            unsafe { self.push_dag_kernel(pack_op.clone(), &pack_deps) }
+        } else {
+            compute_ready
+        };
+
+        let tx_reuse_tok = ops.tx_reuse_wait_op.as_ref().map(|wait_op| {
+            let dep = prev_tx_done.unwrap_or(graph_entry);
+            let wait_ops = wait_op
+                .as_batch_mem_ops()
+                .expect("tx_reuse_wait_op must be BatchMemOp")
+                .to_vec();
+            unsafe { self.push_dag_batch_mem_op(wait_ops, &[dep]) }
+        });
+
+        let mut prev_tx_copy: Option<DagNode> = None;
+        for (c, chunk) in ops.tx_chunks.iter().enumerate() {
+            let mut copy_deps = Vec::with_capacity(2);
+            if c == 0 {
+                copy_deps.push(tx_src_ready);
+                if let Some(reuse_tok) = tx_reuse_tok {
+                    copy_deps.push(reuse_tok);
+                } else if ops.pack_op.is_none() {
+                    if let Some(prev_tx) = prev_tx_done {
+                        copy_deps.push(prev_tx);
+                    }
+                }
+            } else {
+                copy_deps.push(prev_tx_copy.expect("TX chunk > 0 has preceding TX copy"));
+            }
+            let copy_tok = unsafe {
+                self.push_dag_memcpy_dtoh(
+                    chunk.dst_host as *mut u8,
+                    chunk.src_dev,
+                    chunk.bytes,
+                    &copy_deps,
+                )
+            };
+            let _flag_tok = unsafe {
+                self.push_dag_batch_mem_op(
+                    vec![(BatchOpKind::Write, chunk.tx_flag_dev_addr, 1)],
+                    &[copy_tok],
+                )
+            };
+            prev_tx_copy = Some(copy_tok);
+        }
+        let tx_done = prev_tx_copy.expect("PipelinedAllReduceDagOps has >= 1 TX chunk");
+
+        let mut prev_rx_wait: Option<DagNode> = None;
+        let mut prev_rx_copy: Option<DagNode> = None;
+        for (c, chunk) in ops.rx_chunks.iter().enumerate() {
+            let wait_dep = if c == 0 {
+                prev_reduce_done.unwrap_or(graph_entry)
+            } else {
+                prev_rx_wait.expect("RX chunk > 0 has preceding RX wait")
+            };
+            let wait_tok = unsafe {
+                self.push_dag_batch_mem_op(
+                    vec![(BatchOpKind::WaitEq, chunk.wait_tx_flag_dev_addr, 1)],
+                    &[wait_dep],
+                )
+            };
+            let mut copy_deps = Vec::with_capacity(2);
+            copy_deps.push(wait_tok);
+            if let Some(prev_copy) = prev_rx_copy {
+                copy_deps.push(prev_copy);
+            }
+            let copy_tok = unsafe {
+                self.push_dag_memcpy_htod(
+                    chunk.dst_dev,
+                    chunk.src_host as *const u8,
+                    chunk.bytes,
+                    &copy_deps,
+                )
+            };
+            prev_rx_wait = Some(wait_tok);
+            prev_rx_copy = Some(copy_tok);
+        }
+        let last_rx_copy = prev_rx_copy.expect("PipelinedAllReduceDagOps has >= 1 RX chunk");
+        let rx_done_ops = ops
+            .rx_done_write_op
+            .as_batch_mem_ops()
+            .expect("rx_done_write_op must be BatchMemOp")
+            .to_vec();
+        let rx_done = unsafe { self.push_dag_batch_mem_op(rx_done_ops, &[last_rx_copy]) };
+        let reduce_done =
+            unsafe { self.push_dag_kernel(ops.reduce_op.clone(), &[compute_ready, last_rx_copy]) };
+        PipelinedAllReduceDagTokens {
+            tx_done,
+            rx_done,
+            reduce_done,
+        }
+    }
     /// Submit every queued run without waiting; the completion reports all
     /// of them.
     pub fn submit(self) -> Result<NativeGraphCompletion, CallError> {
@@ -5252,6 +5568,42 @@ impl NativeGraphSequence {
         self.inner
             .submit_signaled()
             .map(|(inner, sync)| (NativeGraphCompletion { inner }, TransferSync { inner: sync }))
+    }
+}
+
+/// Node handles returned by [`NativeGraphSequence::push_pipelined_all_reduce_dag`]
+/// for wiring explicit Copy-Engine + compute reduction dependencies across
+/// layers and microbatches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelinedAllReduceDagTokens {
+    /// Final TX chunk completion token (`MemcpyDtoH`), guarding `local_bf16` and
+    /// `tx_reuse_wait` across subslot reuse.
+    pub tx_done: DagNode,
+    /// Completion token of `Write(rx_done_flag[b][rank], 1)`.
+    pub rx_done: DagNode,
+    /// Local HBM reduction completion token (`reduce2_{f32|bf16}`), guarding
+    /// subsequent compute and `peer_vram` anti-overwrite across subslot reuse.
+    pub reduce_done: DagNode,
+}
+
+/// Immutable, pre-validated whole-step CUDA `DirectGraph` replay descriptor
+/// launching in one `cuGraphLaunch` without per-step sequence reconstruction.
+pub struct CompiledWholeStep {
+    inner: seismic_runtime::native::graph::CompiledWholeStep,
+}
+
+impl CompiledWholeStep {
+    /// Inject a post-launch event-record failure on the next [`Self::launch`]
+    /// call (for testing non-blocking `Unfenced` quarantine).
+    pub fn fail_next_event_record(&self) {
+        self.inner.fail_next_event_record();
+    }
+
+    /// Launch this compiled whole-step graph on the compute stream.
+    pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
+        self.inner
+            .launch()
+            .map(|inner| NativeGraphCompletion { inner })
     }
 }
 

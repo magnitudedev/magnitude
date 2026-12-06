@@ -2892,6 +2892,7 @@ mod tests {
                         scale: None,
                         bound: 0,
                         holding: crate::Holding::Whole,
+                        slice: crate::mesh::AxisSlice::Full,
                     }
                 })
                 .collect();

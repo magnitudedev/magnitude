@@ -14,9 +14,10 @@ using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_R
 // The residual join: the residual add, or (hyper-connection streams) the
 // scatter of the projection into each stream (mixed by the comb when the
 // inject row carries one), after the weight's second-level scale where it
-// has one.
+// has one. When `unrounded != 0`, `round_A` is skipped for sharded F32 partials.
+using Round = projection::ConditionalRound<projection::Act>;
 using Output = projection::OutputOf<projection::Act, projection::AllRows, SEISMIC_DIM_SN, (SEISMIC_DIM_IN != 0),
-                                    (SEISMIC_DIM_IN > SEISMIC_DIM_SN)>;
+                                    (SEISMIC_DIM_IN > SEISMIC_DIM_SN), Round>;
 using Scaling = projection::scaling<(SEISMIC_DIM_OS != 0)>;
 
 #define PROJECTION_G 1
@@ -39,7 +40,7 @@ using Scaling = projection::scaling<(SEISMIC_DIM_OS != 0)>;
         Output::make(reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN)), SEISMIC_HIDDEN_STRIDE_0, \
                      projection::AllRows{}, SEISMIC_RESULT_0_OUT,     \
                      SEISMIC_RESULT_0_STRIDE_0, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_INJECT)), \
-                     SEISMIC_INJECT_STRIDE_0, SEISMIC_DIM_D),                                                    \
+                     SEISMIC_INJECT_STRIDE_0, SEISMIC_DIM_D, Round{SEISMIC_PARAM_UNROUNDED != 0}),               \
         projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_OUTPUT_SCALE), SEISMIC_DIM_OS, 0, 0), 1.0f)
 
 #ifdef SEISMIC_FORMING_ATTENTION_OUTPUT_STAGE

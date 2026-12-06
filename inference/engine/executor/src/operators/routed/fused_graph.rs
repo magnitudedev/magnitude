@@ -566,6 +566,60 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
     split: Option<Split<'_>>,
     operand: Option<OperandOut<'_, G::Forms>>,
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
+    routed_with_ownership(
+        graph, handle, bank, topology, shape, planned, scope, weights, constants, input, residual,
+        join, rows, epsilon, split, operand, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn routed_with_ownership<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    handle: RoutedGraphEntries<'a, G>,
+    bank: LayerBank<'_, 'a, G>,
+    topology: &RoutedTopology,
+    shape: &ExpertShape,
+    planned: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+    input: SublayerInput<'_>,
+    residual: &WorkflowTensor,
+    join: &Join,
+    rows: &Dim,
+    epsilon: Argument<f32>,
+    split: Option<Split<'_>>,
+    operand: Option<OperandOut<'_, G::Forms>>,
+    owned: Option<super::OwnedExperts<'a, G>>,
+) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
+    routed_with_probe(
+        graph, handle, bank, topology, shape, planned, scope, weights, constants, input, residual,
+        join, rows, epsilon, split, operand, owned, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    handle: RoutedGraphEntries<'a, G>,
+    bank: LayerBank<'_, 'a, G>,
+    topology: &RoutedTopology,
+    shape: &ExpertShape,
+    planned: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+    input: SublayerInput<'_>,
+    residual: &WorkflowTensor,
+    join: &Join,
+    rows: &Dim,
+    epsilon: Argument<f32>,
+    split: Option<Split<'_>>,
+    operand: Option<OperandOut<'_, G::Forms>>,
+    owned: Option<super::OwnedExperts<'a, G>>,
+    probe: Option<super::RoutedProbeHook>,
+    probe_out: Option<&mut Option<super::RoutedProbePorts>>,
+) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
     let part = bank.stacks();
     let mut streamed = StreamedLayer::of(planned, &topology.bank, shape.bank.as_ref(), scope, bank)?;
     let decode = decodes(rows);
@@ -585,12 +639,26 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
             else {
                 return Err("a fused layer's front crosses no coefficient".into());
             };
-            let (normalized, coefficient) =
-                route.route(graph, handle.route, input, routes, scores, rows, shape, epsilon)?;
+            let (masked_routes, normalized, coefficient) = if let Some(own) = owned {
+                if own.rebase {
+                    return Err("streamed routed Front requires global-ID ownership (rebase = false)".into());
+                }
+                let choices = route.choices(input, rows, shape);
+                let mut routes_local = graph.local_for(handle.route, "routes", &choices)?;
+                let (normalized, coefficient) =
+                    route.route(graph, handle.route, input, &mut routes_local, scores, rows, shape, epsilon)?;
+                let masked = own.filter_routes(graph, rows, &shape.selected, routes_local.tensor())?;
+                graph.store(&masked, routes)?;
+                (masked, normalized, coefficient)
+            } else {
+                let (normalized, coefficient) =
+                    route.route(graph, handle.route, input, routes, scores, rows, shape, epsilon)?;
+                (routes.tensor().clone(), normalized, coefficient)
+            };
             graph.store(&normalized, into)?;
             graph.store(&coefficient, into_coefficient)?;
             let sequence = match layer {
-                Some(layer) => layer.request(graph, routes.tensor(), rows, constants)?,
+                Some(layer) => layer.request(graph, &masked_routes, rows, constants)?,
                 None => None,
             };
             return Ok((residual.clone(), sequence));
@@ -649,8 +717,21 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
             ("GS", gate_scale.extent.clone()),
             ("US", up_scale.extent.clone()),
         ];
+        if streamed.is_some() && probe.is_some_and(|p| p.force_routes || p.force_scores) {
+            return Err("streamed routed decode does not support forced router probe".into());
+        }
         let mut routes = graph.local_for(handle.route, "routes", &choices)?;
         let mut scores = graph.local_for(handle.route, "scores", &choices)?;
+        let (effective_routes, effective_scores) = super::apply_routed_probe(
+            graph,
+            handle.route,
+            &choices,
+            &routes,
+            &scores,
+            "scores",
+            probe,
+            probe_out,
+        )?;
         let normalize = shape.normalize()?;
         let resident = |graph: &mut G, constants: &mut Vec<GraphConstant>| {
             let stacks = RecordTensors {
@@ -660,10 +741,13 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
             };
             DecodeReads::resident(graph, rows, &shape.selected, stacks, constants)
         };
-        let (expert_product, shared_product, coefficient, reads, experts, sequence, sited) = match handle
+        let (expert_product, shared_product, coefficient, decode_routes, reads, experts, sequence, sited) = match handle
             .decode
         {
             RoutedDecodeEntries::Expand(expand) => {
+                if owned.is_some() {
+                    return Err("ExpertOwned fused decode requires SharedRoute backend".into());
+                }
                 super::streamed::expand_form(streamed.is_some())?;
                 let (expert_gate, expert_up) =
                     (gate_records.tensor().clone(), up_records.tensor().clone());
@@ -682,7 +766,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                     &experts_dims,
                     routed_expand::WorkflowArgs {
                         normalized: (&normalized).into(),
-                        routes: routes.tensor().into(),
+                        routes: (&effective_routes).into(),
                         expert_gate: (&expert_gate).into(),
                         expert_up: (&expert_up).into(),
                         shared_gate: (&shared_gate).into(),
@@ -692,7 +776,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                     },
                 )?;
                 let reads = resident(graph, constants)?;
-                (expanded.r0, expanded.r1, coefficient, reads, shape.count.clone(), None, None)
+                (expanded.r0, expanded.r1, coefficient, effective_routes.clone(), reads, shape.count.clone(), None, None)
             }
             RoutedDecodeEntries::SharedRoute {
                 route,
@@ -725,7 +809,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                 // bank-served one's sources (`E` = `BANK`): its group's
                 // records, which its fill and promotion commit, or its
                 // tier's.
-                let (expert_product, coefficient, shared, reads, experts, sequence, sited) =
+                let (expert_product, coefficient, shared, decode_routes, reads, experts, sequence, sited) =
                     match &mut streamed {
                         None => {
                             let routed = graph.enqueue(
@@ -755,14 +839,23 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                 },
                             )?;
                             let reads = resident(graph, constants)?;
-                            let experts = shape.count.clone();
+                            let (gate_up_routes, experts) = if let Some(own) = owned {
+                                if !own.rebase {
+                                    return Err("resident ExpertOwned fused decode requires rebase = true".into());
+                                }
+                                let local_routes =
+                                    own.filter_routes(graph, rows, &shape.selected, &effective_routes)?;
+                                (local_routes, Dim::from(own.end - own.start))
+                            } else {
+                                (effective_routes.clone(), shape.count.clone())
+                            };
                             let product = graph
                                 .enqueue(
                                     G::pick(gate_up, rows),
                                     &gate_up_dimensions(&reads, &experts),
                                     choices_args(
                                         &routed.r0,
-                                        routes.tensor(),
+                                        &gate_up_routes,
                                         &reads,
                                         tier_gate(&reads)?,
                                         [gate_records.tensor(), up_records.tensor()],
@@ -771,7 +864,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                     ),
                                 )?
                                 .value;
-                            (product, routed.r1, routed.r2, reads, experts, None, None)
+                            (product, routed.r1, routed.r2, gate_up_routes, reads, experts, None, None)
                         }
                         Some(layer) => {
                             let bank = layer.numbers();
@@ -998,7 +1091,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                 )?;
                                 let sequence = ports.inputs.take();
                                 let sited = ports.site.map(|site| (site.into_combine(), Some(ports.policy), ports.step));
-                                (product, routed.r1, routed.r2, back_reads, experts, sequence, sited)
+                                (product, routed.r1, routed.r2, effective_routes.clone(), back_reads, experts, sequence, sited)
                             } else {
                             // The step's sources, which the route writes and its
                             // later entries read.
@@ -1080,15 +1173,15 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                             let mut ports = step.ports;
                             let sequence = ports.inputs.take();
                             let sited = ports.site.map(|site| (site.into_combine(), Some(ports.policy), ports.step));
-                            (product, routed.r1, routed.r2, reads, experts, sequence, sited)
+                            (product, routed.r1, routed.r2, effective_routes.clone(), reads, experts, sequence, sited)
                             }
                         }
                     };
-                (expert_product, shared, coefficient, reads, experts, sequence, sited)
+                (expert_product, shared, coefficient, decode_routes, reads, experts, sequence, sited)
             }
         };
-        let routes_tensor = routes.tensor().clone();
-        let scores_tensor = scores.tensor().clone();
+        let routes_tensor = decode_routes;
+        let scores_tensor = effective_scores;
         let inject = join.inject(graph, rows, constants)?;
         let mut dimensions = output_dims;
         dimensions[2] = ("E", experts);
@@ -1253,6 +1346,16 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
     let [shared_gate, shared_up, shared_down] = shared_weights(graph, planned, scope, weights)?;
     let mut routes = graph.local_for(handle.route, "routes", &choices)?;
     let mut scores = graph.local_for(handle.route, "scores", &choices)?;
+    let (effective_routes, effective_scores) = super::apply_routed_probe(
+        graph,
+        handle.route,
+        &choices,
+        &routes,
+        &scores,
+        "scores",
+        probe,
+        probe_out,
+    )?;
     let (normalized, coefficient) =
         route.route(graph, handle.route, input, &mut routes, &mut scores, rows, shape, epsilon)?;
     let experts = ExpertWeights {
@@ -1261,17 +1364,24 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
         up_scale,
     };
     let shared = [shared_gate, shared_up, shared_down];
+    let (group_routes, group_experts) = if let Some(own) = owned {
+        let local_routes = own.filter_routes(graph, rows, &shape.selected, &effective_routes)?;
+        let group_experts = if own.rebase { Dim::from(own.end - own.start) } else { shape.count.clone() };
+        (local_routes, group_experts)
+    } else {
+        (effective_routes, shape.count.clone())
+    };
     let pass = super::grouped::class(
         graph,
         handle.group,
-        [routes.tensor(), &normalized],
+        [&group_routes, &normalized],
         experts.stacks(),
         rows,
-        [&shape.count, &shape.selected],
+        [&group_experts, &shape.selected],
         constants,
         |graph, grouped| expand(graph, handle.experts, &experts, grouped, shape, topology.chunk_div),
     )?;
-    let combined = Combined { scores: scores.tensor(), normalized: &normalized, coefficient: &coefficient };
+    let combined = Combined { scores: &effective_scores, normalized: &normalized, coefficient: &coefficient };
     let output = combine(graph, &handle, &shared, &pass, combined, residual, join, rows, shape, constants)?;
     Ok((output, None))
 }

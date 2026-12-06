@@ -50,13 +50,15 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 // The residual join: a plain residual, or the scatter into each
 // hyper-connection stream (`scatter`, with its comb when the inject row
 // carries one), after the weight's second-level scale where it has one.
+// When `unrounded != 0`, `round_A` is skipped for sharded F32 partials.
+typedef projection::ConditionalRound<activation_element> output_round;
 typedef projection::OutputOf<activation_element, projection::AllRows, SEISMIC_DIM_SN, SEISMIC_DIM_IN != 0,
-    (SEISMIC_DIM_IN > SEISMIC_DIM_SN)> output_join;
+    (SEISMIC_DIM_IN > SEISMIC_DIM_SN), output_round> output_join;
 #define ATTENTION_OUTPUT_EPILOGUE                                                       \
     const auto out = projection::scaling<(SEISMIC_DIM_OS != 0)>::wrap(                  \
         output_join::make(element::Out<element::F32>(result_cells), SEISMIC_RESULT_0_STRIDE_0, \
             SEISMIC_RESULT_0_STRIDE_1, hidden, SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, {}, \
-            inject, SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_D)),                      \
+            inject, SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_D), output_round{SEISMIC_PARAM_UNROUNDED != 0}), \
         projection::scale_factor(output_scale, SEISMIC_DIM_OS, 0, 0), 1.0f)
 
 

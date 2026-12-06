@@ -3,8 +3,8 @@
 
 use seismic_lang::registry::BackendName;
 use seismic_topology::{
-    CudaMemory, CudaReport, Diagnostic, DiagnosticSource, HostNode, HostReads, KindMemory,
-    KindReport, PciLocation, Reach,
+    CudaMemory, CudaPeerReport, CudaReport, Diagnostic, DiagnosticSource, HostNode, HostReads,
+    KindMemory, KindReport, PciLocation, Reach,
 };
 
 /// Device memory (`cuMemAlloc`).
@@ -52,6 +52,7 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
             }
         }
     }
+    let driver = crate::driver::Driver::load().ok();
     let mut reports = Vec::new();
     for descriptor in &described {
         let (ordinal, uuid) = (descriptor.ordinal, descriptor.uuid);
@@ -67,6 +68,10 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
             },
             |message| diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {message}"))),
         );
+        let peers = driver
+            .as_deref()
+            .map(|driver| probe_peers(driver, descriptor, &described, |message| diagnostics.push(diagnostic(message))))
+            .unwrap_or_default();
         reports.push((
             CudaReport {
                 uuid,
@@ -86,11 +91,77 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
                 properties: Some(seismic_lang::device::DeviceProperties::Cuda(
                     descriptor.properties,
                 )),
+                peers,
             },
             Some(PciLocation { domain, bus, device }),
         ));
     }
     reports
+}
+
+/// Probe pairwise P2P capabilities from `source` to every other discovered
+/// CUDA device using `cuDeviceCanAccessPeer` and `cuDeviceGetP2PAttribute`.
+fn probe_peers(
+    driver: &crate::driver::Driver,
+    source: &crate::DeviceDescriptor,
+    all: &[crate::DeviceDescriptor],
+    mut on_warning: impl FnMut(String),
+) -> Vec<CudaPeerReport> {
+    // CUdevice_P2PAttribute values from cuda.h.
+    const P2P_PERFORMANCE_RANK: std::ffi::c_int = 1;
+    const P2P_NATIVE_ATOMIC_SUPPORTED: std::ffi::c_int = 3;
+    const P2P_CUDA_ARRAY_ACCESS_SUPPORTED: std::ffi::c_int = 4;
+
+    let Ok(src_ord) = std::ffi::c_int::try_from(source.ordinal) else {
+        return Vec::new();
+    };
+    let mut peers = Vec::with_capacity(all.len().saturating_sub(1));
+    for target in all {
+        if target.ordinal == source.ordinal {
+            continue;
+        }
+        let Ok(dst_ord) = std::ffi::c_int::try_from(target.ordinal) else {
+            continue;
+        };
+        let can_access_peer = match driver.can_access_peer(src_ord, dst_ord) {
+            Ok(can) => can,
+            Err(error) => {
+                on_warning(format!(
+                    "peer query {}->{}: {error}",
+                    source.ordinal, target.ordinal
+                ));
+                false
+            }
+        };
+        let (native_atomic_supported, performance_rank, cuda_array_access_supported) =
+            if can_access_peer {
+                let atomic = driver
+                    .p2p_attribute(P2P_NATIVE_ATOMIC_SUPPORTED, src_ord, dst_ord)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v != 0);
+                let rank = driver
+                    .p2p_attribute(P2P_PERFORMANCE_RANK, src_ord, dst_ord)
+                    .ok()
+                    .flatten();
+                let array = driver
+                    .p2p_attribute(P2P_CUDA_ARRAY_ACCESS_SUPPORTED, src_ord, dst_ord)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v != 0);
+                (atomic, rank, array)
+            } else {
+                (false, None, false)
+            };
+        peers.push(CudaPeerReport {
+            peer_uuid: target.uuid,
+            can_access_peer,
+            native_atomic_supported,
+            performance_rank,
+            cuda_array_access_supported,
+        });
+    }
+    peers
 }
 
 /// How a CUDA device's memory is reported: host memory directly, or its own

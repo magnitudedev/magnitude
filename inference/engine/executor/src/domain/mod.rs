@@ -26,14 +26,14 @@ use magnitude_state::{
     TentativeAdvance,
 };
 use seismic::Tensor;
-mod draft;
+pub(crate) mod draft;
 mod family;
 mod features;
-mod head;
+pub(crate) mod head;
 mod reader;
 mod serving_heap;
 pub use serving_heap::{Followed, FrontRegime, StreamedVerifyPrior, TwoRowPricing, Yielded};
-mod in_flight;
+pub(crate) mod in_flight;
 mod input;
 mod ownership;
 mod queue;

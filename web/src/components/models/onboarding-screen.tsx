@@ -7,6 +7,7 @@ import { useSession } from "../../session"
 import { useServiceObservation } from "../../service-view"
 import { discoveredModel, onThisComputer, unrunnableFile } from "./data"
 import { machineView } from "./machine"
+import { useMachineGpuPicker } from "./gpu-picker"
 import { ModelStorageInline } from "./model-storage-picker"
 import { Onboarding, preparationLabels, type PreparationStep } from "./onboarding"
 import { recordOnboardingCompleted } from "./onboarding-record"
@@ -46,8 +47,10 @@ export function OnboardingScreen() {
     : progress.map((step, index) => ({ label: step.label, subtitle: step.subtitle, detail: step.detail, fraction: step.fraction, state: step.done ? "done" : index === active ? "active" : "pending" }))
   const measuring = steps !== null
   const machine = Result.isSuccess(hardware) ? machineView(hardware.value) : null
+  const gpuPicker = useMachineGpuPicker(Result.isSuccess(hardware) ? hardware.value : null)
   return <Onboarding
     machine={machine}
+    {...(gpuPicker ? { gpuPicker } : {})}
     preparation={steps}
     discovered={found.flatMap(model => { const view = discoveredModel(model); return view ? [view] : [] })}
     unrunnable={(local?.unsupported ?? []).map(unrunnableFile)}

@@ -5943,7 +5943,7 @@ fn build_context_candidates_response(
                     fits: true,
                     shortfall_bytes: None,
                     memory_bytes,
-                    placement: Some(map_model_placement(&fit.placement)),
+                    placement: Some(map_model_placement(&fit.placement, chosen.mesh.as_ref())),
                     residency: Some(map_model_residency(
                         residency.clone(),
                         &performance_depths(fit.fit_context_tokens),
@@ -6605,6 +6605,7 @@ mod tests {
                     host_bytes: 0,
                     disk_bytes: 0,
                     lookup_disk_bytes: 0,
+                    mesh: None,
                 },
                 residency: magnitude_service_contracts::models::ModelResidency::Resident {
                     performance: magnitude_service_contracts::models::ModelPerformance::Pending,
@@ -7389,6 +7390,7 @@ mod tests {
                 host_bytes: 0,
                 disk_bytes: 0,
                 lookup_disk_bytes: 0,
+                mesh: None,
             },
             residency: ModelResidency::Resident { performance },
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,

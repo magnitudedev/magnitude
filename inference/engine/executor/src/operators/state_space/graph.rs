@@ -328,6 +328,7 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                 inject: (&inject).into(),
                 gated: (&gated).into(),
                 output_weight: (&output_weight.weight).into(),
+                unrounded: join.unrounded_arg(),
                 output_scale: (&output_weight.scale.tensor).into(),
                 output_bound: (&output_bound.tensor).into(),
             },

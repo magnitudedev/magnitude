@@ -99,12 +99,17 @@ const uniqueNames = (values: readonly string[]): string[] =>
 /** The roles of the machine and its devices; every surface reads them from here. */
 export const deriveHardwareRoles = (hardware: LocalInferenceHardware): LocalHardwareRoles => {
   const domains = new Map(hardware.memoryDomains.map((domain) => [domain.memoryDomainId, domain]))
+  const activeIds = new Set(
+    hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
+      ? hardware.activeDeviceIds
+      : [hardware.activeDeviceId],
+  )
   const devices = hardware.accelerators.map((accelerator): LocalHardwareDevice => {
     const own = [...acceleratorMemoryDomainIds(accelerator)].flatMap((id) => {
       const domain = domains.get(id)!
       return domain.kind === "PhysicalDevice" ? [domain] : []
     })
-    const active = accelerator.executors.find(({ deviceId }) => deviceId === hardware.activeDeviceId)
+    const active = accelerator.executors.find(({ deviceId }) => activeIds.has(deviceId))
     return {
       accelerator,
       role: active === undefined ? { _tag: "Available" } : { _tag: "InUse", backend: active.backend },

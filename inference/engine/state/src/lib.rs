@@ -8,6 +8,7 @@ mod bank;
 mod codec;
 mod domain;
 mod layout;
+mod mesh;
 
 pub use advance::{
     CodecConversionStep, OwnedAdvanceBindings, OwnedAdvanceResolution, OwnedChainAdvance,
@@ -18,6 +19,11 @@ pub use bank::{BankComponent, recurrent_bank_bytes};
 pub use domain::{
     HistoryDomainId, HistoryDomainKind, HistoryDomainLayout, HistoryDomainPlan, HistoryReads,
     HistorySource, chained_window_state_bytes, produced_domain, slab_regions, state_bytes,
+};
+pub use mesh::{
+    MeshAdvanceResolution, MeshCheckpoint, MeshOwnedAdvance, MeshOwnedTailRelocation,
+    MeshPlacement, MeshScratchBank, MeshSequenceState, MeshStateStore, MeshTransaction,
+    RankPlacement,
 };
 
 pub use codec::{
@@ -229,7 +235,7 @@ struct Run {
 impl Arena {
     /// An arena whose first `rows` (whole pages) are backed.
     fn new(rows: usize, slab_rows: usize, page_rows: usize) -> Self {
-        assert!(page_rows > 0 && slab_rows % page_rows == 0 && rows % page_rows == 0);
+        assert!(page_rows > 0 && slab_rows.is_multiple_of(page_rows) && rows.is_multiple_of(page_rows));
         let mut free = Vec::new();
         append_ranges(&mut free, [(0, rows)], slab_rows);
         Self {
@@ -901,6 +907,7 @@ impl Claims {
 }
 
 /// The first `keep` rows of `ranges` and the remainder.
+#[allow(clippy::type_complexity)]
 fn split_ranges(
     ranges: &[(usize, usize)],
     keep: usize,
@@ -1614,6 +1621,14 @@ pub enum GrowthChoice {
     Preferred,
 }
 
+/// Snapshot of one rank's pre-provision history slab states and recurrent
+/// bank backing, used by [`MeshStateStore::provision`] to unwind ranks `0..p`
+/// atomically if rank `p` fails.
+struct ProvisionSnapshot {
+    history_slabs: Vec<BTreeMap<usize, SlabState>>,
+    recurrent: Option<(BTreeSet<usize>, usize)>,
+}
+
 impl StateStore {
     /// A store of the given history domains and recurrent bank components.
     /// Every domain's reserved rows cover its row limit: the context for
@@ -1737,6 +1752,45 @@ impl StateStore {
     }
     pub fn has_recurrent_components(&self) -> bool {
         !self.component_specs.is_empty()
+    }
+
+    /// True iff this store holds zero live sequence/checkpoint/bank claims, zero
+    /// reserved or extra slabs, and its exact startup empty allocation.
+    pub(crate) fn is_pristine(&self) -> bool {
+        if self.banks.claimed().len() != 1 {
+            return false;
+        }
+        let history_pristine = self.domains.iter().all(|domain| {
+            let arena = domain.arena.borrow();
+            arena.referenced == 0
+                && arena.entries.is_empty()
+                && arena.next_entry == 0
+                && arena.reserved_slabs().next().is_none()
+                && arena.slabs.len() == 1
+                && arena.is_admitted(0)
+        });
+        if !history_pristine {
+            return false;
+        }
+        if let Some(recurrent) = &self.backing.borrow().recurrent {
+            let Ok(reserved) = self.bank_capacity.storage_total() else {
+                return false;
+            };
+            let Ok(startup) = self.bank_capacity.startup_banks() else {
+                return false;
+            };
+            let expected_committed = if self.bank_slab_banks == 1 {
+                let writable = startup.saturating_sub(1);
+                (1 + writable).min(reserved)
+            } else {
+                let slabs = startup.div_ceil(self.bank_slab_banks);
+                (slabs * self.bank_slab_banks).min(reserved)
+            };
+            if recurrent.banks() != expected_committed {
+                return false;
+            }
+        }
+        true
     }
     /// One arena per recurrent component, `[banks, ..component shape]`. A
     /// bank index selects the same row of every arena. Kernels read a
@@ -2150,6 +2204,113 @@ impl StateStore {
             freed += added.len() as u64;
         }
         self.pool.return_freed(freed * self.pool.granule())?;
+        Ok(())
+    }
+
+    /// Snapshot of backed/admitted slabs and recurrent bank backing taken
+    /// before a multi-rank provision so a later rank's failure can unwind
+    /// this rank to its exact pre-provision state.
+    fn provision_snapshot(&self) -> ProvisionSnapshot {
+        let history_slabs = self
+            .domains
+            .iter()
+            .map(|domain| domain.arena.borrow().slabs.clone())
+            .collect();
+        let recurrent = self.backing.borrow().recurrent.as_ref().map(|recurrent| {
+            (
+                recurrent.slabs().backed().into_iter().collect(),
+                recurrent.banks(),
+            )
+        });
+        ProvisionSnapshot {
+            history_slabs,
+            recurrent,
+        }
+    }
+
+    /// Restore this rank's history slabs, slab admissions, and recurrent bank
+    /// slabs to `snapshot` after a multi-rank provision fails on another rank.
+    /// No advance has claimed any newly added rows or banks.
+    fn rollback_provision(&self, snapshot: ProvisionSnapshot) -> Result<(), Error> {
+        let mut freed_history = 0u64;
+        for (index, (domain, before)) in self
+            .domains
+            .iter()
+            .zip(snapshot.history_slabs)
+            .enumerate()
+        {
+            // Withdraw any previously-reserved slab that was admitted during this provision.
+            {
+                let mut arena = domain.arena.borrow_mut();
+                for (&slab, &state) in &before {
+                    if state == SlabState::Reserved && arena.is_admitted(slab) {
+                        arena.withdraw_slab(slab);
+                    }
+                }
+            }
+            let added = domain
+                .arena
+                .borrow()
+                .slabs
+                .keys()
+                .copied()
+                .filter(|slab| !before.contains_key(slab))
+                .collect::<Vec<_>>();
+            if added.is_empty() {
+                continue;
+            }
+            self.backing.borrow_mut().history.mutate_domain(
+                index,
+                |history| -> Result<(), Error> {
+                    for slab in &added {
+                        history.slabs.free_slab(*slab)?;
+                        domain.arena.borrow_mut().unback_empty_slab(*slab);
+                    }
+                    history.rows = domain.backed_extent(&history.slabs);
+                    Ok(())
+                },
+            )?;
+            freed_history += added.len() as u64;
+        }
+        if freed_history > 0 {
+            self.pool
+                .return_freed(freed_history * self.pool.granule())?;
+        }
+
+        if let Some((before_bank_slabs, before_committed_banks)) = snapshot.recurrent {
+            let mut freed_banks = 0u64;
+            let mut backing = self.backing.borrow_mut();
+            if let Some(recurrent) = backing.recurrent.as_mut() {
+                let reserved = self.bank_capacity.storage_total()?;
+                let added = recurrent
+                    .slabs()
+                    .backed()
+                    .into_iter()
+                    .filter(|slab| !before_bank_slabs.contains(slab))
+                    .collect::<Vec<_>>();
+                if !added.is_empty() {
+                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
+                        for slab in &added {
+                            slabs.free_slab(*slab)?;
+                            let start = slab * self.bank_slab_banks;
+                            let end = (start + self.bank_slab_banks).min(reserved);
+                            self.banks.mark_slab_unavailable(start, end);
+                        }
+                        if before_committed_banks < *banks {
+                            self.banks.resize(*banks, before_committed_banks);
+                            *banks = before_committed_banks;
+                        }
+                        Ok(())
+                    })?;
+                    freed_banks = added.len() as u64;
+                }
+            }
+            drop(backing);
+            if freed_banks > 0 {
+                let rpool = self.recurrent_pool.as_ref().unwrap_or(&self.pool);
+                rpool.return_freed(freed_banks * rpool.granule())?;
+            }
+        }
         Ok(())
     }
 
@@ -3042,7 +3203,7 @@ impl StateCheckpoint {
                 HistoryDomainKind::Window { rows } => {
                     history.start <= position.saturating_sub(rows)
                 }
-                HistoryDomainKind::Block { rate } => history.start == 0 && position % rate == 0,
+                HistoryDomainKind::Block { rate } => history.start == 0 && position.is_multiple_of(rate),
             })
     }
 
@@ -3548,8 +3709,8 @@ mod tests {
         store.add_admitted_history_slabs(1).unwrap();
         store.add_bank_slabs(1).unwrap();
         let rows = store.history_slab_rows(TOKEN);
-        let _low = claim_rows(&store.arena(), 0, 1);
-        let high = claim_rows(&store.arena(), rows, 1);
+        let _low = claim_rows(store.arena(), 0, 1);
+        let high = claim_rows(store.arena(), rows, 1);
         let mut claims = (0..4)
             .map(|_| Some(store.banks.acquire().unwrap()))
             .collect::<Vec<_>>();
@@ -3595,7 +3756,7 @@ mod tests {
         .unwrap();
         store.add_admitted_history_slabs(2).unwrap();
         let granule = device.pool.granule();
-        let occupied = claim_rows(&store.arena(), 0, 1);
+        let occupied = claim_rows(store.arena(), 0, 1);
         let before = device.tally.held();
         assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 2 * granule);
         assert_eq!(store.history_slabs().backed(), vec![0]);
@@ -3657,8 +3818,8 @@ mod tests {
         let rows = store.history_slab_rows(TOKEN);
         assert!(2 * rows < 5000 && 3 * rows > 5000, "slab 2 is partial and final");
         assert_eq!(store.bank_slab_banks(), 4);
-        let _low = claim_rows(&store.arena(), 0, 2);
-        let high = claim_rows(&store.arena(), 2 * rows, 1);
+        let _low = claim_rows(store.arena(), 0, 2);
+        let high = claim_rows(store.arena(), 2 * rows, 1);
         let history_value = vec![29u8; 4096 * 4];
         store
             .history_slabs()
@@ -3722,8 +3883,8 @@ mod tests {
         store.add_admitted_history_slabs(3).unwrap();
         let rows = store.history_slab_rows(TOKEN);
         assert!(4 * rows <= 8192);
-        let _low = claim_rows(&store.arena(), 0, rows);
-        let sparse = claim_rows(&store.arena(), 2 * rows + 1, 1);
+        let _low = claim_rows(store.arena(), 0, rows);
+        let sparse = claim_rows(store.arena(), 2 * rows + 1, 1);
         let value = vec![43u8; 4096 * 4];
         store
             .history_slabs()
@@ -5260,7 +5421,7 @@ mod tests {
         device.tally.bound(u64::MAX);
         store.provision(&demand, 8).unwrap();
         let (rows, banks) = committed_extent(&store);
-        assert!(rows >= 11000 && rows <= 16384, "committed {rows} rows");
+        assert!((11000..=16384).contains(&rows), "committed {rows} rows");
         assert!(banks >= 9, "committed {banks} banks");
         assert!(charged() > grown);
         let plane = store.history_planes().unwrap()[0].buffer.clone();
@@ -5727,8 +5888,8 @@ mod tests {
             .unwrap();
             let slab_rows = store.history_slab_rows(TOKEN);
             store.add_admitted_history_slabs(2).unwrap();
-            let _low = claim_rows(&store.arena(), 0, 1);
-            let high = claim_rows(&store.arena(), 2 * slab_rows + 1, 1);
+            let _low = claim_rows(store.arena(), 0, 1);
+            let high = claim_rows(store.arena(), 2 * slab_rows + 1, 1);
             let value = (19f32).to_le_bytes().repeat(4096);
             store
                 .history_slabs()

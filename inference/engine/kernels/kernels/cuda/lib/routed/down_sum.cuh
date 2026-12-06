@@ -28,7 +28,8 @@
         float selected = 0.0f;                                                                             \
         for (projection::u64 k = 0; k < SEISMIC_DIM_K; ++k)                                                \
             selected = __fmaf_rn(down_weights[k * SEISMIC_WEIGHTS_STRIDE_1],                               \
-                                 activation::Act::load(down_proj[k * SEISMIC_DIM_H + down_col]), selected); \
+                                 routed::load_published<activation::Act>(down_proj + k * SEISMIC_DIM_H + down_col), \
+                                 selected);                                                                \
         ROUTED_SITE_ADD(down_m, down_col, selected)                                                        \
         down_out.put(down_col, down_base[down_col] + selected);                                            \
     } while (0)
@@ -56,12 +57,11 @@
             ((reinterpret_cast<projection::u64>(down_out.stored(down_n)) &                                 \
               (4ull * ResultElem::bytes - 1ull)) == 0ull);                                                 \
         if (down_aligned) {                                                                                \
-            const element::u8 *projected_bytes = reinterpret_cast<const element::u8 *>(down_proj);         \
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;                                              \
             for (projection::u64 k = 0; k < SEISMIC_DIM_K; ++k) {                                          \
                 const float w = down_weights[k * SEISMIC_WEIGHTS_STRIDE_1];                                \
                 float vals[4];                                                                             \
-                element::span<activation::Act, 4, true>(projected_bytes, k * SEISMIC_DIM_H + down_n, vals); \
+                routed::load_published4<activation::Act>(down_proj + k * SEISMIC_DIM_H + down_n, vals);    \
                 s0 = __fmaf_rn(w, vals[0], s0);                                                            \
                 s1 = __fmaf_rn(w, vals[1], s1);                                                            \
                 s2 = __fmaf_rn(w, vals[2], s2);                                                            \

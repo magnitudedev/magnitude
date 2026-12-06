@@ -1815,7 +1815,7 @@ mod tests {
             .collect::<Vec<_>>();
         let own = crate::OwnDevice::cpu();
         let banks = BankCapacity { active: 4, in_flight: 4, retained: 4 };
-        let build = || own.store(context, max_advance, plans.clone(), vec![], banks.clone()).unwrap().1;
+        let build = || own.store(context, max_advance, plans.clone(), vec![], banks).unwrap().1;
         let store = build();
         let (pending, units) = store.produced_domains(LayerRef::HeadIndexKeys { block: 0, part: 0 }).map(|(pending, units)| (pending.unwrap(), units)).unwrap();
         let rows = |ranges: Vec<(usize, usize)>| ranges.into_iter().flat_map(|(start, count)| start..start + count).collect::<Vec<_>>();

@@ -12,6 +12,17 @@ export const registerInferenceCommands = (program: Command): void => {
     .option("--json", JSON_HELP)
     .action((options) => loadRuntime().then(({ execute, showHardware }) => execute(showHardware(options))))
 
+  const devices = program.command("devices").description("Inspect and choose which devices local inference uses")
+  devices.command("list")
+    .description("List detected devices, their memory, and whether each is active")
+    .option("--json", JSON_HELP)
+    .action((options) => loadRuntime().then(({ execute, listDevices }) => execute(listDevices(options))))
+  devices.command("set")
+    .description("Switch between automatic multi-device pooling and specific devices")
+    .argument("<selection...>", "'auto' or one or more device numbers from `magnitude devices list` (e.g. 1 2)")
+    .option("--json", JSON_HELP)
+    .action((selection, options) => loadRuntime().then(({ execute, setDevices }) => execute(setDevices(selection, options))))
+
   const models = program.command("models").description("Find, download, and run local models on this computer")
   models.command("list")
     .description("List the models on this computer with their quant, speed, context, source, and status")

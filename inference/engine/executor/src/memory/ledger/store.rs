@@ -56,6 +56,14 @@ impl Ledgers {
         PROCESS.get_or_init(|| Ledgers::of(Changes::default(), Arc::new(SystemFootprints)))
     }
 
+    /// An isolated per-rank ledger scope for a multi-GPU mesh rank loaded in
+    /// the same process, so each rank's device-owned host-tier pool charges
+    /// cleanly against its own device without colliding on the shared `HostRam`
+    /// `Records` pool slot.
+    pub fn for_mesh_rank() -> Self {
+        Self::of(Changes::default(), Arc::new(SystemFootprints))
+    }
+
     /// The ledger in this scope of each of `stores`, as Seismic charges
     /// it: what a device opens charging, the stores it reaches
     /// ([`seismic::Devices::reached_stores`], [`seismic::Devices::open_in`]).

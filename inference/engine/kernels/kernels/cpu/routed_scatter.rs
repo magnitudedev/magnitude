@@ -14,7 +14,11 @@ fn routed_scatter<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 
     let published = seismic::cpu::tensor::floats(published, h);
     selected.fill(0.0);
     for slot in 0..k {
-        let position = usize::try_from(inverse.get([row, slot])).expect("a grouped position is non-negative");
+        let pos = inverse.get([row, slot]);
+        if pos < 0 {
+            continue;
+        }
+        let position = pos as usize;
         expert_output.decode_row(position, published);
         let weight = weights.get([row, slot]);
         for (selected, published) in selected.iter_mut().zip(published.iter()) {

@@ -11,6 +11,7 @@ seismic-native-library.workspace = true
 seismic-memory.workspace = true
 seismic-compiler.workspace = true
 seismic-runtime.workspace = true
+seismic-collectives.workspace = true
 seismic-topology.workspace = true
 seismic-discovery.workspace = true
 seismic-measure.workspace = true

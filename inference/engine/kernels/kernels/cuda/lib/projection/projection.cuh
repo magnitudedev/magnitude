@@ -1096,33 +1096,12 @@ template <bool S8, class WA, class WB> struct GemvPointReaders {
                                      Types<>, Types<WA, WB>>::type type;
 };
 
-// The K-split reduction and epilogue of a GEMV group's accumulators (the
-// MMA C-fragment places: (row g, col 2t), (row g, col 2t+1), (row g+8, col
-// 2t), (row g+8, col 2t+1) of each column block).
-template <int TPW, int KSPLIT, int NB, bool HW_FP4_MMA = false, bool PAIR = false, class Epi, class Barrier,
-          class Pro = decltype(nullptr)>
-__device__ __forceinline__ void gemv_finish(float (&acc)[2][TPW][NB][4], u32 M, u64 tile0, u64 tiles, u64 rows,
-                                            const Epi &epi, float *reduce, const Barrier &barrier, u32 part,
-                                            const Pro &pro = nullptr, u64 K = 0) {
+template <int TPW, int NB, bool HW_FP4_MMA = false, bool PAIR = false, class Epi, class Pro = decltype(nullptr)>
+__device__ __forceinline__ void gemv_finish_emit(const float (&acc)[2][TPW][NB][4], u32 M, u64 tile0, u64 tiles,
+                                                 u64 rows, const Epi &epi, const Pro &pro = nullptr, u64 K = 0) {
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4;
     const u32 t = lane % 4;
-    if constexpr (KSPLIT > 1) {
-        constexpr int VALUES = 2 * TPW * NB * 4;
-#pragma unroll
-        for (int v = 0; v < VALUES; ++v)
-            reduce[(part * VALUES + v) * 32 + lane] = acc[v / (TPW * NB * 4)][(v / (NB * 4)) % TPW][(v / 4) % NB][v % 4];
-        barrier.sync(KSPLIT * 32);
-        if (part != 0)
-            return;
-#pragma unroll
-        for (int v = 0; v < VALUES; ++v) {
-            float total = reduce[v * 32 + lane];
-            for (int other = 1; other < KSPLIT; ++other)
-                total += reduce[(other * VALUES + v) * 32 + lane];
-            acc[v / (TPW * NB * 4)][(v / (NB * 4)) % TPW][(v / 4) % NB][v % 4] = total;
-        }
-    }
     float row_scale[NB][2];
     if constexpr (HW_FP4_MMA) {
         if (tile0 < tiles) {
@@ -1163,6 +1142,43 @@ __device__ __forceinline__ void gemv_finish(float (&acc)[2][TPW][NB][4], u32 M, 
                     }
                 }
         }
+    }
+}
+
+// The K-split reduction and epilogue of a GEMV group's accumulators (the
+// MMA C-fragment places: (row g, col 2t), (row g, col 2t+1), (row g+8, col
+// 2t), (row g+8, col 2t+1) of each column block).
+template <int TPW, int KSPLIT, int NB, bool HW_FP4_MMA = false, bool PAIR = false, class Epi, class Barrier,
+          class Pro = decltype(nullptr)>
+__device__ __forceinline__ void gemv_finish(float (&acc)[2][TPW][NB][4], u32 M, u64 tile0, u64 tiles, u64 rows,
+                                            const Epi &epi, float *reduce, const Barrier &barrier, u32 part,
+                                            const Pro &pro = nullptr, u64 K = 0) {
+    const u32 lane = threadIdx.x % 32;
+    if constexpr (KSPLIT > 1) {
+        constexpr int VALUES = 2 * TPW * NB * 4;
+#pragma unroll
+        for (int v = 0; v < VALUES; ++v)
+            reduce[(part * VALUES + v) * 32 + lane] = acc[v / (TPW * NB * 4)][(v / (NB * 4)) % TPW][(v / 4) % NB][v % 4];
+        barrier.sync(KSPLIT * 32);
+        if (part != 0)
+            return;
+#pragma unroll
+        for (int v = 0; v < VALUES; ++v) {
+            float total = reduce[v * 32 + lane];
+            for (int other = 1; other < KSPLIT; ++other)
+                total += reduce[(other * VALUES + v) * 32 + lane];
+            acc[v / (TPW * NB * 4)][(v / (NB * 4)) % TPW][(v / 4) % NB][v % 4] = total;
+        }
+    }
+    if constexpr (EpilogueRound<Epi>::CONDITIONAL) {
+        if (!EpilogueRound<Epi>::is_unrounded(epi))
+            gemv_finish_emit<TPW, NB, HW_FP4_MMA, PAIR>(
+                acc, M, tile0, tiles, rows, EpilogueRound<Epi>::static_rounded(epi), pro, K);
+        else
+            gemv_finish_emit<TPW, NB, HW_FP4_MMA, PAIR>(
+                acc, M, tile0, tiles, rows, EpilogueRound<Epi>::unrounded(epi), pro, K);
+    } else {
+        gemv_finish_emit<TPW, NB, HW_FP4_MMA, PAIR>(acc, M, tile0, tiles, rows, epi, pro, K);
     }
 }
 
@@ -3193,11 +3209,69 @@ struct RowAmax {
     }
 };
 
-// The C fragment of one warp tile: acc[j][mi][h][e] is row m0 + mi * 16 + g +
-// 8 * (e / 2), column (tile0 + j) * 16 + h * 8 + 2 * t + e % 2.
+template <class Epi> struct EpilogueRound<Scaled<Epi>> {
+    static constexpr bool CONDITIONAL = EpilogueRound<Epi>::CONDITIONAL;
+    __device__ static __forceinline__ bool is_unrounded(const Scaled<Epi> &s) {
+        return EpilogueRound<Epi>::is_unrounded(s.epi);
+    }
+    __device__ static __forceinline__ auto static_rounded(const Scaled<Epi> &s) {
+        auto inner = EpilogueRound<Epi>::static_rounded(s.epi);
+        return Scaled<decltype(inner)>{inner, s.first, s.second};
+    }
+    __device__ static __forceinline__ auto unrounded(const Scaled<Epi> &s) {
+        auto inner = EpilogueRound<Epi>::unrounded(s.epi);
+        return Scaled<decltype(inner)>{inner, s.first, s.second};
+    }
+};
+
+template <class Rows, class Epi> struct EpilogueRound<RowGlobal<Rows, Epi>> {
+    static constexpr bool CONDITIONAL = EpilogueRound<Epi>::CONDITIONAL;
+    __device__ static __forceinline__ bool is_unrounded(const RowGlobal<Rows, Epi> &rg) {
+        return EpilogueRound<Epi>::is_unrounded(rg.epi);
+    }
+    __device__ static __forceinline__ auto static_rounded(const RowGlobal<Rows, Epi> &rg) {
+        auto inner = EpilogueRound<Epi>::static_rounded(rg.epi);
+        return RowGlobal<Rows, decltype(inner)>{rg.rows, rg.K, inner};
+    }
+    __device__ static __forceinline__ auto unrounded(const RowGlobal<Rows, Epi> &rg) {
+        auto inner = EpilogueRound<Epi>::unrounded(rg.epi);
+        return RowGlobal<Rows, decltype(inner)>{rg.rows, rg.K, inner};
+    }
+};
+
+template <class Epi> struct EpilogueRound<SmemRowGlobal<Epi>> {
+    static constexpr bool CONDITIONAL = EpilogueRound<Epi>::CONDITIONAL;
+    __device__ static __forceinline__ bool is_unrounded(const SmemRowGlobal<Epi> &rg) {
+        return EpilogueRound<Epi>::is_unrounded(rg.epi);
+    }
+    __device__ static __forceinline__ auto static_rounded(const SmemRowGlobal<Epi> &rg) {
+        auto inner = EpilogueRound<Epi>::static_rounded(rg.epi);
+        return SmemRowGlobal<decltype(inner)>{rg.row_scales, rg.m0, inner};
+    }
+    __device__ static __forceinline__ auto unrounded(const SmemRowGlobal<Epi> &rg) {
+        auto inner = EpilogueRound<Epi>::unrounded(rg.epi);
+        return SmemRowGlobal<decltype(inner)>{rg.row_scales, rg.m0, inner};
+    }
+};
+
+template <class Epi> struct EpilogueRound<FixedScale<Epi>> {
+    static constexpr bool CONDITIONAL = EpilogueRound<Epi>::CONDITIONAL;
+    __device__ static __forceinline__ bool is_unrounded(const FixedScale<Epi> &fs) {
+        return EpilogueRound<Epi>::is_unrounded(fs.epi);
+    }
+    __device__ static __forceinline__ auto static_rounded(const FixedScale<Epi> &fs) {
+        auto inner = EpilogueRound<Epi>::static_rounded(fs.epi);
+        return FixedScale<decltype(inner)>{inner, fs.g};
+    }
+    __device__ static __forceinline__ auto unrounded(const FixedScale<Epi> &fs) {
+        auto inner = EpilogueRound<Epi>::unrounded(fs.epi);
+        return FixedScale<decltype(inner)>{inner, fs.g};
+    }
+};
+
 template <int NJ, int MI, class Epi, class RowMaxT = NoRowAmax>
-__device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4], u64 m0, u64 tile0, u32 M, u64 rows,
-                                             const Epi &epi, const RowMaxT &row_max = RowMaxT{}) {
+__device__ __forceinline__ void gemm_publish_emit(const float (&acc)[2][NJ][MI][2][4], u64 m0, u64 tile0, u32 M,
+                                                  u64 rows, const Epi &epi, const RowMaxT &row_max) {
     const u32 lane = threadIdx.x % 32;
     const u32 g = lane / 4;
     const u32 t = lane % 4;
@@ -3233,6 +3307,21 @@ __device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4]
                     }
                 }
         }
+}
+
+// The C fragment of one warp tile: acc[j][mi][h][e] is row m0 + mi * 16 + g +
+// 8 * (e / 2), column (tile0 + j) * 16 + h * 8 + 2 * t + e % 2.
+template <int NJ, int MI, class Epi, class RowMaxT = NoRowAmax>
+__device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4], u64 m0, u64 tile0, u32 M, u64 rows,
+                                             const Epi &epi, const RowMaxT &row_max = RowMaxT{}) {
+    if constexpr (EpilogueRound<Epi>::CONDITIONAL) {
+        if (!EpilogueRound<Epi>::is_unrounded(epi))
+            gemm_publish_emit<NJ, MI>(acc, m0, tile0, M, rows, EpilogueRound<Epi>::static_rounded(epi), row_max);
+        else
+            gemm_publish_emit<NJ, MI>(acc, m0, tile0, M, rows, EpilogueRound<Epi>::unrounded(epi), row_max);
+    } else {
+        gemm_publish_emit<NJ, MI>(acc, m0, tile0, M, rows, epi, row_max);
+    }
 }
 
 // Shared SMEM tile writer for coalesced 16-bit epilogue publication: each warp

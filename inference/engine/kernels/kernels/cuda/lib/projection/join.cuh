@@ -27,16 +27,32 @@ struct SelectedRows {
 // Joins: called once per (m, n) with the F32 projection, as epilogues.
 
 
-// out[m, n] = residual[rows(m), n] + round_A(projection), A the element the
-// projection is rounded to (F32: unrounded).
-template <class A, class Rows> struct Residual {
+// Rounding policies for `Residual` and `Scatter`: `StaticRound<A>` always
+// rounds to A (zero overhead); `ConditionalRound<A>` skips `A::round` when
+// `unrounded` is true (sharded `ExactF32` partials).
+template <class A> struct StaticRound {
+    __device__ __forceinline__ float operator()(float value) const { return A::round(value); }
+};
+template <class A> struct ConditionalRound {
+    bool unrounded;
+    __device__ __forceinline__ float operator()(float value) const { return unrounded ? value : A::round(value); }
+};
+
+// out[m, n] = residual[rows(m), n] + round(projection), `Round` defaulting to
+// `StaticRound<A>` (F32: unrounded).
+template <class A, class Rows, class Round = StaticRound<A>> struct Residual {
     const float *residual;
     u64 residual_stride;
     Rows rows;
     element::Out<element::F32> out;
     u64 stride;
+    Round round{};
+    template <class OtherRound>
+    __device__ __forceinline__ Residual<A, Rows, OtherRound> with_round(OtherRound other) const {
+        return Residual<A, Rows, OtherRound>{residual, residual_stride, rows, out, stride, other};
+    }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float value, float) const {
-        out.put(m * stride + n, residual[rows(m) * residual_stride + n] + A::round(value));
+        out.put(m * stride + n, residual[rows(m) * residual_stride + n] + round(value));
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float first, float second, float, float) const {
         const u64 source = rows(m) * residual_stride + n;
@@ -47,13 +63,13 @@ template <class A, class Rows> struct Residual {
             return;
         }
         const float2 base = reinterpret_cast<const float2 *>(residual)[source / 2];
-        out.put2(target, base.x + A::round(first), base.y + A::round(second));
+        out.put2(target, base.x + round(first), base.y + round(second));
     }
     __device__ __forceinline__ void quad(u32 m, u64 n, float4 values) const {
-        const float y0 = A::round(values.x);
-        const float y1 = A::round(values.y);
-        const float y2 = A::round(values.z);
-        const float y3 = A::round(values.w);
+        const float y0 = round(values.x);
+        const float y1 = round(values.y);
+        const float y2 = round(values.z);
+        const float y3 = round(values.w);
         const u64 source = rows(m) * residual_stride + n;
         const u64 target = m * stride + n;
         if (((reinterpret_cast<u64>(residual + source) | reinterpret_cast<u64>(out.stored(target))) & 15u) == 0) {
@@ -72,10 +88,10 @@ template <class A, class Rows> struct Residual {
 
 // `scatter`: each of the STREAMS hyper-connection streams of the residual
 // plus the projection times the stream's inject value,
-//   out[m, s * width + n] = residual[rows(m), s * width + n] + round_A(projection) * inject[m, s],
+//   out[m, s * width + n] = residual[rows(m), s * width + n] + round(projection) * inject[m, s],
 // or (COMBED) the streams mixed by the comb that follows the inject values,
-//   out[m, d * width + n] = sum_s comb[m, s, d] residual[rows(m), s * width + n] + round_A(projection) * inject[m, d].
-template <class A, class Rows, u32 STREAMS, bool COMBED> struct Scatter {
+//   out[m, d * width + n] = sum_s comb[m, s, d] residual[rows(m), s * width + n] + round(projection) * inject[m, d].
+template <class A, class Rows, u32 STREAMS, bool COMBED, class Round = StaticRound<A>> struct Scatter {
     const float *residual;
     u64 residual_stride;
     Rows rows;
@@ -84,8 +100,14 @@ template <class A, class Rows, u32 STREAMS, bool COMBED> struct Scatter {
     const float *inject;
     u64 inject_stride;
     u64 width;
+    Round round{};
+    template <class OtherRound>
+    __device__ __forceinline__ Scatter<A, Rows, STREAMS, COMBED, OtherRound> with_round(OtherRound other) const {
+        return Scatter<A, Rows, STREAMS, COMBED, OtherRound>{
+            residual, residual_stride, rows, out, stride, inject, inject_stride, width, other};
+    }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float value, float) const {
-        const float y = A::round(value);
+        const float y = round(value);
         const float *from = residual + rows(m) * residual_stride + n;
         const float *own = inject + m * inject_stride;
         const element::Out<element::F32> to = out.offset(m * stride + n);
@@ -110,8 +132,8 @@ template <class A, class Rows, u32 STREAMS, bool COMBED> struct Scatter {
         }
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float first, float second, float, float) const {
-        const float y0 = A::round(first);
-        const float y1 = A::round(second);
+        const float y0 = round(first);
+        const float y1 = round(second);
         const u64 source = rows(m) * residual_stride + n;
         const u64 target = m * stride + n;
         const float *own = inject + m * inject_stride;
@@ -182,10 +204,10 @@ template <class A, class Rows, u32 STREAMS, bool COMBED> struct Scatter {
         }
     }
     __device__ __forceinline__ void quad(u32 m, u64 n, float4 values) const {
-        const float y0 = A::round(values.x);
-        const float y1 = A::round(values.y);
-        const float y2 = A::round(values.z);
-        const float y3 = A::round(values.w);
+        const float y0 = round(values.x);
+        const float y1 = round(values.y);
+        const float y2 = round(values.z);
+        const float y3 = round(values.w);
         const u64 source = rows(m) * residual_stride + n;
         const u64 target = m * stride + n;
         const float *own = inject + m * inject_stride;
@@ -374,20 +396,50 @@ __device__ __forceinline__ void routed_join_quad(element::Out<element::F32> out,
 // An output entry's epilogue: `Residual`, or `Scatter` over STREAMS streams
 // when the entry takes inject values (COMBED: and a comb after them). `make`
 // forms either from every field (`Residual` reads the leading ones).
-template <class A, class Rows, u32 STREAMS, bool INJECTED, bool COMBED> struct OutputOf {
-    using type = Scatter<A, Rows, STREAMS, COMBED>;
+template <class A, class Rows, u32 STREAMS, bool INJECTED, bool COMBED, class Round = StaticRound<A>> struct OutputOf {
+    using type = Scatter<A, Rows, STREAMS, COMBED, Round>;
     __device__ static __forceinline__ type make(const float *residual, u64 residual_stride, Rows rows, element::Out<element::F32> out,
-                                                u64 stride, const float *inject, u64 inject_stride, u64 width) {
-        return type{residual, residual_stride, rows, out, stride, inject, inject_stride, width};
+                                                u64 stride, const float *inject, u64 inject_stride, u64 width,
+                                                Round round = {}) {
+        return type{residual, residual_stride, rows, out, stride, inject, inject_stride, width, round};
     }
 };
-template <class A, class Rows> struct OutputOf<A, Rows, 1, false, false> {
-    using type = Residual<A, Rows>;
+template <class A, class Rows, class Round> struct OutputOf<A, Rows, 1, false, false, Round> {
+    using type = Residual<A, Rows, Round>;
     __device__ static __forceinline__ type make(const float *residual, u64 residual_stride, Rows rows, element::Out<element::F32> out,
-                                                u64 stride, const float *, u64, u64) {
-        return type{residual, residual_stride, rows, out, stride};
+                                                u64 stride, const float *, u64, u64, Round round = {}) {
+        return type{residual, residual_stride, rows, out, stride, round};
     }
 };
 
+
+// Epilogue rounding specialization: lets store loops branch once outside on
+// `ConditionalRound<A>` and emit through `StaticRound<A>` or unrounded `F32`.
+template <class Epi> struct EpilogueRound {
+    static constexpr bool CONDITIONAL = false;
+};
+template <class A, class Rows> struct EpilogueRound<Residual<A, Rows, ConditionalRound<A>>> {
+    using Epi = Residual<A, Rows, ConditionalRound<A>>;
+    static constexpr bool CONDITIONAL = true;
+    __device__ static __forceinline__ bool is_unrounded(const Epi &epi) { return epi.round.unrounded; }
+    __device__ static __forceinline__ auto static_rounded(const Epi &epi) {
+        return epi.with_round(StaticRound<A>{});
+    }
+    __device__ static __forceinline__ auto unrounded(const Epi &epi) {
+        return epi.with_round(StaticRound<element::F32>{});
+    }
+};
+template <class A, class Rows, u32 STREAMS, bool COMBED>
+struct EpilogueRound<Scatter<A, Rows, STREAMS, COMBED, ConditionalRound<A>>> {
+    using Epi = Scatter<A, Rows, STREAMS, COMBED, ConditionalRound<A>>;
+    static constexpr bool CONDITIONAL = true;
+    __device__ static __forceinline__ bool is_unrounded(const Epi &epi) { return epi.round.unrounded; }
+    __device__ static __forceinline__ auto static_rounded(const Epi &epi) {
+        return epi.with_round(StaticRound<A>{});
+    }
+    __device__ static __forceinline__ auto unrounded(const Epi &epi) {
+        return epi.with_round(StaticRound<element::F32>{});
+    }
+};
 
 } // namespace projection

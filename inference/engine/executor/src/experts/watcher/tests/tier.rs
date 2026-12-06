@@ -625,3 +625,136 @@ fn policy_ce_min_experts_refreshes_from_observed_counterfactual_reuse() {
         "delayed first reuse after 1024 steps must never flip asymmetric V710 from 33"
     );
 }
+
+/// Background host-tier backing (`yield_active_steps == true`) proceeds
+/// immediately before any step has ever run, debounces across the short gap
+/// between consecutive decode steps (without acquiring while a burst is
+/// active), acquires once the post-step idle window elapses, and incurs no
+/// further debounce on subsequent slabs while continuously idle.
+#[test]
+fn backing_slot_debounces_after_step_end() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let debounce = crate::experts::watcher::BACKING_IDLE_DEBOUNCE;
+    let harness = layered("backing-debounce", EXPERTS, 12, 3, 4 + 4);
+    let shared = harness.watcher.shared().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // 1. Before any step has run, backing_slot acquires immediately.
+    let t0 = Instant::now();
+    let slot = shared.backing_slot(&stop, true);
+    assert!(slot.is_some(), "expected immediate backing slot before any step");
+    assert!(
+        t0.elapsed() < debounce / 2,
+        "backing_slot must not wait for debounce before any step has run (elapsed {:?})",
+        t0.elapsed()
+    );
+    drop(slot);
+
+    // 2. Immediately after a step ends, backing_slot waits out the debounce
+    //    window; if a new step starts within the window, it stays parked until
+    //    that step ends and the full debounce window elapses continuously idle.
+    let step1 = harness.step();
+    drop(step1);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared_bg = shared.clone();
+    let stop_bg = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let slot = shared_bg.backing_slot(&stop_bg, true);
+        let acquired = slot.is_some().then(Instant::now);
+        drop(slot);
+        let _ = tx.send(acquired);
+    });
+
+    std::thread::sleep(debounce / 5);
+    assert!(
+        rx.try_recv().is_err(),
+        "backing_slot must not acquire during the post-step debounce window"
+    );
+
+    // Next decode token arrives within the debounce window.
+    let step2 = harness.step();
+    std::thread::sleep(debounce + Duration::from_millis(20));
+    assert!(
+        rx.try_recv().is_err(),
+        "backing_slot must stay parked while a new step is active"
+    );
+
+    let ended = Instant::now();
+    drop(step2);
+
+    let acquired_at = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("backing_slot must acquire after post-step idle debounce")
+        .expect("backing_slot returned None without stop");
+    handle.join().expect("backing_slot thread panicked");
+    let waited = acquired_at.saturating_duration_since(ended);
+    assert!(
+        waited + Duration::from_millis(5) >= debounce,
+        "backing_slot acquired too early after step2 ended: waited {waited:?}, debounce {debounce:?}"
+    );
+
+    // 3. Subsequent slabs while still continuously idle acquire immediately
+    //    with no per-slab debounce penalty.
+    let t1 = Instant::now();
+    let slot2 = shared.backing_slot(&stop, true);
+    assert!(slot2.is_some(), "expected immediate subsequent backing slot while idle");
+    assert!(
+        t1.elapsed() < debounce / 2,
+        "subsequent slab while idle must not re-debounce (elapsed {:?})",
+        t1.elapsed()
+    );
+    drop(slot2);
+}
+
+#[test]
+fn configure_owned_experts_marks_mirror_policy_dirty_and_syncs_policy_dev() {
+    use magnitude_kernels::constants::{POLICY_OWN_END, POLICY_OWN_MASKED, POLICY_OWN_START};
+
+    let harness = hosted_mirrored("ep-mirror-policy", 4, STAGING + 2);
+    let mirror = harness
+        .watcher
+        .shared()
+        .mirror
+        .as_ref()
+        .expect("hosted_mirrored attaches a DeviceTableMirror");
+
+    let read_policy_dev = || -> Vec<i32> {
+        mirror
+            .policy_dev(0)
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    mirror.sync_initial().unwrap();
+    assert_eq!(mirror.sync().unwrap(), 0, "steady state after sync_initial must copy 0 tables");
+
+    harness.watcher.configure_owned_experts(Some((1, 4))).unwrap();
+    assert_eq!(
+        mirror.sync().unwrap(),
+        1,
+        "configure_owned_experts must mark mirror policy dirty for discrete VRAM sync"
+    );
+    let words = read_policy_dev();
+    assert_eq!(words[POLICY_OWN_MASKED as usize], 1);
+    assert_eq!(words[POLICY_OWN_START as usize], 1);
+    assert_eq!(words[POLICY_OWN_END as usize], 4);
+    assert_eq!(mirror.sync().unwrap(), 0);
+
+    harness.watcher.configure_owned_experts(None).unwrap();
+    assert_eq!(
+        mirror.sync().unwrap(),
+        1,
+        "clearing EP ownership must mark mirror policy dirty again"
+    );
+    let words = read_policy_dev();
+    assert_eq!(words[POLICY_OWN_MASKED as usize], 0);
+    assert_eq!(words[POLICY_OWN_START as usize], 0);
+    assert_eq!(words[POLICY_OWN_END as usize], 0);
+}

@@ -98,17 +98,25 @@ fn attention_absorb[G, W](qt: &tensor[G, W] A, key: &tensor[W] f32,
         m[head] = next
 
 # The output projection of the Q = KV * G gated attention heads plus the F32
-# residual. Both backends: the K1 projection library.
+# residual. Both backends: the K1 projection library. When `unrounded != 0`,
+# the scaled projection stays in F32 (skipping `round_A`) so a sharded
+# `ExactF32` AllReduce can sum all ranks' partials in F32 and apply one
+# `round_A` before adding the residual.
 fn attention_output[M, D, SN, IN, Q, W, OS, OB](hidden: &tensor[M, SN * D] f32, inject: &tensor[M, IN] f32,
-    gated: &tensor[M, Q, W] A, output_weight: &tensor[D, Q * W] OW, output_scale: &tensor[OS] f32,
-    output_bound: &tensor[OB] f32) -> tensor[M, SN * D] f32
+    gated: &tensor[M, Q, W] A, output_weight: &tensor[D, Q * W] OW, unrounded: i32,
+    output_scale: &tensor[OS] f32, output_bound: &tensor[OB] f32) -> tensor[M, SN * D] f32
     where OS >= 0 and OS <= 1 and OB >= 0 and (OB == 0 or Q * W % OB == 0) and IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)):
     let mut summed = tensor[M, D] f32
+    let mut scaled = tensor[M, D] f32
     let mut projected = tensor[M, D] A
     let mut result = tensor[M, SN * D] f32
     linear(reshape(gated, (M, Q * W)), output_weight, summed)
-    scale_rows(summed, output_scale, projected)
-    scatter(hidden, projected, inject, result)
+    if unrounded != 0:
+        scale_rows(summed, output_scale, scaled)
+        scatter(hidden, scaled, inject, result)
+    else:
+        scale_rows(summed, output_scale, projected)
+        scatter(hidden, projected, inject, result)
     return result
 
 # Metal: the `dense` projection (`dense.seismic`), single, over the

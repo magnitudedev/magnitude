@@ -1292,6 +1292,11 @@ fn routed_group[M, E, K, B, T](first: &tensor[1] i32, rows: &tensor[1] i32, rout
     counts: &mut tensor[E] i32, order: &mut tensor[B, T] i32,
     inverse: &mut tensor[M, K] i32, blocks: &mut tensor[B] i32, used: &mut tensor[1] i32)
     where K < 65536:
+    for row in 0..M:
+        if row >= first[0] and row < first[0] + rows[0]:
+            for choice in 0..K:
+                if routes[row, choice] < 0:
+                    inverse[row, choice] = i32(-1)
     let mut block = i32(0)
     for expert in 0..E:
         let mut lane = i32(0)
@@ -1555,7 +1560,8 @@ fn routed_combine[M, H, SN, IN, K, B, T, S](residual: &tensor[M, SN * H] f32,
             let mut selected = f32(0.0)
             for choice in 0..K:
                 let position = inverse[row, choice]
-                selected = fma(scores[row, choice], f32(expert_output[position / i32(T), position % i32(T), column]), selected)
+                if position >= 0:
+                    selected = fma(scores[row, choice], f32(expert_output[position / i32(T), position % i32(T), column]), selected)
             let shared_value = f32(shared[row, column]) * coefficient[row]
             for stream in 0..SN:
                 let at = stream * H + column
@@ -1806,16 +1812,16 @@ fn gate_up_choice[M, H, E, F, GS, US, TR](gate_rows: &tensor[M, H] f32, up_rows:
     tier_up: &tensor[TR, F, H] EUW, activation: i32, gate_scale: &tensor[GS] f32, up_scale: &tensor[US] f32,
     limit: f32, row: i32, expert: i32, record: i32, gated: &mut tensor[1, F] A)
     where GS >= 0 and US >= 0 and TR >= 0:
-    let mut gate_factor = f32(1.0)
-    let mut up_factor = f32(1.0)
-    if GS > 0:
-        gate_factor = gate_scale[expert]
-    if US > 0:
-        up_factor = up_scale[expert]
     if record == -1:
         for feature in 0..F:
             gated[0, feature] = 0.0
     else:
+        let mut gate_factor = f32(1.0)
+        let mut up_factor = f32(1.0)
+        if GS > 0:
+            gate_factor = gate_scale[expert]
+        if US > 0:
+            up_factor = up_scale[expert]
         let mut gate = tensor[1, F] A
         let mut up = tensor[1, F] A
         for feature in 0..F:
@@ -1841,9 +1847,13 @@ fn gate_up_choice[M, H, E, F, GS, US, TR](gate_rows: &tensor[M, H] f32, up_rows:
 # route left absent (the routing record's source -1, `resolve`) that the wait
 # has since sourced, and leaves every other row as the early pass wrote it, so
 # each choice's product is computed once, by the same arithmetic as in one
-# pass, and the sum that follows reads the same bits. A layer whose group
-# resolves every choice at its route (`POLICY_RESOLVED`) has no late choice:
-# its graph encodes no late pass (`StreamedLayer::gate_up`).
+# pass, and the sum that follows reads the same bits. Split decode passes
+# read `front_sources` (`late` 2: VRAM hits `record >= 0`, zeroing others)
+# and `back_sources` (`late` 3: sourced choices `record != -1`; `late` 4:
+# sourced non-hits `routing_source < 0 and record != -1`), leaving other rows
+# untouched. A layer whose group resolves every choice at its route
+# (`POLICY_RESOLVED`) has no late choice: its graph encodes no late pass
+# (`StreamedLayer::gate_up`).
 fn routed_gate_up_part[M, H, E, K, F, GS, US, TR, LB, FLIGHT, P](normalized: &tensor[M, H] A,
     routes: &tensor[M, K] i32, sources: &tensor[SOURCE_ROWS, M, K] i32, expert_gate: &tensor[E, F, H] EGW,
     expert_up: &tensor[E, F, H] EUW, tier_gate: &tensor[TR, F, H] EGW, tier_up: &tensor[TR, F, H] EUW,
@@ -1863,14 +1873,16 @@ fn routed_gate_up_part[M, H, E, K, F, GS, US, TR, LB, FLIGHT, P](normalized: &te
         for choice in 0..K:
             let expert = routes[row, choice]
             let record = decode_source(sources, i32(row), i32(choice), expert)
-            let absent = routing[slot, ROUTING_SOURCE(P, row * K + choice)] == -1
-            let mut mine = true
+            let routing_source = routing[slot, ROUTING_SOURCE(P, row * K + choice)]
+            let mut mine = late == 0
             if late == 1:
-                mine = absent and record != -1
+                mine = routing_source == -1 and record != -1
             if late == 2:
                 mine = record >= 0
             if late == 3:
                 mine = record != -1
+            if late == 4:
+                mine = routing_source < 0 and record != -1
             if mine:
                 let mut gated = tensor[1, F] A
                 gate_up_choice(gate_rows, up_rows, expert_gate, expert_up, tier_gate, tier_up, activation,
@@ -1893,13 +1905,13 @@ fn routed_up[M, H, E, K, F, US, XS, TR](normalized: &tensor[M, H] A,
         for choice in 0..K:
             let expert = routes[row, choice]
             let record = decode_source(sources, i32(row), i32(choice), expert)
-            let mut up_factor = f32(1.0)
-            if US > 0:
-                up_factor = up_scale[expert]
             if record == -1:
                 for feature in 0..F:
                     product[row, choice, feature] = 0.0
             else:
+                let mut up_factor = f32(1.0)
+                if US > 0:
+                    up_factor = up_scale[expert]
                 let mut up = tensor[1, F] A
                 let mut activated = tensor[1, F] A
                 for feature in 0..F:
@@ -2050,7 +2062,8 @@ fn routed_scatter[M, H, K, B, T](base: &tensor[M, H] f32,
             let mut selected = f32(0.0)
             for choice in 0..K:
                 let position = inverse[row, choice]
-                selected = fma(weights[row, choice], f32(expert_output[position / i32(T), position % i32(T), column]), selected)
+                if position >= 0:
+                    selected = fma(weights[row, choice], f32(expert_output[position / i32(T), position % i32(T), column]), selected)
             value[row, column] = base[row, column] + selected
     return value
 
@@ -2482,6 +2495,9 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
     front: &mut tensor[RING] i32, land_grid: &mut tensor[3] i32, land_groups: i32)
     where FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K) and M <= VERIFY_ROWS:
     let home = policy[POLICY_HOME]
+    let own_masked = policy[POLICY_OWN_MASKED]
+    let own_start = policy[POLICY_OWN_START]
+    let own_end = policy[POLICY_OWN_END]
     let q = step_sequence(step)
     let record = flight_slot[FLIGHT = FLIGHT](q)
     let raw_rows = step[STEP_ROWS]
@@ -2497,10 +2513,15 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
                 sources[SOURCE_RECORD, row, choice] = -1
                 sources[SOURCE_SITE, row, choice] = -1
                 if i32(row) < active_rows:
-                    if computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), home + routes[row, choice]):
-                        sources[SOURCE_RECORD, row, choice] = home + routes[row, choice]
-                    routing[record, ROUTING_SOURCE(P, row * K + choice)] = home + routes[row, choice]
-                    routing[record, ROUTING_EXPERT(row * K + choice)] = routes[row, choice]
+                    let expert = routes[row, choice]
+                    let owned = owned_expert(expert, own_masked, own_start, own_end)
+                    if owned and computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), home + expert):
+                        sources[SOURCE_RECORD, row, choice] = home + expert
+                    let mut source = -1
+                    if owned:
+                        source = home + expert
+                    routing[record, ROUTING_SOURCE(P, row * K + choice)] = source
+                    routing[record, ROUTING_EXPERT(row * K + choice)] = expert
         routing[record, RING_COUNT] = active_rows * i32(K)
         routing[record, RING_GUESSES] = step[STEP_GUESSES]
         routing[record, RING_SEQUENCE] = step[STEP_LOW]
@@ -2516,23 +2537,25 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
                 sources[SOURCE_SITE, row, choice] = -1
                 if i32(row) < active_rows:
                     let expert = routes[row, choice]
+                    let owned = owned_expert(expert, own_masked, own_start, own_end)
                     let first = first_of(routes, active_rows, i32(row), i32(choice))
                     let mut source = -1
-                    if first == i32(row * K + choice):
-                        source = held(map, home + expert, q)
-                        if source < 0:
-                            let staged = u32(map[home + expert, MAP_STAGE])
-                            let slot = staged & u32(65535)
-                            if slot != u32(0) and (staged >> u32(16)) == u32(q & u64(65535)):
-                                source = i32(slot - u32(1))
-                        if source < 0 and TM > 0:
-                            let tiered = tier[expert]
-                            if tiered >= 0:
-                                source = -2 - tiered
-                    else:
-                        source = sources[SOURCE_RECORD, first / i32(K), first % i32(K)]
-                    if source == -1 and computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), source):
-                        absent = 1
+                    if owned:
+                        if first == i32(row * K + choice):
+                            source = held(map, home + expert, q)
+                            if source < 0:
+                                let staged = u32(map[home + expert, MAP_STAGE])
+                                let slot = staged & u32(65535)
+                                if slot != u32(0) and (staged >> u32(16)) == u32(q & u64(65535)):
+                                    source = i32(slot - u32(1))
+                            if source < 0 and TM > 0:
+                                let tiered = tier[expert]
+                                if tiered >= 0:
+                                    source = -2 - tiered
+                        else:
+                            source = sources[SOURCE_RECORD, first / i32(K), first % i32(K)]
+                        if source == -1 and computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), source):
+                            absent = 1
                     sources[SOURCE_RECORD, row, choice] = source
                     routing[record, ROUTING_SOURCE(P, row * K + choice)] = source
                     routing[record, ROUTING_EXPERT(row * K + choice)] = expert
@@ -2544,7 +2567,8 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
         for row in 0..M:
             if i32(row) < active_rows:
                 for choice in 0..K:
-                    if not computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), routing[record, ROUTING_SOURCE(P, row * K + choice)]):
+                    let expert = routes[row, choice]
+                    if not owned_expert(expert, own_masked, own_start, own_end) or not computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), routing[record, ROUTING_SOURCE(P, row * K + choice)]):
                         sources[SOURCE_RECORD, row, choice] = -1
                         sources[SOURCE_SITE, row, choice] = -1
         if absent != 0:
@@ -2552,16 +2576,22 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
                 if i32(row) < active_rows:
                     for choice in 0..K:
                         let expert = routes[row, choice]
+                        let owned = owned_expert(expert, own_masked, own_start, own_end)
                         let source = routing[record, ROUTING_SOURCE(P, row * K + choice)]
                         let entry = FILE_ENTRY(row * K + choice)
                         file[record, entry + FILE_CHOICE] = -1 - expert
-                        if source == -1 and computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), source):
+                        if owned and source == -1 and computes(routes, step[STEP_FRONT], active_rows, i32(row), i32(choice), source):
                             file[record, entry + FILE_CHOICE] = expert
             file[record, FILE_COUNT] = active_rows * i32(K)
             request_slot(file, record, 0, q)
             land_grid[0] = land_groups
         if step[STEP_FRONT] != 0:
-            publish_front(routes, weights, step, active_rows, front)
+            publish_front(routes, weights, policy, step, active_rows, front)
+
+# Whether `expert` belongs to this rank's static EP ownership interval
+# `[own_start, own_end)` (always true when `own_masked == 0`).
+fn owned_expert(expert: i32, own_masked: i32, own_start: i32, own_end: i32) -> bool:
+    return own_masked == 0 or (expert >= own_start and expert < own_end)
 
 # Whether choice (row, choice) of `routes`, its expert of source `source`
 # as resolved (-1 absent), is computed: any choice of a row that is not a
@@ -2595,15 +2625,21 @@ fn exact_chooses[M, K](routes: &tensor[M, K] i32, rows_front: i32, active_rows: 
 # publishes every one as an interest of the step its token is exact in: it
 # reads the absent ones that pay, and the bank's ranking holds the ones it
 # wants until that step has logged its own read of the layer.
-fn publish_front[M, K, RING](routes: &tensor[M, K] i32, weights: &tensor[M, K] f32, step: &tensor[STEP_WORDS] i32,
-    active_rows: i32, ring: &mut tensor[RING] i32) where RING >= HINT_ENTRY(M * K):
+fn publish_front[M, K, RING](routes: &tensor[M, K] i32, weights: &tensor[M, K] f32,
+    policy: &tensor[POLICY_WORDS] i32, step: &tensor[STEP_WORDS] i32, active_rows: i32,
+    ring: &mut tensor[RING] i32) where RING >= HINT_ENTRY(M * K):
     let rows_front = step[STEP_FRONT]
+    let own_masked = policy[POLICY_OWN_MASKED]
+    let own_start = policy[POLICY_OWN_START]
+    let own_end = policy[POLICY_OWN_END]
     let mut count = i32(0)
     for rank in 0..K:
         for row in 0..M:
             if i32(row) < active_rows and ((rows_front >> i32(row)) & 1) != 0:
-                name_entry(ring, count, routes[row, K - 1 - rank], i32(rank), i32(row), weights[row, K - 1 - rank])
-                count = count + 1
+                let expert = routes[row, K - 1 - rank]
+                if owned_expert(expert, own_masked, own_start, own_end):
+                    name_entry(ring, count, expert, i32(rank), i32(row), weights[row, K - 1 - rank])
+                    count = count + 1
     ring[RING_COUNT] = count
     ring[RING_GUESSES] = step[STEP_GUESSES]
     ring[RING_SEQUENCE] = step[STEP_LOW]
@@ -2663,6 +2699,9 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
     active_rows: i32, sources: &mut tensor[SOURCE_ROWS, M, K] i32):
     # The lines are whole nanoseconds; the queues are u64, so no sum of
     # them wraps.
+    let own_masked = policy[POLICY_OWN_MASKED]
+    let own_start = policy[POLICY_OWN_START]
+    let own_end = policy[POLICY_OWN_END]
     let link = u64(policy[POLICY_LINK_NS])
     let link_contended = max(link, u64(policy[POLICY_LINK_CONTENDED_NS]))
     let link_row = u64(policy[POLICY_LINK_ROW_NS])
@@ -2673,7 +2712,7 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
     let mut total_misses = i32(0)
     for row in 0..M:
         for choice in 0..K:
-            if stands(routes, rows_front, active_rows, i32(row), i32(choice)):
+            if owned_expert(routes[row, choice], own_masked, own_start, own_end) and stands(routes, rows_front, active_rows, i32(row), i32(choice)):
                 let rows = u64(exact_rows(routes, rows_front, active_rows, routes[row, choice]))
                 if sources[SOURCE_RECORD, row, choice] >= 0:
                     hit = hit + max(u64(policy[POLICY_HIT_NS]), rows * u64(policy[POLICY_HIT_ROW_NS]))
@@ -2694,7 +2733,7 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
                 for choice in 0..K:
                     let source = sources[SOURCE_RECORD, row, choice]
                     let expert = routes[row, choice]
-                    if source < 0 and stands(routes, rows_front, active_rows, i32(row), i32(choice)) and exact_rows(routes, rows_front, active_rows, expert) == wanted:
+                    if source < 0 and owned_expert(expert, own_masked, own_start, own_end) and stands(routes, rows_front, active_rows, i32(row), i32(choice)) and exact_rows(routes, rows_front, active_rows, expert) == wanted:
                         let rows = u64(wanted)
                         count = count + 1
                         cpu = cpu + u64(policy[POLICY_CPU_NS]) + (rows - u64(1)) * u64(policy[POLICY_CPU_ROW_NS])
@@ -2717,7 +2756,7 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
                         if assigned < best_c:
                             let source = sources[SOURCE_RECORD, row, choice]
                             let expert = routes[row, choice]
-                            if source < 0 and stands(routes, rows_front, active_rows, i32(row), i32(choice)) and exact_rows(routes, rows_front, active_rows, expert) == wanted:
+                            if source < 0 and owned_expert(expert, own_masked, own_start, own_end) and stands(routes, rows_front, active_rows, i32(row), i32(choice)) and exact_rows(routes, rows_front, active_rows, expert) == wanted:
                                 assigned = assigned + 1
                                 let mut site = -2
                                 if source <= -2:
@@ -3193,7 +3232,8 @@ fn routed_scratch_request[M, K, E, FLIGHT, LANES](routes: &tensor[M, K] i32,
             if i32(row) < active_rows:
                 for choice in 0..K:
                     let expert = routes[row, choice]
-                    flags[expert] = flags[expert] + 1
+                    if expert >= 0 and expert < i32(E):
+                        flags[expert] = flags[expert] + 1
         let q = step_sequence(step)
         request_slot(scratch, flight_slot[FLIGHT = FLIGHT](q), scratch_lane(SCRATCH_ASK), q)
 
@@ -3462,3 +3502,78 @@ fn routed_stage_host[M, K, GV, TR, GD, E, F, H](
                 file_site = site
             file_sources[SOURCE_RECORD, row, choice] = file_rec
             file_sources[SOURCE_SITE, row, choice] = file_site
+
+
+# Expert ownership (E-split) route filtering: keeps global expert indices in
+# `[e_start, e_end)` (remapping to local `[0, e_end - e_start)` when
+# `rebase != 0`, or preserving global IDs when `rebase == 0`) and maps unowned
+# experts to -1.
+fn routed_own_routes[M, K](routes: &tensor[M, K] i32, e_start: i32, e_end: i32, rebase: i32) -> tensor[M, K] i32:
+    let mut owned = tensor[M, K] i32
+    parallel for row in 0..M:
+        parallel for choice in 0..K:
+            let e = routes[row, choice]
+            if e >= e_start and e < e_end:
+                if rebase != 0:
+                    owned[row, choice] = e - e_start
+                else:
+                    owned[row, choice] = e
+            else:
+                owned[row, choice] = i32(-1)
+    return owned
+
+native routed_own_routes for metal from "metal/routed_own_routes.metal":
+    launch routed_own_routes:
+        threadgroups (ceil_div(K, 256), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_own_routes for cuda from "cuda/routed_own_routes.cu":
+    launch routed_own_routes:
+        threadgroups (ceil_div(K, 256), min(M, 65535), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_own_routes for vulkan from "vulkan/routed_own_routes.comp":
+    launch routed_own_routes:
+        threadgroups (min(ceil_div(M * K, 256), 65535), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_own_routes for cpu from "cpu/routed_own_routes.rs":
+    launch routed_own_routes:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+
+# Expert ownership (E-split) decode sources: writes local record `e - e_start`
+# for owned experts in `[e_start, e_end)`, -1 for unowned experts, and -1 for
+# `SOURCE_SITE`.
+fn routed_own_sources[M, K](routes: &tensor[M, K] i32, e_start: i32, e_end: i32) -> tensor[SOURCE_ROWS, M, K] i32:
+    let mut sources = tensor[SOURCE_ROWS, M, K] i32
+    parallel for row in 0..M:
+        parallel for choice in 0..K:
+            let e = routes[row, choice]
+            if e >= e_start and e < e_end:
+                sources[SOURCE_RECORD, row, choice] = e - e_start
+            else:
+                sources[SOURCE_RECORD, row, choice] = i32(-1)
+            sources[SOURCE_SITE, row, choice] = i32(-1)
+    return sources
+
+native routed_own_sources for metal from "metal/routed_own_sources.metal":
+    launch routed_own_sources:
+        threadgroups (ceil_div(K, 256), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_own_sources for cuda from "cuda/routed_own_sources.cu":
+    launch routed_own_sources:
+        threadgroups (ceil_div(K, 256), min(M, 65535), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_own_sources for vulkan from "vulkan/routed_own_sources.comp":
+    launch routed_own_sources:
+        threadgroups (min(ceil_div(M * K, 256), 65535), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_own_sources for cpu from "cpu/routed_own_sources.rs":
+    launch routed_own_sources:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)

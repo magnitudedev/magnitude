@@ -502,6 +502,13 @@ impl Device {
         &self.stream
     }
 
+    /// Raw CUDA driver `CUstream` handle for the compute stream, enabling
+    /// cross-device collectives to enqueue directly in stream order with zero
+    /// host synchronization.
+    pub fn compute_stream_raw(&self) -> *mut std::ffi::c_void {
+        self.stream.raw()
+    }
+
     /// Native stream `which`.
     pub(crate) fn native_stream(&self, which: NativeStream) -> &Arc<Stream> {
         match which {

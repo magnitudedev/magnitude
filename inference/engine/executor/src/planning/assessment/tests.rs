@@ -1538,6 +1538,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
                     scale: None,
                     bound: 0,
                     holding: crate::Holding::Whole,
+                    slice: crate::mesh::AxisSlice::Full,
                 }
             })
             .collect();

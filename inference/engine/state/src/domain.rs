@@ -503,6 +503,7 @@ impl HistoryReads {
 /// and reserve at least their row limit; every Shared layer is distinct and
 /// reads a stored layer. Returns the stored domains in plan order and the
 /// Shared layers with their sources.
+#[allow(clippy::type_complexity)]
 pub(crate) fn validate_domains(
     plans: Vec<HistoryDomainPlan>,
     context: usize,

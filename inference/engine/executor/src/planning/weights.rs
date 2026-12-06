@@ -156,6 +156,9 @@ pub struct WeightPlan {
     pub bound: u64,
     /// How the load holds the weight's values.
     pub holding: Holding,
+    /// Physical axis slice held on this rank (`AxisSlice::Full` for `P == 1`
+    /// and replicated weights).
+    pub slice: crate::mesh::AxisSlice,
 }
 
 /// How a load holds a planned weight's values.
@@ -593,14 +596,15 @@ pub struct ScalableWeight {
 }
 
 /// Physical resident storage identity. Multiple semantic roles may name one
-/// tensor, while distinct resident representations, and distinct import
-/// transforms of one stored tensor, require distinct storage.
+/// tensor, while distinct resident representations, distinct import transforms,
+/// and distinct axis slices of one stored tensor require distinct storage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WeightStorageIdentity {
     pub component: ArtifactComponent,
     pub tensor_name: String,
     pub transforms: Vec<ImportTransform>,
     pub resident: Element,
+    pub slice: crate::mesh::AxisSlice,
 }
 
 impl WeightPlan {
@@ -610,7 +614,66 @@ impl WeightPlan {
             tensor_name: self.descriptor.name.clone(),
             transforms: self.descriptor.transforms.clone(),
             resident: self.resident,
+            slice: self.slice.clone(),
         }
+    }
+
+    /// Derive a sliced [`WeightPlan`] for one rank, validating alignment
+    /// (`Rows`, `Cols`, `MultiRows`, forbidding K-slicing progressive output
+    /// planes), updating `shape`, recomputing `source_bytes`, `resident_bytes`,
+    /// and per-shard `bound`, and replicating any second-level `scale` (NVFP4).
+    pub fn sliced(
+        &self,
+        slice: crate::mesh::AxisSlice,
+        encoding: Encoding,
+        grid: Option<Grid>,
+    ) -> Result<Self, PlanError> {
+        if slice.is_full() {
+            return Ok(self.clone());
+        }
+        let sliced_shape = crate::mesh::validate_slice(
+            self.role.kind,
+            encoding,
+            grid,
+            &self.shape,
+            &slice,
+        )
+        .map_err(PlanError::ResourcePlanning)?;
+        let source_bytes = representation_bytes(self.upload, &sliced_shape)
+            .map_err(|e| PlanError::ResourcePlanning(e.to_string()))?;
+        let resident_bytes = representation_bytes(self.resident, &sliced_shape)
+            .map_err(|e| PlanError::ResourcePlanning(e.to_string()))?;
+        let bound = if self.bound > 0 {
+            packing_bound(self.resident, &sliced_shape)
+        } else {
+            0
+        };
+        let mut out = self.clone();
+        out.shape = sliced_shape;
+        out.source_bytes = source_bytes;
+        out.resident_bytes = resident_bytes;
+        // Per-expert second-level expansion scale (`ExpertGate` / `ExpertUp`, e.g.
+        // NVFP4) narrows along axis 0 under `AxisSlice::Leading` to match the
+        // rank's physically sliced `[local_e, F, H]` stacks. `ExpertDown`'s
+        // scale is folded at router selection before E-split route filtering,
+        // so it remains replicated across `[global_E]` on every rank.
+        if let crate::mesh::AxisSlice::Leading { len, .. } = slice {
+            if self.role.kind != magnitude_family_contracts::WeightKind::ExpertDown {
+                if let Some(ref mut scale) = out.scale {
+                    if self.shape.first().copied() == Some(scale.extent) {
+                        scale.extent = len;
+                        scale.resident_bytes = len
+                            .checked_mul(size_of::<f32>() as u64)
+                            .ok_or_else(|| {
+                                PlanError::ResourcePlanning("scale resident_bytes overflow".into())
+                            })?;
+                    }
+                }
+            }
+        }
+        out.bound = bound;
+        out.slice = slice;
+        Ok(out)
     }
 }
 
@@ -1884,6 +1947,11 @@ pub struct DenseBranchBinding {
 pub struct RoutedBinding {
     pub hidden: u64,
     pub experts: u64,
+    /// Physical local expert stack extent (`routed.expert_down.shape[0]`, equal
+    /// to `experts` on `P=1` / `FeatureSplit`, or `owned.len()` on `ExpertOwned`).
+    /// Included in `Eq`/`Hash` so preparation and kernel caches distinguish
+    /// asymmetric expert ownership ranges.
+    pub local_experts: u64,
     pub selected: u64,
     pub features: u64,
     pub shared: u64,
@@ -2137,6 +2205,69 @@ impl ModelLoadPlan {
 
     pub(crate) fn residual_conditioning(&self) -> Option<u64> {
         self.head.as_ref().and_then(|head| head.residual_conditioning)
+    }
+
+    /// Derive rank `rank`'s sharded [`ModelLoadPlan`] from `shard_plan` by
+    /// applying [`WeightPlan::sliced`] to every column-parallel, row-parallel,
+    /// and vocab-sharded weight on this rank, dropping drafter weights on
+    /// non-owning ranks, and rebuilding the role index.
+    ///
+    /// When `shard_plan.is_single()` (`P == 1`), returns `Ok(self.clone())`
+    /// untouched.
+    pub fn sliced_for_rank(
+        &self,
+        shard_plan: &crate::mesh::MeshShardPlan,
+        rank: usize,
+        resolve_encoding: &dyn Fn(&WeightPlan) -> Result<(Encoding, Option<Grid>), PlanError>,
+    ) -> Result<Self, PlanError> {
+        if shard_plan.is_single() {
+            return Ok(self.clone());
+        }
+        let emb_name = self
+            .target
+            .iter()
+            .find(|w| w.role.kind == WeightKind::Embedding)
+            .map(|w| w.descriptor.name.as_str());
+
+        let mut sliced_target = Vec::with_capacity(self.target.len());
+        for weight in &self.target {
+            let Some(mut slice) = shard_plan.weight_slice_for_shape(weight.role, rank, &weight.shape)
+            else {
+                continue;
+            };
+            // Banked (streamed EP) experts keep full intermediate width on each
+            // rank so static disjoint EP owns disjoint full-width expert records.
+            if matches!(weight.holding, Holding::Banked { .. })
+                && matches!(
+                    weight.role.kind,
+                    WeightKind::ExpertGate | WeightKind::ExpertUp | WeightKind::ExpertDown
+                )
+            {
+                slice = crate::mesh::AxisSlice::Full;
+            }
+            // Tied embedding / LM-head shares the full TokenEmbedding tensor
+            // on every rank so ResidencyStore lookup by descriptor never collides.
+            if weight.role.kind == WeightKind::Output
+                && emb_name.is_some_and(|name| name == weight.descriptor.name)
+            {
+                slice = crate::mesh::AxisSlice::Full;
+            }
+            if slice.is_full() {
+                sliced_target.push(weight.clone());
+            } else {
+                let (encoding, grid) = resolve_encoding(weight)?;
+                sliced_target.push(weight.sliced(slice, encoding, grid)?);
+            }
+        }
+        let mut plan = self.clone();
+        plan.target = sliced_target;
+        if rank > 0 {
+            plan.head = None;
+            plan.vision = None;
+        }
+        plan.rebuild_role_index();
+        plan.rebuild_bank_table_index();
+        Ok(plan)
     }
 
     pub fn host_tables(&self) -> &[HostTablePlan] {
@@ -2853,7 +2984,7 @@ impl ModelLoadPlan {
         method: super::PlannedMethod,
         limits: super::ResourceLimits,
     ) -> Result<Self, String> {
-        definition.validate().map_err(|error| error.to_string())?;
+        definition.validate().map_err(|e| e.to_string())?;
         if identity != definition.artifact_identity {
             return Err("load plan package identity mismatch".into());
         }
@@ -3561,6 +3692,7 @@ impl ModelLoadPlan {
                         scale: None,
                         bound: 0,
                         holding: Holding::Whole,
+                        slice: crate::mesh::AxisSlice::Full,
                     });
                 }
             }
@@ -4607,6 +4739,7 @@ fn push_weight(
         scale,
         bound,
         holding: Holding::Whole,
+        slice: crate::mesh::AxisSlice::Full,
     });
     Ok(())
 }
@@ -4939,6 +5072,7 @@ fn plan_target_output_shortlist(
         scale: None,
         bound,
         holding: Holding::Whole,
+        slice: crate::mesh::AxisSlice::Full,
     }))
 }
 
@@ -6874,6 +7008,7 @@ mod draft_path_floor_tests {
                 scale: None,
                 bound: packing_bound(resident, &shape),
                 holding: Holding::Whole,
+                slice: crate::mesh::AxisSlice::Full,
             };
             let bf16 = Element::bf16();
             let bf16_res =
@@ -6933,6 +7068,7 @@ mod draft_path_floor_tests {
                 scale: None,
                 bound: packing_bound(resident, &shape),
                 holding: Holding::Whole,
+                slice: crate::mesh::AxisSlice::Full,
             };
             let sub0 = WeightScope::DraftSublayer(SublayerIndex { block: 0, sublayer: 0 });
             let sub1 = WeightScope::DraftSublayer(SublayerIndex { block: 0, sublayer: 1 });
@@ -7092,6 +7228,7 @@ mod draft_path_floor_tests {
             resident_bytes: 4096 * 2048 * 2,
             scale: None,
             bound: 0,
+            slice: crate::mesh::AxisSlice::Full,
             holding: Holding::Streamed(StreamedRows {
                 table_rows: 65536,
                 staging_rows: 512,

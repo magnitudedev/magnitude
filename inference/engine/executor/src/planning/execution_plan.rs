@@ -255,6 +255,19 @@ impl ExecutionPlanDraft {
         &self.load
     }
 
+    /// Derive a rank-sharded [`ExecutionPlanDraft`] by replacing its load plan
+    /// with `sharded_load` and recomputing its [`ProgramPlan`] for
+    /// `sharded_definition`.
+    pub fn with_sharded_load(
+        mut self,
+        sharded_definition: &ModelDefinition,
+        sharded_load: ModelLoadPlan,
+    ) -> Result<Self, PlanError> {
+        *self.programs = sharded_load.program_plan(sharded_definition, self.policy.codec)?;
+        self.load = Box::new(sharded_load);
+        Ok(self)
+    }
+
     /// Store each readout scope in its prepared form (planes where its
     /// readers certify classes) before graph resources or persistent
     /// residency are admitted; a load `room` does not hold them in keeps

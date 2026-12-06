@@ -3343,6 +3343,7 @@ impl BoundRnnDraft {
                             inject: empty_inject_p.tensor().into(),
                             gated: (&attn_ctx).into(),
                             output_weight: wo_p.tensor().into(),
+                            unrounded: 0.into(),
                             output_scale: wo_s_p.tensor().into(),
                             output_bound: wo_b_p.tensor().into(),
                         },

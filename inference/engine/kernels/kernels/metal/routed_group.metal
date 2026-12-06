@@ -67,9 +67,11 @@ kernel void routed_group_count(
     for (uint expert = tid; expert < group_experts; expert += threads)
         atomic_store_explicit(&histogram[expert], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint flat = begin + tid; flat < end; flat += threads)
-        atomic_fetch_add_explicit(&histogram[group_route(routes, base + flat, seismic_words)], 1u,
-            memory_order_relaxed);
+    for (uint flat = begin + tid; flat < end; flat += threads) {
+        const int route = group_route(routes, base + flat, seismic_words);
+        if (route >= 0)
+            atomic_fetch_add_explicit(&histogram[uint(route)], 1u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint expert = tid; expert < group_experts; expert += threads)
         partials[ulong(chunk) * group_experts + expert] = atomic_load_explicit(&histogram[expert], memory_order_relaxed);
@@ -114,9 +116,22 @@ kernel void routed_group_place(
     const uint end = metal::min(begin + span, vectors);
     const ushort mine = ushort(expert);
 
-    for (uint flat = tid; flat < vectors * 8u; flat += group_threads)
-        halves[flat] =
-            flat < choices ? ushort(group_route(routes, base + first + flat, seismic_words)) : ushort(0xffff);
+    for (uint flat = tid; flat < vectors * 8u; flat += group_threads) {
+        if (flat < choices) {
+            const int route = group_route(routes, base + first + flat, seismic_words);
+            if (route < 0) {
+                halves[flat] = ushort(0xffff);
+                const uint global_flat = base + first + flat;
+                const uint row = global_flat / uint(SEISMIC_DIM_K);
+                inverse[ulong(row) * SEISMIC_INVERSE_STRIDE_0 + ulong(global_flat % SEISMIC_DIM_K) * SEISMIC_INVERSE_STRIDE_1]
+                    = -1;
+            } else {
+                halves[flat] = ushort(route);
+            }
+        } else {
+            halves[flat] = ushort(0xffff);
+        }
+    }
     // Expert e's choices in every chunk and in the chunks before this one.
     // For a single live chunk (chunks <= 1), `partials` is not needed and may
     // not be populated; `total` is summed directly from `slices` below.
