@@ -49,9 +49,11 @@ const skillContents = skillText(bundledSkill)
 export {
   ANTHROPIC_BASE_URL,
   CODEX_PROXY_BASE_URL,
+  HERMES_PROXY_BASE_URL,
   OPENAI_BASE_URL,
   anthropicLocalModelId,
   codexLocalModelId,
+  hermesLocalModelId,
   removeOwnedJsonc,
   updateJsonc,
   updateYaml,

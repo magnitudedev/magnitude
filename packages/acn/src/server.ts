@@ -112,6 +112,7 @@ import {
   type InferenceProxyTarget,
   makeAnthropicGateway,
   makeCodexGateway,
+  makeHermesGateway,
   codexWebSocketTarget,
   proxyLocalAnthropicInferenceRequest,
   proxyOpenAiInferenceRequest,
@@ -533,7 +534,7 @@ const makeCodexWebSocketProxy = (
 
 const makeInferenceProxy = (
   icn: InferenceProxyTarget,
-  protocol: "openai" | "anthropic" | "codex" | "claude-code",
+  protocol: "openai" | "anthropic" | "codex" | "hermes" | "claude-code",
   network: NetworkAccess,
   fetchTarget: InferenceFetch = fetch,
   usage?: ServingUsage,
@@ -543,6 +544,7 @@ const makeInferenceProxy = (
     ? makeAnthropicGateway(icn, fetchTarget)
     : undefined
   const codexGateway = protocol === "codex" ? makeCodexGateway(icn, fetchTarget) : undefined
+  const hermesGateway = protocol === "hermes" ? makeHermesGateway(icn, fetchTarget) : undefined
   return (request: HttpServerRequest.HttpServerRequest) => Effect.gen(function* () {
     // The wildcard proxy route is also the most specific OPTIONS route. Handle
     // browser preflight locally instead of forwarding it to an ICN operation.
@@ -574,12 +576,14 @@ const makeInferenceProxy = (
       ? anthropicGateway.route(source).pipe(Effect.either)
       : codexGateway !== undefined
         ? codexGateway.route(source).pipe(Effect.either)
-        : Effect.tryPromise({
-          try: (signal) => protocol === "openai"
-            ? proxyInferenceWebRequest(source, icn, fetchTarget, signal)
-            : proxyLocalAnthropicInferenceRequest(source, icn, fetchTarget, signal),
-          catch: (cause) => new InferenceProxyFailed({ cause }),
-        }).pipe(Effect.either)
+        : hermesGateway !== undefined
+          ? hermesGateway.route(source).pipe(Effect.either)
+          : Effect.tryPromise({
+            try: (signal) => protocol === "openai"
+              ? proxyInferenceWebRequest(source, icn, fetchTarget, signal)
+              : proxyLocalAnthropicInferenceRequest(source, icn, fetchTarget, signal),
+            catch: (cause) => new InferenceProxyFailed({ cause }),
+          }).pipe(Effect.either)
     const response = yield* route.pipe(Effect.onInterrupt(() => Effect.sync(finish)))
     if (response._tag === "Right") {
       return HttpServerResponse.fromWeb(finishWithBody(response.right, finish))
@@ -719,6 +723,9 @@ export const installAcnPublicRoutes = (
   }))
   yield* router.prefixed("/inference/v1/proxies/codex").add(
     "*", "/*", makeInferenceProxy(icn, "codex", network, fetchTarget, usage, activity),
+  )
+  yield* router.prefixed("/inference/v1/proxies/hermes").add(
+    "*", "/*", makeInferenceProxy(icn, "hermes", network, fetchTarget, undefined, activity),
   )
   yield* router.prefixed("/inference/v1").add(
     "*", "/*", makeInferenceProxy(icn, "openai", network, fetchTarget, undefined, activity),

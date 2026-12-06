@@ -5,6 +5,7 @@ import { HarnessIdSchema, ProviderModelIdSchema, type HarnessId, type ProviderMo
 import {
   MAGNITUDE_CLAUDE_CODE_PROXY_BASE_URL,
   MAGNITUDE_CODEX_PROXY_BASE_URL,
+  MAGNITUDE_HERMES_PROXY_BASE_URL,
   MAGNITUDE_INFERENCE_BASE_URL,
 } from "@magnitudedev/sdk"
 import { Effect, Option, Schema } from "effect"
@@ -18,16 +19,23 @@ import type { HarnessConnector } from "./contract"
 
 export const OPENAI_BASE_URL = new URL("v1", MAGNITUDE_INFERENCE_BASE_URL).href.replace(/\/$/, "")
 export const CODEX_PROXY_BASE_URL = MAGNITUDE_CODEX_PROXY_BASE_URL.replace(/\/$/, "")
+export const HERMES_PROXY_BASE_URL = MAGNITUDE_HERMES_PROXY_BASE_URL.replace(/\/$/, "")
 export const ANTHROPIC_BASE_URL = MAGNITUDE_CLAUDE_CODE_PROXY_BASE_URL.replace(/\/$/, "")
 export const harnessEndpoints = (origin?: string) => {
   const atOrigin = (url: string) => origin === undefined ? url : new URL(new URL(url).pathname, origin).href.replace(/\/$/, "")
-  return { openai: atOrigin(OPENAI_BASE_URL), codex: atOrigin(CODEX_PROXY_BASE_URL), anthropic: atOrigin(ANTHROPIC_BASE_URL) }
+  return {
+    openai: atOrigin(OPENAI_BASE_URL),
+    codex: atOrigin(CODEX_PROXY_BASE_URL),
+    hermes: atOrigin(HERMES_PROXY_BASE_URL),
+    anthropic: atOrigin(ANTHROPIC_BASE_URL),
+  }
 }
 export const LOCAL_TOKEN = "magnitude-local"
 export const CHAT_COMPLETIONS_API = "openai-completions" as const
 export const OPENAI_COMPATIBLE_PACKAGE = "@ai-sdk/openai-compatible" as const
 export const LOCAL_ANTHROPIC_MODEL_PREFIX = "anthropic-local/"
 export const LOCAL_CODEX_MODEL_PREFIX = "magnitude-local/"
+export const LOCAL_HERMES_MODEL_PREFIX = "magnitude-local/"
 
 export const anthropicLocalModelId = (modelId: string): string =>
   `${LOCAL_ANTHROPIC_MODEL_PREFIX}${modelId}`
@@ -40,6 +48,9 @@ export const codexLocalModelId = (modelId: string): string =>
 
 export const isCodexLocalModelId = (modelId: unknown): modelId is string =>
   typeof modelId === "string" && modelId.startsWith(LOCAL_CODEX_MODEL_PREFIX)
+
+export const hermesLocalModelId = (modelId: string): string =>
+  `${LOCAL_HERMES_MODEL_PREFIX}${modelId}`
 
 /** Normalize a harness selection whose provider and model are stored separately. */
 /** The Magnitude model a harness selection names: the selection without Magnitude's prefix, else none. */

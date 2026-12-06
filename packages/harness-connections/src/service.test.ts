@@ -22,6 +22,7 @@ import {
   CLAUDE_AUTH_TOKEN_PLACEHOLDER,
   CLAUDE_GATEWAY_DISCOVERY,
   CODEX_PROXY_BASE_URL,
+  HERMES_PROXY_BASE_URL,
   OPENAI_BASE_URL,
   PI_COMPANION_EXTENSION_PATH,
   PI_COMPANION_PACKAGE_IDENTITY,
@@ -32,6 +33,7 @@ import {
   codexLocalModelId,
   codexModelCatalog,
   harnessExecutableSearchPath,
+  hermesLocalModelId,
   hermesProviderConfig,
   hermesReasoningOverrides,
   makeHarnessConnectionService,
@@ -308,10 +310,11 @@ describe("HarnessConnector contract and registry", () => {
       [secondModel]: expect.objectContaining({ id: secondModel, name: "Second Model (Q6)", contextWindow: 32_768 }),
     })
     expect(hermesProviderConfig(models)).toMatchObject({
+      base_url: HERMES_PROXY_BASE_URL,
       transport: "chat_completions",
       models: {
-        [model]: { context_length: 50_000 },
-        [secondModel]: { context_length: 32_768 },
+        [hermesLocalModelId(model)]: { context_length: 50_000 },
+        [hermesLocalModelId(secondModel)]: { context_length: 32_768 },
       },
     })
     expect(clineProviderSettings(Option.none())).not.toHaveProperty("model")
@@ -321,6 +324,7 @@ describe("HarnessConnector contract and registry", () => {
   it("keeps protocol assignments explicit", () => {
     expect(OPENAI_BASE_URL).toBe("http://127.0.0.1:10100/inference/v1")
     expect(CODEX_PROXY_BASE_URL).toBe("http://127.0.0.1:10100/inference/v1/proxies/codex")
+    expect(HERMES_PROXY_BASE_URL).toBe("http://127.0.0.1:10100/inference/v1/proxies/hermes")
     expect(ANTHROPIC_BASE_URL).toBe(
       "http://127.0.0.1:10100/inference/anthropic/proxies/claude-code",
     )
@@ -1153,7 +1157,7 @@ describe("HarnessConnection model-set behavior", () => {
       const paths = fixturePaths(root)
       yield* writeFixtures({
         ...initialFiles(paths),
-        [paths.hermes]: `agent:\n  reasoning_effort: medium\n  reasoning_overrides:\n    "local/model": low\n`,
+        [paths.hermes]: `agent:\n  reasoning_effort: medium\n  reasoning_overrides:\n    "${hermesLocalModelId(model)}": low\n`,
       })
       const service = yield* installedService(paths)
       yield* service.connect(HarnessIdSchema.make("hermes"), { model: Option.some(model) })
@@ -1162,8 +1166,8 @@ describe("HarnessConnection model-set behavior", () => {
         agent: {
           reasoning_effort: "medium",
           reasoning_overrides: {
-            [model]: "low",
-            [secondModel]: "none",
+            [hermesLocalModelId(model)]: "low",
+            [hermesLocalModelId(secondModel)]: "none",
           },
         },
       })
@@ -1225,7 +1229,7 @@ describe("HarnessConnection model-set behavior", () => {
       })
       expect(readJson(yield* fs.readFileString(paths.opencode))).toMatchObject({ model: `magnitude/${secondModel}` })
       expect(readYaml(yield* fs.readFileString(paths.hermes))).toMatchObject({
-        model: { provider: "custom:magnitude", default: secondModel },
+        model: { provider: "custom:magnitude", default: hermesLocalModelId(secondModel) },
       })
       expect(readYaml(yield* fs.readFileString(paths.ompSettings))).toMatchObject({
         modelRoles: { default: `magnitude/${secondModel}` },
@@ -1427,7 +1431,7 @@ describe("HarnessConnection model-set behavior", () => {
       })
       expect(readJson(yield* fs.readFileString(paths.opencode))).toMatchObject({ model: `magnitude/${model}` })
       expect(readYaml(yield* fs.readFileString(paths.hermes))).toMatchObject({
-        model: { provider: "custom:magnitude", default: model },
+        model: { provider: "custom:magnitude", default: hermesLocalModelId(model) },
       })
       expect(readJson(yield* fs.readFileString(paths.openclaw))).toMatchObject({
         agents: { defaults: { model: { primary: `magnitude/${model}` } } },

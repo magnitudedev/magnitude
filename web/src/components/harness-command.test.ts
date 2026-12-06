@@ -10,7 +10,7 @@ const model = Schema.decodeUnknownSync(ProviderModelIdSchema)("Qwen3.6-35B-A3B-Q
 it.each([
   ["pi", `pi --provider magnitude --model ${model}`],
   ["opencode", `OPENCODE_CONFIG_CONTENT='{"model":"magnitude/${model}"}' opencode --standalone`],
-  ["hermes", `hermes --provider custom:magnitude --model ${model}`],
+  ["hermes", `hermes --provider custom:magnitude --model magnitude-local/${model}`],
   ["codex", `codex -c model_provider=magnitude --model magnitude-local/${model}`],
   ["claude-code", `claude --model anthropic-local/${model}`],
   ["oh-my-pi", `omp --model magnitude/${model}`],
