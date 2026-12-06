@@ -342,6 +342,9 @@ struct StepSubmitter<'p> {
     pending_reads: Vec<StoredRead>,
     queued_reads: usize,
     reads: Vec<StoredRead>,
+    /// Pre-queued stored-table steps whose gates/reads have not yet been bound
+    /// into a block run; abandoned on error so they never poison the table.
+    prequeued_reads: Vec<StoredRead>,
     /// The landed reads of the runs since the last submission, the first
     /// `queued_landed` of them the queued runs', then of the submitted
     /// runs.
@@ -410,6 +413,7 @@ impl<'p> StepSubmitter<'p> {
             pending_reads: Vec::new(),
             queued_reads: 0,
             reads: Vec::new(),
+            prequeued_reads: Vec::new(),
             pending_landed: Vec::new(),
             queued_landed: 0,
             landed: Vec::new(),
@@ -426,6 +430,26 @@ impl<'p> StepSubmitter<'p> {
 
     /// The next run queued reads a stored table at its step `value`.
     fn reads(&mut self, table: Arc<StoredTable>, value: u64) {
+        self.pending_reads.push(StoredRead { table, value });
+    }
+
+    /// Track a pre-queued stored-table step until its n-gram block binds it
+    /// into the graph (`activate_prequeued_read`), so an earlier error abandons
+    /// it instead of leaking or poisoning the table.
+    fn prequeue_read(&mut self, table: Arc<StoredTable>, value: u64) {
+        self.prequeued_reads.push(StoredRead { table, value });
+    }
+
+    /// Move a previously pre-queued stored-table step into `pending_reads` now
+    /// that its n-gram block is binding its gate and read signal into the run.
+    fn activate_prequeued_read(&mut self, table: Arc<StoredTable>, value: u64) {
+        if let Some(pos) = self
+            .prequeued_reads
+            .iter()
+            .position(|read| Arc::ptr_eq(&read.table, &table) && read.value == value)
+        {
+            self.prequeued_reads.remove(pos);
+        }
         self.pending_reads.push(StoredRead { table, value });
     }
 
@@ -457,6 +481,9 @@ impl<'p> StepSubmitter<'p> {
             } else {
                 read.table.abort(error.to_string());
             }
+        }
+        for read in self.prequeued_reads {
+            let _ = read.table.abandon(read.value);
         }
     }
 
@@ -1447,6 +1474,10 @@ struct TargetRun<'l> {
     /// runs each tapped block's untapped graphs, as a load without the
     /// drafter runs the block.
     tapped: bool,
+    /// Pre-queued stored-table steps for host-token runs, started at
+    /// `begin_run` so the filler overlaps preceding blocks before the GPU
+    /// reaches the n-gram block's gate.
+    stored_steps: BTreeMap<usize, crate::stored_table::StoredStep>,
 }
 
 impl RowState<'_> {
@@ -2408,12 +2439,16 @@ impl NativeTargetProgram {
         let mut rotation =
             OutputRotation::new(std::iter::once(first).chain(rest).collect(), spare);
         let mut place = 0;
+        let mut chain_all_host = false;
         let mut runs = launches.try_map(
             |(core, graph_workspace, readout, bank)| {
                 // A later launch's entry runs before the chain's readouts,
                 // so it cannot read a selection the chain makes.
                 if place > 0 && matches!(core.tokens(), TargetTokens::Selected { .. }) {
                     return Err(invalid("a chained launch reads selected tokens"));
+                }
+                if place == 0 {
+                    chain_all_host = matches!(core.tokens(), TargetTokens::Host(..));
                 }
                 let region = ChainRegion {
                     place,
@@ -2430,6 +2465,33 @@ impl NativeTargetProgram {
                 };
                 let mut run = self.begin_run(launch, region, bank, &mut rotation, submitter)?;
                 run.executed = executed;
+                // Pre-queue only when place == 0 is Host (so every run in the
+                // chain is Host and queued in strict chain order, never jumping
+                // ahead of a Selected run at place 0).
+                if chain_all_host
+                    && !self.graphs.stored.is_empty()
+                    && matches!(run.launch.state.tokens(), TargetTokens::Host(..))
+                {
+                    let effective_executed = if run.launch.batch.out_rows.is_empty() {
+                        run.executed.min(self.graphs.prepared.stateless_tail())
+                    } else {
+                        run.executed
+                    };
+                    for (&block_index, table) in &self.graphs.stored {
+                        if block_index >= effective_executed {
+                            break;
+                        }
+                        let rows = self.stored_step_rows(
+                            block_index,
+                            &run.launch.batch,
+                            &run.launch.state,
+                            None,
+                        )?;
+                        let step = table.queue(rows).map_err(invalid)?;
+                        submitter.prequeue_read(table.clone(), step.value);
+                        run.stored_steps.insert(block_index, step);
+                    }
+                }
                 Ok(run)
             },
         )?;
@@ -3086,6 +3148,7 @@ impl NativeTargetProgram {
                 first_commit: s.first_commit,
                 bank: s.bank_run,
                 tapped: s.raw_taps_tensor.is_some(),
+                stored_steps: BTreeMap::new(),
             };
             let mut readout = self.graph_readout(&mut run, submitter)?;
             if !self.readout_graphs.prepared.fuses {
@@ -3313,6 +3376,7 @@ impl NativeTargetProgram {
             first_commit,
             bank,
             tapped,
+            stored_steps: BTreeMap::new(),
         };
         run.per_layer_rows = self.queue_per_layer_entry(&mut run, &media_rows, submitter)?;
         Ok(run)
@@ -3895,9 +3959,18 @@ impl NativeTargetProgram {
                     .stored
                     .get(&index)
                     .ok_or_else(|| invalid("an n-gram block has no stored table"))?;
-                let rows = self.stored_step_rows(index, batch, state, run.notice.as_ref())?;
-                let step = table.queue(rows).map_err(invalid)?;
-                submitter.reads(table.clone(), step.value);
+                let step = match run.stored_steps.remove(&index) {
+                    Some(step) => {
+                        submitter.activate_prequeued_read(table.clone(), step.value);
+                        step
+                    }
+                    None => {
+                        let rows = self.stored_step_rows(index, batch, state, run.notice.as_ref())?;
+                        let step = table.queue(rows).map_err(invalid)?;
+                        submitter.reads(table.clone(), step.value);
+                        step
+                    }
+                };
                 bindings
                     .set_timeline(ports.table.gate, &step.gate, step.value)
                     .map_err(device)?;
@@ -4194,8 +4267,13 @@ impl NativeTargetProgram {
             residual,
             hidden,
             first_commit,
+            stored_steps,
             ..
         } = run;
+        debug_assert!(
+            stored_steps.is_empty(),
+            "pre-queued stored-table steps were not all consumed by run_stage"
+        );
         if let Some(boundary) = state.0.boundary() {
             let features = &result
                 .as_ref()

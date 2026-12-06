@@ -2268,6 +2268,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.stores().map(crate::memory::ledger::Ledger::holdings_generation).sum()
     }
 
+    /// The generation of what the load's ledgers physically hold (bytes and
+    /// attached child grants): moves on allocations, frees, and grants, never
+    /// on ranking-only `value()` updates.
+    pub fn byte_holdings_generation(&self) -> u64 {
+        self.stores().map(crate::memory::ledger::Ledger::byte_holdings_generation).sum()
+    }
+
     /// How urgently the domain's ledgers and bank ask for timed re-reads when idle:
     /// `Active` on an active shortage/wait/step, `Opportunity` when calm but a bank
     /// holding is short of saturation, `Settled` otherwise.

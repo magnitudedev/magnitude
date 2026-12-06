@@ -347,6 +347,14 @@ enum Background {
     },
     /// `holder` ended: its holds go.
     Release { holder: u64 },
+    /// Fill empty slots sequentially with `next..limit` while no step or
+    /// prompt prefetch waits, so tables whose slots cover them warm in the
+    /// background instead of stalling decode steps on cold disk misses.
+    Warmup {
+        next: u64,
+        limit: u64,
+        slot_cursor: usize,
+    },
 }
 
 /// The filler's next work.
@@ -757,7 +765,17 @@ impl StoredTable {
             .take(self.shared.store.held())
             .collect::<Vec<_>>();
         match self.shared.bring(state, 0, &[rows], true) {
-            Ok((_, None, _)) => Ok(()),
+            Ok((_, None, _)) => {
+                let limit = self.shared.rows.min(self.shared.store.held() as u64);
+                if limit > 0 {
+                    let _ = self.shared.submit(Background::Warmup {
+                        next: 0,
+                        limit,
+                        slot_cursor: 0,
+                    });
+                }
+                Ok(())
+            }
             Ok((_, Some(failure), _)) => Err(failure.error),
             Err(error) => Err(error),
         }
@@ -1030,6 +1048,19 @@ impl Shared {
                     }
                 }
                 Work::Background(Background::Release { holder }) => self.release(holder),
+                Work::Background(Background::Warmup { next, limit, slot_cursor }) => {
+                    const WARMUP_CHUNK: u64 = 128;
+                    if let Some((following, next_cursor)) = self.warmup(next, limit, slot_cursor, WARMUP_CHUNK) {
+                        let mut jobs = self.jobs.lock().expect("stored table jobs lock");
+                        if !jobs.closed {
+                            jobs.background.push_back(Background::Warmup {
+                                next: following,
+                                limit,
+                                slot_cursor: next_cursor,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -1193,6 +1224,58 @@ impl Shared {
             }
             kept
         });
+    }
+
+    /// Fill empty backed slots with `next..min(next + chunk, limit)` while no
+    /// step or prompt prefetch waits: never evicts an occupied slot, never
+    /// marks slots used or served, and stops as soon as all empty slots are
+    /// filled or `limit` is reached.
+    fn warmup(&self, next: u64, limit: u64, slot_cursor: usize, chunk: u64) -> Option<(u64, usize)> {
+        if self.aborted.get().is_some() || next >= limit {
+            return None;
+        }
+        let mut guard = self.state.lock().expect("stored table lock");
+        let state = &mut *guard;
+        let end = next.saturating_add(chunk).min(limit);
+        let mut absent = Vec::new();
+        for row in next..end {
+            if state.directory.slot(row).is_none() {
+                absent.push(row);
+            }
+        }
+        if absent.is_empty() {
+            return (end < limit).then_some((end, slot_cursor));
+        }
+        let total_slots = state.named.len();
+        let record_rows = self.store.record_rows();
+        let mut taken = Vec::with_capacity(absent.len());
+        let mut cursor = slot_cursor;
+        while cursor < total_slots && taken.len() < absent.len() {
+            let record = cursor / record_rows;
+            if !self.store.store.is_backed(record) {
+                cursor = (record + 1).saturating_mul(record_rows);
+                continue;
+            }
+            if state.directory.held(cursor).is_none() && state.named[cursor] == Named::FREE {
+                taken.push(cursor);
+            }
+            cursor += 1;
+        }
+        if taken.is_empty() {
+            return None;
+        }
+        let exhausted = taken.len() < absent.len();
+        absent.truncate(taken.len());
+        let errors = self.read_rows(&self.store, &absent, &taken, Want::undated(0.));
+        for ((row, slot), error) in absent.iter().zip(&taken).zip(errors) {
+            if error.is_none() {
+                state.directory.hold(*row, *slot, false);
+                state.served.clear(*slot);
+                state.named[*slot] = Named::FREE;
+            }
+        }
+        self.publish(state).expect("the stored table's directory is written in place");
+        (!exhausted && end < limit).then_some((end, cursor))
     }
 
     /// Hold every row `rows` names per batch slot for step `step` (0 before
@@ -1430,20 +1513,26 @@ impl Shared {
         // not made read none).
         let read = buffers.iter().map(|buffer| unsafe { buffer.bytes() }).collect::<Vec<_>>();
         let mut converted = vec![0u8; self.slot_bytes];
+        let single_raw = self.ranges.len() == 1 && self.descriptor.transforms.is_empty();
+        let single_bytes = if single_raw { self.ranges[0].bytes } else { 0 };
+        let mut pieces = Vec::with_capacity(self.ranges.len());
         for (index, slot) in taken.iter().enumerate() {
             if unread[index].is_some() {
                 continue;
             }
-            let pieces = self
-                .ranges
-                .iter()
-                .zip(&read)
-                .map(|(range, bytes)| &bytes[index * range.bytes..][..range.bytes])
-                .collect::<Vec<_>>();
-            // `new` assembled a row of these ranges.
-            let stored = crate::import_transforms::assemble_row(&self.descriptor, self.width, &pieces)
-                .expect("a row's ranges assemble into one row as stored");
-            self.convert(&stored, &mut converted);
+            if single_raw {
+                let stored = &read[0][index * single_bytes..][..single_bytes];
+                self.convert(stored, &mut converted);
+            } else {
+                pieces.clear();
+                for (range, bytes) in self.ranges.iter().zip(&read) {
+                    pieces.push(&bytes[index * range.bytes..][..range.bytes]);
+                }
+                // `new` assembled a row of these ranges.
+                let stored = crate::import_transforms::assemble_row(&self.descriptor, self.width, &pieces)
+                    .expect("a row's ranges assemble into one row as stored");
+                self.convert(&stored, &mut converted);
+            }
             // SAFETY: the slot's previous row has been read by every step
             // that named it, and no queued step names the slot's new row
             // before its gate opens.

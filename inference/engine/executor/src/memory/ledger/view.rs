@@ -183,6 +183,14 @@ impl Ledger {
         self.state().holdings
     }
 
+    /// Moves only when held or allocated bytes or attached process grants
+    /// change, never on ranking-only `value()` updates. Used by flight
+    /// boundaries to avoid synchronous OS/driver memory probes during
+    /// steady-state decode.
+    pub fn byte_holdings_generation(&self) -> u64 {
+        self.state().byte_holdings
+    }
+
     /// Readings folded into the store so far.
     pub fn readings(&self) -> u64 {
         self.state().readings

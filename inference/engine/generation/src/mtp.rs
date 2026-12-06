@@ -1342,19 +1342,28 @@ impl MethodState for DrafterState {
             let mut committed = verification.inputs[1..accepted].to_vec();
             committed.push(verification.next);
             control.committed(&committed);
-            if std::env::var_os("MAGNITUDE_TRACE_DRAFT_WIDTH").is_some() {
+            if let Some(mode) = std::env::var_os("MAGNITUDE_TRACE_DRAFT_WIDTH") {
+                use std::fmt::Write as _;
+                use std::io::Write as _;
                 let choice = control.choice();
                 let front = control.sealed_plan().map_or(0, |plan| plan.front);
-                eprintln!(
-                    "draft width request={request:?} generated={} verified={} front={} look={} committed={} right={:.2?} measured={:.4?}",
+                let mut line = String::with_capacity(256);
+                let _ = write!(
+                    line,
+                    "draft width request={request:?} generated={} verified={} front={} look={} committed={} right={:.2?} ",
                     choice.generated,
                     choice.verified,
                     front,
                     choice.look,
                     committed.len(),
                     control.right(),
-                    control.measured(),
                 );
+                if mode == "verbose" {
+                    let _ = writeln!(line, "measured={:.4?}", control.measured());
+                } else {
+                    let _ = writeln!(line, "measured={}", control.measured());
+                }
+                let _ = std::io::stderr().lock().write_all(line.as_bytes());
             }
         }
         let entry_bound = self.entry_bound();

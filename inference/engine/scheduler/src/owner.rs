@@ -2264,13 +2264,18 @@ impl<F: ProgramFamily> Service<F> {
         // completion event returns the worker here only after it has applied
         // the controls and events that arrived during the flight.
         let mut submitted = false;
+        let mut deferred_boundary = false;
         loop {
             pipeline = match pipeline {
                 Pipeline::InFlight(round, mut active) => {
                     if submitted || !active.flight.completion().is_complete() {
+                        // A routine flight-boundary memory probe runs here in
+                        // the shadow of the submitted GPU flight rather than
+                        // stalling the next submission on the critical path.
+                        let boundary = std::mem::take(&mut deferred_boundary);
                         // The round's members end with a fatal error, not
                         // dropped with the round.
-                        if let Err(error) = self.step(None, false) {
+                        if let Err(error) = self.step(None, boundary) {
                             return Err((Some(round.members), error));
                         }
                         unload |= std::mem::take(&mut self.unloaded);
@@ -2279,10 +2284,11 @@ impl<F: ProgramFamily> Service<F> {
                         }
                         return Ok((Pipeline::InFlight(round, active), self.ran(true, unload)));
                     }
-                    // Reconciling reads memory at the flight's boundary and
-                    // submits the round's next flight.
+                    // Reconciling runs in-memory boundary bookkeeping and
+                    // submits the round's next flight; routine OS/driver reads
+                    // run in the shadow of that flight above.
                     submitted = true;
-                    self.reconcile(round, active)?
+                    self.reconcile(round, active, &mut deferred_boundary)?
                 }
                 Pipeline::Idle(mut bindings) => {
                     let t_step = self.pre_submit.is_some().then(Instant::now);
@@ -2314,6 +2320,14 @@ impl<F: ProgramFamily> Service<F> {
                         }
                         Selected::Retry => Pipeline::Idle(bindings),
                         Selected::Empty => {
+                            if std::mem::take(&mut deferred_boundary) {
+                                self.step(Some(&mut bindings), true).map_err(|error| (None, error))?;
+                                unload |= std::mem::take(&mut self.unloaded);
+                                if unload {
+                                    self.publish_ready().map_err(|error| (None, error))?;
+                                    return Ok((Pipeline::Idle(bindings), self.ran(false, true)));
+                                }
+                            }
                             // Waiting for work is no launch's service.
                             self.domain.host_idle();
                             self.pre_submit = None;
@@ -2446,7 +2460,7 @@ trait MemoryStep: MemoryHost + Sized {
                 let reading = self.domain().read_memory(after_idle, &evictable, relief_boundary).map_err(classify_domain_error)?;
                 match reading {
                     MemoryReading::Read(read) => {
-                        let holdings = self.domain().holdings_generation();
+                        let holdings = self.domain().byte_holdings_generation();
                         self.memory().reading.on_read();
                         self.memory().last_read_holdings = Some(holdings);
                         self.memory().last_read_at = Some(Instant::now());
@@ -2866,7 +2880,7 @@ impl<H: MemoryHost> MemoryStep for H {}
 /// that drives the domain below the scheduler at each of its own, each of
 /// which is a flight's boundary.
 pub fn between_flights<H: MemoryHost>(host: &mut H, bindings: Option<&mut StateBindings>) -> Result<bool, RequestError> {
-    let holdings = host.domain().holdings_generation();
+    let holdings = host.domain().byte_holdings_generation();
     let boundary = host.memory().boundary_read_due(holdings, true);
     host.observe(bindings, boundary).map(|observed| observed.unload)
 }
@@ -3766,7 +3780,12 @@ impl<F: ProgramFamily> Service<F> {
     }
 
     /// Reconcile the completed group and take back the bindings.
-    fn reconcile(&mut self, mut round: Round, active: ActiveGroup<F>) -> Result<Pipeline<F>, Fatal> {
+    fn reconcile(
+        &mut self,
+        mut round: Round,
+        active: ActiveGroup<F>,
+        deferred_boundary: &mut bool,
+    ) -> Result<Pipeline<F>, Fatal> {
         let ActiveGroup {
             flight,
             operations,
@@ -3816,19 +3835,22 @@ impl<F: ProgramFamily> Service<F> {
             }
         };
         self.epoch.advance();
-        // The flight's boundary: memory is read once here. A pure speculative
-        // `Head` flight runs between two `Target` flights without changing our
-        // own holdings; skip its redundant synchronous OS/driver probe unless
-        // our holdings moved (pressure, completed resizes, and owed readings
-        // still trigger a read inside `observe_memory`).
-        let holdings = self.domain().holdings_generation();
+        // The flight's boundary: run cheap in-memory bookkeeping (and any
+        // urgent read from pressure, completed resizes, or owed readings)
+        // before launching the next flight, and defer routine OS/driver probes
+        // (`boundary_read_due`) until the next flight is in flight on the GPU
+        // (or the scheduler parks idle).
+        let holdings = self.domain().byte_holdings_generation();
         let boundary = self.memory().boundary_read_due(holdings, !is_head);
         let t_step = self.pre_submit.is_some().then(Instant::now);
-        if let Err(error) = self.step(Some(&mut bindings), boundary) {
+        if let Err(error) = self.step(Some(&mut bindings), false) {
             return Err((Some(round.members), error));
         }
         if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
             trace.step_boundary += t.elapsed();
+        }
+        if boundary && self.memory().boundary_read_due(holdings, !is_head) {
+            *deferred_boundary = true;
         }
         if self.unloaded {
             // The unload terminated every request outside the round; the
@@ -6338,7 +6360,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let observed = service.observe(Some(&mut bindings), true).unwrap();
         assert!(!observed.unload);
         let readings_after_target = service.domain.readings_generation();
-        assert_eq!(service.memory.last_read_holdings, Some(service.domain.holdings_generation()));
+        assert_eq!(service.memory.last_read_holdings, Some(service.domain.byte_holdings_generation()));
 
         // Pure Head boundary with unchanged holdings (`boundary = false`):
         // skips OS/driver `read_memory()` and completes in < 100 µs.

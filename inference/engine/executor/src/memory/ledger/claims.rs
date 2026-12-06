@@ -449,8 +449,11 @@ impl Cached {
     pub fn value(&self, value: Value) {
         assert!(self.kind.valued(), "invariant violated: {:?} cache is valued", self.kind);
         let mut state = self.ledger().state();
-        state.entry(self.id()).value = value;
-        state.holdings += 1;
+        let entry = state.entry(self.id());
+        if entry.value != value {
+            entry.value = value;
+            state.holdings += 1;
+        }
     }
 
     /// What it still holds: claims may have taken some in process.

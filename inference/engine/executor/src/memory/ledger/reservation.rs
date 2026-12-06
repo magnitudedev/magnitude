@@ -103,7 +103,10 @@ impl Reservation {
     /// preempts the lowest first.
     pub fn value(&self, value: Value) {
         let mut state = self.claim.ledger().state();
-        state.entry(self.claim.id()).value = value;
-        state.holdings += 1;
+        let entry = state.entry(self.claim.id());
+        if entry.value != value {
+            entry.value = value;
+            state.holdings += 1;
+        }
     }
 }

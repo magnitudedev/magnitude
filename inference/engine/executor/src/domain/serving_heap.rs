@@ -1555,6 +1555,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(None);
         };
+        if self
+            .expert_bank_plan()
+            .is_some_and(|plan| plan.whole_at(bank.slots()))
+        {
+            return Ok(None);
+        }
         let Some(pricing) = self.two_row_pricing()? else {
             return Ok(None);
         };
