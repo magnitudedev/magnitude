@@ -241,6 +241,11 @@ impl StreamedLayers {
         Self { runs, lines }
     }
 
+    /// Per-layer expert lines in decoder order.
+    pub fn lines(&self) -> &[ExpertLines] {
+        &self.lines
+    }
+
     /// Whether any streamed layer belongs to a banked drafter.
     pub fn has_draft(&self) -> bool {
         self.runs.iter().any(|run| run.draft)
@@ -443,7 +448,13 @@ impl StreamedLayers {
     /// holding `held`: each layer's cold experts staged via `Pass::Group`
     /// ([`ExpertLines::group_stage`], matching runtime `Stages`), averaged over
     /// the generic model's period; none where `held` makes the bank whole.
-    pub(crate) fn pass_reads(&self, read: ReadLine, held: &HeldSlots, rows: f64) -> f64 {
+    pub(crate) fn pass_reads(
+        &self,
+        read: ReadLine,
+        tier_dma: Option<ReadLine>,
+        held: &HeldSlots,
+        rows: f64,
+    ) -> f64 {
         if self.whole(held) {
             return 0.;
         }
@@ -456,7 +467,8 @@ impl StreamedLayers {
                 let mut step_seconds = 0.;
                 for run in runs {
                     let lines = &self.lines[layer];
-                    step_seconds += run.layers as f64 * lines.group_stage(&read, run.load.tier, run.load.file);
+                    step_seconds += run.layers as f64
+                        * lines.group_stage_with_dma(&read, tier_dma, run.load.tier, run.load.file);
                     layer += run.layers;
                 }
                 *count as f64 * step_seconds
@@ -847,8 +859,8 @@ mod tests {
         // 8 slots in VRAM, 24 disjoint in host tier: every miss is served from host tier.
         let held = HeldSlots::tiered(8, 24);
         let rows = 512.;
-        let group_reads = layers.pass_reads(READ, &held, rows);
-        let more_rows = layers.pass_reads(READ, &held, 2048.);
+        let group_reads = layers.pass_reads(READ, None, &held, rows);
+        let more_rows = layers.pass_reads(READ, None, &held, 2048.);
         // At 512 rows all 32 experts are routed, 24 miss VRAM and are staged over the link.
         let expected = 2. * lines.group_stage(&READ, 24, 0);
         assert!((group_reads - expected).abs() < 1e-12, "group_reads={group_reads}, expected={expected}");
@@ -856,7 +868,7 @@ mod tests {
         // rows once all experts are routed), without charging per-row compute.
         assert!((group_reads - more_rows).abs() < 1e-12, "group_reads ({group_reads}) must stay independent of row count ({more_rows})");
         // Whole bank has zero prompt miss reads.
-        assert_eq!(layers.pass_reads(READ, &HeldSlots::bank(32), rows), 0.);
+        assert_eq!(layers.pass_reads(READ, None, &HeldSlots::bank(32), rows), 0.);
     }
 
     /// A `LiveDecode` with zero counted steps or non-positive/non-finite rows

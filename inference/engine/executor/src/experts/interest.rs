@@ -1381,14 +1381,21 @@ impl Coactivation {
         }
     }
 
+    #[cfg(test)]
     fn observe_prompt(&mut self, layer_routes: &[Vec<u16>], selected: usize) {
-        if selected == 0 || layer_routes.len() < 2 {
+        let rows = layer_routes.first().map_or(0, |r| r.len().checked_div(selected).unwrap_or(0));
+        self.observe_prompt_range(layer_routes, selected, 0..rows);
+    }
+
+    fn observe_prompt_range(&mut self, layer_routes: &[Vec<u16>], selected: usize, range: std::ops::Range<usize>) {
+        if selected == 0 || layer_routes.len() < 2 || range.is_empty() {
             return;
         }
         let pairs = (layer_routes.len() - 1).min(self.transitions.len());
         for l in 0..pairs {
             let rows = (layer_routes[l].len() / selected).min(layer_routes[l + 1].len() / selected);
-            for r in 0..rows {
+            let end = range.end.min(rows);
+            for r in range.start..end {
                 let start = r * selected;
                 let end = start + selected;
                 self.observe_pair(l, &layer_routes[l][start..end], &layer_routes[l + 1][start..end]);
@@ -1818,13 +1825,18 @@ impl TokenRoutes {
             let max_experts = self.max_experts;
             let decay_at = self.decay_at;
             let max_history_tokens = self.max_history_tokens;
+            let uni = self.unigram_mut(token);
             for (layer, experts) in row_layers.iter().enumerate() {
-                if experts.is_empty() {
-                    continue;
+                if !experts.is_empty() {
+                    uni[layer].observe(experts, max_experts, decay_at);
                 }
-                self.unigram_mut(token)[layer].observe(experts, max_experts, decay_at);
-                if let Some(prev_tok) = prev {
-                    self.bigram_mut((prev_tok, token))[layer].observe(experts, max_experts, decay_at);
+            }
+            if let Some(prev_tok) = prev {
+                let bi = self.bigram_mut((prev_tok, token));
+                for (layer, experts) in row_layers.iter().enumerate() {
+                    if !experts.is_empty() {
+                        bi[layer].observe(experts, max_experts, decay_at);
+                    }
                 }
             }
             self.per_request
@@ -1835,9 +1847,14 @@ impl TokenRoutes {
     }
 
     /// Seed unigram, bigram, and per-request span routing tables from a
-    /// completed grouped prefill prompt (`tokens` of length `M`,
-    /// `row_requests` of length `M`, `layer_routes[layer]` of length
-    /// `M * selected` in row-major order) before decode step 1.
+    /// row slice `range` of a completed grouped prefill prompt (`tokens` of
+    /// length `M`, `row_requests` of length `M`, `layer_routes[layer]` of
+    /// length `M * selected` in row-major order) before decode step 1.
+    ///
+    /// Iterates rows outer and layers inner so each token/bigram resolves its
+    /// `HashMap` entry once across all layers instead of `layers` times
+    /// (preventing cross-layer eviction thrashing when `M > max_bigrams`).
+    #[cfg(test)]
     fn observe_prompt(
         &mut self,
         tokens: &[TokenId],
@@ -1845,35 +1862,71 @@ impl TokenRoutes {
         layer_routes: &[Vec<u16>],
         selected: usize,
     ) {
-        if self.layers == 0 || tokens.is_empty() || selected == 0 || layer_routes.is_empty() {
+        let closed = std::collections::HashSet::new();
+        self.observe_prompt_range(tokens, row_requests, layer_routes, selected, 0..tokens.len(), &closed);
+    }
+
+    fn observe_prompt_range(
+        &mut self,
+        tokens: &[TokenId],
+        row_requests: &[Option<RequestId>],
+        layer_routes: &[Vec<u16>],
+        selected: usize,
+        range: std::ops::Range<usize>,
+        closed_requests: &std::collections::HashSet<RequestId>,
+    ) {
+        if self.layers == 0 || tokens.is_empty() || selected == 0 || layer_routes.is_empty() || range.is_empty() {
             return;
         }
         let max_experts = self.max_experts.max(selected.saturating_mul(2));
         let decay_at = self.decay_at;
         let expected_len = tokens.len().saturating_mul(selected);
-        for (layer, routes) in layer_routes.iter().enumerate().take(self.layers) {
-            if routes.len() < expected_len {
-                continue;
+        let row_end = range.end.min(tokens.len());
+        let active_layers = self.layers.min(layer_routes.len());
+        for row_idx in range.start..row_end {
+            let token = tokens[row_idx];
+            let start = row_idx * selected;
+            let end = start + selected;
+            {
+                let uni = self.unigram_mut(token);
+                for (layer, routes) in layer_routes.iter().enumerate().take(active_layers) {
+                    if routes.len() >= expected_len {
+                        uni[layer].observe(&routes[start..end], max_experts, decay_at);
+                    }
+                }
             }
-            for (row_idx, &token) in tokens.iter().enumerate() {
-                let start = row_idx * selected;
-                let experts = &routes[start..start + selected];
-                self.unigram_mut(token)[layer].observe(experts, max_experts, decay_at);
-                let same_req = row_idx > 0
-                    && (row_requests.is_empty()
-                        || row_requests.get(row_idx) == row_requests.get(row_idx - 1));
-                if same_req {
-                    self.bigram_mut((tokens[row_idx - 1], token))[layer].observe(experts, max_experts, decay_at);
+            // Immutable request-boundary check: adjacent rows form a bigram only
+            // when `row_requests` is empty (single anonymous stream) or both rows
+            // carry the exact same `Some(RequestId)`. Adjacent `None` rows never
+            // merge across a missing or distinct request boundary.
+            let same_req = row_idx > 0
+                && (row_requests.is_empty()
+                    || matches!(
+                        (
+                            row_requests.get(row_idx).copied().flatten(),
+                            row_requests.get(row_idx - 1).copied().flatten(),
+                        ),
+                        (Some(cur), Some(prev)) if cur == prev
+                    ));
+            if same_req {
+                let bi = self.bigram_mut((tokens[row_idx - 1], token));
+                for (layer, routes) in layer_routes.iter().enumerate().take(active_layers) {
+                    if routes.len() >= expected_len {
+                        bi[layer].observe(&routes[start..end], max_experts, decay_at);
+                    }
                 }
             }
         }
         if !row_requests.is_empty() {
             let max_history_tokens = self.max_history_tokens.max(1);
-            let start_row = tokens.len().saturating_sub(max_history_tokens);
-            for row_idx in start_row..tokens.len() {
+            let hist_start = range.start.max(tokens.len().saturating_sub(max_history_tokens));
+            for row_idx in hist_start..row_end {
                 let Some(req) = row_requests.get(row_idx).copied().flatten() else {
                     continue;
                 };
+                if closed_requests.contains(&req) {
+                    continue;
+                }
                 let entry = TokenLayerExperts::from_prompt_row(self.layers, layer_routes, row_idx, selected);
                 self.per_request
                     .entry(req)
@@ -2127,11 +2180,58 @@ impl Ledger {
             }
             Told::DraftTokens { request, tokens } => self.draft_tokens(request, &tokens),
             Told::PromptRoutes { tokens, row_requests, layer_routes, selected } => {
-                self.coactivation.observe_prompt(&layer_routes, selected);
-                self.token_routes.observe_prompt(&tokens, &row_requests, &layer_routes, selected);
+                let closed = std::collections::HashSet::new();
+                self.observe_prompt_slice(&tokens, &row_requests, &layer_routes, selected, 0..tokens.len(), &closed);
             }
         }
         Learned::default()
+    }
+
+    /// Observe a bounded row slice `range` of a completed prompt's routing
+    /// records into `coactivation` and `token_routes`, skipping per-request
+    /// history updates for requests in `closed_requests` while preserving
+    /// immutable request boundaries for bigram extraction.
+    pub fn observe_prompt_slice(
+        &mut self,
+        tokens: &[TokenId],
+        row_requests: &[Option<RequestId>],
+        layer_routes: &[Vec<u16>],
+        selected: usize,
+        range: std::ops::Range<usize>,
+        closed_requests: &std::collections::HashSet<RequestId>,
+    ) {
+        self.coactivation.observe_prompt_range(layer_routes, selected, range.clone());
+        self.token_routes.observe_prompt_range(tokens, row_requests, layer_routes, selected, range, closed_requests);
+    }
+
+    /// End any contiguous per-request token/route span in `per_request` for
+    /// `request` when deferred prompt rows are skipped or evicted so later
+    /// observations cannot falsely match across the missing gap.
+    pub fn clear_request_history(&mut self, request: RequestId) {
+        self.token_routes.per_request.remove(&request);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_history_tokens(&self, request: RequestId) -> Vec<TokenId> {
+        self.token_routes
+            .per_request
+            .get(&request)
+            .map(|h| h.tokens.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_matches_suffix(
+        &self,
+        request: RequestId,
+        prev2: Option<TokenId>,
+        prev: TokenId,
+        cur: TokenId,
+    ) -> Option<(usize, usize)> {
+        self.token_routes
+            .per_request
+            .get(&request)
+            .and_then(|h| h.match_suffix(prev2, prev, cur))
     }
 
     /// How step `step`'s batch row `row` names its experts, its ring
@@ -4616,6 +4716,37 @@ mod tests {
         assert_eq!(preds_l2.len(), 1);
         assert_eq!(preds_l2[0].0, 25);
         assert!((preds_l2[0].1 - 0.5).abs() < 1e-6, "2/(2+2) = 0.5, got {}", preds_l2[0].1);
+    }
+
+    #[test]
+    fn observe_prompt_range_preserves_request_boundaries_and_skips_closed_history() {
+        let mut tr = TokenRoutes::new(2);
+        let req_a = RequestId(1);
+        let req_b = RequestId(2);
+        // Two adjacent distinct requests (both closed) plus two adjacent `None` rows,
+        // followed by a live request with two tokens split across slices.
+        let tokens = [TokenId(10), TokenId(20), TokenId(30), TokenId(40), TokenId(50), TokenId(60)];
+        let row_requests = [Some(req_a), Some(req_b), None, None, Some(RequestId(3)), Some(RequestId(3))];
+        let l0 = vec![1, 2, 3, 4, 5, 6];
+        let l1 = vec![11, 12, 13, 14, 15, 16];
+        let closed: std::collections::HashSet<RequestId> = [req_a, req_b].into_iter().collect();
+
+        // Ingest in 2-row slices, exercising cross-slice boundary (row 4 -> row 5).
+        for start in (0..tokens.len()).step_by(2) {
+            tr.observe_prompt_range(&tokens, &row_requests, &[l0.clone(), l1.clone()], 1, start..start + 2, &closed);
+        }
+
+        // No false cross-request bigram between req_a -> req_b or None -> None.
+        assert!(!tr.bigrams.contains_key(&(TokenId(10), TokenId(20))));
+        assert!(!tr.bigrams.contains_key(&(TokenId(30), TokenId(40))));
+        // Valid within-request bigram across slice boundary (row 4 -> row 5) IS learned.
+        assert!(tr.bigrams.contains_key(&(TokenId(50), TokenId(60))));
+        // Closed requests never populate per_request history; live request keeps exact order.
+        assert!(!tr.per_request.contains_key(&req_a));
+        assert!(!tr.per_request.contains_key(&req_b));
+        let live_hist = tr.per_request.get(&RequestId(3)).expect("live request history");
+        let live_tokens: Vec<TokenId> = live_hist.tokens.iter().copied().collect();
+        assert_eq!(live_tokens.as_slice(), &[TokenId(50), TokenId(60)]);
     }
 
     #[test]

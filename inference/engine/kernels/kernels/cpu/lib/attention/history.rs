@@ -83,6 +83,76 @@ pub fn affine_round_trip(x: &mut [f32], bits: u32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn affine_decode_g32_avx512(codes: &[u32], coefficients: &[u16], bits: u32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let words_per_group = (GROUP * bits as usize) / 32;
+    let mut g = 0usize;
+    let groups = out.len() / GROUP;
+    let mask_nibble = _mm_set1_epi8(0x0f);
+    while g < groups {
+        let scale = _mm512_set1_ps(F16::widen(coefficients[2 * g]));
+        let zero = _mm512_set1_ps(F16::widen(coefficients[2 * g + 1]));
+        let (first16, second16) = unsafe {
+            let base = codes.as_ptr().add(g * words_per_group).cast::<u8>();
+            if bits == 8 {
+                (_mm_loadu_si128(base.cast()), _mm_loadu_si128(base.add(16).cast()))
+            } else {
+                let raw = _mm_loadu_si128(base.cast());
+                let lo = _mm_and_si128(raw, mask_nibble);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_nibble);
+                (_mm_unpacklo_epi8(lo, hi), _mm_unpackhi_epi8(lo, hi))
+            }
+        };
+        let f0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(first16)), scale, zero);
+        let f1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(second16)), scale, zero);
+        unsafe {
+            let dst = out.as_mut_ptr().add(g * GROUP);
+            _mm512_storeu_ps(dst, f0);
+            _mm512_storeu_ps(dst.add(16), f1);
+        }
+        g += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn affine_decode_g32_avx2(codes: &[u32], coefficients: &[u16], bits: u32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let words_per_group = (GROUP * bits as usize) / 32;
+    let mut g = 0usize;
+    let groups = out.len() / GROUP;
+    let mask_nibble = _mm_set1_epi8(0x0f);
+    while g < groups {
+        let scale = _mm256_set1_ps(F16::widen(coefficients[2 * g]));
+        let zero = _mm256_set1_ps(F16::widen(coefficients[2 * g + 1]));
+        let (first16, second16) = unsafe {
+            let base = codes.as_ptr().add(g * words_per_group).cast::<u8>();
+            if bits == 8 {
+                (_mm_loadu_si128(base.cast()), _mm_loadu_si128(base.add(16).cast()))
+            } else {
+                let raw = _mm_loadu_si128(base.cast());
+                let lo = _mm_and_si128(raw, mask_nibble);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_nibble);
+                (_mm_unpacklo_epi8(lo, hi), _mm_unpackhi_epi8(lo, hi))
+            }
+        };
+        let f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(first16)), scale, zero);
+        let f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(first16))), scale, zero);
+        let f2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(second16)), scale, zero);
+        let f3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(second16))), scale, zero);
+        unsafe {
+            let dst = out.as_mut_ptr().add(g * GROUP);
+            _mm256_storeu_ps(dst, f0);
+            _mm256_storeu_ps(dst.add(8), f1);
+            _mm256_storeu_ps(dst.add(16), f2);
+            _mm256_storeu_ps(dst.add(24), f3);
+        }
+        g += 1;
+    }
+}
+
 /// The portable `affine_decode` of one vector at `bits` code bits:
 /// `fma(code, scale, zero)` with the value's group pair. A group's codes are
 /// whole words (32 / bits codes each), walked word by word, so no value
@@ -94,6 +164,27 @@ fn affine_decode(codes: &[u32], coefficients: &[u16], bits: u32, out: &mut [f32]
     let per = (32 / bits) as usize;
     let group_width = 2 * out.len() / coefficients.len();
     assert_eq!(group_width % per, 0, "a group of {group_width} values is not whole {bits}-bit words");
+    #[cfg(target_arch = "x86_64")]
+    if group_width == GROUP && (bits == 8 || bits == 4) && out.len() % GROUP == 0 {
+        let groups = out.len() / GROUP;
+        let words_needed = groups * (GROUP * bits as usize) / 32;
+        if codes.len() >= words_needed && coefficients.len() >= 2 * groups {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+            {
+                // SAFETY: AVX-512F+BW detected and slice extents verified above.
+                unsafe { affine_decode_g32_avx512(codes, coefficients, bits, out) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA detected and slice extents verified above.
+                unsafe { affine_decode_g32_avx2(codes, coefficients, bits, out) };
+                return;
+            }
+        }
+    }
     let words = codes.chunks_exact(group_width / per);
     for ((values, words), pair) in out.chunks_exact_mut(group_width).zip(words).zip(coefficients.chunks_exact(2)) {
         let (scale, zero) = (F16::widen(pair[0]), F16::widen(pair[1]));

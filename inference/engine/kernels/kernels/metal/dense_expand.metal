@@ -33,18 +33,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device const int *out_rows [[buffer(SEISMIC_BUFFER_OUT_ROWS)]],                     \
     SEISMIC_RESULT_0_PARAM(result_cells),                                               \
     device uchar *normalized [[buffer(SEISMIC_BUFFER_SCRATCH_NORMALIZED)]],             \
-    device uchar *quantized [[buffer(SEISMIC_BUFFER_SCRATCH_QUANTIZED)]],               \
-    device half *row_scales [[buffer(SEISMIC_BUFFER_SCRATCH_ROW_SCALES)]],              \
-    device half *block_sums [[buffer(SEISMIC_BUFFER_SCRATCH_BLOCK_SUMS)]],              \
-    device float *gate_coefficients [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_COEFFICIENTS)]], \
-    device half *gate_biases [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_BIASES)]],            \
-    device float *up_coefficients [[buffer(SEISMIC_BUFFER_SCRATCH_UP_COEFFICIENTS)]],   \
-    device half *up_biases [[buffer(SEISMIC_BUFFER_SCRATCH_UP_BIASES)]],                \
-    device float *packed [[buffer(SEISMIC_BUFFER_SCRATCH_PACKED)]],                     \
-    device half *token_factors [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_FACTORS)]],        \
+    device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
+    device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
     device half *gate_factors [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_FACTORS)]],          \
     device half *up_factors [[buffer(SEISMIC_BUFFER_SCRATCH_UP_FACTORS)]],              \
-    device float *token_scales [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_SCALES)]],         \
+    device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *gate_scales [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_SCALES)]],           \
     device float *up_scales [[buffer(SEISMIC_BUFFER_SCRATCH_UP_SCALES)]],               \
     device const float *gate_scale [[buffer(SEISMIC_BUFFER_GATE_SCALE)]],               \
@@ -57,7 +50,8 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 // form past the GEMV reads.
 #define PROJECTION_OPERANDS                                                             \
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_F), k = uint(SEISMIC_DIM_H); \
-    projection::Rms<activation_element, norm_element, projection::SelectedRows> raw{residual,   \
+    projection::InputOf<activation_element, norm_element, projection::SelectedRows,     \
+        SEISMIC_DIM_NM, SEISMIC_DIM_PT>::type raw{residual,                             \
         SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, norm, SEISMIC_NORM_STRIDE_0, \
         as_type<float>(uint(SEISMIC_PARAM_EPS)), k, {out_rows}};                        \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \
@@ -77,12 +71,10 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     projection::threadgroup_squares_runtime(raw, m, squares, simdgroups, sg, lane);     \
     const auto x = projection::shared_norm(raw, squares)
 #define PROJECTION_FRAGMENTS normalized
-#define PROJECTION_INT8_SCRATCH                                                         \
-    const projection::int8_scratch scratch0{quantized, row_scales, block_sums, gate_coefficients, gate_biases}; \
-    const projection::int8_scratch scratch1{quantized, row_scales, block_sums, up_coefficients, up_biases}
-#define PROJECTION_PACKING_SCRATCH                                                      \
-    const projection::packing_scratch scratch0{packed, token_factors, token_scales, gate_factors, gate_scales}; \
-    const projection::packing_scratch scratch1{packed, token_factors, token_scales, up_factors, up_scales}
+#define PROJECTION_FACTORS_0 gate_factors
+#define PROJECTION_SCALES_0 gate_scales
+#define PROJECTION_FACTORS_1 up_factors
+#define PROJECTION_SCALES_1 up_scales
 #define PROJECTION_BOUNDED ((SEISMIC_DIM_GB != 0 ? 1u : 0u) | (SEISMIC_DIM_UB != 0 ? 2u : 0u))
 #define PROJECTION_BOUND_TABLES {gate_bound, up_bound}
 

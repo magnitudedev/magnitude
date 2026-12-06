@@ -68,23 +68,25 @@ fn stream_mix_down[M, H, S, LR, C](hidden: &tensor[M, S, H] f32, norm: &tensor[S
 # inverses).
 fn stream_mix_up[M, H, S, LR](low: &tensor[M, LR] A, up_weight: &tensor[S * H, LR] UW,
     hidden: &tensor[M, S, H] f32, inverse: &tensor[M, S] f32, norm: &tensor[S, H] NW)
-    -> tensor[M, S * H] f32 where S >= 1 and LR >= 1 and operands(UW) == 0:
+    -> tensor[M, H] f32 where S >= 1 and LR >= 1 and operands(UW) == 0:
     # The rows are dense activations: staging them in A (an exact copy)
     # states that domain (`project_rows`).
     let mut rows = tensor[M, LR] A
     parallel for row in 0..M:
         rows[row] = low[row]
     let mut gate_sum = tensor[M, S * H] f32
-    let mut partials = tensor[M, S * H] f32
+    let mut collapsed = tensor[M, H] f32
     linear(rows, up_weight, gate_sum)
     parallel for row in 0..M:
-        parallel for stream in 0..S:
-            parallel for column in 0..H:
+        parallel for column in 0..H:
+            let mut total = f32(0.0)
+            for stream in 0..S:
                 let at = stream * H + column
                 let gate = 1.0 / (1.0 + exp(-gate_sum[row, at]))
                 let normalized = hidden[row, stream, column] * inverse[row, stream] * f32(norm[stream, column])
-                partials[row, at] = gate * normalized / f32(S)
-    return partials
+                total = total + gate * normalized / f32(S)
+            collapsed[row, column] = total
+    return collapsed
 
 # A Sinkhorn mix site (`SinkhornSite`, DeepSeek V4.1's single pass) over
 # each row's streams X: one projection of the flattened S * H values by
@@ -297,30 +299,54 @@ native stream_mix_down for cpu from "cpu/stream_mix_down.rs":
 native stream_mix_up for metal from "metal/stream_mix_up.metal":
     static (H, S, LR)
     where H % 32 == 0 and LR % 32 == 0
+    scratch per_stream bytes (M * S * H * 4) when S > 1
     project dense single (up_weight)
+    launch stream_mix_up_collapse when S > 1:
+        threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
+        threads_per_threadgroup (256, 1, 1)
 
-# CUDA: the `dense` projection (single) over the low-rank rows read in
-# place, without split-K by default (S * H columns are many).
+# CUDA: up to VERIFY_ROWS (`S in 2..=32`, `H % 16 == 0`, `LR % 64 == 0`,
+# `LR <= 1024`), `stream_mix_up_collapsed` / `collapsed16` fuse all streams'
+# projections over one 16-column tile per block into collapsed `[M, H]` with
+# zero `per_stream` scratch or collapse launch; wider or prefill calls write
+# `per_stream` partials and collapse them in stream order.
 native stream_mix_up for cuda from "cuda/stream_mix_up.cu":
     static (H, S, LR)
+    scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > VERIFY_ROWS or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0)
     project dense single (up_weight)
     restate arithmetic SPLIT in [1, 2] default 1
+    launch stream_mix_up_collapsed replaces gemv when S > 1 and S <= 32 and H % 16 == 0 and LR % 64 == 0 and LR <= 1024 and operands(UW) == 0:
+        threadgroups (ceil_div(H, 16), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes (M * LR * 2 + min(S, 4) * M * 17 * 4 + M * S * 4 + min(1, S / 5) * M * 16 * 4)
+    launch stream_mix_up_collapsed16 replaces gemv16 when S > 1 and S <= 32 and H % 16 == 0 and LR % 64 == 0 and LR <= 1024 and operands(UW) == 0:
+        alike (stream_mix_up_collapsed)
+        threadgroups (ceil_div(H, 16), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes (M * LR * 2 + min(S, 4) * M * 17 * 4 + M * S * 4 + min(1, S / 5) * M * 16 * 4)
+    launch stream_mix_up_collapse when S > 1 and (M > VERIFY_ROWS or S > 32 or H % 16 != 0 or LR % 64 != 0 or LR > 1024 or operands(UW) != 0):
+        threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: the `dense` projection (single) over the low-rank rows read in
 # place.
 native stream_mix_up for vulkan from "vulkan/stream_mix_up.comp":
     static (H, S, LR)
+    scratch per_stream bytes (M * S * H * 4) when S > 1
     project dense single (up_weight)
+    launch stream_mix_up_collapse when S > 1:
+        threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
+        threads_per_threadgroup (256, 1, 1)
 
 # CPU: the projection operator over the low-rank rows, its operand (formed by
 # the operator's `form` launch); the row launch gives each work item ROWS
-# weight rows, the norm's columns of them decoded through its shared bytes (a
-# stream's H values at most). Each output column is its own row's dot
-# whichever item forms it.
+# output columns across all S streams in order, decoding one stream's norm
+# columns at a time through its shared bytes and accumulating the collapsed
+# [M, H] output directly.
 native stream_mix_up for cpu from "cpu/stream_mix_up.rs":
     project quantized tiled (UW) over (M, LR) operand (low)
     launch stream_mix_up_rows:
-        threadgroups (ceil_div(S * H, ROWS), 1, 1)
+        threadgroups (ceil_div(H, ROWS), 1, 1)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (H * 4)
 

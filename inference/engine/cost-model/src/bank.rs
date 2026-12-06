@@ -126,30 +126,50 @@ impl Prior {
 }
 
 /// Consecutive or not, the streamed layers of one routed kind: their kind
-/// ([`ExpertPass::kind`]), its experts, the experts a row selects, and how
-/// many layers are of it.
+/// ([`ExpertPass::kind`]), its experts, the experts a row selects, how
+/// many layers are of it, and the bytes of one merged expert output row
+/// (`[H] A` in `merged.experts`, `0` when unspecified).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassLayers {
     pub kind: RoutedKind,
     pub experts: u64,
     pub selected: u64,
     pub layers: u64,
+    pub merged_row_bytes: u64,
 }
 
 impl PassLayers {
     /// The streamed layers of `passes` grouped by their routed kind, each
     /// layer's `experts` in decoder order, `selected` a row, in order of
-    /// first appearance.
+    /// first appearance (with `merged_row_bytes = 0`).
     ///
     /// # Panics
     /// Where two layers of one kind have other experts.
     pub fn of(passes: &ExpertPass, experts: impl IntoIterator<Item = u64>, selected: u64) -> Vec<Self> {
+        Self::of_with_rows(passes, experts.into_iter().map(|e| (e, 0)), selected)
+    }
+
+    /// The streamed layers of `passes` grouped by their routed kind, each
+    /// layer's `(experts, merged_row_bytes)` in decoder order, `selected` a
+    /// row, in order of first appearance.
+    ///
+    /// # Panics
+    /// Where two layers of one kind disagree on `experts` or `merged_row_bytes`.
+    pub fn of_with_rows(
+        passes: &ExpertPass,
+        layers: impl IntoIterator<Item = (u64, u64)>,
+        selected: u64,
+    ) -> Vec<Self> {
         let mut kinds = Vec::<Self>::new();
-        for (layer, experts) in experts.into_iter().enumerate() {
+        for (layer, (experts, merged_row_bytes)) in layers.into_iter().enumerate() {
             let kind = passes.kind(layer);
             match kinds.iter_mut().find(|known| known.kind == kind) {
                 Some(known) => {
                     assert_eq!(known.experts, experts, "invariant violated: layers of {kind:?} have other experts");
+                    assert_eq!(
+                        known.merged_row_bytes, merged_row_bytes,
+                        "invariant violated: layers of {kind:?} have other merged row bytes"
+                    );
                     known.layers += 1;
                 }
                 None => kinds.push(Self {
@@ -157,12 +177,36 @@ impl PassLayers {
                     experts,
                     selected,
                     layers: 1,
+                    merged_row_bytes,
                 }),
             }
         }
         kinds
     }
 }
+
+/// How a prompt pass executes its grouped expert projection:
+/// - `chunk_div`: number of sequential block chunks (`pass_chunk_div >= 1`)
+///   that `routed_experts` splits its grouped blocks into to bound
+///   intermediate VRAM scratch.
+/// - `experts_shared`: whether `merged.experts` (`[B, T, H] A`) is placed in
+///   host-mapped shared memory (`Store::Shared`, written and read across the
+///   host link) instead of device memory (`Store::Device`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassForm {
+    pub chunk_div: u64,
+    pub experts_shared: bool,
+}
+
+impl PassForm {
+    /// Unchunked, device-resident grouped expert pass (`chunk_div = 1`,
+    /// `experts_shared = false`).
+    pub const DEVICE: Self = Self { chunk_div: 1, experts_shared: false };
+}
+
+/// Minimum sequential kernel launches per extra chunk in `routed_experts`
+/// (`grids`, `expand`, `down`).
+const CHUNK_LAUNCHES: u64 = 3;
 
 /// Per-expert block height (`TILE_ROWS`) that grouped prefill pads each active
 /// expert's token list to.
@@ -194,6 +238,7 @@ pub(crate) fn routed_padded_choices(experts: f64, choices: f64) -> f64 {
 ///
 /// # Panics
 /// Where `region_rows` or `launches` is zero, or their product overflows `u64`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn routed_prompt_seconds(
     passes: &ExpertPass,
     routed: &[PassLayers],
@@ -203,10 +248,47 @@ pub(crate) fn routed_prompt_seconds(
     launches: u64,
     reads: &dyn Fn(u64) -> f64,
 ) -> f64 {
+    routed_prompt_seconds_for(passes, routed, windows, region_rows, prompt_rows, launches, PassForm::DEVICE, None, reads)
+}
+
+/// [`routed_prompt_seconds`] for a specific grouped-pass execution form
+/// ([`PassForm`]):
+/// - When `form.chunk_div > 1`, each extra chunk (`chunk_div - 1`) in
+///   `routed_experts` adds [`CHUNK_LAUNCHES`] sequential kernel launches per
+///   layer per window per pass plus boundary expert weight re-reads across
+///   adjacent chunks.
+/// - When `form.experts_shared` is true, `merged.experts` (`[B, T, H] A`) lies
+///   in host-mapped shared memory (`Store::Shared`) instead of device memory
+///   (`Store::Device`), so every live routed choice (`rows * selected`) pays
+///   one write (`routed_experts` down epilogue) and one read (`routed_combine`
+///   / `routed_scatter`) across the host link at the net link-vs-VRAM penalty
+///   ([`ExpertPass::shared_activation_penalty_s_per_byte`]).
+///
+/// # Panics
+/// Where `region_rows` or `launches` is zero, or their product overflows `u64`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn routed_prompt_seconds_for(
+    passes: &ExpertPass,
+    routed: &[PassLayers],
+    windows: u64,
+    region_rows: u64,
+    prompt_rows: u64,
+    launches: u64,
+    form: PassForm,
+    shared_s_per_byte: Option<f64>,
+    reads: &dyn Fn(u64) -> f64,
+) -> f64 {
     assert!(region_rows > 0, "invariant violated: a prompt pass's region has at least one row");
     assert!(launches > 0, "invariant violated: a prompt pass runs at least one launch");
     let pass_rows = region_rows.checked_mul(launches).expect("invariant violated: a prompt pass's rows overflow u64");
     let windows = windows.max(1) as f64;
+    let extra_chunks = form.chunk_div.max(1) - 1;
+    let launch_s = passes.launch_seconds();
+    let shared_penalty_spb = if form.experts_shared {
+        passes.shared_activation_penalty_s_per_byte(shared_s_per_byte)
+    } else {
+        0.0
+    };
     let one = |rows: u64| -> f64 {
         routed
             .iter()
@@ -214,13 +296,27 @@ pub(crate) fn routed_prompt_seconds(
                 let union = expert_union(kind.experts, kind.selected, rows);
                 let experts = union / windows;
                 let choices = (rows * kind.selected) as f64 / windows;
-                kind.layers as f64
-                    * windows
-                    * passes.kind_seconds(
-                        kind.kind,
-                        experts,
-                        routed_padded_choices(experts, choices),
-                    )
+                let compute_and_weights = passes.kind_seconds(
+                    kind.kind,
+                    experts,
+                    routed_padded_choices(experts, choices),
+                );
+                let chunk_overhead = if extra_chunks > 0 {
+                    let boundary_experts = (extra_chunks as f64).min(experts);
+                    (extra_chunks * CHUNK_LAUNCHES) as f64 * launch_s
+                        + passes.kind_weight_seconds(kind.kind, boundary_experts)
+                } else {
+                    0.0
+                };
+                // Each live choice writes `[H] A` to `merged.experts` (down
+                // epilogue) and reads `[H] A` back (combine/scatter).
+                let shared_overhead = if shared_penalty_spb > 0.0 && kind.merged_row_bytes > 0 {
+                    let live_bytes = (rows * kind.selected) as f64 * kind.merged_row_bytes as f64;
+                    2.0 * live_bytes * shared_penalty_spb
+                } else {
+                    0.0
+                };
+                kind.layers as f64 * (windows * (compute_and_weights + chunk_overhead) + shared_overhead)
             })
             .sum::<f64>()
             + reads(rows)
@@ -244,6 +340,8 @@ pub struct BankPrices {
     region_rows: u64,
     prompt_rows: u64,
     decode_rows: u64,
+    shared_s_per_byte: Option<f64>,
+    tier_dma: Option<ReadLine>,
 }
 
 impl BankPrices {
@@ -270,7 +368,34 @@ impl BankPrices {
     ) -> Self {
         assert!(region_rows > 0, "invariant violated: a bank's prompt region has at least one row");
         assert!(decode_rows > 0, "invariant violated: a bank's decode row budget is at least one row");
-        Self { layers, pass, routed, windows, read, compute, rates, region_rows, prompt_rows, decode_rows }
+        Self {
+            layers,
+            pass,
+            routed,
+            windows,
+            read,
+            compute,
+            rates,
+            region_rows,
+            prompt_rows,
+            decode_rows,
+            shared_s_per_byte: None,
+            tier_dma: None,
+        }
+    }
+
+    /// Attach a measured host-mapped SM-pull / zero-copy rate (`seconds / byte`)
+    /// for pricing host-shared `merged.experts` passes (`PassForm::experts_shared`).
+    pub fn with_shared_s_per_byte(mut self, shared_s_per_byte: Option<f64>) -> Self {
+        self.shared_s_per_byte = shared_s_per_byte.filter(|spb| spb.is_finite() && *spb > 0.0);
+        self
+    }
+
+    /// Attach the measured CE H2D DMA line for pricing asynchronous host-tier
+    /// prefill fills (`tier_copy_dma`) in [`Self::prompt_seconds_for`].
+    pub fn with_tier_dma(mut self, tier_dma: Option<ReadLine>) -> Self {
+        self.tier_dma = tier_dma;
+        self
     }
 
     /// A decode step's seconds holding `held` of each layer's experts.
@@ -278,12 +403,39 @@ impl BankPrices {
         self.layers.step_seconds(None, self.read, held, 1.0, self.compute).total_seconds
     }
 
-    /// A whole-context prompt's routed seconds in passes of `launches`
-    /// launches holding `held`: each pass's compute and the reads of its
-    /// misses ([`StreamedLayers::pass_reads`]).
+    /// A whole-context prompt's routed seconds in unchunked, device-resident
+    /// passes of `launches` launches holding `held` ([`Self::prompt_seconds_for`]
+    /// at [`PassForm::DEVICE`]).
     pub fn prompt_seconds(&self, launches: u64, held: &HeldSlots) -> f64 {
-        let reads = |rows: u64| self.layers.pass_reads(self.read, held, rows as f64);
-        routed_prompt_seconds(&self.pass, &self.routed, self.windows, self.region_rows, self.prompt_rows, launches, &reads)
+        self.prompt_seconds_for(launches, held, PassForm::DEVICE)
+    }
+
+    /// A whole-context prompt's routed seconds in passes of `launches`
+    /// launches holding `held` under `form`: each pass's compute, the reads of
+    /// its misses ([`StreamedLayers::pass_reads`]), chunked-pass overhead
+    /// (`form.chunk_div > 1`), and host-link traffic for `merged.experts` when
+    /// `form.experts_shared` is set.
+    pub fn prompt_seconds_for(&self, launches: u64, held: &HeldSlots, form: PassForm) -> f64 {
+        let reads = |rows: u64| self.layers.pass_reads(self.read, self.tier_dma, held, rows as f64);
+        routed_prompt_seconds_for(
+            &self.pass,
+            &self.routed,
+            self.windows,
+            self.region_rows,
+            self.prompt_rows,
+            launches,
+            form,
+            self.shared_s_per_byte,
+            &reads,
+        )
+    }
+
+    /// A whole-context prompt's resident routed seconds in the unwindowed
+    /// resident form (`windows = 1`, `launches = 1` of `region_rows`, zero
+    /// storage misses): the routed component inside
+    /// [`WorkloadRates::prefill_tokens_per_s`].
+    pub fn resident_routed_prompt_seconds(&self) -> f64 {
+        routed_prompt_seconds(&self.pass, &self.routed, 1, self.region_rows, self.prompt_rows, 1, &|_| 0.0)
     }
 
     /// The prior's rates.

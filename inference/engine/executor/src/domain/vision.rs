@@ -28,10 +28,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // and the device runs it in a verify pass's turn.
         self.host_turn = None;
         self.verify_turns.interrupt();
-        let submission = self
-            .family
-            .submit_vision(launch)
-            .map_err(|(error, _)| SubmitFailure::Failed(error.into()))?;
+        let submission = match self.family.submit_vision(launch) {
+            Ok(submission) => submission,
+            Err((crate::SubmitError::Capacity(capacity), _)) => {
+                return Err(SubmitFailure::Refused(DomainError::Capacity(capacity), bindings));
+            }
+            Err((error, _)) => return Err(SubmitFailure::Failed(error.into())),
+        };
         Ok(VisionFlight {
             request,
             image,

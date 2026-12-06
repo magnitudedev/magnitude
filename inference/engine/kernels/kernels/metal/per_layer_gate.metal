@@ -25,16 +25,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],                 \
     device float *small_partials [[buffer(SEISMIC_BUFFER_SCRATCH_SMALL_PARTIALS)]],     \
     device uchar *fragments [[buffer(SEISMIC_BUFFER_SCRATCH_FRAGMENTS)]],               \
-    device uchar *quantized [[buffer(SEISMIC_BUFFER_SCRATCH_QUANTIZED)]],               \
-    device half *row_scales [[buffer(SEISMIC_BUFFER_SCRATCH_ROW_SCALES)]],              \
-    device half *block_sums [[buffer(SEISMIC_BUFFER_SCRATCH_BLOCK_SUMS)]],              \
-    device float *coefficients [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_COEFFICIENTS)]],         \
-    device half *biases [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_BIASES)]],                      \
-    device float *packed [[buffer(SEISMIC_BUFFER_SCRATCH_PACKED)]],                     \
-    device half *token_factors [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_FACTORS)]],        \
-    device half *factors [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_FACTORS)]],                    \
-    device float *token_scales [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_SCALES)]],         \
-    device float *scales [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_SCALES)]],                     \
+    device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
+    device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
+    device half *gate_factors [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_FACTORS)]],          \
+    device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
+    device float *gate_scales [[buffer(SEISMIC_BUFFER_SCRATCH_GATE_SCALES)]],           \
     device const float *gate_scale [[buffer(SEISMIC_BUFFER_GATE_SCALE)]],               \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
@@ -53,24 +48,21 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_GROUPS 1
 #define PROJECTION_GEMV_INPUT(x) const auto x = raw
-#define PROJECTION_INT8_SCRATCH \
-    const projection::int8_scratch scratch{quantized, row_scales, block_sums, coefficients, biases}
-#define PROJECTION_PACKING_SCRATCH \
-    const projection::packing_scratch scratch{packed, token_factors, token_scales, factors, scales}
+#define PROJECTION_FACTORS gate_factors
+#define PROJECTION_SCALES gate_scales
 #define PROJECTION_BOUNDS                                                               \
     constexpr uint BOUNDS = 0;                                                          \
     const projection::packing_bounds<BOUNDS> bounds{{}}
 
 #ifdef SEISMIC_FORMING_PER_LAYER_GATE_STAGE
-kernel void per_layer_gate_stage(PROJECTION_ARGUMENTS,
-    uint item [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]]) {
-    if constexpr (OPERAND_RECIPE != 0) {
-        PROJECTION_NORMALIZE_SHARED(maxima);
+template <int RECIPE>
+static inline void per_layer_gate_stage_row(device const float *hidden, device uchar *rounded,
+    uint item, uint thread_index, threadgroup float *maxima, constant ulong *seismic_words) {
+    if constexpr (RECIPE != 0) {
         // The hidden rows rounded to A (one part, no norm).
         const projection::Summed<activation_element, activation_element, projection::AllRows, 1> source{hidden,
             SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, nullptr, 0, 0.0f, uint(SEISMIC_DIM_D), {}};
-        projection::operands<OPERAND_RECIPE>::form<256>(source, item, rounded, uint(SEISMIC_DIM_D), maxima, thread_index);
+        projection::operands<RECIPE>::template form<256>(source, item, rounded, uint(SEISMIC_DIM_D), maxima, thread_index);
         return;
     }
     const uint width = uint(SEISMIC_DIM_D);
@@ -89,6 +81,13 @@ kernel void per_layer_gate_stage(PROJECTION_ARGUMENTS,
     }
     for (uint i = thread_index; i < width; i += 256u)
         dst.put(dst_row + i, src[ulong(i) * SEISMIC_HIDDEN_STRIDE_1]);
+}
+
+kernel void per_layer_gate_stage(PROJECTION_ARGUMENTS,
+    uint item [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+    threadgroup float maxima[OPERAND_RECIPE != 0 ? 32 : 1];
+    per_layer_gate_stage_row<OPERAND_RECIPE>(hidden, rounded, item, thread_index, maxima, seismic_words);
 }
 #endif
 

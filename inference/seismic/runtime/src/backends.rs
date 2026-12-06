@@ -898,6 +898,10 @@ impl OpenedKind {
         access: Arc<driver::AccessGroup>,
         fill: seismic_memory::SlabFill,
     ) -> Result<Arc<driver::Allocation>, ExecutionError> {
+        #[cfg(not(target_os = "macos"))]
+        if let Self::Vulkan(device) = self {
+            return device.allocate_block(kinds, bytes, entry, access, fill);
+        }
         let allocate = |kind: u32| match self {
             Self::Cpu(device) => {
                 device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
@@ -910,7 +914,7 @@ impl OpenedKind {
                 device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
             }
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.allocate_block(kind, bytes, entry, access.clone(), fill),
+            Self::Vulkan(_) => unreachable!("Vulkan handles kinds directly above"),
         };
         allocate_across_kinds(kinds, allocate)
     }

@@ -1,25 +1,20 @@
 // Groups the choices of the rows[0] rows from row first[0] by expert into T-row tiles,
-// in chunks of GROUP_CHOICES flat choices, one workgroup each. The Vulkan
-// form of `metal/routed_group.metal`: `routed_group_count` counts each
-// chunk's choices per expert with a cooperative shared-memory atomic
-// histogram (reading each route once across the workgroup);
-// `routed_group_place` places each chunk's choices after the earlier chunks'
-// of their expert. Invocation (expert, part) owns the choices of `part` (a
-// contiguous slice of the chunk) that route to `expert`; counting and
-// placement walk the same slice in order, so every expert's rows keep their
-// flat (row, choice) order and the tables are deterministic. The first
-// chunk's workgroup writes the counts, the experts' blocks, their last
-// tiles' padding and `used`.
-//
-// Counting shared u32 words: histogram [E] (within E * PARTS).
-// Placing shared u32 words: per-invocation slice counts [E * PARTS], the
-// experts' tile counts / scan ping-pong [E], then scan ping-pong / the
-// experts' first positions in this chunk [E].
+// in chunks of VULKAN_GROUP_CHOICES flat choices, one 256-thread (8-subgroup)
+// workgroup each. `routed_group_count` counts each chunk's choices per expert
+// with a cooperative shared-memory atomic histogram; `routed_group_place` scans
+// per-expert tile offsets and places each chunk's choices deterministically in
+// flat (row, choice) order using a 2-barrier per-subgroup histogram for
+// E <= 256 (falling back to a cooperative batched scatter for E > 256). The
+// first chunk's workgroup writes `counts`, `blocks`, padding `-1` entries, and
+// `used`.
 #include <seismic/element.glsl>
 
 // The divisors of `seismic_divide` and `seismic_quotient` below.
 REQUIRE_DIVISOR_BELOW_2_16(group_keys_below_2_16, SEISMIC_DIM_K);
-REQUIRE_DIVISOR_BELOW_2_16(group_choices_below_2_16, SEISMIC_CONST_GROUP_CHOICES);
+REQUIRE_DIVISOR_BELOW_2_16(group_choices_below_2_16, SEISMIC_CONST_VULKAN_GROUP_CHOICES);
+
+#define GROUP_THREADS 256u
+#define GROUP_CHUNK uint(SEISMIC_CONST_VULKAN_GROUP_CHOICES)
 
 // The (row, choice) of flat choice `index`.
 void group_split(uint64_t index, out uint64_t row, out uint64_t choice) {
@@ -65,105 +60,81 @@ uint64_t group_live() {
     return uint64_t(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROWS))) * SEISMIC_DIM_K;
 }
 
-// The choices of chunk `first` / GROUP_CHOICES of `live`, the chunk at or
-// before the last. A comparison, not `min` against the constant: NVIDIA's
+// The choices of chunk `first` / VULKAN_GROUP_CHOICES of `live`, the chunk at
+// or before the last. A comparison, not `min` against the constant: NVIDIA's
 // 595.91 Vulkan driver evaluates min(uint64_t(8192), 4) as 8192 on an
 // RTX 3090 (GB10's evaluates it as 4).
 uint group_chunk_choices(uint64_t first, uint64_t live) {
     const uint64_t rest = live - first;
-    return rest < uint64_t(SEISMIC_CONST_GROUP_CHOICES) ? uint(rest) : uint(SEISMIC_CONST_GROUP_CHOICES);
+    return rest < uint64_t(SEISMIC_CONST_VULKAN_GROUP_CHOICES) ? uint(rest) : uint(SEISMIC_CONST_VULKAN_GROUP_CHOICES);
 }
 
 // Cooperative shared-memory atomic histogram of this chunk's choices by expert.
 void routed_group_count() {
     const uint experts = uint(SEISMIC_DIM_E);
-    const uint threads = experts * SEISMIC_TUNE_PARTS;
     const uint tid = gl_LocalInvocationIndex;
     const uint64_t live = group_live();
-    const uint64_t first = uint64_t(gl_WorkGroupID.x) * SEISMIC_CONST_GROUP_CHOICES;
+    const uint64_t first = uint64_t(gl_WorkGroupID.x) * SEISMIC_CONST_VULKAN_GROUP_CHOICES;
     if (first >= live)
         return;
     const uint choices = group_chunk_choices(first, live);
     const uint64_t base = group_base();
-    if (tid < experts)
-        seismic_shared_u32[tid] = 0u;
+    for (uint e = tid; e < experts; e += GROUP_THREADS)
+        seismic_shared_u32[e] = 0u;
     barrier();
-    for (uint index = tid; index < choices; index += threads) {
+    for (uint index = tid; index < choices; index += GROUP_THREADS) {
         const int route = group_route(base + first + uint64_t(index));
-        atomicAdd(seismic_shared_u32[uint(route)], 1u);
+        if (route >= 0 && uint(route) < experts)
+            atomicAdd(seismic_shared_u32[uint(route)], 1u);
     }
     barrier();
-    if (tid < experts)
-        element_i32_put(group_partial(gl_WorkGroupID.x, tid), int(seismic_shared_u32[tid]));
+    for (uint e = tid; e < experts; e += GROUP_THREADS)
+        element_i32_put(group_partial(gl_WorkGroupID.x, e), int(seismic_shared_u32[e]));
 }
 
 void routed_group_place() {
-    const uint parts = SEISMIC_TUNE_PARTS;
     const uint experts = uint(SEISMIC_DIM_E);
-    const uint threads = experts * parts;
     const uint tid = gl_LocalInvocationIndex;
-    const uint tiles_at = threads;
-    const uint bases = tiles_at + experts;
-    const uint expert = tid / parts;
-    const uint part = tid % parts;
     const uint64_t tile = SEISMIC_DIM_T;
     const uint64_t live = group_live();
-    const uint chunks = uint(seismic_quotient(live + SEISMIC_CONST_GROUP_CHOICES - 1ul, uint(SEISMIC_CONST_GROUP_CHOICES)));
+    const uint chunks =
+        uint(seismic_quotient(live + SEISMIC_CONST_VULKAN_GROUP_CHOICES - 1ul, GROUP_CHUNK));
     const uint chunk = gl_WorkGroupID.x;
     // The first chunk's workgroup writes the per-expert tables even when no
     // choice is grouped.
     if (chunk >= max(chunks, 1u))
         return;
-    const uint64_t first = uint64_t(chunk) * SEISMIC_CONST_GROUP_CHOICES;
-    const uint choices = group_chunk_choices(first, live);
-    const uint span = (choices + parts - 1u) / parts;
-    const uint begin = min(part * span, choices);
-    const uint end = min(part * span + span, choices);
+    const uint64_t first = uint64_t(chunk) * SEISMIC_CONST_VULKAN_GROUP_CHOICES;
+    const uint choices = chunk < chunks ? group_chunk_choices(first, live) : 0u;
     const uint64_t base = group_base();
 
-    // Expert e's choices in every chunk, in the chunks before this one, and in
-    // this chunk (already counted by `routed_group_count`).
-    uint total = 0u, before = 0u, chunk_count = 0u;
-    if (part == 0u) {
-        for (uint other = 0u; other < chunks; ++other) {
-            const uint value = uint(element_i32_at(group_partial(other, expert)));
-            total += value;
-            before += other < chunk ? value : 0u;
-            if (other == chunk)
-                chunk_count = value;
-        }
-    } else if (chunk < chunks) {
-        chunk_count = uint(element_i32_at(group_partial(chunk, expert)));
-    }
+    // Shared u32 layout:
+    //   Phase 1 (tile scan): scan_a [E] at 0, scan_b [E] at E, bases [E] at 2*E.
+    //   Phase 2 (E <= 256):  bases [E] at 0, warp_hist [8*E] at E, sg_ex [256] at 9*E.
+    //   Phase 2 (E > 256):   bases [E] at 0, batch_cnt [E] at E, batch_routes [256] at 2*E.
+    // During Phase 1 we compute inclusive tile sums in scan_a/scan_b (at offsets E and 2*E)
+    // and write final per-expert bases into offset 0 (`bases`), so `bases` stays at 0
+    // untouched into Phase 2.
+    const uint bases = 0u;
+    const uint scan_a = experts;
+    const uint scan_b = 2u * experts;
 
-    uint count = chunk_count;
-    if (parts > 1u) {
-        count = 0u;
-        if (chunk_count != 0u) {
-            for (uint index = begin; index < end; ++index) {
-                count += group_route(base + first + uint64_t(index)) == int(expert) ? 1u : 0u;
-                if (count == chunk_count)
-                    break;
-            }
-        }
-        seismic_shared_u32[tid] = count;
+    for (uint e = tid; e < experts; e += GROUP_THREADS) {
+        uint total = 0u;
+        for (uint other = 0u; other < chunks; ++other)
+            total += uint(element_i32_at(group_partial(other, e)));
+        seismic_shared_u32[scan_a + e] = uint(group_tiles(total, tile));
     }
-
-    // Parallel workgroup inclusive scan of the experts' tile counts in O(log E)
-    // steps, double-buffered between `tiles_at` and `bases` (no subgroup ops,
-    // since E * PARTS is not required to be a multiple of 64).
-    const uint tiles = part == 0u ? uint(group_tiles(total, tile)) : 0u;
-    uint inclusive = tiles;
-    if (part == 0u)
-        seismic_shared_u32[tiles_at + expert] = inclusive;
     barrier();
-    uint src = tiles_at;
-    uint dst = bases;
+
+    uint src = scan_a;
+    uint dst = scan_b;
     for (uint offset = 1u; offset < experts; offset <<= 1u) {
-        if (part == 0u) {
-            if (expert >= offset)
-                inclusive += seismic_shared_u32[src + expert - offset];
-            seismic_shared_u32[dst + expert] = inclusive;
+        for (uint e = tid; e < experts; e += GROUP_THREADS) {
+            uint val = seismic_shared_u32[src + e];
+            if (e >= offset)
+                val += seismic_shared_u32[src + e - offset];
+            seismic_shared_u32[dst + e] = val;
         }
         barrier();
         const uint swap = src;
@@ -171,11 +142,19 @@ void routed_group_place() {
         dst = swap;
     }
 
-    if (part == 0u) {
+    for (uint e = tid; e < experts; e += GROUP_THREADS) {
+        uint total = 0u, before = 0u;
+        for (uint other = 0u; other < chunks; ++other) {
+            const uint value = uint(element_i32_at(group_partial(other, e)));
+            total += value;
+            before += other < chunk ? value : 0u;
+        }
+        const uint inclusive = seismic_shared_u32[src + e];
+        const uint tiles = uint(group_tiles(total, tile));
         const uint64_t start = uint64_t(inclusive - tiles);
-        seismic_shared_u32[bases + expert] = uint(start * tile) + before;
+        seismic_shared_u32[bases + e] = uint(start * tile) + before;
         if (chunk == 0u) {
-            element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_COUNTS) + uint64_t(expert) * SEISMIC_COUNTS_STRIDE_0 * 4ul,
+            element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_COUNTS) + uint64_t(e) * SEISMIC_COUNTS_STRIDE_0 * 4ul,
                 int(total));
             if (tiles != 0u) {
                 const uint64_t last_block = uint64_t(inclusive - 1u);
@@ -187,39 +166,147 @@ void routed_group_place() {
                 }
             }
             for (uint64_t block = start; block < start + uint64_t(tiles); ++block)
-                element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS) + block * SEISMIC_BLOCKS_STRIDE_0 * 4ul, int(expert));
-            if (expert == experts - 1u)
+                element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS) + block * SEISMIC_BLOCKS_STRIDE_0 * 4ul, int(e));
+            if (e == experts - 1u)
                 element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_USED), int(inclusive));
         }
     }
     barrier();
 
-    if (count == 0u)
+    if (choices == 0u)
         return;
-    uint64_t position = uint64_t(seismic_shared_u32[bases + expert]);
-    if (parts > 1u) {
-        for (uint slice = 0u; slice < part; ++slice)
-            position += uint64_t(seismic_shared_u32[expert * parts + slice]);
+
+    if (experts <= 256u) {
+        // Fast path (E <= 256): 2-barrier per-subgroup histogram + direct
+        // deterministic placement. Each of the 8 logical 32-lane subgroups
+        // owns a contiguous slice of at most 128 choices (4 iterations).
+        const uint warp_hist = experts;
+        const uint sg_ex = 9u * experts;
+        for (uint i = tid; i < experts * 8u; i += GROUP_THREADS)
+            seismic_shared_u32[warp_hist + i] = 0u;
+        barrier();
+
+        const uint w = SEISMIC_SUBGROUP;
+        const uint lane = SEISMIC_LANE;
+        const uint per_sg = (choices + 7u) / 8u;
+        const uint w_lo = min(w * per_sg, choices);
+        const uint w_hi = min(w_lo + per_sg, choices);
+        uint ex_cached[4];
+        [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+            const uint idx = w_lo + it * 32u + lane;
+            const bool act = idx < w_hi;
+            const int raw = act ? group_route(base + first + uint64_t(idx)) : -1;
+            const bool valid = act && raw >= 0 && uint(raw) < experts;
+            const uint ex = valid ? uint(raw) : 0xffffffffu;
+            ex_cached[it] = ex;
+            if (valid)
+                atomicAdd(seismic_shared_u32[warp_hist + ex * 8u + w], 1u);
+        }
+        barrier();
+
+        for (uint e = tid; e < experts; e += GROUP_THREADS) {
+            uint acc = 0u;
+            [[unroll]] for (uint sg = 0u; sg < 8u; ++sg) {
+                const uint c = seismic_shared_u32[warp_hist + e * 8u + sg];
+                seismic_shared_u32[warp_hist + e * 8u + sg] = acc;
+                acc += c;
+            }
+        }
+        barrier();
+
+        const uint tile_u = uint(tile);
+        const uint k_u = uint(SEISMIC_DIM_K);
+        uint64_t chunk_row0, chunk_ch0;
+        group_split(base + first, chunk_row0, chunk_ch0);
+        const uint ch0_u = uint(chunk_ch0);
+        [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+            const uint idx = w_lo + it * 32u + lane;
+            const bool act = idx < w_hi;
+            const uint ex = ex_cached[it];
+            const bool valid = act && ex < experts;
+            seismic_shared_u32[sg_ex + w * 32u + lane] = valid ? ex : 0xffffffffu;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            uint r = 0u;
+            uint cnt = 0u;
+            uint w_off = 0u;
+            if (valid) {
+                [[unroll]] for (uint j = 0u; j < 32u; ++j) {
+                    if (seismic_shared_u32[sg_ex + w * 32u + j] == ex) {
+                        if (j < lane)
+                            ++r;
+                        ++cnt;
+                    }
+                }
+                w_off = seismic_shared_u32[warp_hist + ex * 8u + w];
+                const uint pos = seismic_shared_u32[bases + ex] + w_off + r;
+                const uint off = ch0_u + idx;
+                const uint64_t row = chunk_row0 + uint64_t(off / k_u);
+                const uint64_t ch = uint64_t(off % k_u);
+                group_order_put(uint64_t(pos / tile_u), uint64_t(pos % tile_u), int(row));
+                element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)
+                        + (row * SEISMIC_INVERSE_STRIDE_0 + ch * SEISMIC_INVERSE_STRIDE_1) * 4ul,
+                    int(pos));
+            }
+            subgroupBarrier();
+            if (valid && r == 0u)
+                seismic_shared_u32[warp_hist + ex * 8u + w] = w_off + cnt;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        return;
     }
-    uint64_t place_block, place_lane;
-    seismic_split(uint(position), tile, place_block, place_lane);
-    uint remaining = count;
-    for (uint index = begin; index < end; ++index) {
-        const uint64_t flat_index = base + first + uint64_t(index);
-        if (group_route(flat_index) != int(expert))
-            continue;
-        uint64_t row, choice;
-        group_split(flat_index, row, choice);
-        group_order_put(place_block, place_lane, int(row));
-        element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)
-                + (row * SEISMIC_INVERSE_STRIDE_0 + choice * SEISMIC_INVERSE_STRIDE_1) * 4ul,
-            int(position));
-        ++position;
-        ++place_lane;
-        const bool wrap = place_lane == tile;
-        place_lane = wrap ? 0ul : place_lane;
-        place_block += wrap ? 1ul : 0ul;
-        if (--remaining == 0u)
-            break;
+
+    // Fallback (E > 256): cooperative batched deterministic scatter.
+    const uint batch_cnt = experts;
+    const uint batch_routes = 2u * experts;
+    for (uint e = tid; e < experts; e += GROUP_THREADS)
+        seismic_shared_u32[batch_cnt + e] = 0u;
+    barrier();
+
+    const uint tile_u = uint(tile);
+    const uint k_u = uint(SEISMIC_DIM_K);
+    uint64_t chunk_row0, chunk_ch0;
+    group_split(base + first, chunk_row0, chunk_ch0);
+    const uint ch0_u = uint(chunk_ch0);
+    for (uint b = 0u; b < choices; b += GROUP_THREADS) {
+        const uint batch_n = min(GROUP_THREADS, choices - b);
+        uint r = 0xffffffffu;
+        bool valid = false;
+        if (tid < batch_n) {
+            const int raw = group_route(base + first + uint64_t(b + tid));
+            valid = raw >= 0 && uint(raw) < experts;
+            if (valid) {
+                r = uint(raw);
+                atomicAdd(seismic_shared_u32[batch_cnt + r], 1u);
+            }
+            seismic_shared_u32[batch_routes + tid] = r;
+        }
+        barrier();
+        if (valid) {
+            uint rank = 0u;
+            if (seismic_shared_u32[batch_cnt + r] > 1u) {
+                for (uint j = 0u; j < tid; ++j)
+                    if (seismic_shared_u32[batch_routes + j] == r)
+                        ++rank;
+            }
+            const uint pos = seismic_shared_u32[bases + r] + rank;
+            const uint off = ch0_u + b + tid;
+            const uint64_t row = chunk_row0 + uint64_t(off / k_u);
+            const uint64_t ch = uint64_t(off % k_u);
+            group_order_put(uint64_t(pos / tile_u), uint64_t(pos % tile_u), int(row));
+            element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_INVERSE)
+                    + (row * SEISMIC_INVERSE_STRIDE_0 + ch * SEISMIC_INVERSE_STRIDE_1) * 4ul,
+                int(pos));
+        }
+        barrier();
+        for (uint e = tid; e < experts; e += GROUP_THREADS) {
+            const uint added = seismic_shared_u32[batch_cnt + e];
+            if (added != 0u) {
+                seismic_shared_u32[bases + e] += added;
+                seismic_shared_u32[batch_cnt + e] = 0u;
+            }
+        }
+        barrier();
     }
 }

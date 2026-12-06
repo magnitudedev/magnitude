@@ -12,7 +12,7 @@
 #include "lib/projection/operator.cuh"
 
 
-using Raw = projection::Rms<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows>;
+using Raw = projection::Input<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 using Pro = projection::Operands<
     projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE, Raw>;
 using Scaling = projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0)>;
@@ -47,7 +47,7 @@ using Scaling = projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0)
                   projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, 0, 0))
 
 #ifdef SEISMIC_FORMING_DENSE_EXPAND_STAGE
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void dense_expand_stage(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_STAGE;
 }
@@ -55,7 +55,7 @@ __global__ void dense_expand_stage(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_DENSE_EXPAND_GEMV
 template <unsigned INT8, unsigned STAGING, unsigned KSPLIT, unsigned RESIDENCY>
-__launch_bounds__(256, PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __global__ void dense_expand_gemv(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(PROJECTION_GEMV_THREADS(KSPLIT), PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __global__ void dense_expand_gemv(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_GEMV(1, KSPLIT, STAGING, PROJECTION_GEMV_GRID(KSPLIT, RESIDENCY), RESIDENCY);
 }
 #endif
@@ -68,14 +68,14 @@ __global__ void dense_expand_gemv16(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_DENSE_EXPAND_GEMM_SMALL
-template <unsigned INT8, unsigned OPERAND>
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void dense_expand_gemm_small(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_GEMM(projection::SmallGemm, PROJECTION_OPERANDS);
 }
 #endif
 
 #ifdef SEISMIC_FORMING_DENSE_EXPAND_GEMM
-template <unsigned INT8, unsigned OPERAND, unsigned ROTATE, unsigned BLOCKS>
+template <unsigned INT8, unsigned K64, unsigned OPERAND, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void dense_expand_gemm(SEISMIC_KERNEL_PARAMS) {
     using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
     PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);

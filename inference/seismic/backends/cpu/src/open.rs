@@ -32,7 +32,7 @@ pub fn open_host(cores: std::num::NonZeroUsize, store: Arc<dyn Store>) -> Result
             Some(workers) => workers,
             None => {
                 let workers =
-                    Arc::new(SharedWorkers::new(Workers::new(cores.get()).map_err(|error| {
+                    Arc::new(SharedWorkers::new(Workers::new_host(cores.get()).map_err(|error| {
                         TargetError::DeviceUnavailable(error.to_string())
                     })?));
                 *host = Arc::downgrade(&workers);

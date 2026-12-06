@@ -13,7 +13,7 @@ mod imports;
 pub(crate) use imports::ImportPlan;
 mod programs;
 mod prices;
-pub use prices::{PlanForms, PlanPrices, PlanSteps};
+pub use prices::{PlanForms, PlanPrices, PlanSteps, StreamedPrefillCosts};
 pub(crate) use prices::{prefill_stage_rates_of, prior};
 mod prompt_room;
 pub(crate) use prompt_room::pass_ladder;
@@ -23,7 +23,7 @@ mod weights;
 pub use assessment::{
     AssessmentFit, AssessmentFitVerdict, AssessmentGraphResourceBounds, AssessmentHeaderBounds,
     AssessmentMemoryBounds, AssessmentMemoryCharge, AssessmentMemoryTerms, CONVERSATION_CHECKPOINTS,
-    DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
+    ComponentDemands, DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
 };
 pub(crate) use assessment::{deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
 pub(crate) use resources::{DomainRows, HeadHistoryGeometry};

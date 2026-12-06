@@ -195,6 +195,10 @@ pub(crate) fn host_reports(sys: &impl host::Sys) -> HostReports {
         fn worker_cores(&self) -> Option<u64> {
             Some(self.0)
         }
+
+        fn bf16_tiles(&self) -> Option<bool> {
+            Some(seismic_lang::cpu::host_bf16_tiles())
+        }
     }
     let cpu_properties = seismic_lang::device::cpu::describe(
         &HostCores(

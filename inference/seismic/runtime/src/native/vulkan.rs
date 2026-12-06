@@ -102,16 +102,29 @@ impl WatchdogBudget {
         *BUDGET.get_or_init(Self::detect)
     }
 
+    /// Derive a watchdog budget from Linux
+    /// `/sys/module/amdgpu/parameters/lockup_timeout`.
+    ///
+    /// Explicitly disabled (`0` or `0,0,...`) yields [`Self::unbounded`];
+    /// empty or unparseable sysfs values retain a conservative finite watchdog
+    /// budget because Linux `amdgpu_device.c` keeps finite scheduler timeout
+    /// defaults when `lockup_timeout` is empty/unspecified.
+    fn from_amdgpu_lockup_timeout(raw: &str) -> Self {
+        match parse_amdgpu_lockup_timeout(raw) {
+            AmdgpuLockupTimeout::FiniteSeconds(timeout_s) => Self::from_watchdog_seconds(timeout_s),
+            AmdgpuLockupTimeout::Disabled => Self::unbounded(),
+            AmdgpuLockupTimeout::Unspecified => Self::from_watchdog_seconds(2.0),
+        }
+    }
+
     fn detect() -> Self {
         #[cfg(target_os = "linux")]
         {
             // Check Linux amdgpu kernel module watchdog (`lockup_timeout`, ms;
-            // 0 = disabled/unbounded, comma-separated per ring).
+            // 0 = disabled/unbounded, empty = kernel default finite timeout,
+            // comma-separated per ring).
             if let Ok(raw) = std::fs::read_to_string("/sys/module/amdgpu/parameters/lockup_timeout") {
-                return match parse_amdgpu_lockup_timeout(&raw) {
-                    Some(timeout_s) => Self::from_watchdog_seconds(timeout_s),
-                    None => Self::unbounded(),
-                };
+                return Self::from_amdgpu_lockup_timeout(&raw);
             }
             // Check if any DRM connector is actively connected to a display.
             // Headless Linux compute nodes without a display watchdog need no
@@ -135,21 +148,48 @@ impl WatchdogBudget {
     }
 }
 
+/// Parsed state of Linux `/sys/module/amdgpu/parameters/lockup_timeout`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AmdgpuLockupTimeout {
+    /// Minimum explicit positive ring timeout, in seconds.
+    FiniteSeconds(f64),
+    /// Explicitly disabled (`0` or `0,0,...` across all specified rings).
+    Disabled,
+    /// Empty or unparseable sysfs value (kernel retains finite defaults).
+    Unspecified,
+}
+
 /// Parse Linux `/sys/module/amdgpu/parameters/lockup_timeout` (milliseconds,
 /// optionally comma-separated across `non-compute,gfx,compute,sdma` rings).
-/// Returns the minimum positive timeout in seconds, or `None` if all entries
-/// are `0` (watchdog disabled).
-fn parse_amdgpu_lockup_timeout(raw: &str) -> Option<f64> {
+/// Distinguishes explicitly disabled (`0`) from empty/unparseable input so
+/// empty sysfs defaults never resolve to unbounded.
+fn parse_amdgpu_lockup_timeout(raw: &str) -> AmdgpuLockupTimeout {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return AmdgpuLockupTimeout::Unspecified;
+    }
     let mut min_ms: Option<u64> = None;
-    for part in raw.trim().split(',') {
-        let Ok(ms) = part.trim().parse::<u64>() else {
+    let mut saw_zero = false;
+    let mut saw_invalid = false;
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            saw_invalid = true;
             continue;
-        };
-        if ms > 0 {
-            min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
+        }
+        match token.parse::<u64>() {
+            Ok(0) => saw_zero = true,
+            Ok(ms) => min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms))),
+            Err(_) => saw_invalid = true,
         }
     }
-    min_ms.map(|ms| ms as f64 / 1000.0)
+    if let Some(ms) = min_ms {
+        AmdgpuLockupTimeout::FiniteSeconds(ms as f64 / 1000.0)
+    } else if saw_zero && !saw_invalid {
+        AmdgpuLockupTimeout::Disabled
+    } else {
+        AmdgpuLockupTimeout::Unspecified
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -236,9 +276,6 @@ impl super::graph_replays::RecordedGraph for Divided {
 
 struct Divided {
     launches: Vec<LaunchKind>,
-    /// Launches that begin a new watchdog-bounded repeat round and must open a
-    /// fresh queue submission rather than coalescing with earlier launches.
-    split_before: Vec<bool>,
     /// ASAP hazard-level schedule of the segment's launches (in recorded order).
     schedule: Vec<LevelLaunch>,
     /// The marks the graph holds, each the scheduled launch it precedes, in order.
@@ -264,7 +301,6 @@ struct Part {
     kinds: Vec<(LaunchKind, u32)>,
     segments: Range<usize>,
     marks: Vec<(usize, usize)>,
-    split_before: bool,
 }
 
 /// Lazily-created side-queue transfer queue used by `submit_fill_copies` on
@@ -428,14 +464,12 @@ pub(super) fn encode(
         let marks_in: Vec<usize> = keys.marks(&graphed[index]).collect();
         let (schedule, marks) = hazard::schedule_calls(list, graphed[index].clone(), &encoded, &marks_in);
         let mut launches = Vec::with_capacity(schedule.len());
-        let split_before = schedule.iter().map(|launch| launch.split_before).collect();
-        each_scheduled_launch(list, graphed[index].start, &schedule, |launch, _, _| {
+        each_scheduled_launch(list, graphed[index].start, &schedule, |launch, _| {
             launches.push(launch.kind());
             Ok(())
         })?;
         Ok(Divided {
             launches,
-            split_before,
             schedule,
             marks,
             parts: Vec::new(),
@@ -470,7 +504,7 @@ pub(super) fn encode(
                             let mut rebind = None;
                             if std::mem::take(&mut divided.stale) {
                                 let mut blocks = Vec::with_capacity(divided.schedule.len());
-                                each_scheduled_launch(list, calls.start, &divided.schedule, |launch, _, _| {
+                                each_scheduled_launch(list, calls.start, &divided.schedule, |launch, _| {
                                     blocks.push(launch.argument_block());
                                     Ok(())
                                 })?;
@@ -548,7 +582,7 @@ impl Divided {
         }
         let estimates = costs.estimates(&self.launches);
         let measured = estimates.iter().all(Option::is_some);
-        let mut ranges = divide(&estimates, &self.split_before, budget.submission_seconds);
+        let mut ranges = divide(&estimates, budget.submission_seconds);
         if ranges.is_empty() {
             // No launch does device work: one empty part keeps the
             // submission's ordering and completion.
@@ -568,7 +602,7 @@ impl Divided {
         let mut builder = DirectGraphBuilder::new(device).map_err(CallError::Execution)?;
         let mut index = 0usize;
         let mut segment = 0usize;
-        each_scheduled_launch(list, calls_start, &self.schedule, |launch, barrier, _| {
+        each_scheduled_launch(list, calls_start, &self.schedule, |launch, barrier| {
             while ends[segment] <= index && segment + 1 < ends.len() {
                 segment += 1;
                 builder.segment()?;
@@ -588,7 +622,6 @@ impl Divided {
             .into_iter()
             .zip(located)
             .map(|(launches, (segments, marks))| Part {
-                split_before: self.split_before.get(launches.start).copied().unwrap_or(false),
                 kinds: counted(&self.launches[launches.clone()]),
                 launches,
                 segments,
@@ -638,16 +671,15 @@ fn counted<K: Copy + Eq>(launches: &[K]) -> Vec<(K, u32)> {
     kinds
 }
 
-/// Consecutive launch ranges: a launch without an estimate alone, a launch
-/// with `split_before` starting a fresh range, and the rest grouped while
-/// their estimated time stays within `seconds` (a launch estimated beyond it
-/// alone).
-fn divide(estimates: &[Option<f64>], split_before: &[bool], seconds: Option<f64>) -> Vec<Range<usize>> {
+/// Consecutive launch ranges: a launch without an estimate stands alone so its
+/// cost is measured safely, and measured launches (including repeat rounds
+/// bounded by `WatchdogBudget`) are grouped while their estimated device time
+/// stays within `seconds` (a launch estimated beyond `seconds` stands alone).
+fn divide(estimates: &[Option<f64>], seconds: Option<f64>) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut sum = 0.0;
     for (index, estimate) in estimates.iter().enumerate() {
-        let split = split_before.get(index).copied().unwrap_or(false);
         match estimate {
             None => {
                 if start < index {
@@ -659,7 +691,7 @@ fn divide(estimates: &[Option<f64>], split_before: &[bool], seconds: Option<f64>
             }
             Some(estimate) => {
                 let exceeds = seconds.is_some_and(|limit| sum + estimate > limit);
-                if start < index && (split || exceeds) {
+                if start < index && exceeds {
                     ranges.push(start..index);
                     start = index;
                     sum = 0.0;
@@ -924,11 +956,10 @@ impl<'a> Queued<'a> {
         estimate: Option<f64>,
         rebind: Option<Vec<Vec<u8>>>,
     ) -> Result<(), CallError> {
-        let joins = !part.split_before
-            && self
-                .open
-                .as_ref()
-                .is_some_and(|(_, queued, _)| fits_submission(*queued, estimate));
+        let joins = self
+            .open
+            .as_ref()
+            .is_some_and(|(_, queued, _)| fits_submission(*queued, estimate));
         if !joins {
             self.commit()?;
             self.open(Some(estimate))?;
@@ -1052,13 +1083,12 @@ enum VulkanSubmissionKind {
 }
 
 /// Queue one ungraphed launch into `batch`, splitting into a new queue
-/// submission if `split_before` is set or adding it would exceed
-/// [`SUBMISSION_SECONDS`] (or either side is unmeasured).
+/// submission if adding it would exceed [`WatchdogBudget::submission_seconds`]
+/// (or either side is unmeasured).
 #[allow(clippy::too_many_arguments)]
 fn queue_ungraphed_launch<T: Timing>(
     launch: &DirectLaunch<'_>,
     barrier: bool,
-    split_before: bool,
     costs: &LaunchCosts<LaunchKind>,
     batch: &mut DirectBatch<T>,
     queued: &mut Option<f64>,
@@ -1070,7 +1100,7 @@ fn queue_ungraphed_launch<T: Timing>(
 ) -> Result<(), ExecutionError> {
     let kind = launch.kind();
     let estimate = costs.estimate_one(kind);
-    if !kinds.is_empty() && (split_before || !fits_submission(*queued, estimate)) {
+    if !kinds.is_empty() && !fits_submission(*queued, estimate) {
         let next = new_batch()?;
         submissions.push(wrap(std::mem::replace(batch, next).commit()?));
         batch_kinds.push(std::mem::take(kinds));
@@ -1128,7 +1158,7 @@ fn encode_ungraphed<T: Timing>(
         for (seg_idx, (calls, boundary)) in segments.iter().enumerate() {
             if use_asap {
                 let mut first = true;
-                each_scheduled_launch(list, calls.start, &schedules[seg_idx], |launch, barrier, split_before| {
+                each_scheduled_launch(list, calls.start, &schedules[seg_idx], |launch, barrier| {
                     // The first launch of each segment/repetition must barrier
                     // against any earlier work already recorded in `batch`;
                     // `DirectBatch::launch_with_barrier` elides it when nothing
@@ -1137,7 +1167,6 @@ fn encode_ungraphed<T: Timing>(
                     queue_ungraphed_launch(
                         launch,
                         barrier,
-                        split_before,
                         costs,
                         &mut batch,
                         &mut queued,
@@ -1149,11 +1178,10 @@ fn encode_ungraphed<T: Timing>(
                     )
                 })?;
             } else {
-                each_launch(list, calls.clone(), encoded, |launch, split_before| match launch {
+                each_launch(list, calls.clone(), encoded, |launch| match launch {
                     Some(launch) => queue_ungraphed_launch(
                         launch,
                         true,
-                        split_before,
                         costs,
                         &mut batch,
                         &mut queued,
@@ -1737,17 +1765,16 @@ fn encoded_launch(
 }
 
 /// Visit every launch of `schedule` (with offsets relative to `base`) in
-/// scheduled order, passing whether a compute barrier must precede it and
-/// whether it begins a watchdog-bounded repeat round.
+/// scheduled order, passing whether a compute barrier must precede it.
 fn each_scheduled_launch(
     list: &impl DispatchList,
     base: usize,
     schedule: &[LevelLaunch],
-    mut visit: impl FnMut(&DirectLaunch<'_>, bool, bool) -> Result<(), ExecutionError>,
+    mut visit: impl FnMut(&DirectLaunch<'_>, bool) -> Result<(), ExecutionError>,
 ) -> Result<(), CallError> {
     let mut buffers = Vec::new();
     let mut typed = Vec::new();
-    for &LevelLaunch { offset, ordinal, barrier, split_before } in schedule {
+    for &LevelLaunch { offset, ordinal, barrier, .. } in schedule {
         let index = base + offset;
         buffers.clear();
         let dispatch = list.dispatch(index, &mut buffers);
@@ -1776,7 +1803,7 @@ fn each_scheduled_launch(
             groups: launch.groups,
             grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
         };
-        visit(&direct, barrier, split_before).map_err(CallError::Execution)?;
+        visit(&direct, barrier).map_err(CallError::Execution)?;
     }
     Ok(())
 }
@@ -1787,7 +1814,7 @@ fn each_launch(
     list: &impl DispatchList,
     calls: Range<usize>,
     encoded: &[Vec<bool>],
-    mut visit: impl FnMut(Option<&DirectLaunch<'_>>, bool) -> Result<(), ExecutionError>,
+    mut visit: impl FnMut(Option<&DirectLaunch<'_>>) -> Result<(), ExecutionError>,
 ) -> Result<(), CallError> {
     let mut buffers = Vec::new();
     let mut typed = Vec::new();
@@ -1807,13 +1834,6 @@ fn each_launch(
             .kernel
             .scalar_slots()
             .map(|slots| (vulkan_buffer(slots), 0));
-        let repeat_first = dispatch
-            .kernel
-            .implementation
-            .repeat
-            .as_ref()
-            .filter(|_| dispatch.rounds > 1)
-            .map(|repeat| repeat.first);
         for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
             let launch = encoded_launch(dispatch.launches[ordinal], encoded, index, ordinal).map(|launch| {
                 let (module, function) = launches.launch(ordinal);
@@ -1827,7 +1847,7 @@ fn each_launch(
                     grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
                 }
             });
-            visit(launch.as_ref(), repeat_first == Some(ordinal)).map_err(CallError::Execution)?;
+            visit(launch.as_ref()).map_err(CallError::Execution)?;
         }
     }
     Ok(())
@@ -1976,43 +1996,38 @@ mod tests {
 
     #[test]
     fn unmeasured_launches_are_divided_alone() {
-        assert_eq!(divide(&[None, None, None], &[], Some(0.1)), vec![0..1, 1..2, 2..3]);
+        assert_eq!(divide(&[None, None, None], Some(0.1)), vec![0..1, 1..2, 2..3]);
         assert_eq!(
-            divide(&[Some(0.01), None, Some(0.01), Some(0.01)], &[], Some(0.1)),
+            divide(&[Some(0.01), None, Some(0.01), Some(0.01)], Some(0.1)),
             vec![0..1, 1..2, 2..4]
         );
     }
 
     #[test]
     fn measured_launches_are_grouped_within_the_budget() {
-        assert_eq!(divide(&[Some(0.001); 50], &[], Some(0.1)), vec![0..50]);
+        assert_eq!(divide(&[Some(0.001); 50], Some(0.1)), vec![0..50]);
         assert_eq!(
-            divide(&[Some(0.04), Some(0.04), Some(0.04), Some(0.04)], &[], Some(0.1)),
+            divide(&[Some(0.04), Some(0.04), Some(0.04), Some(0.04)], Some(0.1)),
             vec![0..2, 2..4]
         );
         // A launch beyond the budget stands alone.
         assert_eq!(
-            divide(&[Some(0.01), Some(0.5), Some(0.01)], &[], Some(0.1)),
+            divide(&[Some(0.01), Some(0.5), Some(0.01)], Some(0.1)),
             vec![0..1, 1..2, 2..3]
         );
-        // A repeat-round boundary starts a fresh submission even when estimates are tiny.
+        // Measured repeat rounds coalesce within the watchdog budget instead of
+        // forcing a separate queue submission per microsecond round, and still
+        // split whenever accumulated estimated time exceeds the watchdog budget
+        // or when a round is unmeasured.
         assert_eq!(
-            divide(
-                &[Some(0.001), Some(0.001), Some(0.001), Some(0.001), Some(0.001)],
-                &[false, true, false, true, false],
-                Some(0.1),
-            ),
-            vec![0..1, 1..3, 3..5]
+            divide(&[Some(0.001), Some(0.001), Some(0.001), Some(0.001), Some(0.001)], Some(0.1)),
+            vec![0..5]
         );
-        assert!(divide(&[], &[], Some(0.1)).is_empty());
-        // Unbounded headless compute budget never splits measured launches unless split_before is set.
+        assert!(divide(&[], Some(0.1)).is_empty());
+        // Unbounded headless compute budget never splits measured launches.
         assert_eq!(
-            divide(&[Some(0.5), Some(0.5), Some(0.5)], &[], None),
+            divide(&[Some(0.5), Some(0.5), Some(0.5)], None),
             vec![0..3]
-        );
-        assert_eq!(
-            divide(&[Some(0.5), Some(0.5), Some(0.5)], &[false, true, false], None),
-            vec![0..1, 1..3]
         );
     }
 
@@ -2031,10 +2046,32 @@ mod tests {
         assert_eq!(unbounded.division_limit_seconds, None);
         assert_eq!(WatchdogBudget::from_watchdog_seconds(0.0), unbounded);
 
-        assert_eq!(parse_amdgpu_lockup_timeout("10000\n"), Some(10.0));
-        assert_eq!(parse_amdgpu_lockup_timeout("0\n"), None);
-        assert_eq!(parse_amdgpu_lockup_timeout("10000,10000,10000,5000"), Some(5.0));
-        assert_eq!(parse_amdgpu_lockup_timeout("0,0,0,0"), None);
+        assert_eq!(parse_amdgpu_lockup_timeout("10000\n"), AmdgpuLockupTimeout::FiniteSeconds(10.0));
+        assert_eq!(parse_amdgpu_lockup_timeout("0\n"), AmdgpuLockupTimeout::Disabled);
+        assert_eq!(
+            parse_amdgpu_lockup_timeout("10000,10000,10000,5000"),
+            AmdgpuLockupTimeout::FiniteSeconds(5.0)
+        );
+        assert_eq!(parse_amdgpu_lockup_timeout("0,0,0,0"), AmdgpuLockupTimeout::Disabled);
+        assert_eq!(parse_amdgpu_lockup_timeout(""), AmdgpuLockupTimeout::Unspecified);
+        assert_eq!(parse_amdgpu_lockup_timeout("\n"), AmdgpuLockupTimeout::Unspecified);
+        assert_eq!(parse_amdgpu_lockup_timeout(" , "), AmdgpuLockupTimeout::Unspecified);
+        assert_eq!(parse_amdgpu_lockup_timeout("0,bogus"), AmdgpuLockupTimeout::Unspecified);
+
+        // Empty/unspecified amdgpu lockup_timeout retains a safe finite budget
+        // and still splits long repeated submissions instead of coalescing
+        // past the kernel scheduler watchdog.
+        let empty_budget = WatchdogBudget::from_amdgpu_lockup_timeout("");
+        assert_eq!(empty_budget, tdr);
+        assert_eq!(
+            divide(&[Some(0.06), Some(0.06), Some(0.06), Some(0.06)], empty_budget.submission_seconds),
+            vec![0..1, 1..2, 2..3, 3..4]
+        );
+        assert_eq!(
+            divide(&[Some(0.04), Some(0.04), Some(0.04), Some(0.04)], empty_budget.submission_seconds),
+            vec![0..2, 2..4]
+        );
+        assert_eq!(WatchdogBudget::from_amdgpu_lockup_timeout("0\n"), unbounded);
     }
 
     #[test]

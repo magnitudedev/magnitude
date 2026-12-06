@@ -49,6 +49,183 @@ pub fn drafted(
     (directory, definition, domain, bindings)
 }
 
+/// [`drafted`] with a real vision projector component (`mmproj-fixture.gguf`)
+/// alongside the MTP drafter head, so tests exercise real `Head` XOR `Vision`
+/// parking/unloading/restoration and `vision_idle()` lifecycle end-to-end.
+#[cfg(test)]
+pub(crate) fn drafted_with_vision(
+    test: &str,
+) -> (
+    std::path::PathBuf,
+    Rc<ModelDefinition>,
+    Box<ExecutorDomain>,
+    crate::StateBindings,
+) {
+    use magnitude_artifacts::gguf::TensorDescriptor;
+    use magnitude_family_contracts::{
+        ActivationDType, CellReduction, MergerStage, PositionSampling, VisionActivation,
+        VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock, VisionDescription,
+        VisionFeedForward, VisionLinear, VisionMerger, VisionNorm, VisionOperator, VisionPositions,
+        VisionPreprocessing, VisionResampling, VisionResize, VisionStem, VisionUp,
+        WeightDescriptor,
+    };
+
+    let stored = |name: &str, shape: &[u64]| WeightDescriptor::stored(name, shape);
+    let linear = |name: &str, outputs: u64, inputs: u64| VisionLinear {
+        weight: stored(&format!("{name}.weight"), &[outputs, inputs]),
+        bias: Some(stored(&format!("{name}.bias"), &[outputs])),
+        clamp: None,
+    };
+    let layer_norm = |name: &str, width: u64| VisionNorm::Layer {
+        weight: stored(&format!("{name}.weight"), &[width]),
+        bias: stored(&format!("{name}.bias"), &[width]),
+        epsilon: 1e-6,
+    };
+    let vision = VisionDescription {
+        activation_dtype: ActivationDType::BF16,
+        hidden: 128,
+        output_hidden: 128,
+        preprocessing: VisionPreprocessing {
+            resize: VisionResize::PixelBounds {
+                min_pixels: 16,
+                max_pixels: 64,
+            },
+            resampling: VisionResampling::Bicubic,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            channels: 3,
+            patch: 2,
+            merge: 2,
+        },
+        stem: VisionStem::Patch {
+            frames: vec![
+                stored("patch.0", &[128, 3, 2, 2]),
+                stored("patch.1", &[128, 3, 2, 2]),
+            ],
+            bias: Some(stored("patch.bias", &[128])),
+            positions: Some(VisionPositions {
+                table: stored("position", &[16, 128]),
+                sampling: PositionSampling::AlignedCorners { side: 4 },
+            }),
+            norm: None,
+            registers: None,
+            register_positions: None,
+        },
+        window: None,
+        blocks: vec![VisionBlock {
+            operator_norm: layer_norm("ln1", 128),
+            operator: VisionOperator::Attention(VisionAttention {
+                heads: 1,
+                kv_heads: 1,
+                width: 128,
+                query: linear("q", 128, 128),
+                key: linear("k", 128, 128),
+                value: linear("v", 128, 128),
+                query_norm: None,
+                key_norm: None,
+                value_norm: None,
+                rotary_base: Some(10000.0),
+                scale: VisionAttentionScale::InverseSqrtWidth,
+                span: VisionAttentionSpan::Full,
+                output: linear("o", 128, 128),
+            }),
+            operator_post_norm: None,
+            ls1: None,
+            feedforward_norm: layer_norm("ln2", 128),
+            feedforward: VisionFeedForward {
+                up: VisionUp::Plain(linear("up", 128, 128)),
+                activation: VisionActivation::GeluTanh,
+                down: linear("down", 128, 128),
+            },
+            feedforward_post_norm: None,
+            ls2: None,
+        }],
+        merger: VisionMerger {
+            norm: Some(layer_norm("post", 128)),
+            reduction: CellReduction::Concatenate,
+            standardize: None,
+            projection_norm: None,
+            stages: vec![
+                MergerStage {
+                    norm: None,
+                    linear: linear("mm.0", 512, 512),
+                    activation: Some(VisionActivation::GeluErf),
+                },
+                MergerStage {
+                    norm: None,
+                    linear: linear("mm.2", 128, 512),
+                    activation: None,
+                },
+            ],
+            feed_forward: None,
+            output_norm: None,
+        },
+    };
+    let mut named = std::collections::HashSet::new();
+    let mut offset = 0u64;
+    let vision_tensors: Vec<TensorDescriptor> = vision
+        .weights()
+        .into_iter()
+        .map(|(_, descriptor)| descriptor)
+        .filter(|descriptor| named.insert(descriptor.name.clone()))
+        .map(|descriptor| {
+            let nbytes = descriptor.shape.iter().product::<u64>() * 4;
+            let tensor = TensorDescriptor {
+                name: descriptor.name.clone(),
+                shape: descriptor.shape.clone(),
+                encoding: Encoding::F32,
+                offset,
+                nbytes,
+            };
+            offset += nbytes;
+            tensor
+        })
+        .collect();
+
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let mut definition =
+        crate::planning::fixtures::with_mtp_head(crate::planning::fixtures::fixture_definition());
+    definition.vision = Some(Box::new(vision));
+    let target_manifest = crate::planning::fixtures::fixture_manifest(&definition);
+    let directory = std::env::temp_dir().join(format!(
+        "magnitude-{test}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let target_path = directory.join("qwen4exp-fixture.gguf");
+    let projector_path = directory.join("mmproj-fixture.gguf");
+    write_gguf_tensors(&target_manifest.target.tensors, &target_path, &|_| None);
+    write_gguf_tensors(&vision_tensors, &projector_path, &|_| None);
+    let package = Arc::new(Package::open_with_projector(&target_path, &projector_path).unwrap());
+    definition.artifact_identity = package.manifest().identity;
+    let definition = Rc::new(definition);
+
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: 2,
+        sampled_proposals: 2,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let mut request_limits = limits(4, false, 1, 0);
+    request_limits.max_image_cells = 16;
+    let (domain, bindings, _, _) = load_read(&LoadRequest {
+        catalog: &catalog,
+        definition: &definition,
+        package: &package,
+        backend: seismic::BackendName::Cpu,
+        limits: request_limits,
+        banked: Banked::Resident,
+        method,
+        codec: KvCodec::Dense,
+        machine: Machine::Still,
+        pass: None,
+    });
+    (directory, definition, domain, bindings)
+}
+
 /// [`drafted`] with lookahead and prompt chaining enabled at `context` rows
 /// and `chain_capacity`, so real primed prompt chains (including closing
 /// front head launches) execute end-to-end with an enabled head component.
@@ -143,6 +320,14 @@ pub(crate) fn write_gguf(
     path: &std::path::Path,
     constant: &dyn Fn(&str) -> Option<f32>,
 ) {
+    write_gguf_tensors(&manifest.target.tensors, path, constant);
+}
+
+fn write_gguf_tensors(
+    tensors: &[magnitude_artifacts::gguf::TensorDescriptor],
+    path: &std::path::Path,
+    constant: &dyn Fn(&str) -> Option<f32>,
+) {
     use std::io::Write;
 
     const CHUNK_BYTES: usize = 1 << 20;
@@ -186,11 +371,11 @@ pub(crate) fn write_gguf(
     };
     header.extend_from_slice(b"GGUF");
     header.extend_from_slice(&3u32.to_le_bytes());
-    header.extend_from_slice(&(manifest.target.tensors.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
     header.extend_from_slice(&0u64.to_le_bytes());
 
     let mut offset = 0usize;
-    for tensor in &manifest.target.tensors {
+    for tensor in tensors {
         offset = offset.div_ceil(32) * 32;
         string(&mut header, &tensor.name);
         header.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
@@ -217,7 +402,7 @@ pub(crate) fn write_gguf(
     };
     let mut chunk = vec![0u8; CHUNK_BYTES];
     let mut written = 0usize;
-    for tensor in &manifest.target.tensors {
+    for tensor in tensors {
         let pad = written.div_ceil(32) * 32 - written;
         if pad > 0 {
             writer.write_all(&[0u8; 32][..pad]).unwrap();
@@ -592,7 +777,7 @@ fn plan(
         definition,
         ComponentSelection {
             head: method.drafts(),
-            vision: false,
+            vision: definition.vision.is_some(),
         },
         ExecutionPath::Native,
         method,
@@ -751,7 +936,7 @@ fn prepare_graphs(
         &target_graphs,
         &target_readout_graphs,
         programs.drafter_graphs(),
-        None,
+        programs.vision_graphs().map(Rc::as_ref),
         programs.state_graphs().unwrap(),
     )
     .unwrap();
@@ -817,7 +1002,7 @@ fn bind_domain(
                 programs.target_graphs().unwrap(),
                 programs.target_readout_graphs().unwrap(),
                 programs.drafter_graphs(),
-                None,
+                programs.vision_graphs().map(Rc::as_ref),
                 programs.state_graphs().unwrap(),
                 &ledgers,
             )
@@ -843,7 +1028,7 @@ fn bind_domain(
         device.clone(),
         programs.clone(),
         (*execution).clone(),
-        identity,
+        identity.clone(),
         &ledgers,
         &mut weights,
         pools.clone(),
@@ -863,6 +1048,19 @@ fn bind_domain(
         ),
         false => None,
     };
+    let vision_loader = definition.vision.as_ref().map(|_| {
+        let store = ResidencyStore::for_component(
+            device.clone(),
+            programs.clone(),
+            (*execution).clone(),
+            identity,
+            ledgers.changes().clone(),
+            pools.clone(),
+        )
+        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+        crate::ComponentLoader::vision(store, definition.clone(), package.clone())
+            .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
+    });
     let plan = execution.resources().clone();
     let target_state = plan.allocate_target_state(charges, pools.state_pools()).unwrap();
     let head_state = plan.head_state().map(|state| state.allocate(charges, pools.state.clone()).unwrap());
@@ -885,7 +1083,7 @@ fn bind_domain(
         programs,
         resources,
         head_loader,
-        None,
+        vision_loader,
         target,
         target_state,
         head_state,

@@ -1779,16 +1779,18 @@ mod sinkhorn_graph_tests {
         }
     }
 
-    /// Non-CUDA backends (Metal, Vulkan) must NOT emit `routed_stage_host` in
-    /// `RunStage::Whole` and must seal cleanly with zero unbound ports.
+    /// Async-DMA backends (CUDA, Vulkan with side queue) emit `routed_stage_host`
+    /// in `RunStage::Whole` and support masked `routed_down_project`, while
+    /// Metal and CPU never emit `routed_stage_host`, and all seal cleanly with
+    /// zero unbound ports.
     #[test]
-    fn unified_stage_host_is_cuda_only() {
+    fn unified_stage_host_follows_async_tier_dma_capability() {
         use crate::operators::routed::streamed::routed_down_project_supports_masked_write;
         use crate::planning::{HostTier, fixtures};
 
         assert!(routed_down_project_supports_masked_write(BackendName::Cuda));
+        assert!(routed_down_project_supports_masked_write(BackendName::Vulkan));
         assert!(!routed_down_project_supports_masked_write(BackendName::Metal));
-        assert!(!routed_down_project_supports_masked_write(BackendName::Vulkan));
         assert!(!routed_down_project_supports_masked_write(BackendName::Cpu));
 
         let definition = fixtures::routed_fixture_definition(fixtures::RoutedShape {
@@ -1807,29 +1809,29 @@ mod sinkhorn_graph_tests {
             tensor_operations: crate::TensorOperations::Absent,
             allocations: seismic::NativeAllocations::EXACT,
         };
-        for non_cuda in [BackendName::Metal, BackendName::Vulkan] {
-            let layout = resident_layout(ExecutionPath::Native, non_cuda);
+        for (backend, expected_stage_host) in [(BackendName::Metal, 0), (BackendName::Vulkan, 1)] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
             let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits)
-                .unwrap_or_else(|e| panic!("{non_cuda:?}: derive failed: {e}"));
+                .unwrap_or_else(|e| panic!("{backend:?}: derive failed: {e}"));
             let substrate = crate::planning::bank_substrate(
-                non_cuda,
+                backend,
                 seismic::NativeAllocations::EXACT,
                 Some(HostTier::Linked),
-                non_cuda.fills_beside_compute(),
+                backend.fills_beside_compute(),
                 false,
                 &definition,
             )
-            .unwrap_or_else(|e| panic!("{non_cuda:?}: bank_substrate failed: {e}"));
+            .unwrap_or_else(|e| panic!("{backend:?}: bank_substrate failed: {e}"));
             let load = resident
                 .with_expert_bank_at_floor(&definition, substrate)
-                .unwrap_or_else(|e| panic!("{non_cuda:?}: with_expert_bank_at_floor failed: {e}"));
+                .unwrap_or_else(|e| panic!("{backend:?}: with_expert_bank_at_floor failed: {e}"));
             let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity)
-                .unwrap_or_else(|e| panic!("{non_cuda:?}: state_plan failed: {e}"));
+                .unwrap_or_else(|e| panic!("{backend:?}: state_plan failed: {e}"));
             let plan = load
                 .program_plan(&definition, codec)
-                .unwrap_or_else(|e| panic!("{non_cuda:?}: program_plan failed: {e}"));
+                .unwrap_or_else(|e| panic!("{backend:?}: program_plan failed: {e}"));
             let served = super::super::classes::ServedForm::of_blocks(
-                non_cuda,
+                backend,
                 load.expert_bank(),
                 &definition.decoder,
                 1,
@@ -1847,16 +1849,16 @@ mod sinkhorn_graph_tests {
                 served[0],
             );
             let draft = super::super::block::checked_block_graph_audit_ports(
-                non_cuda,
+                backend,
                 plan.target().blocks()[0],
                 None,
                 inputs,
             )
-            .unwrap_or_else(|e| panic!("{non_cuda:?}: Whole runtime port audit failed: {e}"));
+            .unwrap_or_else(|e| panic!("{backend:?}: Whole runtime port audit failed: {e}"));
             assert_eq!(
                 draft.entry_count("routed_stage_host"),
-                0,
-                "{non_cuda:?} must never emit routed_stage_host"
+                expected_stage_host,
+                "{backend:?} routed_stage_host count mismatch"
             );
         }
     }
@@ -2444,18 +2446,12 @@ mod sinkhorn_graph_tests {
         // Prepared & bound paths read `max_segments = bar_admitted_max_spans(&state)`.
         let prepared_and_bound_scratch = block_attn_res_runtime_scratch_bytes(
             limits.max_launch_rows as u64,
-            hidden,
-            schedule.max_sources,
-            schedule.max_bank,
             max_spans,
             schedule.blocks.len(),
         )
         .unwrap();
         let scratch_if_hardcoded_1 = block_attn_res_runtime_scratch_bytes(
             limits.max_launch_rows as u64,
-            hidden,
-            schedule.max_sources,
-            schedule.max_bank,
             1,
             schedule.blocks.len(),
         )
@@ -2465,7 +2461,7 @@ mod sinkhorn_graph_tests {
             "admitted multi-span scratch ({prepared_and_bound_scratch}) must strictly exceed hardcoded spans=1 ({scratch_if_hardcoded_1})"
         );
 
-        // Verify certified total equals prefill_bufs + prepared/bound runtime_scratch.
+        // Verify certified total equals prefill_bufs + fused_weights + workspace_arena + 2*decode_bufs + runtime_scratch.
         let prefill_exts = super::super::block_attn_res_graph::BarStepBuffers::extents(
             schedule.max_sources,
             schedule.max_bank,
@@ -2476,10 +2472,188 @@ mod sinkhorn_graph_tests {
             .unwrap()
             .into_iter()
             .sum();
+        let arena_bytes =
+            super::super::block_attn_res_graph::bar_workspace_arena_bytes_for_load(
+                BackendName::Cuda,
+                &load,
+                &definition.decoder,
+                limits.max_launch_rows as u64,
+            )
+            .unwrap();
+        let decode_exts = super::super::block_attn_res_graph::BarStepBuffers::decode_extents(
+            &schedule,
+            decode_m,
+            hidden,
+        );
+        let decode_bufs_sum: u64 = 2 * super::super::extents_allocations(decode_exts.iter())
+            .unwrap()
+            .into_iter()
+            .sum::<u64>();
+        let fused_specs = super::super::block_attn_res_graph::bar_fused_weight_specs(
+            &load,
+            &definition.decoder,
+            &schedule,
+        );
+        let fused_sum: u64 = super::super::block_attn_res_graph::bar_fused_weight_allocations(
+            &fused_specs,
+        )
+        .unwrap()
+        .into_iter()
+        .sum();
         assert_eq!(
             certified.resources.binding_constant_bytes,
-            prefill_sum + prepared_and_bound_scratch,
-            "certified, prepared, and bound BlockAttnRes scratch must price the exact same multi-span control region"
+            prefill_sum + fused_sum + arena_bytes + decode_bufs_sum + prepared_and_bound_scratch,
+            "certified, prepared, and bound BlockAttnRes constants must price exact prefill/fused/arena/decode/ctrl regions"
         );
+    }
+
+    /// Fused streamed MoE blocks (`qwen4exp`) with CPU sites admitted
+    /// (`LayerSite::Served`, `HostTier::Linked`) place their site publication
+    /// timelines according to backend capability:
+    /// - Unified decode backends with masked `routed_down_project` (Vulkan)
+    ///   dispatch `routed_stage_host` once (`routed_land == 0`) and emit a
+    ///   single conditional `TimelineNode::Publish` under `!POLICY_WHOLE` at
+    ///   the `land_gate` boundary before `Park(Site)` (`6` timeline nodes total:
+    ///   2 landing-import + 2 unified `land_gate`/`completed_gen` + `Publish` +
+    ///   `Park(Site)`).
+    /// - Non-unified backends (Metal) dispatch `routed_land` once
+    ///   (`routed_stage_host == 0`) and emit mutually exclusive early and
+    ///   post-land conditional `TimelineNode::Publish` nodes around `Park(Land)`
+    ///   and `Park(Site)`.
+    /// Both paths preserve exact `NativeGraphLayout` and `SizingOutline`
+    /// `plan_heap` and `topology_heap` agreement.
+    #[test]
+    fn vulkan_fused_streamed_moe_sited_block_places_site_publishes() {
+        use super::super::{GraphPark, GraphTimeline};
+        use crate::planning::{HostTier, fixtures};
+        use crate::programs::graph::sizing::SizingOutline;
+
+        let definition = fixtures::qwen4exp_fixture_definition_of(1, 64);
+        let manifest = fixtures::streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let selection = ComponentSelection { head: false, vision: false };
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+
+        for (backend, expected_stage_host, expected_land, expected_timelines, unified) in [
+            (BackendName::Vulkan, 1usize, 0usize, Some(6usize), true),
+            (BackendName::Metal, 0, 1, None, false),
+        ] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits)
+                .unwrap_or_else(|e| panic!("{backend:?}: derive fused MoE load failed: {e}"));
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: linked bank substrate failed: {e}"));
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{backend:?}: partial bank failed: {e}"));
+            assert!(
+                load.expert_bank().expect("bank").sited(0),
+                "{backend:?}: layer 0 must have CPU site admitted"
+            );
+            let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity)
+                .unwrap_or_else(|e| panic!("{backend:?}: state plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?}: program plan failed: {e}"));
+
+            let meta_certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: NativeGraphLayout certification failed: {e}"));
+            let sizing_certified = certify_target_family::<SizingOutline>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: SizingOutline certification failed: {e}"));
+
+            let whole_key = meta_certified.blocks[0]
+                .keys()
+                .copied()
+                .find(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole))
+                .expect("decode Whole stage must be certified");
+            let meta_layout = &meta_certified.blocks[0][&whole_key].layout;
+            let sizing_outline = &sizing_certified.blocks[0][&whole_key].layout;
+            assert_eq!(
+                sizing_outline.plan_heap(),
+                meta_layout.plan_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on plan_heap with conditional publishes"
+            );
+            assert_eq!(
+                sizing_outline.topology_heap(),
+                meta_layout.topology_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on topology_heap with conditional publishes"
+            );
+            if let Some(expected_timelines) = expected_timelines {
+                assert_eq!(
+                    sizing_outline.timeline_count(),
+                    expected_timelines,
+                    "{backend:?}: sited fused decode block timeline count mismatch"
+                );
+            }
+
+            let inputs = BlockGraphInputs::of_class(
+                &load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                meta_certified.outline.served(0),
+            );
+            let (draft, parks) = super::super::block::checked_block_graph_audit_ports_and_parks(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: fused sited decode port audit failed: {e}"));
+            assert_eq!(draft.entry_count("routed_route_streamed"), 1, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_stage_host"), expected_stage_host, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_land"), expected_land, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_output_sited"), 1, "{backend:?}");
+            let scope = load.expert_bank().expect("bank").layers()[0].scope;
+            let expected_parks = if unified {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Site }),
+                ]
+            } else {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Land }),
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Site }),
+                ]
+            };
+            assert_eq!(
+                parks,
+                expected_parks,
+                "{backend:?}: sited fused decode must emit expected site Publish/Park sequence"
+            );
+        }
     }
 }

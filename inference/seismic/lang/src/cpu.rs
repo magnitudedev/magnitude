@@ -31,3 +31,22 @@ pub const CPU_Q8_ROWS: u64 = 8;
 /// Most participants a CPU worker pool holds (`seismic_cpu::workers::Workers`),
 /// which bounds every `device.units` partition of a scratch buffer.
 pub const CPU_MAX_UNITS: u64 = 256;
+
+/// Whether the host CPU supports the native BF16 tiled projection engine
+/// (`avx512f + avx512bw + avx512bf16` on x86_64 Linux, powering Intel AMX-BF16
+/// and AMD Zen 4 AVX-512 BF16 tiled projections). Used by both `device.bf16_tiles`
+/// scratch sizing and `seismic_native_cpu::amx` dispatch so Q8-only CPUs never
+/// reserve BF16 tile scratch or dispatch unsupported instructions.
+#[inline(always)]
+pub fn host_bf16_tiles() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512bf16")
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        false
+    }
+}

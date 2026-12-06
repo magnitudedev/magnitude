@@ -65,6 +65,7 @@ kernel void routed_gate_up_part_gather(
     device routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]],
     device int *gather_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_GRID)]],
     device int *gather_one_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_ONE_GRID)]],
+    device int *gather_matrix_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_MATRIX_GRID)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint lane [[thread_index_in_simdgroup]]) {
     ROUTED_GATE_UP_GATHER_BODY
@@ -79,10 +80,18 @@ kernel void routed_gate_up_part_gathered_one(
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_PART_GATHERED
-template <uint ROWS, uint LANES, uint MATRIX>
+template <uint ROWS, uint LANES>
 kernel void routed_gate_up_part_gathered(
     ROUTED_GATE_UP_PART_PORTS,
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
-    ROUTED_GATE_UP_GATHERED_BODY
+    ROUTED_GATE_UP_GATHERED_BODY(false)
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_GATE_UP_PART_GATHERED_MATRIX
+template <uint ROWS, uint LANES, uint MATRIX>
+kernel void routed_gate_up_part_gathered_matrix(
+    ROUTED_GATE_UP_PART_PORTS,
+    device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
+    ROUTED_GATE_UP_GATHERED_BODY(true)
 }
 #endif

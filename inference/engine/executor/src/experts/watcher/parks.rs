@@ -1210,4 +1210,54 @@ mod tests {
             stopping.elapsed()
         );
     }
+
+    /// Under `POLICY_RESOLVED == 1 && POLICY_WHOLE == 0` on a boundary-parked
+    /// backend (Vulkan: `kept == true`), `routed_land` is skipped so no
+    /// `ParkKind::Land` is registered; the early conditional `Publish` right
+    /// after `routed_route_streamed` registers via `Parks::publish`, making
+    /// `Parks::published(layer, step)` true as soon as the device reaches that
+    /// publication so the CPU site pool claims and answers the site request
+    /// and unblocks `ParkKind::Site` without deadlocking.
+    #[test]
+    fn early_publish_under_resolved_not_whole_unblocks_sited_combine_park() {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let mut parks = parks(&device);
+        parks.kept = true;
+        let site = parks.layers[0].site.clone().unwrap();
+        let combine = ParkSite { layer: 0, kind: ParkKind::Site };
+
+        // Step 7 (`POLICY_RESOLVED == 1 && POLICY_WHOLE == 0`): early publish
+        // takes timeline value 1 right after `routed_route_streamed`, and
+        // `ParkKind::Site` before `routed_output_sited` takes value 3.
+        site.store(7, 0, constants::SITE_COUNT, 1);
+        site.request(7, 0);
+        parks.publish(1, 0, 7);
+        parks.register(3, 7, combine);
+        assert!(!parks.published(0, 7), "not yet visible before device reaches early publish");
+        assert!(!parks.settle(), "cannot settle before publication is reached");
+
+        parks.timeline.reach(1).unwrap();
+        assert!(parks.published(0, 7), "early publish must expose site request to CPU pool");
+        assert!(!parks.settle(), "CPU pool has not answered yet");
+
+        site.answer(7, 0, false);
+        assert!(parks.settle(), "answering published site request must open ParkKind::Site");
+        assert!(
+            parks.timeline.answered(3).unwrap(),
+            "ParkKind::Site (value 3) must be answered before device stalls at it"
+        );
+
+        // Contrast with missing publish (the old bug when `Publish` followed
+        // skipped `routed_land`): `published(0, 8)` stays false forever even
+        // once the GPU parks at `ParkKind::Site` (value 5).
+        site.store(8, 0, constants::SITE_COUNT, 1);
+        site.request(8, 0);
+        parks.register(5, 8, combine);
+        parks.timeline.reach(5).unwrap();
+        assert!(
+            !parks.published(0, 8),
+            "without a registered Publish, CPU site pool never sees the request"
+        );
+        assert!(!parks.settle(), "unanswered site request leaves ParkKind::Site parked");
+    }
 }

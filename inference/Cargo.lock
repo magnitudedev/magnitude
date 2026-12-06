@@ -2600,6 +2600,7 @@ dependencies = [
  "seismic-native-library",
  "seismic-native-tests",
  "seismic-std",
+ "seismic-vulkan",
 ]
 
 [[package]]

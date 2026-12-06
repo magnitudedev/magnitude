@@ -246,6 +246,11 @@ impl Claim {
         self.kind
     }
 
+    /// The store this claim belongs to.
+    pub fn store(&self) -> seismic::StoreIdentity {
+        self.ledger().store()
+    }
+
     pub fn bytes(&self) -> u64 {
         self.ledger().state().entry(self.id()).bytes
     }
@@ -444,8 +449,11 @@ impl Cached {
     pub fn value(&self, value: Value) {
         assert!(self.kind.valued(), "invariant violated: {:?} cache is valued", self.kind);
         let mut state = self.ledger().state();
-        state.entry(self.id()).value = value;
-        state.holdings += 1;
+        let entry = state.entry(self.id());
+        if entry.value != value {
+            entry.value = value;
+            state.holdings += 1;
+        }
     }
 
     /// What it still holds: claims may have taken some in process.
@@ -457,6 +465,14 @@ impl Cached {
     /// none for pooled cache, whose granules the pool frees.
     pub fn releasing(&self) -> u64 {
         self.ledger().state().entry(self.id()).releasing
+    }
+
+    /// Total live and deferred-releasing backing tracked for this entry under
+    /// one atomic ledger snapshot.
+    pub fn total_bytes(&self) -> u64 {
+        let mut state = self.ledger().state();
+        let entry = state.entry(self.id());
+        entry.bytes.saturating_add(entry.releasing)
     }
 
     /// What claims of the process took of it in process since its holder

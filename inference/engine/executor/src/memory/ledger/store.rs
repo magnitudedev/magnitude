@@ -558,14 +558,23 @@ impl DeviceLedgers {
                     host: None,
                 }
             }
-            (false, DeviceGrant::Own { capacity, free, cache_reserve }) => {
+            (false, DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }) => {
                 let host = self.host.read_after(at, Reading::host(sample.host()), after_idle);
                 let lag = own_lag(&self.device.store.identity, sample.host());
-                let device = self.device.read_after(
-                    at,
-                    Reading::device(capacity, free, lag).with_cache_reserve(cache_reserve),
-                    after_idle,
-                );
+                let mut reading = Reading::device(capacity, free, lag).with_cache_reserve(cache_reserve);
+                if pressure_cache_reserve {
+                    reading = reading.with_pressure_cache_reserve();
+                }
+                let device = self.device.read_after(at, reading, after_idle);
+                DeviceReading { device, host: Some(host) }
+            }
+            #[cfg(test)]
+            (false, DeviceGrant::Host)
+                if self.host.store.identity
+                    == seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xD5; 16])) =>
+            {
+                let device = self.device.read_after(at, Reading::host(sample.host()), after_idle);
+                let host = self.host.estimate();
                 DeviceReading { device, host: Some(host) }
             }
             (unified, grant) => {
@@ -585,6 +594,16 @@ impl DeviceLedgers {
         UnreadLedgers(Self { device: host.clone(), host, reached_host: None })
     }
 
+    /// The ledgers of a discrete device's own memory and host RAM in `scope`,
+    /// for a load of `shape`: a test's, read with [`DeviceGrant::Own`] without
+    /// opening a hardware device.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn discrete_in(scope: &Ledgers, shape: Arc<LoadShape>) -> UnreadLedgers {
+        let device = scope.view(seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0; 16])), shape.clone());
+        let host = scope.view(seismic::StoreIdentity::HostRam, shape);
+        UnreadLedgers(Self { device, host, reached_host: None })
+    }
+
     /// The changes of the scope these ledgers are in, which a sample paired
     /// with them is taken beside ([`Sample::try_now`]).
     pub fn changes(&self) -> &Arc<Changes> {
@@ -599,6 +618,12 @@ impl DeviceLedgers {
     /// Host RAM's ledger.
     pub fn host(&self) -> &Ledger {
         &self.host
+    }
+
+    /// Whether the device's own memory and host RAM are distinct stores
+    /// (discrete GPU rather than unified memory).
+    pub fn has_separate_host(&self) -> bool {
+        !Arc::ptr_eq(&self.device.store, &self.host.store)
     }
 
     /// The granule pool of `class` of the store `device` places `contract`
@@ -959,7 +984,7 @@ pub enum DeviceGrant {
     /// leaves, read in step with what the ledger counts, plus an elastic-cache
     /// reserve kept free for external contexts (e.g. CUDA primary context
     /// creation) without reducing `budget()` or resident admission.
-    Own { capacity: u64, free: u64, cache_reserve: u64 },
+    Own { capacity: u64, free: u64, cache_reserve: u64, pressure_cache_reserve: bool },
 }
 
 /// Each store's estimate as one reading of a device's stores left it
@@ -1056,6 +1081,16 @@ pub struct Held {
 }
 
 impl Held {
+    #[cfg(test)]
+    pub(super) fn from_claim(claim: Claim) -> Self {
+        let changes = claim.ledger().store.changes.clone();
+        Self {
+            claims: vec![claim],
+            unclaimed: Vec::new(),
+            changes,
+        }
+    }
+
     /// `make`, the allocation on the owner's thread, as one change
     /// ([`Changes::change`]) in its claim phase (an allocation past its
     /// claim takes cache as a claim does): handed the charges `device`'s
@@ -1171,19 +1206,40 @@ pub fn free<R>(claims: Vec<Claim>, free: impl FnOnce() -> R) -> R {
 /// ([`Self::claim_arena`]); the pooled holdings the load's granules back are
 /// carved from the load's headroom ([`Self::carve`]), their granules the
 /// pool entry's allocation. Nothing is recorded at first.
+struct RecordedClaim {
+    claim: Claim,
+    reserve: u64,
+}
+
 #[derive(Default)]
 pub struct Recorded {
-    claims: Vec<Claim>,
+    claims: Vec<RecordedClaim>,
 }
 
 impl Recorded {
-
     /// `held`, an allocation the load made as it started, joins the record.
     ///
     /// # Panics
     /// Where it is not a load's, the arena's or the state tables'
     /// allocation.
     pub fn record(&mut self, held: Held) {
+        self.record_inner(held, None, 0);
+    }
+
+    /// Like [`Self::record`], attaching a runtime-scratch `reserve` (bytes) to
+    /// the [`CommittedKind::Arena`] claim of `held` in `store`, so
+    /// [`Self::claim_arena`] preserves `reserve` exclusively on the claim whose
+    /// `entry()` backs those deferred allocations rather than letting earlier
+    /// arena claims (such as graph scratch) steal it.
+    ///
+    /// # Panics
+    /// Where `reserve > 0` and `held` contains no [`CommittedKind::Arena`]
+    /// claim in `store`, or where `held` contains an unsupported claim kind.
+    pub fn record_with_reserve(&mut self, held: Held, store: &seismic::StoreIdentity, reserve: u64) {
+        self.record_inner(held, Some(store), reserve);
+    }
+
+    fn record_inner(&mut self, held: Held, reserve_store: Option<&seismic::StoreIdentity>, mut reserve: u64) {
         for claim in held.claims {
             assert!(
                 matches!(
@@ -1196,8 +1252,23 @@ impl Recorded {
                 "invariant violated: a load records only its own, its arena's, its state tables' and its record backings' allocations, not {:?}",
                 claim.kind()
             );
-            self.claims.push(claim);
+            let claim_reserve = if reserve > 0
+                && claim.kind() == CommittedKind::Arena
+                && reserve_store.is_some_and(|store| claim.ledger().store.identity == *store)
+            {
+                std::mem::take(&mut reserve)
+            } else {
+                0
+            };
+            self.claims.push(RecordedClaim {
+                claim,
+                reserve: claim_reserve,
+            });
         }
+        assert_eq!(
+            reserve, 0,
+            "invariant violated: recorded reserve of {reserve} bytes matched no Arena claim in {reserve_store:?}"
+        );
     }
 
     /// `bytes` of the load's claims in `store` as a pooled holding of
@@ -1215,14 +1286,15 @@ impl Recorded {
         let mut ledger = self
             .claims
             .iter()
-            .find(|claim| claim.ledger().store.identity == *store)
-            .map(|claim| claim.ledger().clone());
+            .find(|recorded| recorded.claim.ledger().store.identity == *store)
+            .map(|recorded| recorded.claim.ledger().clone());
         for source in [CommittedKind::Backing(PoolClass::Records), CommittedKind::Load] {
-            for claim in self
+            for recorded in self
                 .claims
                 .iter()
-                .filter(|claim| claim.kind() == source && claim.ledger().store.identity == *store)
+                .filter(|recorded| recorded.claim.kind() == source && recorded.claim.ledger().store.identity == *store)
             {
+                let claim = &recorded.claim;
                 let mut state = claim.ledger().state();
                 let entry = *state.entry(claim.id());
                 let taken = left.min(entry.bytes - entry.allocated);
@@ -1233,7 +1305,7 @@ impl Recorded {
         }
         assert_eq!(left, 0, "invariant violated: a holding carves {bytes} bytes of a load's unallocated bytes in {store:?}");
         self.claims
-            .retain(|claim| !(claim.kind() == CommittedKind::Backing(PoolClass::Records) && claim.bytes() == 0));
+            .retain(|recorded| !(recorded.claim.kind() == CommittedKind::Backing(PoolClass::Records) && recorded.claim.bytes() == 0));
         let ledger = ledger.unwrap_or_else(|| panic!("invariant violated: a load records nothing in {store:?}"));
         let id = ledger.state().insert(Holding::Committed(kind), bytes);
         Claim::held(ledger, id, kind)
@@ -1241,25 +1313,29 @@ impl Recorded {
 
     /// The arena's claim: the [`CommittedKind::Arena`] allocations the load
     /// recorded in `ledger`'s store, its graph scratch and bound constants,
-    /// each holding exactly what its allocations charged
-    /// ([`Claim::fit_allocated`]). A group's class beyond one place is
-    /// claimed as the group opens, never here.
-    pub fn claim_arena(&mut self, ledger: &Ledger, mut reserve: u64) -> ArenaClaim {
+    /// each holding what its allocations charged plus any reserve explicitly
+    /// attached to that claim via [`Self::record_with_reserve`]
+    /// ([`Claim::fit_allocated_with_reserve`]). A group's class beyond one
+    /// place is claimed as the group opens, never here.
+    pub fn claim_arena(&mut self, ledger: &Ledger) -> ArenaClaim {
         let store = ledger.store();
-        let (mut arena, rest): (Vec<Claim>, Vec<Claim>) = std::mem::take(&mut self.claims)
+        let (arena, rest): (Vec<RecordedClaim>, Vec<RecordedClaim>) = std::mem::take(&mut self.claims)
             .into_iter()
-            .partition(|claim| claim.kind() == CommittedKind::Arena && claim.ledger().store.identity == store);
+            .partition(|recorded| recorded.claim.kind() == CommittedKind::Arena && recorded.claim.ledger().store.identity == store);
         self.claims = rest;
-        for claim in &mut arena {
-            let kept = claim.fit_allocated_with_reserve(reserve);
-            reserve = reserve.saturating_sub(kept);
-        }
-        ArenaClaim::of(arena)
+        let claims = arena
+            .into_iter()
+            .map(|mut recorded| {
+                recorded.claim.fit_allocated_with_reserve(recorded.reserve);
+                recorded.claim
+            })
+            .collect();
+        ArenaClaim::of(claims)
     }
 
     /// The record's claims, held for the domain's life.
     pub fn into_claims(self) -> Vec<Claim> {
-        self.claims
+        self.claims.into_iter().map(|recorded| recorded.claim).collect()
     }
 }
 
@@ -1314,6 +1390,15 @@ pub(crate) fn device_grant(
         }
         (total, dedicated)
     };
+    let granted_capacity = |store_id, grant: &seismic::Grant| {
+        let store_capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
+        match grant.bytes.by {
+            seismic::ReportedBy::DxgiLocalBudget | seismic::ReportedBy::VulkanHeapBudget => {
+                store_capacity.min(grant.bytes.value)
+            }
+            _ => store_capacity,
+        }
+    };
     match first.grant() {
         None => DeviceGrant::Host,
         Some(grant) => match grant.kind {
@@ -1343,33 +1428,31 @@ pub(crate) fn device_grant(
             }
             seismic::GrantKind::DeviceUnopened => {
                 let store_id = first.store();
-                let capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
-                let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left);
-                let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda => record_cuda_unopened_free(store_id, free),
+                let capacity = granted_capacity(store_id, &grant);
+                let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
+                let used = capacity.saturating_sub(free);
+                let (cache_reserve, pressure_cache_reserve) = match executor.backend() {
+                    seismic::BackendName::Cuda => (record_cuda_unopened_free(store_id, free), false),
                     seismic::BackendName::Vulkan => {
-                        crate::memory::supply::discrete_device_cache_reserve(capacity)
+                        (crate::memory::supply::discrete_device_cache_reserve(capacity, used), true)
                     }
-                    _ => 0,
+                    _ => (0, false),
                 };
-                DeviceGrant::Own { capacity, free, cache_reserve }
+                DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
             }
             seismic::GrantKind::DeviceOpened => {
                 let store_id = first.store();
-                let store_capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
-                let capacity = match grant.bytes.by {
-                    seismic::ReportedBy::DxgiLocalBudget => store_capacity.min(grant.bytes.value),
-                    _ => store_capacity,
-                };
+                let capacity = granted_capacity(store_id, &grant);
                 let free = grant_from_status().min(capacity);
-                let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda => measure_cuda_opened_reserve(store_id, free, capacity),
+                let used = capacity.saturating_sub(free);
+                let (cache_reserve, pressure_cache_reserve) = match executor.backend() {
+                    seismic::BackendName::Cuda => (measure_cuda_opened_reserve(store_id, free, capacity), false),
                     seismic::BackendName::Vulkan => {
-                        crate::memory::supply::discrete_device_cache_reserve(capacity)
+                        (crate::memory::supply::discrete_device_cache_reserve(capacity, used), true)
                     }
-                    _ => 0,
+                    _ => (0, false),
                 };
-                DeviceGrant::Own { capacity, free, cache_reserve }
+                DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
             }
         },
     }
@@ -1613,5 +1696,39 @@ mod tests {
             }
         }
         assert!(own.contains(&(seismic::BackendName::Metal, GrantKind::DeviceUnopened)), "{own:?}");
+    }
+
+    #[test]
+    fn vulkan_discrete_device_grant_applies_monotone_cache_reserve() {
+        let topology = recorded::rtx3090();
+        let vulkan = topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Vulkan && !executor_shares_host(&topology, exec))
+            .expect("RTX 3090 discrete Vulkan executor");
+        let device_path = vulkan.paths(Contract::DeviceOnly)[0];
+        let first = topology.access_path(device_path).expect("device path");
+        let store_id = first.store();
+        let store_cap = topology.store(store_id).expect("device store").capacity().value;
+        let capacity = match first.grant().expect("discrete Vulkan grant").bytes {
+            seismic::Reported { value, by: seismic::ReportedBy::VulkanHeapBudget | seismic::ReportedBy::DxgiLocalBudget } => {
+                store_cap.min(value)
+            }
+            _ => store_cap,
+        };
+
+        let scope = Ledgers::new();
+        let host = windows_host_sample(32 * seismic::fixtures::GB, 16 * seismic::fixtures::GB);
+        let mut sample = Sample::scripted(scope.changes(), host);
+        let low_free = capacity - capacity / 4;
+        sample.grant = Some(seismic::memory::Grant { left: low_free });
+        let DeviceGrant::Own { cache_reserve, pressure_cache_reserve, .. } = device_grant(&topology, vulkan, &sample) else {
+            panic!("expected Own grant for discrete Vulkan");
+        };
+        assert!(pressure_cache_reserve, "discrete Vulkan grant must enable projected-occupancy reserve");
+        assert_eq!(
+            cache_reserve,
+            crate::memory::supply::discrete_device_cache_reserve(capacity, capacity - low_free),
+        );
     }
 }

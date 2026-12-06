@@ -65,7 +65,7 @@ impl SublayerRows {
                         qualification_dynamic("target", label, "a mix site without streams")
                     })?;
                 Ok(Self {
-                    form: source.form(geometry.streams),
+                    form: source.form(),
                     streams: geometry.streams,
                     width: geometry.join_width(),
                 })
@@ -1002,15 +1002,15 @@ pub(super) fn tensor_f32(
         .map_err(|error| qualification(entry, bindings, error))
 }
 
-/// `rows` (`[M, PT * D]`) as the `[M, PT, D]` parts a readout entry reads,
-/// PT the entry's static (1 when it declares none).
+/// `rows` (`[M, form.parts * hidden]`) as the `[M, form.parts, hidden]` parts a
+/// readout entry reads.
 pub(super) fn readout_parts(
     rows: &Tensor,
-    statics: &std::collections::BTreeMap<String, u64>,
+    form: crate::operators::InputForm,
+    hidden: u64,
     entry: &'static str,
     bindings: &str,
 ) -> Result<Tensor, CatalogFailure> {
-    let parts = statics.get("PT").copied().unwrap_or(1);
     let [m, width] = rows.extents()[..] else {
         return Err(qualification_dynamic(
             entry,
@@ -1018,7 +1018,20 @@ pub(super) fn readout_parts(
             "readout rows are not a matrix",
         ));
     };
-    rows.reshape(&[m, parts, width / parts])
+    let expected = form.parts.checked_mul(hidden).ok_or_else(|| {
+        qualification_dynamic(entry, bindings, "readout width overflow")
+    })?;
+    if width != expected {
+        return Err(qualification_dynamic(
+            entry,
+            bindings,
+            format!(
+                "readout rows width {width} does not match {} * {hidden}",
+                form.parts
+            ),
+        ));
+    }
+    rows.reshape(&[m, form.parts, hidden])
         .map_err(|error| qualification_dynamic(entry, bindings, error))
 }
 
@@ -1588,5 +1601,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn readout_parts_reshapes_from_input_form_and_rejects_mismatches() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            seismic::BackendName::Cpu,
+        )
+        .unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let hidden = 64u64;
+
+        let single_rows =
+            semantic_ones(&charges, Element::f32(), &[2, hidden], "test", "single").unwrap();
+        let single = readout_parts(
+            &single_rows,
+            crate::operators::InputForm::SINGLE,
+            hidden,
+            "test",
+            "single",
+        )
+        .unwrap();
+        assert_eq!(single.extents(), &[2, 1, hidden]);
+
+        let multi_form = crate::operators::InputForm {
+            parts: 4,
+            normalized: false,
+        };
+        let multi_rows =
+            semantic_ones(&charges, Element::f32(), &[2, 4 * hidden], "test", "multi").unwrap();
+        let multi = readout_parts(&multi_rows, multi_form, hidden, "test", "multi").unwrap();
+        assert_eq!(multi.extents(), &[2, 4, hidden]);
+
+        assert!(
+            readout_parts(&single_rows, multi_form, hidden, "test", "mismatch").is_err(),
+            "readout_parts must reject width != form.parts * hidden"
+        );
+        let vector = semantic_ones(&charges, Element::f32(), &[hidden], "test", "rank1").unwrap();
+        assert!(
+            readout_parts(&vector, crate::operators::InputForm::SINGLE, hidden, "test", "rank1")
+                .is_err(),
+            "readout_parts must reject non-matrix inputs"
+        );
     }
 }

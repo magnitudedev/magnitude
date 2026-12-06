@@ -31,6 +31,9 @@ libc = "0.2"
 block2 = "0.6"
 seismic-threads.workspace = true
 
+[dev-dependencies]
+seismic-native-library.workspace = true
+
 [build-dependencies]
 # The formation build identity (`toolchain::FORMATION_BUILD`).
 magnitude-source-identity = { path = "../../../engine/source-identity" }

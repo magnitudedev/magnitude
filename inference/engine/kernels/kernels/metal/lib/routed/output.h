@@ -111,16 +111,17 @@ inline void output_project_gathered(device const uchar *expert_product, device c
             KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared, published);
         return;
     } else {
-        const uint multi_count = worklist->multi_count;
-        if (u < multi_count) {
+        const uint group_count = MATRIX ? worklist->matrix_count : worklist->multi_count;
+        if (u < group_count) {
             constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+            const uint entry_idx = worklist_group_slot<MATRIX>(worklist->capacity, u);
             project_gathered_expert<packets::W0, ROWS, LANES, SLOTS, uint(SEISMIC_DIM_F), H, RECIPE, false, MATRIX>(
                 expert_product, SEISMIC_EXPERT_PRODUCT_STRIDE_0, SEISMIC_EXPERT_PRODUCT_STRIDE_1,
-                SEISMIC_EXPERT_PRODUCT_STRIDE_2, worklist->entries[worklist->capacity - 1u - u], expert_down,
+                SEISMIC_EXPERT_PRODUCT_STRIDE_2, worklist->entries[entry_idx], expert_down,
                 tier_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared, published);
             return;
         }
-        if (u == multi_count && m_rows > 0) {
+        if (u == group_count && m_rows > 0) {
             if (tid < m_rows)
                 tg.products[tid] = tid * SLOTS + K;
             threadgroup_barrier(mem_flags::mem_threadgroup);

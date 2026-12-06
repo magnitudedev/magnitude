@@ -29,7 +29,9 @@ extern "C" __global__ void draft_convolve_input(SEISMIC_KERNEL_PARAMS) {
     const u32 block = static_cast<u32>(SEISMIC_PARAM_BLOCK);
     const u32 k_dim = static_cast<u32>(SEISMIC_DIM_K);
 
+    using OutEl = ELEMENT_OF(SEISMIC_RESULT_0);
     const u64 act_align_mask = 4ull * Act::bytes - 1ull;
+    const u64 out_align_mask = 4ull * OutEl::bytes - 1ull;
     const bool vec4 =
         col + 4ull <= width &&
         lane + 4u <= channels32 &&
@@ -41,7 +43,7 @@ extern "C" __global__ void draft_convolve_input(SEISMIC_KERNEL_PARAMS) {
         (reinterpret_cast<u64>(base) & 15ull) == 0ull &&
         SEISMIC_RESULT_0_STRIDE_1 == 1ull &&
         (SEISMIC_RESULT_0_STRIDE_0 & 3ull) == 0ull &&
-        (reinterpret_cast<u64>(result.stored(0)) & act_align_mask) == 0ull;
+        (reinterpret_cast<u64>(result.stored(0)) & out_align_mask) == 0ull;
 
     if (vec4) {
         const float *base_col = base + col;

@@ -59,7 +59,11 @@ fn slot_lists(
     match slot.mixer() {
         crate::MixerProgramSlot::Attention(binding) => {
             crate::operators::attention::graph::lists_history_tiles(binding)
-                && state.lists_history_tiles(backend, binding.shape.widths.width)
+                && state.lists_history_tiles(
+                    backend,
+                    binding.shape.widths.width,
+                    binding.selection.is_some(),
+                )
         }
         _ => false,
     }
@@ -1508,6 +1512,12 @@ impl GraphDraft for PortAuditDraft {
     fn timeline<N: seismic::timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role> {
         GraphDraft::timeline(&mut self.inner, node)
     }
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, seismic::LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        GraphDraft::publish_under(&mut self.inner, conditions)
+    }
     fn span_mark(&mut self) -> usize {
         GraphDraft::span_mark(&mut self.inner)
     }
@@ -1535,6 +1545,19 @@ pub(super) fn checked_block_graph_audit_ports(
     tap: Option<(u64, TapPositions)>,
     inputs: BlockGraphInputs<'_>,
 ) -> Result<NativeGraphMetadata, String> {
+    checked_block_graph_audit_ports_and_parks(backend, slot, tap, inputs).map(|(draft, _)| draft)
+}
+
+/// Build the block graph for `inputs`, verifying every external/input port is
+/// bound at runtime, and return both the metadata draft and its ordered park
+/// and publication timeline entries.
+#[cfg(test)]
+pub(super) fn checked_block_graph_audit_ports_and_parks(
+    backend: BackendName,
+    slot: TargetBlockProgramSlot,
+    tap: Option<(u64, TapPositions)>,
+    inputs: BlockGraphInputs<'_>,
+) -> Result<(NativeGraphMetadata, Vec<GraphTimeline>), String> {
     let entries = CheckedBlockEntries::new(inputs.state, backend, slot).map_err(|e| e.to_string())?;
     let mut graph = PortAuditDraft::new(backend);
     let (mut weights, mut constants, mut banks, mut parks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1628,16 +1651,20 @@ pub(super) fn checked_block_graph_audit_ports(
     }
     if let Some(crate::operators::routed::streamed::UnifiedDecodePorts {
         front_sources,
+        front_sources_host,
         back_sources,
         file_sources,
         ready_slot,
         land_gate: _,
+        host_done: _,
         completed_gen: _,
         mask_hits_back: _,
+        direct_tier: _,
         file_gate: _,
     }) = &unified_decode
     {
         bound.insert(front_sources.ordinal());
+        bound.insert(front_sources_host.ordinal());
         bound.insert(back_sources.ordinal());
         bound.insert(file_sources.ordinal());
         bound.insert(ready_slot.ordinal());
@@ -1698,7 +1725,7 @@ pub(super) fn checked_block_graph_audit_ports(
     if !unbound.is_empty() {
         return Err(format!("declared ports never bound at runtime: {unbound:?}"));
     }
-    Ok(graph.inner)
+    Ok((graph.inner, parks.into_iter().map(|(node, _)| node).collect()))
 }
 
 /// The storage and constants of block `block_index`'s whole graph of

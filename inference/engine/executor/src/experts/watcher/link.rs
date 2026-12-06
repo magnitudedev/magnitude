@@ -863,7 +863,7 @@ fn post_stage(
     let (directory, groups, layers) = (&mut core.directory, &core.groups, &core.layers);
     let signal_value = stage_word(target_step, slot);
     let signal_index = (expert as u64) * MAP_WORDS + MAP_STAGE;
-    let signal_word = layers[rep].map.tensor().clone();
+    let signal_word = layers[rep].map.signal_tensor().clone();
     let posted = copier.copies.post_tracked_within(depth, priority, || {
         let tier = directory.hold_tier(layer, expert).expect("a selected staging candidate's tier record is kept");
         let transfer_id = shared.transport.register_hint(

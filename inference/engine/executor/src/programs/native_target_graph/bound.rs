@@ -108,6 +108,7 @@ impl BankRun {
         index: usize,
         rows: u64,
         mask_hits_back: bool,
+        direct_tier: bool,
     ) -> Result<crate::experts::UnifiedDecodeFlight, String> {
         let layer = self
             .bank
@@ -115,7 +116,7 @@ impl BankRun {
             .block_layer(index)
             .ok_or_else(|| format!("target block {index} has no streamed routed layer"))?;
         self.bank
-            .prepare_unified_decode_flight(layer, self.sequence, rows, mask_hits_back)
+            .prepare_unified_decode_flight(layer, self.sequence, rows, mask_hits_back, direct_tier)
     }
 
     /// If prefill copies host-tier experts into VRAM scratch via hardware DMA
@@ -885,9 +886,6 @@ impl BoundTargetGraphs {
         match &self.prepared.block_attn_res {
             Some(bar) => super::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
                 self.prepared.passes.region,
-                bar.hidden,
-                bar.schedule.max_sources,
-                bar.schedule.max_bank,
                 self.prepared.max_segments.max(1),
                 bar.schedule.blocks.len(),
             ),
@@ -898,6 +896,9 @@ impl BoundTargetGraphs {
     pub(crate) fn constant_bytes(&self) -> Result<u64, &'static str> {
         let mut bytes = Some(0u64);
         self.visit_constants(&mut |tensor| bytes = bytes.and_then(|bytes| bytes.checked_add(tensor.storage_bytes())));
+        if let Some(bar) = &self.block_attn_res {
+            bytes = bytes.and_then(|b| b.checked_add(bar.workspace_arena_bytes()));
+        }
         let scratch = self
             .runtime_scratch_bytes()
             .map_err(|_| "target graph runtime scratch charge overflows")?;

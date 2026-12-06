@@ -351,10 +351,9 @@ impl ReadTopology<f64> {
 }
 
 impl<R> ReadTopology<R> {
-    /// How the sublayer's consumer entry forms its input over `streams`
-    /// residual streams (`InputForm::read`).
-    fn form(&self, streams: u64) -> InputForm {
-        InputForm::read(matches!(self, Self::Mix { .. }), streams)
+    /// How the sublayer's consumer entry forms its input (`InputForm::read`).
+    fn form(&self) -> InputForm {
+        InputForm::read(matches!(self, Self::Mix { .. }))
     }
 }
 
@@ -844,9 +843,6 @@ impl BlockSublayers<'_> {
             Some(sublayer) => {
                 let (topology, numbers) = match sublayer.op {
                     FeedForward::Dense(operator) => {
-                        if let Some(SublayerSource::Mix(_)) = sublayer.input {
-                            return Err("a dense feed-forward over low-rank streams".into());
-                        }
                         let (expansion, numbers) = dense_ffn::graph::split(load, scope, &operator.up)?;
                         let post_norm = post_norm(sublayer.output, output_scales.feed_forward);
                         (FeedForwardTopology::Dense { expansion, post_norm }, FeedForwardNumbers::Dense(numbers))
@@ -1036,7 +1032,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 let inject = site.inject.ok_or("a sublayer's mix site without inject values")?;
                 Ok(SublayerRead {
                     input: site.partials,
-                    form: read.form(geometry.streams),
+                    form: read.form(),
                     join: Join::streams(geometry, inject, Some("M")),
                     pre: None,
                 })
@@ -1060,7 +1056,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 )?;
                 Ok(SublayerRead {
                     input: site.input,
-                    form: read.form(geometry.streams),
+                    form: read.form(),
                     join: Join::streams(geometry, site.join, Some("M")),
                     pre: site.pre,
                 })
@@ -1092,7 +1088,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     .clone();
                 Ok(SublayerRead {
                     input: carry.rows.clone(),
-                    form: read.form(geometry.streams),
+                    form: read.form(),
                     join: Join::streams(geometry, join_values, Some("M")),
                     pre: pre.map(|port| port.tensor().clone()),
                 })
@@ -1134,8 +1130,18 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     None,
                     (&mut *weights, &mut *constants),
                 )?;
-                let (mixed, ports, controls) =
-                    attention(graph, entries, topology, numbers, &attention_weights, constants, input, hidden, &join)?;
+                let (mixed, ports, controls) = attention(
+                    graph,
+                    entries,
+                    topology,
+                    numbers,
+                    &attention_weights,
+                    constants,
+                    input,
+                    hidden,
+                    &join,
+                    None,
+                )?;
                 let read = controls.read.ok_or("attention read controls are absent")?;
                 (
                     mixed,
@@ -1303,7 +1309,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             (Some((read, topology)), Some(entries)) => (*read, topology, entries),
             _ => return Err("target block feed-forward and its kernel entries disagree".into()),
         };
-        let output = match (topology, &self.numbers.feed_forward, entries) {
+        match (topology, &self.numbers.feed_forward, entries) {
             (
                 FeedForwardTopology::Dense { expansion, post_norm },
                 Some(FeedForwardNumbers::Dense(numbers)),
@@ -1311,45 +1317,27 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             ) => {
                 let carry = carry.as_ref().ok_or("a dense feed-forward reads no residual carry")?;
                 let mixed = &carry.rows;
-                let dense = |graph: &mut G,
-                             weights: &mut Vec<(WeightPort, NativePort)>,
-                             constants: &mut Vec<GraphConstant>,
-                             input: &WorkflowTensor,
-                             sum: &WorkflowTensor| {
-                    dense(
-                        graph, entries, *expansion, numbers, planned, scope, weights, constants, input, sum, rows, None,
-                        epsilon, post_norm.as_ref(),
-                    )
-                };
-                match read {
-                    None | Some(ReadTopology::Norm) => dense(graph, weights, constants, mixed, mixed)?,
-                    // Over Sinkhorn streams the dense branch sums onto zeros.
-                    Some(read @ ReadTopology::Sinkhorn(_)) => {
-                        let (joined, ()) = self.sinkhorn_branch(
-                            graph,
-                            read,
-                            streams,
-                            carry,
-                            weights,
-                            constants,
-                            false,
-                            |graph, weights, constants, input| {
-                                let zeros = GraphConstant::row_zeros(
-                                    graph,
-                                    Element::f32(),
-                                    rows.clone(),
-                                    &numbers.hidden,
-                                    Some("M"),
-                                )?;
-                                let branch = dense(graph, weights, constants, input, zeros.port().tensor())?;
-                                constants.push(zeros);
-                                Ok((branch, ()))
-                            },
-                        )?;
-                        return Ok((joined, None));
-                    }
-                    Some(ReadTopology::Mix { .. }) => return Err("a dense feed-forward over low-rank streams".into()),
-                }
+                let read = read.unwrap_or(ReadTopology::Norm);
+                let SublayerRead { input: input_rows, form, join, pre } =
+                    self.read(graph, read, streams, 1, carry, weights, constants)?;
+                let output = dense(
+                    graph,
+                    entries,
+                    *expansion,
+                    numbers,
+                    planned,
+                    scope,
+                    weights,
+                    constants,
+                    SublayerInput { rows: &input_rows, form },
+                    mixed,
+                    &join,
+                    rows,
+                    None,
+                    epsilon,
+                    post_norm.as_ref(),
+                )?;
+                return Ok((carried(output, pre), None));
             }
             (
                 FeedForwardTopology::Routed(topology),
@@ -1463,10 +1451,8 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 )?;
                 return Ok((carried(output, pre), sequence));
             }
-            _ => return Err("target block feed-forward and its kernel entries disagree".into()),
-        };
-        let pre = carry.and_then(|c| c.pre);
-        Ok((ResidualCarry { rows: output, pre }, None))
+            _ => Err("target block feed-forward and its kernel entries disagree".into()),
+        }
     }
 
     /// A feed-forward branch behind its Sinkhorn site: `branch` runs over

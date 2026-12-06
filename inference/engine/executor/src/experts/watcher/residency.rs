@@ -35,9 +35,171 @@ use crate::experts::directory::{MissCurve, Point};
 use crate::experts::interest::{Launched, Ledger, Told};
 use crate::experts::yielding::Yielding;
 use magnitude_kernels::constants;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, MutexGuard};
 use std::time::Instant;
+
+/// Bounded row batch ingested per background `Residency::keep` turn from a
+/// completed prompt's `Told::PromptRoutes` payload so `residency`'s lock is
+/// never held for more than ~0.5 ms.
+const PROMPT_ROUTES_SLICE_ROWS: usize = 128;
+
+/// Hard byte cap on queued `Told::PromptRoutes` payloads awaiting background
+/// ingestion under continuous prefill so memory stays strictly bounded.
+const MAX_PENDING_PROMPT_ROUTES_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) struct PendingPromptRoutes {
+    tokens: Box<[crate::operation::TokenId]>,
+    row_requests: Box<[Option<crate::operation::RequestId>]>,
+    unique_requests: Box<[crate::operation::RequestId]>,
+    layer_routes: Vec<Vec<u16>>,
+    selected: usize,
+    cursor: usize,
+}
+
+impl PendingPromptRoutes {
+    fn new(
+        tokens: Box<[crate::operation::TokenId]>,
+        row_requests: Box<[Option<crate::operation::RequestId>]>,
+        layer_routes: Vec<Vec<u16>>,
+        selected: usize,
+    ) -> Self {
+        let mut unique: Vec<crate::operation::RequestId> = row_requests.iter().copied().flatten().collect();
+        unique.sort_unstable();
+        unique.dedup();
+        Self {
+            tokens,
+            row_requests,
+            unique_requests: unique.into_boxed_slice(),
+            layer_routes,
+            selected,
+            cursor: 0,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.tokens.len().saturating_mul(std::mem::size_of::<crate::operation::TokenId>())
+            .saturating_add(self.row_requests.len().saturating_mul(std::mem::size_of::<Option<crate::operation::RequestId>>()))
+            .saturating_add(self.unique_requests.len().saturating_mul(std::mem::size_of::<crate::operation::RequestId>()))
+            .saturating_add(
+                self.layer_routes
+                    .iter()
+                    .map(|v| v.len().saturating_mul(std::mem::size_of::<u16>()))
+                    .sum::<usize>(),
+            )
+    }
+}
+
+/// Byte-bounded FIFO backlog of immutable `Told::PromptRoutes` payloads with
+/// O(1) bounded `skip_history` tracking:
+/// - `queued_requests` refcounts payloads per `RequestId`, so `skip_history`
+///   only ever tracks requests currently present in `queue` (purged on eviction
+///   or drain completion — never an unbounded tombstone set).
+/// - Requests that close OR begin decode are marked in `skip_history` so
+///   remaining older deferred prompt slices never append out-of-order prompt
+///   tokens after newer decode tokens in `per_request`.
+pub(super) struct PromptRouteBacklog {
+    queue: VecDeque<PendingPromptRoutes>,
+    queued_bytes: usize,
+    max_bytes: usize,
+    queued_requests: HashMap<crate::operation::RequestId, usize>,
+    skip_history: HashSet<crate::operation::RequestId>,
+}
+
+impl PromptRouteBacklog {
+    pub(super) fn new() -> Self {
+        Self::with_max_bytes(MAX_PENDING_PROMPT_ROUTES_BYTES)
+    }
+
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            queued_bytes: 0,
+            max_bytes,
+            queued_requests: HashMap::new(),
+            skip_history: HashSet::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn release_item(&mut self, item: &PendingPromptRoutes) {
+        self.queued_bytes = self.queued_bytes.saturating_sub(item.byte_len());
+        for &req in item.unique_requests.iter() {
+            if let Some(count) = self.queued_requests.get_mut(&req) {
+                *count -= 1;
+                if *count == 0 {
+                    self.queued_requests.remove(&req);
+                    self.skip_history.remove(&req);
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, item: PendingPromptRoutes, ledger: &mut Ledger) {
+        let bytes = item.byte_len();
+        if bytes > self.max_bytes {
+            for &req in item.unique_requests.iter() {
+                if self.queued_requests.contains_key(&req) {
+                    if self.skip_history.insert(req) {
+                        ledger.clear_request_history(req);
+                    }
+                } else {
+                    ledger.clear_request_history(req);
+                }
+            }
+            return;
+        }
+        while self.queued_bytes.saturating_add(bytes) > self.max_bytes {
+            let Some(evicted) = self.queue.pop_front() else {
+                break;
+            };
+            for &req in evicted.unique_requests.iter() {
+                if !self.skip_history.contains(&req) {
+                    ledger.clear_request_history(req);
+                }
+            }
+            self.release_item(&evicted);
+        }
+        for &req in item.unique_requests.iter() {
+            *self.queued_requests.entry(req).or_insert(0) += 1;
+        }
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        self.queue.push_back(item);
+    }
+
+    fn mark_skip_history(&mut self, request: crate::operation::RequestId, ledger: &mut Ledger) {
+        if self.queued_requests.contains_key(&request) && self.skip_history.insert(request) {
+            ledger.clear_request_history(request);
+        }
+    }
+
+    fn drain_slice(&mut self, ledger: &mut Ledger, max_rows: usize) -> bool {
+        if let Some(front) = self.queue.front_mut() {
+            let end = (front.cursor + max_rows).min(front.tokens.len());
+            if front.cursor < end {
+                ledger.observe_prompt_slice(
+                    &front.tokens,
+                    &front.row_requests,
+                    &front.layer_routes,
+                    front.selected,
+                    front.cursor..end,
+                    &self.skip_history,
+                );
+            }
+            front.cursor = end;
+            if front.cursor >= front.tokens.len() {
+                if let Some(done) = self.queue.pop_front() {
+                    self.release_item(&done);
+                }
+            }
+        }
+        !self.queue.is_empty()
+    }
+}
 
 /// The policy words a run's encoding reads, as residency stages them
 /// ([`Residency::publish_policy`]): each streamed layer's, and whether a
@@ -78,6 +240,10 @@ pub(super) struct Residency {
     /// events, and consumed by both Path 1 (`Prefetch`) and Path 0 (`LinkMover`).
     pub(super) ledger: Ledger,
     pub(super) inbox: Receiver<Told>,
+    /// Deferred `Told::PromptRoutes` payloads drained in bounded row slices on
+    /// `Residency::keep` between prefill groups so neither `Requests::serve`
+    /// nor `Residency::keep` ever stalls an active prompt or decode step.
+    pub(super) pending_prompt_routes: PromptRouteBacklog,
     pub(super) prefetch: Prefetch,
     pub(super) scratch: Scratch,
     /// Unified Path 0 (`RAM -> VRAM`) link mover: write-backs, `NameLedger`-driven
@@ -223,7 +389,7 @@ impl Drop for Held<'_> {
         if settle && self.publish_on_drop {
             guard.publish_held();
         }
-        let mut owed = std::mem::take(&mut guard.owed);
+        let mut owed = guard.owed.take_for_drop(self.publish_on_drop);
         let deferred_records = std::mem::take(&mut owed.deferred_records);
         // Release residency and `NoBlockingAllocationGuard` before dropping
         // replaced views (whose final `SlabHold`/`Allocation` drop may touch
@@ -252,12 +418,16 @@ pub(super) struct Turn {
     /// one immediate follow-up turn without parking to drain any `Told` or
     /// traffic work deferred behind the resize).
     answered_resize: bool,
+    /// More deferred `Told::PromptRoutes` row slices remain to be ingested
+    /// while no scratch prompt group is actively running.
+    more_prompt_routes: bool,
 }
 
 /// Outcome of a single [`Residency::turn`] pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct TurnOutcome {
     pub(super) answered_resize: bool,
+    pub(super) more_prompt_routes: bool,
 }
 
 /// RAII turn guard for [`Residency::turn`]: guarantees
@@ -325,7 +495,7 @@ impl Residency {
             if shared.life.stopping() {
                 return;
             }
-            let mut answered_resize = false;
+            let mut outcome = TurnOutcome::default();
             if shared.life.ended().is_none() {
                 // Prioritize pending `ResizeHandoff` requests over background
                 // telemetry feeding so bank shrinks never stall behind a
@@ -344,9 +514,9 @@ impl Residency {
                         copier.as_ref().and_then(|_| shared.telemetry.decoded_since(&mut decoded_steps))
                     }
                 };
-                answered_resize = Self::tend(&residency, copier.as_ref(), decoded.as_ref()).answered_resize;
+                outcome = Self::tend(&residency, copier.as_ref(), decoded.as_ref());
             }
-            if !shared.resizing.is_pending() && !answered_resize {
+            if !shared.resizing.is_pending() && !outcome.answered_resize && !outcome.more_prompt_routes {
                 events.wait(seen);
             }
         }
@@ -413,11 +583,33 @@ impl Residency {
                 break;
             }
         }
-        TurnOutcome { answered_resize: turn.answered_resize }
+        TurnOutcome {
+            answered_resize: turn.answered_resize,
+            more_prompt_routes: turn.more_prompt_routes,
+        }
     }
 
     /// A turn's jobs, in order ([`Self::tend`]).
-    pub(super) const TURN: [Job<'static>; 5] = [&Self::learn, &Self::promote, &Self::clear, &Self::hasten, &Self::publish_turn];
+    pub(super) const TURN: [Job<'static>; 6] = [
+        &Self::learn,
+        &Self::promote,
+        &Self::clear,
+        &Self::hasten,
+        &Self::learn_prompt_routes,
+        &Self::publish_turn,
+    ];
+
+    /// Ingest one bounded row slice of deferred `Told::PromptRoutes` payloads
+    /// on the background `Residency::keep` thread when no scratch prompt group
+    /// is actively running, so `residency`'s lock is never held for more than
+    /// ~0.5 ms and prefill/decode request servicing never stalls.
+    fn learn_prompt_routes(&mut self, turn: &mut Turn, _: Option<&Copier>, _: Option<&MissCurve>) -> bool {
+        if self.shared.steps.scratch_running() || self.pending_prompt_routes.is_empty() {
+            return true;
+        }
+        turn.more_prompt_routes = self.pending_prompt_routes.drain_slice(&mut self.ledger, PROMPT_ROUTES_SLICE_ROWS);
+        true
+    }
 
     /// A growth's slots joined, the steps the frontier passed retired, the
     /// landings that ended learned and the tier's reserve kept; then a
@@ -482,6 +674,20 @@ impl Residency {
                 }
                 self.prefetch.prune_evicted_prefetches(&mut self.core, &self.shared);
             }
+            if let Told::Began { launch: Launched::Decode { rows, .. }, .. } = &event {
+                for row in rows.iter() {
+                    self.pending_prompt_routes.mark_skip_history(row.request, &mut self.ledger);
+                }
+            }
+            if let Told::PromptRoutes { tokens, row_requests, layer_routes, selected } = event {
+                if !tokens.is_empty() && selected > 0 && !layer_routes.is_empty() {
+                    self.pending_prompt_routes.push(
+                        PendingPromptRoutes::new(tokens, row_requests, layer_routes, selected),
+                        &mut self.ledger,
+                    );
+                }
+                continue;
+            }
             let _ = self.ledger.tell(event);
             if began_step.is_some() || draft_tokens {
                 let core_layers = &self.core.layers;
@@ -507,6 +713,7 @@ impl Residency {
             }
             let _ = completed;
             if let Some(request) = closed_request {
+                self.pending_prompt_routes.mark_skip_history(request, &mut self.ledger);
                 self.core.directory.clear_token_reads();
                 self.shared.telemetry.engagement().on_draft_window(false, Instant::now());
                 self.prefetch.prune_evicted_prefetches(&mut self.core, &self.shared);
@@ -611,12 +818,8 @@ impl Residency {
     /// Unified Path 0 (`LinkMover`): write-backs, `NameLedger`-driven
     /// opportunistic DMA staging, and `Reuse`-ranked permanent promotions.
     fn promote(&mut self, turn: &mut Turn, copier: Option<&Copier>, decoded: Option<&MissCurve>) -> bool {
-        if seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
-            && !self.shared.resizing.is_pending()
-        {
-            return true;
-        }
-        let held = self.traffic_held();
+        let held = self.traffic_held()
+            || seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D);
         let drive_in_flight = self.prefetch.in_flight();
         let progressed = copier.is_some_and(|copier| {
             self.link.advance(
@@ -642,12 +845,8 @@ impl Residency {
 
     /// Drive Path 1 (`Prefetch`), cover reads, and prompt-group hastening.
     fn hasten(&mut self, turn: &mut Turn, _: Option<&Copier>, _: Option<&MissCurve>) -> bool {
-        if seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
-            && !self.shared.resizing.is_pending()
-        {
-            return true;
-        }
-        let held = self.traffic_held();
+        let held = self.traffic_held()
+            || seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D);
         let paused = held || self.asked.is_some() || self.shared.resizing.is_pending();
         if paused {
             self.prefetch.cancel_cover();
@@ -747,7 +946,10 @@ impl Residency {
         if read.any {
             self.prefetch.pass(&mut self.core, &mut self.ledger, shared, None);
         }
-        let paused = self.traffic_held() || self.asked.is_some() || shared.resizing.is_pending();
+        let paused = self.traffic_held()
+            || self.asked.is_some()
+            || shared.resizing.is_pending()
+            || seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D);
         if paused {
             self.prefetch.cancel_cover();
         }
@@ -1132,6 +1334,9 @@ impl Residency {
                     policy.store(constants::POLICY_WHOLE as usize, i32::from(layer.whole));
                     policy.store(constants::POLICY_RESOLVED as usize, i32::from(layer.resolved));
                     policy.store(constants::POLICY_HOME as usize, layer.home);
+                    if let Some(mirror) = &shared.mirror {
+                        mirror.mark_policy_dirty(index);
+                    }
                 }
             })
         });
@@ -1240,23 +1445,37 @@ impl Residency {
                 if index == 0 && !self.logged_initial_lines && adjusted.is_some() {
                     let word = |of: usize| policy_words.iter().find_map(|&(word, value)| (word == of).then_some(value));
                     let layout = &crate::assessment::POLICY_LAYOUT;
-                    initial_log = Some((dma_mode == DecodeDmaMode::Layer, ce_min, word(layout.link), word(layout.link_contended), word(layout.cpu)));
+                    let adj = adjusted.as_ref().unwrap();
+                    initial_log = Some((
+                        dma_mode == DecodeDmaMode::Layer,
+                        ce_min,
+                        word(layout.link),
+                        word(layout.link_contended),
+                        word(layout.cpu),
+                        adj.gpu.dma_ns().round() as u64,
+                        adj.host.contended_memory().map(|t| t.get().round() as u64),
+                        adj.gpu.contended_link.map(|t| t.get().round() as u64),
+                        adj.host.cpu.map(|c| c.expert.one.get().round() as u64),
+                    ));
                 }
                 policy_words
             })
             .collect::<Vec<_>>();
-        if let Some((unified_dma, ce_min, link_ns, link_contended_ns, cpu_ns)) = initial_log {
+        if let Some((unified_dma, ce_min, link_ns, link_contended_ns, cpu_ns, dma_raw_ns, joint_raw_ns, contended_raw_ns, cpu_raw_ns)) = initial_log {
             self.logged_initial_lines = true;
-            tracing::info!("expert pricing (layer 0): unified_dma={unified_dma} POLICY_CE_MIN_EXPERTS={ce_min} POLICY_LINK_NS={link_ns:?} POLICY_LINK_CONTENDED_NS={link_contended_ns:?} POLICY_CPU_NS={cpu_ns:?}");
+            tracing::info!("expert pricing (layer 0): unified_dma={unified_dma} POLICY_CE_MIN_EXPERTS={ce_min} POLICY_LINK_NS={link_ns:?} POLICY_LINK_CONTENDED_NS={link_contended_ns:?} POLICY_CPU_NS={cpu_ns:?} raw_dma_ns={dma_raw_ns} raw_joint_ns={joint_raw_ns:?} raw_contended_ns={contended_raw_ns:?} raw_cpu_ns={cpu_raw_ns:?}");
         }
         if self.lines.as_ref() == Some(&words) {
             return;
         }
         let layers = &self.core.layers;
         self.shared.steps.unbegun(|_| {
-            for (layer, words) in layers.iter().zip(&words) {
+            for (index, (layer, words)) in layers.iter().zip(&words).enumerate() {
                 for &(word, value) in words {
                     layer.policy.store(word, value);
+                }
+                if let Some(mirror) = &self.shared.mirror {
+                    mirror.mark_policy_dirty(index);
                 }
             }
         });
@@ -1740,5 +1959,142 @@ mod tests {
         let served = adjusted.serve(Pass::Decode, &[], &vec![Miss { rows: 1., ready_seconds: 0. }; 4]);
         assert_eq!(served.sites.iter().filter(|&&s| s == Site::Cpu).count(), 0, "{served:?}");
         assert_eq!(served.sites.iter().filter(|&&s| s == Site::Link).count(), 4, "{served:?}");
+    }
+
+    #[test]
+    fn prompt_route_backlog_bounds_tombstones_under_eviction_and_preserves_decode_order() {
+        use crate::experts::interest::{Launched, Ledger, Told};
+        use crate::operation::{RequestId, TokenId};
+        let make_item = |toks: &[u32], req: RequestId| {
+            super::PendingPromptRoutes::new(
+                toks.iter().copied().map(TokenId).collect::<Vec<_>>().into_boxed_slice(),
+                vec![Some(req); toks.len()].into_boxed_slice(),
+                vec![vec![1u16; toks.len() * 2], vec![2u16; toks.len() * 2]],
+                2,
+            )
+        };
+        let one_bytes = make_item(&[1, 2, 3, 4], RequestId(1)).byte_len();
+        let time = crate::experts::horizon::Time::new(&[vec![64]], 8);
+        let stands = crate::experts::interest::Stands::new(time.clone());
+        let mut ledger = Ledger::new(vec![0, 0], 4, time, stands);
+        let mut backlog = super::PromptRouteBacklog::with_max_bytes(one_bytes * 2);
+
+        // Repeated closes + continuous prefill eviction while FIFO stays nonempty:
+        // skip_history must stay strictly bounded by queued_requests (never unbounded).
+        for id in 1..=20u64 {
+            let req = RequestId(id);
+            backlog.push(
+                make_item(&[10 + id as u32, 20 + id as u32, 30 + id as u32, 40 + id as u32], req),
+                &mut ledger,
+            );
+            backlog.mark_skip_history(req, &mut ledger);
+            // Closing an unknown / already-evicted request is a no-op.
+            backlog.mark_skip_history(RequestId(10_000 + id), &mut ledger);
+            assert!(backlog.queued_bytes <= one_bytes * 2);
+            assert!(backlog.skip_history.len() <= backlog.queued_requests.len());
+            assert!(backlog.skip_history.len() <= 2);
+        }
+        assert_eq!(backlog.queue.len(), 2);
+        assert_eq!(backlog.queue[0].row_requests[0], Some(RequestId(19)));
+        assert_eq!(backlog.queue[1].row_requests[0], Some(RequestId(20)));
+
+        // Eviction of deferred prompt rows for a request must clear its prior
+        // per_request prefix so a later observation cannot falsely match across
+        // the evicted gap.
+        let evict_req = RequestId(77);
+        let mut evict_backlog = super::PromptRouteBacklog::with_max_bytes(one_bytes);
+        evict_backlog.push(make_item(&[300, 301, 302, 303], evict_req), &mut ledger);
+        assert!(evict_backlog.drain_slice(&mut ledger, 2));
+        assert_eq!(ledger.request_history_tokens(evict_req), vec![TokenId(300), TokenId(301)]);
+        // Pushing another full-size payload evicts evict_req's remaining [302, 303].
+        evict_backlog.push(make_item(&[400, 401, 402, 403], RequestId(78)), &mut ledger);
+        assert!(ledger.request_history_tokens(evict_req).is_empty());
+
+        // Decode arriving between deferred prompt slices: production calls
+        // mark_skip_history on EVERY decode Began while old payloads remain
+        // queued. Only the first transition into skip mode clears pre-gap
+        // [100, 101]; subsequent decode Began calls and eviction of already-
+        // skipped rows must preserve live decode history [200, 201].
+        let mut decode_backlog = super::PromptRouteBacklog::with_max_bytes(one_bytes * 2);
+        let live_req = RequestId(99);
+        decode_backlog.push(make_item(&[100, 101, 102, 103], live_req), &mut ledger);
+
+        // Drain first 2 prompt rows [100, 101].
+        assert!(decode_backlog.drain_slice(&mut ledger, 2));
+        assert_eq!(ledger.request_history_tokens(live_req), vec![TokenId(100), TokenId(101)]);
+        for (step, tok) in [(1u64, TokenId(200)), (2u64, TokenId(201))] {
+            // Production calls mark_skip_history on EVERY decode Began while
+            // old deferred prompt rows [102, 103] remain queued.
+            decode_backlog.mark_skip_history(live_req, &mut ledger);
+            ledger.tell(Told::Began {
+                step,
+                launch: Launched::Decode {
+                    rows: Box::new([crate::experts::watcher::DecodeRow {
+                        position: 0,
+                        request: live_req,
+                        ahead: None,
+                        token: Some(tok),
+                    }]),
+                    padding: 0,
+                },
+            });
+            ledger.tell(Told::Completed {
+                step,
+                chose: vec![vec![], vec![]],
+                guesses: Some(0),
+                physical_rows: 1,
+                layer_misses: vec![(0, 0), (0, 0)],
+                row_experts: vec![vec![(0u8, 5u16)], vec![(0u8, 6u16)]],
+            });
+        }
+        // Evicting live_req's already-skipped queued payload must NOT wipe
+        // valid post-transition decode history [200, 201].
+        decode_backlog.push(make_item(&[500, 501, 502, 503], RequestId(100)), &mut ledger);
+        decode_backlog.push(make_item(&[510, 511, 512, 513], RequestId(101)), &mut ledger);
+        assert_eq!(
+            ledger.request_history_tokens(live_req),
+            vec![TokenId(200), TokenId(201)]
+        );
+        assert_eq!(
+            ledger.request_matches_suffix(live_req, None, TokenId(101), TokenId(200)),
+            None
+        );
+        assert_eq!(
+            ledger.request_matches_suffix(live_req, None, TokenId(200), TokenId(201)),
+            Some((1, 2))
+        );
+        assert!(!decode_backlog.skip_history.contains(&live_req));
+        assert!(!decode_backlog.queued_requests.contains_key(&live_req));
+
+        // Oversize tail drop with older queued rows: enqueue A -> drop
+        // oversized B -> drain A -> enqueue/drain C. A and C must NOT match
+        // across dropped B, while C's own adjacent tokens DO match.
+        let oversize_req = RequestId(120);
+        let mut oversize_backlog = super::PromptRouteBacklog::with_max_bytes(one_bytes);
+        oversize_backlog.push(make_item(&[600, 601, 602, 603], oversize_req), &mut ledger);
+        // Oversized B (> one_bytes) for the same request is dropped at the tail.
+        oversize_backlog.push(
+            make_item(&[700, 701, 702, 703, 704, 705, 706, 707], oversize_req),
+            &mut ledger,
+        );
+        // Drain A (must skip per_request history so A cannot join with C).
+        assert!(!oversize_backlog.drain_slice(&mut ledger, 4));
+        assert!(ledger.request_history_tokens(oversize_req).is_empty());
+        assert!(oversize_backlog.skip_history.is_empty());
+        // Enqueue and drain C: starts a clean contiguous span.
+        oversize_backlog.push(make_item(&[800, 801, 802, 803], oversize_req), &mut ledger);
+        assert!(!oversize_backlog.drain_slice(&mut ledger, 4));
+        assert_eq!(
+            ledger.request_history_tokens(oversize_req),
+            vec![TokenId(800), TokenId(801), TokenId(802), TokenId(803)]
+        );
+        assert_eq!(
+            ledger.request_matches_suffix(oversize_req, None, TokenId(603), TokenId(800)),
+            None
+        );
+        assert_eq!(
+            ledger.request_matches_suffix(oversize_req, None, TokenId(800), TokenId(801)),
+            Some((1, 2))
+        );
     }
 }

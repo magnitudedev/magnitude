@@ -437,6 +437,8 @@ pub fn expansion(
             mapping.projection_params(
                 NativeSpecialization::new()
                     .with_static("H", h as u64)
+                    .with_static("PT", 1)
+                    .with_static("NM", h as u64)
                     .with_static("F", f as u64)
                     .with_static("GS", 0)
                     .with_static("US", 0)

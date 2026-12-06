@@ -8,7 +8,7 @@
 #include "lib/streaming/control.glsl"
 #include "../streaming/site.hpp"
 #include "lib/routed/sited.glsl"
-#include "lib/projection/projection.glsl"
+#include "lib/projection/join.glsl"
 #define ROUTED_PROJECTED_KIND ACTIVATION_A
 #define ROUTED_PROJECTED_BASE SEISMIC_PTR(SEISMIC_BUFFER_PUBLISHED)
 #define ROUTED_PROJECTED_INDEX(m, k, n) \

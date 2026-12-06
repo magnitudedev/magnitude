@@ -66,9 +66,8 @@
 // its body. The entry defines
 //   PROJECTION_ARGUMENTS        its kernel arguments, the projection's scratch
 //                               (`partials`, `small_partials`, `fragments`,
-//                               `quantized`, `row_scales`, `block_sums`,
-//                               `packed`, `token_factors`, `token_scales`)
-//                               included;
+//                               `operand`, `operand_factors`, `operand_scales`,
+//                               and its weight's `factors`, `scales`) included;
 //   PROJECTION_GROUPS           G, the groups of its weight (1 where it has
 //                               none): group g projects its own columns of
 //                               the rows by its own N weight rows into its
@@ -83,10 +82,8 @@
 //   PROJECTION_GEMV_INPUT(x)    `x`, the rows the GEMV forms its operands
 //                               from (`raw`, or `raw` under a prologue the
 //                               GEMV applies as it stages them);
-//   PROJECTION_INT8_SCRATCH     `scratch`, an `int8_scratch` over its weight's
-//                               coefficients and biases;
-//   PROJECTION_PACKING_SCRATCH  `scratch`, a `packing_scratch` over its
-//                               weight's factors and scales;
+//   PROJECTION_FACTORS          its weight's `factors` scratch buffer;
+//   PROJECTION_SCALES           its weight's `scales` scratch buffer;
 //   PROJECTION_BOUNDS           `BOUNDS` and `bounds`, its packing bound;
 // and `Operands`, its operand recipe.
 
@@ -214,19 +211,22 @@
 
 // The INT8 form past 64 rows: the rows quantized per (row, 32 columns), the
 // weight's block scales and biases, then the int8 tiles.
+#define PROJECTION_SINGLE_INT8_SCRATCH                                                                          \
+    const projection::int8_scratch scratch = projection::int8_scratch_of(operand, operand_factors,              \
+        operand_scales, PROJECTION_FACTORS, PROJECTION_SCALES, 0ul, ulong(n), k)
+
 #define PROJECTION_SINGLE_QUANTIZE                                                                              \
     if constexpr (!projection::int8_path<packets::W0>())                                                        \
         return;                                                                                                 \
     PROJECTION_OPERANDS(0u);                                                                                    \
-    PROJECTION_INT8_SCRATCH;                                                                                    \
-    projection::int8_quantize<packets::int8<packets::W0>::interleaved>(in, scratch, m, k, index,                \
-        thread_index, lane, 1.0f)
+    PROJECTION_SINGLE_INT8_SCRATCH;                                                                             \
+    projection::int8_quantize(in, scratch, m, k, index, thread_index, lane, 1.0f)
 
 #define PROJECTION_SINGLE_COEFFICIENTS                                                                          \
     if constexpr (!projection::int8_path<packets::W0>())                                                        \
         return;                                                                                                 \
     PROJECTION_OPERANDS(0u);                                                                                    \
-    PROJECTION_INT8_SCRATCH;                                                                                    \
+    PROJECTION_SINGLE_INT8_SCRATCH;                                                                             \
     projection::int8_coefficients(w, scratch, n, k, position.x)
 
 // The default form's tile only where the launch takes that form: threadgroup
@@ -236,7 +236,7 @@
     threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];                      \
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);                            \
     PROJECTION_OPERANDS(0u);                                                                                    \
-    PROJECTION_INT8_SCRATCH;                                                                                    \
+    PROJECTION_SINGLE_INT8_SCRATCH;                                                                             \
     projection::gemm_int8<packets::W0, INT8_TILE, PATH>(in, out, w, scratch, m, n, k, tile.x, tile.y, shared,   \
         sg, lane)
 
@@ -245,12 +245,16 @@
 // weights with residue bits), the weight's block scales and biases, then the
 // packed tiles over the rows padded to two operand tiles; on a device without
 // the packed path, the staged tiles of the default form, with its results.
+#define PROJECTION_SINGLE_PACKING_SCRATCH                                                                       \
+    const projection::packing_scratch scratch{                                                                  \
+        operand, operand_factors, operand_scales, PROJECTION_FACTORS, PROJECTION_SCALES}
+
 #define PROJECTION_SINGLE_PACK                                                                                  \
     if constexpr (!projection::packing_path<packets::W0>())                                                     \
         return;                                                                                                 \
     threadgroup float peaks[projection::packing_peaks()];                                                       \
     PROJECTION_OPERANDS(0u);                                                                                    \
-    PROJECTION_PACKING_SCRATCH;                                                                                 \
+    PROJECTION_SINGLE_PACKING_SCRATCH;                                                                          \
     PROJECTION_BOUNDS;                                                                                          \
     typedef projection::packing_codes<packets::W0> coded;                                                       \
     projection::packing_operand<coded::centre, coded::folds, coded::sums, (coded::residue != 0 ? RESIDUE : 0),   \
@@ -261,14 +265,14 @@
         return;                                                                                                 \
     threadgroup float peaks[8];                                                                                 \
     PROJECTION_OPERANDS(0u);                                                                                    \
-    PROJECTION_PACKING_SCRATCH;                                                                                 \
+    PROJECTION_SINGLE_PACKING_SCRATCH;                                                                          \
     projection::packing_tile_coefficients(w, scratch, k, index, peaks, thread_index, sg, lane)
 
 #define PROJECTION_SINGLE_PACKED                                                                                \
     if constexpr (!projection::packing_path<packets::W0>())                                                     \
         return;                                                                                                 \
     PROJECTION_OPERANDS(0u);                                                                                    \
-    PROJECTION_PACKING_SCRATCH;                                                                                 \
+    PROJECTION_SINGLE_PACKING_SCRATCH;                                                                          \
     projection::gemm_packed<packets::W0, RESIDUE, PACK_TOKENS, WEIGHTS_AHEAD>(out, w, scratch, m,               \
         projection::packing_padded(m, 2u), n, k, index * projection::packing_simdgroups + sg, lane)
 
@@ -283,18 +287,18 @@
 // `out.store_pair`. An entry writes its kernels as for `single`, the
 // `PROJECTION_PAIRED_` bodies, and defines
 //   PROJECTION_ARGUMENTS        its kernel arguments, the projection's scratch
-//                               (`quantized`, `row_scales`, `block_sums`,
-//                               `packed`, `token_factors`, `token_scales`)
-//                               included;
+//                               (`operand`, `operand_factors`, `operand_scales`,
+//                               `gate_factors`, `up_factors`, `gate_scales`,
+//                               `up_scales`) included;
 //   PROJECTION_OPERANDS         `raw` (the rows as given), `in` (the staged
 //                               rows every form past the GEMV reads), `out`,
 //                               `w0`, `w1`, and `m`, `n`, `k`;
 //   PROJECTION_GEMV_INPUT(x)    as for `single`;
 //   PROJECTION_FRAGMENTS        the staged rows in the tall GEMM's order;
-//   PROJECTION_INT8_SCRATCH     `scratch0` and `scratch1`, each weight's
-//                               `int8_scratch` over the one quantized operand;
-//   PROJECTION_PACKING_SCRATCH  `scratch0` and `scratch1`, each weight's
-//                               `packing_scratch` over the one packed operand;
+//   PROJECTION_FACTORS_0        first weight's `factors` scratch buffer;
+//   PROJECTION_SCALES_0         first weight's `scales` scratch buffer;
+//   PROJECTION_FACTORS_1        second weight's `factors` scratch buffer;
+//   PROJECTION_SCALES_1         second weight's `scales` scratch buffer;
 //   PROJECTION_BOUNDED          the weights with a packing bound (bit 0 the
 //                               gate's, bit 1 the up's), and
 //   PROJECTION_BOUND_TABLES     their bounds' tables, gate first;
@@ -344,19 +348,24 @@
 // (`int8_path`).
 #define PROJECTION_PAIRED_INT8_PATH projection::int8_path<packets::W0, packets::W1>()
 
+#define PROJECTION_PAIRED_INT8_SCRATCH                                                                          \
+    const projection::int8_scratch scratch0 = projection::int8_scratch_of(operand, operand_factors,             \
+        operand_scales, PROJECTION_FACTORS_0, PROJECTION_SCALES_0, 0ul, ulong(n), k);                           \
+    const projection::int8_scratch scratch1 = projection::int8_scratch_of(operand, operand_factors,             \
+        operand_scales, PROJECTION_FACTORS_1, PROJECTION_SCALES_1, 0ul, ulong(n), k)
+
 #define PROJECTION_PAIRED_QUANTIZE                                                                              \
     if constexpr (!PROJECTION_PAIRED_INT8_PATH)                                                                 \
         return;                                                                                                 \
     PROJECTION_OPERANDS;                                                                                        \
-    PROJECTION_INT8_SCRATCH;                                                                                    \
-    projection::int8_quantize<packets::int8<packets::W0>::interleaved>(in, scratch0, m, k, index,               \
-        thread_index, lane, 1.0f)
+    PROJECTION_PAIRED_INT8_SCRATCH;                                                                             \
+    projection::int8_quantize(in, scratch0, m, k, index, thread_index, lane, 1.0f)
 
 #define PROJECTION_PAIRED_COEFFICIENTS                                                                          \
     if constexpr (!PROJECTION_PAIRED_INT8_PATH)                                                                 \
         return;                                                                                                 \
     PROJECTION_OPERANDS;                                                                                        \
-    PROJECTION_INT8_SCRATCH;                                                                                    \
+    PROJECTION_PAIRED_INT8_SCRATCH;                                                                             \
     projection::int8_coefficients(w0, scratch0, n, k, position.x);                                              \
     projection::int8_coefficients(w1, scratch1, n, k, position.x)
 
@@ -368,7 +377,7 @@
     threadgroup float4 shared_words[PATH ? 1 : projection::gemm_tile<64, 64>::bytes / 16];                      \
     threadgroup uchar *shared = reinterpret_cast<threadgroup uchar *>(shared_words);                            \
     PROJECTION_OPERANDS;                                                                                        \
-    PROJECTION_INT8_SCRATCH;                                                                                    \
+    PROJECTION_PAIRED_INT8_SCRATCH;                                                                             \
     projection::gemm_int8_paired<packets::W0, packets::W1, PATH, 64>(in, out, w0, w1, scratch0, scratch1, m, n, k, \
         tile.y, tile.x, shared, exchange, sg, lane)
 
@@ -388,6 +397,12 @@
             && projection::packing_codes<packets::W0>::sums == projection::packing_codes<packets::W1>::sums,    \
         "PACK = 1 names the packed GEMM of weights one operand serves")
 
+#define PROJECTION_PAIRED_PACKING_SCRATCH                                                                       \
+    const projection::packing_scratch scratch0{                                                                 \
+        operand, operand_factors, operand_scales, PROJECTION_FACTORS_0, PROJECTION_SCALES_0};                   \
+    const projection::packing_scratch scratch1{                                                                 \
+        operand, operand_factors, operand_scales, PROJECTION_FACTORS_1, PROJECTION_SCALES_1}
+
 // The operand serves both weights: their bounds, where both have one.
 #define PROJECTION_PAIRED_PACK                                                                                  \
     PROJECTION_PAIRED_PACKING_ADMITTED;                                                                         \
@@ -395,7 +410,7 @@
         return;                                                                                                 \
     threadgroup float peaks[projection::packing_peaks()];                                                       \
     PROJECTION_OPERANDS;                                                                                        \
-    PROJECTION_PACKING_SCRATCH;                                                                                 \
+    PROJECTION_PAIRED_PACKING_SCRATCH;                                                                          \
     typedef projection::packing_shared<RESIDUE, packets::W0, 1, packets::W1, 1> coded;                          \
     constexpr uint BOUNDS = projection::packing_bounded<3u, PROJECTION_BOUNDED>::value;                         \
     const projection::packing_bounds<BOUNDS> bounds{PROJECTION_BOUND_TABLES};                                   \
@@ -409,7 +424,7 @@
     threadgroup float peaks0[8];                                                                                \
     threadgroup float peaks1[8];                                                                                \
     PROJECTION_OPERANDS;                                                                                        \
-    PROJECTION_PACKING_SCRATCH;                                                                                 \
+    PROJECTION_PAIRED_PACKING_SCRATCH;                                                                          \
     projection::packing_tile_coefficients(w0, scratch0, k, index, peaks0, thread_index, sg, lane);              \
     projection::packing_tile_coefficients(w1, scratch1, k, index, peaks1, thread_index, sg, lane)
 
@@ -420,7 +435,7 @@
         return;                                                                                                 \
     threadgroup float exchange[projection::packing_simdgroups / 2 * projection::packing_exchange()];            \
     PROJECTION_OPERANDS;                                                                                        \
-    PROJECTION_PACKING_SCRATCH;                                                                                 \
+    PROJECTION_PAIRED_PACKING_SCRATCH;                                                                          \
     projection::gemm_packed_paired<packets::W0, packets::W1, RESIDUE, PACK_TOKENS, WEIGHTS_AHEAD>(              \
         out, w0, w1, scratch0, scratch1, m, projection::packing_padded(m, 1u), n, k, index,                     \
         projection::packing_simdgroups, exchange, sg, lane)
@@ -441,7 +456,7 @@
 // kernel states it. An entry writes its kernels as for `single`, the
 // `PROJECTION_SEGMENTED_` bodies, and defines
 //   PROJECTION_ARGUMENTS        its kernel arguments, the projection's scratch
-//                               (`packed`, `token_factors`, `token_scales`,
+//                               (`operand`, `operand_factors`, `operand_scales`,
 //                               `factors`, `scales`) included;
 //   PROJECTION_N<s>             segment s's weight rows;
 //   PROJECTION_PACKET_<s>       segment s's weight packet (default
@@ -702,6 +717,10 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
 #define PROJECTION_FIRST_5 uint(PROJECTION_N0 + PROJECTION_N1 + PROJECTION_N2 + PROJECTION_N3 + PROJECTION_N4)
 #define PROJECTION_FIRST_6 uint(PROJECTION_N0 + PROJECTION_N1 + PROJECTION_N2 + PROJECTION_N3 + PROJECTION_N4 + PROJECTION_N5)
 #define PROJECTION_FIRST_7 uint(PROJECTION_N0 + PROJECTION_N1 + PROJECTION_N2 + PROJECTION_N3 + PROJECTION_N4 + PROJECTION_N5 + PROJECTION_N6)
+#define PROJECTION_FIRST_8 uint(PROJECTION_N0 + PROJECTION_N1 + PROJECTION_N2 + PROJECTION_N3 + PROJECTION_N4 + PROJECTION_N5 + PROJECTION_N6 + PROJECTION_N7)
+#define PROJECTION_FIRST_OF(COUNT) PROJECTION_FIRST_##COUNT
+#define PROJECTION_FIRST_EXPANDED(COUNT) PROJECTION_FIRST_OF(COUNT)
+#define PROJECTION_PACKING_TOTAL PROJECTION_FIRST_EXPANDED(SEISMIC_PROJECTION_SEGMENTS)
 
 // `segment`, the segment of threadgroup TILE of a launch whose threadgroups
 // each take PER columns of their segment, and `local`, the threadgroup
@@ -885,15 +904,15 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
 #define PROJECTION_PACKING_ADMITTED                                                                             \
     static_assert(PROJECTION_EACH_SEGMENT(PROJECTION_ADMITTED, ) false,                                         \
         "PACK = 1 names the packed GEMM of a segment of weights admitted to it")
-// Segment s's factor tables beside class `slot`'s operand slice: each class
-// holds its own `packed`, `token_factors`, and `token_scales` slice in
-// canonical class order; segment weights' factors are laid out with 4 halfs
-// per (row, 32 cols) when any segment uses `sums`, else 2.
+// Segment s's slices in the classes' packed buffers: `operand`,
+// `operand_factors` and `operand_scales` hold the operand classes in
+// canonical class order, each at its slot; `factors` and `scales` hold the
+// segments' weights' factor tables (`any_sums` when any weight carries sums).
 #define PROJECTION_SEGMENT_SCRATCH_AT(s, slot, factor_mult, padded_rows)                                        \
     projection::packing_scratch{                                                                                \
-        packed + ulong(slot) * (ulong(padded_rows) * k / 2u + 256u),                                            \
-        token_factors + ulong(slot) * ulong(padded_rows) * (k / 32u) * 2u * (factor_mult),                      \
-        token_scales + ulong(slot) * ulong(padded_rows),                                                        \
+        operand + ulong(slot) * (ulong(padded_rows) * k / 2u + 256u),                                            \
+        operand_factors + ulong(slot) * ulong(padded_rows) * (k / 32u) * 2u * (factor_mult),                      \
+        operand_scales + ulong(slot) * ulong(padded_rows),                                                        \
         factors + ulong(PROJECTION_FIRST_##s) * (k / 32u) * (PROJECTION_PACKING_CLASSES::any_sums ? 4u : 2u),   \
         scales + PROJECTION_FIRST_##s}
 
@@ -903,8 +922,9 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
             constexpr uint BOUNDS = projection::packing_bounded<CLS::mask, PROJECTION_BOUNDED>::value;          \
             const projection::packing_bounds<BOUNDS> bounds{PROJECTION_BOUND_TABLES};                           \
             projection::packing_operand<CLS::centre, CLS::folds, CLS::sums, CLS::residue, BOUNDS>(              \
-                in, PROJECTION_SEGMENT_SCRATCH_AT(0, SLOT, factor_mult, padded), bounds, m, k, local_index,     \
-                peaks, thread_index, sg, lane);                                                                 \
+                in,                                                                                             \
+                PROJECTION_SEGMENT_SCRATCH_AT(0, SLOT, factor_mult, padded),                                    \
+                bounds, m, k, local_index, peaks, thread_index, sg, lane);                                      \
             return;                                                                                             \
         }                                                                                                       \
     }
@@ -930,8 +950,8 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     if constexpr (PROJECTION_SERVED(s)) {                                                                       \
         constexpr uint tiles = uint(PROJECTION_N##s) / 32u;                                                     \
         if (tile < tiles) {                                                                                     \
-            projection::packing_tile_coefficients(w##s, PROJECTION_SEGMENT_SCRATCH_AT(s, 0u, 1u, 0u),           \
-                k, tile, peaks, thread_index, sg, lane);                                                        \
+            projection::packing_tile_coefficients(w##s, PROJECTION_SEGMENT_SCRATCH_AT(s, 0u, 1u, 0u), k, tile,  \
+                peaks, thread_index, sg, lane);                                                                 \
             return;                                                                                             \
         }                                                                                                       \
         tile -= tiles;                                                                                          \
@@ -949,7 +969,8 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     if (projection::gemm_packed_segment<PROJECTION_PACKET(s), PROJECTION_SERVED(s),                             \
             classes::template of<PROJECTION_PACKET(s)>::residue, PACK_TOKENS, WEIGHTS_AHEAD>(                   \
             out##s, w##s,                                                                                       \
-            PROJECTION_SEGMENT_SCRATCH_AT(s, classes::template of<PROJECTION_PACKET(s)>::slot, factor_mult, padded), \
+            PROJECTION_SEGMENT_SCRATCH_AT(s, classes::template of<PROJECTION_PACKET(s)>::slot, factor_mult,     \
+                padded),                                                                                        \
             m, padded, uint(PROJECTION_N##s), k, group,                                                         \
             projection::packing_simdgroups, sg, lane, PROJECTION_ZEROED(s)))                                    \
         return;
@@ -966,6 +987,153 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
 #define PROJECTION_SEGMENTED_UNPACKED                                                                           \
     PROJECTION_PACKING_ADMITTED;                                                                                \
     PROJECTION_SEGMENTED_TILES(64u, 64u, 128u, PROJECTION_SERVED)
+
+// The INT8 form past 64 rows over segmented projections: quantized operand
+// rows shared by all served segments (`N > 0`, `N % 32 == 0`, weight admitted
+// to `INT8`); each served weight's coefficient and bias slices padded up to
+// 32 rows so every slice stays 128-byte aligned past any unserved segment;
+// `int8` serves all INT8-admitted segments, and `unserved` runs the remaining
+// active segments (or every active segment where `SEISMIC_HAS_TENSOR_OPS` is 0).
+#define PROJECTION_ALIGNED_WEIGHTS(s)                                                                           \
+    ((((uint(PROJECTION_N##s) + 31u) / 32u) * 32u) * (PROJECTION_PAIRED(s) ? 2u : 1u))
+#define PROJECTION_INT8_FIRST_0 0u
+#define PROJECTION_INT8_FIRST_1 PROJECTION_ALIGNED_WEIGHTS(0)
+#define PROJECTION_INT8_FIRST_2 (PROJECTION_INT8_FIRST_1 + PROJECTION_ALIGNED_WEIGHTS(1))
+#define PROJECTION_INT8_FIRST_3 (PROJECTION_INT8_FIRST_2 + PROJECTION_ALIGNED_WEIGHTS(2))
+#define PROJECTION_INT8_FIRST_4 (PROJECTION_INT8_FIRST_3 + PROJECTION_ALIGNED_WEIGHTS(3))
+#define PROJECTION_INT8_FIRST_5 (PROJECTION_INT8_FIRST_4 + PROJECTION_ALIGNED_WEIGHTS(4))
+#define PROJECTION_INT8_FIRST_6 (PROJECTION_INT8_FIRST_5 + PROJECTION_ALIGNED_WEIGHTS(5))
+#define PROJECTION_INT8_FIRST_7 (PROJECTION_INT8_FIRST_6 + PROJECTION_ALIGNED_WEIGHTS(6))
+#define PROJECTION_INT8_FIRST_8 (PROJECTION_INT8_FIRST_7 + PROJECTION_ALIGNED_WEIGHTS(7))
+#define PROJECTION_INT8_FIRST_OF(COUNT) PROJECTION_INT8_FIRST_##COUNT
+#define PROJECTION_INT8_FIRST_EXPANDED(COUNT) PROJECTION_INT8_FIRST_OF(COUNT)
+#define PROJECTION_INT8_TOTAL PROJECTION_INT8_FIRST_EXPANDED(SEISMIC_PROJECTION_SEGMENTS)
+
+#define PROJECTION_INT8_DENSE_WEIGHT(P) (packets::dense_weight<P>::value && packets::admits<P>::int8)
+#define PROJECTION_DENSE_CODE_WEIGHTS_ONE(s)                                                                    \
+    ((uint(PROJECTION_N##s) != 0u && uint(PROJECTION_N##s) % 32u == 0u                                          \
+        && PROJECTION_INT8_DENSE_WEIGHT(PROJECTION_PACKET(s)))                                                  \
+        ? uint(PROJECTION_N##s)                                                                                 \
+        : 0u)
+#define PROJECTION_DENSE_CODE_WEIGHTS(s)                                                                        \
+    (PROJECTION_DENSE_CODE_WEIGHTS_ONE(s)                                                                       \
+        + ((PROJECTION_PAIRED(s) && uint(PROJECTION_N##s) != 0u && uint(PROJECTION_N##s) % 32u == 0u            \
+               && PROJECTION_INT8_DENSE_WEIGHT(PROJECTION_PARTNER_PACKET(s)))                                   \
+                ? uint(PROJECTION_N##s)                                                                         \
+                : 0u))
+#define PROJECTION_INT8_CODE_FIRST_0 0u
+#define PROJECTION_INT8_CODE_FIRST_1 PROJECTION_DENSE_CODE_WEIGHTS(0)
+#define PROJECTION_INT8_CODE_FIRST_2 (PROJECTION_INT8_CODE_FIRST_1 + PROJECTION_DENSE_CODE_WEIGHTS(1))
+#define PROJECTION_INT8_CODE_FIRST_3 (PROJECTION_INT8_CODE_FIRST_2 + PROJECTION_DENSE_CODE_WEIGHTS(2))
+#define PROJECTION_INT8_CODE_FIRST_4 (PROJECTION_INT8_CODE_FIRST_3 + PROJECTION_DENSE_CODE_WEIGHTS(3))
+#define PROJECTION_INT8_CODE_FIRST_5 (PROJECTION_INT8_CODE_FIRST_4 + PROJECTION_DENSE_CODE_WEIGHTS(4))
+#define PROJECTION_INT8_CODE_FIRST_6 (PROJECTION_INT8_CODE_FIRST_5 + PROJECTION_DENSE_CODE_WEIGHTS(5))
+#define PROJECTION_INT8_CODE_FIRST_7 (PROJECTION_INT8_CODE_FIRST_6 + PROJECTION_DENSE_CODE_WEIGHTS(6))
+#define PROJECTION_INT8_CODE_FIRST_8 (PROJECTION_INT8_CODE_FIRST_7 + PROJECTION_DENSE_CODE_WEIGHTS(7))
+
+#define PROJECTION_INT8_SERVED(s)                                                                               \
+    (uint(PROJECTION_N##s) != 0u && uint(PROJECTION_N##s) % 32u == 0u                                           \
+        && packets::admits<PROJECTION_PACKET(s)>::int8                                                          \
+        && (!PROJECTION_PAIRED(s) || packets::admits<PROJECTION_PARTNER_PACKET(s)>::int8))
+#define PROJECTION_INT8_ADMITTED_ONE(s, ...) PROJECTION_INT8_SERVED(s) ||
+#define PROJECTION_SEGMENTED_INT8_ADMITTED                                                                      \
+    static_assert(PROJECTION_EACH_SEGMENT(PROJECTION_INT8_ADMITTED_ONE, ) false,                                \
+        "INT8 = 1 names the INT8 GEMM of a segment of weights admitted to it")
+#define PROJECTION_SEGMENT_ANY_PAIRED(s, ...) || PROJECTION_PAIRED(s)
+
+#define PROJECTION_SEGMENT_INT8_SCRATCH_AT(s, partner_rows, partner_code_rows)                                \
+    projection::int8_scratch_of(operand, operand_factors, operand_scales, factors, scales,                      \
+        ulong(PROJECTION_INT8_FIRST_##s) + ulong(partner_rows), ulong(PROJECTION_INT8_TOTAL), k,                \
+        ulong(PROJECTION_INT8_CODE_FIRST_##s) + ulong(partner_code_rows))
+#define PROJECTION_SEGMENT_INT8_SCRATCH_0(s) PROJECTION_SEGMENT_INT8_SCRATCH_AT(s, 0u, 0u)
+#define PROJECTION_SEGMENT_INT8_SCRATCH_1(s)                                                                    \
+    PROJECTION_SEGMENT_INT8_SCRATCH_AT(s, (((uint(PROJECTION_N##s) + 31u) / 32u) * 32u),                        \
+        PROJECTION_DENSE_CODE_WEIGHTS_ONE(s))
+
+#define PROJECTION_SEGMENTED_INT8_QUANTIZE                                                                      \
+    PROJECTION_SEGMENTED_INT8_ADMITTED;                                                                         \
+    if constexpr (SEISMIC_HAS_TENSOR_OPS) {                                                                     \
+        PROJECTION_OPERANDS;                                                                                    \
+        const projection::int8_scratch scratch = projection::int8_scratch_of(operand, operand_factors,          \
+            operand_scales, factors, scales, 0ul, 0ul, k);                                                      \
+        projection::int8_quantize(in, scratch, m, k, index, thread_index, lane, 1.0f);                          \
+    }
+
+#define PROJECTION_SEGMENT_INT8_COEFFICIENTS(s, ...)                                                            \
+    if constexpr (PROJECTION_INT8_SERVED(s)) {                                                                  \
+        const uint seg_items = (uint(PROJECTION_N##s) / 4u) * blocks;                                           \
+        if (item < seg_items) {                                                                                 \
+            projection::int8_coefficients(w##s, PROJECTION_SEGMENT_INT8_SCRATCH_0(s), uint(PROJECTION_N##s), k, \
+                item);                                                                                          \
+            return;                                                                                             \
+        }                                                                                                       \
+        item -= seg_items;                                                                                      \
+        if constexpr (PROJECTION_PAIRED(s)) {                                                                   \
+            if (item < seg_items) {                                                                             \
+                projection::int8_coefficients(PROJECTION_PARTNER(s), PROJECTION_SEGMENT_INT8_SCRATCH_1(s),      \
+                    uint(PROJECTION_N##s), k, item);                                                            \
+                return;                                                                                         \
+            }                                                                                                   \
+            item -= seg_items;                                                                                  \
+        }                                                                                                       \
+    }
+
+#define PROJECTION_SEGMENTED_INT8_COEFFICIENTS                                                                  \
+    PROJECTION_SEGMENTED_INT8_ADMITTED;                                                                         \
+    if constexpr (SEISMIC_HAS_TENSOR_OPS) {                                                                     \
+        PROJECTION_OPERANDS;                                                                                    \
+        const uint blocks = (k / 32u + 7u) / 8u;                                                                \
+        uint item = position.x;                                                                                 \
+        PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_INT8_COEFFICIENTS, )                                         \
+    }
+
+#define PROJECTION_SEGMENT_FOUND_INT8(s, ...)                                                                   \
+    if (segment == s##u) {                                                                                      \
+        const uint tiles = PROJECTION_INT8_SERVED(s)                                                            \
+            ? (PROJECTION_PAIRED(s) ? 2u : 1u) * (uint(PROJECTION_N##s) / 32u)                                  \
+            : 0u;                                                                                               \
+        if (local >= tiles) {                                                                                   \
+            local -= tiles;                                                                                     \
+            segment = s##u + 1u;                                                                                \
+        }                                                                                                       \
+    }
+
+#define PROJECTION_SEGMENT_INT8(s, ...)                                                                         \
+    else if (segment == s##u) {                                                                                 \
+        if constexpr (PROJECTION_INT8_SERVED(s)) {                                                              \
+            if constexpr (PROJECTION_PAIRED(s)) {                                                               \
+                const uint tm = tile.y * 2u + (local & 1u);                                                     \
+                if (tm * 64u < m)                                                                               \
+                    projection::gemm_int8_paired<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), true, 64>( \
+                        in, out##s, w##s, PROJECTION_PARTNER(s), PROJECTION_SEGMENT_INT8_SCRATCH_0(s),          \
+                        PROJECTION_SEGMENT_INT8_SCRATCH_1(s), m, uint(PROJECTION_N##s), k, tm, local >> 1u,     \
+                        shared, exchange, sg, lane);                                                            \
+            } else {                                                                                            \
+                projection::gemm_int8<PROJECTION_PACKET(s), 128, true>(in, out##s, w##s,                        \
+                    PROJECTION_SEGMENT_INT8_SCRATCH_0(s), m, uint(PROJECTION_N##s), k, tile.y, local, shared,   \
+                    sg, lane);                                                                                  \
+            }                                                                                                   \
+        }                                                                                                       \
+    }
+
+#define PROJECTION_SEGMENTED_INT8                                                                               \
+    PROJECTION_SEGMENTED_INT8_ADMITTED;                                                                         \
+    if constexpr (SEISMIC_HAS_TENSOR_OPS) {                                                                     \
+        constexpr bool ANY_PAIRED = false PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_ANY_PAIRED, );             \
+        threadgroup float exchange[ANY_PAIRED ? 2 * 32 * 32 : 1];                                               \
+        threadgroup uchar *shared = nullptr;                                                                    \
+        PROJECTION_OPERANDS;                                                                                    \
+        uint segment = 0u, local = tile.x;                                                                      \
+        PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_FOUND_INT8, )                                                \
+        PROJECTION_SEGMENTED_ZEROS(tile.y * 128u, 128u, 32u, 128u);                                             \
+        PROJECTION_SEGMENT_CHAIN                                                                                \
+        PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_INT8, )                                                      \
+    }
+
+#define PROJECTION_INT8_SERVED_ON_DEVICE(s) (SEISMIC_HAS_TENSOR_OPS && PROJECTION_INT8_SERVED(s))
+#define PROJECTION_SEGMENTED_INT8_UNSERVED                                                                      \
+    PROJECTION_SEGMENTED_INT8_ADMITTED;                                                                         \
+    PROJECTION_SEGMENTED_TILES(64u, 64u, 128u, PROJECTION_INT8_SERVED_ON_DEVICE)
 
 // ---------------------------------------------------------------------------
 // Parts: a `segmented` projection whose K is PROJECTION_PARTS parts of
@@ -1607,13 +1775,124 @@ inline void ordered_gemv_run(thread const In &in, thread const Out &out, thread 
     }
 }
 
+// Single-row fast path of `ordered_gemv_maxm_run`: stages the lone activation
+// row once into threadgroup memory (`ordered_stage_single_gemv_raw`) and walks
+// weight blocks in batches of `ordered_walk_batch<W>()`. Kept out-of-line from
+// the general multi-row fallback so Apple's AGX MachineFunctionPass does not
+// combine both barrier-bearing CFGs into one function frame.
+template <typename W, bool PUBLISH, uint SIMDGROUPS, typename In, typename Out, typename PubOut>
+inline bool ordered_gemv1_fast_run(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+    PubOut pub_out, ulong pub_stride0, ulong pub_stride1, bool publish_rows, uint k, uint local_tile,
+    uint w_row, bool sg_has_rows, bool has_row, uint p_own, uint s_own, uint u,
+    typename OrderedWeight<W>::fetched cur_w, threadgroup uchar *shared, uint sg, uint lane) {
+    typedef typename In::activation A;
+    typedef OrderedWeight<W> Ow;
+    float inv0 = 0.0f;
+    if (!ordered_stage_single_gemv_raw<PUBLISH, SIMDGROUPS>(
+            in, k, shared, pub_out, pub_stride0, pub_stride1, publish_rows, inv0, sg, lane))
+        return false;
+    if (sg_has_rows) {
+        threadgroup const uint4 *x_packed = reinterpret_cast<threadgroup const uint4 *>(shared);
+        float acc = 0.0f;
+        // The row's whole blocks in batches of WALK, the next
+        // batch's loads in flight while this one is summed, so
+        // the walk waits on memory once a batch, not once a
+        // block; the sum keeps the block order.
+        constexpr uint WALK = ordered_walk_batch<W>();
+        const uint blocks = k >> 6u;
+        // A block's fetch: lane u's own columns where the weights
+        // fetch in stride, else its eight consecutive ones, which
+        // `ordered_transpose8` exchanges.
+        const auto fetch_block = [&](uint block) {
+            if constexpr (Ow::strided)
+                return Ow::fetch_strided(w, w_row, block, u);
+            else
+                return Ow::fetch_full(w, w_row, 2u * block + p_own, s_own);
+        };
+        typename Ow::fetched cur[WALK];
+        cur[0] = Ow::strided ? (has_row && blocks > 0u ? fetch_block(0u) : Ow::empty()) : cur_w;
+        PROJECTION_UNROLL
+        for (uint d = 1u; d < WALK; ++d)
+            cur[d] = (has_row && d < blocks) ? fetch_block(d) : Ow::empty();
+        for (uint b = 0u; b < blocks; b += WALK) {
+            typename Ow::fetched next[WALK];
+            PROJECTION_UNROLL
+            for (uint d = 0u; d < WALK; ++d) {
+                const uint nb = b + WALK + d;
+                next[d] = (has_row && nb < blocks) ? fetch_block(nb) : Ow::empty();
+            }
+            PROJECTION_UNROLL
+            for (uint d = 0u; d < WALK; ++d) {
+                if (b + d < blocks) {
+                    float wt[8];
+                    if (has_row)
+                        Ow::decode_full(cur[d], s_own, wt);
+                    else {
+                        PROJECTION_UNROLL
+                        for (uint j = 0u; j < 8u; ++j)
+                            wt[j] = 0.0f;
+                    }
+                    if constexpr (!Ow::strided)
+                        ordered_transpose8(wt, u);
+                    float4 xe, xo;
+                    A::split8(x_packed[(b + d) * 8u + u], xe, xo);
+                    acc = metal::fma(xe.x, wt[0], acc);
+                    acc = metal::fma(xo.x, wt[1], acc);
+                    acc = metal::fma(xe.y, wt[2], acc);
+                    acc = metal::fma(xo.y, wt[3], acc);
+                    acc = metal::fma(xe.z, wt[4], acc);
+                    acc = metal::fma(xo.z, wt[5], acc);
+                    acc = metal::fma(xe.w, wt[6], acc);
+                    acc = metal::fma(xo.w, wt[7], acc);
+                }
+            }
+            PROJECTION_UNROLL
+            for (uint d = 0u; d < WALK; ++d)
+                cur[d] = next[d];
+        }
+        const uint col0 = blocks << 6u;
+        if (col0 < k)
+            cur_w = (has_row && col0 + 8u * u < k) ? Ow::fetch(w, w_row, (col0 >> 5u) + p_own, s_own)
+                                                   : Ow::empty();
+        if (col0 < k) {
+            float wt[8];
+            if (has_row && col0 + 8u * u < k)
+                Ow::decode(cur_w, s_own, col0 + 8u * u, k, wt);
+            else {
+                PROJECTION_UNROLL
+                for (uint j = 0u; j < 8u; ++j)
+                    wt[j] = 0.0f;
+            }
+            ordered_transpose8(wt, u);
+            float4 xe, xo;
+            A::split8(x_packed[(col0 >> 6u) * 8u + u], xe, xo);
+            const float xv[8] = {xe.x, xo.x, xe.y, xo.y, xe.z, xo.z, xe.w, xo.w};
+            PROJECTION_UNROLL
+            for (uint s = 0u; s < 8u; ++s) {
+                if (col0 + 8u * s + u < k)
+                    acc = metal::fma(xv[s], wt[s], acc);
+            }
+        }
+        const float sum = ordered_combine8(acc);
+        if (has_row && u == 0u)
+            out.store(0u, w_row, sum);
+    }
+    if (local_tile == 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane == 0u)
+            reinterpret_cast<threadgroup float *>(shared)[0] = inv0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return true;
+}
+
 // Row-specialized reference-order GEMV (`MAXM` in {1, 2, 4, 8, 16}) for mixed
 // ordered/unordered segmented launches (`ordered_gemv1..16`): each of the four
 // 8-lane quarters of a simdgroup owns a distinct weight row (`W_PER_SG == 4`),
 // fetches and decodes its weights once per 64-column block, and reuses them
 // across all `m <= MAXM` activation rows, reading lane-strided `uint4` staged
 // activations conflict-free.
-template <typename W, bool PUBLISH, uint MAXM, uint SIMDGROUPS, typename In, typename Out, typename PubOut>
+template <typename W, bool PUBLISH, uint MAXM, uint SIMDGROUPS, uint STATIC_K = 0u, typename In, typename Out, typename PubOut>
 __attribute__((noinline))
 static void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     PubOut pub_out, ulong pub_stride0, ulong pub_stride1, bool publish_rows, uint m, uint n, uint k, uint local_tile,
@@ -1634,107 +1913,15 @@ static void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, th
         cur_w = (k >= 64u) ? Ow::fetch_full(w, w_row, p_own, s_own)
                            : ((8u * u < k) ? Ow::fetch(w, w_row, p_own, s_own) : Ow::empty());
     }
-    if constexpr (MAXM == 1u) {
+    constexpr bool SINGLE_FAST = (MAXM == 1u) && (SIMDGROUPS >= 8u) && IsOrderedRms<In>::value
+        && (STATIC_K > 0u) && (STATIC_K <= 4096u) && (STATIC_K <= 512u || (STATIC_K & 63u) == 0u);
+    if constexpr (SINGLE_FAST) {
         if (m == 1u) {
-            float inv0 = 0.0f;
-            if (ordered_stage_single_gemv_raw<PUBLISH, SIMDGROUPS>(
-                    in, k, shared, pub_out, pub_stride0, pub_stride1, publish_rows, inv0, sg, lane)) {
-                if (sg_has_rows) {
-                    threadgroup const uint4 *x_packed = reinterpret_cast<threadgroup const uint4 *>(shared);
-                    float acc = 0.0f;
-                    // The row's whole blocks in batches of WALK, the next
-                    // batch's loads in flight while this one is summed, so
-                    // the walk waits on memory once a batch, not once a
-                    // block; the sum keeps the block order.
-                    constexpr uint WALK = ordered_walk_batch<W>();
-                    const uint blocks = k >> 6u;
-                    // A block's fetch: lane u's own columns where the weights
-                    // fetch in stride, else its eight consecutive ones, which
-                    // `ordered_transpose8` exchanges.
-                    const auto fetch_block = [&](uint block) {
-                        if constexpr (Ow::strided)
-                            return Ow::fetch_strided(w, w_row, block, u);
-                        else
-                            return Ow::fetch_full(w, w_row, 2u * block + p_own, s_own);
-                    };
-                    typename Ow::fetched cur[WALK];
-                    cur[0] = Ow::strided ? (has_row && blocks > 0u ? fetch_block(0u) : Ow::empty()) : cur_w;
-                    PROJECTION_UNROLL
-                    for (uint d = 1u; d < WALK; ++d)
-                        cur[d] = (has_row && d < blocks) ? fetch_block(d) : Ow::empty();
-                    for (uint b = 0u; b < blocks; b += WALK) {
-                        typename Ow::fetched next[WALK];
-                        PROJECTION_UNROLL
-                        for (uint d = 0u; d < WALK; ++d) {
-                            const uint nb = b + WALK + d;
-                            next[d] = (has_row && nb < blocks) ? fetch_block(nb) : Ow::empty();
-                        }
-                        PROJECTION_UNROLL
-                        for (uint d = 0u; d < WALK; ++d) {
-                            if (b + d < blocks) {
-                                float wt[8];
-                                if (has_row)
-                                    Ow::decode_full(cur[d], s_own, wt);
-                                else {
-                                    PROJECTION_UNROLL
-                                    for (uint j = 0u; j < 8u; ++j)
-                                        wt[j] = 0.0f;
-                                }
-                                if constexpr (!Ow::strided)
-                                    ordered_transpose8(wt, u);
-                                float4 xe, xo;
-                                A::split8(x_packed[(b + d) * 8u + u], xe, xo);
-                                acc = metal::fma(xe.x, wt[0], acc);
-                                acc = metal::fma(xo.x, wt[1], acc);
-                                acc = metal::fma(xe.y, wt[2], acc);
-                                acc = metal::fma(xo.y, wt[3], acc);
-                                acc = metal::fma(xe.z, wt[4], acc);
-                                acc = metal::fma(xo.z, wt[5], acc);
-                                acc = metal::fma(xe.w, wt[6], acc);
-                                acc = metal::fma(xo.w, wt[7], acc);
-                            }
-                        }
-                        PROJECTION_UNROLL
-                        for (uint d = 0u; d < WALK; ++d)
-                            cur[d] = next[d];
-                    }
-                    const uint col0 = blocks << 6u;
-                    if (col0 < k)
-                        cur_w = (has_row && col0 + 8u * u < k) ? Ow::fetch(w, w_row, (col0 >> 5u) + p_own, s_own)
-                                                               : Ow::empty();
-                    if (col0 < k) {
-                        float wt[8];
-                        if (has_row && col0 + 8u * u < k)
-                            Ow::decode(cur_w, s_own, col0 + 8u * u, k, wt);
-                        else {
-                            PROJECTION_UNROLL
-                            for (uint j = 0u; j < 8u; ++j)
-                                wt[j] = 0.0f;
-                        }
-                        ordered_transpose8(wt, u);
-                        float4 xe, xo;
-                        A::split8(x_packed[(col0 >> 6u) * 8u + u], xe, xo);
-                        const float xv[8] = {xe.x, xo.x, xe.y, xo.y, xe.z, xo.z, xe.w, xo.w};
-                        PROJECTION_UNROLL
-                        for (uint s = 0u; s < 8u; ++s) {
-                            if (col0 + 8u * s + u < k)
-                                acc = metal::fma(xv[s], wt[s], acc);
-                        }
-                    }
-                    const float sum = ordered_combine8(acc);
-                    if (has_row && u == 0u)
-                        out.store(0u, w_row, sum);
-                }
-                if (local_tile == 0u) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (sg == 0u && lane == 0u)
-                        reinterpret_cast<threadgroup float *>(shared)[0] = inv0;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                return;
-            }
+            ordered_gemv1_fast_run<W, PUBLISH, SIMDGROUPS>(
+                in, out, w, pub_out, pub_stride0, pub_stride1, publish_rows, k, local_tile,
+                w_row, sg_has_rows, has_row, p_own, s_own, u, cur_w, shared, sg, lane);
         }
-    }
+    } else {
     constexpr uint min_shared_bytes = (MAXM == 1u) ? 1024u : ((MAXM == 2u) ? 1536u : ((MAXM == 4u) ? 2560u : ((MAXM == 8u) ? 4608u : 8704u)));
     const uint packets = (k + 31u) >> 5u;
     const uint avail_bytes = metal::max(min_shared_bytes, metal::min(packets * MAXM, 256u) * 64u);
@@ -1871,6 +2058,7 @@ static void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, th
         if (sg == 0u && lane < MAXM && lane < m)
             reinterpret_cast<threadgroup float *>(shared)[lane] = inv_lane;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     }
 }
 
@@ -2325,6 +2513,10 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
         }                                                                                                       \
     }
 
+#ifndef PROJECTION_STATIC_K
+#define PROJECTION_STATIC_K 0u
+#endif
+
 #define PROJECTION_ORDERED_SEG_GEMV_MIXED_ORD(s, MAXM, ORD_PER)                                                 \
     else if (segment == s##u) {                                                                                 \
         if constexpr (SEISMIC_SEGMENT_ORDERED_##s != 0) {                                                       \
@@ -2335,7 +2527,8 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
                 PROJECTION_SEGMENT_INPUT(s, input_##s);                                                         \
                 projection::ordered_gemv_maxm_run<PROJECTION_PACKET(s),                                         \
                     (((s) == 0 || uint(PROJECTION_N0) == 0u) && PROJECTION_ORDERED_PUBLISH != 0),               \
-                    (MAXM), simdgroups>(input_##s, out##s, w##s, PROJECTION_ORDERED_PUB_OUT,                    \
+                    (MAXM), simdgroups, uint(PROJECTION_STATIC_K)>(input_##s, out##s, w##s,                     \
+                    PROJECTION_ORDERED_PUB_OUT,                                                                 \
                     PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1, position.x == 0u, m,                  \
                     uint(PROJECTION_N##s), k, local, shared, sg, lane);                                         \
             }                                                                                                   \
@@ -2351,7 +2544,8 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
             } else {                                                                                            \
                 PROJECTION_SEGMENT_INPUT(s, input_##s);                                                         \
                 projection::unordered_from_ordered_maxm_run<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), \
-                    PROJECTION_PAIRED(s), ROWS, (MAXM), LANES, PROJECTION_SEGMENT_RECIPE(s), simdgroups>(       \
+                    PROJECTION_PAIRED(s), ROWS, (MAXM), LANES, PROJECTION_SEGMENT_RECIPE(s), simdgroups,        \
+                    uint(PROJECTION_STATIC_K)>(                                                                 \
                     input_##s, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, local, shared, \
                     ordered_inv_smem, ordered_globals_smem, sg, lane);                                          \
             }                                                                                                   \

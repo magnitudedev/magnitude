@@ -91,4 +91,12 @@ void streams_mean(uint64_t x, uint64_t stream_stride, uint64_t column_stride, Ou
 #undef STREAMS_UNIT_TERM
 }
 
+// As above, unweighted sum in stream order (`S` already factored into inputs).
+void streams_sum(uint64_t x, uint64_t stream_stride, uint64_t column_stride, Out result,
+    uint64_t result_stride, const uint streams, uint h, uint first, uint step) {
+#define STREAMS_UNIT_TERM(s, v) (v)
+    STREAMS_COLLAPSE(STREAMS_UNIT_TERM, false)
+#undef STREAMS_UNIT_TERM
+}
+
 #undef STREAMS_COLLAPSE

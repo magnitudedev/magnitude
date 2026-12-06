@@ -559,6 +559,8 @@ impl SumBase {
                                 &[
                                     dimensions.as_slice(),
                                     &[
+                                        ("PT", Dim::from(1)),
+                                        ("NM", shape.hidden.clone()),
                                         ("GS", gate.operands.scale.extent.clone()),
                                         ("US", up.operands.scale.extent.clone()),
                                         ("GB", gate.operands.bound.extent.clone()),
@@ -605,16 +607,23 @@ impl SumBase {
                     _ => return Err("shared expert entries disagree with its weights".into()),
                 };
                 let down = packed_weight(graph, planned, scope, WeightKind::SharedDown, weights, constants)?;
+                let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
                 graph
                     .enqueue(
                         G::pick(output, rows),
                         &[
                             dimensions.as_slice(),
-                            &[("DS", down.operands.scale.extent.clone()), ("DB", down.operands.bound.extent.clone())],
+                            &[
+                                ("SN", Dim::from(1)),
+                                ("IN", Dim::from(0)),
+                                ("DS", down.operands.scale.extent.clone()),
+                                ("DB", down.operands.bound.extent.clone()),
+                            ],
                         ]
                         .concat(),
                         dense_output::WorkflowArgs {
                             residual: (&root).into(),
+                            inject: (&inject).into(),
                             product: (&product).into(),
                             down_weight: (&down.weight).into(),
                             out_rows: (&table).into(),
@@ -711,6 +720,7 @@ impl SumBase {
             (Some(entry), true) => {
                 let up = packed_weight(graph, planned, scope, WeightKind::LatentUp, weights, constants)?;
                 let table = self.row_table.as_ref().ok_or("general routed row table is absent")?.clone();
+                let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
                 graph
                     .enqueue(
                         G::pick(entry, rows),
@@ -718,12 +728,15 @@ impl SumBase {
                             ("M", rows.clone()),
                             ("O", rows.clone()),
                             ("H", shape.hidden.clone()),
+                            ("SN", Dim::from(1)),
+                            ("IN", Dim::from(0)),
                             ("F", shape.expert_hidden.clone()),
                             ("DS", up.operands.scale.extent.clone()),
                             ("DB", up.operands.bound.extent.clone()),
                         ],
                         dense_output::WorkflowArgs {
                             residual: (&self.base).into(),
+                            inject: (&inject).into(),
                             product: (&routed).into(),
                             down_weight: (&up.weight).into(),
                             out_rows: (&table).into(),
@@ -959,6 +972,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         shape.selected.clone(),
     ];
     let mut front_sources = graph.port(Element::i32(), &source_dims)?;
+    let mut front_sources_host = graph.port(Element::i32(), &source_dims)?;
     let mut back_sources = graph.port(Element::i32(), &source_dims)?;
     let mut file_sources = graph.port(Element::i32(), &source_dims)?;
     let mut ready_slot = graph.port(
@@ -1042,6 +1056,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         &ports,
         rows,
         front_sources.tensor(),
+        front_sources_host.tensor_mut(),
         back_sources.tensor_mut(),
         file_sources.tensor_mut(),
         ready_slot.tensor_mut(),
@@ -1050,6 +1065,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             up: &mut stacks.up,
             down: &mut stacks.down,
         },
+        false,
         constants,
     )?;
     let experts_read = layer.numbers().records.clone();
@@ -1191,16 +1207,24 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 published: published.tensor_mut().into(),
             },
         )?;
-        // Stage 2 gate: opens after Phase B (NVMe) CE DMA completes.
+        // Wave 1 completion signal: proves `DecodeBack_Host` finished reading
+        // all Wave 1 VRAM slots so `DecodeReactor` can safely reclaim and reuse
+        // them for Wave 2 (`DecodeBack_File`) whenever a layer's misses exceed
+        // available VRAM slots.
+        let host_done = graph.timeline(seismic::timeline::Signal);
+        // Stage 2 gate: opens after Phase B (NVMe) / Wave 2 CE DMA completes.
         let file_gate = graph.timeline(seismic::timeline::Wait);
         layer.record_unified_decode(
             front_sources,
+            front_sources_host,
             back_sources,
             file_sources,
             ready_slot,
             land_gate,
+            Some(host_done),
             Some(file_gate),
             true,
+            false,
         );
         // DecodeBack_File: Phase B NVMe misses only (`late == 3`, `mode == 2`,
         // early-return in <3 us when `!file_pending` and all entries are `-1`).
@@ -1271,11 +1295,14 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     let land_gate = graph.timeline(seismic::timeline::Wait);
     layer.record_unified_decode(
         front_sources,
+        front_sources_host,
         back_sources,
         file_sources,
         ready_slot,
         land_gate,
         None,
+        None,
+        false,
         false,
     );
     let product = match (experts, stacks.gate.as_ref()) {

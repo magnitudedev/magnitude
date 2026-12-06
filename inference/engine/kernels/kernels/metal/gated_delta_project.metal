@@ -33,10 +33,10 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device const uchar *beta_weight [[buffer(SEISMIC_BUFFER_BETA_WEIGHT)]],             \
     SEISMIC_RESULT_0_PARAM(result_cells),                                               \
     device uchar *normalized [[buffer(SEISMIC_BUFFER_SCRATCH_NORMALIZED)]],             \
-    device float *packed [[buffer(SEISMIC_BUFFER_SCRATCH_PACKED)]],                     \
-    device half *token_factors [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_FACTORS)]],        \
+    device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
+    device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
     device half *factors [[buffer(SEISMIC_BUFFER_SCRATCH_FACTORS)]],                    \
-    device float *token_scales [[buffer(SEISMIC_BUFFER_SCRATCH_TOKEN_SCALES)]],         \
+    device float *operand_scales [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_SCALES)]],     \
     device float *scales [[buffer(SEISMIC_BUFFER_SCRATCH_SCALES)]],                     \
     device const float *qkv_bound [[buffer(SEISMIC_BUFFER_QKV_BOUND)]],                 \
     device const float *gate_bound [[buffer(SEISMIC_BUFFER_GATE_BOUND)]],               \
@@ -134,6 +134,26 @@ kernel void gated_delta_project_gemm(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUM
 template <uint TALL_M, uint TALL_K, uint STAGERS>
 kernel void gated_delta_project_tall(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     PROJECTION_SEGMENTED_TALL;
+}
+#endif
+#ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_QUANTIZE
+kernel void gated_delta_project_quantize(PROJECTION_ARGUMENTS, PROJECTION_THREADGROUP_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_QUANTIZE;
+}
+#endif
+#ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_COEFFICIENTS
+kernel void gated_delta_project_coefficients(PROJECTION_ARGUMENTS, PROJECTION_ITEM_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_COEFFICIENTS;
+}
+#endif
+#ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_INT8
+kernel void gated_delta_project_int8(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8;
+}
+#endif
+#ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_UNSERVED
+kernel void gated_delta_project_unserved(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
+    PROJECTION_SEGMENTED_INT8_UNSERVED;
 }
 #endif
 #ifdef SEISMIC_FORMING_GATED_DELTA_PROJECT_GEMV_ROWS

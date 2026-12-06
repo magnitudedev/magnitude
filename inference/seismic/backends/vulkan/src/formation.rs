@@ -1115,13 +1115,14 @@ fn by_value(
 /// workarounds on the generator), then validated as formation validates.
 /// Where `merges_returns` (the module declares `MaximallyReconvergesKHR` and
 /// the environment enables `merge_maximal_reconvergence_returns`), early
-/// returns are merged into one return block per function in a single optimizer
-/// pass (`DeadBranchElim`, which the pass requires, then `MergeReturn`):
-/// `vk::DriverId::AMD_PROPRIETARY` (observed on Windows `amdvlk64.dll`
-/// 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`) segfaults (`0xC0000005`) in
-/// `vkCreateComputePipelines` on `spirv-val`-valid modules declaring
-/// `MaximallyReconvergesKHR` with early returns. A module without joins or
-/// merged returns is shipped as it is.
+/// returns are merged into one return block per function and dead branches and
+/// unreachable helper functions are pruned in a single optimizer pass
+/// (`DeadBranchElim`, `MergeReturn`, `EliminateDeadFunctions`,
+/// `AggressiveDCE`): `vk::DriverId::AMD_PROPRIETARY` (observed on Windows
+/// `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`) segfaults
+/// (`0xC0000005`) in `vkCreateComputePipelines` on `spirv-val`-valid modules
+/// declaring `MaximallyReconvergesKHR` with early returns or dead branches. A
+/// module without joins or merged returns is shipped as it is.
 fn shipped(
     module: Vec<u32>,
     joins: &[uniformity::HardwareJoin],
@@ -1216,7 +1217,8 @@ fn shipped(
         shipped[1..3].copy_from_slice(&module[1..3]);
         shipped
     };
-    if merges_returns && inline_calls {
+    let merge_for_inline = inline_calls && (merges_returns || has_called_early_return_helper(&shipped)?);
+    if merge_for_inline {
         shipped = optimized(
             &shipped,
             &[
@@ -1234,6 +1236,8 @@ fn shipped(
             &[
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::MergeReturn,
+                spirv_tools::opt::Passes::EliminateDeadFunctions,
+                spirv_tools::opt::Passes::AggressiveDCE,
             ],
         )?;
     } else if inline_calls {
@@ -1250,6 +1254,58 @@ fn shipped(
         validate(&shipped).map_err(NativeCompilationError::MalformedToolchainOutput)?;
     }
     Ok(shipped)
+}
+
+/// Whether `module` contains any inlinable function targeted by an
+/// `OpFunctionCall` whose `OpReturn` / `OpReturnValue` appears before its tail
+/// basic block (which also covers returns inside loops).
+///
+/// SPIRV-Tools' `InlineExhaustive` refuses to inline such functions unless
+/// `MergeReturn` runs first, and on every call site to an early-return callee
+/// calls `DefInst().PrettyPrint()`, re-parsing the entire SPIR-V binary per
+/// call site (`inline_pass.cpp`). Detecting this up front lets `shipped()` run
+/// `DeadBranchElim` + `MergeReturn` before `InlineExhaustive` only when needed.
+fn has_called_early_return_helper(module: &[u32]) -> Result<bool, NativeCompilationError> {
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_FUNCTION_CALL: u32 = 57;
+    const OP_LABEL: u32 = 248;
+    const OP_RETURN: u32 = 253;
+    const OP_RETURN_VALUE: u32 = 254;
+    let instructions = seal::instructions(module).map_err(malformed)?;
+    let mut called = std::collections::HashSet::new();
+    for instruction in &instructions {
+        if instruction.opcode == OP_FUNCTION_CALL {
+            called.insert(module[instruction.start + 3]);
+        }
+    }
+    if called.is_empty() {
+        return Ok(false);
+    }
+    let mut in_called_inlinable = false;
+    let mut saw_return = false;
+    for instruction in &instructions {
+        match instruction.opcode {
+            OP_FUNCTION => {
+                let id = module[instruction.start + 2];
+                let control = module[instruction.start + 3];
+                in_called_inlinable = called.contains(&id) && (control & uniformity::DONT_INLINE) == 0;
+                saw_return = false;
+            }
+            OP_FUNCTION_END => {
+                in_called_inlinable = false;
+                saw_return = false;
+            }
+            OP_RETURN | OP_RETURN_VALUE if in_called_inlinable => {
+                saw_return = true;
+            }
+            OP_LABEL if in_called_inlinable && saw_return => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The ids a line of SPIR-V assembly without friendly names names outside
@@ -2243,5 +2299,263 @@ mod tests {
             calls(&plain) > 0,
             "expected helper calls preserved when inline_calls is false"
         );
+    }
+
+    /// Under `merge_maximal_reconvergence_returns` (`vk::DriverId::AMD_PROPRIETARY`),
+    /// statically-false branches (such as `if (ATTENTION_FRESH)` when `F == 0`)
+    /// are pruned along with any barriers inside them and any helper functions
+    /// reachable only through them.
+    #[test]
+    fn a_module_with_merge_returns_prunes_dead_branch_and_dead_helpers() {
+        const OP_FUNCTION: u32 = 54;
+        const OP_CONTROL_BARRIER: u32 = 224;
+        let count_op = |module: &[u32], opcode: u32| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == opcode)
+                .count()
+        };
+        let helper = "void dead_fresh(uint x) { data.x[x] = 42ul; }";
+        let body = format!(
+            "if (uint64_t(0ul) != 0ul) {{ subgroupBarrier(); dead_fresh(gl_WorkGroupID.x); }} {}",
+            strided(true)
+        );
+        let glsl = source(helper, &body);
+        let merged_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            ..ENVIRONMENT
+        };
+        let merged = compile(&glsl, "probe", merged_env).expect("compiles");
+        let unmerged_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: false,
+            ..ENVIRONMENT
+        };
+        let unmerged = compile(&glsl, "probe", unmerged_env).expect("compiles");
+        assert_eq!(
+            count_op(&merged, OP_CONTROL_BARRIER),
+            0,
+            "dead branch subgroupBarrier() should be pruned when merge_maximal_reconvergence_returns is true"
+        );
+        assert_eq!(
+            count_op(&unmerged, OP_CONTROL_BARRIER),
+            1,
+            "dead branch subgroupBarrier() should remain untouched when merge_maximal_reconvergence_returns is false"
+        );
+        // `source()` defines `main` calling `probe`, plus `dead_fresh` (3 total);
+        // `dead_fresh` must be eliminated under `merge_maximal_reconvergence_returns`.
+        assert_eq!(count_op(&unmerged, OP_FUNCTION), 3);
+        assert_eq!(
+            count_op(&merged, OP_FUNCTION),
+            2,
+            "helper reachable only from dead branch should be eliminated when merge_maximal_reconvergence_returns is true"
+        );
+        let cleaned = cleaned(&glsl, "probe").expect("cleaned");
+        let sealed = seal::seal(&cleaned, unmerged_env, false, true).expect("sealed");
+        assert_eq!(
+            unmerged, sealed,
+            "expected bit-for-bit identical SPIR-V when merge_maximal_reconvergence_returns is false"
+        );
+    }
+
+    /// Under `inline_calls` (`vk::DriverId::MESA_RADV`) with
+    /// `merge_maximal_reconvergence_returns: false`, helper functions containing
+    /// early returns (or returns inside loops) must still be inlined cleanly
+    /// without hitting SPIRV-Tools' `InlinePass` early-return failure/warning
+    /// path, while modules whose called helpers have no early returns avoid
+    /// running `MergeReturn`.
+    #[test]
+    fn a_module_inlines_early_return_helpers_when_inline_calls_is_enabled() {
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_LOOP_MERGE: u32 = 246;
+        let count_op = |module: &[u32], opcode: u32| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == opcode)
+                .count()
+        };
+
+        // 1. Called helpers with early return and return-in-loop: must inline
+        // completely (0 OpFunctionCall) when inline_calls is enabled, even with
+        // merge_maximal_reconvergence_returns: false.
+        let helpers = "\
+            uint64_t early_helper(uint x) { if (x == 0u) return 0ul; return uint64_t(x) + 1ul; }\n\
+            uint64_t loop_helper(uint n) { for (uint i = 0u; i < n; ++i) { if (i == 3u) return uint64_t(i); } return uint64_t(n); }";
+        let glsl = source(
+            helpers,
+            "uint x = gl_WorkGroupID.x; data.x[x] = early_helper(x) + loop_helper(x);",
+        );
+        let radv_env = seal::Environment {
+            inline_calls: true,
+            merge_maximal_reconvergence_returns: false,
+            ..ENVIRONMENT
+        };
+        let inlined = compile(&glsl, "probe", radv_env).expect("compiles");
+        assert_eq!(
+            count_op(&inlined, OP_FUNCTION_CALL),
+            0,
+            "expected early-return and loop-return helper calls to be inlined when inline_calls is true"
+        );
+        // Without inline_calls (e.g. NVIDIA / AMD_OPEN_SOURCE), SPIR-V stays
+        // bit-for-bit identical to the sealed module.
+        let plain = compile(&glsl, "probe", ENVIRONMENT).expect("compiles");
+        let cleaned_plain = cleaned(&glsl, "probe").expect("cleaned");
+        let sealed_plain = seal::seal(&cleaned_plain, ENVIRONMENT, false, false).expect("sealed");
+        assert_eq!(
+            plain, sealed_plain,
+            "expected bit-for-bit identical SPIR-V when inline_calls and merge_maximal_reconvergence_returns are false"
+        );
+
+        // 2. Module with single-return helper and no loops: inline_calls must
+        // inline without running MergeReturn (so no synthetic OpLoopMerge is
+        // introduced).
+        let simple_helper = "uint64_t simple(uint x) { uint64_t r = 0ul; if (x != 0u) { r = uint64_t(x) + 1ul; } return r; }";
+        let simple_glsl = source(
+            simple_helper,
+            "data.x[gl_WorkGroupID.x] = simple(gl_WorkGroupID.x);",
+        );
+        let simple_inlined = compile(&simple_glsl, "probe", radv_env).expect("compiles");
+        assert_eq!(
+            count_op(&simple_inlined, OP_FUNCTION_CALL),
+            0,
+            "expected simple helper calls to be inlined when inline_calls is true"
+        );
+        assert_eq!(
+            count_op(&simple_inlined, OP_LOOP_MERGE),
+            0,
+            "expected no synthetic OpLoopMerge when no called helper has an early return"
+        );
+    }
+
+    /// Shaders opting into `#pragma use_vulkan_memory_model` compile to valid
+    /// `OpMemoryModel PhysicalStorageBuffer64 Vulkan` SPIR-V (`spirv-val`
+    /// clean) with `VulkanMemoryModel` + `VulkanMemoryModelDeviceScope`,
+    /// explicit `MakeAvailable`/`MakeVisible` device barriers, `Acquire` atomic
+    /// loads, and `NonPrivatePointer` + `MakePointerAvailable`/`Visible` on
+    /// `coherent` buffer references — across default, `AMD_PROPRIETARY`
+    /// (`merge_maximal_reconvergence_returns: true`), and `MESA_RADV`
+    /// (`inline_calls: true`) environments.
+    #[test]
+    fn vulkan_memory_model_compiles_validates_and_forms_across_driver_modes() {
+        const OP_CAPABILITY: u32 = 17;
+        const OP_MEMORY_MODEL: u32 = 14;
+        const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
+        const CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
+        const ADDRESSING_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
+        const MEMORY_MODEL_VULKAN: u32 = 3;
+
+        let glsl = "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shared_memory_block : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#pragma use_vulkan_memory_model
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform push_t { uint64_t a; uint64_t b; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer coh_u16 { uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer cv_u32 { uint v; };
+shared s_t { uint s[64]; };
+bool arrive_last(const uint64_t counter, const uint expected) {
+    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        const uint ticket = atomicAdd(cv_u32(counter).v, 1u,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+        const bool is_last = (ticket == expected - 1u);
+        if (is_last) {
+            atomicStore(cv_u32(counter).v, 0u,
+                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+        }
+        s[0] = is_last ? 1u : 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    const bool is_last = (s[0] != 0u);
+    if (is_last) {
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+    }
+    return is_last;
+}
+void probe() {
+    coh_u16(a + uint64_t(gl_LocalInvocationIndex) * 2ul).v = uint16_t(gl_LocalInvocationIndex);
+    if (!arrive_last(b, 4u))
+        return;
+    const uint observed = atomicLoad(cv_u32(b + 4ul).v,
+        gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+    const uint16_t val = coh_u16(a + uint64_t(gl_LocalInvocationIndex) * 2ul).v;
+    coh_u16(a + uint64_t(gl_LocalInvocationIndex) * 2ul).v = uint16_t(uint(val) + observed);
+}
+void main() { SEISMIC_KERNEL(); }
+";
+        let envs = [
+            ("default", ENVIRONMENT),
+            (
+                "AMD_PROPRIETARY",
+                seal::Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: true,
+                    inline_calls: false,
+                    ..ENVIRONMENT
+                },
+            ),
+            (
+                "MESA_RADV",
+                seal::Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: false,
+                    inline_calls: true,
+                    ..ENVIRONMENT
+                },
+            ),
+        ];
+        for (name, env) in envs {
+            let module = compile(glsl, "probe", env)
+                .unwrap_or_else(|error| panic!("{name} VMM formation failed: {error}"));
+            validate(&module)
+                .unwrap_or_else(|error| panic!("{name} shipped SPIR-V failed spirv-val: {error}"));
+            let instructions = seal::instructions(&module).expect("valid module");
+            let words_of = |instruction: &seal::Instruction| {
+                &module[instruction.start..instruction.start + instruction.words]
+            };
+            assert!(
+                instructions.iter().any(|i| {
+                    i.opcode == OP_CAPABILITY && words_of(i)[1] == CAP_VULKAN_MEMORY_MODEL
+                }),
+                "{name}: missing OpCapability VulkanMemoryModel"
+            );
+            assert!(
+                instructions.iter().any(|i| {
+                    i.opcode == OP_CAPABILITY
+                        && words_of(i)[1] == CAP_VULKAN_MEMORY_MODEL_DEVICE_SCOPE
+                }),
+                "{name}: missing OpCapability VulkanMemoryModelDeviceScope"
+            );
+            assert!(
+                instructions.iter().any(|i| {
+                    i.opcode == OP_MEMORY_MODEL
+                        && words_of(i)[1] == ADDRESSING_PHYSICAL_STORAGE_BUFFER_64
+                        && words_of(i)[2] == MEMORY_MODEL_VULKAN
+                }),
+                "{name}: expected OpMemoryModel PhysicalStorageBuffer64 Vulkan"
+            );
+            let dis = assembly(&module).expect("disassemble");
+            assert!(
+                dis.contains("MakePointerAvailable|NonPrivatePointer"),
+                "{name}: expected coherent store to emit MakePointerAvailable|NonPrivatePointer"
+            );
+            assert!(
+                dis.contains("MakePointerVisible|NonPrivatePointer"),
+                "{name}: expected coherent load to emit MakePointerVisible|NonPrivatePointer"
+            );
+        }
     }
 }

@@ -66,12 +66,11 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     threadgroup int cache[routed::WORKLIST_CACHE_WORDS];                                                               \
     const uint per_group = uint(SEISMIC_RUNTIME_SIMDGROUPS) * ROWS * (32u / LANES);                                    \
     const uint x_groups_one = (uint(SEISMIC_DIM_F) + per_group - 1u) / per_group;                                      \
-    const uint x_groups_multi = MATRIX                                                                                 \
-        ? ((uint(SEISMIC_DIM_F) + uint(SEISMIC_RUNTIME_SIMDGROUPS) * 8u - 1u) / (uint(SEISMIC_RUNTIME_SIMDGROUPS) * 8u)) \
-        : x_groups_one;                                                                                                \
+    const uint x_groups_matrix =                                                                                       \
+        (uint(SEISMIC_DIM_F) + uint(SEISMIC_RUNTIME_SIMDGROUPS) * 8u - 1u) / (uint(SEISMIC_RUNTIME_SIMDGROUPS) * 8u);  \
     routed::build_worklist(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1, sources, ROUTED_SOURCE_ROWS,      \
         SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_K), x_groups_one,    \
-        x_groups_multi, 0u, worklist, gather_grid, gather_one_grid, cache, lane,                                       \
+        x_groups_matrix, MATRIX != 0u, 0u, worklist, gather_grid, gather_one_grid, gather_matrix_grid, cache, lane,    \
         [&](uint c, slab::Source source) { return ROUTED_GATE_UP_ACTIVE(c, source); });
 
 // Singleton gathered body (`r == 1`): instantiates ONLY `MAXM = 1`, matching
@@ -114,18 +113,19 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 // or in chunks of <= 4 with `MAXM in {2, 4}` and 16 KB staging when `SEISMIC_TUNE_MATRIX == 0`.
 // Chunking by 4 avoids the paired `MAXM = 8` instantiation, which suffers non-deterministic
 // NVFP4 corruption (`applegpu_g17s` / `msl-4.1`) and doubles accumulator register pressure.
-#define ROUTED_GATE_UP_GATHERED_BODY                                                                                   \
+#define ROUTED_GATE_UP_GATHERED_BODY(IS_MATRIX)                                                                        \
     typedef routed::Act A;                                                                                             \
     const element::Out<A> product(product_cells);                                                                      \
     const uint tile = group.x;                                                                                         \
-    if constexpr (MATRIX != 0) {                                                                                       \
+    if constexpr (IS_MATRIX) {                                                                                         \
         if (ulong(tile) * simdgroups * 8u >= SEISMIC_DIM_F)                                                            \
             return;                                                                                                    \
     } else {                                                                                                           \
         if (ulong(tile) * simdgroups * ROWS * (32u / LANES) >= SEISMIC_DIM_F)                                          \
             return;                                                                                                    \
     }                                                                                                                  \
-    device const routed::WorkEntry &entry = worklist->entries[worklist->capacity - 1u - group.y];                      \
+    const uint entry_idx = routed::worklist_group_slot<IS_MATRIX>(worklist->capacity, group.y);                        \
+    device const routed::WorkEntry &entry = worklist->entries[entry_idx];                                              \
     const routed::Gathered chosen =                                                                                    \
         routed::unpack_work_entry(entry, ROUTED_GATE_UP_PRODUCT_STRIDE_0, ROUTED_GATE_UP_PRODUCT_STRIDE_1);            \
     const slab::Source source{entry.source};                                                                           \
@@ -146,7 +146,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         ulong(chosen.expert));                                                                                         \
     const uint rows = chosen.count;                                                                                    \
     PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
-    if constexpr (MATRIX != 0) {                                                                                       \
+    if constexpr (IS_MATRIX) {                                                                                         \
         const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                         \
             SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows}};                            \
         const auto out = projection::scaling<(SEISMIC_DIM_GS + SEISMIC_DIM_US != 0)>::wrap(                            \

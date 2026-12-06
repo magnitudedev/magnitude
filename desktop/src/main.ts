@@ -261,7 +261,7 @@ const program = Effect.scoped(Effect.gen(function* () {
       catch: () => new NativeTrayFailed({ message: "Magnitude could not update its tray menu." }),
     }) })),
   ) })
-  let window: BrowserWindow
+  let window: BrowserWindow | undefined
   const windowShown = () => window !== undefined && !window.isDestroyed() && window.isVisible()
   /** Errors raised while the window is shown appear in the app; native dialogs only when there is no window. */
   const showNotice = (notice: HostNotice) => windowShown()
@@ -277,18 +277,40 @@ const program = Effect.scoped(Effect.gen(function* () {
     })
     : nativeQuitFailureDecision(options => dialog.showMessageBox(options)))
   let wantsWindow = !background
-  const loadRenderer = () => Effect.tryPromise(() => process.env.ELECTRON_RENDERER_URL
-    ? window.loadURL(process.env.ELECTRON_RENDERER_URL)
-    : window.loadURL(`${DESKTOP_APP_ORIGIN}/index.html`)).pipe(
-      Effect.catchAll(error => rendererRecovery.loadFailed.pipe(Effect.zipRight(Effect.logError(error)))),
-    )
+  let createWindow!: () => BrowserWindow
+  const loadRenderer = (target: BrowserWindow | undefined = window) => {
+    if (!target || target.isDestroyed()) return Effect.void
+    return Effect.tryPromise(() => process.env.ELECTRON_RENDERER_URL
+      ? target.loadURL(process.env.ELECTRON_RENDERER_URL)
+      : target.loadURL(`${DESKTOP_APP_ORIGIN}/index.html`)).pipe(
+        Effect.catchAll(error => rendererRecovery.loadFailed.pipe(Effect.zipRight(Effect.logError("Renderer load failed", error)))),
+      )
+  }
+  const recreateWindow = () => Effect.sync(() => {
+    const previous = window
+    window = undefined
+    if (previous && !previous.isDestroyed()) previous.destroy()
+    window = createWindow()
+    return window
+  })
   const show = (page?: Page) => Ref.get(state).pipe(Effect.flatMap(current => current?._tag === "Stopping" || current?._tag === "Stopped" ? Effect.void : Effect.gen(function* () {
     if (page !== undefined) yield* hostActions.request(page)
     wantsWindow = true
-    if (!window) return
-    const reload = yield* rendererRecovery.open
-    yield* Effect.sync(() => raiseWindow(window, app, process.platform))
-    if (reload) yield* loadRenderer()
+    const target = window
+    if (!target) return
+    const action = yield* rendererRecovery.open
+    if (action === "RecreateWindow" || target.isDestroyed()) {
+      yield* Effect.logWarning("Recreating desktop window for recovery").pipe(Effect.annotateLogs({ action }))
+      const fresh = yield* recreateWindow()
+      yield* Effect.sync(() => raiseWindow(fresh, app, process.platform))
+      yield* loadRenderer(fresh)
+    } else {
+      yield* Effect.sync(() => raiseWindow(target, app, process.platform))
+      if (action === "Reload") {
+        yield* Effect.logWarning("Reloading desktop renderer for recovery")
+        yield* loadRenderer(target)
+      }
+    }
     // Raising the retained window must preserve the renderer's current page.
     if (page !== undefined) yield* hostActions.navigate(page)
   })))
@@ -370,11 +392,25 @@ const program = Effect.scoped(Effect.gen(function* () {
     Retry: () => service.retry.pipe(Effect.as({})),
     ResolveQuitFailure: ({ decision }) => Ref.getAndSet(pendingQuitDecision, Option.none()).pipe(
       Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: pending => Deferred.succeed(pending, decision) })), Effect.as({})),
-    ChooseOpenPath: chooseOpenPath(options => dialog.showOpenDialog(window, options)),
+    ChooseOpenPath: chooseOpenPath(options => dialog.showOpenDialog(window!, options)),
   })
   yield* RpcServer.layer(InferenceHostRpcs).pipe(Layer.provide(handlers), Layer.provide(makeElectronRpcServerLayer(ipcMain)), Layer.build)
-  window = yield* Effect.acquireRelease(Effect.sync(() => {
+  const childProcessGone = (_event: Electron.Event, details: Electron.Details) => {
+    if (exiting) return
+    run(Effect.gen(function* () {
+      yield* Effect.logError("Child process gone").pipe(Effect.annotateLogs({
+        type: details.type,
+        reason: details.reason,
+        exitCode: details.exitCode,
+      }))
+      if (details.type === "GPU") yield* rendererRecovery.gpuGone
+    }))
+  }
+  app.on("child-process-gone", childProcessGone)
+  yield* Effect.addFinalizer(() => Effect.sync(() => app.removeListener("child-process-gone", childProcessGone)))
+  createWindow = () => {
     const value = new BrowserWindow({ ...windowChrome(process.platform, nativeTheme.shouldUseDarkColors), width: 1120, height: 800, minWidth: 800, minHeight: 600, show: false, title: "Magnitude", icon: app.isPackaged ? join(process.resourcesPath, "application-icon.png") : join(root, "assets/brand/application-icon.png"), backgroundColor: nativeTheme.shouldUseDarkColors ? slate[925] : slate[50], webPreferences: { preload: join(here, "../preload/preload.mjs"), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false } })
+    const isCurrentWindow = () => window === value
     const syncWindowAppearance = () => {
       value.setBackgroundColor(nativeTheme.shouldUseDarkColors ? slate[925] : slate[50])
       if (process.platform === "win32") value.setTitleBarOverlay(windowControlColors(nativeTheme.shouldUseDarkColors))
@@ -382,21 +418,53 @@ const program = Effect.scoped(Effect.gen(function* () {
     nativeTheme.on("updated", syncWindowAppearance)
     value.once("closed", () => nativeTheme.removeListener("updated", syncWindowAppearance))
     value.on("close", event => { if (!exiting) { event.preventDefault(); value.hide() } })
-    value.webContents.on("render-process-gone", () => run(Effect.gen(function* () {
+    value.on("unresponsive", () => {
+      if (exiting) return
+      run(Effect.gen(function* () {
+        yield* Effect.logWarning("Desktop window became unresponsive")
+        if (!isCurrentWindow()) return
+        yield* rendererRecovery.unresponsive
+      }))
+    })
+    value.on("responsive", () => {
+      if (exiting) return
+      run(Effect.gen(function* () {
+        yield* Effect.logWarning("Desktop window became responsive")
+        if (!isCurrentWindow()) return
+        yield* rendererRecovery.responsive
+      }))
+    })
+    value.webContents.on("render-process-gone", (_event, details) => run(Effect.gen(function* () {
+      yield* Effect.logError("Renderer process gone").pipe(Effect.annotateLogs({
+        reason: details.reason,
+        exitCode: details.exitCode,
+      }))
+      if (!isCurrentWindow()) return
       yield* Ref.set(model, unavailableModel("Model status unavailable"))
       const current = yield* Ref.get(state)
       if (exiting || current?._tag === "Stopping" || current?._tag === "Stopped") return
       const retry = yield* rendererRecovery.crashed
       if (!retry) yield* Ref.set(model, unavailableModel("Window unavailable · Open Magnitude to retry"))
       yield* refreshTray
-      if (retry) yield* loadRenderer()
+      if (retry) yield* loadRenderer(value)
     })))
-    value.webContents.on("did-fail-load", (_event, code, _description, _url, isMainFrame) => {
-      if (!isMainFrame || code === -3 || exiting) return
-      run(rendererRecovery.loadFailed.pipe(
-        Effect.zipRight(Ref.set(model, unavailableModel("Window unavailable · Open Magnitude to retry"))),
-        Effect.zipRight(refreshTray),
-      ))
+    value.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3 || exiting) return
+      run(Effect.gen(function* () {
+        yield* Effect.logError("Renderer failed to load").pipe(Effect.annotateLogs({
+          errorCode,
+          errorDescription,
+          validatedURL,
+        }))
+        if (!isCurrentWindow()) return
+        yield* rendererRecovery.loadFailed
+        yield* Ref.set(model, unavailableModel("Window unavailable · Open Magnitude to retry"))
+        yield* refreshTray
+      }))
+    })
+    value.webContents.on("did-finish-load", () => {
+      if (!isCurrentWindow() || exiting) return
+      run(rendererRecovery.responsive)
     })
     value.webContents.session.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: {
       ...details.responseHeaders,
@@ -411,10 +479,31 @@ const program = Effect.scoped(Effect.gen(function* () {
       ))
       return { action: "deny" }
     })
-    value.webContents.on("console-message", (_event, level, message) => console.log(`[renderer:${level}] ${message}`))
-    value.webContents.on("preload-error", (_event, path, error) => console.error(path, error))
+    value.webContents.on("console-message", event => {
+      if (event.level === "warning") {
+        run(Effect.logWarning("Renderer console warning").pipe(Effect.annotateLogs({
+          message: event.message,
+          sourceId: event.sourceId,
+          lineNumber: event.lineNumber,
+        })))
+      } else if (event.level === "error") {
+        run(Effect.logError("Renderer console error").pipe(Effect.annotateLogs({
+          message: event.message,
+          sourceId: event.sourceId,
+          lineNumber: event.lineNumber,
+        })))
+      }
+    })
+    value.webContents.on("preload-error", (_event, preloadPath, error) => {
+      run(Effect.logError("Renderer preload error", error).pipe(Effect.annotateLogs({ preloadPath })))
+    })
     return value
-  }), value => Effect.sync(() => value.destroy()))
+  }
+  window = createWindow()
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    if (window && !window.isDestroyed()) window.destroy()
+    window = undefined
+  }))
   const cliLink = process.platform === "darwin" && app.isPackaged && !isolatedProfile && app.isInApplicationsFolder()
     ? yield* Effect.gen(function* () {
       const environment = yield* Fiber.join(harnessEnvironment)

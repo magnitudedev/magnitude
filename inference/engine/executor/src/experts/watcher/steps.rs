@@ -2250,6 +2250,7 @@ impl ExpertStep {
             transport: crate::experts::transport::ExpertTransport::new_registry_only(),
             read_line: None,
             policy: Default::default(),
+            mirror: None,
             promoted: Default::default(),
             copy: std::sync::Mutex::new(None),
         })

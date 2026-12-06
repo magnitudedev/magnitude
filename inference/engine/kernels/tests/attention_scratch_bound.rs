@@ -120,3 +120,63 @@ fn metal_attention_scratch_bounds_at_deepseek_v41_take_a_moment() {
     }
     assert!(spent < Duration::from_secs(1), "bounding took {spent:?}");
 }
+
+#[test]
+fn metal_attention_prefill_ks_admits_ragged_head_group_g33() {
+    let module = decode_checked_bundle(magnitude_kernels::bundle_bytes())
+        .expect("the embedded kernel bundle decodes");
+    let entry = module
+        .entries()
+        .iter()
+        .find(|entry| entry.name == "attention_prefill")
+        .expect("attention_prefill entry");
+    let bindings = entry
+        .element_parameters
+        .iter()
+        .fold(ElementBindings::new(), |bindings, name| {
+            bindings.bind(name, registry::dense(DType::BF16))
+        });
+    let native = module
+        .native_implementation_at(entry.id, BackendName::Metal, &bindings)
+        .expect("attention_prefill forms at BF16 on Metal");
+    let fixed = [
+        ("KV", 1u64),
+        ("G", 33),
+        ("P", 64),
+        ("S", 0),
+        ("I", 0),
+        ("U", 0),
+        ("F", 1),
+        ("NQ", 0),
+        ("N", 0),
+        ("NV", 0),
+        ("B", 0),
+        ("SK", 0),
+        ("RA", 0),
+        ("RT", 0),
+        ("RO", 0),
+        ("VK", 0),
+        ("KR", 0),
+        ("AB", 0),
+        ("KS", 512),
+    ];
+    let mut statics = seismic_lang::checked::NativeSpecialization::new();
+    for (name, value) in fixed {
+        statics = statics.with_static(name, value);
+    }
+    let on_device = native.at_device(&seismic::device::BackendFloor(BackendName::Metal));
+    let default = on_device
+        .default_specialization(&statics)
+        .expect("Metal attention_prefill with KS>0, G=33, W=128, B=0 must admit a valid HEADS");
+    assert!(
+        default.params().get("HEADS").is_some(),
+        "default specialization must resolve HEADS for ragged G=33 KS>0"
+    );
+    let dimension = |name: &str| match name {
+        "M" => Some(64),
+        name => statics.static_value(name).or(Some(1024)),
+    };
+    on_device
+        .scratch_bound(&dimension)
+        .expect("Metal attention_prefill with KS>0, G=33, W=128, B=0 must bound scratch cleanly");
+}

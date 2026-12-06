@@ -544,33 +544,15 @@ pub fn sink_weight(sink: f32, maximum: f32) -> f32 {
     }
 }
 
-/// Cody-Waite reduction of `exp`: n ln 2 split into a short C1 (exact in
-/// n C1) and its remainder C2.
-const LN2_HIGH: f32 = 0.693_359_375;
-const LN2_LOW: f32 = -2.121_944_4e-4;
-/// `exp`'s polynomial in the reduced argument r: e^r = 1 + r + r^2 p(r).
-const EXP_POLYNOMIAL: [f32; 6] = [1.987_569_1e-4, 1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5];
+use seismic::cpu::math::{EXP_POLYNOMIAL, LN2_HIGH, LN2_LOW};
 
 /// e^x of the attention softmax (its weights, carries, partition merge and
 /// sink weights), within two ulps, the same bits on every tier and
-/// platform: [`F8::exp`] lane by lane, operation for operation (a
-/// platform's `expf` is neither vectorizable nor the same everywhere). x
-/// is clamped to [-104, 89], past which e^x is 0 or infinite in F32: x = n
-/// ln 2 + r, n = floor(x log2 e + 1/2), |r| <= ln 2 / 2, and 2^n applies as
-/// two powers of two, so every intermediate is normal. NaN stays NaN.
+/// platform: [`F8::exp`] lane by lane, operation for operation (delegating to
+/// [`seismic::cpu::math::fast_exp`]).
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
-    let clamped = x.max(-104.0).min(89.0);
-    let n = (clamped * std::f32::consts::LOG2_E + 0.5).floor();
-    let r = n.mul_add(-LN2_LOW, n.mul_add(-LN2_HIGH, clamped));
-    let [p0, p1, p2, p3, p4, p5] = EXP_POLYNOMIAL;
-    let p = p0.mul_add(r, p1).mul_add(r, p2).mul_add(r, p3).mul_add(r, p4).mul_add(r, p5);
-    let y = p.mul_add(r * r, r) + 1.0;
-    let (n, bias) = (n as i32, 127);
-    let low = f32::from_bits((((n >> 1) + bias) as u32) << 23);
-    let high = f32::from_bits((((n - (n >> 1)) + bias) as u32) << 23);
-    let y = y * low * high;
-    if x.is_nan() { x } else { y }
+    math::fast_exp(x)
 }
 
 /// One query head's output stored to `A`: `accumulator / max(denominator,
@@ -586,6 +568,15 @@ pub fn gate_row<A: Dense>(
 ) {
     let denominator = denominator.max(1e-30);
     let u = gates.len();
+    if !softplus && u == accumulator.len() && u <= 512 {
+        let inv_denom = 1.0 / denominator;
+        let mut gate_f32 = [0.0f32; 512];
+        let mut out_f32 = [0.0f32; 512];
+        seismic::cpu::tensor::widen_row::<A>(gates, &mut gate_f32[..u]);
+        math::sigmoid_mul_slice(accumulator, inv_denom, &gate_f32[..u], &mut out_f32[..u]);
+        out.store(&out_f32[..u]);
+        return;
+    }
     for (column, (target, value)) in out.iter_mut().zip(accumulator).enumerate() {
         let attended = value / denominator;
         target.set(if u == 0 {
@@ -935,6 +926,212 @@ impl Online<'_> {
         }
     }
 
+    /// Online-softmax step over a block of `n` scored keys stored with row
+    /// stride `stride >= n`, where head `h` sees only `valid(h) <= n` keys
+    /// (zeroing masked weights `valid(h)..n`), using runtime-dispatched
+    /// AVX-512/AVX2 `exp` and skipping the accumulator rescale when `carry == 1.0`.
+    #[inline(always)]
+    fn rescale_strided_masked(&mut self, scores: &mut [f32], stride: usize, n: usize, valid: impl Fn(usize) -> usize) {
+        let w = self.accumulator.len() / self.maximum.len();
+        for head in 0..self.maximum.len() {
+            let v = valid(head).min(n);
+            let row_scores = &mut scores[head * stride..][..n];
+            if v == 0 {
+                row_scores.fill(0.0);
+                continue;
+            }
+            let active = &mut row_scores[..v];
+            let next = self.maximum[head].max(reduce::max(active));
+            let block_sum = math::exp_sub_max_inplace(active, next);
+            if v < n {
+                row_scores[v..].fill(0.0);
+            }
+            let carry = math::fast_exp(self.maximum[head] - next);
+            self.denominator[head] = self.denominator[head].mul_add(carry, block_sum);
+            if carry != 1.0 {
+                for value in &mut self.accumulator[head * w..][..w] {
+                    *value *= carry;
+                }
+            }
+            self.maximum[head] = next;
+        }
+    }
+
+    /// Absorbs `count` keys from `(key, value)` starting at `first` (at sequence
+    /// ordinal `ord_base`) across `g >= 8` query heads using AMX-BF16 / AVX-512
+    /// BF16 in fused chunks of up to `AMX_BLOCK = 128` keys, where head `h`
+    /// attends only keys with ordinal `< head_limit(h)`. When `prepacked` is
+    /// `Some`, reads pre-packed AMX-BF16 B-panels directly with zero K/V packing.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn take_bf16_masked<K: Rows, V: Rows>(
+        &mut self,
+        q_tiles: &[u8],
+        scale: f32,
+        first: usize,
+        count: usize,
+        ord_base: usize,
+        head_limit: impl Fn(usize) -> usize,
+        (key, value): (&K, &V),
+        prepacked: Option<PrepackedKv<'_>>,
+    ) {
+        use std::cell::RefCell;
+        const AMX_BLOCK: usize = 128;
+        thread_local! {
+            static KV_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+            static SCORES_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        }
+        let g = self.maximum.len();
+        let w = self.accumulator.len() / g;
+        if count == 0 {
+            return;
+        }
+        KV_SCRATCH.with(|kv_cell| {
+            SCORES_SCRATCH.with(|sc_cell| {
+                let mut kv_buf = kv_cell.borrow_mut();
+                let mut scores_buf = sc_cell.borrow_mut();
+                let max_blk = count.min(AMX_BLOCK);
+                let sc_needed = g * max_blk;
+                if scores_buf.len() < sc_needed {
+                    scores_buf.resize(sc_needed, 0.0);
+                }
+                let mut amx_sess =
+                    seismic::cpu::amx::amx_bf16_available().then(seismic::cpu::amx::Bf16TileSession::new);
+                let mut offset = 0usize;
+                while offset < count {
+                    let blk = (count - offset).min(AMX_BLOCK);
+                    let pos = first + offset;
+                    let ord = ord_base + offset;
+                    let mut min_limit = blk;
+                    let mut max_limit = 0usize;
+                    for h in 0..g {
+                        let lim = head_limit(h).saturating_sub(ord).min(blk);
+                        min_limit = min_limit.min(lim);
+                        max_limit = max_limit.max(lim);
+                    }
+                    if max_limit == 0 {
+                        offset += blk;
+                        continue;
+                    }
+                    let sc = &mut scores_buf[..g * max_limit];
+                    let pk_blk = prepacked.filter(|_| pos % AMX_BLOCK == 0);
+                    if let (Some(sess), Some(pk)) = (amx_sess.as_mut(), pk_blk) {
+                        let k_blk = pos / AMX_BLOCK;
+                        let k_pan = &pk.k_panels[k_blk * pk.block_bytes..(k_blk + 1) * pk.block_bytes];
+                        sess.gemm_nt_prepacked_b(q_tiles, g, k_pan, max_limit, w, scale, sc, max_limit);
+                    } else {
+                        let k_slice: &[f32] = if let Some(direct) = key.contiguous_slice(pos, max_limit, w) {
+                            direct
+                        } else {
+                            let kv_needed = max_limit * w;
+                            if kv_buf.len() < kv_needed {
+                                kv_buf.resize(kv_needed, 0.0);
+                            }
+                            let buf = &mut kv_buf[..kv_needed];
+                            for j in 0..max_limit {
+                                key.load(pos + j, &mut buf[j * w..(j + 1) * w]);
+                            }
+                            buf
+                        };
+                        if let Some(sess) = amx_sess.as_mut() {
+                            sess.gemm_nt_prepacked(q_tiles, g, k_slice, max_limit, w, w, scale, sc, max_limit);
+                        } else {
+                            seismic::cpu::amx::gemm_bf16_nt_f32(
+                                q_tiles,
+                                g,
+                                k_slice,
+                                max_limit,
+                                w,
+                                w,
+                                scale,
+                                sc,
+                                max_limit,
+                            );
+                        }
+                    }
+                    self.rescale_strided_masked(sc, max_limit, max_limit, |h| {
+                        head_limit(h).saturating_sub(ord)
+                    });
+                    let used_prepacked_v = if let (Some(sess), Some(pk)) = (amx_sess.as_mut(), pk_blk) {
+                        let k_blk = pos / AMX_BLOCK;
+                        if pk.v_finite[k_blk] != 0 {
+                            let v_pan = &pk.v_panels[k_blk * pk.block_bytes..(k_blk + 1) * pk.block_bytes];
+                            sess.gemm_nn_acc_prepacked_b(
+                                sc,
+                                g,
+                                max_limit,
+                                v_pan,
+                                AMX_BLOCK / 32,
+                                w,
+                                max_limit,
+                                self.accumulator,
+                                w,
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !used_prepacked_v {
+                        let v_slice: &[f32] = if let Some(direct) = value.contiguous_slice(pos, max_limit, w) {
+                            direct
+                        } else {
+                            let kv_needed = max_limit * w;
+                            if kv_buf.len() < kv_needed {
+                                kv_buf.resize(kv_needed, 0.0);
+                            }
+                            let buf = &mut kv_buf[..kv_needed];
+                            for j in 0..max_limit {
+                                value.load(pos + j, &mut buf[j * w..(j + 1) * w]);
+                            }
+                            buf
+                        };
+                        let contract_all = min_limit == max_limit
+                            || v_slice[min_limit * w..max_limit * w].iter().all(|v| v.is_finite());
+                        let amx_k = if contract_all { max_limit } else { min_limit };
+                        if amx_k > 0 {
+                            if let Some(sess) = amx_sess.as_mut() {
+                                sess.gemm_nn_acc(sc, g, max_limit, v_slice, w, amx_k, w, self.accumulator, w);
+                            } else {
+                                seismic::cpu::amx::gemm_bf16_nn_acc_f32(
+                                    sc,
+                                    g,
+                                    max_limit,
+                                    v_slice,
+                                    w,
+                                    amx_k,
+                                    w,
+                                    self.accumulator,
+                                    w,
+                                );
+                            }
+                        }
+                        if !contract_all {
+                            for h in 0..g {
+                                let lim = head_limit(h).saturating_sub(ord).min(max_limit);
+                                if lim <= min_limit {
+                                    continue;
+                                }
+                                let acc = &mut self.accumulator[h * w..(h + 1) * w];
+                                let sc_row = &sc[h * max_limit..];
+                                for j in min_limit..lim {
+                                    let p = sc_row[j];
+                                    let v_row = &v_slice[j * w..(j + 1) * w];
+                                    for (a, &v) in acc.iter_mut().zip(v_row) {
+                                        *a = p.mul_add(v, *a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    offset += blk;
+                }
+            });
+        });
+    }
+
     /// Absorbs the vector body's `block`: the online-softmax step, then its
     /// value rows into every accumulator element in key order, eight columns
     /// of up to eight heads held in registers across the block (its history
@@ -1156,6 +1353,13 @@ pub trait Rows {
     /// Row `index` as F32 in `out` (its W columns).
     fn load(&self, index: usize, out: &mut [f32]);
 
+    /// Direct contiguous F32 slice for `first..first + count` of width `w`
+    /// when backed by a contiguous F32 plane (zero copy into scratch).
+    #[inline(always)]
+    fn contiguous_slice(&self, _first: usize, _count: usize, _w: usize) -> Option<&[f32]> {
+        None
+    }
+
     /// A walk over consecutive rows ([`Rows::next`]).
     type Walk;
 
@@ -1270,6 +1474,68 @@ where
 #[inline(always)]
 pub fn batch_rows<'a>(rows: &'a [f32], kv: usize, head: usize, w: usize) -> DenseRows<F32, impl Fn(usize) -> &'a [f32]> {
     DenseRows::new(move |token| &rows[(token * kv + head) * w..][..w])
+}
+
+/// Contiguous F32 rows `[M][W]` for one KV head, supporting zero-copy block
+/// reads via [`Rows::contiguous_slice`].
+pub struct ContiguousRows<'a> {
+    data: &'a [f32],
+    w: usize,
+}
+
+impl<'a> Rows for ContiguousRows<'a> {
+    #[inline(always)]
+    fn coefficients(&self, _w: usize) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    fn load(&self, index: usize, out: &mut [f32]) {
+        out.copy_from_slice(&self.data[index * self.w..index * self.w + out.len()]);
+    }
+
+    #[inline(always)]
+    fn contiguous_slice(&self, first: usize, count: usize, w: usize) -> Option<&[f32]> {
+        (w == self.w).then(|| &self.data[first * w..(first + count) * w])
+    }
+
+    type Walk = usize;
+
+    #[inline(always)]
+    fn walk(&self, first: usize) -> usize {
+        first
+    }
+
+    #[inline(always)]
+    unsafe fn next(&self, walk: &mut usize, w: usize, _coefficients: &mut [f32]) -> *const u8 {
+        let row = &self.data[*walk * self.w..][..w];
+        *walk += 1;
+        row.as_ptr().cast()
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, walk: &mut usize, w: usize) {
+        lines(&self.data[*walk * self.w..][..w]);
+        *walk += 1;
+    }
+
+    const GROUP_CHUNKS: usize = usize::MAX;
+
+    type Scale = ();
+
+    #[inline(always)]
+    unsafe fn scale(_coefficients: &[f32], _group: usize) {}
+
+    #[inline(always)]
+    unsafe fn chunk(row: *const u8, _scale: (), c: usize) -> F8 {
+        unsafe { F8::widen::<F32>(row.cast::<f32>().add(8 * c)) }
+    }
+}
+
+/// Contiguous prepared batch rows `[M][W]` for one KV head.
+#[inline(always)]
+pub fn contiguous_batch_rows<'a>(rows: &'a [f32], w: usize) -> ContiguousRows<'a> {
+    ContiguousRows { data: rows, w }
 }
 
 /// Prefetches every cache line of `row`.
@@ -1563,6 +1829,16 @@ pub fn attend<L: Isa, HK: Rows, HV: Rows, BK: Rows, BV: Rows>(
 /// block boundary, so each row's blocks, and so its reduction order, are
 /// those it absorbs alone. A row with a bitmap reads its own keys and
 /// shares none.
+/// Pre-packed AMX-BF16 B-panels for one KV head's fresh K and V rows, laid out
+/// in `AMX_BLOCK = 128`-key blocks (`block_bytes = 256 * w` bytes per block).
+#[derive(Clone, Copy)]
+pub struct PrepackedKv<'a> {
+    pub k_panels: &'a [u8],
+    pub v_panels: &'a [u8],
+    pub v_finite: &'a [u8],
+    pub block_bytes: usize,
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn attend_rows<'b, L: Isa, S: Iterator<Item = (i32, i32)> + Clone, HK: Rows, HV: Rows, BK: Rows, BV: Rows>(
@@ -1578,40 +1854,239 @@ pub fn attend_rows<'b, L: Isa, S: Iterator<Item = (i32, i32)> + Clone, HK: Rows,
     history: (&HK, &HV),
     batch: (&BK, &BV),
 ) {
+    attend_rows_inner::<false, _, _, _, _, _, _>(
+        l, state, queries, scale, scores, work, rows, sequence, block_rows, history, batch, None,
+    );
+}
+
+/// [`attend_rows`] using AMX-BF16 / AVX-512-BF16 tiled `QK^T` + `PV` with exact
+/// F32 online softmax over shared `BLOCK`-key runs when `BF16` activations are
+/// active (admitted under `precision.md` §2.1).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn attend_rows_bf16<'b, L: Isa, S: Iterator<Item = (i32, i32)> + Clone, HK: Rows, HV: Rows, BK: Rows, BV: Rows>(
+    l: L,
+    state: &mut Online<'_>,
+    queries: &[f32],
+    scale: f32,
+    scores: &mut [f32],
+    work: &mut [f32],
+    rows: usize,
+    sequence: impl Fn(usize) -> (S, (i32, i32), &'b [u32]),
+    block_rows: i32,
+    history: (&HK, &HV),
+    batch: (&BK, &BV),
+) {
+    attend_rows_inner::<true, _, _, _, _, _, _>(
+        l, state, queries, scale, scores, work, rows, sequence, block_rows, history, batch, None,
+    );
+}
+
+/// [`attend_rows_bf16`] accepting optional pre-packed AMX-BF16 B-panels for
+/// fresh K/V rows (`PrepackedKv`), eliminating redundant per-row-block B-panel
+/// conversion and transpose.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn attend_rows_bf16_prepacked<'b, L: Isa, S: Iterator<Item = (i32, i32)> + Clone, HK: Rows, HV: Rows, BK: Rows, BV: Rows>(
+    l: L,
+    state: &mut Online<'_>,
+    queries: &[f32],
+    scale: f32,
+    scores: &mut [f32],
+    work: &mut [f32],
+    rows: usize,
+    sequence: impl Fn(usize) -> (S, (i32, i32), &'b [u32]),
+    block_rows: i32,
+    history: (&HK, &HV),
+    batch: (&BK, &BV),
+    prepacked: Option<PrepackedKv<'_>>,
+) {
+    attend_rows_inner::<true, _, _, _, _, _, _>(
+        l, state, queries, scale, scores, work, rows, sequence, block_rows, history, batch, prepacked,
+    );
+}
+
+#[inline(always)]
+fn next_segment<I: Iterator<Item = (i32, i32)>>(
+    spans: &mut I,
+    fresh: &mut Option<(Keys, i32, i32)>,
+) -> Option<(Keys, i32, i32)> {
+    for (lo, hi) in spans.by_ref() {
+        if hi > lo {
+            return Some((Keys::History, lo, hi));
+        }
+    }
+    fresh.take()
+}
+
+/// Longest common prefix (in keys) of two key sequences `(spans, fresh)`,
+/// where each key is identified by `(Keys, row_index)`.
+#[inline(always)]
+fn common_prefix_len(
+    mut a_spans: impl Iterator<Item = (i32, i32)>,
+    a_fresh: (i32, i32),
+    mut b_spans: impl Iterator<Item = (i32, i32)>,
+    b_fresh: (i32, i32),
+) -> usize {
+    let mut a_fresh_left = (a_fresh.1 > a_fresh.0).then_some((Keys::Fresh, a_fresh.0, a_fresh.1));
+    let mut b_fresh_left = (b_fresh.1 > b_fresh.0).then_some((Keys::Fresh, b_fresh.0, b_fresh.1));
+    let mut a_cur = next_segment(&mut a_spans, &mut a_fresh_left);
+    let mut b_cur = next_segment(&mut b_spans, &mut b_fresh_left);
+    let mut lcp = 0usize;
+    while let (Some((ak, alo, ahi)), Some((bk, blo, bhi))) = (a_cur, b_cur) {
+        if ak != bk || alo != blo {
+            break;
+        }
+        let step = (ahi - alo).min(bhi - blo);
+        lcp += step as usize;
+        a_cur = if alo + step < ahi {
+            Some((ak, alo + step, ahi))
+        } else {
+            next_segment(&mut a_spans, &mut a_fresh_left)
+        };
+        b_cur = if blo + step < bhi {
+            Some((bk, blo + step, bhi))
+        } else {
+            next_segment(&mut b_spans, &mut b_fresh_left)
+        };
+    }
+    lcp
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn attend_rows_inner<'b, const BF16_MATMUL: bool, L: Isa, S: Iterator<Item = (i32, i32)> + Clone, HK: Rows, HV: Rows, BK: Rows, BV: Rows>(
+    l: L,
+    state: &mut Online<'_>,
+    queries: &[f32],
+    scale: f32,
+    scores: &mut [f32],
+    work: &mut [f32],
+    rows: usize,
+    sequence: impl Fn(usize) -> (S, (i32, i32), &'b [u32]),
+    block_rows: i32,
+    history: (&HK, &HV),
+    batch: (&BK, &BV),
+    prepacked: Option<PrepackedKv<'_>>,
+) {
     let g = state.maximum.len() / rows;
     let w = state.accumulator.len() / state.maximum.len();
+    let use_amx = BF16_MATMUL && seismic::cpu::amx::available();
     let mut start = 0;
     while start < rows {
         let (spans, fresh, bitmap) = sequence(start);
         let reads_all = bitmap.is_empty();
+        if use_amx && reads_all {
+            let mut longest = start;
+            let mut longest_len = total(spans.clone(), fresh);
+            let mut end = start + 1;
+            while end < rows {
+                let (other, other_fresh, other_bitmap) = sequence(end);
+                if !other_bitmap.is_empty() {
+                    break;
+                }
+                let other_len = total(other.clone(), other_fresh);
+                let (l_spans, l_fresh, _) = sequence(longest);
+                let lcp = common_prefix_len(l_spans, l_fresh, other, other_fresh);
+                if lcp != longest_len.min(other_len) {
+                    break;
+                }
+                if other_len > longest_len {
+                    longest = end;
+                    longest_len = other_len;
+                }
+                end += 1;
+            }
+            let run_rows = end - start;
+            let heads = start * g..end * g;
+            if heads.len() >= 8 && longest_len > 0 {
+                use std::cell::RefCell;
+                thread_local! {
+                    static Q_TILES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+                    static ROW_LENS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+                }
+                let (l_spans, l_fresh, _) = sequence(longest);
+                Q_TILES.with(|q_cell| {
+                    ROW_LENS.with(|len_cell| {
+                        let mut q_tiles = q_cell.borrow_mut();
+                        let mut row_lens = len_cell.borrow_mut();
+                        row_lens.clear();
+                        for local in start..end {
+                            let (s, f, _) = sequence(local);
+                            row_lens.push(total(s, f));
+                        }
+                        debug_assert_eq!(row_lens.len(), run_rows);
+                        seismic::cpu::amx::pack_a_f32_matrix(
+                            &queries[heads.start * w..heads.end * w],
+                            heads.len(),
+                            w,
+                            w,
+                            &mut q_tiles,
+                        );
+                        let mut sub = state.heads(heads.start, heads.len());
+                        let mut ord = 0usize;
+                        for (keys, first, count) in walk(l_spans, l_fresh, 0..longest_len, |_| true) {
+                            match keys {
+                                Keys::History => sub.take_bf16_masked(
+                                    &q_tiles,
+                                    scale,
+                                    first,
+                                    count,
+                                    ord,
+                                    |h| row_lens[h / g],
+                                    history,
+                                    None,
+                                ),
+                                Keys::Fresh => sub.take_bf16_masked(
+                                    &q_tiles,
+                                    scale,
+                                    first,
+                                    count,
+                                    ord,
+                                    |h| row_lens[h / g],
+                                    batch,
+                                    prepacked,
+                                ),
+                            }
+                            ord += count;
+                        }
+                    });
+                });
+                start = end;
+                continue;
+            }
+        }
+        let mut shared = if reads_all { total(spans.clone(), fresh) / BLOCK * BLOCK } else { 0 };
         let mut end = start + 1;
-        while reads_all && end < rows {
+        while shared > 0 && end < rows {
             let (other, other_fresh, other_bitmap) = sequence(end);
-            if !(other_bitmap.is_empty() && other_fresh.0 == fresh.0 && other.eq(spans.clone())) {
+            if !other_bitmap.is_empty() {
                 break;
             }
+            let common = common_prefix_len(spans.clone(), fresh, other, other_fresh) / BLOCK * BLOCK;
+            if common == 0 {
+                break;
+            }
+            shared = shared.min(common);
             end += 1;
         }
-        let fewest = (start..end).map(|local| {
-            let (spans, fresh, _) = sequence(local);
-            total(spans, fresh)
-        });
-        let shared = if reads_all { fewest.min().unwrap_or(0) / BLOCK * BLOCK } else { 0 };
         let heads = start * g..end * g;
-        attend(
-            l,
-            &mut state.heads(heads.start, heads.len()),
-            &queries[heads.start * w..heads.end * w],
-            scale,
-            scores,
-            work,
-            spans,
-            fresh,
-            0..shared,
-            |_| true,
-            history,
-            batch,
-        );
+        if shared > 0 {
+            attend(
+                l,
+                &mut state.heads(heads.start, heads.len()),
+                &queries[heads.start * w..heads.end * w],
+                scale,
+                scores,
+                work,
+                spans,
+                fresh,
+                0..shared,
+                |_| true,
+                history,
+                batch,
+            );
+        }
         for local in start..end {
             let (spans, fresh, bitmap) = sequence(local);
             let keys = shared..total(spans.clone(), fresh);

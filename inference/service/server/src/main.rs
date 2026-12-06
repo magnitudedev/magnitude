@@ -103,12 +103,30 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     // SAFETY: no other thread has started yet.
     unsafe { magnitude_service_server::isolate_hub_credentials() };
-    allocator::configure();
-    magnitude_executor::main("magnitude-main", serve)
+    magnitude_executor::main_with_setup(
+        "magnitude-main",
+        || {
+            let cli = Cli::parse();
+            if uses_service_heap_policy(&cli.command) {
+                allocator::configure();
+            }
+            cli.command
+        },
+        serve,
+    )
 }
 
-fn serve() -> anyhow::Result<()> {
-    match Cli::parse().command {
+/// Whether `command` uses the service process's capped-arena heap policy (`M_ARENA_MAX=2`).
+///
+/// The inference worker runs parallel C++ shader compilation (`glslang` / `spirv-tools`)
+/// across many threads and must keep default per-thread glibc arenas; it trims freed pages
+/// explicitly after model load via `seismic::return_freed_pages()`.
+fn uses_service_heap_policy(command: &Command) -> bool {
+    matches!(command, Command::Serve { .. })
+}
+
+fn serve(command: Command) -> anyhow::Result<()> {
+    match command {
         // The engine worker owns standard output for its protocol: it exports no telemetry and
         // runs no async runtime of the service's. Its events go to standard error, which the
         // service records in its log, at the level the launcher sets (`RUST_LOG`).
@@ -118,7 +136,7 @@ fn serve() -> anyhow::Result<()> {
             run_inference_worker(threads)
         }
         command => {
-            if matches!(command, Command::Serve { .. }) {
+            if uses_service_heap_policy(&command) {
                 // The service's own pools (catalog assessment, inventory scans, the engine's
                 // auxiliary pools it opens) are background work beside a serving worker.
                 seismic::threads::set_share(MachineBudget::host().share(Duty::Background).get());
@@ -417,5 +435,29 @@ mod tests {
         assert_eq!(value.native_build, build_identity::native_build());
         assert_eq!(value.target, build_identity::TARGET);
         assert_eq!(value.profile, build_identity::PROFILE);
+    }
+
+    #[test]
+    fn service_heap_policy_applies_only_to_serve_not_inference_worker() {
+        let serve = Cli::try_parse_from([
+            env!("CARGO_BIN_NAME"),
+            "serve",
+            "--installation",
+            "/tmp/installation.json",
+        ])
+        .expect("serve parses");
+        assert!(uses_service_heap_policy(&serve.command));
+
+        let worker = Cli::try_parse_from([
+            env!("CARGO_BIN_NAME"),
+            "inference-worker",
+            "--threads",
+            "8",
+        ])
+        .expect("inference-worker parses");
+        assert!(!uses_service_heap_policy(&worker.command));
+
+        let doctor = Cli::try_parse_from([env!("CARGO_BIN_NAME"), "doctor"]).expect("doctor parses");
+        assert!(!uses_service_heap_policy(&doctor.command));
     }
 }

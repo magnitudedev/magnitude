@@ -26,7 +26,8 @@ use magnitude_service_contracts::bootstrap_protocol::{
 use magnitude_service_contracts::models::{
     CandidateInspection, CandidateInspectionEvent, CandidateInspectionProgress,
     CandidateInspectionProgressSink, CandidateInspectionRequest, DrafterCandidatesRequest,
-    DrafterCandidatesResponse, DrafterPruning, ExploreCatalog, ExploreResponse, FoundSource,
+    DrafterCandidatesResponse, DrafterPruning, DrafterWithheldReason, ExploreCatalog,
+    ExploreResponse, FoundSource,
     LocalModel, LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels,
     LocalModelsConfiguration, LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot,
     ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot,
@@ -1794,6 +1795,7 @@ mod document {
             CandidateInspection,
             DrafterCandidatesRequest,
             DrafterCandidatesResponse,
+            DrafterWithheldReason,
             ModelCandidate,
             ModelAssessment,
             ModelDownloadsResponse,
@@ -2905,6 +2907,7 @@ mod tests {
             drafter: None,
             drafter_pending: false,
             drafter_withheld: false,
+            drafter_withheld_reason: None,
             recommended_drafter: None,
             license: None,
             profile: ServingProfile {
@@ -3161,6 +3164,7 @@ mod tests {
                             memory_bytes: 900,
                         },
                         automatic: true,
+                        withheld_reason: None,
                         on_this_computer: false,
                         method: Some(SpeculativeMethod::DFlash),
                     }],
@@ -3726,6 +3730,7 @@ mod tests {
                 template_fingerprint: "template".to_owned(),
                 fingerprint: None,
                 drafter_withheld: false,
+                drafter_withheld_reason: None,
                 profiles: vec![assessment],
             },
         }
@@ -3995,6 +4000,7 @@ mod tests {
             "HuggingFaceAccess",
             "CandidateInspection",
             "DrafterCandidate",
+            "DrafterWithheldReason",
         ] {
             assert!(
                 schemas[schema].is_object(),

@@ -271,15 +271,17 @@ void vector_partial(attention_history h, uint kv_head, uint group, uint part, ui
     // Subgroup 0 appends the key, subgroup 1 the value (none for a
     // stored-key history); a hardware subgroup holding either runs the
     // preparation in both its logical subgroups, the other storing nothing.
-    bool appending;
-    if (seismic_steer(appending,
-            ATTENTION_FRESH && part == 0u && group == 0u && sg < (ATTENTION_STORED_KEY ? 1u : 2u))) {
-        const int destination = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + row * 4ul);
-        bool appends;
-        if (seismic_steer(appends, appending && destination >= 0)) {
-            float x[ATTENTION_E];
-            history_fresh_row(sg == 0u, row, kv_head, lane, x);
-            history_hold(h, sg == 0u, appends ? destination : -1, kv_head, lane, false, x);
+    if (ATTENTION_FRESH) {
+        bool appending;
+        if (seismic_steer(appending,
+                part == 0u && group == 0u && sg < (ATTENTION_STORED_KEY ? 1u : 2u))) {
+            const int destination = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + row * 4ul);
+            bool appends;
+            if (seismic_steer(appends, appending && destination >= 0)) {
+                float x[ATTENTION_E];
+                history_fresh_row(sg == 0u, row, kv_head, lane, x);
+                history_hold(h, sg == 0u, appends ? destination : -1, kv_head, lane, false, x);
+            }
         }
     }
 

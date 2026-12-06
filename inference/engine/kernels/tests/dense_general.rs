@@ -1315,11 +1315,14 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
             let Some(offered) = entry.offered(&device).unwrap() else {
                 continue;
             };
-            let statics = seismic::NativeSpecialization::new()
+            let mut statics = seismic::NativeSpecialization::new()
                 .with_static("G", g as u64)
                 .with_static("K", k as u64)
                 .with_static("N", n as u64)
                 .with_static("WS", 0);
+            if offered.statics.iter().any(|name| name == "WB") {
+                statics = statics.with_static("WB", 0);
+            }
             let spec = offered.default_specialization(&statics).unwrap();
             let kernel = entry
                 .prepare(&device, &spec)
@@ -1365,6 +1368,82 @@ fn native_project_rows_grouped_dense_narrow_n_parity() {
                 "{:?} G={g} K={k} N={n} M={m}: max_err={max_err} > tol={tol}",
                 device.backend()
             );
+        }
+    }
+}
+
+/// Regression test (#367): `per_layer_gate_stage` is formed unconditionally
+/// regardless of the gate weight's operand recipe (0..3). Verify that
+/// `per_layer_gate` prepares and executes cleanly on every offered weight
+/// format across recipe 0 (`q4g32s@rows32`, Gemma 4 E4B's Metal binding) and
+/// recipes 1..3 (`nvfp4g16a4@rows32`, `nvfp4g16a4f@rows32`, `mxfp8g32a8@rows32`).
+#[test]
+fn native_per_layer_gate_forms_across_operand_recipes() {
+    let (m, d, l, p) = (1usize, 256usize, 4usize, 128usize);
+    let statics = seismic::NativeSpecialization::new()
+        .with_static("D", d as u64)
+        .with_static("L", l as u64)
+        .with_static("P", p as u64)
+        .with_static("GS", 0);
+    let hidden_vals = residual(m, d, 19);
+    let inputs_vals = pattern(m * l * p, 23, 1.0);
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let hidden_tensor = tensor(&device, DType::F32, &[m, d], &hidden_vals);
+        let inputs_tensor = tensor(&device, DType::F32, &[m, l, p], &inputs_vals);
+        let gate_scale = tensor(&device, DType::F32, &[0], &[]);
+        let mut prepared_any = false;
+        for gw_name in [
+            "q4g32s@rows32",
+            "nvfp4g16a4@rows32",
+            "nvfp4g16a4f@rows32",
+            "mxfp8g32a8@rows32",
+        ] {
+            let gw = seismic::Element::named(gw_name).unwrap();
+            let entry = per_layer_gate::native_entry_with(per_layer_gate::Elements {
+                GW: gw,
+                A: seismic::Element::bf16(),
+            });
+            let Some(offered) = entry.offered(&device).unwrap() else {
+                continue;
+            };
+            let spec = offered.default_specialization(&statics).unwrap();
+            let kernel = entry
+                .prepare(&device, &spec)
+                .unwrap_or_else(|e| panic!("{:?} GW={gw_name}: {e}", device.backend()));
+            let byte_len = gw.canonical_byte_len(&[p as u64, d as u64]).unwrap();
+            let gate_tensor = seismic::Tensor::from_host(
+                &charges,
+                gw,
+                &[p as u64, d as u64],
+                &vec![0u8; byte_len as usize],
+            )
+            .unwrap();
+            let out = kernel
+                .call(
+                    &charges,
+                    per_layer_gate::Args {
+                        hidden: &hidden_tensor,
+                        gate_weight: &gate_tensor,
+                        inputs: &inputs_tensor,
+                        layer: 0,
+                        activation: 1,
+                        gate_scale: &gate_scale,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{:?} call GW={gw_name}: {e}", device.backend()))
+                .value;
+            let values = read(&out, DType::BF16);
+            assert_eq!(values.len(), m * p);
+            assert!(
+                values.iter().all(|v| v.is_finite()),
+                "{:?} GW={gw_name}: non-finite per_layer_gate output",
+                device.backend()
+            );
+            prepared_any = true;
+        }
+        if device.backend() == seismic::BackendName::Metal {
+            assert!(prepared_any, "expected Metal to offer rows32 per_layer_gate weights");
         }
     }
 }

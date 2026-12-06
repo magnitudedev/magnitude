@@ -163,47 +163,41 @@ fn checked_block_attn_res_family(
 ) -> Result<CheckedTargetFamily, GraphError> {
     let bar = crate::operators::block_attn_res::BlockAttnResPlan::of(geometry)
         .map_err(|error| GraphError::from(error.to_string()))?;
+    let schedule = super::block_attn_res_graph::BarSchedule::of(geometry, &bar)
+        .map_err(GraphError::from)?;
     let max_rows = limits.max_launch_rows as u64;
     let hidden = geometry.hidden;
     let output_bytes = max_rows.saturating_mul(hidden).saturating_mul(4);
     let upload_bytes = max_rows.saturating_mul(64);
-    let prefill_exts = super::block_attn_res_graph::BarStepBuffers::extents(
-        bar.max_sources as u64,
-        bar.max_bank as u64,
-        max_rows,
-        hidden,
-    );
     let split_shapes = super::block_attn_res_graph::bar_split_shapes(load, geometry);
-    let floor_split_allocs = super::block_attn_res_graph::bar_floor_split_allocations(
-        &split_shapes,
-        max_rows,
+    let fused_specs =
+        super::block_attn_res_graph::bar_fused_weight_specs(load, geometry, &schedule);
+    let workspace_arena_bytes = super::block_attn_res_graph::bar_workspace_arena_bytes_for_load(
+        backend, load, geometry, max_rows,
     )
     .map_err(GraphError::from)?;
-    let mut binding_constant_allocations = Vec::new();
-    let prefill_allocs = super::extents_allocations(prefill_exts.iter()).map_err(GraphError::from)?;
-    for _ in 0..pass.get() {
-        binding_constant_allocations.extend_from_slice(&prefill_allocs);
-    }
-    binding_constant_allocations.extend(floor_split_allocs);
     let max_spans = super::block_attn_res_graph::bar_admitted_max_spans(state);
-    binding_constant_allocations.extend(
-        super::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+    let binding_constant_allocations =
+        super::block_attn_res_graph::bar_binding_constant_allocations(
+            &schedule,
+            &split_shapes,
+            &fused_specs,
+            workspace_arena_bytes,
             max_rows,
             hidden,
-            bar.max_sources as u64,
-            bar.max_bank as u64,
+            pass.get(),
             max_spans,
-            geometry.blocks.len(),
         )
-        .map_err(GraphError::from)?,
-    );
+        .map_err(GraphError::from)?;
     let binding_constant_bytes = binding_constant_allocations
         .iter()
         .try_fold(0u64, |acc, &b| acc.checked_add(b))
         .ok_or_else(|| GraphError::from("BlockAttnRes binding constant bytes overflow".to_owned()))?;
-    // `BoundBlockAttnRes` allocates its step buffers, shared slot, and decode
-    // ring directly from `BoundBlockAttnRes::charges` (`binding_constant_bytes`),
-    // not from the shared target-graph workspace arena (`storage.workspace`).
+    // `BoundBlockAttnRes` eagerly allocates its step buffers, floor split
+    // buffers, fused static weights, shared workspace arena, and 2-slot decode
+    // buffers directly from `BoundBlockAttnRes::charges`
+    // (`binding_constant_bytes`), not from the shared target-graph workspace
+    // arena (`storage.workspace`).
     let storage = seismic::NativeGraphStorageBytes {
         workspace: 0,
         sync: 0,
@@ -381,12 +375,14 @@ fn checked_block_attn_res_family(
         };
         block_map.push(idx);
     }
+    let prefill_arena = crate::planning::ByPass::of(pass, |_| Ok::<_, GraphError>(0u64))?;
     Ok(CheckedTargetFamily {
         resources,
         sealed: PlannedSealedGraphs::default(),
         upload_regions: vec![upload_bytes.max(1)],
         graphs: LaunchGraphs::default(),
         group_demand,
+        prefill_arena,
         census: TargetFamilySizingCensus {
             entry_calls,
             block_shapes,
@@ -505,6 +501,10 @@ pub(crate) struct CheckedTargetFamily {
     /// granted when a group opens: at the places each pass size merges, up to
     /// the plan's chain places.
     pub group_demand: crate::planning::ByPass<crate::memory::ClaimDemand>,
+    /// Elastic prefill workspace arena bytes (`prefill_arena_bytes`) allocated
+    /// as a single `NativeExecutionArena` when a prompt group of `pass` places
+    /// opens (`BoundTargetGraphs::prefill_arena`).
+    pub prefill_arena: crate::planning::ByPass<u64>,
     /// Accumulated launch census and deduplicated kernel set recorded by
     /// `SizingDraft` during assessment (empty when certified via `NativeGraphLayout`).
     pub census: TargetFamilySizingCensus,
@@ -529,6 +529,7 @@ impl CheckedTargetFamily {
             upload_regions: self.upload_regions.clone(),
             graphs: self.graphs.clone(),
             group_demand: self.group_demand.clone(),
+            prefill_arena: self.prefill_arena.clone(),
             census: self.census.clone(),
             cache: Arc::clone(&self.cache),
         }
@@ -1155,7 +1156,8 @@ fn collect_run_tasks(
             }
             let topologies = [(false, false), (true, false)]
                 .into_iter()
-                .chain(scores.then_some((false, true)));
+                .chain(scores.then_some((false, true)))
+                .chain(scores.then_some((true, true)));
             for (listed, scored) in topologies {
                 if listed && (is_decode || listings.tiles.is_empty()) {
                     continue;
@@ -1385,15 +1387,18 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             std::num::NonZeroUsize::new(core.passes.launches()).expect("a pass covers a launch"),
         );
         let floor_workspace = core.resources.storage.workspace;
-        let group_demand = crate::planning::ByPass::of(held_pass, |pass| {
-            let buffers = core.group.group_demand(&core.served, pass.get())?;
-            let arena = prefill_arena_bytes(
+        let prefill_arena = crate::planning::ByPass::of(held_pass, |pass| {
+            Ok::<_, GraphError>(prefill_arena_bytes(
                 floor_workspace,
                 core.prefill_floor_workspace,
                 core.passes,
                 &core.pass_workspaces,
                 pass.get(),
-            );
+            ))
+        })?;
+        let group_demand = crate::planning::ByPass::of(held_pass, |pass| {
+            let buffers = core.group.group_demand(&core.served, pass.get())?;
+            let arena = *prefill_arena.at(pass);
             buffers
                 .checked_plus(crate::memory::ClaimDemand { device: arena, ..Default::default() })
                 .ok_or_else(|| "group bytes overflow".to_owned())
@@ -1500,6 +1505,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             upload_regions: core.upload_regions,
             graphs: core.graphs,
             group_demand,
+            prefill_arena,
             census,
             cache,
         })
@@ -2345,10 +2351,16 @@ impl TargetFamilyComposition {
                     } else {
                         0
                     };
+                    let n_listed_scored = if axes.listed && axes.segments && block_keeps.history() && block_scores {
+                        n_listed
+                    } else {
+                        0
+                    };
                     for (listed, scored, count) in [
                         (false, false, n_plain),
                         (false, true, n_scored),
                         (true, false, n_listed),
+                        (true, true, n_listed_scored),
                     ] {
                         if count == 0 {
                             continue;
@@ -2588,6 +2600,9 @@ impl TargetFamilyComposition {
                             if lists {
                                 for &tile in &listings.tiles {
                                     sigs.insert((first_seg, max_seg, first_slot, tile, false));
+                                    if g.scores {
+                                        sigs.insert((first_seg, max_seg, first_slot, tile, true));
+                                    }
                                 }
                             }
                         }
@@ -2625,7 +2640,7 @@ impl TargetFamilyComposition {
                         } else if listed > 0 && !scored {
                             (listings.every_segment_count || max_seg) && listings.tiles.contains(&listed)
                         } else {
-                            false
+                            g.scores && (listings.every_segment_count || max_seg) && listings.tiles.contains(&listed)
                         }
                     } else {
                         first_seg && listed == 0 && !scored

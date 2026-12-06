@@ -1954,7 +1954,11 @@ impl Directory {
     /// outside VRAM: whether a refill may unmap anything.
     pub fn refill_short(&self) -> bool {
         self.host.iter().enumerate().any(|(group, records)| {
-            let file_lacked = records.lacked().saturating_sub(self.vram_lacked_in_group(group));
+            let lacked = records.lacked();
+            if lacked == 0 || !records.short_of_lacked(0, lacked) {
+                return false;
+            }
+            let file_lacked = lacked.saturating_sub(self.vram_lacked_in_group(group));
             records.short_of_lacked(0, file_lacked)
         })
     }
@@ -2010,7 +2014,8 @@ impl Directory {
                     read.is_some_and(|step| is_future_read(last_visit, step, at) && reuse.lead_of(layer, step).is_some())
                 };
                 let protected = |staged: Staged, read: Option<Step>| (is_protected(staged, read), rank(staged, read));
-                let vram_lacked = if placer != crate::planning::Placer::Tier {
+                let lacked = records.lacked();
+                let vram_lacked = if lacked == 0 || placer != crate::planning::Placer::Tier {
                     0
                 } else {
                     bank.records(group)
@@ -2018,7 +2023,7 @@ impl Directory {
                         .filter(|record| matches!(**record, Record::Held(staged) if records.located(staged) == Located::Lacked))
                         .count()
                 };
-                let file_lacked = records.lacked().saturating_sub(vram_lacked);
+                let file_lacked = lacked.saturating_sub(vram_lacked);
                 records.refill_victims_cached_for_lacked(protected, is_protected, lending, file_lacked)
             })
             .collect()
@@ -3959,7 +3964,7 @@ impl Directory {
         copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
     ) -> Vec<Staged> {
         let before = self.host[lender].claimed();
-        let unmapped = if !self.host[lender].leased_records(target_records) {
+        let unmapped = if may_evict || !self.host[lender].leased_records(target_records) {
             let tier = self.host_tier();
             if copy.is_some() && self.host[lender].capacity() > 0 {
                 let reuse = Reuse::of(&self.ranking);
@@ -3967,7 +3972,7 @@ impl Directory {
                 let rank = store_rank(reuse.ranker(lender, tier, Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
                 self.host[lender].lease_records(scratch_group, target_records, rank, may_evict, copy).1
             } else {
-                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, false, None).1
+                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, may_evict, None).1
             }
         } else {
             Vec::new()
@@ -4080,6 +4085,13 @@ impl Directory {
     /// Number of lent host records `[0, lent)` in group `group`.
     pub fn host_lent(&self, group: usize) -> u32 {
         self.host[group].lent()
+    }
+
+    /// First seed-addressable host record (`<= host_lent`) in group `group`:
+    /// bounds the permanently lent core `[0, host_seeded_from)` when
+    /// `[host_seeded_from, host_lent)` is a phase-aware bulk conveyor extension.
+    pub fn host_seeded_from(&self, group: usize) -> u32 {
+        self.host[group].seeded_from()
     }
 
     /// Whether the prompt group's lease holds conveyor record `record` of

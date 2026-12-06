@@ -244,8 +244,8 @@ pub struct BlockSize {
     /// OS, so this is what each block costs and each return frees.
     pub held: u64,
     /// What the backend allocates, and so charges, for the pool's one
-    /// absent granule when the pool opens: one granule rounded up to its
-    /// granularity.
+    /// absent granule when the pool opens: one granule, at least the
+    /// backend's least allocation, rounded up to its granularity.
     pub absent: u64,
 }
 
@@ -296,7 +296,10 @@ pub fn block_bytes(sizing: BlockSizing) -> Result<BlockSize, SizingError> {
     if granule == 0 || granularity == 0 {
         return Err(SizingError::NoGranule);
     }
-    let absent = granule.checked_next_multiple_of(granularity).ok_or(SizingError::Overflow)?;
+    let absent = granule
+        .max(least)
+        .checked_next_multiple_of(granularity)
+        .ok_or(SizingError::Overflow)?;
     let held = |granules: u64| {
         granules
             .checked_mul(granule)
@@ -757,16 +760,28 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// device to finish with a block's storage before releasing it. What they
     /// hold pays what is owed first, but a returning block's, which paid as it
     /// was vacated; a block returned beyond it owes nothing.
+    fn is_empty_block(block: &Block<B::Block, H>) -> bool {
+        !matches!(block.state, BlockState::Vacating { .. })
+            && block.granules.iter().all(|state| matches!(state, Granule::Free { .. }))
+    }
+
+    /// Whether [`Self::return_empty`] or [`Self::vacate`] (for positive debt)
+    /// can make progress right now: either an empty non-vacating block can be
+    /// returned, or `self.owed() > 0` and some serving block's live granules
+    /// fit into free granules of other blocks.
+    pub fn can_return_freed(&mut self) -> bool {
+        self.settle();
+        self.held.values().any(Self::is_empty_block)
+            || (self.owed() > 0 && self.emptiest().is_some())
+    }
+
     #[must_use = "a returned block is released as it drops"]
     pub fn return_empty(&mut self) -> Vec<(B::Block, u64)> {
         self.settle();
         let empty = self
             .held
             .iter()
-            .filter(|(_, block)| {
-                !matches!(block.state, BlockState::Vacating { .. })
-                    && block.granules.iter().all(|state| matches!(state, Granule::Free { .. }))
-            })
+            .filter(|(_, block)| Self::is_empty_block(block))
             .map(|(&id, _)| id)
             .collect::<Vec<_>>();
         empty

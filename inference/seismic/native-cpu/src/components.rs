@@ -33,6 +33,7 @@ pub const ROW_BLOCKS: [usize; 5] = [1, 2, 4, 8, 16];
 const ACTIVATION_GROUPS: [usize; 3] = [1, 2, 4];
 
 type DecodeFn = unsafe fn(*const u8, &RowGeometry, usize, *mut f32);
+type DecodeBPanelI8_256Fn = unsafe fn(*const u8, &RowGeometry, usize, usize, *mut [u32; 16], *mut [f32; 16]);
 type DotFn = unsafe fn(*const u8, &RowGeometry, *const f32, usize, *mut f32);
 type DotQ8Fn = unsafe fn(*const u8, &RowGeometry, *const Q8Block, usize, *mut f32);
 type DotQ8TilesFn = unsafe fn(*const u8, &RowGeometry, *const Q8Block, usize, *mut f32, usize) -> bool;
@@ -44,6 +45,7 @@ type SpanFn = unsafe fn(*const u8, &RowGeometry, usize, *const Q8Block, usize, u
 pub struct WeightKernels {
     pub tier: Tier,
     decode: DecodeFn,
+    decode_b_panel_i8_256: DecodeBPanelI8_256Fn,
     /// One instance per entry of [`ROW_BLOCKS`].
     dot: [DotFn; 5],
     /// The same against quantized activation rows, one instance per entry
@@ -90,6 +92,36 @@ impl WeightKernels {
     pub unsafe fn decode(&self, row: *const u8, geometry: &RowGeometry, k: usize, out: &mut [f32]) {
         assert!(out.len() >= k);
         unsafe { (self.decode)(row, geometry, k, out.as_mut_ptr()) }
+    }
+
+    /// Decodes `cols` (`<= 16`) rows from `first` directly into an AMX-INT8 B-panel
+    /// (`b_panel`: `[k.div_ceil(64) * 16][16]` dwords) and per-256-value-group `f32` scales.
+    ///
+    /// # Safety
+    /// `first` addresses `cols` rows of this component's elements with `geometry`.
+    #[inline(always)]
+    pub unsafe fn decode_b_panel_i8_256(
+        &self,
+        first: *const u8,
+        geometry: &RowGeometry,
+        cols: usize,
+        k: usize,
+        b_panel: &mut [[u32; 16]],
+        b_scales: &mut [[f32; 16]],
+    ) {
+        assert!(cols <= 16);
+        assert!(b_panel.len() >= k.div_ceil(64) * 16);
+        assert!(b_scales.len() >= k.div_ceil(256));
+        unsafe {
+            (self.decode_b_panel_i8_256)(
+                first,
+                geometry,
+                cols,
+                k,
+                b_panel.as_mut_ptr(),
+                b_scales.as_mut_ptr(),
+            )
+        }
     }
 
     /// `out[r] = row r · x` for the `out.len()` rows from `rows` (an entry
@@ -252,6 +284,29 @@ macro_rules! tier_components {
                 unsafe { weights::decode_row::<W, crate::isa::$tier>(row, geometry, k, out) }
             }
 
+            #[target_feature($(enable = $feature),*)]
+            unsafe fn decode_b_panel_i8_256<W: Format>(
+                first: *const u8,
+                geometry: &RowGeometry,
+                cols: usize,
+                k: usize,
+                b_panel: *mut [u32; 16],
+                b_scales: *mut [f32; 16],
+            ) {
+                let b_panel = unsafe { std::slice::from_raw_parts_mut(b_panel, k.div_ceil(64) * 16) };
+                let b_scales = unsafe { std::slice::from_raw_parts_mut(b_scales, k.div_ceil(256)) };
+                unsafe {
+                    W::decode_b_panel_i8_256::<crate::isa::$tier>(
+                        first,
+                        geometry,
+                        cols,
+                        k,
+                        b_panel,
+                        b_scales,
+                    )
+                }
+            }
+
             /// Every block of `R` rows of `rows` rows dotted with `x`, the
             /// dot body inlined: the reference a component call is measured
             /// against.
@@ -367,6 +422,7 @@ macro_rules! tier_components {
                 WeightKernels {
                     tier: Tier::$tier,
                     decode: decode::<W>,
+                    decode_b_panel_i8_256: decode_b_panel_i8_256::<W>,
                     dot: [dot::<W, 1>, dot::<W, 2>, dot::<W, 4>, dot::<W, 8>, dot::<W, 16>],
                     dot_q8: [
                         [dot_q8::<W, 1, 1>, dot_q8::<W, 1, 2>, dot_q8::<W, 1, 4>],
@@ -985,6 +1041,59 @@ mod tests {
                             for r in 0..rows {
                                 assert_eq!(out[a * rows + r].to_bits(), reference(a, first + r).to_bits(), "{representation} {tier:?} one-row strips: a {a} r {}", first + r);
                             }
+                        }
+                    }
+                }
+                tested += 1;
+            }
+        }
+        assert!(tested >= 20, "{tested} elements tested");
+    }
+
+    #[test]
+    fn tile_single_panel_matches_dot_q8() {
+        // `matrix_rows = 24` (% 8 == 0, 3 panels) with 3 full K-blocks + partial
+        // tail block exercises `tile_single_panel` through BOTH `tile_q8`
+        // (`R = TILE_ROWS`, `m = 1`) and `dot_q8` (`R = 1`, `m = 1`), including
+        // full-panel (`n = 24`) and ragged-tail (`n = 21`) spans, verified
+        // bit-for-bit against `reference_q8`.
+        let (k, matrix_rows) = (3 * 256 + 32 * 2, 24);
+        let blocks = crate::quant::blocks(k);
+        let activation = (0..k).map(|i| ((i * 53 % 251) as f32 - 125.0) / 113.0).collect::<Vec<_>>();
+        let mut quantized = vec![Q8Block::ZERO; blocks];
+        crate::quant::quantize(&activation, &mut quantized);
+        let mut tiles = vec![Q8Tile::ZERO; crate::quant::tiles(1, blocks)];
+        crate::quant::interleave(&quantized, 1, blocks, &mut tiles);
+        let mut tested = 0;
+        for representation in int8_elements() {
+            let (data, geometry) = rows(representation, matrix_rows, k, 29);
+            for tier in Tier::detected().unwrap().at_or_below() {
+                let kernels = kernels_of(tier, representation);
+                if !kernels.tiled() {
+                    continue;
+                }
+                let reference = |r: usize| unsafe {
+                    (kernels.reference_q8)(data.as_ptr().add(r * geometry.stride), &geometry, &quantized, k)
+                };
+                for n in [matrix_rows, 21] {
+                    let mut tile_out = vec![f32::NAN; n];
+                    unsafe { kernels.tile_q8(data.as_ptr(), &geometry, n, &tiles, 1, k, &mut tile_out) };
+                    for r in 0..n {
+                        assert_eq!(
+                            tile_out[r].to_bits(),
+                            reference(r).to_bits(),
+                            "{representation} {tier:?} single-panel tile_q8 vs reference (n={n}, r={r})"
+                        );
+                    }
+                    if kernels.spans(&geometry) {
+                        let mut dot_out = vec![f32::NAN; n];
+                        unsafe { kernels.dot_q8(data.as_ptr(), &geometry, &quantized, k, &mut dot_out) };
+                        for r in 0..n {
+                            assert_eq!(
+                                tile_out[r].to_bits(),
+                                dot_out[r].to_bits(),
+                                "{representation} {tier:?} single-panel tile_q8 vs dot_q8 (n={n}, r={r})"
+                            );
                         }
                     }
                 }

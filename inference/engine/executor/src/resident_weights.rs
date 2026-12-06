@@ -480,7 +480,12 @@ fn row_cached(
             // store a host-tables claim lies in: the shared contract's
             // (`DeviceLedgers::claim`).
             HostTableError::Refused(seismic::memory::Refused { required, available }) => {
-                ResidencyError::Import(WeightImportError::Refused { contract: seismic::Contract::Shared, required, available })
+                ResidencyError::Import(WeightImportError::Refused {
+                    contract: seismic::Contract::Shared,
+                    required,
+                    available,
+                    reason: format!("host table ledger refused {required} bytes ({available} available)"),
+                })
             }
             error => invalid(error.to_string()),
         })

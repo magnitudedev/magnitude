@@ -246,7 +246,7 @@ impl CheckedRecurrentEntries {
 /// smaller classes use the row-sequential step. The chunked entry advances
 /// slots of at most `SEQUENTIAL_ROWS` rows row-sequentially too (with the
 /// step's bits), so smaller classes gain nothing from it and take the step.
-pub(crate) const CHUNKED_ROWS: u64 = 8;
+pub(crate) const CHUNKED_ROWS: u64 = 9;
 
 /// Whether a `rows`-row class advances state with the chunked entry.
 pub(crate) fn chunked(rows: &Dim) -> bool {

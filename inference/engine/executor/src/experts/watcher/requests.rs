@@ -213,7 +213,7 @@ impl Requests {
                     };
                 if self.shared.life.ended().is_none()
                     && self.shared.parks.settled()
-                    && !seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
+                    && !self.shared.steps.scratch_running()
                     && !residency.has_waiters()
                 {
                     // Yield `Residency` to any waiting `DecodeReactor` before
@@ -221,9 +221,7 @@ impl Requests {
                     // as a foreground holder so `Residency::keep` can never
                     // starve `expert-requests`.
                     held = held.yield_to_waiters(&residency);
-                    if self.shared.life.ended().is_none()
-                        && !seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
-                    {
+                    if self.shared.life.ended().is_none() {
                         progressed |= held.rings(&self.shared, service.look.served(), progressed, self.copier.as_ref());
                     }
                 }

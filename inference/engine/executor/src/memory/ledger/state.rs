@@ -80,6 +80,10 @@ pub(super) struct State {
     /// Moves on every change of the entries or a value
     /// ([`Ledger::holdings_generation`]).
     pub(super) holdings: u64,
+    /// Moves only when held or allocated bytes or attached child grants change
+    /// ([`Ledger::byte_holdings_generation`]), never on ranking-only `value()`
+    /// updates that do not alter OS or device memory footprint.
+    pub(super) byte_holdings: u64,
     /// The readings folded in ([`Ledger::generation`]).
     pub(super) readings: u64,
     /// A claim was refused since the latest reading: it waits for the next
@@ -494,6 +498,7 @@ impl State {
     /// Add `bytes` to the totals of `holding`, or take them away.
     fn count(&mut self, holding: Holding, bytes: u64, add: bool) {
         self.holdings += 1;
+        self.byte_holdings += 1;
         let apply = |total: &mut u64| {
             *total = if add {
                 total.checked_add(bytes).expect("a store's bytes fit u64")
@@ -552,6 +557,7 @@ impl State {
     /// store's total with it.
     pub(super) fn allocate(&mut self, id: EntryId, allocated: u64) {
         self.holdings += 1;
+        self.byte_holdings += 1;
         let entry = *self.entry(id);
         match entry.holding {
             Holding::Pool(_) => {}

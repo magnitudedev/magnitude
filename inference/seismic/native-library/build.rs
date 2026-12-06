@@ -433,8 +433,9 @@ fn vulkan(out: &std::path::Path) {
 /// values. `code` is one of `producers::UNSIGNED`, `TWOS`, `OFFSET`, `ODD`,
 /// `TABLE`, `GRID`, `E4M3` (the kinds of `CodeKind`), `locals` one
 /// of `producers::DIRECT`, `PLANE_UNSIGNED` (a scales plane of plain
-/// unsigned local codes), `PLANE` (any other plane's local codes) or
-/// `CARRIED` (in the grid entries). The library's decode functions are
+/// unsigned local codes), `PLANE_OFFSET` (a scales plane of offset local
+/// codes), `PLANE` (any other plane's local codes) or `CARRIED` (in the
+/// grid entries). The library's decode functions are
 /// dispatched by these predicates, so the declaration is the one statement
 /// of reach. Each producer's concrete (code, low, high) values are also
 /// listed as `PRODUCERS_<NAME>(X)`, which the library checks
@@ -463,8 +464,9 @@ fn producers_header(backend: &str, decl: &producer_decl::Declaration, device: &s
             .map(|(placement, kind)| match (placement.as_str(), kind.as_deref()) {
                 ("direct", None) => "locals == DIRECT".to_owned(),
                 ("carried", None) => "locals == CARRIED".to_owned(),
-                ("plane", None) => "(locals == PLANE_UNSIGNED || locals == PLANE)".to_owned(),
+                ("plane", None) => "(locals == PLANE_UNSIGNED || locals == PLANE_OFFSET || locals == PLANE)".to_owned(),
                 ("plane", Some("unsigned")) => "locals == PLANE_UNSIGNED".to_owned(),
+                ("plane", Some("offset")) => "locals == PLANE_OFFSET".to_owned(),
                 other => panic!("the {backend} library distinguishes no local placement {other:?}"),
             })
             .collect();
@@ -487,7 +489,7 @@ fn producers_header(backend: &str, decl: &producer_decl::Declaration, device: &s
     let mut text = format!(
         "// Seismic native library ({backend}): the producer predicates, rendered from\n\
          // `{backend}/producers.decl` by seismic/lang/build.rs.\n\nnamespace producers {{\n\
-         {constant} {uint} DIRECT = 0u, PLANE_UNSIGNED = 1u, PLANE = 2u, CARRIED = 3u;\n\
+         {constant} {uint} DIRECT = 0u, PLANE_UNSIGNED = 1u, PLANE = 2u, CARRIED = 3u, PLANE_OFFSET = 4u;\n\
          {constant} {uint} UNSIGNED = 0u, TWOS = 1u, OFFSET = 2u, ODD = 3u, TABLE = 4u, GRID = 5u, E4M3 = 6u;\n\n"
     );
     for producer in &decl.producers {

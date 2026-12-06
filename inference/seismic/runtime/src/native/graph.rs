@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 static NEXT_NATIVE_GRAPH: AtomicU64 = AtomicU64::new(1);
+static NEXT_DAG_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub const INPUT_NODE: u32 = u32::MAX;
 const _: () = assert!(BUFFER_ALIGNMENT == seismic_memory::BUFFER_ALIGNMENT);
 
@@ -299,6 +300,29 @@ fn add_timeline<N: TimelineNodeKind>(
         ordinal,
         role: PhantomData,
     }
+}
+
+/// Add a conditional publication node (`TimelineNode::Publish`) after the
+/// `nodes` enqueued so far, evaluated under the conjunction of `conditions`.
+fn add_publish_under(
+    identity: u64,
+    ports: &[PortSpec],
+    timelines: &mut Vec<(usize, TimelineNode)>,
+    timeline_conditions: &mut Vec<(usize, Condition)>,
+    nodes: usize,
+    conditions: &[NodeCondition],
+) -> Result<NativeTimelinePort<Parks>, WorkflowError> {
+    let mut validated = Vec::with_capacity(conditions.len());
+    for &condition in conditions {
+        let port = condition_port(identity, ports, nodes, condition)?;
+        validated.push((port, condition.index, condition.encoded));
+    }
+    let port = add_timeline::<super::timeline::Publish>(identity, timelines, nodes);
+    let ordinal = port.ordinal as usize;
+    for condition in validated {
+        timeline_conditions.push((ordinal, condition));
+    }
+    Ok(port)
 }
 
 /// Export `reference`, once however often it is asked for.
@@ -626,6 +650,9 @@ pub struct NativeGraphDraft {
     layout: Option<Arc<NativeGraphLayout>>,
     /// Timeline nodes, each before the kernel node of its position.
     timelines: Vec<(usize, TimelineNode)>,
+    /// Explicit host-word conditions attached to timeline nodes
+    /// (`publish_under`), sorted by timeline ordinal.
+    timeline_conditions: Vec<(usize, Condition)>,
     /// Span marks (`span_mark`), each before the kernel node of its
     /// position.
     marks: Vec<usize>,
@@ -676,6 +703,7 @@ impl NativeGraphDraft {
             carries: Vec::new(),
             layout: None,
             timelines: Vec::new(),
+            timeline_conditions: Vec::new(),
             marks: Vec::new(),
         }
     }
@@ -697,6 +725,24 @@ impl NativeGraphDraft {
     /// of the node's role.
     pub fn timeline<N: TimelineNodeKind>(&mut self, _node: N) -> NativeTimelinePort<N::Role> {
         add_timeline::<N>(self.identity, &mut self.timelines, self.nodes.len())
+    }
+
+    /// A publication node (`TimelineNode::Publish`) after every node enqueued
+    /// so far, gated on the conjunction of `conditions` rather than the
+    /// immediately preceding node's encoding. When `conditions` is empty,
+    /// behaves identically to `timeline(Publish)`.
+    pub fn publish_under(
+        &mut self,
+        conditions: &[NodeCondition],
+    ) -> Result<NativeTimelinePort<Parks>, WorkflowError> {
+        add_publish_under(
+            self.identity,
+            &self.ports,
+            &mut self.timelines,
+            &mut self.timeline_conditions,
+            self.nodes.len(),
+            conditions,
+        )
     }
 
     pub fn with_layout(device: &Arc<DeviceInner>, layout: Arc<NativeGraphLayout>) -> Self {
@@ -938,6 +984,7 @@ impl NativeGraphDraft {
         validate_used_ports(
             self.ports.len(),
             self.nodes.iter().map(|node| (&node.args, node.condition.map(|condition| condition.port.reference.result))),
+            self.timeline_conditions.iter().map(|&(_, (port, _, _))| port),
             &self.exports,
             &self.stores,
             &self.carries,
@@ -1052,13 +1099,38 @@ impl NativeGraphDraft {
         } else {
             plan_storage(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
         };
+        let mut timeline_conditions = Vec::with_capacity(self.timeline_conditions.len());
+        let mut port_uses = vec![PortUse::default(); self.ports.len()];
+        for &(timeline, (port, index, encoded)) in &self.timeline_conditions {
+            let site = storage.port_placements[port as usize]
+                .map_or((Region::External(port), 0), Placement::site);
+            let (word, offset) = match site {
+                (Region::External(port), offset) => {
+                    port_uses[port as usize].condition = true;
+                    (HostWord::Port(port), offset)
+                }
+                (Region::Upload, offset) => (HostWord::Upload, offset),
+                (Region::Workspace | Region::Sync | Region::Outputs, _) => {
+                    return Err(CallError::Workflow(WorkflowError::ConditionWord {
+                        node: self.timelines[timeline].0,
+                    }));
+                }
+            };
+            timeline_conditions.push(TimelineCondition {
+                timeline: u32::try_from(timeline).expect("timeline ordinal fits u32"),
+                word,
+                offset: offset + 4 * index,
+                encoded,
+            });
+        }
         let mut executable = Executable {
             nodes: Vec::with_capacity(planned.len()),
             external_writes: vec![false; self.ports.len()],
-            port_uses: vec![PortUse::default(); self.ports.len()],
+            port_uses,
             upload_written: false,
             exclusive: None,
             timelines: exact(self.timelines),
+            timeline_conditions: exact(timeline_conditions),
             marks: exact(self.marks),
             workspace_records: 0,
         };
@@ -1238,6 +1310,7 @@ pub struct NativeGraphMetadataDraft {
     /// (`NativeGraphDraft::carry_out`, `carry_in`).
     carries: Vec<Carry>,
     timelines: Vec<(usize, TimelineNode)>,
+    timeline_conditions: Vec<(usize, Condition)>,
     marks: Vec<usize>,
 }
 
@@ -1671,6 +1744,7 @@ struct TopologyHeapCounts {
     total_results: usize,
     exports: usize,
     timelines: usize,
+    timeline_conditions: usize,
     marks: usize,
 }
 
@@ -1697,6 +1771,7 @@ fn topology_heap_from_counts(
     heap.hold(c.total_results, size_of::<Placement>());
     heap.hold(c.ports, size_of::<bool>());
     heap.hold(c.timelines, size_of::<(usize, TimelineNode)>());
+    heap.hold(c.timeline_conditions, size_of::<TimelineCondition>());
     heap.hold(c.marks, size_of::<usize>());
     heap
 }
@@ -1704,6 +1779,7 @@ fn topology_heap_from_counts(
 /// The host heap of one shared [`SealedTopology`] allocation
 /// (`NativeGraphPlan::topology_heap`, held once per [`NativeGraphLayout`]
 /// across every plan sealed into it).
+#[allow(clippy::too_many_arguments)]
 pub fn topology_heap_of(
     port_count: usize,
     nodes: &[PlanHeapNode],
@@ -1711,6 +1787,7 @@ pub fn topology_heap_of(
     total_results: usize,
     exports: usize,
     timelines: usize,
+    timeline_conditions: usize,
     marks: usize,
 ) -> HostHeap {
     topology_heap_from_counts(
@@ -1721,6 +1798,7 @@ pub fn topology_heap_of(
             total_results,
             exports,
             timelines,
+            timeline_conditions,
             marks,
         },
         nodes.iter().map(|s| (s.buffers, s.arguments)),
@@ -1802,6 +1880,7 @@ impl NativeGraphMetadataDraft {
             stores: Vec::new(),
             carries: Vec::new(),
             timelines: Vec::new(),
+            timeline_conditions: Vec::new(),
             marks: Vec::new(),
         }
     }
@@ -1822,6 +1901,22 @@ impl NativeGraphMetadataDraft {
     /// (`NativeGraphDraft::timeline`).
     pub fn timeline<N: TimelineNodeKind>(&mut self, _node: N) -> NativeTimelinePort<N::Role> {
         add_timeline::<N>(self.identity, &mut self.timelines, self.nodes.len())
+    }
+
+    /// A conditional publication node after every node enqueued so far
+    /// (`NativeGraphDraft::publish_under`).
+    pub fn publish_under(
+        &mut self,
+        conditions: &[NodeCondition],
+    ) -> Result<NativeTimelinePort<Parks>, WorkflowError> {
+        add_publish_under(
+            self.identity,
+            &self.ports,
+            &mut self.timelines,
+            &mut self.timeline_conditions,
+            self.nodes.len(),
+            conditions,
+        )
     }
 
     /// The host heap of the plan this topology seals to
@@ -1869,6 +1964,7 @@ impl NativeGraphMetadataDraft {
             total_results,
             self.exports.len(),
             self.timelines.len(),
+            self.timeline_conditions.len(),
             self.marks.len(),
         )
     }
@@ -2117,6 +2213,7 @@ impl NativeGraphMetadataDraft {
             self.nodes
                 .iter()
                 .map(|node| (&*node.planned.args, node.planned.condition.map(|(port, _, _)| port))),
+            self.timeline_conditions.iter().map(|&(_, (port, _, _))| port),
             &self.exports,
             &self.stores,
             &self.carries,
@@ -2274,6 +2371,7 @@ impl ValidatedMetadataDraft {
             if draft.backend != validated.draft.backend
                 || !same_entries
                 || draft.timelines != validated.draft.timelines
+                || draft.timeline_conditions != validated.draft.timeline_conditions
                 || draft.marks != validated.draft.marks
                 || storage_signature(
                     &draft.ports,
@@ -2666,11 +2764,13 @@ fn validate_export_reference(
 }
 
 /// Every port is used: by a node's argument or condition (the port whose
-/// word its launches are encoded under), an export, a store or a carry. A
-/// carry's ports are its alone: no node, export or store names them.
+/// word its launches are encoded under), a timeline node's condition, an
+/// export, a store or a carry. A carry's ports are its alone: no node,
+/// export or store names them.
 fn validate_used_ports<'a, F>(
     port_count: usize,
     nodes: impl Iterator<Item = (&'a EncodedWorkflowArgs, Option<u32>)>,
+    timeline_condition_ports: impl Iterator<Item = u32>,
     exports: &[WorkflowResultRef],
     stores: &[Store],
     carries: &[Carry<F>],
@@ -2687,6 +2787,9 @@ fn validate_used_ports<'a, F>(
                 }
             }
         }
+    }
+    for port in timeline_condition_ports {
+        used[port as usize] = true;
     }
     for reference in exports {
         if reference.node == INPUT_NODE {
@@ -3374,6 +3477,26 @@ struct LaunchCondition {
     encoded: seismic_lang::checked::Encoded,
 }
 
+/// An explicit host-word condition on a sealed timeline node
+/// (`NativeGraphDraft::publish_under`), sorted by `timeline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimelineCondition {
+    timeline: u32,
+    word: HostWord,
+    offset: u64,
+    encoded: seismic_lang::checked::Encoded,
+}
+
+impl TimelineCondition {
+    fn launch(self) -> LaunchCondition {
+        LaunchCondition {
+            word: self.word,
+            offset: self.offset,
+            encoded: self.encoded,
+        }
+    }
+}
+
 /// The host-written storage a launch condition reads its word of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostWord {
@@ -3482,6 +3605,9 @@ struct Executable {
     /// Timeline nodes in order, each with the kernel node it precedes
     /// (`nodes.len()` after the last).
     timelines: Vec<(usize, TimelineNode)>,
+    /// Explicit host-word conditions attached to timeline nodes, sorted by
+    /// timeline ordinal.
+    timeline_conditions: Vec<TimelineCondition>,
     /// Span marks in order, each the kernel node it precedes.
     marks: Vec<usize>,
     /// Entries of the workspace record table: the records of every record
@@ -4685,6 +4811,7 @@ struct SealedTopology {
     upload_written: bool,
     exclusive: Option<u32>,
     timelines: Box<[(usize, TimelineNode)]>,
+    timeline_conditions: Box<[TimelineCondition]>,
     marks: Box<[usize]>,
     total_ranks: usize,
 }
@@ -4847,6 +4974,7 @@ impl SealedTopology {
             upload_written: executable.upload_written,
             exclusive: executable.exclusive,
             timelines: executable.timelines.into_boxed_slice(),
+            timeline_conditions: executable.timeline_conditions.into_boxed_slice(),
             marks: executable.marks.into_boxed_slice(),
             total_ranks,
         };
@@ -4875,6 +5003,15 @@ impl SealedTopology {
         self.timelines.iter().map(|&(position, _)| position)
     }
 
+    fn timeline_conditions(&self, ordinal: usize) -> &[TimelineCondition] {
+        let start = self
+            .timeline_conditions
+            .partition_point(|condition| (condition.timeline as usize) < ordinal);
+        let len = self.timeline_conditions[start..]
+            .partition_point(|condition| (condition.timeline as usize) == ordinal);
+        &self.timeline_conditions[start..start + len]
+    }
+
     fn host_heap(&self) -> HostHeap {
         topology_heap_from_counts(
             TopologyHeapCounts {
@@ -4884,6 +5021,7 @@ impl SealedTopology {
                 total_results: self.results.entries.len(),
                 exports: self.exports.len(),
                 timelines: self.timelines.len(),
+                timeline_conditions: self.timeline_conditions.len(),
                 marks: self.marks.len(),
             },
             self.nodes
@@ -5652,6 +5790,8 @@ pub fn bindings_heap(ports: usize, timelines: usize) -> HostHeap {
 /// exclusively; two classes cannot use the same arena concurrently.
 pub struct NativeGraphFamily {
     plans: Vec<Arc<NativeGraphPlan>>,
+    /// O(1) lookup from `plan.identity` to its index in `plans`.
+    plan_index: std::collections::HashMap<u64, usize>,
     device: Arc<DeviceInner>,
     workspace_bytes: u64,
     /// The largest sync region of its plans: each slot's own.
@@ -5964,12 +6104,18 @@ impl NativeGraphFamily {
             let graph = Arc::new(graph);
             graph.plans.iter().map(|plan| (plan.identity, graph.clone())).collect::<Vec<_>>()
         }));
+        let plan_index = plans
+            .iter()
+            .enumerate()
+            .map(|(idx, plan)| (plan.identity, idx))
+            .collect();
         Ok(Self {
             graphs: super::FamilyGraphs::new(&first.device, layouts, graphs),
             layouts: count,
             decode_layouts,
             launch_graphs,
             plans: plans.to_vec(),
+            plan_index,
             device: first.device.clone(),
             workspace_bytes: plans
                 .iter()
@@ -6113,6 +6259,27 @@ impl NativeGraphFamily {
             .map_err(TensorError::Execution)
     }
 
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// flight on CUDA when multiple decode plans share a layout (e.g., `M=4`
+    /// and `M=8` verify classes). No-op returning `false` when unnecessary or
+    /// when VRAM headroom does not cover the extra graph hold.
+    pub fn try_set_decode_copies(&self, copies: usize) -> bool {
+        if self.cuda().is_none() {
+            return false;
+        }
+        if copies <= 1 {
+            return self.graphs.try_set_decode_copies(1);
+        }
+        let has_shared_decode = self
+            .decode_layouts
+            .iter()
+            .any(|&(layout, _)| self.graphs.layout(layout).plans.len() > 1);
+        if !has_shared_decode {
+            return false;
+        }
+        self.graphs.try_set_decode_copies(copies as u64)
+    }
+
     /// What its graphs are made of ([`GraphFamilyCensus`]).
     pub fn census(&self) -> GraphFamilyCensus {
         GraphFamilyCensus { layouts: self.layouts, launches: self.launch_graphs.clone() }
@@ -6180,7 +6347,7 @@ impl NativeGraphFamily {
             scratch_bytes: self.workspace_bytes,
             sync: zeroed_region(charges, self.sync_bytes)?,
             uploads: self.upload_regions(charges, regions)?,
-            preferred_upload: vec![None; self.plans.len()],
+            preferred_upload: vec![Vec::new(); self.plans.len()],
             preferred_shared_upload: None,
             lent_locals: Vec::new(),
             hold: self.slot_hold()?,
@@ -6249,7 +6416,7 @@ impl NativeGraphFamily {
             uploads: self
                 .upload_regions(charges, regions)
                 .map_err(WorkflowError::TensorView)?,
-            preferred_upload: vec![None; self.plans.len()],
+            preferred_upload: vec![Vec::new(); self.plans.len()],
             preferred_shared_upload: None,
             lent_locals: Vec::new(),
             hold: self.slot_hold().map_err(WorkflowError::TensorView)?,
@@ -6490,12 +6657,12 @@ impl NativeGraphFamilyOutputSlot {
         self,
         plan: &Arc<NativeGraphPlan>,
     ) -> Result<NativeGraphOutputs, WorkflowError> {
-        if !self
+        let valid = self
             .family
-            .plans
-            .iter()
-            .any(|member| Arc::ptr_eq(member, plan))
-        {
+            .plan_index
+            .get(&plan.identity)
+            .is_some_and(|&idx| Arc::ptr_eq(&self.family.plans[idx], plan));
+        if !valid {
             return Err(WorkflowError::NativeGraphSlotMismatch);
         }
         Ok(plan.outputs_from_arena(self.arena, Some(self.family)))
@@ -6535,11 +6702,12 @@ pub struct NativeGraphFamilySlot {
     /// launch writes input for. Activation takes one no run or view of the
     /// launch holds, idle by construction ([`idle_upload`]).
     uploads: Vec<UploadRegion>,
-    /// Last upload region index taken by each family plan (indexed by member
-    /// ordinal in `family.plans`), kept as a tie-breaker among equal-sized
-    /// smallest free regions so optional runs (e.g. `Host` vs `Selected` entry)
-    /// do not shift upload pointers across subsequent blocks.
-    preferred_upload: Vec<Option<usize>>,
+    /// Upload region indices previously taken by each family plan (indexed by
+    /// member ordinal in `family.plans`), kept in occurrence order as a
+    /// tie-breaker among equal-sized smallest free regions so optional runs
+    /// and multi-block shared plans never shift or cyclically rotate upload
+    /// pointers across steps.
+    preferred_upload: Vec<Vec<usize>>,
     /// Last upload region index taken by [`Self::upload`] (shared launch
     /// control uploads).
     preferred_shared_upload: Option<usize>,
@@ -6625,11 +6793,11 @@ impl NativeGraphFamilySlot {
             return Err(WorkflowError::NativeExportStillLive);
         }
         self.lent_locals.clear();
-        let Some(member) = self
+        let Some(&member) = self
             .family
-            .plans
-            .iter()
-            .position(|member| Arc::ptr_eq(member, plan))
+            .plan_index
+            .get(&plan.identity)
+            .filter(|&&idx| Arc::ptr_eq(&self.family.plans[idx], plan))
         else {
             return Err(WorkflowError::NativeGraphSlotMismatch);
         };
@@ -6637,8 +6805,10 @@ impl NativeGraphFamilySlot {
         let upload = match plan.upload_bytes {
             0 => None,
             bytes => {
-                let (index, region) = idle_upload(&self.uploads, bytes, self.preferred_upload[member])?;
-                self.preferred_upload[member] = Some(index);
+                let (index, region) = idle_upload(&self.uploads, bytes, &self.preferred_upload[member])?;
+                if !self.preferred_upload[member].contains(&index) {
+                    self.preferred_upload[member].push(index);
+                }
                 Some(region)
             }
         };
@@ -6668,7 +6838,8 @@ impl NativeGraphFamilySlot {
             .map(|&(representation, extents, _)| (representation, extents))
             .collect::<Vec<_>>();
         let (placed, bytes) = upload_placement(&layouts)?;
-        let (index, region) = idle_upload(&self.uploads, bytes, self.preferred_shared_upload)?;
+        let preferred = self.preferred_shared_upload.as_slice();
+        let (index, region) = idle_upload(&self.uploads, bytes, preferred)?;
         self.preferred_shared_upload = Some(index);
         write_upload_host(&self.family.device, &region.host, tensors, &placed)?;
         if let Some(device_alloc) = &region.device {
@@ -6746,7 +6917,7 @@ fn upload_views(
 fn idle_upload(
     uploads: &[UploadRegion],
     bytes: u64,
-    preferred: Option<usize>,
+    preferred: &[usize],
 ) -> Result<(usize, UploadRegion), WorkflowError> {
     let holding = || uploads.iter().enumerate().filter(|(_, upload)| upload.bytes() >= bytes);
     if holding().next().is_none() {
@@ -6762,8 +6933,14 @@ fn idle_upload(
         let min_bytes = first_region.bytes();
         Some(
             preferred
-                .and_then(|idx| uploads.get(idx).map(|upload| (idx, upload)))
-                .filter(|(_, upload)| ready(upload) && upload.bytes() == min_bytes)
+                .iter()
+                .copied()
+                .find_map(|idx| {
+                    uploads
+                        .get(idx)
+                        .map(|upload| (idx, upload))
+                        .filter(|(_, upload)| ready(upload) && upload.bytes() == min_bytes)
+                })
                 .unwrap_or((first_index, first_region)),
         )
     };
@@ -7469,14 +7646,7 @@ impl ReadyNativeGraphRun<'_> {
         let mut exports = self.exports;
         exports.parks.clear();
         for park in self.parks {
-            // A park's call is the node after it; a publication's, the one
-            // before (`validate_park`: a publication follows a call).
-            let call = park.position - usize::from(park.publishes);
-            let encodes = run.plan.node_launches(call)
-                .iter()
-                .enumerate()
-                .any(|(ordinal, launch)| launch.is_some() && run.encodes(call, ordinal));
-            if !encodes {
+            if !run.encodes_park(park.node, park.position, park.publishes) {
                 continue;
             }
             let value = park.timeline.next_park();
@@ -7513,6 +7683,54 @@ impl ReadyNativeGraphRun<'_> {
     }
 }
 
+/// Opaque node handle inside a multi-lane CUDA [`NativeGraphSequence`]
+/// DAG constructed via [`NativeGraphSequence::dag_run`] and
+/// [`NativeGraphSequence::push_dag_kernel`] / `push_dag_batch_mem_op` /
+/// `push_dag_memcpy_dtoh` / `push_dag_memcpy_htod`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DagNode {
+    seq_id: u64,
+    index: u32,
+}
+
+#[derive(Clone)]
+pub(super) enum DagNodeSpec {
+    Run {
+        run_range: std::ops::Range<usize>,
+        deps: Vec<usize>,
+    },
+    PassThrough {
+        deps: Vec<usize>,
+    },
+    Kernel {
+        op: seismic_cuda::DirectExternalOp,
+        deps: Vec<usize>,
+    },
+    BatchMemOp {
+        ops: Vec<(seismic_cuda::BatchOpKind, u64, u32)>,
+        deps: Vec<usize>,
+    },
+    MemcpyDtoH {
+        dst_host: usize,
+        src_dev: u64,
+        bytes: usize,
+        deps: Vec<usize>,
+    },
+    MemcpyHtoD {
+        dst_dev: u64,
+        src_host: usize,
+        bytes: usize,
+        deps: Vec<usize>,
+    },
+}
+
+struct CompileSequenceViews {
+    nodes: Vec<(usize, usize)>,
+    boundaries: Vec<Vec<TimelineOperation>>,
+    stamps: Vec<Vec<Stamp>>,
+    run_starts: Vec<usize>,
+}
+
 /// Attached graph runs queued for one submission: on Metal one command
 /// buffer, on CUDA one stream submission (one graph launch once seen). The
 /// device executes the runs in queue order, each after the previous one's
@@ -7525,6 +7743,7 @@ impl ReadyNativeGraphRun<'_> {
 /// region a queued run reads is not idle until the sequence's work
 /// completes, so no later activation takes it.
 pub struct NativeGraphSequence {
+    dag_id: u64,
     device: Arc<DeviceInner>,
     /// The queue its submission runs on.
     queue: NativeQueue,
@@ -7542,10 +7761,18 @@ pub struct NativeGraphSequence {
     /// `MTLSharedEvent` on Metal), enabling non-blocking submission ahead of
     /// asynchronous host/DMA completion.
     gate_waits: Vec<(usize, TimelineOperation)>,
+    /// Same-stream device-to-device copies issued immediately before the
+    /// sequence's graph launches (`cuMemcpyDtoDAsync` on CUDA).
+    leading_copies: Vec<super::LeadingCopy>,
     /// External CUDA operations inserted at `run_index` (before run `0`,
     /// between runs, or after the last run) to fuse multi-GPU collectives and
     /// readout into a single whole-step `DirectGraph`.
     cuda_external_ops: Vec<(usize, seismic_cuda::DirectExternalOp)>,
+    /// Explicit multi-lane DAG node specifications (zero-cost empty when using
+    /// the standard linear submission / `compile_whole_step` path).
+    dag_ops: Vec<DagNodeSpec>,
+    /// True while inside `dag_run`, preventing nested DAG mutations.
+    in_dag_run: bool,
     /// Optional fault-injection hook for testing direct-fallback partial
     /// enqueue: fail after issuing `n` CUDA external ops in direct mode.
     fail_direct_after_external_ops: Option<usize>,
@@ -7555,6 +7782,7 @@ impl NativeGraphSequence {
     /// An empty sequence whose submission runs on `queue`.
     pub fn new(device: &Arc<DeviceInner>, queue: NativeQueue) -> Self {
         Self {
+            dag_id: NEXT_DAG_SEQUENCE.fetch_add(1, Ordering::Relaxed),
             device: device.clone(),
             queue,
             runs: Vec::new(),
@@ -7562,9 +7790,256 @@ impl NativeGraphSequence {
             binding_leases: Vec::new(),
             after_transfers: Vec::new(),
             gate_waits: Vec::new(),
+            leading_copies: Vec::new(),
             cuda_external_ops: Vec::new(),
+            dag_ops: Vec::new(),
+            in_dag_run: false,
             fail_direct_after_external_ops: None,
         }
+    }
+
+    /// Issue a same-stream device-to-device copy (`cuMemcpyDtoDAsync` on CUDA)
+    /// from `source` to `destination` immediately before this sequence's graph
+    /// launches, avoiding cross-stream transfer locks and event round-trips.
+    pub fn copy_device(
+        &mut self,
+        source: &Arc<TensorInner>,
+        destination: &Arc<TensorInner>,
+        bytes: u64,
+    ) -> Result<(), CallError> {
+        if super::backend_name(&self.device.kind) != BackendName::Cuda {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "NativeGraphSequence::copy_device is only supported on CUDA".to_owned(),
+            )));
+        }
+        if source.device().device_id() != self.device.device_id()
+            || destination.device().device_id() != self.device.device_id()
+        {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device tensors must belong to the sequence's device".to_owned(),
+            )));
+        }
+        if source.slab_reach().is_some()
+            || source.slab_hold().is_some()
+            || destination.slab_reach().is_some()
+            || destination.slab_hold().is_some()
+        {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device does not support slab-backed or pooled-slab tensors".to_owned(),
+            )));
+        }
+        if !source.is_contiguous() || !destination.is_contiguous() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device requires contiguous source and destination views".to_owned(),
+            )));
+        }
+        if source.record_stride().is_some() || destination.record_stride().is_some() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device does not support padded-record tensor views".to_owned(),
+            )));
+        }
+        if destination.is_read_only() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device destination must be writable and non-mirrored".to_owned(),
+            )));
+        }
+        if bytes > source.byte_len() || bytes > destination.byte_len() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                "copy_device size {bytes} exceeds source ({}) or destination ({})",
+                source.byte_len(),
+                destination.byte_len(),
+            ))));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        if source.allocation().identity() == destination.allocation().identity() {
+            let src_start = source.byte_offset();
+            let dst_start = destination.byte_offset();
+            let src_end = src_start.saturating_add(bytes);
+            let dst_end = dst_start.saturating_add(bytes);
+            if src_end > dst_start && dst_end > src_start {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    "copy_device source and destination byte ranges must not overlap".to_owned(),
+                )));
+            }
+        }
+        self.access.push((source.allocation().clone(), false));
+        self.access.push((destination.allocation().clone(), true));
+        self.leading_copies.push(super::LeadingCopy {
+            source: source.allocation().clone(),
+            source_offset: source.byte_offset(),
+            destination: destination.allocation().clone(),
+            destination_offset: destination.byte_offset(),
+            bytes,
+        });
+        Ok(())
+    }
+
+    fn resolve_dag_deps(&self, deps: &[DagNode]) -> Vec<usize> {
+        let mut out = Vec::with_capacity(deps.len());
+        for &dep in deps {
+            assert_eq!(
+                dep.seq_id, self.dag_id,
+                "DagNode belongs to a different NativeGraphSequence"
+            );
+            let idx = dep.index as usize;
+            assert!(
+                idx < self.dag_ops.len(),
+                "DagNode index {idx} out of range ({})",
+                self.dag_ops.len()
+            );
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    fn push_dag_spec(&mut self, spec: DagNodeSpec) -> DagNode {
+        assert!(
+            !self.in_dag_run,
+            "cannot add DAG nodes while inside NativeGraphSequence::dag_run"
+        );
+        let index = u32::try_from(self.dag_ops.len()).expect("DAG node count exceeds u32");
+        self.dag_ops.push(spec);
+        DagNode {
+            seq_id: self.dag_id,
+            index,
+        }
+    }
+
+    /// Validate `deps` and enter a multi-lane `dag_run` scope returning the
+    /// starting run index. Callers MUST finish with [`Self::finish_dag_run`] on
+    /// `Ok` or [`Self::abort_dag_run`] on `Err`.
+    pub fn begin_dag_run(&mut self, deps: &[DagNode]) -> usize {
+        assert!(
+            !self.in_dag_run,
+            "nested NativeGraphSequence::dag_run is not supported"
+        );
+        let _ = self.resolve_dag_deps(deps);
+        self.in_dag_run = true;
+        self.runs.len()
+    }
+
+    /// Complete a multi-lane `dag_run` scope started at `start_run`, binding
+    /// the runs queued inside it behind `deps` and returning its [`DagNode`].
+    pub fn finish_dag_run(&mut self, start_run: usize, deps: &[DagNode]) -> DagNode {
+        assert!(self.in_dag_run, "finish_dag_run called outside dag_run");
+        self.in_dag_run = false;
+        let resolved = self.resolve_dag_deps(deps);
+        let end_run = self.runs.len();
+        self.push_dag_spec(DagNodeSpec::Run {
+            run_range: start_run..end_run,
+            deps: resolved,
+        })
+    }
+
+    /// Abort a failed `dag_run` scope started at `start_run`, clearing `in_dag_run`.
+    pub fn abort_dag_run(&mut self, _start_run: usize) {
+        self.in_dag_run = false;
+    }
+
+    /// Queue one or more compute runs inside a multi-lane DAG depending on
+    /// `deps`, returning `(output, sink_node)`. Shared mutable allocations across
+    /// runs (e.g. KV/recurrent buffers) remain ordered automatically by
+    /// `DagOrder`.
+    pub fn dag_run<T, E>(
+        &mut self,
+        deps: &[DagNode],
+        build: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(T, DagNode), E> {
+        let start_run = self.begin_dag_run(deps);
+        match build(self) {
+            Ok(out) => {
+                let node = self.finish_dag_run(start_run, deps);
+                Ok((out, node))
+            }
+            Err(err) => {
+                self.abort_dag_run(start_run);
+                Err(err)
+            }
+        }
+    }
+
+    /// Combine multiple [`DagNode`]s into a single dependency handle with zero
+    /// extra CUDA graph nodes.
+    pub fn dag_join(&mut self, deps: &[DagNode]) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::PassThrough { deps: resolved })
+    }
+
+    /// Append an external CUDA kernel node (`cuGraphAddKernelNode_v2`) depending
+    /// on explicit predecessors `deps`.
+    ///
+    /// # Safety
+    /// Every address, module owner, and launch dimension in `op` must remain
+    /// valid through GPU completion (including quarantine).
+    pub unsafe fn push_dag_kernel(
+        &mut self,
+        op: seismic_cuda::DirectExternalOp,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::Kernel { op, deps: resolved })
+    }
+
+    /// Append a `cuGraphAddBatchMemOpNode` depending on explicit predecessors `deps`.
+    ///
+    /// # Safety
+    /// Every address in `ops` must name a valid 4-byte-aligned device or
+    /// device-mapped allocation outliving GPU completion (including quarantine).
+    pub unsafe fn push_dag_batch_mem_op(
+        &mut self,
+        ops: Vec<(seismic_cuda::BatchOpKind, u64, u32)>,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::BatchMemOp { ops, deps: resolved })
+    }
+
+    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`DtoH`) depending on explicit
+    /// predecessors `deps`.
+    ///
+    /// # Safety
+    /// `dst_host` and `src_dev` must name valid allocations of at least `bytes`
+    /// bytes (`bytes > 0`) outliving GPU completion (including quarantine).
+    pub unsafe fn push_dag_memcpy_dtoh(
+        &mut self,
+        dst_host: *mut u8,
+        src_dev: u64,
+        bytes: usize,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::MemcpyDtoH {
+            dst_host: dst_host as usize,
+            src_dev,
+            bytes,
+            deps: resolved,
+        })
+    }
+
+    /// Append a Copy-Engine `cuGraphAddMemcpyNode` (`HtoD`) depending on explicit
+    /// predecessors `deps`.
+    ///
+    /// # Safety
+    /// `dst_dev` and `src_host` must name valid allocations of at least `bytes`
+    /// bytes (`bytes > 0`) outliving GPU completion (including quarantine).
+    pub unsafe fn push_dag_memcpy_htod(
+        &mut self,
+        dst_dev: u64,
+        src_host: *const u8,
+        bytes: usize,
+        deps: &[DagNode],
+    ) -> DagNode {
+        let resolved = self.resolve_dag_deps(deps);
+        self.push_dag_spec(DagNodeSpec::MemcpyHtoD {
+            dst_dev,
+            src_host: src_host as usize,
+            bytes,
+            deps: resolved,
+        })
     }
 
     /// Inject a direct-fallback enqueue failure right after issuing `after_ops`
@@ -7634,37 +8109,21 @@ impl NativeGraphSequence {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.runs.is_empty()
+        self.runs.is_empty() && self.dag_ops.is_empty()
     }
 
-    /// Compile this whole-step CUDA sequence into an immutable, zero-rebuild
-    /// [`CompiledWholeStep`] replay descriptor that retains all bound
-    /// allocations and the authorizing private [`super::GraphHold`], replaying
-    /// via a single `cuGraphLaunch`.
-    ///
-    /// Authorization is checked strictly against `hold`'s private census (NEVER
-    /// the device's unrelated total graph budget). Returns `Ok(Err(self))` if
-    /// `hold` is `None`, belongs to another device, the device is not CUDA, the
-    /// sequence has no external ops, or the sequence exceeds `hold`'s private
-    /// census (allowing clean fallback to direct stream launch via `self.submit()`).
-    pub fn compile_whole_step(
-        self,
-        hold: Option<&Arc<super::GraphHold>>,
-    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
-        let Some(hold) = hold.filter(|h| h.is_for_device(&self.device)) else {
-            return Ok(Err(self));
-        };
-        let crate::backends::OpenedKind::Cuda(opened) = &self.device.kind else {
-            return Ok(Err(self));
+    fn prepare_compile_views(&self) -> Option<CompileSequenceViews> {
+        let crate::backends::OpenedKind::Cuda(_) = &self.device.kind else {
+            return None;
         };
         if self.queue != NativeQueue::Compute
-            || self.cuda_external_ops.is_empty()
+            || self.in_dag_run
             || !self.gate_waits.is_empty()
             || !self.after_transfers.is_empty()
+            || !self.leading_copies.is_empty()
         {
-            return Ok(Err(self));
+            return None;
         }
-        let cuda_device = opened.service().clone();
         let nodes = self
             .runs
             .iter()
@@ -7674,7 +8133,7 @@ impl NativeGraphSequence {
             })
             .collect::<Vec<_>>();
         let mut boundaries = vec![Vec::new(); nodes.len() + 1];
-        let mut stamps = vec![Vec::new(); nodes.len() + 1];
+        let stamps = vec![Vec::new(); nodes.len() + 1];
         let mut run_starts = Vec::with_capacity(self.runs.len() + 1);
         let mut first = 0;
         for run in &self.runs {
@@ -7682,50 +8141,26 @@ impl NativeGraphSequence {
             for (position, operation) in &run.timelines {
                 boundaries[first + position].push(operation.clone());
             }
-            for (position, stamp) in &run.stamps {
-                stamps[first + position].push(stamp.clone());
+            if !run.stamps.is_empty() {
+                return None;
             }
             first += run.plan.topology.nodes.len();
         }
         run_starts.push(first);
-        let mut by_boundary = vec![Vec::new(); nodes.len() + 1];
-        for (run_idx, op) in &self.cuda_external_ops {
-            let boundary = run_starts[(*run_idx).min(self.runs.len())];
-            by_boundary[boundary].push(op.clone());
-        }
-        let private_budget = hold.census();
-        let list = SequenceList {
-            runs: &self.runs,
+        Some(CompileSequenceViews {
             nodes,
             boundaries,
             stamps,
-            cuda_external_ops: &by_boundary,
-            has_cuda_external_ops: true,
-            whole_step_hold_budget: Some(private_budget),
-            fail_direct_after_external_ops: None,
-            access_summary: std::sync::OnceLock::new(),
-        };
-        let Some(required_census) = super::cuda::whole_sequence_census(&list) else {
-            return Ok(Err(self));
-        };
-        // Atomically debit `required_census` from `hold` BEFORE recording so
-        // multiple live compiles cannot over-borrow the same private hold.
-        // If recording fails or is refused, `reservation` drops and credits back.
-        let Some(reservation) = hold.try_reserve_whole_step(required_census) else {
-            return Ok(Err(self));
-        };
-        let _order = self
-            .device
-            .native
-            .order
-            .lock()
-            .expect("native submission order lock is never poisoned");
-        let Some(graph) = super::cuda::compile_whole_sequence(&cuda_device, required_census, &list)? else {
-            drop(_order);
-            drop(reservation);
-            return Ok(Err(self));
-        };
-        drop(_order);
+            run_starts,
+        })
+    }
+
+    fn finalize_compiled_whole_step(
+        self,
+        cuda_device: seismic_cuda::Device,
+        reservation: super::WholeStepGraphReservation,
+        graph: seismic_cuda::direct::DirectGraph,
+    ) -> CompiledWholeStep {
         let access: Box<[(Arc<Allocation>, bool)]> = merge_access(self.access)
             .into_iter()
             .filter(|(allocation, write)| *write || !allocation.storage().read_only())
@@ -7744,7 +8179,7 @@ impl NativeGraphSequence {
             self.runs,
             self.binding_leases,
         ));
-        Ok(Ok(CompiledWholeStep {
+        CompiledWholeStep {
             device: self.device,
             cuda_device,
             graph,
@@ -7755,7 +8190,244 @@ impl NativeGraphSequence {
             access,
             retained,
             fail_next_event_record: std::sync::atomic::AtomicBool::new(false),
-        }))
+        }
+    }
+
+    /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
+    /// to compile this CUDA sequence with [`Self::compile_whole_step`], or
+    /// `None` if ineligible (non-CUDA, empty, timelines, stamps, gates, or
+    /// transfer waits).
+    pub fn whole_step_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
+        if !self.dag_ops.is_empty() {
+            return self.whole_step_dag_census();
+        }
+        if self.runs.is_empty() {
+            return None;
+        }
+        let views = self.prepare_compile_views()?;
+        let mut by_boundary = vec![Vec::new(); views.nodes.len() + 1];
+        for (run_idx, op) in &self.cuda_external_ops {
+            let boundary = views.run_starts[(*run_idx).min(self.runs.len())];
+            by_boundary[boundary].push(op.clone());
+        }
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &by_boundary,
+            has_cuda_external_ops: !self.cuda_external_ops.is_empty(),
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        super::cuda::whole_sequence_census(&list)
+    }
+
+    /// Compute the exact [`seismic_compiler::graph_cost::GraphCensus`] required
+    /// to compile this multi-lane DAG CUDA sequence with
+    /// [`Self::compile_whole_step_dag`], or `None` if ineligible.
+    pub fn whole_step_dag_census(&self) -> Option<seismic_compiler::graph_cost::GraphCensus> {
+        if self.dag_ops.is_empty() || !self.cuda_external_ops.is_empty() {
+            return None;
+        }
+        let views = self.prepare_compile_views()?;
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &[],
+            has_cuda_external_ops: false,
+            whole_step_hold_budget: None,
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        super::cuda::whole_sequence_dag_census(&list, &self.dag_ops)
+    }
+
+    /// Compile this whole-step CUDA sequence into an immutable, zero-rebuild
+    /// [`CompiledWholeStep`] replay descriptor that retains all bound
+    /// allocations and the authorizing private [`super::GraphHold`], replaying
+    /// via a single `cuGraphLaunch`.
+    ///
+    /// Authorization is checked strictly against `hold`'s private census (NEVER
+    /// the device's unrelated total graph budget). Returns `Ok(Err(self))` if
+    /// `hold` is `None`, belongs to another device, the device is not CUDA, the
+    /// sequence is ineligible, or exceeds `hold`'s private census.
+    pub fn compile_whole_step(
+        self,
+        hold: Option<&Arc<super::GraphHold>>,
+    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
+        if !self.dag_ops.is_empty() {
+            return self.compile_whole_step_dag(hold);
+        }
+        let Some(hold) = hold else {
+            return Ok(Err(self));
+        };
+        if !hold.is_for_device(&self.device) {
+            tracing::warn!("compile_whole_step refused: GraphHold belongs to a different device");
+            return Ok(Err(self));
+        }
+        if self.runs.is_empty() {
+            tracing::warn!("compile_whole_step refused: sequence has no runs");
+            return Ok(Err(self));
+        }
+        let Some(views) = self.prepare_compile_views() else {
+            tracing::warn!(
+                runs = self.runs.len(),
+                in_dag_run = self.in_dag_run,
+                gate_waits = self.gate_waits.len(),
+                after_transfers = self.after_transfers.len(),
+                "compile_whole_step refused: prepare_compile_views returned None"
+            );
+            return Ok(Err(self));
+        };
+        let crate::backends::OpenedKind::Cuda(opened) = &self.device.kind else {
+            tracing::warn!("compile_whole_step refused: device backend is not CUDA");
+            return Ok(Err(self));
+        };
+        let cuda_device = opened.service().clone();
+        let mut by_boundary = vec![Vec::new(); views.nodes.len() + 1];
+        for (run_idx, op) in &self.cuda_external_ops {
+            let boundary = views.run_starts[(*run_idx).min(self.runs.len())];
+            by_boundary[boundary].push(op.clone());
+        }
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &by_boundary,
+            has_cuda_external_ops: !self.cuda_external_ops.is_empty(),
+            whole_step_hold_budget: Some(hold.census()),
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        let Some(required_census) = super::cuda::whole_sequence_census(&list) else {
+            tracing::warn!(
+                runs = self.runs.len(),
+                "compile_whole_step refused: whole_sequence_census returned None"
+            );
+            return Ok(Err(self));
+        };
+        let Some(reservation) = hold.try_reserve_whole_step(required_census) else {
+            tracing::warn!(
+                ?required_census,
+                debited = ?hold.debited_census(),
+                capacity = ?hold.census(),
+                "compile_whole_step refused: whole-step GraphHold capacity exhausted"
+            );
+            return Ok(Err(self));
+        };
+        let _order = self
+            .device
+            .native
+            .order
+            .lock()
+            .expect("native submission order lock is never poisoned");
+        let Some(graph) = super::cuda::compile_whole_sequence(&cuda_device, required_census, &list)? else {
+            drop(_order);
+            drop(reservation);
+            return Ok(Err(self));
+        };
+        drop(_order);
+        Ok(Ok(self.finalize_compiled_whole_step(
+            cuda_device,
+            reservation,
+            graph,
+        )))
+    }
+
+    /// Compile this multi-lane DAG CUDA sequence into one reusable
+    /// [`CompiledWholeStep`] replay descriptor authorized strictly against
+    /// `hold`'s private census.
+    pub fn compile_whole_step_dag(
+        self,
+        hold: Option<&Arc<super::GraphHold>>,
+    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
+        let Some(hold) = hold else {
+            return Ok(Err(self));
+        };
+        if !hold.is_for_device(&self.device) {
+            tracing::warn!("compile_whole_step_dag refused: GraphHold belongs to a different device");
+            return Ok(Err(self));
+        }
+        if self.dag_ops.is_empty() || !self.cuda_external_ops.is_empty() {
+            tracing::warn!(
+                dag_ops = self.dag_ops.len(),
+                cuda_external_ops = self.cuda_external_ops.len(),
+                "compile_whole_step_dag refused: invalid DAG op / external op configuration"
+            );
+            return Ok(Err(self));
+        }
+        let Some(views) = self.prepare_compile_views() else {
+            tracing::warn!(
+                runs = self.runs.len(),
+                dag_ops = self.dag_ops.len(),
+                in_dag_run = self.in_dag_run,
+                gate_waits = self.gate_waits.len(),
+                after_transfers = self.after_transfers.len(),
+                "compile_whole_step_dag refused: prepare_compile_views returned None"
+            );
+            return Ok(Err(self));
+        };
+        let crate::backends::OpenedKind::Cuda(opened) = &self.device.kind else {
+            tracing::warn!("compile_whole_step_dag refused: device backend is not CUDA");
+            return Ok(Err(self));
+        };
+        let cuda_device = opened.service().clone();
+        let list = SequenceList {
+            runs: &self.runs,
+            nodes: views.nodes,
+            boundaries: views.boundaries,
+            stamps: views.stamps,
+            cuda_external_ops: &[],
+            has_cuda_external_ops: false,
+            whole_step_hold_budget: Some(hold.census()),
+            fail_direct_after_external_ops: None,
+            access_summary: std::sync::OnceLock::new(),
+        };
+        let Some(required_census) = super::cuda::whole_sequence_dag_census(&list, &self.dag_ops) else {
+            tracing::warn!(
+                dag_ops = self.dag_ops.len(),
+                runs = self.runs.len(),
+                "compile_whole_step_dag refused: whole_sequence_dag_census returned None"
+            );
+            return Ok(Err(self));
+        };
+        let Some(reservation) = hold.try_reserve_whole_step(required_census) else {
+            tracing::warn!(
+                ?required_census,
+                debited = ?hold.debited_census(),
+                capacity = ?hold.census(),
+                "compile_whole_step_dag refused: whole-step GraphHold capacity exhausted"
+            );
+            return Ok(Err(self));
+        };
+        let _order = self
+            .device
+            .native
+            .order
+            .lock()
+            .expect("native submission order lock is never poisoned");
+        let Some(graph) = super::cuda::compile_whole_dag_sequence(
+            &cuda_device,
+            required_census,
+            &list,
+            &self.dag_ops,
+        )?
+        else {
+            drop(_order);
+            drop(reservation);
+            return Ok(Err(self));
+        };
+        drop(_order);
+        Ok(Ok(self.finalize_compiled_whole_step(
+            cuda_device,
+            reservation,
+            graph,
+        )))
     }
 
     /// Submit every queued run without waiting. The completion reports the
@@ -7787,6 +8459,12 @@ impl NativeGraphSequence {
         observed: bool,
         signal: bool,
     ) -> Result<(NativeGraphCompletion, Option<super::transfer::TransferSync>), CallError> {
+        if !self.dag_ops.is_empty() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "multi-lane DAG NativeGraphSequence must be compiled via compile_whole_step_dag, not submit()"
+                    .into(),
+            )));
+        }
         let access = merge_access(self.access);
         for (_, operation) in &self.gate_waits {
             operation.timeline.await_at(operation.value);
@@ -7838,26 +8516,23 @@ impl NativeGraphSequence {
             boundaries[boundary].push(operation.clone());
         }
         let has_cuda_external_ops = !self.cuda_external_ops.is_empty();
-        let cuda_external_ops: Arc<Vec<Vec<seismic_cuda::DirectExternalOp>>> =
-            Arc::new(if has_cuda_external_ops {
-                let mut by_boundary = vec![Vec::new(); nodes.len() + 1];
-                for (run_idx, op) in self.cuda_external_ops {
-                    let boundary = run_starts[run_idx.min(runs.len())];
-                    by_boundary[boundary].push(op);
-                }
-                by_boundary
-            } else {
-                Vec::new()
-            });
-        if has_cuda_external_ops {
-            lease.push(cuda_external_ops.clone());
+        let cuda_external_ops = has_cuda_external_ops.then(|| {
+            let mut by_boundary = vec![Vec::new(); nodes.len() + 1];
+            for (run_idx, op) in self.cuda_external_ops {
+                let boundary = run_starts[run_idx.min(runs.len())];
+                by_boundary[boundary].push(op);
+            }
+            Arc::new(by_boundary)
+        });
+        if let Some(ops) = &cuda_external_ops {
+            lease.push(ops.clone());
         }
         let list = SequenceList {
             runs: &runs,
             nodes,
             boundaries,
             stamps,
-            cuda_external_ops: cuda_external_ops.as_slice(),
+            cuda_external_ops: cuda_external_ops.as_deref().map_or(&[], Vec::as_slice),
             has_cuda_external_ops,
             // Direct `submit()` carries no private whole-step `GraphHold`;
             // whole-step sequences without a compiled descriptor fall back to
@@ -7867,7 +8542,7 @@ impl NativeGraphSequence {
             access_summary: std::sync::OnceLock::new(),
         };
         let submit_result = if signal {
-            super::submit_signaled_after_transfers(
+            super::submit_signaled_after_transfers_with_copies(
                 &list,
                 &access,
                 plan_retained,
@@ -7876,10 +8551,11 @@ impl NativeGraphSequence {
                 observed,
                 self.queue,
                 &self.after_transfers,
+                &self.leading_copies,
             )
             .map(|(sub, fence)| (sub, Some(fence)))
         } else {
-            super::submit_after_transfers(
+            super::submit_after_transfers_with_copies(
                 &list,
                 &access,
                 plan_retained,
@@ -7888,6 +8564,7 @@ impl NativeGraphSequence {
                 observed,
                 self.queue,
                 &self.after_transfers,
+                &self.leading_copies,
             )
             .map(|sub| (sub, None))
         };
@@ -8035,12 +8712,6 @@ impl CompiledWholeStep {
     }
 }
 
-/// The storage a compiled whole-step graph reaches, retained alongside the
-/// compiled descriptor and its private `GraphHold`.
-struct GraphRetention {
-    _runs: Vec<QueuedRun>,
-    _cuda_external_ops: Vec<Vec<seismic_cuda::DirectExternalOp>>,
-}
 /// One queued run: its plan's sealed nodes over the storage it binds.
 struct QueuedRun {
     plan: Arc<NativeGraphPlan>,
@@ -8284,25 +8955,51 @@ impl QueuedRun {
         );
     }
 
+    /// Whether host-written launch condition `condition` holds as the host
+    /// reads its word now.
+    fn holds(&self, condition: &LaunchCondition) -> bool {
+        let (allocation, base) = match condition.word {
+            HostWord::Port(port) => {
+                let external = self.external(port);
+                (&*external.condition_allocation, external.offset)
+            }
+            HostWord::Upload => (&*self.upload.as_ref().expect("a run reading its upload region holds one").host, 0),
+        };
+        super::condition_holds(allocation, base + condition.offset, condition.encoded)
+    }
+
+    /// Whether a park or publication node encodes for this run: a publication
+    /// with explicit conditions (`NativeGraphDraft::publish_under`) encodes
+    /// when all of them hold; otherwise a park encodes with its following call
+    /// and an unconditional publication with its preceding call
+    /// (`validate_park`: a publication follows a call).
+    fn encodes_park(&self, node: usize, position: usize, publishes: bool) -> bool {
+        if publishes {
+            let conditions = self.plan.topology.timeline_conditions(node);
+            if !conditions.is_empty() {
+                return conditions.iter().all(|condition| self.holds(&condition.launch()));
+            }
+        }
+        let call = position - usize::from(publishes);
+        self.plan
+            .node_launches(call)
+            .iter()
+            .enumerate()
+            .any(|(ordinal, launch)| launch.is_some() && self.encodes(call, ordinal))
+    }
+
     /// The launches, (node, ordinal), whose launch conditions' words, as
     /// the host reads them now, leave them out.
     fn left_out(&self) -> Vec<(usize, usize)> {
-        let holds = |condition: &LaunchCondition| {
-            let (allocation, base) = match condition.word {
-                HostWord::Port(port) => {
-                    let external = self.external(port);
-                    (&*external.condition_allocation, external.offset)
-                }
-                HostWord::Upload => (&*self.upload.as_ref().expect("a run reading its upload region holds one").host, 0),
-            };
-            super::condition_holds(allocation, base + condition.offset, condition.encoded)
-        };
+        if self.plan.conditions.is_empty() {
+            return Vec::new();
+        }
         (0..self.plan.topology.nodes.len())
             .flat_map(|node| {
                 self.plan
                     .node_launch_range(node)
                     .enumerate()
-                    .filter(|&(_, launch)| !self.plan.launch_conditions(launch).iter().all(holds))
+                    .filter(|&(_, launch)| !self.plan.launch_conditions(launch).iter().all(|c| self.holds(c)))
                     .map(move |(ordinal, _)| (node, ordinal))
             })
             .collect()
@@ -8635,6 +9332,21 @@ impl DispatchList for SequenceList<'_> {
         self.runs[run].encodes(node, ordinal)
     }
 
+    fn encoded(&self) -> Vec<Vec<bool>> {
+        self.nodes
+            .iter()
+            .map(|&(run_idx, node_idx)| {
+                let run = &self.runs[run_idx];
+                let launches = run.plan.node_launches(node_idx).len();
+                if run.left_out.is_empty() {
+                    vec![true; launches]
+                } else {
+                    (0..launches).map(|ordinal| run.encodes(node_idx, ordinal)).collect()
+                }
+            })
+            .collect()
+    }
+
     fn reaches(&self, index: usize, reaches: &mut Vec<Reach>) {
         let access_summary = self
             .access_summary
@@ -8829,6 +9541,114 @@ impl DispatchList for SequenceList<'_> {
     ) {
         let (run, node) = self.nodes[index];
         self.runs[run].buffer_views(node, views);
+    }
+
+    fn extend_run_bindings(
+        &self,
+        calls: std::ops::Range<usize>,
+        into: &mut Vec<u64>,
+        ptr: &dyn Fn(&Allocation) -> u64,
+    ) -> bool {
+        if calls.is_empty() {
+            return false;
+        }
+        let Some(&(run_idx, _)) = self.nodes.get(calls.start) else {
+            return false;
+        };
+        if calls.end > self.nodes.len() || self.nodes[calls.end - 1].0 != run_idx {
+            return false;
+        }
+        let run = &self.runs[run_idx];
+        let push_opt = |into: &mut Vec<u64>, slot: &Option<Arc<Allocation>>| match slot {
+            Some(alloc) => into.extend([alloc.identity(), ptr(alloc)]),
+            None => into.extend([0, 0]),
+        };
+        push_opt(into, &run.workspace);
+        push_opt(into, &run.workspace_records);
+        push_opt(into, &run.sync);
+        push_opt(into, &run.outputs);
+        match &run.upload {
+            Some(upload) => {
+                let host_addr = upload
+                    .host
+                    .storage()
+                    .host_address()
+                    .map_or(0, |p| p.as_ptr() as usize as u64);
+                into.extend([upload.host.identity(), host_addr]);
+                push_opt(into, &upload.device);
+            }
+            None => into.extend([0, 0, 0, 0]),
+        }
+        for ext in &run.externals {
+            match ext {
+                Some(ext) => {
+                    let suballoc_id = ext.slab_hold.as_ref().map_or(0, |h| h.identity());
+                    let alloc_ptr = ptr(&ext.allocation);
+                    into.extend([
+                        ext.allocation.identity(),
+                        suballoc_id,
+                        ext.offset,
+                        alloc_ptr.wrapping_add(ext.offset),
+                    ]);
+                    match &ext.records {
+                        Some(records) => {
+                            let tbl_ptr = ptr(&records.table);
+                            into.extend([
+                                records.table.identity(),
+                                records.table_offset,
+                                tbl_ptr.wrapping_add(records.table_offset),
+                            ]);
+                        }
+                        None => into.extend([0, 0, 0]),
+                    }
+                }
+                None => into.extend([0, 0, 0, 0, 0, 0, 0]),
+            }
+        }
+        true
+    }
+
+    fn collect_run_deps(
+        &self,
+        calls: std::ops::Range<usize>,
+        push_dep: &mut dyn FnMut(super::graph_replays::WeakDep),
+    ) -> bool {
+        if calls.is_empty() {
+            return false;
+        }
+        let Some(&(run_idx, _)) = self.nodes.get(calls.start) else {
+            return false;
+        };
+        if calls.end > self.nodes.len() || self.nodes[calls.end - 1].0 != run_idx {
+            return false;
+        }
+        let run = &self.runs[run_idx];
+        for slot in [&run.workspace, &run.workspace_records, &run.sync, &run.outputs] {
+            if let Some(alloc) = slot {
+                push_dep(alloc.weak());
+            }
+        }
+        if let Some(upload) = &run.upload {
+            push_dep(upload.host.weak());
+            if let Some(dev) = &upload.device {
+                push_dep(dev.weak());
+            }
+        }
+        for ext in run.externals.iter().flatten() {
+            push_dep(ext.allocation.weak());
+            if let Some(hold) = &ext.slab_hold {
+                push_dep(Arc::downgrade(hold) as super::graph_replays::WeakDep);
+            }
+            if let Some(records) = &ext.records {
+                push_dep(records.table.weak());
+            }
+        }
+        for kernel in &run.plan.kernels {
+            if let Some(slots) = kernel.scalar_slots() {
+                push_dep(slots.weak());
+            }
+        }
+        true
     }
 }
 
@@ -10258,15 +11078,15 @@ mod upload_region_tests {
             .map(|bytes| UploadRegion::allocate(&charges, bytes).unwrap())
             .to_vec();
         assert!(matches!(
-            idle_upload(&uploads, 512, None),
+            idle_upload(&uploads, 512, &[]),
             Err(WorkflowError::UploadRegionTooSmall { bytes: 512, largest: 256 })
         ));
         // The free region holding it, the smallest such; a taken one is
         // passed over.
-        let (idx_large, taken) = idle_upload(&uploads, 100, None).unwrap();
+        let (idx_large, taken) = idle_upload(&uploads, 100, &[]).unwrap();
         assert_eq!(idx_large, 1);
         assert_eq!(taken.bytes(), 256);
-        let (idx_small, small) = idle_upload(&uploads, 10, None).unwrap();
+        let (idx_small, small) = idle_upload(&uploads, 10, &[]).unwrap();
         assert_eq!(idx_small, 0);
         assert_eq!(small.bytes(), 64);
     }
@@ -10286,20 +11106,45 @@ mod upload_region_tests {
             .map(|bytes| UploadRegion::allocate(&charges, bytes).unwrap())
             .to_vec();
         // Step 1 (`Host` entry): entry takes 0, block0 takes 1, block1 takes 2.
-        let (e_idx, e_reg) = idle_upload(&uploads, 32, None).unwrap();
-        let (b0_idx, b0_reg) = idle_upload(&uploads, 32, None).unwrap();
-        let (b1_idx, b1_reg) = idle_upload(&uploads, 32, None).unwrap();
+        let (e_idx, e_reg) = idle_upload(&uploads, 32, &[]).unwrap();
+        let (b0_idx, b0_reg) = idle_upload(&uploads, 32, &[]).unwrap();
+        let (b1_idx, b1_reg) = idle_upload(&uploads, 32, &[]).unwrap();
         assert_eq!((e_idx, b0_idx, b1_idx), (0, 1, 2));
         drop((e_reg, b0_reg, b1_reg));
         // Step 2 (`Selected` entry — entry takes no upload): block0 and block1
         // still get their preferred regions 1 and 2 instead of shifting to 0, 1.
-        let (b0_next, _r0) = idle_upload(&uploads, 32, Some(b0_idx)).unwrap();
-        let (b1_next, _r1) = idle_upload(&uploads, 32, Some(b1_idx)).unwrap();
+        let (b0_next, _r0) = idle_upload(&uploads, 32, &[b0_idx]).unwrap();
+        let (b1_next, _r1) = idle_upload(&uploads, 32, &[b1_idx]).unwrap();
         assert_eq!((b0_next, b1_next), (1, 2));
         // A strictly larger preferred region (index 3, 256B) is NOT chosen when
         // a smaller free region (index 0, 64B) fits 32B.
-        let (small_idx, _) = idle_upload(&uploads, 32, Some(3)).unwrap();
+        let (small_idx, _) = idle_upload(&uploads, 32, &[3]).unwrap();
         assert_eq!(small_idx, 0);
+        // A shared plan activated multiple times in one step keeps each
+        // occurrence on the exact same upload region across steps instead of
+        // cyclically rotating through the last occurrence's index.
+        drop((_r0, _r1));
+        let mut shared_pref = Vec::new();
+        let mut step1 = Vec::new();
+        let mut held1 = Vec::new();
+        for _ in 0..3 {
+            let (idx, reg) = idle_upload(&uploads, 32, &shared_pref).unwrap();
+            if !shared_pref.contains(&idx) {
+                shared_pref.push(idx);
+            }
+            step1.push(idx);
+            held1.push(reg);
+        }
+        drop(held1);
+        let mut step2 = Vec::new();
+        let mut held2 = Vec::new();
+        for _ in 0..3 {
+            let (idx, reg) = idle_upload(&uploads, 32, &shared_pref).unwrap();
+            step2.push(idx);
+            held2.push(reg);
+        }
+        assert_eq!(step1, vec![0, 1, 2]);
+        assert_eq!(step2, step1);
     }
 
     /// A launch whose runs take more regions than its slot holds breaks the
@@ -10313,8 +11158,8 @@ mod upload_region_tests {
             .unwrap();
         let charges = crate::memory::Charges::tally(&device);
         let uploads = vec![UploadRegion::allocate(&charges, 64).unwrap()];
-        let _taken = idle_upload(&uploads, 10, None).unwrap();
-        let _ = idle_upload(&uploads, 10, None);
+        let _taken = idle_upload(&uploads, 10, &[]).unwrap();
+        let _ = idle_upload(&uploads, 10, &[]);
     }
 
     /// Unified/CPU devices skip allocating a separate device mirror, whereas
@@ -10512,7 +11357,7 @@ mod upload_region_tests {
             let bytes = policy_bytes(words);
             let tensors = [(i32s, &[3u64][..], bytes.as_slice())];
             let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
-            let (_, taken) = idle_upload(&slot.uploads, 12, None).unwrap();
+            let (_, taken) = idle_upload(&slot.uploads, 12, &[]).unwrap();
             write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
             let views = upload_views(&device, &taken, &tensors, placed);
             let view = views.into_iter().next().unwrap();
@@ -10580,6 +11425,322 @@ mod upload_region_tests {
         let _ = ready.queue(&mut sequence).unwrap();
         assert!(sequence.runs[0].encodes(0, 0), "host condition word [1, 0, 1] must keep WhileSet active");
         assert!(!sequence.runs[0].encodes(1, 0), "host condition word [1, 0, 1] must gate off WhileClear");
+    }
+
+    /// `TensorInner::mirrored` pairs device-local VRAM storage (`allocation()`)
+    /// with an authoritative host-addressed mirror (`condition_allocation()`):
+    /// - `bind_static` accepts it on conditioned read-only ports (both
+    ///   `WhileSet` on word 0 and `WhileClear` on word 1, matching
+    ///   `POLICY_WHOLE` and `POLICY_RESOLVED`).
+    /// - Host mutations to the authoritative host tensor immediately toggle
+    ///   launch conditions across runs while GPU kernels keep binding the
+    ///   device-local allocation.
+    /// - `submit_fill_copies` syncs host updates into the device mirror, while
+    ///   writable kernel ports and `TransferItem::Signal` are refused by
+    ///   construction.
+    #[test]
+    fn mirrored_tensor_evaluates_host_conditions_while_binding_device_vram_and_forbidding_kernel_writes() {
+        use seismic_lang::checked::{Encoded, NativeImplementation, SourceFile, SourceSet, check_source_with};
+        use seismic_lang::registry::BackendName;
+        use seismic_native_cpu::abi::CpuInvocation;
+        use seismic_native_cpu::Tier;
+
+        // Real CPU kernel that reads the bound `policy` device mirror (buffer 0)
+        // and publishes `[policy[0], policy[1], 100]` into `out` (buffer 1),
+        // proving BOTH host launch conditions AND the executed kernel observe
+        // the updated policy after sanctioned `submit_fill_copies` sync.
+        unsafe fn publish_policy(inv: &CpuInvocation<'_>, _: [u64; 3], _: &mut [u8]) {
+            let policy = unsafe { std::slice::from_raw_parts(inv.buffer(0).cast::<i32>(), 3) };
+            let out = unsafe { std::slice::from_raw_parts_mut(inv.buffer(1).cast::<i32>(), 3) };
+            out[0] = policy[0];
+            out[1] = policy[1];
+            out[2] = 100;
+        }
+        const fn all_tiers(function: unsafe fn(&CpuInvocation<'_>, [u64; 3], &mut [u8])) -> [crate::native::CpuVariant; Tier::EVERY.len()] {
+            let mut variants = [const {
+                crate::native::CpuVariant {
+                    tier: Tier::X86V2,
+                    elements: &[],
+                    function: {
+                        unsafe fn placeholder(_: &CpuInvocation<'_>, _: [u64; 3], _: &mut [u8]) {}
+                        placeholder
+                    },
+                }
+            }; Tier::EVERY.len()];
+            let mut i = 0;
+            while i < variants.len() {
+                variants[i].tier = Tier::EVERY[i];
+                variants[i].function = function;
+                i += 1;
+            }
+            variants
+        }
+        static PUBLISH_VARIANTS: [crate::native::CpuVariant; Tier::EVERY.len()] = all_tiers(publish_policy);
+        static PUBLISH_KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+            digest: "mirrored-tensor-publish-policy",
+            elements: &[],
+            launches: &[crate::native::CpuLaunchVariants {
+                kernel: "publish_policy",
+                variants: &PUBLISH_VARIANTS,
+            }],
+        };
+        static WRITE_KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+            digest: "mirrored-tensor-write-policy",
+            elements: &[],
+            launches: &[crate::native::CpuLaunchVariants {
+                kernel: "write_policy",
+                variants: &crate::native::cpu::UNRUN_VARIANTS,
+            }],
+        };
+
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let module = check_source_with(
+            SourceSet::new(vec![SourceFile {
+                path: "mirrored_policy.seismic".into(),
+                text: "fn publish_policy(policy: &tensor[3] i32, out: &mut tensor[3] i32):\n    return\n\nnative publish_policy for cpu from \"publish_policy.rs\":\n    launch publish_policy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n\nfn write_policy(policy: &mut tensor[3] i32, out: &mut tensor[3] i32):\n    return\n\nnative write_policy for cpu from \"write_policy.rs\":\n    launch write_policy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]),
+            &mut |_entry: &str, _native: &NativeImplementation| {
+                Ok::<_, std::convert::Infallible>(Some(std::borrow::Cow::Borrowed("")))
+            },
+        )
+        .expect("mirrored policy source checks");
+        let publish_kernel = Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                &device,
+                &module,
+                module.entry_named("publish_policy").expect("publish_policy entry"),
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&PUBLISH_KERNELS),
+            )
+            .expect("publish_policy prepares"),
+        });
+        let w_kernel = Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                &device,
+                &module,
+                module.entry_named("write_policy").expect("write_policy entry"),
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&WRITE_KERNELS),
+            )
+            .expect("write_policy prepares"),
+        });
+
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy_port = draft.port(i32s, &[3]).unwrap();
+        let out_whole_port = draft.port(i32s, &[3]).unwrap();
+        let out_unresolved_port = draft.port(i32s, &[3]).unwrap();
+        // Node 0: WhileSet on word 0 (POLICY_WHOLE).
+        let mut args0 = EncodedWorkflowArgs::new();
+        args0.push_result_tensor(policy_port.reference);
+        args0.push_result_tensor(out_whole_port.reference);
+        draft
+            .enqueue_under(
+                &publish_kernel,
+                args0,
+                NodeCondition {
+                    port: policy_port,
+                    index: 0,
+                    encoded: Encoded::WhileSet,
+                },
+            )
+            .unwrap();
+        // Node 1: WhileClear on word 1 (POLICY_RESOLVED).
+        let mut args1 = EncodedWorkflowArgs::new();
+        args1.push_result_tensor(policy_port.reference);
+        args1.push_result_tensor(out_unresolved_port.reference);
+        draft
+            .enqueue_under(
+                &publish_kernel,
+                args1,
+                NodeCondition {
+                    port: policy_port,
+                    index: 1,
+                    encoded: Encoded::WhileClear,
+                },
+            )
+            .unwrap();
+        let plan = Arc::new(draft.seal().expect("graph seals"));
+        let family = Arc::new(NativeGraphFamily::new(&[plan.clone()], 0).expect("family"));
+
+        let policy_host = Arc::new(TensorInner::words(&charges, i32s, &[3]).unwrap());
+        // Offset-zero slab-leased host-addressable views (`in_slab` with
+        // `Plain { hold: Some(..) }`) and already-mirrored views MUST be
+        // rejected by `TensorInner::mirrored` so a mirror cannot outlive a
+        // recycled slab lease or chain mirrors.
+        let slab_leased_host = TensorInner::in_slab(
+            &device,
+            policy_host.allocation().clone(),
+            0,
+            i32s,
+            &[3],
+            Some(crate::pool::SlabHold::new_for_test(1, 0)),
+        )
+        .unwrap();
+        assert_eq!(slab_leased_host.byte_offset(), 0);
+        assert!(slab_leased_host.allocation().storage().host_address().is_some());
+        assert!(
+            TensorInner::mirrored(&charges, &slab_leased_host).is_err(),
+            "offset-zero slab-leased tensor must be rejected by TensorInner::mirrored"
+        );
+        let policy_mirrored = Arc::new(TensorInner::mirrored(&charges, &policy_host).unwrap());
+        assert!(
+            TensorInner::mirrored(&charges, &policy_mirrored).is_err(),
+            "mirrored tensor must not be re-mirrored"
+        );
+        assert_ne!(
+            policy_mirrored.allocation().identity(),
+            policy_host.allocation().identity(),
+            "mirrored tensor must have its own device allocation"
+        );
+        assert_eq!(
+            policy_mirrored.condition_allocation().identity(),
+            policy_host.allocation().identity(),
+            "mirrored tensor must read launch conditions from its paired host allocation"
+        );
+        assert_eq!(
+            policy_mirrored.slice_leading(0, 3).unwrap().condition_allocation().identity(),
+            policy_host.allocation().identity(),
+            "derived slices must preserve the paired host condition allocation"
+        );
+        assert!(policy_mirrored.is_read_only(), "mirrored tensor must be read-only against ordinary writers");
+
+        // Ordinary host writes and unsanctioned fill copies MUST be rejected so
+        // device storage can never diverge from the paired host condition mirror.
+        let dummy_bytes = [7i32, 8, 9].iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>();
+        assert!(
+            policy_mirrored.write_from_host(&dummy_bytes).is_err(),
+            "write_from_host must be rejected on a mirrored tensor"
+        );
+        assert!(
+            policy_mirrored.write_chunks(|write| write(0, &dummy_bytes)).is_err(),
+            "write_chunks must be rejected on a mirrored tensor"
+        );
+        let unrelated_host = Arc::new(TensorInner::words(&charges, i32s, &[3]).unwrap());
+        assert!(
+            super::super::submit_fill_copies(
+                &device,
+                &[super::super::FillCopyRun {
+                    source: &unrelated_host,
+                    source_offset: 0,
+                    destination: &policy_mirrored,
+                    destination_offset: 0,
+                    bytes: policy_mirrored.byte_len(),
+                }],
+            )
+            .is_err(),
+            "submit_fill_copies from an unrelated source must be rejected"
+        );
+        assert!(
+            super::super::submit_fill_copies(
+                &device,
+                &[super::super::FillCopyRun {
+                    source: &policy_host,
+                    source_offset: 4,
+                    destination: &policy_mirrored,
+                    destination_offset: 0,
+                    bytes: 4,
+                }],
+            )
+            .is_err(),
+            "submit_fill_copies with mismatched offsets must be rejected"
+        );
+
+        // Writable kernel port MUST reject a mirrored tensor by construction.
+        let mut write_draft = NativeGraphDraft::new(&device);
+        let wp = write_draft.port(i32s, &[3]).unwrap();
+        let wo = write_draft.port(i32s, &[3]).unwrap();
+        let mut w_args = EncodedWorkflowArgs::new();
+        w_args.push_result_tensor(wp.reference);
+        w_args.push_result_tensor(wo.reference);
+        write_draft.enqueue(&w_kernel, w_args).unwrap();
+        let write_plan = Arc::new(write_draft.seal().unwrap());
+        assert!(
+            matches!(
+                write_plan.bindings().set(&charges, wp, policy_mirrored.clone()),
+                Err(WorkflowError::NativePortBinding { .. })
+            ),
+            "mirrored tensor must be refused on writable kernel ports"
+        );
+
+        // Bind `policy_mirrored` statically on the conditioned read-only port
+        // (exact path `target_graph` takes for `BankPart::Policy`).
+        let bound_plan = plan
+            .bind_static(&charges, &[(policy_port, policy_mirrored.clone())])
+            .expect("bind_static must accept mirrored tensor on conditioned read-only port");
+
+        let read_i32s = |tensor: &TensorInner| -> [i32; 3] {
+            let bytes = tensor.read_to_host().unwrap();
+            [
+                i32::from_ne_bytes(bytes[0..4].try_into().unwrap()),
+                i32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+                i32::from_ne_bytes(bytes[8..12].try_into().unwrap()),
+            ]
+        };
+
+        let check_state = |words: [i32; 3], expect_node0: bool, expect_node1: bool| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            policy_host.write_from_host(&bytes).unwrap();
+            // Sanctioned host -> device mirror sync via `submit_fill_copies`.
+            let run = super::super::FillCopyRun {
+                source: &policy_host,
+                source_offset: 0,
+                destination: &policy_mirrored,
+                destination_offset: 0,
+                bytes: policy_host.byte_len(),
+            };
+            super::super::submit_fill_copies(&device, &[run])
+                .expect("submit_fill_copies from paired host mirror must succeed")
+                .wait()
+                .unwrap();
+            assert_eq!(policy_mirrored.read_to_host().unwrap(), bytes);
+
+            let out_whole = Arc::new(TensorInner::zeros(&charges, i32s, &[3]).unwrap());
+            let out_unresolved = Arc::new(TensorInner::zeros(&charges, i32s, &[3]).unwrap());
+            let mut slot = family.new_slot(&charges, &[]).unwrap();
+            let mut bindings = bound_plan.bindings();
+            bindings.set(&charges, out_whole_port, out_whole.clone()).unwrap();
+            bindings.set(&charges, out_unresolved_port, out_unresolved.clone()).unwrap();
+            let mut active = slot.activate(&plan).unwrap();
+            let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+            let mut sequence = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+            let _ = ready.queue(&mut sequence).unwrap();
+            let run = &sequence.runs[0];
+            assert_eq!(run.encodes(0, 0), expect_node0, "word 0 (POLICY_WHOLE) mismatch for {words:?}");
+            assert_eq!(run.encodes(1, 0), expect_node1, "word 1 (POLICY_RESOLVED) mismatch for {words:?}");
+            let mut buffers = Vec::new();
+            let _ = run.dispatch(0, &mut buffers);
+            assert_eq!(
+                buffers[0].0.identity(),
+                policy_mirrored.allocation().identity(),
+                "kernel must bind device mirror, not host allocation"
+            );
+            // Execute the graph and verify BOTH host launch conditions AND
+            // device kernel reads observed the updated policy words.
+            sequence.submit().unwrap().wait().unwrap();
+            let expected_whole = if expect_node0 { [words[0], words[1], 100] } else { [0, 0, 0] };
+            let expected_unresolved = if expect_node1 { [words[0], words[1], 100] } else { [0, 0, 0] };
+            assert_eq!(read_i32s(&out_whole), expected_whole, "executed whole kernel output mismatch for {words:?}");
+            assert_eq!(read_i32s(&out_unresolved), expected_unresolved, "executed unresolved kernel output mismatch for {words:?}");
+        };
+
+        // Transition across all 4 (POLICY_WHOLE, POLICY_RESOLVED) combinations
+        // with distinct non-zero values so the executed kernel's read-back
+        // proves it observed the exact synced policy words:
+        // (0, 0): non-whole, unresolved -> node 0 off, node 1 on
+        check_state([0, 0, 0], false, true);
+        // (0, 11): non-whole, resolved (slots=0 / host_slots>0!) -> node 0 off, node 1 off
+        check_state([0, 11, 0], false, false);
+        // (13, 17): whole, resolved -> node 0 on, node 1 off
+        check_state([13, 17, 0], true, false);
+        // (7, 0): whole, unresolved -> node 0 on, node 1 on
+        check_state([7, 0, 0], true, true);
     }
 
     /// Enforces immutable-upload ownership ("written once") on `slot.upload`
@@ -10808,7 +11969,7 @@ mod upload_region_tests {
         let view_nonzero = {
             let tensors = [(i32s, &[3u64][..], nonzero.as_slice())];
             let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
-            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, None).unwrap();
+            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, &[]).unwrap();
             write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
             upload_views(&device, &taken, &tensors, placed)
                 .into_iter()
@@ -10831,7 +11992,7 @@ mod upload_region_tests {
         let view_zero = {
             let tensors = [(i32s, &[3u64][..], zero.as_slice())];
             let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
-            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, None).unwrap();
+            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, &[]).unwrap();
             write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
             upload_views(&device, &taken, &tensors, placed)
                 .into_iter()
@@ -10903,7 +12064,7 @@ mod upload_region_tests {
         assert!(r1.is_idle());
 
         let uploads = [r0, r1];
-        let (picked_idx, picked_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        let (picked_idx, picked_region) = idle_upload(&uploads, 64, &[0]).unwrap();
         assert_eq!(picked_idx, 1, "must prefer device-idle spare region over busy preferred region");
         assert!(!retired0.load(Ordering::SeqCst), "must not block on region 0 when region 1 is free");
         drop(picked_region);
@@ -10921,7 +12082,7 @@ mod upload_region_tests {
         uploads[1].device.as_ref().unwrap().record_device_use(queue, fence1, true);
         assert!(!uploads[0].is_idle() && !uploads[1].is_idle());
 
-        let (waited_idx, waited_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        let (waited_idx, waited_region) = idle_upload(&uploads, 64, &[0]).unwrap();
         assert_eq!(waited_idx, 0);
         assert!(retired0.load(Ordering::SeqCst), "must retire pending H2D work before reuse");
         assert!(waited_region.is_device_idle());
@@ -11120,5 +12281,356 @@ mod site_resolution_tests {
         let (lease_id, lease_dep) = resolved_direct.lease.expect("direct pooled view carries SlabHold lease");
         assert_eq!(lease_id, hold.identity());
         assert_eq!(lease_dep.strong_count(), 3, "hold + two externals keep SlabHold live");
+    }
+
+    #[test]
+    fn native_graph_sequence_dag_builder_census_and_submit_guard() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let mut seq = NativeGraphSequence::new(&device, NativeQueue::Compute);
+        assert!(seq.is_empty());
+
+        let mut host_buf = [0u8; 64];
+        let gate = unsafe {
+            seq.push_dag_batch_mem_op(vec![(seismic_cuda::BatchOpKind::WaitEq, 0x1000, 1)], &[])
+        };
+        assert!(!seq.is_empty());
+
+        let (val, run_a) = seq
+            .dag_run(&[gate], |s| {
+                assert!(s.in_dag_run);
+                Ok::<_, ()>(42usize)
+            })
+            .unwrap();
+        assert_eq!(val, 42);
+        let dtoh = unsafe { seq.push_dag_memcpy_dtoh(host_buf.as_mut_ptr(), 0x2000, 64, &[run_a]) };
+        let htod = unsafe { seq.push_dag_memcpy_htod(0x3000, host_buf.as_ptr(), 64, &[gate]) };
+        let joined = seq.dag_join(&[dtoh, htod]);
+        assert_ne!(gate, joined);
+        assert_eq!(seq.dag_ops.len(), 5);
+
+        // Non-CUDA device has None census and submit() refuses multi-lane DAGs.
+        assert!(seq.whole_step_census().is_none());
+        assert!(seq.whole_step_dag_census().is_none());
+        let err = seq.submit();
+        assert!(matches!(
+            err,
+            Err(CallError::Execution(ExecutionError::SubmissionFailed(_)))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod conditional_publish_tests {
+    use super::*;
+    use seismic_lang::checked::{Encoded, NativeImplementation, SourceFile, SourceSet, check_source_with};
+    use seismic_lang::registry::BackendName;
+
+    static NOOP_KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+        digest: "conditional-publish-test",
+        elements: &[],
+        launches: &[crate::native::CpuLaunchVariants {
+            kernel: "noop",
+            variants: &crate::native::cpu::UNRUN_VARIANTS,
+        }],
+    };
+
+    fn noop_kernel(device: &Arc<DeviceInner>) -> Arc<NativePreparedAny> {
+        let module = check_source_with(
+            SourceSet::new(vec![SourceFile {
+                path: "noop.seismic".into(),
+                text: "fn noop(policy: &tensor[16] i32, x: &mut tensor[4] f32):\n    return\n\nnative noop for cpu from \"noop.rs\":\n    launch noop:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]),
+            &mut |_entry: &str, _native: &NativeImplementation| {
+                Ok::<_, std::convert::Infallible>(Some(std::borrow::Cow::Borrowed("")))
+            },
+        )
+        .expect("noop source checks");
+        let entry = module.entry_named("noop").expect("noop entry");
+        Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                device,
+                &module,
+                entry,
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&NOOP_KERNELS),
+            )
+            .expect("noop prepares"),
+        })
+    }
+
+    /// A conditional `Publish` (`WhileClear(WHOLE) && WhileSet(RESOLVED)`)
+    /// exports a timeline value and emits a `TimelineAction::Signal` when
+    /// `WHOLE == 0 && RESOLVED == 1` even when the adjacent
+    /// `WhileClear(RESOLVED)` launch is skipped, exports nothing when
+    /// `WHOLE == 1`, stays mutually exclusive with the post-land
+    /// `WhileClear(WHOLE) && WhileClear(RESOLVED)` publish, preserves
+    /// unconditional `timeline(Publish)` semantics, and matches planned host
+    /// heap accounting (`plan_heap` and `topology_heap`) exactly.
+    #[test]
+    fn conditional_publish_exports_timeline_value_and_matches_planned_heap() {
+        const WHOLE: u64 = 0;
+        const RESOLVED: u64 = 10;
+
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let kernel = noop_kernel(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
+        let shape = SealedNodeShape::of(kernel.inner.schema(), kernel.inner.implementation());
+
+        let mut draft = NativeGraphDraft::new(&device);
+        let mut metadata = NativeGraphMetadataDraft::new(BackendName::Cpu);
+
+        let policy = draft.port(i32s, &[16]).unwrap();
+        let x = draft.port(f32s, &[4]).unwrap();
+        let m_policy = metadata.port(i32s, &[16], false, false).unwrap();
+        let m_x = metadata.port(f32s, &[4], false, false).unwrap();
+
+        let make_args = |p: NativePort, buf: NativePort| {
+            let mut args = EncodedWorkflowArgs::new();
+            args.push_result_tensor(p.reference);
+            args.push_result_tensor(buf.reference);
+            args
+        };
+        let param_shapes = || vec![Some((i32s, vec![16])), Some((f32s, vec![4]))];
+
+        // Node 0: unconditional (`routed_route_streamed` analog).
+        draft.enqueue(&kernel, make_args(policy, x)).unwrap();
+        metadata
+            .enqueue("noop", make_args(m_policy, m_x), param_shapes(), vec![], vec![], None, shape.clone(), None)
+            .unwrap();
+
+        // Early publish right after Node 0: `!WHOLE && RESOLVED`.
+        let early_conds = [
+            NodeCondition { port: policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: policy, index: RESOLVED, encoded: Encoded::WhileSet },
+        ];
+        let m_early_conds = [
+            NodeCondition { port: m_policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: m_policy, index: RESOLVED, encoded: Encoded::WhileSet },
+        ];
+        let publish_early = draft.publish_under(&early_conds).unwrap();
+        let _ = metadata.publish_under(&m_early_conds).unwrap();
+
+        // Node 1: `WhileClear(RESOLVED)` (`routed_land` analog).
+        draft
+            .enqueue_under(
+                &kernel,
+                make_args(policy, x),
+                NodeCondition { port: policy, index: RESOLVED, encoded: Encoded::WhileClear },
+            )
+            .unwrap();
+        metadata
+            .enqueue_under(
+                "noop",
+                make_args(m_policy, m_x),
+                param_shapes(),
+                vec![],
+                vec![],
+                None,
+                shape,
+                None,
+                NodeCondition { port: m_policy, index: RESOLVED, encoded: Encoded::WhileClear },
+            )
+            .unwrap();
+
+        // Post-land publish right after Node 1: `!WHOLE && !RESOLVED`.
+        let post_conds = [
+            NodeCondition { port: policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: policy, index: RESOLVED, encoded: Encoded::WhileClear },
+        ];
+        let m_post_conds = [
+            NodeCondition { port: m_policy, index: WHOLE, encoded: Encoded::WhileClear },
+            NodeCondition { port: m_policy, index: RESOLVED, encoded: Encoded::WhileClear },
+        ];
+        let publish_after_land = draft.publish_under(&post_conds).unwrap();
+        let _ = metadata.publish_under(&m_post_conds).unwrap();
+
+        // Unconditional publish right after Node 1: preserves fallback to Node 1 encoding.
+        let publish_unconditional = draft.timeline(super::super::timeline::Publish);
+        let _ = metadata.timeline(super::super::timeline::Publish);
+
+        let plan = Arc::new(draft.seal().expect("graph with conditional publishes seals"));
+        assert_eq!(plan.host_heap(), metadata.plan_heap(), "plan host heap matches metadata");
+        assert_eq!(plan.topology_heap(), metadata.topology_heap(), "topology host heap matches metadata");
+        assert!(plan.port_uses[policy.reference.result as usize].condition);
+        assert!(!plan.port_uses[x.reference.result as usize].condition);
+
+        let charges = crate::memory::Charges::tally(&device);
+        let policy_tensor = Arc::new(
+            TensorInner::zeros(&charges, i32s, &[16]).expect("policy tensor"),
+        );
+        let x_tensor = Arc::new(
+            TensorInner::zeros(&charges, f32s, &[4]).expect("x tensor"),
+        );
+        let timeline = TimelineHost::<Parks>::new(&device).expect("park timeline");
+        let mut slot = plan.new_slot(&charges).expect("graph slot");
+
+        // Check all 4 (WHOLE, RESOLVED) states through `ReadyNativeGraphRun::queue`
+        // with boundary-parked `PendingPark` entries (as Vulkan produces).
+        for (whole, resolved, expect_land, expect_early, expect_after_land, expect_uncond) in [
+            (0i32, 1i32, false, true, false, false),
+            (0i32, 0i32, true, false, true, true),
+            (1i32, 1i32, false, false, false, false),
+            (1i32, 0i32, true, false, false, true),
+        ] {
+            let mut words = [0i32; 16];
+            words[WHOLE as usize] = whole;
+            words[RESOLVED as usize] = resolved;
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            policy_tensor
+                .allocation()
+                .storage()
+                .write(0, &bytes)
+                .expect("write policy words");
+
+            let mut bindings = plan.bindings();
+            bindings.set(&charges, policy, policy_tensor.clone()).unwrap();
+            bindings.set(&charges, x, x_tensor.clone()).unwrap();
+            bindings.set_park(publish_early, &timeline).unwrap();
+            bindings.set_park(publish_after_land, &timeline).unwrap();
+            bindings.set_park(publish_unconditional, &timeline).unwrap();
+            let outputs = plan.new_outputs(&charges).unwrap();
+            let mut ready = slot.attach(bindings, outputs).unwrap();
+
+            // Simulate boundary-parked backend (`!timeline.parks_in_kernels()`).
+            ready.parks = vec![
+                PendingPark {
+                    node: publish_early.ordinal as usize,
+                    position: 1,
+                    timeline: timeline.inner().clone(),
+                    publishes: true,
+                },
+                PendingPark {
+                    node: publish_after_land.ordinal as usize,
+                    position: 2,
+                    timeline: timeline.inner().clone(),
+                    publishes: true,
+                },
+                PendingPark {
+                    node: publish_unconditional.ordinal as usize,
+                    position: 2,
+                    timeline: timeline.inner().clone(),
+                    publishes: true,
+                },
+            ];
+            let mut sequence = NativeGraphSequence::new(&device, NativeQueue::Compute);
+            let outputs = ready.queue(&mut sequence).unwrap();
+            let run = &sequence.runs[0];
+            assert_eq!(
+                run.encodes(1, 0),
+                expect_land,
+                "state (WHOLE={whole}, RESOLVED={resolved}): Node 1 encoding mismatch"
+            );
+            assert_eq!(
+                outputs.park(publish_early).is_some(),
+                expect_early,
+                "state (WHOLE={whole}, RESOLVED={resolved}): publish_early mismatch"
+            );
+            assert_eq!(
+                outputs.park(publish_after_land).is_some(),
+                expect_after_land,
+                "state (WHOLE={whole}, RESOLVED={resolved}): publish_after_land mismatch"
+            );
+            assert_eq!(
+                outputs.park(publish_unconditional).is_some(),
+                expect_uncond,
+                "state (WHOLE={whole}, RESOLVED={resolved}): publish_unconditional mismatch"
+            );
+            if let Some(v) = outputs.park(publish_early) {
+                assert!(
+                    run.timelines
+                        .iter()
+                        .any(|(pos, op)| *pos == 1 && op.action == TimelineAction::Signal && op.value == v),
+                    "publish_early must emit Signal({v}) at boundary 1 right after Node 0"
+                );
+            }
+            if let Some(v) = outputs.park(publish_after_land) {
+                assert!(
+                    run.timelines
+                        .iter()
+                        .any(|(pos, op)| *pos == 2 && op.action == TimelineAction::Signal && op.value == v),
+                    "publish_after_land must emit Signal({v}) at boundary 2 right after Node 1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_publish_validates_preceding_node_condition_port_and_group_topology() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let kernel = noop_kernel(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
+        let shape = SealedNodeShape::of(kernel.inner.schema(), kernel.inner.implementation());
+
+        // 1) publish_under before any node is rejected with PublishUnpreceded.
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy = draft.port(i32s, &[16]).unwrap();
+        let x = draft.port(f32s, &[4]).unwrap();
+        let _ = draft
+            .publish_under(&[NodeCondition { port: policy, index: 0, encoded: Encoded::WhileClear }])
+            .unwrap();
+        let mut args = EncodedWorkflowArgs::new();
+        args.push_result_tensor(policy.reference);
+        args.push_result_tensor(x.reference);
+        assert!(matches!(
+            draft.enqueue(&kernel, args),
+            Err(WorkflowError::PublishUnpreceded)
+        ));
+
+        // 2) publish_under on a non-i32 or out-of-bounds port is rejected immediately.
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy = draft.port(i32s, &[2]).unwrap();
+        let x = draft.port(f32s, &[4]).unwrap();
+        assert!(matches!(
+            draft.publish_under(&[NodeCondition { port: x, index: 0, encoded: Encoded::WhileClear }]),
+            Err(WorkflowError::ConditionWord { .. })
+        ));
+        assert!(matches!(
+            draft.publish_under(&[NodeCondition { port: policy, index: 2, encoded: Encoded::WhileClear }]),
+            Err(WorkflowError::ConditionWord { .. })
+        ));
+
+        // 3) certify_group rejects drafts whose timeline conditions diverge.
+        let build_meta = |encoded: Encoded| {
+            let mut m = NativeGraphMetadataDraft::new(BackendName::Cpu);
+            let p = m.port(i32s, &[16], false, false).unwrap();
+            let b = m.port(f32s, &[4], false, false).unwrap();
+            let mut a = EncodedWorkflowArgs::new();
+            a.push_result_tensor(p.reference);
+            a.push_result_tensor(b.reference);
+            m.enqueue(
+                "noop",
+                a,
+                vec![Some((i32s, vec![16])), Some((f32s, vec![4]))],
+                vec![],
+                vec![],
+                None,
+                shape.clone(),
+                None,
+            )
+            .unwrap();
+            let _ = m
+                .publish_under(&[NodeCondition { port: p, index: 0, encoded }])
+                .unwrap();
+            m
+        };
+        assert!(matches!(
+            ValidatedMetadataDraft::certify_group([
+                build_meta(Encoded::WhileClear),
+                build_meta(Encoded::WhileSet),
+            ]),
+            Err(WorkflowError::NativeGraphLayoutMismatch(LayoutMismatch::Topology))
+        ));
     }
 }

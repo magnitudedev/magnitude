@@ -104,8 +104,8 @@ struct ChoiceProjectedEpi {
     const Raw row{SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) +                                                            \
                       (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,                           \
                   0, projection::AllRows{}};                                                                       \
-    projection::form_row(Pro{row}, 0u, SEISMIC_DIM_F,                                                              \
-                         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + blockIdx.x * SEISMIC_DIM_F * 2);
+    projection::form_gemv_row(Pro{row}, 0u, SEISMIC_DIM_F,                                                         \
+                              SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + blockIdx.x * SEISMIC_DIM_F * 2);
 
 #ifndef ROUTED_DOWN_ARRIVED
 #define ROUTED_DOWN_ARRIVED(m, blocks, arrival, first, channels)
@@ -132,8 +132,10 @@ struct ChoiceProjectedEpi {
                             (mode == 3 && !src.none() && ROUTED_DOWN_LEFT_ABSENT(c));                              \
         return routed::ChoiceKey{ex, code, active};                                                                \
     };                                                                                                             \
-    const projection::u64 row0 = NVFP4 ? SEISMIC_DIM_K * SEISMIC_DIM_F : SEISMIC_PRODUCT_STRIDE_0;                 \
-    const projection::u64 row1 = NVFP4 ? SEISMIC_DIM_F : SEISMIC_PRODUCT_STRIDE_1;                                 \
+    constexpr bool INBLOCK_OP = (NB == 1) && routed::gathered_inblock_op<RECIPE>(SEISMIC_DIM_F);                   \
+    const projection::u64 row0 = INBLOCK_OP ? SEISMIC_PRODUCT_STRIDE_0                                             \
+                                            : (NVFP4 ? SEISMIC_DIM_K * SEISMIC_DIM_F : SEISMIC_PRODUCT_STRIDE_0);  \
+    const projection::u64 row1 = INBLOCK_OP ? SEISMIC_PRODUCT_STRIDE_1 : (NVFP4 ? SEISMIC_DIM_F : SEISMIC_PRODUCT_STRIDE_1); \
     if (routed::gather(table, record, (unsigned)SEISMIC_DIM_M, slots, at, row0, row1,                              \
                        ROUTED_PROJECTED_S0, ROUTED_PROJECTED_S1)) {                                                \
         const slab::Source at_src = DOWN_SOURCE(at / slots, at % slots, table.expert);                             \
@@ -154,12 +156,10 @@ struct ChoiceProjectedEpi {
             const projection::u8 *rows =                                                                           \
                 NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS)                                   \
                       : SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT);                                                       \
-            projection::gemv_segment_ready<Shape>(shared,                                                          \
-                                                  projection::after_dependency(routed::GatheredRows{rows,          \
-                                                                                                    table.rows}),  \
-                                                  table.count, SEISMIC_DIM_F / 64, group, SEISMIC_DIM_H,           \
-                                                  PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},         \
-                                                  ChoiceProjectedEpi{projected, table.products, s2});              \
+            routed::gemv_gathered_or_inblock<Shape, INBLOCK_OP, RECIPE, true>(                                     \
+                shared, table, SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT), rows, (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_F,  \
+                group, SEISMIC_DIM_H, PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},                     \
+                ChoiceProjectedEpi{projected, table.products, s2});                                                \
         }                                                                                                          \
     } else {                                                                                                       \
         seismic_dependency_start();                                                                                \

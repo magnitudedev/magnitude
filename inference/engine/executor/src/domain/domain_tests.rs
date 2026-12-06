@@ -932,6 +932,132 @@ fn release_yielded_does_not_return_pending_when_state_pool_owed_cannot_vacate() 
     );
 }
 
+/// When `state_slabs.spare_owed() > 0` comes from the uncommitted tail of a
+/// live sequence's backed slab (so neither store has shrinkable slabs nor can
+/// any state pool return or vacate a block), `release_yielded` must return
+/// `Yielded::Nothing` WITHOUT concluding the queue — preserving pipelined
+/// `Queue::Successor` steps instead of orphaning them on every flight boundary.
+#[test]
+fn release_yielded_preserves_pipelined_successor_when_state_pool_owed_cannot_vacate() {
+    use crate::memory::ledger::{CacheKind, Frees, Relief};
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 2048;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(16, 1, true),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        16,
+    );
+    let request = RequestId(811);
+    open(&mut domain, &mut bindings, request);
+
+    // Queue a pipelined `Queue::Successor` at position 0 -> 1. Slab 0 is live
+    // (unshrinkable) and pins its multi-granule pool block (`!can_return_freed`),
+    // while `state_slabs.spare_owed() > 0` models unvacatable spare debt left
+    // after a prior relief pass.
+    let mut bindings = queue_lookahead(&mut domain, bindings, request);
+    assert_eq!(domain.queued_steps(), 1, "pipelined step must queue its successor");
+
+    let ledger = domain.resources.ledgers().device().clone();
+    let granule = domain.state_pool().granule();
+    ledger.change(|_| domain.state_slabs.settle(&ledger, granule, 0, 0, 0));
+    let spare = ledger.estimate().cache_of(CacheKind::Spare);
+    assert!(spare >= granule, "state_slabs spare entry must register as CacheKind::Spare");
+    let plan = ledger
+        .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
+        .expect("spare cache covers relief plan");
+    let _owed = domain.execute_relief(plan);
+    assert!(domain.state_slabs.spare_owed() > 0, "spare slabs must be owed");
+    assert!(
+        !domain.state_pool().can_return_freed(),
+        "live slab 0 pins its block with no returnable/vacatable pool block"
+    );
+
+    // Calling `release_yielded` at the flight boundary must NOT orphan the
+    // queued successor when neither store nor pool can release anything.
+    let yielded = domain
+        .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
+        .unwrap();
+    assert_eq!(yielded, super::Yielded::Nothing);
+    assert_eq!(
+        domain.queued_steps(),
+        1,
+        "release_yielded must preserve Queue::Successor when spare_owed cannot shrink or vacate"
+    );
+}
+
+/// Pipelined decode (`Behind::Continuation`) must pause for a single quiet gap
+/// while `wants_idle_class_gap` is set with non-empty `IdleClass`, and resume
+/// pipelining immediately once the gap flag clears or `IdleClass` is released.
+#[test]
+fn queueable_pauses_decode_continuation_for_idle_class_gap() {
+    use crate::memory::ledger::CommittedKind;
+    let (mut domain, mut bindings) = fixture(None);
+    let request = RequestId(812);
+    open(&mut domain, &mut bindings, request);
+
+    let ledger = domain.resources.ledgers().device().clone();
+    let idle_bytes = 64 * (1 << 20);
+    let claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+        .expect("claim idle graph slots");
+    ledger
+        .change(|_| claim.entry().take(&claim.entry().change(), idle_bytes, seismic::memory::Wiring::Pageable))
+        .expect("allocate idle graph slots");
+    ledger.change(|_| domain.idle_class.idle(None, [claim]));
+
+    let ops = vec![forward(request, 0)];
+    let flight = submit_reserved_target(&mut domain, bindings, ops.clone());
+    let chained_next = Operation::Forward {
+        request,
+        kind: WorkKind::Decode,
+        tokens: vec![crate::TokenId(1)],
+        position: 1,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: Some(crate::ChainEntry { position: 1 }),
+    };
+
+    domain.wants_idle_class_gap = true;
+    assert!(
+        !domain
+            .can_queue(&flight.work, &ops, queue::Behind::Continuation { operations: vec![chained_next.clone()] })
+            .unwrap(),
+        "decode continuation must pause one step while wants_idle_class_gap is set with non-empty IdleClass"
+    );
+
+    // Non-continuation `NextChunk` prefill must NOT be paused by `wants_idle_class_gap`.
+    assert!(
+        domain
+            .can_queue(&flight.work, &ops, queue::Behind::NextChunk { operations: vec![prefill(request, 1)] })
+            .unwrap(),
+        "NextChunk prefill must still queue behind prefill"
+    );
+
+    // Clearing the gap flag restores normal decode pipelining.
+    domain.wants_idle_class_gap = false;
+    assert!(
+        domain
+            .can_queue(&flight.work, &ops, queue::Behind::Continuation { operations: vec![chained_next] })
+            .unwrap(),
+        "decode continuation must resume once wants_idle_class_gap clears"
+    );
+
+    let (pending, _bindings) = finish_one(&mut domain, flight);
+    domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+
+    let released = domain.idle_class.release();
+    for cached in &released {
+        let bytes = cached.bytes();
+        ledger.change(|_| cached.entry().freed(&cached.entry().change(), bytes, seismic::memory::Wiring::Pageable));
+    }
+    drop(released);
+}
+
 /// Yielding `CacheKind::Spare` slabs during `owner.provision() -> relieve()`
 /// must NOT close an active prompt group's `group_class` into `idle_class`
 /// (`CacheKind::GraphSlots`). Otherwise `relieve()` mistakes the current
@@ -2126,6 +2252,42 @@ fn a_repeated_image_is_encoded_once_and_placed_at_every_occurrence() {
     );
     assert!(placed[0].1 == *repeated_features && placed[2].1 == *repeated_features);
     assert!(placed[1].1 != *repeated_features);
+}
+
+/// `request_needs_vision_encode` returns `true` only when opening/resuming at
+/// `from` will actually emit an `Operation::Encode`, so cached image spans
+/// fully behind the resumed prefix position do not over-protect `CacheKind::Vision`.
+#[test]
+fn request_needs_vision_encode_skips_cached_image_spans() {
+    let (mut domain, mut bindings) = fixture(None);
+    let request = RequestId(601);
+    // Image "img-1" placed at row 2 (span [2..3)) in an 8-row prompt.
+    domain
+        .install_input(request, vision_input(&[(2, "img-1")], 8))
+        .unwrap();
+
+    // Fresh open (from = None, position = 0): image span [2..3) requires encode.
+    assert!(domain.request_needs_vision_encode(request, None));
+
+    // Build a ResumeState from a separate request to test resume positions.
+    let helper = RequestId(602);
+    domain
+        .install_input(helper, vision_input(&[(2, "img-1")], 8))
+        .unwrap();
+    let encodes = domain.open_served(&mut bindings, helper, None).unwrap();
+    assert_eq!(encodes.len(), 1);
+    let state = domain.resume_state(helper).unwrap();
+
+    // Resuming at or past span.end (position == 3): no encode needed -> Vision evictable.
+    assert!(
+        !domain.request_needs_vision_encode(request, Some((&state, 3))),
+        "cached image span fully before resume position must not require vision encode"
+    );
+    // Resuming at span.start (position == 2): image span [2..3) still needs encode.
+    assert!(
+        domain.request_needs_vision_encode(request, Some((&state, 2))),
+        "uncached image span at resume position must require vision encode"
+    );
 }
 
 /// A later turn re-sends the conversation, so an image from an earlier turn

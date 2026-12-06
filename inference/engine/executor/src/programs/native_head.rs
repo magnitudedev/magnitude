@@ -1014,9 +1014,10 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     } else {
         topology.activation
     };
-    let form = InputForm {
-        parts: stream_count,
-        normalized: streams.is_none(),
+    let form = if streams.is_some() {
+        InputForm::PLAIN
+    } else {
+        InputForm::SINGLE
     };
     let epsilon = topology.epsilon.f32();
     let mut weights = Vec::new();
@@ -1161,11 +1162,11 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
             entries.features,
             "out_rows",
             &[
-                ("M", entry_rows.clone()),
-                ("O", slots.clone()),
-                ("D", hidden.clone()),
-                ("PT", Dim::from(1)),
-                ("NM", hidden.clone()),
+                ("M", *entry_rows),
+                ("O", *slots),
+                ("D", *hidden),
+                ("PT", Dim::from(form.parts)),
+                ("NM", form.norm_extent(*hidden)),
             ],
         )?)
     };
@@ -1235,11 +1236,13 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     let mut entry_features = None;
     let mut previous: Option<WorkflowTensor> = None;
     for pass in 0..steps.max(1) {
+        let shared_planes = passes.first().map(|first: &PassPorts| first.planes.as_slice());
         match head_pass(
             &mut graph,
             &context,
             pass,
             previous.as_ref(),
+            shared_planes,
             &mut table,
             &mut weights,
             &mut constants,
@@ -1426,6 +1429,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
     context: &HeadPassContext<'_, 'a, G>,
     pass: u64,
     previous: Option<&WorkflowTensor>,
+    shared_planes: Option<&[NativePort]>,
     table: &mut GatheredTable,
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
@@ -1483,6 +1487,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
         },
         &input,
         &join,
+        shared_planes,
     )?;
     let (Some(output_norm), Some(out_rows)) = (context.output_norm, context.out_rows) else {
         graph.export(&attended)?;
@@ -1790,10 +1795,16 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
             HeadFeedForward::Dense(expansion),
             HeadFeedForwardNumbers::Dense(dense_numbers),
         ) => {
-            // A head's feed-forward adds to its residual: it has no
-            // post-norm tail.
+            // A head's feed-forward adds to or scatters into its residual: it
+            // has no post-norm tail.
             let TailEntries::Residual(output) = entries.output else {
                 return Err("draft head feed-forward has a post-norm tail".into());
+            };
+            let join = Join {
+                values: site.and_then(|site| site.inject.clone()),
+                streams: Dim::from(context.stream_count),
+                width: Dim::from(numbers.streams.as_ref().map_or(0, |streams| streams.streams)),
+                class: (pass == 0).then_some("head_entry_rows"),
             };
             crate::operators::dense_ffn::graph::dense(
                 graph,
@@ -1804,8 +1815,12 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 feed_forward_scope,
                 weights,
                 constants,
+                SublayerInput {
+                    rows: site.map_or(attended, |site| &site.partials),
+                    form,
+                },
                 attended,
-                attended,
+                &join,
                 rows,
                 (pass == 0).then_some("head_entry_rows"),
                 epsilon,
@@ -2940,15 +2955,17 @@ impl NativeHeadProgram {
             return Err(invalid("head graph passes differ from the batch's steps"));
         }
         let mut bindings = bound.bindings();
-        for pass in &graph.passes {
-            if pass.planes.len() != planes.len() {
+        if let Some(first) = graph.passes.first() {
+            if first.planes.len() != planes.len() {
                 return Err(invalid(
                     "head history planes differ from the attention entry",
                 ));
             }
-            for (port, plane) in pass.planes.iter().zip(&planes) {
+            for (port, plane) in first.planes.iter().zip(&planes) {
                 bindings.set(&self.unallocating, port, plane).map_err(device)?;
             }
+        }
+        for pass in &graph.passes {
             match (&pass.indexer, &keys) {
                 (Some(ports), Some([window, blocks])) => {
                     let ([window_keys, window_coordinates], [block_keys]) = (&window[..], &blocks[..]) else {
@@ -3107,12 +3124,14 @@ impl NativeHeadProgram {
                         (Some(index), true) => {
                             active.write_input(&index.block_visible, &blocks.visible).map_err(device)?;
                             active.write_input(&index.complete, &i32_bytes(blocks.seen.iter().copied())).map_err(device)?;
-                            active
-                                .write_input(
-                                    &index.units,
-                                    &i32_bytes(blocks.seen.iter().flat_map(|&complete| [0, complete])),
-                                )
-                                .map_err(device)?;
+                            if let Some(units) = &index.units {
+                                active
+                                    .write_input(
+                                        units,
+                                        &i32_bytes(blocks.seen.iter().flat_map(|&complete| [0, complete])),
+                                    )
+                                    .map_err(device)?;
+                            }
                         }
                         (None, false) => {}
                         _ => return Err(invalid("a head graph's scoring differs from its launch's")),

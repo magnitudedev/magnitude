@@ -669,7 +669,7 @@ const fn gemm_mapping(tile_m: u64, tile_n: u64, split: u64) -> Mapping {
         rows: 1,
         lanes: 16,
         batch_simdgroups: 8,
-        batch_rows: 2,
+        batch_rows: 1,
         tile_m,
         tile_n,
         sub_m: 32,
@@ -957,6 +957,7 @@ fn with_projection_forms<E: seismic::Entry>(
     let specialization = with_tall::<E>(device, specialization, mapping.tall);
     let specialization = with_gemv_rows::<E>(device, specialization, mapping);
     with_pack::<E>(specialization, PACK_DEFAULT)
+        .with_param("INT8", 0)
         .with_param("TILED", mapping.tiled)
         .with_param("SMALL", 1)
         .with_param("PACK", 0)
@@ -972,11 +973,7 @@ fn with_dense_projection<E: seismic::Entry>(
     specialization: NativeSpecialization,
     mapping: Mapping,
 ) -> NativeSpecialization {
-    let specialization = with_projection_forms::<E>(device, specialization, mapping);
-    if device.backend() != BackendName::Metal {
-        return specialization;
-    }
-    specialization.with_param("INT8", 0)
+    with_projection_forms::<E>(device, specialization, mapping)
 }
 
 /// `with_dense_projection` for an entry projecting `single`, with its INT8
@@ -1002,6 +999,7 @@ fn dense_output_specialization_on(
         scoped_projection_specialization_on::<dense_output::Entry>(device, statics, mapping, true)
             .with_static("DS", 0);
     let specialization = with_absent_bounds(device, specialization, &["DB"]);
+    let specialization = joined(device, specialization);
     with_single_projection::<dense_output::Entry>(device, specialization, mapping)
 }
 
@@ -1113,6 +1111,7 @@ fn dense_expand_specialization_on(
             .with_static("US", 0);
     let specialization = with_glu_limit(device, specialization, 0);
     let specialization = with_absent_bounds(device, specialization, &["GB", "UB"]);
+    let specialization = formed(device, specialization, row_width(statics));
     with_dense_projection::<dense_expand::Entry>(device, specialization, mapping)
 }
 
@@ -1197,7 +1196,7 @@ fn with_matrix<E: seismic::Entry>(
         return specialization;
     }
     let batch = common::metal_launch::<E>("batch");
-    let matrix = specialization.clone().with_param("MATRIX_FROM", 2).with_launch_param(batch, "BATCH_ROWS", 2);
+    let matrix = specialization.clone().with_param("MATRIX_FROM", 2).with_launch_param(batch, "BATCH_ROWS", 1);
     if declared::declared_at(device, &seismic::generated::bound_entry::<E>(elements, None), &matrix).is_ok() {
         matrix
     } else {
@@ -1293,9 +1292,9 @@ const SINGLE_LAUNCHES: [&str; 17] = [
     "gemv", "batch", "gemm_small", "reduce_small", "gemm", "reduce", "relayout", "tall", "quantize",
     "coefficients", "int8", "gemv_rows", "gemv_pair", "pack", "pack_coefficients", "packed", "unpacked",
 ];
-const SEGMENTED_LAUNCHES: [&str; 11] = [
-    "gemv", "batch", "gemm_small", "gemm", "tall", "gemv_rows", "gemv_pair", "pack", "pack_coefficients",
-    "packed", "unpacked",
+const SEGMENTED_LAUNCHES: [&str; 15] = [
+    "gemv", "batch", "gemm_small", "gemm", "tall", "gemv_rows", "gemv_pair", "pack",
+    "pack_coefficients", "packed", "unpacked", "quantize", "coefficients", "int8", "unserved",
 ];
 /// A segmented projection whose contract bounds its rows at 16 keeps the
 /// launches of up to 16 rows.
@@ -2171,7 +2170,7 @@ fn metal_attention_project_matrix_gemv_matches_the_batched_rows() {
                                 &seismic::generated::bound_entry::<attention_project::Entry>(&elements, None),
                                 &specialization
                                     .with_param("MATRIX_FROM", 2)
-                                    .with_launch_param(common::metal_launch::<attention_project::Entry>("batch"), "BATCH_ROWS", 2),
+                                    .with_launch_param(common::metal_launch::<attention_project::Entry>("batch"), "BATCH_ROWS", 1),
                             )
                             .is_ok(),
                             "attention_project {repr:?} D {d}: the matrix GEMV is not admitted, so the comparison would be vacuous"
@@ -2492,6 +2491,7 @@ fn dense_output_call(
     let out = kernel
         .call(&charges, dense_output::Args {
             residual: &f32_tensor(device, &[rows, h], residual),
+            inject: &f32_tensor(device, &[out_rows.len(), 0], &[]),
             product: &act_tensor(device, act, &[out_rows.len(), f], product),
             down_weight: &down.tensor(device),
             out_rows: &i32_tensor(device, &[out_rows.len()], out_rows),
@@ -2618,11 +2618,10 @@ fn metal_int8_activations_follow_the_cpu_rule() {
 }
 
 /// Metal's INT8 form of the down projection: int8 activations per (row, 32
-/// columns) against the exact weights. On tensor operations with Q4_K or
-/// Q8_0 weights its results differ from the tall form's by the activation
-/// quantization alone; devices without tensor operations run the staged
-/// 64 x 64 tile, bit for bit. Weights not admitted to the int8 GEMM (Q6_K)
-/// have no INT8 configuration.
+/// columns) against the exact weights. On tensor operations with admitted
+/// weights its results differ from the tall form's by the activation
+/// quantization alone. Weights not admitted to the int8 GEMM (Q6_K) have no
+/// INT8 configuration.
 #[test]
 fn metal_int8_dense_output_agrees_with_the_tall_form() {
     let Some(device) = devices()
@@ -2631,6 +2630,9 @@ fn metal_int8_dense_output_agrees_with_the_tall_form() {
     else {
         return;
     };
+    if !device.forms_tensor_operations() {
+        return;
+    }
     let act = Act::Bf16;
     let staged = gemm_mapping(64, 64, 1);
     let tall = Mapping {
@@ -2650,7 +2652,13 @@ fn metal_int8_dense_output_agrees_with_the_tall_form() {
         ),
     );
     assert!(refused.is_err(), "Q6_K has no INT8 configuration");
-    for repr in [Repr::Q4k, Repr::Q8] {
+    for repr in [
+        Repr::Q4k,
+        Repr::Q5k,
+        Repr::gguf(Encoding::Iq4Xs),
+        Repr::gguf(Encoding::Q3K),
+        Repr::Q8,
+    ] {
         let (outputs, k) = (192, 1024);
         let down = weight(repr, outputs, k, 91, 1.0);
         for rows in [128usize, 200, 512] {
@@ -2712,6 +2720,9 @@ fn metal_int8_partial_k_block_agrees_with_the_tall_form() {
     else {
         return;
     };
+    if !device.forms_tensor_operations() {
+        return;
+    }
     let act = Act::Bf16;
     let staged = gemm_mapping(64, 64, 1);
     let tall = Mapping {
@@ -3750,11 +3761,10 @@ fn metal_packed_attention_project_agrees_with_the_staged_tiles_over_low_bit_weig
 }
 
 /// Metal's INT8 form of the paired gate/up projection, as for the down
-/// projection: the GLU outputs differ from the tall form's by the activation
-/// quantization on tensor operations with Q4_K or Q8_0 gate and up weights,
-/// and are the staged tile's bit for bit on a device without them. A Q4_K
-/// and a Q8_0 weight, whose codes one quantized operand does not serve, have
-/// no INT8 configuration.
+/// projection: on tensor operations with INT8-admitted weights (including
+/// mixed formats sharing one sequential quantized operand), the GLU outputs
+/// differ from the tall form's by the activation quantization. A pair with
+/// Q6_K, which is not admitted to the int8 GEMM, has no INT8 configuration.
 #[test]
 fn metal_int8_dense_expand_agrees_with_the_tall_form() {
     let Some(device) = devices()
@@ -3763,6 +3773,9 @@ fn metal_int8_dense_expand_agrees_with_the_tall_form() {
     else {
         return;
     };
+    if !device.forms_tensor_operations() {
+        return;
+    }
     let act = Act::Bf16;
     let staged = gemm_mapping(64, 64, 1);
     let tall = Mapping {
@@ -3774,7 +3787,7 @@ fn metal_int8_dense_expand_agrees_with_the_tall_form() {
         &dense_expand::native_entry_with(dense_expand::Elements {
             NW: Element::bf16(),
             GW: Repr::Q4k.resident(&device),
-            UW: Repr::Q8.resident(&device),
+            UW: Repr::Q6k.resident(&device),
             A: act.element(),
         }),
         &with_matrix::<dense_expand::Entry>(
@@ -3783,16 +3796,21 @@ fn metal_int8_dense_expand_agrees_with_the_tall_form() {
             &[
                 ("NW", Element::bf16()),
                 ("GW", Repr::Q4k.resident(&device)),
-                ("UW", Repr::Q8.resident(&device)),
+                ("UW", Repr::Q6k.resident(&device)),
                 ("A", act.element()),
             ],
         ),
     );
-    assert!(refused.is_err(), "Q4_K and Q8_0 have no paired INT8 configuration");
-    for repr in [Repr::Q4k, Repr::Q8] {
+    assert!(refused.is_err(), "Q4_K and Q6_K have no paired INT8 configuration");
+    for (gate_repr, up_repr) in [
+        (Repr::Q4k, Repr::Q4k),
+        (Repr::Q8, Repr::Q8),
+        (Repr::Q4k, Repr::Q8),
+        (Repr::gguf(Encoding::Q3K), Repr::gguf(Encoding::Iq4Xs)),
+    ] {
         let (h, f) = (512, 192);
-        let gate = weight(repr, f, h, 93, 1.0);
-        let up = weight(repr, f, h, 94, 1.0);
+        let gate = weight(gate_repr, f, h, 93, 1.0);
+        let up = weight(up_repr, f, h, 94, 1.0);
         let norm = norm_values(h, 95);
         for rows in [128usize, 200, 512] {
             let mut rng = Rng::new(rows as u64 + 96);
@@ -3816,10 +3834,10 @@ fn metal_int8_dense_expand_agrees_with_the_tall_form() {
                 .map(|(a, b)| f64::from(a - b) * f64::from(a - b))
                 .sum::<f64>();
             let relative = (error / scale).sqrt();
-            eprintln!("int8 dense_expand {repr:?} rows {rows}: relative RMS error {relative:.2e}");
+            eprintln!("int8 dense_expand ({gate_repr:?}, {up_repr:?}) rows {rows}: relative RMS error {relative:.2e}");
             assert!(
                 relative <= 3e-2,
-                "int8 dense_expand {repr:?} rows {rows}: relative RMS error {relative:.2e}"
+                "int8 dense_expand ({gate_repr:?}, {up_repr:?}) rows {rows}: relative RMS error {relative:.2e}"
             );
         }
     }
@@ -4257,7 +4275,7 @@ fn metal_matrix_gemv_partial_k_block_matches_the_host() {
                     gemm_mapping(64, 64, 1),
                 )
                 .with_param("MATRIX_FROM", 2)
-                .with_launch_param(common::metal_launch::<dense_output::Entry>("batch"), "BATCH_ROWS", 2),
+                .with_launch_param(common::metal_launch::<dense_output::Entry>("batch"), "BATCH_ROWS", 1),
             );
             assert!(
                 admitted.is_ok(),
@@ -4406,6 +4424,60 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
                 &bound,
             );
         }
+    }
+}
+
+/// CPU `dense_output` partitions `0..H` across `cx.groups()[0]` at the `O = 15`
+/// vs `O = 16` non-AMX/AMX grid boundary even when `H` is not divisible by `ROWS`.
+#[test]
+fn cpu_dense_output_o15_o16_partial_h_matches_reference() {
+    for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
+        let repr = Repr::of(Format::Q4K);
+        let act = Act::Bf16;
+        let (h, f) = (300, 256);
+        let down = weight(repr, h, f, 41, 1.0);
+        for o in [15usize, 16usize] {
+            let mut rng = Rng::new(o as u64 + 700);
+            let residual = (0..o * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let out_rows = (0..o).map(|i| ((i * 5 + 1) % o) as i32).collect::<Vec<_>>();
+            let product = (0..o * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+            let (expected, bound) = dense_output_reference(
+                device.backend(), act, &down, &residual, &product, &out_rows,
+            );
+            let native = dense_output_native(
+                &device, act, &down, &residual, o, &product, &out_rows, MAPPINGS[0],
+            );
+            assert_within(
+                &format!("cpu dense_output Q4K H={h} O={o}"),
+                &native,
+                &expected,
+                &bound,
+            );
+        }
+    }
+}
+
+/// CPU `dense_output` at `H = 264, O = 1` (9 groups at `step = 32`) keeps every
+/// work item aligned to an 8-row `rows8` panel start while covering `0..264`
+/// exhaustively, and matches the reference output.
+#[test]
+fn cpu_dense_output_h264_panel_aligned_and_exhaustive() {
+    for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
+        let repr = Repr::of(Format::Q4K);
+        let act = Act::Bf16;
+        let (h, f, o) = (264, 256, 1);
+        let down = weight(repr, h, f, 43, 1.0);
+        let mut rng = Rng::new(743);
+        let residual = (0..o * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+        let out_rows = vec![0i32];
+        let product = (0..o * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+        let (expected, bound) = dense_output_reference(
+            device.backend(), act, &down, &residual, &product, &out_rows,
+        );
+        let native = dense_output_native(
+            &device, act, &down, &residual, o, &product, &out_rows, MAPPINGS[0],
+        );
+        assert_within("cpu dense_output Q4K H=264 O=1", &native, &expected, &bound);
     }
 }
 
@@ -7703,6 +7775,7 @@ fn time_dense_output(
     {
         return None;
     }
+    let inject = f32_tensor(device, &[rows, 0], &[]);
     let point = seismic::TuningPoint {
         label: format!("m{rows}"),
         weight: 1.0,
@@ -7711,6 +7784,7 @@ fn time_dense_output(
         workload: seismic::WorkloadRotation::All,
         rotation: vec![dense_output::Args {
             residual: &residual,
+            inject: &inject,
             product: &product,
             down_weight: weight,
             out_rows: &out_rows,
@@ -8131,5 +8205,988 @@ fn metal_gemv_batch_f32_and_mixed_bf16_weights_do_not_narrow_overflow() {
                 "{label}: output[{i}] = {v}, expected finite 32768.0"
             );
         }
+    }
+}
+
+/// Vulkan GEMM zero-scan BF16 staging (`PROJECTION_GEMM_WIDE_K` = 64) must
+/// match the host F64 reference across:
+/// - finite BF16 activations above FP16 max (`>= 65504.0`) with opposing terms
+///   cancelling to a small final output (triggers the power-of-two rescale
+///   fallback; any F16 overflow would produce `NaN` or `±Inf`),
+/// - mixed tiles where a single row overflows while sibling rows stay normal,
+/// - large sub-threshold activations (`32640.0 < 32768.0`, fast unscaled path),
+/// - odd `K` (`96`, `K % 64 == 32`, partial second packet zero-fill).
+#[test]
+fn vulkan_gemm_bf16_overflow_cancellation_and_odd_k_match_reference() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let rows = 64usize;
+    let n = 128usize;
+
+    for (label, k, split, mode) in [
+        ("overflow_cancel_k128", 128usize, 1u64, 0u8),
+        ("overflow_cancel_k128_split2", 128usize, 2u64, 0u8),
+        ("mixed_single_row_overflow_k128", 128usize, 1u64, 1u8),
+        ("sub_threshold_fast_path_k128", 128usize, 1u64, 2u8),
+        ("overflow_cancel_odd_k96", 96usize, 1u64, 0u8),
+        ("nan_adjacent_to_large_finite_k128", 128usize, 1u64, 3u8),
+    ] {
+        // Use BF16 weights with equal weights on the cancellation pairs so the
+        // opposing huge BF16 terms cancel to exact 0, leaving the small signal.
+        let mut wt_vals = vec![0.0f32; n * k];
+        for r in 0..n {
+            let sign = if r % 2 == 0 { 1.0 } else { -1.0 };
+            let base = 0.25 + (r % 7) as f32 * 0.125;
+            wt_vals[r * k] = base;
+            wt_vals[r * k + 1] = base;
+            wt_vals[r * k + 2] = 0.5 * sign;
+            wt_vals[r * k + 3] = 0.5 * sign;
+            wt_vals[r * k + 32] = 0.25 * sign;
+            wt_vals[r * k + k - 1] = 0.125 * sign;
+        }
+        let wt_tensor = act_tensor(&device, Act::Bf16, &[n, k], &wt_vals);
+
+        let mut src_vals = vec![0.0f32; rows * k];
+        for m in 0..rows {
+            let small = ((m as f32) - 31.5) * 0.25;
+            match mode {
+                0 => {
+                    // Above FP16 max (65504): +131072 and -131072 cancel
+                    // identically; +65536 and -65536 also cancel identically.
+                    src_vals[m * k] = 131072.0;
+                    src_vals[m * k + 1] = -131072.0;
+                    src_vals[m * k + 2] = 65536.0;
+                    src_vals[m * k + 3] = -65536.0;
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 2.0;
+                }
+                1 => {
+                    // Only row 37 overflows; all other 63 rows stay small.
+                    if m == 37 {
+                        src_vals[m * k] = 262144.0;
+                        src_vals[m * k + 1] = -262144.0;
+                    } else {
+                        src_vals[m * k] = 1.5;
+                        src_vals[m * k + 1] = -0.5;
+                    }
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.0;
+                }
+                2 => {
+                    // Below 32768.0: stays on the fast unscaled path.
+                    src_vals[m * k] = 32640.0;
+                    src_vals[m * k + 1] = -32640.0;
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.5;
+                }
+                _ => {
+                    // Row 5 carries a NaN in an earlier column adjacent to a
+                    // large finite lane, while row 6 has finite >65504
+                    // cancellation in the same tile: sticky bit tracking must
+                    // preserve the NaN on row 5 without masking rescaling on
+                    // row 6.
+                    if m == 5 {
+                        src_vals[m * k] = f32::NAN;
+                        src_vals[m * k + 1] = 1.0;
+                        src_vals[m * k + 2] = 65536.0;
+                        src_vals[m * k + 3] = -65536.0;
+                    } else if m == 6 {
+                        src_vals[m * k] = 131072.0;
+                        src_vals[m * k + 1] = -131072.0;
+                    } else {
+                        src_vals[m * k] = 1.0;
+                        src_vals[m * k + 1] = -0.5;
+                    }
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.0;
+                }
+            }
+        }
+        // Round host reference inputs through BF16 just as device sees them.
+        let src_bf16: Vec<f32> = src_vals
+            .iter()
+            .map(|&v| if v.is_nan() { v } else { bf16_round(v) })
+            .collect();
+        let wt_bf16: Vec<f32> = wt_vals.iter().map(|&v| bf16_round(v)).collect();
+
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0)
+            .with_param("SPLIT", split);
+        let kernel = declared::prepared(&device, &entry, &spec)
+            .unwrap_or_else(|e| panic!("{label}: prepare failed: {e:?}"));
+        let got = read_f32(
+            &kernel
+                .call(&charges, project_rows::Args {
+                    source: &act_tensor(&device, Act::Bf16, &[rows, k], &src_vals),
+                    weight: &wt_tensor,
+                    weight_scale: &no_scale(&device),
+                    weight_bound: &absent_bound(&device),
+                })
+                .unwrap_or_else(|e| panic!("{label}: call failed: {e:?}"))
+                .value,
+        );
+        for m in 0..rows {
+            for r in 0..n {
+                let mut exact = 0.0f64;
+                let mut abs_dot = 0.0f64;
+                let mut has_nan = false;
+                for c in 0..k {
+                    if src_bf16[m * k + c].is_nan() {
+                        has_nan = true;
+                        continue;
+                    }
+                    let prod = f64::from(src_bf16[m * k + c]) * f64::from(wt_bf16[r * k + c]);
+                    exact += prod;
+                    abs_dot += prod.abs();
+                }
+                let actual = got[m * n + r];
+                if has_nan {
+                    assert!(
+                        actual.is_nan(),
+                        "{label}: expected NaN at ({m}, {r}), got {actual}"
+                    );
+                    continue;
+                }
+                assert!(
+                    actual.is_finite(),
+                    "{label}: non-finite output at ({m}, {r}): got {actual}, expected {exact}"
+                );
+                // F32 accumulation of opposing huge terms has hardware rounding
+                // proportional to `abs_dot * 2^-24` (RDNA3 WMMA); normal rows
+                // stay within 1e-4 while wrong scaling or F16 overflow fails by
+                // orders of magnitude (or produces NaN).
+                let tol = 1e-4 + 1e-7 * abs_dot;
+                let err = (f64::from(actual) - exact).abs();
+                assert!(
+                    err <= tol,
+                    "{label}: mismatch at ({m}, {r}): got {actual}, expected {exact} (err {err}, tol {tol})"
+                );
+            }
+        }
+    }
+
+    // Discriminating SPLIT=2 witness: whole-row pre-scan vs part-local scan.
+    // A[0] = 2^40 (W[0] = 0) and A[64] = 1.0 (W[64] = 1.0), all else zero.
+    // With whole-row scaling (e = 26), part 1 stages A[64] * 2^-26 =
+    // half(2^-26) = 0.0 (even without FTZ), matching SPLIT=1; part-local
+    // scaling on part 1 would use e = 0 and return 1.0.
+    {
+        let k = 128usize;
+        let mut wt_vals = vec![0.0f32; n * k];
+        for r in 0..n {
+            wt_vals[r * k + 64] = 1.0;
+        }
+        let wt_tensor = act_tensor(&device, Act::Bf16, &[n, k], &wt_vals);
+        let mut src_vals = vec![0.0f32; rows * k];
+        for m in 0..rows {
+            src_vals[m * k] = 1099511627776.0; // 2^40
+            src_vals[m * k + 64] = 1.0;
+        }
+        let src_tensor = act_tensor(&device, Act::Bf16, &[rows, k], &src_vals);
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let run_split = |split: u64| -> Vec<f32> {
+            let spec = NativeSpecialization::new()
+                .with_static("N", n as u64)
+                .with_static("K", k as u64)
+                .with_static("G", 1)
+                .with_static("WS", 0)
+                .with_static("WB", 0)
+                .with_param("SPLIT", split);
+            let kernel = declared::prepared(&device, &entry, &spec)
+                .unwrap_or_else(|e| panic!("split{split}: prepare failed: {e:?}"));
+            read_f32(
+                &kernel
+                    .call(&charges, project_rows::Args {
+                        source: &src_tensor,
+                        weight: &wt_tensor,
+                        weight_scale: &no_scale(&device),
+                        weight_bound: &absent_bound(&device),
+                    })
+                    .unwrap_or_else(|e| panic!("split{split}: call failed: {e:?}"))
+                    .value,
+            )
+        };
+        let split1 = run_split(1);
+        let split2 = run_split(2);
+        for (i, (&s1, &s2)) in split1.iter().zip(&split2).enumerate() {
+            assert_eq!(s1, 0.0, "split1[{i}] = {s1}, expected 0.0 under whole-row e=26 scaling");
+            assert_eq!(s2, 0.0, "split2[{i}] = {s2}, expected 0.0 (matching split1) under whole-row e=26 scaling");
+        }
+    }
+}
+
+/// Precision admission yardstick (`precision.md` §2.1): activation-resolution
+/// BF16 rounding cell `w_bf16(d)^2 / 12` over the canonical reference output,
+/// checking `r = eps / b <= alpha` (`alpha = 8.0`).
+fn assert_bf16_yardstick_precision(label: &str, expected_int8: u64, reference: &[f32], got: &[f32]) {
+    let mut ref_sq = 0.0f64;
+    let mut err_sq = 0.0f64;
+    let mut yard_sq = 0.0f64;
+    for (&want, &actual) in reference.iter().zip(got) {
+        assert!(actual.is_finite(), "{label}: non-finite output");
+        let w = f64::from(want);
+        let d = f64::from(actual) - w;
+        ref_sq += w * w;
+        err_sq += d * d;
+        // BF16 ulp at |want| (subnormal floor 2^-133).
+        let exp = ((want.abs().to_bits() >> 23) & 0xff) as i32;
+        let ulp = if exp == 0 {
+            2.0f64.powi(-133)
+        } else {
+            2.0f64.powi((exp - 127 - 7).max(-133))
+        };
+        yard_sq += (ulp * ulp) / 12.0;
+    }
+    let eps = (err_sq / ref_sq).sqrt();
+    let b = (yard_sq / ref_sq).sqrt();
+    let ratio = eps / b;
+    eprintln!("{label} (INT8={expected_int8}): eps={eps:.4e} b={b:.4e} r={ratio:.2}");
+    assert!(
+        ratio <= 8.0,
+        "{label} default INT8={expected_int8} r={ratio:.2} (eps={eps:.4e}, b={b:.4e}) exceeded alpha=8.0"
+    );
+}
+
+/// Dense Metal 4 NAX projections (`single`, `paired`, and `segmented`)
+/// default `INT8` to 1 when `dense_kind(A) == 2` (BF16), `TALL == 1`,
+/// `K % 32 == 0`, and all weights (or active `N % 32 == 0` segments for
+/// unpaired `segmented`) admit `form(W, INT8) == 1` or are floating dense
+/// weights (`F16`, `BF16`, `F32`); non-NAX Metal 3, F16 activations, non-INT8
+/// quantized weights (`Q6_K`), and unaligned shapes stay at `INT8 = 0`.
+#[test]
+fn metal_dense_int8_default_resolves_and_matches_reference() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let tensor_ops = device.forms_tensor_operations();
+    let expected_int8 = u64::from(tensor_ops);
+    let rows = 160usize;
+    let k = 256usize;
+    let n = 256usize;
+    let mut rng = Rng::new(0x5a17_d8e1);
+    let src_vals: Vec<f32> = (0..rows * k)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let src = act_tensor(&device, Act::Bf16, &[rows, k], &src_vals);
+
+    // Single dense projection (`project_rows`): admitted formats (including
+    // floating dense BF16/F16/F32) at BF16 activations default to INT8=1 on
+    // Metal 4 NAX and INT8=0 on Metal 3.
+    for (idx, repr) in [
+        Repr::Q8,
+        Repr::Q4k,
+        Repr::Q5k,
+        Repr::Bf16,
+        Repr::gguf(Encoding::Iq4Xs),
+        Repr::gguf(Encoding::Q3K),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wt = weight(repr, n, k, 100 + idx as u64, 0.25);
+        let wt_t = wt.tensor(&device);
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: repr.resident(&device),
+            Y: Element::f32(),
+        });
+        let base = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        let default_kernel = declared::prepared(&device, &entry, &base).unwrap();
+        let resolved = default_kernel.specialization();
+        assert_eq!(resolved.param("TALL"), Some(1), "project_rows {repr:?}: TALL");
+        assert_eq!(
+            resolved.param("INT8"),
+            Some(expected_int8),
+            "project_rows {repr:?}: INT8 default (tensor_ops={tensor_ops})"
+        );
+        let ref_kernel = declared::prepared(&device, &entry, &base.clone().with_param("INT8", 0)).unwrap();
+        let call = |kernel: &seismic::NativeKernel<project_rows::Entry>| -> Vec<f32> {
+            read_f32(
+                &kernel
+                    .call(&charges, project_rows::Args {
+                        source: &src,
+                        weight: &wt_t,
+                        weight_scale: &no_scale(&device),
+                        weight_bound: &absent_bound(&device),
+                    })
+                    .unwrap()
+                    .value,
+            )
+        };
+        let got = call(&default_kernel);
+        let reference = call(&ref_kernel);
+        assert_bf16_yardstick_precision(&format!("project_rows {repr:?} bf16"), expected_int8, &reference, &got);
+    }
+
+    // Dense F16, F32, and Bf16 weights with K = 320 (two coefficient blocks:
+    // count = 8 then partial count = 2) default to INT8=1 on Metal 4 NAX and
+    // match INT8=0 within alpha=8.0, plus non-finite dense weight parity.
+    let k_dense = 320usize;
+    let src_dense_vals: Vec<f32> = (0..rows * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let src_dense = act_tensor(&device, Act::Bf16, &[rows, k_dense], &src_dense_vals);
+    let dense_vals: Vec<f32> = (0..n * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    for (label, w_el, wt_t) in [
+        ("dense_f16", Element::f16(), act_tensor(&device, Act::F16, &[n, k_dense], &dense_vals)),
+        ("dense_f32", Element::f32(), f32_tensor(&device, &[n, k_dense], &dense_vals)),
+    ] {
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: w_el,
+            Y: Element::f32(),
+        });
+        let base = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k_dense as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        let default_kernel = declared::prepared(&device, &entry, &base).unwrap();
+        assert_eq!(
+            default_kernel.specialization().param("INT8"),
+            Some(expected_int8),
+            "project_rows {label}: INT8 default (tensor_ops={tensor_ops})"
+        );
+        let ref_kernel = declared::prepared(&device, &entry, &base.clone().with_param("INT8", 0)).unwrap();
+        let call = |kernel: &seismic::NativeKernel<project_rows::Entry>| -> Vec<f32> {
+            read_f32(
+                &kernel
+                    .call(&charges, project_rows::Args {
+                        source: &src_dense,
+                        weight: &wt_t,
+                        weight_scale: &no_scale(&device),
+                        weight_bound: &absent_bound(&device),
+                    })
+                    .unwrap()
+                    .value,
+            )
+        };
+        assert_bf16_yardstick_precision(&format!("project_rows {label} bf16"), expected_int8, &call(&ref_kernel), &call(&default_kernel));
+    }
+
+    // Exceptional weight and activation groups (NaN, +Inf, -Inf, and 0 * Inf):
+    // must preserve exact IEEE reference dot semantics (sign of Inf and NaN)
+    // while keeping all unaffected rows finite and within alpha=8.0 of INT8=0.
+    let mut nf_src_vals = src_dense_vals.clone();
+    // Row 0: all +1.0; Row 1: all -1.0; Row 2: +1.0 except 0.0 at col 260 (tests 0 * +Inf = NaN).
+    nf_src_vals[..k_dense].fill(1.0);
+    nf_src_vals[k_dense..2 * k_dense].fill(-1.0);
+    nf_src_vals[2 * k_dense..3 * k_dense].fill(1.0);
+    nf_src_vals[2 * k_dense + 260] = 0.0;
+    // Row 3: +1.0 with +Inf at col 40; Row 4: +1.0 with -Inf at col 40; Row 5: +1.0 with NaN at col 40.
+    nf_src_vals[3 * k_dense..4 * k_dense].fill(1.0);
+    nf_src_vals[3 * k_dense + 40] = f32::INFINITY;
+    nf_src_vals[4 * k_dense..5 * k_dense].fill(1.0);
+    nf_src_vals[4 * k_dense + 40] = f32::NEG_INFINITY;
+    nf_src_vals[5 * k_dense..6 * k_dense].fill(1.0);
+    nf_src_vals[5 * k_dense + 40] = f32::NAN;
+    let nf_src = act_tensor(&device, Act::Bf16, &[rows, k_dense], &nf_src_vals);
+
+    let mut nf_vals = dense_vals.clone();
+    // Weight row 0: NaN at col 17; row 1: +Inf at col 260 among finite weights; row 2: -Inf at col 5.
+    nf_vals[17] = f32::NAN;
+    nf_vals[k_dense + 260] = f32::INFINITY;
+    nf_vals[2 * k_dense + 5] = f32::NEG_INFINITY;
+    // Weight row 3: finite +0.5 at col 40; weight row 4: finite 0.0 at col 40 (tests +-Inf * 0 = NaN).
+    nf_vals[3 * k_dense + 40] = 0.5;
+    nf_vals[4 * k_dense + 40] = 0.0;
+    let nf_wt = act_tensor(&device, Act::Bf16, &[n, k_dense], &nf_vals);
+    let nf_entry = project_rows::native_entry_with(project_rows::Elements {
+        A: Act::Bf16.element(),
+        W: Element::bf16(),
+        Y: Element::f32(),
+    });
+    let nf_base = NativeSpecialization::new()
+        .with_static("N", n as u64)
+        .with_static("K", k_dense as u64)
+        .with_static("G", 1)
+        .with_static("WS", 0)
+        .with_static("WB", 0);
+    let nf_default = declared::prepared(&device, &nf_entry, &nf_base).unwrap();
+    let nf_ref = declared::prepared(&device, &nf_entry, &nf_base.clone().with_param("INT8", 0)).unwrap();
+    let call_nf = |kernel: &seismic::NativeKernel<project_rows::Entry>| -> Vec<f32> {
+        read_f32(
+            &kernel
+                .call(&charges, project_rows::Args {
+                    source: &nf_src,
+                    weight: &nf_wt,
+                    weight_scale: &no_scale(&device),
+                    weight_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    let nf_got = call_nf(&nf_default);
+    let nf_ref_out = call_nf(&nf_ref);
+    let assert_pos_inf = |v: f32, tag: &str| {
+        assert!(v.is_infinite() && v.is_sign_positive(), "{tag}: expected +Inf, got {v}");
+    };
+    let assert_neg_inf = |v: f32, tag: &str| {
+        assert!(v.is_infinite() && v.is_sign_negative(), "{tag}: expected -Inf, got {v}");
+    };
+    let assert_nan = |v: f32, tag: &str| {
+        assert!(v.is_nan(), "{tag}: expected NaN, got {v}");
+    };
+    // Weight row 0 (NaN weight): NaN on every token.
+    for t in 0..rows {
+        assert_nan(nf_got[t * n], &format!("NaN weight token {t}"));
+    }
+    // Weight row 1 (+Inf weight at col 260): +1 -> +Inf, -1 -> -Inf, 0 * +Inf -> NaN.
+    assert_pos_inf(nf_got[1], "token 0 (+1) x row 1 (+Inf)");
+    assert_neg_inf(nf_got[n + 1], "token 1 (-1) x row 1 (+Inf)");
+    assert_nan(nf_got[2 * n + 1], "token 2 (0 * +Inf) x row 1");
+    // Weight row 2 (-Inf weight at col 5): +1 -> -Inf, -1 -> +Inf.
+    assert_neg_inf(nf_got[2], "token 0 (+1) x row 2 (-Inf)");
+    assert_pos_inf(nf_got[n + 2], "token 1 (-1) x row 2 (-Inf)");
+    // Non-finite activations (+Inf / -Inf / NaN at col 40) against +0.5 (row 3) and 0.0 (row 4).
+    assert_pos_inf(nf_got[3 * n + 3], "token 3 (+Inf) x row 3 (+0.5)");
+    assert_nan(nf_got[3 * n + 4], "token 3 (+Inf) x row 4 (0.0)");
+    assert_neg_inf(nf_got[4 * n + 3], "token 4 (-Inf) x row 3 (+0.5)");
+    assert_nan(nf_got[4 * n + 4], "token 4 (-Inf) x row 4 (0.0)");
+    assert_nan(nf_got[5 * n + 3], "token 5 (NaN) x row 3 (+0.5)");
+    assert_nan(nf_got[5 * n + 4], "token 5 (NaN) x row 4 (0.0)");
+    // Match reference INT8=0 inf/NaN classes across all non-finite entries.
+    for r in 0..rows {
+        for c in 0..3 {
+            let g = nf_got[r * n + c];
+            let w = nf_ref_out[r * n + c];
+            assert_eq!(g.is_nan(), w.is_nan(), "non-finite NaN mismatch at ({r}, {c}): got {g} ref {w}");
+            if w.is_infinite() {
+                assert!(
+                    g.is_infinite() && g.is_sign_positive() == w.is_sign_positive(),
+                    "non-finite Inf mismatch at ({r}, {c}): got {g} ref {w}"
+                );
+            }
+        }
+    }
+    let mut fin_got = Vec::with_capacity((rows - 6) * (n - 5));
+    let mut fin_ref = Vec::with_capacity((rows - 6) * (n - 5));
+    for r in 6..rows {
+        fin_got.extend_from_slice(&nf_got[r * n + 5..(r + 1) * n]);
+        fin_ref.extend_from_slice(&nf_ref_out[r * n + 5..(r + 1) * n]);
+    }
+    assert_bf16_yardstick_precision("project_rows dense_bf16 non_finite finite_rows", expected_int8, &fin_ref, &fin_got);
+
+    // F16 activations (dense_kind(A) == 1), non-INT8 quantized weight (Q6_K),
+    // and unaligned N (N=32, N % 64 != 0 for WEIGHTS=1) must keep INT8=0 on
+    // Metal 4 and Metal 3 alike.
+    for (label, act, repr, bad_n) in [
+        ("f16_activations", Act::F16, Repr::Q8, n),
+        ("f16_activations_bf16_weight", Act::F16, Repr::Bf16, n),
+        ("q6k_weight", Act::Bf16, Repr::Q6k, n),
+        ("unaligned_n32", Act::Bf16, Repr::Q8, 32),
+        ("unaligned_bf16_n32", Act::Bf16, Repr::Bf16, 32),
+    ] {
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: act.element(),
+            W: repr.resident(&device),
+            Y: Element::f32(),
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("N", bad_n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        assert_eq!(
+            kernel.specialization().param("INT8"),
+            Some(0),
+            "project_rows {label}: must stay INT8=0"
+        );
+    }
+
+    // Paired dense projection (`dense_expand`, gate + up): mixed Q4_K + Q8_0
+    // at BF16 resolves INT8=1 on Metal 4 NAX and INT8=0 on Metal 3.
+    let gate = weight(Repr::Q4k, n, k, 201, 0.25);
+    let up = weight(Repr::Q8, n, k, 202, 0.25);
+    let gate_t = gate.tensor(&device);
+    let up_t = up.tensor(&device);
+    let residual: Vec<f32> = (0..rows * k)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let norm: Vec<f32> = (0..k).map(|i| 0.75 + (i % 7) as f32 * 0.05).collect();
+    let out_rows: Vec<i32> = (0..rows as i32).collect();
+    let expand_entry = dense_expand::native_entry_with(dense_expand::Elements {
+        NW: Element::bf16(),
+        GW: Repr::Q4k.resident(&device),
+        UW: Repr::Q8.resident(&device),
+        A: Act::Bf16.element(),
+    });
+    let expand_base = NativeSpecialization::new()
+        .with_static("H", k as u64)
+        .with_static("F", n as u64)
+        .with_static("PT", 1)
+        .with_static("NM", k as u64)
+        .with_static("GS", 0)
+        .with_static("US", 0)
+        .with_static("GB", 0)
+        .with_static("UB", 0)
+        .with_static("LB", 0);
+    let expand_default = declared::prepared(&device, &expand_entry, &expand_base).unwrap();
+    assert_eq!(
+        expand_default.specialization().param("INT8"),
+        Some(expected_int8),
+        "dense_expand (Q4k, Q8): INT8 default (tensor_ops={tensor_ops})"
+    );
+    let expand_ref = declared::prepared(&device, &expand_entry, &expand_base.clone().with_param("INT8", 0)).unwrap();
+    let res_t = f32_tensor(&device, &[rows, k], &residual);
+    let norm_t = bf16_norm(&device, &norm);
+    let out_rows_t = i32_tensor(&device, &[rows], &out_rows);
+    let call_expand = |kernel: &seismic::NativeKernel<dense_expand::Entry>| -> Vec<f32> {
+        read_act(
+            Act::Bf16,
+            &kernel
+                .call(&charges, dense_expand::Args {
+                    residual: &res_t,
+                    norm: &norm_t,
+                    gate_weight: &gate_t,
+                    up_weight: &up_t,
+                    out_rows: &out_rows_t,
+                    eps: 1e-6,
+                    activation: 0,
+                    glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                    gate_scale: &no_scale(&device),
+                    up_scale: &no_scale(&device),
+                    gate_bound: &absent_bound(&device),
+                    up_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    let got = call_expand(&expand_default);
+    let reference = call_expand(&expand_ref);
+    assert_bf16_yardstick_precision("dense_expand (Q4k, Q8) bf16", expected_int8, &reference, &got);
+
+    // Paired floating dense projection (`dense_expand` over Bf16 + F16, F=96,
+    // H=320: N % 32 == 0, N % 64 != 0) resolves INT8=1 on Metal 4 NAX.
+    let f_dense = 96usize;
+    let expand_dense_vals_g: Vec<f32> = (0..f_dense * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    let expand_dense_vals_u: Vec<f32> = (0..f_dense * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    let dgate_t = act_tensor(&device, Act::Bf16, &[f_dense, k_dense], &expand_dense_vals_g);
+    let dup_t = act_tensor(&device, Act::F16, &[f_dense, k_dense], &expand_dense_vals_u);
+    let dnorm: Vec<f32> = (0..k_dense).map(|i| 0.75 + (i % 7) as f32 * 0.05).collect();
+    let dnorm_t = bf16_norm(&device, &dnorm);
+    let dres_t = f32_tensor(&device, &[rows, k_dense], &src_dense_vals);
+    let dexpand_entry = dense_expand::native_entry_with(dense_expand::Elements {
+        NW: Element::bf16(),
+        GW: Element::bf16(),
+        UW: Element::f16(),
+        A: Act::Bf16.element(),
+    });
+    let dexpand_base = NativeSpecialization::new()
+        .with_static("H", k_dense as u64)
+        .with_static("F", f_dense as u64)
+        .with_static("PT", 1)
+        .with_static("NM", k_dense as u64)
+        .with_static("GS", 0)
+        .with_static("US", 0)
+        .with_static("GB", 0)
+        .with_static("UB", 0)
+        .with_static("LB", 0);
+    let dexpand_default = declared::prepared(&device, &dexpand_entry, &dexpand_base).unwrap();
+    assert_eq!(
+        dexpand_default.specialization().param("INT8"),
+        Some(expected_int8),
+        "dense_expand (Bf16, F16, F=96): INT8 default (tensor_ops={tensor_ops})"
+    );
+    let dexpand_ref = declared::prepared(&device, &dexpand_entry, &dexpand_base.clone().with_param("INT8", 0)).unwrap();
+    let call_dexpand = |kernel: &seismic::NativeKernel<dense_expand::Entry>| -> Vec<f32> {
+        read_act(
+            Act::Bf16,
+            &kernel
+                .call(&charges, dense_expand::Args {
+                    residual: &dres_t,
+                    norm: &dnorm_t,
+                    gate_weight: &dgate_t,
+                    up_weight: &dup_t,
+                    out_rows: &out_rows_t,
+                    eps: 1e-6,
+                    activation: 0,
+                    glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                    gate_scale: &no_scale(&device),
+                    up_scale: &no_scale(&device),
+                    gate_bound: &absent_bound(&device),
+                    up_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    assert_bf16_yardstick_precision("dense_expand (Bf16, F16, F=96) bf16", expected_int8, &call_dexpand(&dexpand_ref), &call_dexpand(&dexpand_default));
+}
+
+/// Segmented Metal projections (`gated_delta_project`, `attention_project`,
+/// `short_conv_project`, `project_segments`) resolve `INT8 = 1` on Metal 4 NAX
+/// (including mixed served/unserved segments like `alpha`/`beta` `bf16` and
+/// non-64-aligned `N % 32 == 0` segments like `V = 96`), and match `INT8 = 0`
+/// within the BF16 activation yardstick across both `device.tensor_ops` values.
+#[test]
+fn metal_segmented_int8_default_resolves_and_matches_reference() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let tensor_ops = device.forms_tensor_operations();
+    let expected_int8 = u64::from(tensor_ops);
+
+    let d = 256usize;
+    let rows = 160usize;
+    let mut rng = Rng::new(0x5e6a_17b8);
+    let hidden_vals: Vec<f32> = (0..rows * d)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let norm_vals: Vec<f32> = (0..d).map(|i| 0.75 + (i % 7) as f32 * 0.05).collect();
+    let hidden_t = f32_tensor(&device, &[rows, d], &hidden_vals);
+    let norm_t = bf16_norm(&device, &norm_vals);
+
+    // 1. `gated_delta_project`: served INT8 segments (qkv=Q4k, gate=Q5k) plus
+    // unserved BF16 segments (alpha, beta, N=32).
+    let (nk, nv, w_dim) = (2usize, 2usize, 32usize);
+    let qkv_n = (2 * nk + nv) * w_dim;
+    let gate_n = nv * w_dim;
+    let qkv_w = weight(Repr::Q4k, qkv_n, d, 301, 0.25);
+    let gate_w = weight(Repr::Q5k, gate_n, d, 302, 0.25);
+    let alpha_w = weight(Repr::Bf16, nv, d, 303, 0.25);
+    let beta_w = weight(Repr::Bf16, nv, d, 304, 0.25);
+    let gdp_entry = gated_delta_project::native_entry_with(gated_delta_project::Elements {
+        NW: Element::bf16(),
+        QW: Repr::Q4k.resident(&device),
+        GW: Repr::Q5k.resident(&device),
+        AW: Repr::Bf16.resident(&device),
+        BW: Repr::Bf16.resident(&device),
+        A: Act::Bf16.element(),
+    });
+    let gdp_base = NativeSpecialization::new()
+        .with_static("H", d as u64)
+        .with_static("PT", 1)
+        .with_static("NM", d as u64)
+        .with_static("NK", nk as u64)
+        .with_static("NV", nv as u64)
+        .with_static("W", w_dim as u64)
+        .with_static("QB", 0)
+        .with_static("ZB", 0);
+    let gdp_default = declared::prepared(&device, &gdp_entry, &gdp_base).unwrap();
+    assert_eq!(gdp_default.specialization().param("INT8"), Some(expected_int8), "gated_delta_project INT8 default");
+    let gdp_ref = declared::prepared(&device, &gdp_entry, &gdp_base.clone().with_param("INT8", 0)).unwrap();
+    let qkv_t = qkv_w.tensor(&device);
+    let gate_t = gate_w.tensor(&device);
+    let alpha_t = alpha_w.tensor(&device);
+    let beta_t = beta_w.tensor(&device);
+    let call_gdp = |kernel: &seismic::NativeKernel<gated_delta_project::Entry>| -> Vec<f32> {
+        read_act(
+            Act::Bf16,
+            &kernel
+                .call(&charges, gated_delta_project::Args {
+                    hidden: &hidden_t,
+                    input_norm: &norm_t,
+                    qkv_weight: &qkv_t,
+                    gate_weight: &gate_t,
+                    alpha_weight: &alpha_t,
+                    beta_weight: &beta_t,
+                    epsilon: 1e-6,
+                    qkv_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    assert_bf16_yardstick_precision("gated_delta_project mixed INT8+Bf16", expected_int8, &call_gdp(&gdp_ref), &call_gdp(&gdp_default));
+
+    // 2. `attention_project`: mixed Q5k / Q4k / Q3K / Iq4Xs (including V=96
+    // not divisible by 64, IQ=IK=0), both mode 0 and mode 1 (zeroed query/gate).
+    let (q_n, gr_n, k_n, v_n) = (256usize, 128usize, 64usize, 96usize);
+    let q_repr = Repr::Q5k;
+    let gr_repr = Repr::Q4k;
+    let k_repr = Repr::gguf(Encoding::Q3K);
+    let v_repr = Repr::gguf(Encoding::Iq4Xs);
+    let qw_t = weight(q_repr, q_n, d, 311, 0.25).tensor(&device);
+    let grw_t = weight(gr_repr, gr_n, d, 312, 0.25).tensor(&device);
+    let kw_t = weight(k_repr, k_n, d, 313, 0.25).tensor(&device);
+    let vw_t = weight(v_repr, v_n, d, 314, 0.25).tensor(&device);
+    let empty_bf16 = act_tensor(&device, Act::Bf16, &[0, d], &[]);
+    let ap_entry = attention_project::native_entry_with(attention_project::Elements {
+        NW: Element::bf16(),
+        QW: q_repr.resident(&device),
+        GW: gr_repr.resident(&device),
+        KW: k_repr.resident(&device),
+        VW: v_repr.resident(&device),
+        IQW: Element::bf16(),
+        IKW: Element::bf16(),
+        A: Act::Bf16.element(),
+        Y: Act::Bf16.element(),
+        IY: Act::Bf16.element(),
+    });
+    let ap_base = NativeSpecialization::new()
+        .with_static("D", d as u64)
+        .with_static("PT", 1)
+        .with_static("NM", d as u64)
+        .with_static("Q", q_n as u64)
+        .with_static("GR", gr_n as u64)
+        .with_static("K", k_n as u64)
+        .with_static("V", v_n as u64)
+        .with_static("IQ", 0)
+        .with_static("IK", 0)
+        .with_static("QS", 0)
+        .with_static("GS", 0)
+        .with_static("KS", 0)
+        .with_static("VS", 0)
+        .with_static("QB", 0)
+        .with_static("GB", 0)
+        .with_static("KB", 0)
+        .with_static("VB", 0);
+    let ap_default = declared::prepared(&device, &ap_entry, &ap_base).unwrap();
+    assert_eq!(ap_default.specialization().param("INT8"), Some(expected_int8), "attention_project INT8 default");
+    let ap_ref = declared::prepared(&device, &ap_entry, &ap_base.clone().with_param("INT8", 0)).unwrap();
+    for mode in [0i32, 1] {
+        let call_ap = |kernel: &seismic::NativeKernel<attention_project::Entry>| {
+            let out = kernel
+                .call(&charges, attention_project::Args {
+                    hidden: &hidden_t,
+                    input_norm: &norm_t,
+                    query_weight: &qw_t,
+                    gate_weight: &grw_t,
+                    key_weight: &kw_t,
+                    value_weight: &vw_t,
+                    indexer_query_weight: &empty_bf16,
+                    indexer_key_weight: &empty_bf16,
+                    epsilon: 1e-6,
+                    project_mode: mode,
+                    query_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
+                    key_scale: &no_scale(&device),
+                    value_scale: &no_scale(&device),
+                    query_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                    key_bound: &absent_bound(&device),
+                    value_bound: &absent_bound(&device),
+                })
+                .unwrap();
+            [read_act(Act::Bf16, &out.r0), read_act(Act::Bf16, &out.r1), read_act(Act::Bf16, &out.r2), read_act(Act::Bf16, &out.r3)]
+        };
+        let got = call_ap(&ap_default);
+        let reference = call_ap(&ap_ref);
+        for seg in 0..4 {
+            if mode == 1 && seg < 2 {
+                assert!(got[seg].iter().all(|v| *v == 0.0), "attention_project mode 1 seg {seg} must be zero");
+            } else {
+                assert_bf16_yardstick_precision(&format!("attention_project mode {mode} seg {seg}"), expected_int8, &reference[seg], &got[seg]);
+            }
+        }
+    }
+
+    // 3. `short_conv_project`: paired (B=Q4k, X=Q8) + unpaired C=Q5k across
+    // `M = 160` (> 128 boundary), plus non-INT8 partner staying `INT8 = 0`.
+    let ch = 64usize;
+    let sc_entry = magnitude_kernels::short_conv_project::native_entry_with(
+        magnitude_kernels::short_conv_project::Elements {
+            NW: Element::bf16(),
+            BW: Repr::Q4k.resident(&device),
+            CW: Repr::Q5k.resident(&device),
+            XW: Repr::Q8.resident(&device),
+            A: Act::Bf16.element(),
+        },
+    );
+    let sc_base = NativeSpecialization::new()
+        .with_static("H", d as u64)
+        .with_static("CH", ch as u64)
+        .with_static("BS", 0)
+        .with_static("CS", 0)
+        .with_static("XS", 0);
+    let sc_default = declared::prepared(&device, &sc_entry, &sc_base).unwrap();
+    assert_eq!(sc_default.specialization().param("INT8"), Some(expected_int8), "short_conv_project INT8 default");
+    let sc_ref = declared::prepared(&device, &sc_entry, &sc_base.clone().with_param("INT8", 0)).unwrap();
+    let bw_t = weight(Repr::Q4k, ch, d, 321, 0.25).tensor(&device);
+    let cw_t = weight(Repr::Q5k, ch, d, 322, 0.25).tensor(&device);
+    let xw_t = weight(Repr::Q8, ch, d, 323, 0.25).tensor(&device);
+    let call_sc = |kernel: &seismic::NativeKernel<magnitude_kernels::short_conv_project::Entry>| -> Vec<f32> {
+        read_f32(
+            &kernel
+                .call(&charges, magnitude_kernels::short_conv_project::Args {
+                    residual: &hidden_t,
+                    norm: &norm_t,
+                    b_weight: &bw_t,
+                    c_weight: &cw_t,
+                    x_weight: &xw_t,
+                    eps: 1e-6,
+                    b_scale: &no_scale(&device),
+                    c_scale: &no_scale(&device),
+                    x_scale: &no_scale(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    assert_bf16_yardstick_precision("short_conv_project (Q4k*Q8 | Q5k)", expected_int8, &call_sc(&sc_ref), &call_sc(&sc_default));
+    let sc_mixed_bad = declared::prepared(
+        &device,
+        &magnitude_kernels::short_conv_project::native_entry_with(
+            magnitude_kernels::short_conv_project::Elements {
+                NW: Element::bf16(),
+                BW: Repr::Q4k.resident(&device),
+                CW: Repr::Q4k.resident(&device),
+                XW: Repr::Q6k.resident(&device),
+                A: Act::Bf16.element(),
+            },
+        ),
+        &sc_base,
+    )
+    .unwrap();
+    assert_eq!(sc_mixed_bad.specialization().param("INT8"), Some(0), "short_conv_project with Q6_K partner must stay INT8=0");
+
+    // 4. `project_segments`: plain BF16 source with served Bf16 segment
+    // between two INT8 quantized segments (Q4k, Bf16, Q5k, N3=0), AND mixed
+    // served/unserved segments (Q4k, Q6k, Bf16, F16) across M = 160 rows.
+    let src_vals: Vec<f32> = (0..rows * d)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let src_t = act_tensor(&device, Act::Bf16, &[rows, d], &src_vals);
+    let ps_entry = magnitude_kernels::project_segments::native_entry_with(
+        magnitude_kernels::project_segments::Elements {
+            A: Act::Bf16.element(),
+            W0: Repr::Q4k.resident(&device),
+            W1: Repr::Bf16.resident(&device),
+            W2: Repr::Q5k.resident(&device),
+            W3: Repr::Bf16.resident(&device),
+            Y: Element::f32(),
+        },
+    );
+    let ps_base = NativeSpecialization::new()
+        .with_static("K", d as u64)
+        .with_static("N0", 64)
+        .with_static("N1", 32)
+        .with_static("N2", 96)
+        .with_static("N3", 0)
+        .with_static("WS0", 0)
+        .with_static("WS1", 0)
+        .with_static("WS2", 0)
+        .with_static("WS3", 0)
+        .with_static("WB0", 0)
+        .with_static("WB1", 0)
+        .with_static("WB2", 0)
+        .with_static("WB3", 0);
+    let ps_default = declared::prepared(&device, &ps_entry, &ps_base).unwrap();
+    assert_eq!(ps_default.specialization().param("INT8"), Some(expected_int8), "project_segments INT8 default");
+    let ps_ref = declared::prepared(&device, &ps_entry, &ps_base.clone().with_param("INT8", 0)).unwrap();
+    let w0_t = weight(Repr::Q4k, 64, d, 331, 0.25).tensor(&device);
+    let w1_t = weight(Repr::Bf16, 32, d, 332, 0.25).tensor(&device);
+    let w2_t = weight(Repr::Q5k, 96, d, 333, 0.25).tensor(&device);
+    let call_ps = |kernel: &seismic::NativeKernel<magnitude_kernels::project_segments::Entry>| {
+        let out = kernel
+            .call(&charges, magnitude_kernels::project_segments::Args {
+                source: &src_t,
+                w0: &w0_t,
+                w1: &w1_t,
+                w2: &w2_t,
+                w3: &empty_bf16,
+                w0_scale: &no_scale(&device),
+                w1_scale: &no_scale(&device),
+                w2_scale: &no_scale(&device),
+                w3_scale: &no_scale(&device),
+                w0_bound: &absent_bound(&device),
+                w1_bound: &absent_bound(&device),
+                w2_bound: &absent_bound(&device),
+                w3_bound: &absent_bound(&device),
+            })
+            .unwrap();
+        [read_f32(&out.r0), read_f32(&out.r1), read_f32(&out.r2)]
+    };
+    let ps_got = call_ps(&ps_default);
+    let ps_expected = call_ps(&ps_ref);
+    for seg in 0..3 {
+        assert_bf16_yardstick_precision(&format!("project_segments seg {seg}"), expected_int8, &ps_expected[seg], &ps_got[seg]);
+    }
+
+    // Mixed INT8-served and unserved segments with multiple dense weights:
+    // (Q4k, Q6k, Bf16, F16) where W1=Q6k runs unserved and W2=Bf16, W3=F16
+    // run INT8 with contiguous dense code slices in `tables`.
+    let f16_w3_vals: Vec<f32> = (0..64 * d)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    let ps_mixed_entry = magnitude_kernels::project_segments::native_entry_with(
+        magnitude_kernels::project_segments::Elements {
+            A: Act::Bf16.element(),
+            W0: Repr::Q4k.resident(&device),
+            W1: Repr::Q6k.resident(&device),
+            W2: Repr::Bf16.resident(&device),
+            W3: Element::f16(),
+            Y: Element::f32(),
+        },
+    );
+    let ps_mixed_base = ps_base.with_static("N3", 64);
+    let ps_mixed_default = declared::prepared(&device, &ps_mixed_entry, &ps_mixed_base).unwrap();
+    assert_eq!(
+        ps_mixed_default.specialization().param("INT8"),
+        Some(expected_int8),
+        "project_segments mixed Q4k/Q6k/Bf16/F16 INT8 default"
+    );
+    let ps_mixed_ref = declared::prepared(&device, &ps_mixed_entry, &ps_mixed_base.clone().with_param("INT8", 0)).unwrap();
+    let w1_q6k_t = weight(Repr::Q6k, 32, d, 334, 0.25).tensor(&device);
+    let w2_bf16_t = weight(Repr::Bf16, 96, d, 335, 0.25).tensor(&device);
+    let w3_f16_t = act_tensor(&device, Act::F16, &[64, d], &f16_w3_vals);
+    let call_ps_mixed = |kernel: &seismic::NativeKernel<magnitude_kernels::project_segments::Entry>| {
+        let out = kernel
+            .call(&charges, magnitude_kernels::project_segments::Args {
+                source: &src_t,
+                w0: &w0_t,
+                w1: &w1_q6k_t,
+                w2: &w2_bf16_t,
+                w3: &w3_f16_t,
+                w0_scale: &no_scale(&device),
+                w1_scale: &no_scale(&device),
+                w2_scale: &no_scale(&device),
+                w3_scale: &no_scale(&device),
+                w0_bound: &absent_bound(&device),
+                w1_bound: &absent_bound(&device),
+                w2_bound: &absent_bound(&device),
+                w3_bound: &absent_bound(&device),
+            })
+            .unwrap();
+        [read_f32(&out.r0), read_f32(&out.r1), read_f32(&out.r2), read_f32(&out.r3)]
+    };
+    let ps_m_got = call_ps_mixed(&ps_mixed_default);
+    let ps_m_ref = call_ps_mixed(&ps_mixed_ref);
+    for seg in 0..4 {
+        assert_bf16_yardstick_precision(&format!("project_segments mixed seg {seg}"), expected_int8, &ps_m_ref[seg], &ps_m_got[seg]);
     }
 }

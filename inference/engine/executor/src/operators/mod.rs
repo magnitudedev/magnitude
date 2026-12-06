@@ -273,20 +273,16 @@ impl InputForm {
         normalized: false,
     };
 
-    /// How a sublayer's consumer entry forms its input over `streams`
-    /// residual streams: a low-rank mix site's partials (`low_rank`), or
-    /// one normalized row (the residual's, or a Sinkhorn site's input).
-    pub(crate) fn read(low_rank: bool, streams: u64) -> Self {
-        match low_rank {
-            true => Self { parts: streams, normalized: false },
-            false => Self::SINGLE,
-        }
+    /// How a sublayer's consumer entry forms its input: a low-rank mix site's
+    /// collapsed plain row (`low_rank`), or one normalized row (the residual's,
+    /// or a Sinkhorn site's input).
+    pub(crate) fn read(low_rank: bool) -> Self {
+        if low_rank { Self::PLAIN } else { Self::SINGLE }
     }
 
-    /// The decoder readout's input form: a low-rank exit site's partial
-    /// rows, one per hyper-connection stream, unnormalized; or the final row
-    /// under the exit norm (a Sinkhorn exit's collapse of the streams among
-    /// them).
+    /// The decoder readout's input form: a low-rank exit site's collapsed
+    /// unnormalized row, or the final row under the exit norm (a Sinkhorn
+    /// exit's collapse of the streams among them).
     pub(crate) fn exit(decoder: &Decoder) -> Self {
         match (&decoder.exit.norm, &decoder.residual) {
             (
@@ -294,11 +290,8 @@ impl InputForm {
                     site: ExitSite::Own(_),
                     ..
                 }),
-                ResidualForm::HyperConnections(form),
-            ) => Self {
-                parts: form.streams,
-                normalized: false,
-            },
+                ResidualForm::HyperConnections(_),
+            ) => Self::PLAIN,
             _ => Self::SINGLE,
         }
     }
@@ -1155,10 +1148,9 @@ impl SublayerSource<'_> {
         }
     }
 
-    /// How the sublayer's consumer entry forms its input over `streams`
-    /// residual streams (`InputForm::read`).
-    pub fn form(&self, streams: u64) -> InputForm {
-        InputForm::read(matches!(self, Self::Mix(_)), streams)
+    /// How the sublayer's consumer entry forms its input (`InputForm::read`).
+    pub fn form(&self) -> InputForm {
+        InputForm::read(matches!(self, Self::Mix(_)))
     }
 }
 

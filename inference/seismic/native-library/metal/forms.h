@@ -26,11 +26,25 @@
 
 namespace packets {
 
+template <typename W>
+struct dense_weight : metal::false_type {};
+template <typename E>
+struct dense_weight<Dense<E>> : metal::true_type {};
+
+namespace detail {
+template <typename E>
+struct is_float : metal::false_type {};
+template <> struct is_float<element::F16> : metal::true_type {};
+template <> struct is_float<element::Bf16> : metal::true_type {};
+template <> struct is_float<element::F32> : metal::true_type {};
+} // namespace detail
+
 // Whether the runtime admits weights W to each consumer form
 // (`detail::Forms`, `_FORM_*`): the token-packing GEMM (`pack`), the int8
 // product (`int8`) and the matrix GEMV folding a block's scale codes, over a
-// block's runs or of symmetric 32 columns (`matrix_*`, at most one). None
-// for dense weights or an engine's own decoder.
+// block's runs or of symmetric 32 columns (`matrix_*`, at most one). Floating
+// dense weights enter only the int8 product (quantized per call into
+// scratch); integer dense weights and an engine's own decoder admit none.
 template <typename W>
 struct admits {
     static constant constexpr bool pack = false, int8 = false, matrix_codes = false, matrix_runs = false,
@@ -40,6 +54,11 @@ template <typename P, typename C, typename K, typename F>
 struct admits<Packet<P, C, K, F>> {
     static constant constexpr bool pack = F::pack, int8 = F::int8, matrix_codes = F::matrix_codes,
                                    matrix_runs = F::matrix_runs, matrix_symmetric = F::matrix_symmetric;
+};
+template <typename E>
+struct admits<Dense<E>> {
+    static constant constexpr bool pack = false, int8 = detail::is_float<E>::value, matrix_codes = false,
+                                   matrix_runs = false, matrix_symmetric = false;
 };
 
 // The packed form of weights W the runtime admits to it (`admits<W>::pack`):
@@ -265,6 +284,15 @@ struct lane_codes<Planes<8, 0>, Linear<MASK, Z>, ZERO> {
     static half2 operand(words codes, uint p) { return pair_operand<ZERO>(pair(codes, p)); }
 };
 
+// A 4-bit codebook's eight values + 128 from four packed code bytes, in
+// column order (`codebooks::pairs<ID>` maps each code byte to two values + 128).
+template <uint ID>
+inline uint2 codebook_pair_words(uint codes) {
+    constant ushort *pairs = codebooks::pairs<ID>::values();
+    return uint2(uint(pairs[codes & 0xffu]) | (uint(pairs[(codes >> 8u) & 0xffu]) << 16),
+        uint(pairs[(codes >> 16u) & 0xffu]) | (uint(pairs[codes >> 24u]) << 16));
+}
+
 // A codebook's 4-bit codes (`Fields<4>`): the lane's four bytes of codes
 // become its eight values + 128 (`codebooks::pairs`, each code byte's two
 // values), a byte each: bytes entering at 128, or pairs at any ZERO
@@ -288,10 +316,7 @@ struct lane_codes<Planes<4, 0>, Table<ID>, ZERO> {
     }
     template <bool INDEXED, typename W>
     static words load(thread const Matrix<W> &m, place at, uint g) {
-        constant ushort *pairs = codebooks::pairs<ID>::values();
-        const uint codes = plane::spread(plane::template fetch<INDEXED>(m.base, m.layout.tile, at, g));
-        return uint2(uint(pairs[codes & 0xffu]) | (uint(pairs[(codes >> 8) & 0xffu]) << 16),
-            uint(pairs[(codes >> 16) & 0xffu]) | (uint(pairs[codes >> 24]) << 16));
+        return codebook_pair_words<ID>(plane::spread(plane::template fetch<INDEXED>(m.base, m.layout.tile, at, g)));
     }
     static uint pair(words codes, uint p) { return byte_lane_pair<own(), ZERO>(codes, p); }
     static half2 operand(words codes, uint p) { return pair_operand<ZERO>(pair(codes, p)); }
@@ -594,77 +619,188 @@ public:
 // place in a block of `block_bytes` a row, and of `high_slot_bytes` of
 // `high_block_bytes` in the plane of high code bits), whether the weights
 // have a min term (`biased`), and a row's block scales and biases of the
-// eight blocks of one 256-column block (`coefficients`): block i's scale is
-// `factor * scale[i]`. `factored`: the scales are integers below 256 and the
-// factor is the 256 columns'. The product takes the stored codes
-// themselves, so its codes are unsigned 4-bit codes under hierarchical
-// coefficients (the local codes integers under the factor) or two's
-// complement 8-bit codes under direct ones, a scale per block; none
-// otherwise. `interleaved`: a slot's first four positions take the even
-// columns, the last four the odd ones (the operand is quantized to match).
+// eight blocks (`local_groups` half-blocks per 32 columns) of one 256-column
+// block (`coefficients`): block i's scale is `factor * scale[i]`.
+// `factored`: the scales are integers below 256 (signed bytes when
+// `signed_scales`) and the factor is the 256 columns'. All admitted formats
+// enter in sequential column order; when `local_groups == 2` (`q3k`), two
+// 16-code local scales live per 32-column group, pre-folded (negated when
+// `negated`) into the signed byte operand.
 template <typename W>
 struct int8 {
     static_assert(!SEISMIC_HAS_TENSOR_OPS || !admits<W>::int8, "an admitted weight's codes enter the int8 product");
     static constant constexpr bool biased = false;
     static constant constexpr bool factored = false;
-    static constant constexpr bool interleaved = false;
-    static void coefficients(thread const Located &, uint, uint, thread float &, thread float (&)[8],
+    static constant constexpr bool signed_scales = false;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+    static void coefficients(thread const Located &, uint, uint, thread float &, thread float (&)[16],
         thread float (&)[8]) {}
 };
+template <typename E>
+struct int8<Dense<E>> {
+    static_assert(!SEISMIC_HAS_TENSOR_OPS || detail::is_float<E>::value,
+        "non-floating dense weights do not enter the int8 product");
+    static constant constexpr bool biased = false;
+    static constant constexpr bool factored = false;
+    static constant constexpr bool signed_scales = false;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+};
 #if SEISMIC_HAS_TENSOR_OPS
-// Unsigned 4-bit codes (`Fields<4>`): a lane's eight codes of one row and
-// block are one chunk, its byte x columns 2x (low nibble) and 2x + 1;
-// value = factor * scale code * code + bias factor * minimum code.
-template <typename FS, int EXPONENT, uint LOCAL_BITS, bool MIN, int BIAS_SIGN, typename F>
-struct int8<Packet<detail::Planes<4, 0>, detail::Unsigned,
-    detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, detail::LocalUnsigned<LOCAL_BITS>, 32u, MIN, BIAS_SIGN, 0u>, F>> {
+// Eight 4-bit nibbles of one packed word into two `uchar4` words in sequential
+// column order (`c0..c3`, `c4..c7`).
+inline void unpack_nibbles_sequential(uint w, thread uint &first, thread uint &second) {
+    const uint t0 = (w & 0x00ffu) | ((w & 0xff00u) << 8u);
+    const uint t1 = ((w >> 16u) & 0x00ffu) | ((w >> 8u) & 0x00ff0000u);
+    first = (t0 | (t0 << 4u)) & 0x0f0f0f0fu;
+    second = (t1 | (t1 << 4u)) & 0x0f0f0f0fu;
+}
+// Four 2-bit codes of byte `b` into one `uchar4` word in sequential order.
+inline uint unpack_2bit_sequential(uint b) {
+    const uint t = (b & 0x0fu) | ((b & 0xf0u) << 12u);
+    return (t & 0x00030003u) | ((t & 0x000c000cu) << 6u);
+}
+// Shared hierarchical coefficient reader (`GROUPS` local codes per 32-column
+// block across up to 8 blocks of a 256-column super-block).
+template <typename K, typename L, bool MIN, uint GROUPS, bool NEGATED>
+inline void hier_int8_coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+    thread float (&scale)[16], thread float (&bias)[8]) {
+    typename K::run run = K::start(row.row, row.geometry, block * K::packets);
+    factor = NEGATED ? -run.factor.scale(0) : run.factor.scale(0);
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        const uint field = K::next(run);
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < GROUPS; ++h) {
+            const float v = i < count ? L::value(K::scale_code(field, h)) : 0.0f;
+            scale[GROUPS * i + h] = NEGATED ? -v : v;
+        }
+        bias[i] = (MIN && i < count) ? run.factor.bias(0) * L::value(K::min_code(field, 0u)) : 0.0f;
+    }
+}
+// Linear 4- or 5-bit codes (`Fields<4>` with `HIGH <= 1` high bit plane),
+// unsigned or offset by Z, under hierarchical 32-column local scales
+// (`q4k`, `q5k`).
+template <uint HIGH, int Z, typename FS, int EXPONENT, uint LOCAL_BITS, typename L, bool MIN, int BIAS_SIGN, typename F>
+struct int8<Packet<detail::Planes<4, HIGH>, detail::Linear<0u, Z>,
+    detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, 32u, MIN, BIAS_SIGN, 0u>, F>> {
+    static_assert(HIGH <= 1u, "hierarchical nibble int8 takes 0 or 1 high-bit plane");
 private:
-    typedef detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, detail::LocalUnsigned<LOCAL_BITS>, 32u, MIN, BIAS_SIGN, 0u> K;
+    typedef detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, 32u, MIN, BIAS_SIGN, 0u> K;
     typedef detail::Fields<4> plane;
 
 public:
-    // Admitted where a factor of at most 16 bits times a byte code is exact
-    // in F32.
     static constant constexpr bool biased = MIN;
     static constant constexpr uint block_bytes = plane::unit_bytes;
-    static constant constexpr bool interleaved = true;
     static constant constexpr uint slot_bytes = plane::unit_bytes / 4u;
-    static constant constexpr uint high_block_bytes = 0, high_slot_bytes = 0;
-    static void slot(weight_bytes at, weight_bytes, thread char4 &first, thread char4 &second) {
-        uint even, odd;
-        split_nibbles(*slab::as<uint>(at), even, odd);
-        first = as_type<char4>(even);
-        second = as_type<char4>(odd);
-    }
-    // A block's scale is factor * scale code, exact in F32 (a 16-bit
-    // factor's significand times a code of at most 8 bits): the factor is
-    // the 256 columns' and the scales are the integer codes.
-    static constant constexpr bool factored = true;
-    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
-        thread float (&scale)[8], thread float (&bias)[8]) {
-        typename K::run run = K::start(row.row, row.geometry, block * K::packets);
-        factor = run.factor.scale(0);
-        // A block's bias, bias factor * minimum code, is exact in F32.
-        _Pragma("clang loop unroll(full)")
-        for (uint i = 0; i < 8; ++i) {
-            const uint field = K::next(run);
-            scale[i] = i < count ? float(K::scale_code(field, 0u)) : 0.0f;
-            bias[i] = (MIN && i < count) ? run.factor.bias(0) * float(K::min_code(field, 0u)) : 0.0f;
+    static constant constexpr uint high_block_bytes = HIGH * 4u, high_slot_bytes = HIGH;
+    static void slot(weight_bytes at, weight_bytes high_at, thread char4 &first, thread char4 &second) {
+        uint lo, hi;
+        unpack_nibbles_sequential(*slab::as<uint>(at), lo, hi);
+        if constexpr (HIGH != 0u) {
+            const uint hb = *high_at;
+            lo |= ((hb & 0x0fu) * 0x02040810u) & 0x10101010u;
+            hi |= ((hb >> 4u) * 0x02040810u) & 0x10101010u;
         }
+        first = as_type<char4>(lo) - char4(Z);
+        second = as_type<char4>(hi) - char4(Z);
+    }
+    static constant constexpr bool factored = true;
+    static constant constexpr bool signed_scales = !metal::is_same<L, detail::LocalUnsigned<LOCAL_BITS>>::value;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        hier_int8_coefficients<K, L, MIN, 1u, false>(row, block, count, factor, scale, bias);
     }
 };
-// Two's complement 8-bit codes (`Fields<8>`), a scale per block: a lane's
-// eight codes of one row and block are one chunk, in column order.
-template <typename S, uint STORAGE, typename F>
-struct int8<Packet<detail::Planes<8, 0>, detail::Twos, detail::Direct<S, 32u, false, STORAGE, 0>, F>> {
+// Codebook 4-bit codes (`Fields<4>`, `Table<ID>`) under hierarchical
+// 32-column local scales (`iq4xs`): byte table values + 128 in column order.
+template <uint ID, typename FS, int EXPONENT, uint LOCAL_BITS, typename L, int BIAS_SIGN, typename F>
+struct int8<Packet<detail::Planes<4, 0>, detail::Table<ID>,
+    detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, 32u, false, BIAS_SIGN, 0u>, F>> {
 private:
-    typedef detail::Direct<S, 32u, false, STORAGE, 0> K;
+    typedef detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, 32u, false, BIAS_SIGN, 0u> K;
+    typedef detail::Fields<4> plane;
+
+public:
+    static constant constexpr bool biased = false;
+    static constant constexpr uint block_bytes = plane::unit_bytes;
+    static constant constexpr uint slot_bytes = plane::unit_bytes / 4u;
+    static constant constexpr uint high_block_bytes = 0u, high_slot_bytes = 0u;
+    static void slot(weight_bytes at, weight_bytes, thread char4 &first, thread char4 &second) {
+        const uint2 words = detail::codebook_pair_words<ID>(*slab::as<uint>(at)) ^ uint2(0x80808080u);
+        first = as_type<char4>(words.x);
+        second = as_type<char4>(words.y);
+    }
+    static constant constexpr bool factored = true;
+    static constant constexpr bool signed_scales = !metal::is_same<L, detail::LocalUnsigned<LOCAL_BITS>>::value;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        hier_int8_coefficients<K, L, false, 1u, false>(row, block, count, factor, scale, bias);
+    }
+};
+// Linear 3-bit codes (`Planes<2, 1>`, offset by Z = 4 -> [-4..3]) under
+// hierarchical 16-code signed local scales (`q3k`, [-32..31]): both factor
+// and local scales are negated so (-code) * ls fits signed i8 [-128..124].
+template <int Z, typename FS, int EXPONENT, uint LOCAL_BITS, typename L, int BIAS_SIGN, typename F>
+struct int8<Packet<detail::Planes<2, 1>, detail::Linear<0u, Z>,
+    detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, 16u, false, BIAS_SIGN, 0u>, F>> {
+private:
+    typedef detail::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, 16u, false, BIAS_SIGN, 0u> K;
+    typedef detail::Fields<2> plane;
+
+public:
+    static constant constexpr bool biased = false;
+    static constant constexpr uint block_bytes = plane::unit_bytes;
+    static constant constexpr uint slot_bytes = plane::unit_bytes / 4u;
+    static constant constexpr uint high_block_bytes = 4u, high_slot_bytes = 1u;
+    static void slot(weight_bytes at, weight_bytes high_at, thread char4 &first, thread char4 &second) {
+        const uint raw = *slab::as<ushort>(at);
+        const uint hb = *high_at;
+        const uint u0 = unpack_2bit_sequential(raw & 0xffu);
+        const uint u1 = unpack_2bit_sequential(raw >> 8u);
+        const uint h0 = ((hb & 0x0fu) * 0x00810204u) & 0x04040404u;
+        const uint h1 = ((hb >> 4u) * 0x00810204u) & 0x04040404u;
+        first = as_type<char4>(u0 | h0) - char4(Z);
+        second = as_type<char4>(u1 | h1) - char4(Z);
+    }
+    static constant constexpr bool factored = true;
+    static constant constexpr bool signed_scales = !metal::is_same<L, detail::LocalUnsigned<LOCAL_BITS>>::value;
+    static constant constexpr bool negated = true;
+    static constant constexpr uint local_groups = 2u;
+    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        hier_int8_coefficients<K, L, false, 2u, true>(row, block, count, factor, scale, bias);
+    }
+};
+// Shared coefficient reader for unbiased direct scales (`GROUP >= 32`,
+// `GROUP % 32 == 0`; `K::at` folds `GROUP / 32` and `EXPONENT`).
+template <typename K>
+inline void direct_int8_coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+    thread float (&scale)[16], thread float (&bias)[8]) {
+    weight_bytes supers = row.geometry.super_at(row.row, 0ul);
+    factor = 1.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        scale[i] = i < count ? K::at(supers, block * 8u + i).scale(0) : 0.0f;
+        bias[i] = 0.0f;
+    }
+}
+// Two's complement 8-bit codes (`Fields<8>`), direct scales: a lane's eight
+// codes of one row and block are one chunk, in column order.
+template <typename S, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct int8<Packet<detail::Planes<8, 0>, detail::Twos, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
+private:
+    typedef detail::Direct<S, GROUP, false, STORAGE, EXPONENT> K;
     typedef detail::Fields<8> plane;
 
 public:
     static constant constexpr bool biased = false;
     static constant constexpr uint block_bytes = plane::unit_bytes;
-    static constant constexpr bool interleaved = false;
     static constant constexpr uint slot_bytes = plane::unit_bytes / 4u;
     static constant constexpr uint high_block_bytes = 0, high_slot_bytes = 0;
     static void slot(weight_bytes at, weight_bytes, thread char4 &first, thread char4 &second) {
@@ -673,15 +809,95 @@ public:
         second = as_type<char4>(words.y);
     }
     static constant constexpr bool factored = false;
+    static constant constexpr bool signed_scales = false;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
     static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
-        thread float (&scale)[8], thread float (&bias)[8]) {
-        weight_bytes supers = row.geometry.super_at(row.row, 0ul);
-        factor = 1.0f;
-        _Pragma("clang loop unroll(full)")
-        for (uint i = 0; i < 8; ++i) {
-            scale[i] = i < count ? K::at(supers, block * 8u + i).scale(0) : 0.0f;
-            bias[i] = 0.0f;
-        }
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        direct_int8_coefficients<K>(row, block, count, factor, scale, bias);
+    }
+};
+// Linear 4-bit codes (`Fields<4>`, unsigned or offset by Z), direct scales:
+// eight nibbles unpacked in sequential column order less Z (`q4g32s`).
+template <int Z, typename S, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct int8<Packet<detail::Planes<4, 0>, detail::Linear<0u, Z>, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
+private:
+    typedef detail::Direct<S, GROUP, false, STORAGE, EXPONENT> K;
+    typedef detail::Fields<4> plane;
+
+public:
+    static constant constexpr bool biased = false;
+    static constant constexpr uint block_bytes = plane::unit_bytes;
+    static constant constexpr uint slot_bytes = plane::unit_bytes / 4u;
+    static constant constexpr uint high_block_bytes = 0, high_slot_bytes = 0;
+    static void slot(weight_bytes at, weight_bytes, thread char4 &first, thread char4 &second) {
+        uint lo, hi;
+        unpack_nibbles_sequential(*slab::as<uint>(at), lo, hi);
+        first = as_type<char4>(lo) - char4(Z);
+        second = as_type<char4>(hi) - char4(Z);
+    }
+    static constant constexpr bool factored = false;
+    static constant constexpr bool signed_scales = false;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        direct_int8_coefficients<K>(row, block, count, factor, scale, bias);
+    }
+};
+// Linear 2-bit codes (`Fields<2>`, unsigned or offset by Z), direct scales:
+// a lane's eight codes are one 16-bit word in column order, less Z.
+template <int Z, typename S, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct int8<Packet<detail::Planes<2, 0>, detail::Linear<0u, Z>, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
+private:
+    typedef detail::Direct<S, GROUP, false, STORAGE, EXPONENT> K;
+    typedef detail::Fields<2> plane;
+
+public:
+    static constant constexpr bool biased = false;
+    static constant constexpr uint block_bytes = plane::unit_bytes;
+    static constant constexpr uint slot_bytes = plane::unit_bytes / 4u;
+    static constant constexpr uint high_block_bytes = 0, high_slot_bytes = 0;
+    static void slot(weight_bytes at, weight_bytes, thread char4 &first, thread char4 &second) {
+        const uint raw = *slab::as<ushort>(at);
+        first = as_type<char4>(unpack_2bit_sequential(raw & 0xffu)) - char4(Z);
+        second = as_type<char4>(unpack_2bit_sequential(raw >> 8u)) - char4(Z);
+    }
+    static constant constexpr bool factored = false;
+    static constant constexpr bool signed_scales = false;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        direct_int8_coefficients<K>(row, block, count, factor, scale, bias);
+    }
+};
+// Codebook 4-bit codes (`Fields<4>`, `Table<ID>`), direct scales:
+// `codebooks::pairs<ID>` maps each code byte to two values + 128 in column
+// order; flipping bit 7 yields exact signed bytes (`iq4g32s`, `mxfp4g32`).
+template <uint ID, typename S, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct int8<Packet<detail::Planes<4, 0>, detail::Table<ID>, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
+private:
+    typedef detail::Direct<S, GROUP, false, STORAGE, EXPONENT> K;
+    typedef detail::Fields<4> plane;
+
+public:
+    static constant constexpr bool biased = false;
+    static constant constexpr uint block_bytes = plane::unit_bytes;
+    static constant constexpr uint slot_bytes = plane::unit_bytes / 4u;
+    static constant constexpr uint high_block_bytes = 0, high_slot_bytes = 0;
+    static void slot(weight_bytes at, weight_bytes, thread char4 &first, thread char4 &second) {
+        const uint2 words = detail::codebook_pair_words<ID>(*slab::as<uint>(at)) ^ uint2(0x80808080u);
+        first = as_type<char4>(words.x);
+        second = as_type<char4>(words.y);
+    }
+    static constant constexpr bool factored = false;
+    static constant constexpr bool signed_scales = false;
+    static constant constexpr bool negated = false;
+    static constant constexpr uint local_groups = 1u;
+    static void coefficients(thread const Located &row, uint block, uint count, thread float &factor,
+        thread float (&scale)[16], thread float (&bias)[8]) {
+        direct_int8_coefficients<K>(row, block, count, factor, scale, bias);
     }
 };
 #endif

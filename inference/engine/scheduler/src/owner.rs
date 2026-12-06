@@ -36,12 +36,23 @@ use magnitude_executor::{
     ProgramFamily, RequestId, ResourceKind, ResourcePlan, StateBindings, SubmitError,
     BuiltForm, FrontGrant, FrontPass, GuessKind, SubmitFailure, WorkKind, Yielded,
 };
-use magnitude_executor::memory::ledger::Relief;
+use magnitude_executor::memory::ledger::{CacheKind, Relief};
 use magnitude_family_contracts::PreparedModelInput;
 use magnitude_generation::{
-    FinishReason, Generation, InputLayout, MethodCheckpoint, OutputToken, PrefixReuse, RoundStart,
-    StartedRound, TimedLaunch,
+    FinishReason, Generation, InputLayout, MethodCheckpoint, MethodChoice, OutputToken,
+    PrefixReuse, RoundStart, StartedRound, TimedLaunch,
 };
+
+/// Idle cache kinds protected from relief while opening a request in
+/// `Service::make_resident`.
+fn make_resident_excluded(uses_drafter: bool, needs_vision: bool) -> &'static [CacheKind] {
+    match (uses_drafter, needs_vision) {
+        (true, true) => &[CacheKind::Drafter, CacheKind::Vision],
+        (true, false) => &[CacheKind::Drafter],
+        (false, true) => &[CacheKind::Vision],
+        (false, false) => &[],
+    }
+}
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
@@ -1072,11 +1083,13 @@ impl Launch {
 
 fn classify_domain_error(error: DomainError) -> RequestError {
     match error {
-        DomainError::Capacity(error) => RequestError::Capacity(ServiceCapacityError {
-            resource: CapacityResource::Execution(error.resource),
-            required: error.required,
-            available: error.available,
-        }),
+        DomainError::Capacity(error) | DomainError::Submit(SubmitError::Capacity(error)) => {
+            RequestError::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(error.resource),
+                required: error.required,
+                available: error.available,
+            })
+        }
         DomainError::Input(error) => RequestError::Input(error),
         DomainError::State(error) => RequestError::State(error),
         DomainError::Device(error) | DomainError::Submit(SubmitError::Device(error)) => {
@@ -1464,6 +1477,12 @@ impl ReadingState {
     }
 }
 
+/// Maximum interval between synchronous OS/driver memory readings during
+/// steady-state decode when our own `holdings_generation()` has not moved
+/// (external pressure, completed resizes, owed readings, and holdings changes
+/// still trigger an immediate read).
+const STEADY_MEMORY_READ_INTERVAL: Duration = Duration::from_millis(250);
+
 /// What a loaded model's owner holds of its memory between flights
 /// ([`between_flights`]): the expert bank's running resizes, the load's
 /// newly stored measures, and whether new work waits on a real shortage.
@@ -1484,6 +1503,9 @@ pub struct BetweenFlights {
     /// reading: lets a pure speculative `Head` flight boundary skip redundant
     /// synchronous OS/driver reads when our own holdings did not change.
     last_read_holdings: Option<u64>,
+    /// Wall-clock time of the last completed memory reading, used to bound
+    /// external-pressure polling during steady-state decode.
+    last_read_at: Option<Instant>,
 }
 
 impl BetweenFlights {
@@ -1508,7 +1530,20 @@ impl BetweenFlights {
             admission_waits: false,
             reading: ReadingState::Owed,
             last_read_holdings: None,
+            last_read_at: None,
         }
+    }
+    /// Whether a flight boundary should perform a synchronous OS/driver memory
+    /// read: true whenever our own `holdings_generation()` moved since the last
+    /// completed reading, or (when `allow_steady`) once `STEADY_MEMORY_READ_INTERVAL`
+    /// has elapsed since the last reading. External pressure, completed resizes,
+    /// and owed readings still force a read inside `observe_memory`.
+    fn boundary_read_due(&self, holdings: u64, allow_steady: bool) -> bool {
+        let steady_due = allow_steady
+            && self
+                .last_read_at
+                .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL);
+        self.last_read_holdings != Some(holdings) || steady_due
     }
 }
 
@@ -2229,13 +2264,18 @@ impl<F: ProgramFamily> Service<F> {
         // completion event returns the worker here only after it has applied
         // the controls and events that arrived during the flight.
         let mut submitted = false;
+        let mut deferred_boundary = false;
         loop {
             pipeline = match pipeline {
                 Pipeline::InFlight(round, mut active) => {
                     if submitted || !active.flight.completion().is_complete() {
+                        // A routine flight-boundary memory probe runs here in
+                        // the shadow of the submitted GPU flight rather than
+                        // stalling the next submission on the critical path.
+                        let boundary = std::mem::take(&mut deferred_boundary);
                         // The round's members end with a fatal error, not
                         // dropped with the round.
-                        if let Err(error) = self.step(None, false) {
+                        if let Err(error) = self.step(None, boundary) {
                             return Err((Some(round.members), error));
                         }
                         unload |= std::mem::take(&mut self.unloaded);
@@ -2244,10 +2284,11 @@ impl<F: ProgramFamily> Service<F> {
                         }
                         return Ok((Pipeline::InFlight(round, active), self.ran(true, unload)));
                     }
-                    // Reconciling reads memory at the flight's boundary and
-                    // submits the round's next flight.
+                    // Reconciling runs in-memory boundary bookkeeping and
+                    // submits the round's next flight; routine OS/driver reads
+                    // run in the shadow of that flight above.
                     submitted = true;
-                    self.reconcile(round, active)?
+                    self.reconcile(round, active, &mut deferred_boundary)?
                 }
                 Pipeline::Idle(mut bindings) => {
                     let t_step = self.pre_submit.is_some().then(Instant::now);
@@ -2279,6 +2320,14 @@ impl<F: ProgramFamily> Service<F> {
                         }
                         Selected::Retry => Pipeline::Idle(bindings),
                         Selected::Empty => {
+                            if std::mem::take(&mut deferred_boundary) {
+                                self.step(Some(&mut bindings), true).map_err(|error| (None, error))?;
+                                unload |= std::mem::take(&mut self.unloaded);
+                                if unload {
+                                    self.publish_ready().map_err(|error| (None, error))?;
+                                    return Ok((Pipeline::Idle(bindings), self.ran(false, true)));
+                                }
+                            }
                             // Waiting for work is no launch's service.
                             self.domain.host_idle();
                             self.pre_submit = None;
@@ -2411,9 +2460,10 @@ trait MemoryStep: MemoryHost + Sized {
                 let reading = self.domain().read_memory(after_idle, &evictable, relief_boundary).map_err(classify_domain_error)?;
                 match reading {
                     MemoryReading::Read(read) => {
-                        let holdings = self.domain().holdings_generation();
+                        let holdings = self.domain().byte_holdings_generation();
                         self.memory().reading.on_read();
                         self.memory().last_read_holdings = Some(holdings);
+                        self.memory().last_read_at = Some(Instant::now());
                         Some(read)
                     }
                     // A change off this thread stood beside the sample: its
@@ -2737,6 +2787,17 @@ trait MemoryStep: MemoryHost + Sized {
         bindings: &mut StateBindings,
         first: Result<T, DomainError>,
         preempting: bool,
+        attempt: impl FnMut(&mut Self, &mut StateBindings) -> Result<Result<T, DomainError>, RequestError>,
+    ) -> Result<Relieved<T>, RequestError> {
+        self.relieve_excluding(bindings, first, preempting, |_| &[], attempt)
+    }
+
+    fn relieve_excluding<T>(
+        &mut self,
+        bindings: &mut StateBindings,
+        first: Result<T, DomainError>,
+        preempting: bool,
+        mut excluded: impl FnMut(&Self) -> &'static [CacheKind],
         mut attempt: impl FnMut(&mut Self, &mut StateBindings) -> Result<Result<T, DomainError>, RequestError>,
     ) -> Result<Relieved<T>, RequestError> {
         let mut current = first;
@@ -2763,8 +2824,10 @@ trait MemoryStep: MemoryHost + Sized {
                         } else {
                             let lacks = capacity.lacks();
                             let evictable = self.evictable();
+                            let excluded_kinds = excluded(self);
                             let allow = match preempting {
                                 true => Relief::CacheAndRequests(&evictable),
+                                false if !excluded_kinds.is_empty() => Relief::CacheExcluding(excluded_kinds),
                                 false => Relief::CacheOnly,
                             };
                             match self.domain().plan_relief_excluding(capacity.resource, lacks, allow, &exhausted) {
@@ -2817,7 +2880,9 @@ impl<H: MemoryHost> MemoryStep for H {}
 /// that drives the domain below the scheduler at each of its own, each of
 /// which is a flight's boundary.
 pub fn between_flights<H: MemoryHost>(host: &mut H, bindings: Option<&mut StateBindings>) -> Result<bool, RequestError> {
-    host.observe(bindings, true).map(|observed| observed.unload)
+    let holdings = host.domain().byte_holdings_generation();
+    let boundary = host.memory().boundary_read_due(holdings, true);
+    host.observe(bindings, boundary).map(|observed| observed.unload)
 }
 
 /// The one relief of a claim short of memory, for every host: from its
@@ -3278,7 +3343,47 @@ impl<F: ProgramFamily> Service<F> {
                 Ok(this.domain.open_state_at(unchained, id, from, rows).map(|encodes| Some((hit, encodes))))
             };
         let first = open(self, bindings).map_err(fatal)?;
-        let relieved = self.relieve(bindings, first, false, open).map_err(fatal)?;
+        // Protect the idle drafter only when this request actually uses
+        // drafting (not `MethodChoice::Plain`), and protect the idle vision
+        // encoder only when the request's current resume position still has
+        // uncached/unencoded image spans that require vision encoding.
+        // Re-evaluated on each relief iteration because an earlier eviction can
+        // drop the prefix cache entry that previously covered an image span.
+        let uses_drafter = generation.method_choice() != MethodChoice::Plain;
+        let needs_vision = |this: &Self| -> bool {
+            let from = prefix
+                .then(|| {
+                    this.prefix_cache
+                        .peek(PrefixPath::of(&generation), generation.resume_bound())
+                })
+                .flatten()
+                .map(|(entry, position)| (entry.state(), position));
+            this.domain.request_needs_vision_encode(id, from)
+        };
+        let mut relieved = self
+            .relieve_excluding(
+                bindings,
+                first,
+                false,
+                |this| make_resident_excluded(uses_drafter, needs_vision(this)),
+                open,
+            )
+            .map_err(fatal)?;
+        // Tight-VRAM / long-context fallback: if protecting the optional idle
+        // drafter still left the request short of capacity (with no pending
+        // async relief), retry allowing `CacheKind::Drafter` eviction while
+        // continuing to protect `CacheKind::Vision` whenever encoding is needed.
+        if uses_drafter && !relieved.pending && matches!(relieved.current, Err(DomainError::Capacity(_))) {
+            relieved = self
+                .relieve_excluding(
+                    bindings,
+                    relieved.current,
+                    false,
+                    |this| make_resident_excluded(false, needs_vision(this)),
+                    open,
+                )
+                .map_err(fatal)?;
+        }
         let (hit, encodes) = match relieved.current {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
@@ -3470,6 +3575,11 @@ impl<F: ProgramFamily> Service<F> {
                     bindings = returned;
                     match error {
                         DomainError::Input(error) => self.refuse(&mut round, &group_, RequestError::Input(error)),
+                        DomainError::Capacity(capacity) => self.refuse(
+                            &mut round,
+                            &group_,
+                            classify_domain_error(DomainError::Capacity(capacity)),
+                        ),
                         other => return Err((Some(round.members), classify_domain_error(other))),
                     }
                 }
@@ -3670,7 +3780,12 @@ impl<F: ProgramFamily> Service<F> {
     }
 
     /// Reconcile the completed group and take back the bindings.
-    fn reconcile(&mut self, mut round: Round, active: ActiveGroup<F>) -> Result<Pipeline<F>, Fatal> {
+    fn reconcile(
+        &mut self,
+        mut round: Round,
+        active: ActiveGroup<F>,
+        deferred_boundary: &mut bool,
+    ) -> Result<Pipeline<F>, Fatal> {
         let ActiveGroup {
             flight,
             operations,
@@ -3720,19 +3835,22 @@ impl<F: ProgramFamily> Service<F> {
             }
         };
         self.epoch.advance();
-        // The flight's boundary: memory is read once here. A pure speculative
-        // `Head` flight runs between two `Target` flights without changing our
-        // own holdings; skip its redundant synchronous OS/driver probe unless
-        // our holdings moved (pressure, completed resizes, and owed readings
-        // still trigger a read inside `observe_memory`).
-        let holdings = self.domain().holdings_generation();
-        let boundary = !is_head || self.memory().last_read_holdings != Some(holdings);
+        // The flight's boundary: run cheap in-memory bookkeeping (and any
+        // urgent read from pressure, completed resizes, or owed readings)
+        // before launching the next flight, and defer routine OS/driver probes
+        // (`boundary_read_due`) until the next flight is in flight on the GPU
+        // (or the scheduler parks idle).
+        let holdings = self.domain().byte_holdings_generation();
+        let boundary = self.memory().boundary_read_due(holdings, !is_head);
         let t_step = self.pre_submit.is_some().then(Instant::now);
-        if let Err(error) = self.step(Some(&mut bindings), boundary) {
+        if let Err(error) = self.step(Some(&mut bindings), false) {
             return Err((Some(round.members), error));
         }
         if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
             trace.step_boundary += t.elapsed();
+        }
+        if boundary && self.memory().boundary_read_due(holdings, !is_head) {
+            *deferred_boundary = true;
         }
         if self.unloaded {
             // The unload terminated every request outside the round; the
@@ -6242,7 +6360,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let observed = service.observe(Some(&mut bindings), true).unwrap();
         assert!(!observed.unload);
         let readings_after_target = service.domain.readings_generation();
-        assert_eq!(service.memory.last_read_holdings, Some(service.domain.holdings_generation()));
+        assert_eq!(service.memory.last_read_holdings, Some(service.domain.byte_holdings_generation()));
 
         // Pure Head boundary with unchanged holdings (`boundary = false`):
         // skips OS/driver `read_memory()` and completes in < 100 µs.
@@ -6835,5 +6953,77 @@ mod front_rows_tests {
             Reservation::Returned(_) => panic!("must clamp allowance instead of stalling in AwaitingCredit"),
             Reservation::Composed(..) => panic!("unexpected composed work"),
         }
+    }
+
+    /// Regression test for Issue #370 (Root Cause 5 — Error Classification):
+    /// a Seismic `AllocationCapacity` refusal during submission must surface as
+    /// `SubmitError::Capacity` -> `DomainError::Capacity` -> non-fatal
+    /// `RequestError::Capacity(Execution(DeviceMemory))` and NEVER as
+    /// `DeviceError` / fatal model unload.
+    #[test]
+    fn allocation_capacity_submit_error_is_non_fatal_capacity_not_device_lost() {
+        let submit_err = magnitude_executor::SubmitError::Capacity(
+            magnitude_executor::CapacityError::new(
+                magnitude_executor::ResourceKind::DeviceMemory,
+                40_370_176,
+                34_000_000,
+            ),
+        );
+        assert!(
+            !submit_err.is_device_lost(),
+            "AllocationCapacity must never classify as DeviceLost"
+        );
+        assert!(
+            matches!(
+                submit_err,
+                magnitude_executor::SubmitError::Capacity(ref c)
+                    if c.resource == magnitude_executor::ResourceKind::DeviceMemory
+                        && c.required == 40_370_176
+                        && c.available == 34_000_000
+            ),
+            "expected SubmitError::Capacity(DeviceMemory), got {submit_err:?}"
+        );
+
+        let domain_err = magnitude_executor::DomainError::from(submit_err.clone());
+        assert!(
+            !super::is_fatal(&domain_err),
+            "DomainError::Capacity must NOT be fatal (must not unload the model)"
+        );
+        assert!(
+            !super::is_fatal(&magnitude_executor::DomainError::Submit(submit_err)),
+            "DomainError::Submit(SubmitError::Capacity) must NOT be fatal"
+        );
+
+        let classified = super::classify_domain_error(domain_err);
+        assert!(
+            matches!(
+                classified,
+                crate::publication::RequestError::Capacity(ref c)
+                    if c.resource
+                        == crate::publication::CapacityResource::Execution(
+                            magnitude_executor::ResourceKind::DeviceMemory
+                        )
+                        && c.required == 40_370_176
+                        && c.available == 34_000_000
+            ),
+            "AllocationCapacity must classify as RequestError::Capacity, got {classified:?}"
+        );
+    }
+
+    #[test]
+    fn make_resident_excluded_protects_only_used_drafter_and_uncached_vision() {
+        use magnitude_executor::memory::ledger::CacheKind;
+
+        // Plain request with no vision encode protects neither Drafter nor Vision.
+        assert_eq!(super::make_resident_excluded(false, false), &[]);
+        // Plain request with uncached image span protects Vision only (Drafter evictable).
+        assert_eq!(super::make_resident_excluded(false, true), &[CacheKind::Vision]);
+        // Drafting request with cached/no image spans protects Drafter only (Vision evictable).
+        assert_eq!(super::make_resident_excluded(true, false), &[CacheKind::Drafter]);
+        // Drafting request with uncached image span protects both Drafter and Vision.
+        assert_eq!(
+            super::make_resident_excluded(true, true),
+            &[CacheKind::Drafter, CacheKind::Vision]
+        );
     }
 }

@@ -1,4 +1,5 @@
 import { ChatPage } from "./components/chat"
+import { ErrorBoundary } from "./components/error-boundary"
 import { ErrorNotice, NoticeAction } from "./components/error-notice"
 import { RestartNotice, reachableAt, restartReason } from "./components/restart-notice"
 import { SkeletonLine, ConnectionsSkeleton } from "./components/page-skeletons"
@@ -464,14 +465,30 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             <Button variant="ghost" size="icon-sm" aria-label="Back" className="-ml-2" onClick={() => setLocations(false)}><ArrowLeftIcon /></Button>
             <h2 className="truncate text-sm font-semibold">Model locations</h2>
           </div>
-          <ModalBody><ModelLocationsView /></ModalBody>
+          <ModalBody>
+            <ErrorBoundary
+              resetKey="locations"
+              title="This section couldn’t be displayed"
+              description="Try again, or switch to another Settings section."
+              actionLabel="Try again"
+            >
+              <ModelLocationsView />
+            </ErrorBoundary>
+          </ModalBody>
         </> : <ModalBody>
-          {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
-          {tab === "chat" && <ChatModelSettings />}
-          {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
-          {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
-          {tab === "usage" && <ServingUsage />}
-          {tab === "about" && <><SettingsGroup><AboutRow /></SettingsGroup>{remote && <SettingsGroup label="This browser"><SignOutRow /></SettingsGroup>}</>}
+          <ErrorBoundary
+            resetKey={tab}
+            title="This section couldn’t be displayed"
+            description="Try again, or switch to another Settings section."
+            actionLabel="Try again"
+          >
+            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
+            {tab === "chat" && <ChatModelSettings />}
+            {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
+            {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
+            {tab === "usage" && <ServingUsage />}
+            {tab === "about" && <><SettingsGroup><AboutRow /></SettingsGroup>{remote && <SettingsGroup label="This browser"><SignOutRow /></SettingsGroup>}</>}
+          </ErrorBoundary>
         </ModalBody>}
       </div>
     </div>

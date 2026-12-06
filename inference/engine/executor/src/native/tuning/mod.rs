@@ -2466,7 +2466,7 @@ impl ModelInputs<'_> {
                 residual,
             )) => {
                 let source = crate::operators::sublayer_source(input).map_err(|error| error.to_string())?;
-                let [(_, parts), (_, norm)] = source.form(Self::streams(residual)?).dimensions(width);
+                let [(_, parts), (_, norm)] = source.form().dimensions(width);
                 Ok((parts, norm))
             }
             _ => Ok((1, width)),
@@ -2487,10 +2487,7 @@ impl ModelInputs<'_> {
                     .and_then(|head| head.blocks.get(index as usize))
                     .ok_or("head readout scope is absent")?;
                 match &block.residual {
-                    magnitude_family_contracts::ResidualForm::HyperConnections(form) => InputForm {
-                        parts: form.streams,
-                        normalized: false,
-                    },
+                    magnitude_family_contracts::ResidualForm::HyperConnections(_) => InputForm::PLAIN,
                     _ => InputForm::SINGLE,
                 }
             }
@@ -6312,6 +6309,7 @@ mod estimated_times_tests {
             function: 0,
             scopes: Vec::new(),
             epsilon: 1e-6,
+            pre_normed: false,
         };
         let dense_up = cases::DenseUpTuning {
             hidden: 2304,
@@ -6483,6 +6481,7 @@ mod estimated_times_tests {
             function: 0,
             scopes: Vec::new(),
             epsilon: 1e-6,
+            pre_normed: false,
         };
         // Simulate CPU specialization statics (`GS`, `US` only — no `H` or `F`).
         let cpu_statics = BTreeMap::from([("GS".into(), 0), ("US".into(), 0)]);

@@ -3561,6 +3561,27 @@ impl ModelLoadPlan {
         Ok(allocations)
     }
 
+    /// Largest single device/upload allocation required to import and hold this
+    /// load's weights: every resident non-bank weight tensor, every expert bank
+    /// single allocation (lent records, unpooled buffers, pool blocks), and
+    /// each component's peak single-tensor upload buffer.
+    pub fn largest_single_device_allocation(&self) -> Result<u64, String> {
+        let mut largest = self
+            .non_bank_device_allocations()?
+            .into_iter()
+            .map(|(_, bytes)| bytes)
+            .max()
+            .unwrap_or(0);
+        if let Some(bank) = &self.bank {
+            largest = largest.max(bank.largest_single_allocation()?);
+        }
+        largest = largest
+            .max(self.target_upload_peak_bytes())
+            .max(self.head_upload_peak_bytes())
+            .max(self.vision_upload_peak_bytes());
+        Ok(largest)
+    }
+
     /// Offer lossless bounded-selection views of the target's output
     /// projection where every reader of it can read them at no loss: a Q8_0
     /// projection without a soft cap. Indexed policies require the

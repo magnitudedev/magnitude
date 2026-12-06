@@ -247,12 +247,14 @@ void attention_decode_k8v4_partial() {
 
     // Plane 0 (the key) and plane 1 (the value) append from subgroups 0 and 1
     // (SIMDS >= 2), which no hardware subgroup splits.
-    if (ATTENTION_FRESH && part == 0u) {
-        const int destination = element_i32_at(destinations + row * 4ul);
-        if (destination >= 0 && SEISMIC_HARDWARE_SUBGROUP < 2u) {
-            float x[ATTENTION_E];
-            history_fresh_row(sg == 0u, row, kv_head, lane, x);
-            history_hold(h, sg == 0u, destination, kv_head, lane, false, x);
+    if (ATTENTION_FRESH) {
+        if (part == 0u) {
+            const int destination = element_i32_at(destinations + row * 4ul);
+            if (destination >= 0 && SEISMIC_HARDWARE_SUBGROUP < 2u) {
+                float x[ATTENTION_E];
+                history_fresh_row(sg == 0u, row, kv_head, lane, x);
+                history_hold(h, sg == 0u, destination, kv_head, lane, false, x);
+            }
         }
     }
 
@@ -393,84 +395,93 @@ void attention_decode_k8v4_partial() {
             const uint position = range.x + batch * ATTENTION_KEYS;
             const uint n = position < range.y ? min(ATTENTION_KEYS, range.y - position) : 0u;
             const uint hist_n = position < hist_end ? min(ATTENTION_KEYS, hist_end - position) : 0u;
-            uint batch_fresh_steps = 0u;
-            if (ATTENTION_FRESH && partition_hi > fresh_first) {
-                uint max_fresh = 0u;
-                for (uint group = 0u; group < attention_key_groups(); ++group) {
-                    const uvec2 keys = attention_key_range(partition_lo, partition_hi, group);
-                    const uint b_lo = keys.x + batch * ATTENTION_KEYS;
-                    const uint b_hi = min(keys.y, b_lo + ATTENTION_KEYS);
-                    if (b_lo < b_hi && b_hi > fresh_first)
-                        max_fresh = max(max_fresh, b_hi - max(b_lo, fresh_first));
+            if (ATTENTION_FRESH) {
+                uint batch_fresh_steps = 0u;
+                if (partition_hi > fresh_first) {
+                    uint max_fresh = 0u;
+                    for (uint group = 0u; group < attention_key_groups(); ++group) {
+                        const uvec2 keys = attention_key_range(partition_lo, partition_hi, group);
+                        const uint b_lo = keys.x + batch * ATTENTION_KEYS;
+                        const uint b_hi = min(keys.y, b_lo + ATTENTION_KEYS);
+                        if (b_lo < b_hi && b_hi > fresh_first)
+                            max_fresh = max(max_fresh, b_hi - max(b_lo, fresh_first));
+                    }
+                    batch_fresh_steps = (max_fresh + HISTORY_FRESH_KEYS - 1u) / HISTORY_FRESH_KEYS;
                 }
-                batch_fresh_steps = (max_fresh + HISTORY_FRESH_KEYS - 1u) / HISTORY_FRESH_KEYS;
-            }
-            if (batch_fresh_steps == 0u) {
+                if (batch_fresh_steps == 0u) {
+                    history_source first, own_source;
+                    const bool contiguous =
+                        decode_keywise_history(c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source);
+                    history_keywise_absorb(n, contiguous, own_source, first.key_row, first.key_pairs, key_stride,
+                        first.value_row, first.value_pairs, value_stride, pair_stride, staging, prepared, sums, head0,
+                        weights, maximum, denominator, result);
+                } else {
+                    const uint fresh_n = n - hist_n;
+                    const uint64_t fresh_row0 =
+                        uint64_t(fresh_lo) + uint(fresh_n > 0u ? position + hist_n - fresh_first : 0u);
+                    const uint hist_last = max(hist_n, 1u) - 1u;
+                    history_source first = fallback, own_source = fallback;
+                    bool contiguous = true;
+                    float score[ATTENTION_HEADS];
+                    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g)
+                        score[g] = 0.0;
+                    if (has_history) {
+                        contiguous = decode_keywise_history(
+                            c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source);
+                        history_keywise_score(hist_last, contiguous, own_source, first.key_row, key_stride,
+                            stored_offset(first.key_pairs, uint64_t(min(lane, hist_last)) * pair_stride), staging,
+                            prepared, sums, head0, score);
+                    }
+                    for (uint step = 0u; step < batch_fresh_steps; ++step) {
+                        const uint step_base = step * HISTORY_FRESH_KEYS;
+                        const uint step_n = fresh_n > step_base ? min(HISTORY_FRESH_KEYS, fresh_n - step_base) : 0u;
+                        subgroupBarrier();
+                        // The hardware subgroup encodes the most keys any of
+                        // its logical subgroups has; one past its own encodes
+                        // its batch row, which exists, and stores nothing.
+                        bool live;
+                        for (uint j = 0u; seismic_steer(live, j < step_n); ++j) {
+                            uint w[HISTORY_LANE_WORDS];
+                            vec2 sz;
+                            decode_fresh_codes(true, live ? fresh_row0 + step_base + j : row, kv_head, w, sz);
+                            history_keywise_fresh_key(j, w, sz, staging, live);
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        if (lane >= hist_n + step_base && lane < hist_n + step_base + step_n)
+                            history_keywise_fresh_score(lane - hist_n - step_base, staging, prepared, sums, head0, score);
+                    }
+                    attention_keywise_softmax(n, score, weights, maximum, denominator, result);
+                    if (has_history) {
+                        if (ATTENTION_W < 512u) {
+                            uvec4 codes[HISTORY_VALUE_PIECES];
+                            uint coefficients[HISTORY_PAIRS];
+                            history_keywise_value_load(hist_last, contiguous, own_source, first.value_row, value_stride,
+                                first.value_pairs, pair_stride, codes, coefficients);
+                            history_keywise_value_store(contiguous, codes, coefficients, staging);
+                        } else {
+                            history_keywise_value_stage(hist_last, contiguous, own_source, first.value_row, value_stride,
+                                first.value_pairs, pair_stride, staging);
+                        }
+                    }
+                    bool live;
+                    for (uint j = 0u; seismic_steer(live, j < fresh_n); ++j) {
+                        uint w[HISTORY_LANE_WORDS];
+                        vec2 sz;
+                        decode_fresh_codes(false, live ? fresh_row0 + j : row, kv_head, w, sz);
+                        history_keywise_fresh_value(hist_n + j, w, sz, staging, live);
+                    }
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                    history_keywise_values(n, staging, weights, result);
+                }
+            } else {
                 history_source first, own_source;
                 const bool contiguous =
                     decode_keywise_history(c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source);
                 history_keywise_absorb(n, contiguous, own_source, first.key_row, first.key_pairs, key_stride,
                     first.value_row, first.value_pairs, value_stride, pair_stride, staging, prepared, sums, head0,
                     weights, maximum, denominator, result);
-            } else {
-                const uint fresh_n = n - hist_n;
-                const uint64_t fresh_row0 =
-                    uint64_t(fresh_lo) + uint(fresh_n > 0u ? position + hist_n - fresh_first : 0u);
-                const uint hist_last = max(hist_n, 1u) - 1u;
-                history_source first = fallback, own_source = fallback;
-                bool contiguous = true;
-                float score[ATTENTION_HEADS];
-                [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g)
-                    score[g] = 0.0;
-                if (has_history) {
-                    contiguous = decode_keywise_history(
-                        c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source);
-                    history_keywise_score(hist_last, contiguous, own_source, first.key_row, key_stride,
-                        stored_offset(first.key_pairs, uint64_t(min(lane, hist_last)) * pair_stride), staging,
-                        prepared, sums, head0, score);
-                }
-                for (uint step = 0u; step < batch_fresh_steps; ++step) {
-                    const uint step_base = step * HISTORY_FRESH_KEYS;
-                    const uint step_n = fresh_n > step_base ? min(HISTORY_FRESH_KEYS, fresh_n - step_base) : 0u;
-                    subgroupBarrier();
-                    // The hardware subgroup encodes the most keys any of
-                    // its logical subgroups has; one past its own encodes
-                    // its batch row, which exists, and stores nothing.
-                    bool live;
-                    for (uint j = 0u; seismic_steer(live, j < step_n); ++j) {
-                        uint w[HISTORY_LANE_WORDS];
-                        vec2 sz;
-                        decode_fresh_codes(true, live ? fresh_row0 + step_base + j : row, kv_head, w, sz);
-                        history_keywise_fresh_key(j, w, sz, staging, live);
-                    }
-                    subgroupMemoryBarrierShared();
-                    subgroupBarrier();
-                    if (lane >= hist_n + step_base && lane < hist_n + step_base + step_n)
-                        history_keywise_fresh_score(lane - hist_n - step_base, staging, prepared, sums, head0, score);
-                }
-                attention_keywise_softmax(n, score, weights, maximum, denominator, result);
-                if (has_history) {
-                    if (ATTENTION_W < 512u) {
-                        uvec4 codes[HISTORY_VALUE_PIECES];
-                        uint coefficients[HISTORY_PAIRS];
-                        history_keywise_value_load(hist_last, contiguous, own_source, first.value_row, value_stride,
-                            first.value_pairs, pair_stride, codes, coefficients);
-                        history_keywise_value_store(contiguous, codes, coefficients, staging);
-                    } else {
-                        history_keywise_value_stage(hist_last, contiguous, own_source, first.value_row, value_stride,
-                            first.value_pairs, pair_stride, staging);
-                    }
-                }
-                bool live;
-                for (uint j = 0u; seismic_steer(live, j < fresh_n); ++j) {
-                    uint w[HISTORY_LANE_WORDS];
-                    vec2 sz;
-                    decode_fresh_codes(false, live ? fresh_row0 + j : row, kv_head, w, sz);
-                    history_keywise_fresh_value(hist_n + j, w, sz, staging, live);
-                }
-                subgroupMemoryBarrierShared();
-                subgroupBarrier();
-                history_keywise_values(n, staging, weights, result);
             }
         }
     } else {

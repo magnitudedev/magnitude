@@ -13,7 +13,8 @@
 //! the unsafe generated entry contract.
 
 pub use seismic_compiler::errors::{
-    CheckedBundleError, ExecutionError, InvocationError, PreparationError, TargetError,
+    CheckedBundleError, ExecutionError, InvocationError, PreparationError, RefusalReading,
+    TargetError,
 };
 pub use seismic_compiler::feedback::{
     EvaluationMethod, FeedbackOptions, FeedbackReport, InvocationRange, InvocationScope,
@@ -182,7 +183,7 @@ pub mod memory {
         enter_no_blocking_allocation,
     };
 }
-pub use seismic_runtime::probes::{carry as carry_probe_results, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_LIMIT};
+pub use seismic_runtime::probes::{carry as carry_probe_results, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
 /// What a native declaration reads of the device it runs on, `device.NAME`,
 /// and how each backend establishes it.
 pub use seismic_lang::device;
@@ -2248,6 +2249,16 @@ impl Tensor {
             },
         )
     }
+    /// A zero-filled device-local mirror paired with an authoritative
+    /// host-addressed `host` tensor of identical layout. GPU kernels read the
+    /// device allocation while host-evaluated launch conditions read `host`.
+    pub fn mirrored(charges: &Charges, host: &Tensor) -> Result<Tensor, TensorError> {
+        seismic_runtime::api::tensor::TensorInner::mirrored(charges.inner(), &host.inner).map(
+            |inner| Tensor {
+                inner: Arc::new(inner),
+            },
+        )
+    }
     /// A zero-filled owned tensor whose records' address table, which a
     /// native record port binds them through, is formed with it through
     /// `charges` and held with its storage: a view of a run of its records
@@ -3665,6 +3676,25 @@ impl NativeGraphMetadata {
         self.inner.timeline(node)
     }
 
+    /// A conditional publication node after every node enqueued so far
+    /// (`NativeGraph::publish_under`).
+    pub fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<timeline::Parks>, NativeGraphMetadataError> {
+        let conditions: Vec<_> = conditions
+            .iter()
+            .map(|&(port, index, encoded)| seismic_runtime::native::graph::NodeCondition {
+                port: port.inner,
+                index,
+                encoded,
+            })
+            .collect();
+        self.inner
+            .publish_under(&conditions)
+            .map_err(NativeGraphMetadataError::Workflow)
+    }
+
     /// A span mark after every node enqueued so far, its ordinal returned
     /// (`NativeGraph::span_mark`).
     pub fn span_mark(&mut self) -> usize {
@@ -4377,6 +4407,24 @@ impl NativeGraph {
         self.inner.timeline(node)
     }
 
+    /// A publication node (`timeline::Publish`) after every node enqueued so
+    /// far, gated on the conjunction of `conditions` rather than the
+    /// immediately preceding node's encoding.
+    pub fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<timeline::Parks>, WorkflowError> {
+        let conditions: Vec<_> = conditions
+            .iter()
+            .map(|&(port, index, encoded)| seismic_runtime::native::graph::NodeCondition {
+                port: port.inner,
+                index,
+                encoded,
+            })
+            .collect();
+        self.inner.publish_under(&conditions)
+    }
+
     /// A span mark after every node enqueued so far, its ordinal returned: a
     /// boundary of the plan's calls where a sampled run
     /// ([`ReadyNativeGraphRun::queue_sampled`]) stamps the device's time, so
@@ -4808,6 +4856,11 @@ impl NativeGraphFamily {
     pub fn cap_decode_flights(&self, flights: usize) -> Result<(), TensorError> {
         self.inner.cap_decode_flights(flights)
     }
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// flight on CUDA when multiple decode plans share a layout.
+    pub fn try_set_decode_copies(&self, copies: usize) -> bool {
+        self.inner.try_set_decode_copies(copies)
+    }
     /// Record, ahead of it, every graph its decode launch replays that is
     /// not kept, once the device's queued work has drained (CUDA's; other
     /// backends record at a shape's first use, with no wait): a step of it
@@ -5224,6 +5277,17 @@ impl NativeGraphSequence {
     /// (delegates to [`Self::wait_fence`]).
     pub fn follow_transfer(&mut self, sync: TransferSync) -> Result<(), CallError> {
         self.wait_fence(sync)
+    }
+    /// Issue a same-stream device-to-device copy (`cuMemcpyDtoDAsync` on CUDA)
+    /// from `source` to `destination` immediately before this sequence's graph
+    /// launches.
+    pub fn copy_device(
+        &mut self,
+        source: &Tensor,
+        destination: &Tensor,
+        bytes: u64,
+    ) -> Result<(), CallError> {
+        self.inner.copy_device(source.inner(), destination.inner(), bytes)
     }
     /// Insert a `Timeline<Gate>` wait at the current point in the sequence
     /// (before the next queued run), enabling non-blocking submission ahead of

@@ -1167,6 +1167,20 @@ impl<G: RecordedGraph> Replays<G> {
         update: impl FnOnce(&mut G, ReplayUpdate) -> Result<(), CallError>,
         replay: impl FnOnce(&mut G) -> Result<(), CallError>,
     ) -> Result<(), CallError> {
+        self.replay_with_deps(shaped, identity, || shaped.deps.clone(), update, replay)
+    }
+
+    /// Like [`Self::replay`], collecting non-owning weak dependencies lazily
+    /// via `collect_deps` only when `needs_update` is true so Tier-1 hits avoid
+    /// all `Weak` refcount cloning and `HashSet` deduplication.
+    pub(crate) fn replay_with_deps(
+        &self,
+        shaped: &Shaped,
+        identity: u64,
+        collect_deps: impl FnOnce() -> Vec<WeakDep>,
+        update: impl FnOnce(&mut G, ReplayUpdate) -> Result<(), CallError>,
+        replay: impl FnOnce(&mut G) -> Result<(), CallError>,
+    ) -> Result<(), CallError> {
         let mut entries = self.entries();
         let entries = &mut *entries;
         entries.clock += 1;
@@ -1196,10 +1210,15 @@ impl<G: RecordedGraph> Replays<G> {
                 return Err(err);
             }
             // Publish binding metadata only after every update succeeded.
+            let deps = if shaped.deps.is_empty() {
+                collect_deps()
+            } else {
+                shaped.deps.clone()
+            };
             instance.bound = GraphBinding::Bound {
                 launch: shaped.launch_bound.clone(),
                 word: shaped.word_bound.clone(),
-                deps: shaped.deps.clone(),
+                deps,
             };
             if kind == ReplayUpdate::Launches {
                 self.count_updated(&shaped.key);

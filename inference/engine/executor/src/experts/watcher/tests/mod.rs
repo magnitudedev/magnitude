@@ -1,7 +1,7 @@
 mod decode;
 mod failure;
 mod front;
-mod harness;
+pub(in crate::experts) mod harness;
 mod lending;
 mod progress;
 mod promotions;

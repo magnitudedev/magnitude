@@ -24,6 +24,182 @@ use seismic::BackendName;
 use seismic::{DeviceTopology, Executor, Status, StoreId};
 use std::num::NonZeroU64;
 
+/// Per-component weight demands and optional binding constants for disjoint
+/// phase composition:
+/// - Phase B1a (target import): `target` (minus `deferred_bank_bytes`) only.
+/// - Phase B1b (`bind_head` startup): `target + head + head_binding_constants`.
+/// - Phase B2-Decode (serving with drafter): `target + head + head_binding_constants`
+///   (plus `head_upload_peak_bytes` at bank floor when `vision` is present and
+///   `head` cannot park to host RAM).
+/// - Phase B2-Vision (serving with vision): `target` (at bank floor, since
+///   elastic `CacheKind::Bank` slots shrink to floor) `+ vision +
+///   vision_binding_constants + component_upload_bytes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComponentDemands {
+    /// Target weights at the current bank slots (including any linked host tier).
+    pub target: ClaimDemand,
+    /// Unique drafter head weights not shared with target.
+    pub head: ClaimDemand,
+    /// Unique vision encoder weights not shared with target.
+    pub vision: ClaimDemand,
+    /// Device bytes of `head` bound constants (`owner 4`), allocated only while
+    /// the drafter head is bound.
+    pub head_binding_constants: u64,
+    /// Device bytes of `vision` bound constants (`owner 5`), allocated only while
+    /// the vision encoder is bound.
+    pub vision_binding_constants: u64,
+    /// Whether the drafter head's weights are all `Holding::Whole` and thus
+    /// reversibly parkable to host RAM on split discrete GPUs (avoiding
+    /// `head_upload_peak_bytes` on restore after a vision encode).
+    pub head_parkable: bool,
+}
+
+impl ComponentDemands {
+    /// Component demands with all weights attributed to the target component.
+    pub fn target_only(target: ClaimDemand) -> Self {
+        Self {
+            target,
+            ..Self::default()
+        }
+    }
+
+    /// Derive per-component weight demands, optional binding constants
+    /// (`owner 4` = head, `owner 5` = vision), and drafter parkability from
+    /// `load` and certified `binding_constant_allocations`.
+    pub fn from_load_and_constants(
+        load: &ModelLoadPlan,
+        binding_constant_allocations: &[(usize, u64)],
+    ) -> Result<Self, String> {
+        let [target, head, vision] = load.weight_demands()?;
+        let (head_binding_constants, vision_binding_constants) =
+            Self::optional_constants_from_allocations(binding_constant_allocations)?;
+        Ok(Self {
+            target,
+            head,
+            vision,
+            head_binding_constants,
+            vision_binding_constants,
+            head_parkable: Self::head_is_parkable(load),
+        })
+    }
+
+    pub(crate) fn head_is_parkable(load: &ModelLoadPlan) -> bool {
+        load.head()
+            .is_some_and(|w| !w.is_empty() && w.iter().all(|p| p.streamed().is_none()))
+    }
+
+    pub(crate) fn optional_constants_from_allocations(
+        binding_constant_allocations: &[(usize, u64)],
+    ) -> Result<(u64, u64), String> {
+        let mut head = 0u64;
+        let mut vision = 0u64;
+        for &(owner, bytes) in binding_constant_allocations {
+            match owner {
+                4 => {
+                    head = head
+                        .checked_add(bytes)
+                        .ok_or_else(|| "head binding constant bytes overflow".to_owned())?;
+                }
+                5 => {
+                    vision = vision
+                        .checked_add(bytes)
+                        .ok_or_else(|| "vision binding constant bytes overflow".to_owned())?;
+                }
+                _ => {}
+            }
+        }
+        Ok((head, vision))
+    }
+
+    pub fn has_head(self, head_upload_peak_bytes: u64) -> bool {
+        self.head != ClaimDemand::default()
+            || self.head_binding_constants > 0
+            || head_upload_peak_bytes > 0
+    }
+
+    pub fn has_vision(self, component_upload_bytes: u64) -> bool {
+        self.vision != ClaimDemand::default()
+            || self.vision_binding_constants > 0
+            || component_upload_bytes > 0
+    }
+
+    /// Target weights at the bank floor (excluding elastic `deferred_bank_bytes`
+    /// in device storage).
+    pub fn target_floor(self, deferred_bank_bytes: u64) -> Result<ClaimDemand, String> {
+        let device = self
+            .target
+            .device
+            .checked_sub(deferred_bank_bytes)
+            .ok_or_else(|| "deferred bank bytes exceed target device weight bytes".to_owned())?;
+        Ok(ClaimDemand {
+            device,
+            ..self.target
+        })
+    }
+
+    /// Sum of optional binding constants (`head + vision`), which are excluded
+    /// from target-only prepared resources and added back per active phase.
+    pub fn optional_binding_constants(self) -> Result<u64, String> {
+        self.head_binding_constants
+            .checked_add(self.vision_binding_constants)
+            .ok_or_else(|| "optional binding constant bytes overflow".to_owned())
+    }
+
+    /// Peak simultaneously resident weight demand across Phase B2-Decode
+    /// (`target + head`) and Phase B2-Vision (`target_floor + vision`).
+    pub fn peak_weight_demand(
+        self,
+        deferred_bank_bytes: u64,
+        component_upload_bytes: u64,
+    ) -> Result<ClaimDemand, String> {
+        let decode = self
+            .target
+            .checked_plus(self.head)
+            .ok_or_else(|| "decode weight demand overflows".to_owned())?;
+        if !self.has_vision(component_upload_bytes) {
+            return Ok(decode);
+        }
+        let vision = self
+            .target_floor(deferred_bank_bytes)?
+            .checked_plus(self.vision)
+            .ok_or_else(|| "vision weight demand overflows".to_owned())?;
+        let decode_bytes = decode
+            .checked_bytes()
+            .ok_or_else(|| "decode weight demand overflows".to_owned())?;
+        let vision_bytes = vision
+            .checked_bytes()
+            .ok_or_else(|| "vision weight demand overflows".to_owned())?;
+        Ok(if vision_bytes > decode_bytes {
+            vision
+        } else {
+            decode
+        })
+    }
+
+    /// Peak committed device weight + binding-constant bytes across Decode and
+    /// Vision phases (for `DeviceProcessBytes::derive` spare-budget sizing).
+    pub fn peak_committed_device_bytes(
+        self,
+        deferred_bank_bytes: u64,
+        target_binding_constants: u64,
+    ) -> u64 {
+        let decode = self
+            .target
+            .device
+            .saturating_add(self.head.device)
+            .saturating_add(target_binding_constants)
+            .saturating_add(self.head_binding_constants);
+        let vision = self
+            .target
+            .device
+            .saturating_sub(deferred_bank_bytes)
+            .saturating_add(self.vision.device)
+            .saturating_add(target_binding_constants)
+            .saturating_add(self.vision_binding_constants);
+        decode.max(vision)
+    }
+}
+
 /// Exact resident and per-state terms of the standard workload, derived
 /// without opening a device or reading tensor payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +223,8 @@ pub struct AssessmentMemoryTerms {
     pub host_table_bytes: u64,
     /// Complete physical weight demand of every selected component.
     pub weight_demand: ClaimDemand,
+    /// Per-component weight demands for disjoint phase composition.
+    pub components: ComponentDemands,
     /// Device bytes of a streamed expert bank's slots above its floor, which
     /// are claimed and opened only after `upload_window` is released and
     /// therefore never coexist with `target_upload_peak_bytes`.
@@ -160,7 +338,8 @@ struct DeviceProcessCosts {
 impl DeviceProcessCosts {
     /// Measured by the rig's memory procedure at `--backend cuda|vulkan`
     /// (`inference/evaluation/rig`, `host/memory.py`) on an A10G, an L40S
-    /// and an A10 (CUDA) and a Radeon PRO V710 (Vulkan, Linux and Windows).
+    /// and an A10 (CUDA), a Radeon PRO V710 (Vulkan, Linux RADV and Windows
+    /// AMDVLK), and a GTX 1060 6 GB (Vulkan, Linux NVIDIA proprietary).
     ///
     /// CUDA: what the device lost beyond what the engine holds (`held`) is
     /// the process's context (within 20 MB), and the usable capacity
@@ -170,71 +349,95 @@ impl DeviceProcessCosts {
     /// showed no device cost. Their stack is the driver's per-thread stack
     /// reservation, which every context makes when it is retained
     /// (`seismic_cuda`'s reserved stack), so the capacity excludes it too.
-    /// Vulkan: the device's creation (67–74 MB)
-    /// takes from the heap or budget that is the capacity, and the driver
-    /// objects beyond the charge grow with the kernels (at most 7.5 MB each
-    /// on Windows, 3.5 MB on Linux).
+    ///
+    /// Vulkan: the device's creation takes from the heap or budget that is
+    /// the capacity, and the driver objects beyond the charge grow with the
+    /// prepared kernels, varying by Vulkan driver implementation
+    /// (`VkDriverId` encoded in `seismic::Identity::driver` as
+    /// `"vulkan driver <id> version ..."`):
+    /// - `VK_DRIVER_ID_NVIDIA_PROPRIETARY` (4): measured 6.5 MB context and
+    ///   0.33 MB/kernel on Linux GTX 1060, and 13.7 MB context and
+    ///   0.70 MB/kernel on Linux GTX 1650 (driver 615.71.09); budgeted at
+    ///   16 MB + 1.0 MB/kernel.
+    /// - `VK_DRIVER_ID_MESA_RADV` (3): measured 67 MB context and 3.5 MB/kernel
+    ///   on Linux Radeon PRO V710.
+    /// - `VK_DRIVER_ID_AMD_PROPRIETARY` (1) and any unmeasured driver: measured
+    ///   74 MB context and 7.5 MB/kernel on Windows Radeon PRO V710.
     ///
     /// The block allocator holds free space beside the charge; it depends on
-    /// the order of allocations, not on a count the plan fixes. On CUDA every
-    /// block is sized within the room the device account has left, less the
-    /// free space the blocks already hold (`seismic_cuda`'s
-    /// `allocate_within`), and a doubled block that does not fit it holds
-    /// only its allocation, so a shared block's free space is taken only
-    /// from room no charge needs, and the next allocation that fits it goes
-    /// there. The 0.28–1.04 GB measured on roomy devices was such free
-    /// space, not demand: an A10-8Q serving MiniCPM5 2B Q8 at 32K held
-    /// 3.6 GiB at load and 4.5 GiB after a 31K-token request, its context
-    /// and the desktop included, against 5.1 GiB charged with one block cap
-    /// of it. What no allocation can use is the tail of a block an
-    /// allocation holds as its own (`takes_own_block`), which the weights'
-    /// replay gives (`DeviceProcessBytes::derive`), so CUDA's measured cost
-    /// is none. On Vulkan, whose upload storage has blocks the room does not
-    /// bound, it reached 1.151 GB on both systems, the most measured. Metal
-    /// and the CPU are unified: their kernels and runtime are measured in
-    /// the worker's host bytes.
-    fn of(backend: BackendName) -> Self {
+    /// the order of allocations, not on a count the plan fixes. Both CUDA and
+    /// Vulkan size every block within the room the store's own account and
+    /// live heap budget have left (`charge_block_for` + `Entry::remaining_claim_bytes`
+    /// and `trim_for_room`), stepping down or holding only its allocation when
+    /// tight, so a shared block's free space is taken only from room no charge
+    /// needs and the next allocation that fits goes there. What no allocation
+    /// can reuse is the tail of a block an allocation holds as its own
+    /// (`takes_own_block`) or clamped shared-block granularity slack, which
+    /// the weights' replay gives (`DeviceProcessBytes::derive_for_driver`), so
+    /// both CUDA and Vulkan have zero flat block slack. Metal and the CPU are
+    /// unified: their kernels and runtime are measured in the worker's host bytes.
+    fn of(backend: BackendName, driver: Option<&str>) -> Self {
         match backend {
-            BackendName::Metal | BackendName::Cpu => Self {
+            BackendName::Metal | BackendName::Cpu | BackendName::Cuda => Self {
                 context: 0,
                 per_kernel: 0,
                 slack: 0,
             },
-            BackendName::Cuda => Self {
-                context: 0,
-                per_kernel: 0,
-                slack: 0,
-            },
-            BackendName::Vulkan => Self {
-                context: VULKAN_CONTEXT,
-                per_kernel: VULKAN_PER_KERNEL,
-                slack: VULKAN_BLOCK_SLACK,
-            },
+            BackendName::Vulkan => {
+                let (context, per_kernel) = match vulkan_driver_id(driver) {
+                    Some(VK_DRIVER_ID_NVIDIA_PROPRIETARY) => {
+                        (VULKAN_NVIDIA_CONTEXT, VULKAN_NVIDIA_PER_KERNEL)
+                    }
+                    Some(VK_DRIVER_ID_MESA_RADV) => (VULKAN_RADV_CONTEXT, VULKAN_RADV_PER_KERNEL),
+                    _ => (VULKAN_DEFAULT_CONTEXT, VULKAN_DEFAULT_PER_KERNEL),
+                };
+                Self {
+                    context,
+                    per_kernel,
+                    slack: 0,
+                }
+            }
         }
     }
 }
 
-const VULKAN_CONTEXT: u64 = 74_000_000;
-const VULKAN_PER_KERNEL: u64 = 7_500_000;
-const VULKAN_BLOCK_SLACK: u64 = 1_151_000_000;
+/// Khronos `VkDriverId` values encoded by `seismic-vulkan` in
+/// `seismic::Identity::driver` (`"vulkan driver <id> version ..."`).
+const VK_DRIVER_ID_MESA_RADV: i32 = 3;
+const VK_DRIVER_ID_NVIDIA_PROPRIETARY: i32 = 4;
+
+fn vulkan_driver_id(driver: Option<&str>) -> Option<i32> {
+    driver?
+        .strip_prefix("vulkan driver ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+const VULKAN_DEFAULT_CONTEXT: u64 = 74_000_000;
+const VULKAN_DEFAULT_PER_KERNEL: u64 = 7_500_000;
+const VULKAN_RADV_CONTEXT: u64 = 67_000_000;
+const VULKAN_RADV_PER_KERNEL: u64 = 3_500_000;
+const VULKAN_NVIDIA_CONTEXT: u64 = 16_000_000;
+const VULKAN_NVIDIA_PER_KERNEL: u64 = 1_000_000;
 
 impl DeviceProcessBytes {
-    /// The device bytes of a load on `backend` that prepares `kernels`
-    /// native kernels (`HostProcessBytes::kernels`) and whose weights
-    /// allocate `allocations` of the device's memory in order
+    /// The device bytes of a load on `backend` (with optional topology driver
+    /// string) that prepares `kernels` native kernels (`HostProcessBytes::kernels`)
+    /// and whose weights allocate `allocations` of the device's memory in order
     /// (`ModelLoadPlan::device_allocations`). The blocks' free space is the
     /// measured allowance, or what those allocations strand when replayed
-    /// through the backend's own block rule
-    /// (`seismic::device_block_packing`), whichever is more: the tails of
-    /// the blocks an allocation holds as its own, which no later allocation
-    /// can use.
-    pub fn derive(
+    /// through the backend's own block rule (`seismic::device_block_packing`),
+    /// whichever is more.
+    pub fn derive_for_driver(
         backend: BackendName,
+        driver: Option<&str>,
         kernels: u64,
         allocations: impl IntoIterator<Item = (usize, u64)>,
         spare_budget: Option<u64>,
     ) -> Result<Self, String> {
-        let costs = DeviceProcessCosts::of(backend);
+        let costs = DeviceProcessCosts::of(backend, driver);
         let stranded = replayed_stranded_bytes(backend, allocations, spare_budget)?;
         Ok(Self {
             context: costs.context,
@@ -243,6 +446,33 @@ impl DeviceProcessBytes {
                 .checked_mul(kernels)
                 .ok_or("prepared program device bytes overflow")?,
             slack: costs.slack.max(stranded),
+        })
+    }
+
+    /// Convenience wrapper over [`Self::derive_for_driver`] using conservative
+    /// backend-default driver costs (`driver = None`).
+    pub fn derive(
+        backend: BackendName,
+        kernels: u64,
+        allocations: impl IntoIterator<Item = (usize, u64)>,
+        spare_budget: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::derive_for_driver(backend, None, kernels, allocations, spare_budget)
+    }
+
+    /// Re-evaluate block-packing `slack` for updated `allocations` and
+    /// `spare_budget`, preserving this device's already-derived `context` and
+    /// `programs` bytes.
+    pub fn with_replayed_slack(
+        self,
+        backend: BackendName,
+        allocations: impl IntoIterator<Item = (usize, u64)>,
+        spare_budget: Option<u64>,
+    ) -> Result<Self, String> {
+        let stranded = replayed_stranded_bytes(backend, allocations, spare_budget)?;
+        Ok(Self {
+            slack: stranded,
+            ..self
         })
     }
 
@@ -339,21 +569,18 @@ pub fn bank_growth_device_claim_bytes(
         .ok_or_else(|| "bank growth backing bytes overflow".to_owned())
 }
 
-/// What `backend`'s blocks holding `(owner, bytes)` allocations, in order,
-/// placed by its own per-entry block rule with per-owner claim bounds and
-/// optional store `spare_budget`, leave stranded (`DeviceBlockPacking::stranded_bytes`):
-/// 0 where the device's memory is the host's.
-fn replayed_stranded_bytes(
+/// Replay one phase's `(owner, bytes)` allocations through `backend`'s
+/// per-entry block allocator.
+fn replay_single_phase_stranded(
     backend: BackendName,
-    allocations: impl IntoIterator<Item = (usize, u64)>,
+    allocations: &[(usize, u64)],
     spare_budget: Option<u64>,
 ) -> Result<u64, String> {
     let Some(mut packing) = seismic::device_block_packing(backend) else {
         return Ok(0);
     };
-    let allocations: Vec<(usize, u64)> = allocations.into_iter().collect();
     let mut owner_claims: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
-    for &(owner, bytes) in &allocations {
+    for &(owner, bytes) in allocations {
         let total = owner_claims.entry(owner).or_insert(0);
         *total = total.saturating_add(bytes);
     }
@@ -361,12 +588,48 @@ fn replayed_stranded_bytes(
     if let Some(spare) = spare_budget {
         packing = packing.with_spare_budget(spare);
     }
-    for (owner, bytes) in allocations {
+    for &(owner, bytes) in allocations {
         packing
             .allocate_for_owner(owner, bytes, 1)
             .map_err(|error| error.to_string())?;
     }
     Ok(packing.stranded_bytes())
+}
+
+/// What `backend`'s blocks holding `(owner, bytes)` allocations, in order,
+/// placed by its own per-entry block rule with per-owner claim bounds and
+/// optional store `spare_budget`, leave stranded (`DeviceBlockPacking::stranded_bytes`):
+/// 0 where the device's memory is the host's. When both drafter (`1`/`4`) and
+/// vision (`2`/`5`) owners are present, replays the mutually-exclusive Decode
+/// (`0, 1, 3, 4`) and Vision (`0, 2, 3, 5`) phases separately and returns the
+/// larger stranded slack.
+fn replayed_stranded_bytes(
+    backend: BackendName,
+    allocations: impl IntoIterator<Item = (usize, u64)>,
+    spare_budget: Option<u64>,
+) -> Result<u64, String> {
+    if seismic::device_block_packing(backend).is_none() {
+        return Ok(0);
+    }
+    let allocations: Vec<(usize, u64)> = allocations.into_iter().collect();
+    let has_head = allocations.iter().any(|&(owner, _)| owner == 1 || owner == 4);
+    let has_vision = allocations.iter().any(|&(owner, _)| owner == 2 || owner == 5);
+    if has_head && has_vision {
+        let decode: Vec<(usize, u64)> = allocations
+            .iter()
+            .copied()
+            .filter(|&(owner, _)| owner != 2 && owner != 5)
+            .collect();
+        let vision: Vec<(usize, u64)> = allocations
+            .iter()
+            .copied()
+            .filter(|&(owner, _)| owner != 1 && owner != 4)
+            .collect();
+        let decode_stranded = replay_single_phase_stranded(backend, &decode, spare_budget)?;
+        let vision_stranded = replay_single_phase_stranded(backend, &vision, spare_budget)?;
+        return Ok(decode_stranded.max(vision_stranded));
+    }
+    replay_single_phase_stranded(backend, &allocations, spare_budget)
 }
 
 /// What a load's worker holds in host RAM that no planned holding names:
@@ -461,8 +724,13 @@ impl HostProcessCosts {
 /// storage: its device bytes for `kernels` programs (`DeviceProcessBytes`), and where that
 /// storage is host RAM (`host`, a unified device), its runtime and programs' host bytes
 /// (`HostProcessCosts`), which a load's worker is charged for the same.
-pub fn measurement_process_bytes(backend: BackendName, kernels: u64, host: bool) -> Result<u64, String> {
-    let device = DeviceProcessBytes::derive(backend, kernels, [], None)?.bytes()?;
+pub fn measurement_process_bytes(
+    backend: BackendName,
+    driver: Option<&str>,
+    kernels: u64,
+    host: bool,
+) -> Result<u64, String> {
+    let device = DeviceProcessBytes::derive_for_driver(backend, driver, kernels, [], None)?.bytes()?;
     if !host {
         return Ok(device);
     }
@@ -717,11 +985,17 @@ pub struct AssessmentMemoryCharge {
     /// Host-resident tables: system RAM, which is the allocation domain of a
     /// unified-memory device and the staging domain of a dedicated one.
     pub host_table_bytes: u64,
-    /// Complete physical weight demand, part of `allocation_bytes`: each
+    /// Complete physical weight demand (peak simultaneously resident across
+    /// mutually-exclusive auxiliary phases), part of `allocation_bytes`: each
     /// allocation in the storage it lies in (`assess_fit`).
     pub weight_demand: ClaimDemand,
+    /// Per-component weight demands and optional binding constants for disjoint
+    /// phase accounting (`B1a`, `B1b`, `B2-Decode`, `B2-Vision`). `Some(...)`
+    /// for all composed charges; `None` only for synthetic struct-literal
+    /// fixtures in tests.
+    pub components: Option<ComponentDemands>,
     /// Device bytes of a streamed expert bank's slots above its floor, which
-    /// never coexist with `target_upload_peak_bytes`.
+    /// never coexist with `target_upload_peak_bytes` or `vision` serving.
     pub deferred_bank_bytes: u64,
     /// Per-owner device binding-constant allocation extents `(owner, bytes)`
     /// included in `bounds.device_process` alongside `ModelLoadPlan::device_allocations()`.
@@ -734,6 +1008,13 @@ pub struct AssessmentMemoryCharge {
     /// class claims as it opens (`ExecutorDomain::open_group`), part of no
     /// figure the load commits.
     pub held_pass: super::PassLaunches,
+    /// Largest single device/upload allocation required by this planned load
+    /// (shared startup workspace arena, elastic prefill arena at `held_pass`,
+    /// standalone vision workspace arena, per-family sync/output/upload slot
+    /// buffers, bound constants, resident weights, upload staging peaks, state
+    /// slabs/blocks/tables, and expert-bank lent/unpooled/pool allocations).
+    /// Must fit within `device.limits().max_allocation.bytes()`.
+    pub largest_single_allocation_bytes: u64,
 }
 
 /// Per-store memory demand decomposed from [`AssessmentMemoryCharge`] and the
@@ -869,6 +1150,9 @@ pub struct TargetGraphBounds {
     /// Per-contract demand its own buffers and elastic prefill workspace arena
     /// of a prompt group hold beyond the floor's (`CheckedTargetFamily::group_demand`).
     pub group_demand: super::ByPass<ClaimDemand>,
+    /// Elastic prefill workspace arena bytes allocated as a single
+    /// `NativeExecutionArena` when a prompt group of `pass` places opens.
+    pub prefill_arena: super::ByPass<u64>,
     /// Accumulated launch census and deduplicated kernel set recorded by
     /// `SizingDraft` during assessment.
     pub(crate) census: crate::programs::graph::sizing::TargetFamilySizingCensus,
@@ -885,6 +1169,7 @@ impl TargetGraphBounds {
             binding_constant_bytes: family.resources.binding_constant_bytes,
             binding_constant_allocations: family.resources.binding_constant_allocations,
             group_demand: family.group_demand,
+            prefill_arena: family.prefill_arena,
             census: family.census,
         })
     }
@@ -967,6 +1252,49 @@ pub struct AssessmentGraphResourceBounds {
 }
 
 impl AssessmentGraphResourceBounds {
+    /// The device's shared startup workspace arena: the largest workspace of
+    /// the startup families (matching `ResourcePlan::arena_bytes`).
+    pub fn arena_bytes(&self) -> u64 {
+        let charges: Vec<&NativeGraphCharge> = [
+            Some(&self.target.charge),
+            Some(&self.readout),
+            self.head.as_ref(),
+            self.vision.as_ref(),
+            Some(&self.state),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        super::resources::arena_bytes(&charges)
+    }
+
+    /// Largest single device/upload allocation required by this graph family
+    /// set at `pass`: shared startup workspace arena, elastic target prefill
+    /// workspace arena at `pass`, standalone vision workspace arena, per-family
+    /// slot sync/output/upload regions, and bound constant buffers.
+    pub fn largest_single_allocation(&self, pass: super::PassLaunches) -> u64 {
+        let mut largest = self
+            .arena_bytes()
+            .max(*self.target.prefill_arena.at(pass))
+            .max(self.vision.as_ref().map_or(0, |v| v.workspace_bytes));
+        for charge in [
+            Some(&self.target.charge),
+            Some(&self.readout),
+            self.head.as_ref(),
+            self.vision.as_ref(),
+            Some(&self.state),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            largest = largest.max(charge.largest_slot_allocation());
+        }
+        for &(_, bytes) in &self.binding_constant_allocations {
+            largest = largest.max(bytes);
+        }
+        largest
+    }
+
     /// Startup upload region bytes across every family's startup activations
     /// (one copy per non-zero region, matching `total_bytes`).
     pub fn startup_upload_bytes(&self) -> Result<u64, String> {
@@ -2089,6 +2417,14 @@ impl AssessmentMemoryTerms {
             conversations: limits.conversations.get() as u64,
             host_table_bytes: load.host_table_bytes()?,
             weight_demand: ClaimDemand::checked_sum(demands).ok_or("weight demand overflows")?,
+            components: ComponentDemands {
+                target,
+                head,
+                vision,
+                head_binding_constants: 0,
+                vision_binding_constants: 0,
+                head_parkable: ComponentDemands::head_is_parkable(load),
+            },
             deferred_bank_bytes: deferred_bank_bytes(load)?,
         })
     }
@@ -2123,20 +2459,24 @@ impl AssessmentMemoryTerms {
         })
     }
 
-    /// The charge of each memory role. Three disjoint phases never coexist:
+    /// The charge of each memory role across disjoint physical phases:
     /// - Phase A (program qualification): `AttestedPrograms::DEVICE_BYTES +
     ///   qualification_peak_bytes` (+ driver context/programs), dropped before
     ///   graph sealing, state tables, or weight import.
-    /// - Phase B1 (target import): `(weight_bytes - deferred_bank_bytes) +
-    ///   prepared_resource_bytes + startup_state_bytes + target_upload_peak_bytes`,
-    ///   where streamed bank slots past floor are claimed and opened only after
-    ///   `upload_window` is released.
-    /// - Phase B2 (serving): `weight_bytes + prepared_resource_bytes +
-    ///   state_slab_bytes + component_upload_bytes`, holding the workload's
-    ///   state at the fit depth and any lazy optional component's upload window.
-    /// A dedicated device's staging domain holds the larger upload window.
-    /// The pass the load holds, `held_pass`, is carried beside them, in none
-    /// of them.
+    /// - Phase B1a (target import): `(target_weights - deferred_bank_bytes) +
+    ///   prepared_target_resources + startup_state_bytes + target_upload_peak_bytes`
+    ///   (neither `head` nor lazy `vision` is resident during target import).
+    /// - Phase B1b (`bind_head` startup): `target_weights + head_weights +
+    ///   head_binding_constants + prepared_target_resources + startup_state_bytes +
+    ///   head_upload_peak_bytes` (no lazy `vision`).
+    /// - Phase B2-Decode (serving with drafter): `target_weights + head_weights +
+    ///   head_binding_constants + prepared_target_resources + state_slab_bytes`
+    ///   (plus `head_upload_peak_bytes` at floor when `vision` is present and
+    ///   `head` cannot park to host RAM).
+    /// - Phase B2-Vision (serving with vision): `(target_weights - deferred_bank_bytes) +
+    ///   vision_weights + vision_binding_constants + prepared_target_resources +
+    ///   state_slab_bytes + component_upload_bytes` (elastic bank slots shrink
+    ///   to floor and `head` parks/unloads while encoding images).
     pub fn charge(
         self,
         bounds: AssessmentMemoryBounds,
@@ -2144,9 +2484,31 @@ impl AssessmentMemoryTerms {
         startup_state_bytes: u64,
         held_pass: super::PassLaunches,
     ) -> Result<AssessmentMemoryCharge, String> {
-        AssessmentMemoryCharge::compose(
-            self.exact_resident_bytes(0)?,
-            self.weight_demand,
+        let components = if self.components == ComponentDemands::default()
+            && (self.target_weights > 0 || self.head_weights > 0 || self.vision_weights > 0)
+        {
+            ComponentDemands {
+                target: ClaimDemand {
+                    device: self.target_weights,
+                    ..ClaimDemand::default()
+                },
+                head: ClaimDemand {
+                    device: self.head_weights,
+                    ..ClaimDemand::default()
+                },
+                vision: ClaimDemand {
+                    device: self.vision_weights,
+                    ..ClaimDemand::default()
+                },
+                head_binding_constants: 0,
+                vision_binding_constants: 0,
+                head_parkable: false,
+            }
+        } else {
+            self.components
+        };
+        AssessmentMemoryCharge::compose_components(
+            components,
             bounds,
             state_slab_bytes,
             startup_state_bytes,
@@ -2157,11 +2519,45 @@ impl AssessmentMemoryTerms {
     }
 }
 
+/// Per-phase device-store peaks and split-host adjustments derived from one
+/// [`AssessmentMemoryCharge`] and `(topology, executor)`: the single owner read
+/// by `store_demands_inner`, `startup_store_demands`, `bank_growth_slack`, and
+/// `vision_only_slack`.
+struct PhasePeaks {
+    qualification: u64,
+    target_loading: u64,
+    head_loading: u64,
+    decode_steady: u64,
+    decode_reimport: u64,
+    vision_serving: u64,
+    host_weights: u64,
+    graph_host_addition: u64,
+    head_park_host: u64,
+}
+
+impl PhasePeaks {
+    fn non_vision_device_peak(&self) -> u64 {
+        self.qualification
+            .max(self.target_loading)
+            .max(self.head_loading)
+            .max(self.decode_steady)
+    }
+
+    fn device_peak(&self) -> u64 {
+        self.non_vision_device_peak()
+            .max(self.decode_reimport)
+            .max(self.vision_serving)
+    }
+
+    fn growing_peak(&self) -> u64 {
+        self.decode_steady.max(self.head_loading)
+    }
+}
+
 impl AssessmentMemoryCharge {
-    /// The charge of each memory role ([`AssessmentMemoryTerms::charge`])
-    /// from the weights' bytes (`weight_bytes`, which `weight_demand`
-    /// places), the bounds and the state's phases: the one owner of how the
-    /// roles compose.
+    /// The charge of each memory role for a target-only weight demand
+    /// (test convenience wrapper over [`Self::compose_components`]).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compose(
         weight_bytes: u64,
@@ -2173,35 +2569,136 @@ impl AssessmentMemoryCharge {
         deferred_bank_bytes: u64,
         held_pass: super::PassLaunches,
     ) -> Result<Self, String> {
-        let exact_resident_bytes = weight_bytes
-            .checked_add(state_slab_bytes)
-            .ok_or("assessment resident bytes overflow")?;
-        let prepared_resources = bounds.prepared_resource_bytes()?;
-        let prepared_bytes = weight_bytes
-            .checked_add(prepared_resources)
-            .ok_or("assessment prepared charge overflow")?;
-        let serving_bytes = prepared_bytes
-            .checked_add(state_slab_bytes)
-            .ok_or("assessment serving charge overflow")?;
-        let qualification_phase_bytes = bounds.qualification_phase_bytes()?;
-        let loading_weight_bytes = weight_bytes
+        let target = if weight_demand == ClaimDemand::default() && weight_bytes > 0 {
+            ClaimDemand {
+                device: weight_bytes,
+                ..ClaimDemand::default()
+            }
+        } else {
+            weight_demand
+        };
+        Self::compose_components(
+            ComponentDemands::target_only(target),
+            bounds,
+            state_slab_bytes,
+            startup_state_bytes,
+            host_table_bytes,
+            deferred_bank_bytes,
+            held_pass,
+        )
+    }
+
+    /// The charge of each memory role across disjoint physical phases
+    /// (`Phase A`, `Phase B1a`, `Phase B1b`, `Phase B2-Decode`,
+    /// `Phase B2-Vision`): the one owner of how component weights, optional
+    /// binding constants, prepared resources, upload windows, and state compose.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compose_components(
+        components: ComponentDemands,
+        bounds: AssessmentMemoryBounds,
+        state_slab_bytes: u64,
+        startup_state_bytes: u64,
+        host_table_bytes: u64,
+        deferred_bank_bytes: u64,
+        held_pass: super::PassLaunches,
+    ) -> Result<Self, String> {
+        let target_bytes = components
+            .target
+            .checked_bytes()
+            .ok_or("target weight demand overflows")?;
+        let head_bytes = components
+            .head
+            .checked_bytes()
+            .ok_or("head weight demand overflows")?;
+        let vision_bytes = components
+            .vision
+            .checked_bytes()
+            .ok_or("vision weight demand overflows")?;
+        let target_floor_bytes = target_bytes
             .checked_sub(deferred_bank_bytes)
-            .ok_or("deferred bank bytes exceed weight bytes")?;
-        let target_loading_bytes = loading_weight_bytes
-            .checked_add(prepared_resources)
+            .ok_or("deferred bank bytes exceed target weight bytes")?;
+        let prepared_all = bounds.prepared_resource_bytes()?;
+        let optional_consts = components.optional_binding_constants()?;
+        let prepared_target = prepared_all
+            .checked_sub(optional_consts)
+            .ok_or("optional binding constants exceed prepared resources")?;
+        let has_head = components.has_head(bounds.head_upload_peak_bytes);
+        let has_vision = components.has_vision(bounds.component_upload_bytes);
+
+        let qualification_phase_bytes = bounds.qualification_phase_bytes()?;
+        // Phase B1a: target import before deferred bank growth and before
+        // optional components (`head`, lazy `vision`) are imported.
+        let target_loading_bytes = target_floor_bytes
+            .checked_add(prepared_target)
             .and_then(|bytes| bytes.checked_add(startup_state_bytes))
             .and_then(|bytes| bytes.checked_add(bounds.target_upload_peak_bytes))
             .ok_or("assessment startup charge overflow")?;
-        let head_loading_bytes = prepared_bytes
-            .checked_add(startup_state_bytes)
-            .and_then(|bytes| bytes.checked_add(bounds.head_upload_peak_bytes))
-            .ok_or("assessment head startup charge overflow")?;
+        // Phase B1b: startup drafter head import (`bind_head`), after target
+        // upload is released and the bank opens, without lazy `vision`.
+        let head_loading_bytes = if has_head {
+            target_bytes
+                .checked_add(head_bytes)
+                .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+                .and_then(|bytes| bytes.checked_add(prepared_target))
+                .and_then(|bytes| bytes.checked_add(startup_state_bytes))
+                .and_then(|bytes| bytes.checked_add(bounds.head_upload_peak_bytes))
+                .ok_or("assessment head startup charge overflow")?
+        } else {
+            0
+        };
         let loading_phase_bytes = target_loading_bytes.max(head_loading_bytes);
+        // Phase B2-Decode: steady serving with target + drafter (no vision).
+        let serving_bytes = target_bytes
+            .checked_add(head_bytes)
+            .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+            .and_then(|bytes| bytes.checked_add(prepared_target))
+            .and_then(|bytes| bytes.checked_add(state_slab_bytes))
+            .ok_or("assessment serving charge overflow")?;
+        // Phase B2-Vision: lazy vision import/serving at bank floor with
+        // drafter parked/unloaded.
+        let vision_serving_bytes = if has_vision {
+            target_floor_bytes
+                .checked_add(vision_bytes)
+                .and_then(|bytes| bytes.checked_add(components.vision_binding_constants))
+                .and_then(|bytes| bytes.checked_add(prepared_target))
+                .and_then(|bytes| bytes.checked_add(state_slab_bytes))
+                .and_then(|bytes| bytes.checked_add(bounds.component_upload_bytes))
+                .ok_or("assessment vision serving peak overflow")?
+        } else {
+            0
+        };
+        // Phase B2-Decode re-import floor (when both head and vision exist and
+        // head cannot park to host RAM, e.g. unified memory). Runtime tries
+        // keeping head resident beside vision (`coexist`) first and only
+        // unloads/re-imports head (`swap_reimport`) on capacity refusal, so
+        // the exact necessary and sufficient capacity is `min(coexist, swap)`.
+        let decode_reimport_bytes = if has_head && has_vision {
+            let coexist = vision_serving_bytes
+                .checked_add(head_bytes)
+                .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+                .ok_or("assessment vision+head coexist overflow")?;
+            let swap_reimport = target_floor_bytes
+                .checked_add(head_bytes)
+                .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+                .and_then(|bytes| bytes.checked_add(prepared_target))
+                .and_then(|bytes| bytes.checked_add(state_slab_bytes))
+                .and_then(|bytes| bytes.checked_add(bounds.head_upload_peak_bytes))
+                .ok_or("assessment head serving reimport overflow")?;
+            coexist.min(swap_reimport)
+        } else {
+            0
+        };
         let serving_phase_bytes = serving_bytes
-            .checked_add(bounds.component_upload_bytes)
-            .ok_or("assessment serving peak overflow")?;
+            .max(decode_reimport_bytes)
+            .max(vision_serving_bytes);
         let phase_b_allocation_bytes = serving_phase_bytes.max(loading_phase_bytes);
         let allocation_bytes = qualification_phase_bytes.max(phase_b_allocation_bytes);
+        let peak_weight_demand =
+            components.peak_weight_demand(deferred_bank_bytes, bounds.component_upload_bytes)?;
+        let exact_resident_bytes = peak_weight_demand
+            .checked_bytes()
+            .and_then(|bytes| bytes.checked_add(state_slab_bytes))
+            .ok_or("assessment resident bytes overflow")?;
         Ok(Self {
             exact_resident_bytes,
             state_bytes: state_slab_bytes,
@@ -2215,11 +2712,13 @@ impl AssessmentMemoryCharge {
                 .max(bounds.head_upload_peak_bytes)
                 .max(bounds.component_upload_bytes),
             host_table_bytes,
-            weight_demand,
+            weight_demand: peak_weight_demand,
+            components: Some(components),
             deferred_bank_bytes,
             binding_constant_allocations: Vec::new(),
             idle_class_demand: ClaimDemand::default(),
             held_pass,
+            largest_single_allocation_bytes: 0,
         })
     }
 
@@ -2233,6 +2732,11 @@ impl AssessmentMemoryCharge {
 
     pub(crate) fn with_idle_class_demand(mut self, idle_class_demand: ClaimDemand) -> Self {
         self.idle_class_demand = idle_class_demand;
+        self
+    }
+
+    pub fn with_largest_single_allocation(mut self, bytes: u64) -> Self {
+        self.largest_single_allocation_bytes = bytes;
         self
     }
 
@@ -2250,30 +2754,33 @@ impl AssessmentMemoryCharge {
         backend: BackendName,
         budget: &super::MemoryBudget,
     ) -> Result<Self, String> {
-        let weight_demand = ClaimDemand::checked_sum(load.weight_demands()?).ok_or("weight demand overflows")?;
+        let components = ComponentDemands::from_load_and_constants(
+            load,
+            &self.binding_constant_allocations,
+        )?;
         let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)?;
         let deferred = deferred_bank_bytes(load)?;
-        let binding_constant_logical = self
+        let target_binding_constants = self
             .binding_constant_allocations
             .iter()
+            .filter(|&&(owner, _)| owner == 3)
             .fold(0u64, |acc, &(_, bytes)| acc.saturating_add(bytes));
-        let committed = weight_demand
-            .device
-            .saturating_add(self.startup_state_bytes)
-            .saturating_add(binding_constant_logical);
+        let committed = components
+            .peak_committed_device_bytes(deferred, target_binding_constants)
+            .saturating_add(self.startup_state_bytes);
         let allocations = load
             .device_allocations()?
             .into_iter()
             .chain(self.binding_constant_allocations.iter().copied());
-        let device_process = DeviceProcessBytes::derive(
+        let device_process = self.bounds.device_process.with_replayed_slack(
             backend,
-            self.bounds.host_process.kernels,
             allocations,
             Some(budget.device_spare_budget(committed)),
         )?;
-        Self::compose(
-            weight_demand.checked_bytes().ok_or("weight demand overflows")?,
-            weight_demand,
+        let load_largest = load.largest_single_device_allocation()?;
+        let largest_single = self.largest_single_allocation_bytes.max(load_largest);
+        Self::compose_components(
+            components,
             AssessmentMemoryBounds {
                 qualification_peak_bytes,
                 device_process,
@@ -2289,6 +2796,7 @@ impl AssessmentMemoryCharge {
             charge
                 .with_binding_constant_allocations(self.binding_constant_allocations)
                 .with_idle_class_demand(self.idle_class_demand)
+                .with_largest_single_allocation(largest_single)
         })
     }
 
@@ -2298,16 +2806,15 @@ impl AssessmentMemoryCharge {
     /// host tier grown past the floor its bank commits at load is such
     /// storage (`ExecutionPlanDraft::with_host_tier`).
     pub fn with_weights(self, more: ClaimDemand) -> Result<Self, String> {
-        let weight_demand = self
-            .weight_demand
+        let mut components = self
+            .components
+            .unwrap_or_else(|| ComponentDemands::target_only(self.weight_demand));
+        components.target = components
+            .target
             .checked_plus(more)
             .ok_or("weight demand overflows")?;
-        let weight_bytes = weight_demand
-            .checked_bytes()
-            .ok_or("weight demand overflows")?;
-        Self::compose(
-            weight_bytes,
-            weight_demand,
+        Self::compose_components(
+            components,
             self.bounds,
             self.state_bytes,
             self.startup_state_bytes,
@@ -2319,6 +2826,7 @@ impl AssessmentMemoryCharge {
             charge
                 .with_binding_constant_allocations(self.binding_constant_allocations)
                 .with_idle_class_demand(self.idle_class_demand)
+                .with_largest_single_allocation(self.largest_single_allocation_bytes)
         })
     }
 
@@ -2351,36 +2859,60 @@ impl AssessmentMemoryCharge {
             .unwrap_or(0))
     }
 
-    /// Decompose `bounds.graph_upload_bytes` on a split topology through the
-    /// single runtime footprint authority (`seismic::UploadRegionFootprint`) and
-    /// `StoreDemands::from_claim_demand`, returning
+    /// Decompose `bounds.graph_upload_bytes` (startup graph upload regions) and
+    /// `bounds.recorded_graph_upload_bytes` (recorded-graph argument chunks on
+    /// `Contract::Upload`, matching `ResourcePlan::recorded_graph_demand`) on a
+    /// split topology through `StoreDemands::from_claim_demand`, returning
     /// `(device_reduction_from_single_count, host_addition)`.
     fn split_graph_upload_adjustment(
         &self,
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(u64, u64), String> {
-        if self.bounds.graph_upload_bytes == 0 {
-            return Ok((0, 0));
+        let mut device_reduction = 0u64;
+        let mut host_addition = 0u64;
+        if self.bounds.graph_upload_bytes > 0 {
+            let mirrors = seismic::mirrors_upload_to_device(topology, executor);
+            let footprint = seismic::UploadRegionFootprint::of(&[self.bounds.graph_upload_bytes], mirrors)
+                .ok_or_else(|| "graph upload footprint overflows".to_owned())?;
+            let placed = StoreDemands::from_claim_demand(
+                topology,
+                executor,
+                ClaimDemand {
+                    device: footprint.device,
+                    upload: footprint.upload,
+                    ..Default::default()
+                },
+            )?;
+            device_reduction = self
+                .bounds
+                .graph_upload_bytes
+                .checked_sub(placed.device_bytes())
+                .ok_or_else(|| "device graph upload exceeds planned graph upload".to_owned())?;
+            host_addition = placed.host_store_bytes().unwrap_or(0);
         }
-        let mirrors = seismic::mirrors_upload_to_device(topology, executor);
-        let footprint = seismic::UploadRegionFootprint::of(&[self.bounds.graph_upload_bytes], mirrors)
-            .ok_or_else(|| "graph upload footprint overflows".to_owned())?;
-        let placed = StoreDemands::from_claim_demand(
-            topology,
-            executor,
-            ClaimDemand {
-                device: footprint.device,
-                upload: footprint.upload,
-                ..Default::default()
-            },
-        )?;
-        let device_reduction = self
-            .bounds
-            .graph_upload_bytes
-            .checked_sub(placed.device_bytes())
-            .ok_or_else(|| "device graph upload exceeds planned graph upload".to_owned())?;
-        Ok((device_reduction, placed.host_store_bytes().unwrap_or(0)))
+        if self.bounds.recorded_graph_upload_bytes > 0 {
+            let placed = StoreDemands::from_claim_demand(
+                topology,
+                executor,
+                ClaimDemand {
+                    upload: self.bounds.recorded_graph_upload_bytes,
+                    ..Default::default()
+                },
+            )?;
+            let recorded_reduction = self
+                .bounds
+                .recorded_graph_upload_bytes
+                .checked_sub(placed.device_bytes())
+                .ok_or_else(|| "device recorded graph upload exceeds planned recorded graph upload".to_owned())?;
+            device_reduction = device_reduction
+                .checked_add(recorded_reduction)
+                .ok_or_else(|| "graph upload device reduction overflows".to_owned())?;
+            host_addition = host_addition
+                .checked_add(placed.host_store_bytes().unwrap_or(0))
+                .ok_or_else(|| "graph upload host addition overflows".to_owned())?;
+        }
+        Ok((device_reduction, host_addition))
     }
 
     /// Per-store memory demand decomposed once from [`Self::weight_demand`] and
@@ -2419,6 +2951,122 @@ impl AssessmentMemoryCharge {
         self.store_demands_inner(topology, executor, include_idle)
     }
 
+    /// Single-owner per-phase device-store peak derivation from `components`
+    /// and `(topology, executor)`.
+    fn phase_peaks(
+        &self,
+        components: ComponentDemands,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<PhasePeaks, String> {
+        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
+            == DomainRole::Allocation;
+        let place = |demand: ClaimDemand| -> Result<(u64, u64), String> {
+            if unified_host {
+                let bytes = demand
+                    .checked_bytes()
+                    .ok_or_else(|| "unified component weight demand overflows".to_owned())?;
+                Ok((bytes, 0))
+            } else {
+                let placed = StoreDemands::from_claim_demand(topology, executor, demand)?;
+                Ok((placed.device_bytes(), placed.host_store_bytes().unwrap_or(0)))
+            }
+        };
+        let (target_dev, target_host) = place(components.target)?;
+        let (head_dev, head_host) = place(components.head)?;
+        let (vision_dev, vision_host) = place(components.vision)?;
+        let target_floor_dev = target_dev
+            .checked_sub(self.deferred_bank_bytes)
+            .ok_or_else(|| "deferred bank bytes exceed target device weight bytes".to_owned())?;
+        let (graph_device_reduction, graph_host_addition) = if unified_host {
+            (0, 0)
+        } else {
+            self.split_graph_upload_adjustment(topology, executor)?
+        };
+        let prepared_all = self.bounds.prepared_resource_bytes()?;
+        let optional_consts = components.optional_binding_constants()?;
+        let prepared_target_dev = prepared_all
+            .checked_sub(optional_consts)
+            .and_then(|bytes| bytes.checked_sub(graph_device_reduction))
+            .ok_or_else(|| "optional constants or graph upload exceed prepared resources".to_owned())?;
+        let has_head = components.has_head(self.bounds.head_upload_peak_bytes);
+        let has_vision = components.has_vision(self.bounds.component_upload_bytes);
+        let qualification = self.bounds.qualification_phase_bytes()?;
+        let target_loading = target_floor_dev
+            .checked_add(prepared_target_dev)
+            .and_then(|bytes| bytes.checked_add(self.startup_state_bytes))
+            .and_then(|bytes| bytes.checked_add(self.bounds.target_upload_peak_bytes))
+            .ok_or_else(|| "target startup phase charge overflows".to_owned())?;
+        let head_loading = if has_head {
+            target_dev
+                .checked_add(head_dev)
+                .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+                .and_then(|bytes| bytes.checked_add(prepared_target_dev))
+                .and_then(|bytes| bytes.checked_add(self.startup_state_bytes))
+                .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
+                .ok_or_else(|| "head startup phase charge overflows".to_owned())?
+        } else {
+            0
+        };
+        let decode_steady = target_dev
+            .checked_add(head_dev)
+            .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+            .and_then(|bytes| bytes.checked_add(prepared_target_dev))
+            .and_then(|bytes| bytes.checked_add(self.state_bytes))
+            .ok_or_else(|| "decode serving phase charge overflows".to_owned())?;
+        let vision_serving = if has_vision {
+            target_floor_dev
+                .checked_add(vision_dev)
+                .and_then(|bytes| bytes.checked_add(components.vision_binding_constants))
+                .and_then(|bytes| bytes.checked_add(prepared_target_dev))
+                .and_then(|bytes| bytes.checked_add(self.state_bytes))
+                .and_then(|bytes| bytes.checked_add(self.bounds.component_upload_bytes))
+                .ok_or_else(|| "vision serving phase charge overflows".to_owned())?
+        } else {
+            0
+        };
+        // On split discrete GPUs with whole (parkable) head weights, the
+        // drafter parks in host RAM during vision encode and restores with
+        // zero `head_upload_peak_bytes`. On unified memory (or non-parkable
+        // heads), runtime tries keeping head resident beside vision (`coexist`)
+        // first and only unloads/re-imports head (`swap_reimport`) on capacity
+        // refusal, so the exact necessary and sufficient capacity is
+        // `min(coexist, swap_reimport)`.
+        let parks_head_for_vision =
+            !unified_host && has_head && has_vision && components.head_parkable && head_dev > 0;
+        let decode_reimport = if has_head && has_vision && !parks_head_for_vision {
+            let coexist = vision_serving
+                .checked_add(head_dev)
+                .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+                .ok_or_else(|| "vision+head coexist phase charge overflows".to_owned())?;
+            let swap_reimport = target_floor_dev
+                .checked_add(head_dev)
+                .and_then(|bytes| bytes.checked_add(components.head_binding_constants))
+                .and_then(|bytes| bytes.checked_add(prepared_target_dev))
+                .and_then(|bytes| bytes.checked_add(self.state_bytes))
+                .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
+                .ok_or_else(|| "decode reimport phase charge overflows".to_owned())?;
+            coexist.min(swap_reimport)
+        } else {
+            0
+        };
+        let host_weights = target_host
+            .checked_add(head_host.max(vision_host))
+            .ok_or_else(|| "split host weight storage overflows".to_owned())?;
+        let head_park_host = if parks_head_for_vision { head_dev } else { 0 };
+        Ok(PhasePeaks {
+            qualification,
+            target_loading,
+            head_loading,
+            decode_steady,
+            decode_reimport,
+            vision_serving,
+            host_weights,
+            graph_host_addition,
+            head_park_host,
+        })
+    }
+
     fn store_demands_inner(
         &self,
         topology: &DeviceTopology,
@@ -2433,13 +3081,57 @@ impl AssessmentMemoryCharge {
         };
         let idle_device = idle_placed.device_bytes();
         let idle_host = idle_placed.host_store_bytes().unwrap_or(0);
+        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
+            == DomainRole::Allocation;
+        if let Some(components) = self.components {
+            let peaks = self.phase_peaks(components, topology, executor)?;
+            let decode_with_idle = peaks
+                .decode_steady
+                .checked_add(idle_device)
+                .ok_or_else(|| "serving idle device charge overflows".to_owned())?;
+            let device = peaks.device_peak().max(decode_with_idle);
+            if unified_host {
+                let _ = device
+                    .checked_add(host_bytes)
+                    .ok_or_else(|| "unified allocation charge overflows".to_owned())?;
+                return Ok(StoreDemands::Unified {
+                    device,
+                    host: host_bytes,
+                });
+            }
+            let loading_staging = self
+                .bounds
+                .target_upload_peak_bytes
+                .max(self.bounds.head_upload_peak_bytes);
+            let vision_staging = self
+                .bounds
+                .component_upload_bytes
+                .checked_add(peaks.head_park_host)
+                .ok_or_else(|| "split vision host staging overflows".to_owned())?;
+            let serving_staging = if include_idle {
+                let idle_staging = self
+                    .bounds
+                    .component_upload_bytes
+                    .checked_add(idle_host)
+                    .ok_or_else(|| "split serving host idle charge overflows".to_owned())?;
+                vision_staging.max(idle_staging)
+            } else {
+                vision_staging
+            };
+            let host_peak_staging = loading_staging.max(serving_staging);
+            let host = host_bytes
+                .checked_add(peaks.host_weights)
+                .and_then(|bytes| bytes.checked_add(peaks.graph_host_addition))
+                .and_then(|bytes| bytes.checked_add(host_peak_staging))
+                .ok_or_else(|| "host charge overflows".to_owned())?;
+            return Ok(StoreDemands::Split { device, host });
+        }
+        // Synthetic struct-literal fixtures (constructed without `compose`).
         let serving_phase_bytes = self
             .serving_bytes
             .checked_add(self.bounds.component_upload_bytes)
             .ok_or_else(|| "assessment serving peak overflow".to_owned())?;
         let qualification_phase_bytes = self.bounds.qualification_phase_bytes()?;
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
         if unified_host {
             let serving_with_idle = serving_phase_bytes
                 .checked_add(idle_device)
@@ -2495,16 +3187,21 @@ impl AssessmentMemoryCharge {
     }
 
     /// Slack in the allocation store between the overall peak
-    /// ([`Self::store_demands`]) and the Phase B2 serving peak
-    /// (`serving_bytes + component_upload_bytes`). When Phase A
-    /// (qualification) or Phase B1 (target upload) exceeds Phase B2 at a
-    /// bank's floor, streamed bank slots past floor absorb this slack before
-    /// growing `allocation_bytes`.
+    /// ([`Self::store_demands`]) and the bank-growing peak
+    /// (`max(decode_steady, head_loading)`). When Phase A (qualification),
+    /// Phase B1a (target upload), or Phase B2-Vision (lazy vision at bank
+    /// floor) exceeds the bank-growing phases at a bank's floor, elastic
+    /// `CacheKind::Bank` slots past floor absorb this slack before growing
+    /// `allocation_bytes`.
     pub(crate) fn bank_growth_slack(
         &self,
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<u64, String> {
+        if let Some(components) = self.components {
+            let peaks = self.phase_peaks(components, topology, executor)?;
+            return Ok(peaks.device_peak().saturating_sub(peaks.growing_peak()));
+        }
         let serving_peak = self
             .serving_bytes
             .checked_add(self.bounds.component_upload_bytes)
@@ -2538,17 +3235,63 @@ impl AssessmentMemoryCharge {
         Ok(peak_allocation.saturating_sub(growing_allocation))
     }
 
+    /// Slack in the device allocation store attributable solely to the lazy
+    /// Phase B2-Vision peak exceeding every non-vision phase (`qualification`,
+    /// `B1a`, `B1b`, `B2-Decode`). Because lazy `vision` is never resident
+    /// during startup or text prefill (`open_group`), split discrete devices
+    /// have this room physically free when opening a prompt group class.
+    pub(crate) fn vision_only_slack(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<u64, String> {
+        let Some(components) = self.components else {
+            return Ok(0);
+        };
+        let peaks = self.phase_peaks(components, topology, executor)?;
+        Ok(peaks.device_peak().saturating_sub(peaks.non_vision_device_peak()))
+    }
+
     /// Per-store startup peak demand: the max of Phase A (qualification),
-    /// Phase B1a (non-banked + floor target weights + prepared resources +
-    /// startup state + target upload window), and Phase B1b (all weights +
-    /// prepared resources + startup state + head upload window after the
-    /// target upload window is released and the bank opens), plus host-side
-    /// bytes, excluding elastic KV history allocated on demand as prompts grow.
+    /// Phase B1a (non-banked + floor target weights, target prepared resources,
+    /// startup state, and target upload window), and Phase B1b (target + head
+    /// weights, head constants, target prepared resources, startup state, and
+    /// head upload window after the target upload window is released and the
+    /// bank opens), excluding lazy `vision` and elastic KV history allocated on
+    /// demand as prompts grow.
     pub fn startup_store_demands(
         &self,
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<StoreDemands, String> {
+        let host_bytes = self.host_bytes()?;
+        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
+            == DomainRole::Allocation;
+        if let Some(components) = self.components {
+            let peaks = self.phase_peaks(components, topology, executor)?;
+            let device = peaks
+                .qualification
+                .max(peaks.target_loading.max(peaks.head_loading));
+            if unified_host {
+                let _ = device
+                    .checked_add(host_bytes)
+                    .ok_or_else(|| "unified startup byte count overflow".to_owned())?;
+                return Ok(StoreDemands::Unified {
+                    device,
+                    host: host_bytes,
+                });
+            }
+            let startup_staging = self
+                .bounds
+                .target_upload_peak_bytes
+                .max(self.bounds.head_upload_peak_bytes);
+            let host = host_bytes
+                .checked_add(peaks.host_weights)
+                .and_then(|bytes| bytes.checked_add(peaks.graph_host_addition))
+                .and_then(|bytes| bytes.checked_add(startup_staging))
+                .ok_or_else(|| "host startup charge overflows".to_owned())?;
+            return Ok(StoreDemands::Split { device, host });
+        }
         let weight_bytes = self
             .weight_demand
             .checked_bytes()
@@ -2569,9 +3312,6 @@ impl AssessmentMemoryCharge {
             .and_then(|bytes| bytes.checked_add(self.bounds.head_upload_peak_bytes))
             .ok_or_else(|| "startup head load bytes overflow".to_owned())?;
         let phase_b_startup = phase_b1a.max(phase_b1b);
-        let host_bytes = self.host_bytes()?;
-        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
-            == DomainRole::Allocation;
         if unified_host {
             let device = qualification.max(phase_b_startup);
             let _ = device

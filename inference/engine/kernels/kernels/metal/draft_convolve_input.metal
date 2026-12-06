@@ -19,7 +19,7 @@ kernel void draft_convolve_input(
     const ulong row = ulong(gid.y);
     if (col >= width || row >= SEISMIC_DIM_M) return;
 
-    const element::Out<activation_element> result(result_cells);
+    const element::Out<ELEMENT_OF(SEISMIC_RESULT_0)> result(result_cells);
     const uint channels32 = uint(channels);
     const uint col32 = uint(col);
     const uint group = col32 / channels32;

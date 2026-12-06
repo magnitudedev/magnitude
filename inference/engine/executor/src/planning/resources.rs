@@ -456,8 +456,9 @@ pub fn reads_decoded_history(
     backend: BackendName,
     tensor_operations: bool,
     head_width: u64,
+    selected: bool,
 ) -> bool {
-    DecodedHistoryForm::of(backend, tensor_operations, head_width).is_some()
+    DecodedHistoryForm::of(backend, tensor_operations, head_width, selected).is_some()
 }
 
 /// How a form of the affine K8/V4 prefill entry that reads history decoded
@@ -482,15 +483,24 @@ pub enum DecodedHistoryForm {
 
 impl DecodedHistoryForm {
     /// The form a device of `backend` has for heads of `head_width`
-    /// columns, if any ([`reads_decoded_history`]).
-    pub fn of(backend: BackendName, tensor_operations: bool, head_width: u64) -> Option<Self> {
+    /// columns, if any ([`reads_decoded_history`]). Selected (`B > 0`)
+    /// WorkList prefills list decoded history tiles only where the backend's
+    /// selected entry admits `L = 1` (Metal 4 tensor operations).
+    pub fn of(
+        backend: BackendName,
+        tensor_operations: bool,
+        head_width: u64,
+        selected: bool,
+    ) -> Option<Self> {
         match backend {
             BackendName::Metal
-                if tensor_operations || matches!(head_width, 128 | 256 | 512) =>
+                if tensor_operations || (!selected && matches!(head_width, 128 | 256 | 512)) =>
             {
                 Some(Self::Windowed)
             }
-            BackendName::Cuda if matches!(head_width, 32 | 64 | 128 | 256 | 512) => {
+            BackendName::Cuda
+                if !selected && matches!(head_width, 32 | 64 | 128 | 256 | 512) =>
+            {
                 Some(Self::Staged)
             }
             _ => None,
@@ -754,6 +764,14 @@ impl NativeGraphCharge {
 }
 
 impl NativeGraphCharge {
+    /// Largest single device/upload allocation owned by one activation or
+    /// output slot of this graph family (excluding the shared workspace arena):
+    /// sync buffer, output slot buffer, or any individual upload region.
+    pub fn largest_slot_allocation(&self) -> u64 {
+        let upload = self.upload_regions.iter().copied().max().unwrap_or(0);
+        self.sync_bytes.max(self.output_bytes).max(upload)
+    }
+
     /// Return a copy of this charge evaluated under `mirrors_upload` from the
     /// single runtime footprint authority.
     pub(crate) fn with_mirrors_upload(&self, mirrors_upload: bool) -> Result<Self, String> {
@@ -1347,6 +1365,29 @@ impl StateStorePlan {
         }
     }
 
+    /// Largest single device allocation this state store makes: history pool
+    /// block/granule, recurrent pool block/granule, zero seed, or any slab
+    /// address table.
+    pub fn largest_single_allocation(&self) -> Result<u64, String> {
+        let mut largest = self
+            .granule
+            .max(self.block.bytes)
+            .max(self.block.absent)
+            .max(self.recurrent_granule.unwrap_or(0))
+            .max(
+                self.recurrent_block
+                    .map_or(0, |block| block.bytes.max(block.absent)),
+            )
+            .max(self.zero_seed_bytes);
+        for domain in &self.domains {
+            largest = largest.max(domain.slab_layout()?.address_table_bytes);
+        }
+        if let Some(layout) = self.bank_slab_layout()? {
+            largest = largest.max(layout.address_table_bytes);
+        }
+        Ok(largest)
+    }
+
     /// Total absent-granule bytes committed when opening the state pool(s).
     pub fn absent_bytes(&self) -> u64 {
         self.block.absent + self.recurrent_block.map_or(0, |b| b.absent)
@@ -1486,6 +1527,24 @@ impl ResourcePlan {
         arena_bytes(&self.graph_charges())
     }
 
+    /// Largest single device/upload allocation required by this resource plan's
+    /// workspace arenas (shared startup arena and standalone vision arena),
+    /// graph slots/regions, and state stores.
+    pub fn largest_single_allocation(&self) -> Result<u64, String> {
+        let mut largest = self.arena_bytes();
+        if let Some(vision) = &self.vision_graph {
+            largest = largest.max(vision.workspace_bytes);
+        }
+        for charge in self.graph_charges() {
+            largest = largest.max(charge.largest_slot_allocation());
+        }
+        largest = largest.max(self.target_state.largest_single_allocation()?);
+        if let Some(head_state) = &self.head_state {
+            largest = largest.max(head_state.largest_single_allocation()?);
+        }
+        Ok(largest)
+    }
+
     /// Per-contract claim demand for every startup graph scratch allocation
     /// (`self.bytes().scratch`), separating pinned `Contract::Upload` regions
     /// (`upload`) from `Contract::DeviceOnly` storage (`device`, including
@@ -1605,6 +1664,14 @@ impl ResourcePlan {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_arena(state: StateResourcePlan, arena_bytes: u64) -> Self {
+        let mut plan = Self::with_vision_weights_for_test(state, 0);
+        plan.target_graph.workspace_bytes = arena_bytes;
+        plan.bytes.scratch = arena_bytes;
+        plan
+    }
+
     pub fn allocate_target_state(&self, charges: &seismic::Charges, pools: impl Into<magnitude_state::StatePools>) -> Result<StoreBindings, String> {
         self.target_state.allocate(charges, pools)
     }
@@ -1636,6 +1703,18 @@ impl StateResourcePlan {
         self.limits
     }
 
+    /// Largest single device allocation across target and optional head state stores.
+    pub fn largest_single_allocation(&self) -> Result<u64, String> {
+        let target = self.target_state.largest_single_allocation()?;
+        let head = self
+            .head_state
+            .as_ref()
+            .map(StateStorePlan::largest_single_allocation)
+            .transpose()?
+            .unwrap_or(0);
+        Ok(target.max(head))
+    }
+
     /// Whether the planned device forms Metal tensor operations
     /// (`ResourceCapacity::tensor_operations`, which its opened device must
     /// confirm).
@@ -1648,8 +1727,8 @@ impl StateResourcePlan {
     /// their launch's rows see, beside the class that lists none: where the
     /// planned device has a form of the affine prefill entry that reads
     /// history decoded for the call ([`reads_decoded_history`]).
-    pub fn lists_history_tiles(&self, backend: BackendName, head_width: u64) -> bool {
-        self.decoded_history_form(backend, head_width).is_some()
+    pub fn lists_history_tiles(&self, backend: BackendName, head_width: u64, selected: bool) -> bool {
+        self.decoded_history_form(backend, head_width, selected).is_some()
     }
 
     /// The form of the affine prefill entry that reads this plan's history
@@ -1661,8 +1740,9 @@ impl StateResourcePlan {
         &self,
         backend: BackendName,
         head_width: u64,
+        selected: bool,
     ) -> Option<DecodedHistoryForm> {
-        DecodedHistoryForm::of(backend, self.tensor_operations(), head_width)
+        DecodedHistoryForm::of(backend, self.tensor_operations(), head_width, selected)
             .filter(|_| self.codec == KvCodec::AffineK8V4)
     }
 
@@ -2649,14 +2729,17 @@ mod slab_plan_tests {
     /// graph is sealed for a class its form does nothing different at.
     #[test]
     fn the_decoded_history_form_declares_its_smallest_listing_class() {
-        let form = |backend, tensor_operations, width| {
-            DecodedHistoryForm::of(backend, tensor_operations, width)
+        let form = |backend, tensor_operations, width, selected| {
+            DecodedHistoryForm::of(backend, tensor_operations, width, selected)
         };
-        assert_eq!(form(BackendName::Metal, true, 64), Some(DecodedHistoryForm::Windowed));
-        assert_eq!(form(BackendName::Metal, false, 256), Some(DecodedHistoryForm::Windowed));
-        assert_eq!(form(BackendName::Metal, false, 64), None);
-        assert_eq!(form(BackendName::Cuda, false, 64), Some(DecodedHistoryForm::Staged));
-        assert_eq!(form(BackendName::Cpu, false, 256), None);
+        assert_eq!(form(BackendName::Metal, true, 64, false), Some(DecodedHistoryForm::Windowed));
+        assert_eq!(form(BackendName::Metal, true, 256, true), Some(DecodedHistoryForm::Windowed));
+        assert_eq!(form(BackendName::Metal, false, 256, false), Some(DecodedHistoryForm::Windowed));
+        assert_eq!(form(BackendName::Metal, false, 256, true), None);
+        assert_eq!(form(BackendName::Metal, false, 64, false), None);
+        assert_eq!(form(BackendName::Cuda, false, 64, false), Some(DecodedHistoryForm::Staged));
+        assert_eq!(form(BackendName::Cuda, true, 256, true), None);
+        assert_eq!(form(BackendName::Cpu, false, 256, false), None);
         assert_eq!(DecodedHistoryForm::Windowed.smallest_listing_tiles(), Some(16));
         assert_eq!(DecodedHistoryForm::Staged.smallest_listing_tiles(), None);
     }

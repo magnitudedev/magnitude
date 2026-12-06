@@ -36,10 +36,23 @@ projection_prologue projected_input(uint g) {
 projection_prologue projected_rows(uint g) { return projected_input(g); }
 
 projection_epilogue projected_output(uint g) {
-    return projection_mix(SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1,
+#ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
+    return projection_mix(
+        out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PER_STREAM)),
+        uint64_t(SEISMIC_DIM_S) * uint64_t(SEISMIC_DIM_H),
+        1ul,
         SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,
         SEISMIC_PTR(SEISMIC_BUFFER_INVERSE), SEISMIC_INVERSE_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_NORM), MIX_NORM,
         uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H));
+#else
+    return projection_mix(
+        SEISMIC_RESULT_0_OUT,
+        SEISMIC_RESULT_0_STRIDE_0,
+        SEISMIC_RESULT_0_STRIDE_1,
+        SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,
+        SEISMIC_PTR(SEISMIC_BUFFER_INVERSE), SEISMIC_INVERSE_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_NORM), MIX_NORM,
+        uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H));
+#endif
 }
 
 projection_weights projected_weight(uint g) {
@@ -47,6 +60,20 @@ projection_weights projected_weight(uint g) {
 }
 
 #include "lib/projection/operator.glsl"
+#include "lib/core/streams.glsl"
+
+void stream_mix_up_collapse() {
+#ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
+    const uint64_t h = SEISMIC_DIM_H;
+    const uint64_t s = SEISMIC_DIM_S;
+    for (uint64_t row = gl_WorkGroupID.y; row < SEISMIC_DIM_M; row += gl_NumWorkGroups.y) {
+        const Out result = out_offset(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0);
+        streams_sum(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PER_STREAM) + row * s * h * 4ul, h, 1ul, result,
+            SEISMIC_RESULT_0_STRIDE_1, uint(s), uint(h), gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex,
+            gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    }
+#endif
+}
 
 // The `dense` projection's launches (`lib/projection/operator.glsl`).
 void stream_mix_up_stage() { projection_dense_stage(); }

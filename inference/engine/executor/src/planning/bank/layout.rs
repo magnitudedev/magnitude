@@ -1101,7 +1101,7 @@ impl ExpertBankPlan {
     ///   not materially beat measured host-mapped `SM_pull_service`.
     pub fn vram_stage_half_bytes(&self) -> Result<Option<(u64, RecordTensors<u64>)>, String> {
         if !self.tier_copy_dma()
-            || !self.backend.supports_async_tier_dma()
+            || self.backend != seismic::BackendName::Cuda
             || self.whole()
             || self.slots < 32
         {

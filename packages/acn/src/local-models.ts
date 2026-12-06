@@ -143,6 +143,7 @@ type CoordinatedLocalModelAssessment =
       readonly capabilities: ModelCapabilities
       readonly drafter: DrafterVerdict | undefined
       readonly drafterWithheld: boolean
+      readonly drafterWithheldReason?: "DoesNotFit" | "NotFasterOnThisMachine" | undefined
     }
   | { readonly _tag: "Dropped" }
 
@@ -277,6 +278,9 @@ export const coordinatedAssessment = (
         capabilities: capabilities.value,
         drafter: assessment._tag === "Unsupported" ? undefined : productDrafterVerdict(assessment.drafter),
         drafterWithheld: Option.getOrElse(entry.state.drafterWithheld, () => false),
+        drafterWithheldReason: entry.state.drafterWithheldReason !== undefined
+          ? Option.getOrUndefined(entry.state.drafterWithheldReason)
+          : undefined,
       }
 }
 
@@ -327,11 +331,15 @@ const sourceUrls = (modelId: ModelId): readonly string[] => {
 
 const fileStem = (path: string) => (path.split(/[\\/]/).at(-1) ?? path).replace(/\.gguf$/i, "")
 
+const exploreStorageBytes = (entry: ExploreModelSource, drafterWithheld: boolean): number =>
+  drafterWithheld ? entry.source.quant.downloadBytes : entry.source.desired.metadata.storageBytes
+
 const localModelServingState = (
   profile: ReadyModel["profile"],
   ready: ReadyModel | undefined,
   unavailable: ModelFailure | undefined,
   assessment: VisibleCoordinatedLocalModelAssessment | undefined,
+  drafterWithheld: boolean,
 ): LocalModelServingState => {
   if (unavailable !== undefined) return { _tag: "Failed", profile: Option.some(profile), failure: unavailable }
   if (ready === undefined || assessment === undefined || assessment._tag === "Assessing") {
@@ -341,7 +349,9 @@ const localModelServingState = (
     _tag: "Assessed",
     metadata: ready.metadata,
     capabilities: assessment.capabilities,
-    speculativeMethod: ready.speculativeMethod,
+    speculativeMethod: !drafterWithheld && assessment.drafter?._tag === "Bound"
+      ? Option.some(assessment.drafter.method)
+      : Option.none(),
     assessment: assessment.assessment,
   }
 }
@@ -500,9 +510,18 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
   const ready = entry.source.state._tag === "Ready" ? entry.source.state.model : undefined
   const unavailable = entry.source.state._tag === "Unavailable" ? entry.source.state.failure : undefined
   const drafter = attachedDrafter(inputs)
+  const drafterWithheld = Option.isNone(drafter)
+    && (Option.getOrElse(entry.source.drafterWithheld, () => false)
+      || (visible?._tag === "Assessed" && visible.drafterWithheld))
+  const drafterWithheldReason = drafterWithheld
+    ? ((entry.source.drafterWithheldReason !== undefined
+        ? Option.getOrUndefined(entry.source.drafterWithheldReason)
+        : undefined)
+      ?? (visible?._tag === "Assessed" ? visible.drafterWithheldReason : undefined))
+    : undefined
   const servingState: LocalModelServingState = assessment?._tag === "Dropped"
     ? { _tag: "Failed", profile: Option.some(entry.source.profile), failure: unavailableAssessment }
-    : localModelServingState(entry.source.profile, ready, unavailable, visible)
+    : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld)
   const exploreData = Option.map(explore, projectExploreData)
   const legacyAliases = [...new Set([
     ...Option.getOrElse(entry.source.legacyAliases, () => []),
@@ -546,9 +565,8 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     },
     drafter,
     drafterPending: entry.source.drafterPending,
-    drafterWithheld: Option.isNone(drafter)
-      && (Option.getOrElse(entry.source.drafterWithheld, () => false)
-        || (visible?._tag === "Assessed" && visible.drafterWithheld)),
+    drafterWithheld,
+    ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice: inputs.drafterChoice,
     recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) =>
       productDrafterCandidate(candidate, allExplore)),
@@ -557,7 +575,7 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     servingState,
     storageBytes: entry.source.sizeBytes > 0
       ? entry.source.sizeBytes
-      : Option.match(explore, { onNone: () => 0, onSome: (e) => e.source.desired.metadata.storageBytes }),
+      : Option.match(explore, { onNone: () => 0, onSome: (e) => exploreStorageBytes(e, drafterWithheld) }),
   }))
 }
 
@@ -570,6 +588,14 @@ const projectUninstalledExploreModel = (
 ): Option.Option<LocalModel> => {
   if (assessment?._tag === "Dropped") return Option.none()
   const exploreData = projectExploreData(entry)
+  const drafterWithheld = assessment?._tag === "Assessed" ? assessment.drafterWithheld : false
+  const drafterWithheldReason = drafterWithheld && assessment?._tag === "Assessed"
+    ? assessment.drafterWithheldReason
+    : undefined
+  const storageBytes = exploreStorageBytes(entry, drafterWithheld)
+  const desired = drafterWithheld
+    ? { ...entry.source.desired, metadata: { ...entry.source.desired.metadata, storageBytes } }
+    : entry.source.desired
   const targetDownload = currentDownload(related, "Target")
   const acquisitionState: LocalModelAcquisitionState = Option.match(targetDownload, {
     onNone: (): LocalModelAcquisitionState => ({ _tag: "NotInstalled" }),
@@ -578,20 +604,20 @@ const projectUninstalledExploreModel = (
       if (Option.isSome(progress)) return { _tag: "Installing", progress: progress.value }
       const opt = optimizationStatus(download)
       if (Option.isSome(opt)) {
-        const bytes = entry.source.desired.metadata.storageBytes
         return {
           _tag: "Installing",
-          progress: { stage: "publishing", completedBytes: bytes, totalBytes: bytes, bytesPerSecond: Option.none() },
+          progress: { stage: "publishing", completedBytes: storageBytes, totalBytes: storageBytes, bytesPerSecond: Option.none() },
         }
       }
       return { _tag: "InstallFailed", failure: Option.getOrThrow(acquisitionFailure(download)) }
     },
   })
   const servingState = localModelServingState(
-    entry.source.desired.profile,
-    entry.source.desired,
+    desired.profile,
+    desired,
     undefined,
     assessment,
+    drafterWithheld,
   )
   return Option.some(validateLocalModel({
     modelId: entry.id,
@@ -610,13 +636,14 @@ const projectUninstalledExploreModel = (
     },
     drafter: Option.none(),
     drafterPending: false,
-    drafterWithheld: assessment?._tag === "Assessed" ? assessment.drafterWithheld : false,
+    drafterWithheld,
+    ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice,
     recommendedDrafter: Option.none(),
     missingProjectorBytes: Option.none(),
     acquisitionState,
     servingState,
-    storageBytes: entry.source.desired.metadata.storageBytes,
+    storageBytes,
   }))
 }
 

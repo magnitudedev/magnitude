@@ -1241,6 +1241,7 @@ impl Answer {
             if slot {
                 let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
                 self.file.answer(sequence, 0, failed);
+                self.transport.notify_decode_file_ready();
             }
             if slot || woke_decode {
                 self.steps.events().notify();

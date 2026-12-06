@@ -750,6 +750,7 @@ mod tests {
             &arena,
             charges,
             crate::resources::Outputs::Host,
+            1,
         )
         .unwrap()
     }

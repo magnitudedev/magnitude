@@ -40,9 +40,9 @@ pub enum WeightImportError {
     Read(seismic_io::Error),
     Invalid(String),
     Device(String),
-    /// An allocation in `contract` storage its store had no room for: it
-    /// needed `required` bytes where `available` were left.
-    Refused { contract: seismic::Contract, required: u64, available: u64 },
+    /// An allocation in `contract` storage its store or driver refused: it
+    /// needed `required` bytes where `available` were left, for `reason`.
+    Refused { contract: seismic::Contract, required: u64, available: u64, reason: String },
     Allocation(AllocationError),
     Attestation(crate::CatalogError),
     Submit(SubmitError),
@@ -57,8 +57,12 @@ impl fmt::Display for WeightImportError {
             Self::Read(error) => write!(formatter, "weight source: {error}"),
             Self::Invalid(message) => formatter.write_str(message),
             Self::Device(message) => write!(formatter, "weight device import: {message}"),
-            Self::Refused { contract, required, available } => {
-                write!(formatter, "{contract:?} storage requires {required} bytes; {available} bytes available")
+            Self::Refused { contract, required, available, reason } => {
+                if reason.is_empty() {
+                    write!(formatter, "{contract:?} storage requires {required} bytes; {available} bytes available")
+                } else {
+                    write!(formatter, "{contract:?} storage requires {required} bytes; {available} bytes available ({reason})")
+                }
             }
             Self::Allocation(error) => error.fmt(formatter),
             Self::Attestation(error) => error.fmt(formatter),
@@ -134,7 +138,12 @@ impl WeightImportError {
     pub(crate) fn allocating(contract: seismic::Contract, error: &seismic::TensorError) -> Self {
         match error {
             seismic::TensorError::Execution(execution) => match execution.capacity_refusal() {
-                Some((required, available)) => Self::Refused { contract, required, available },
+                Some((required, available)) => Self::Refused {
+                    contract,
+                    required,
+                    available,
+                    reason: execution.to_string(),
+                },
                 None => Self::Device(error.to_string()),
             },
             error => Self::Device(error.to_string()),
@@ -1334,7 +1343,7 @@ impl ResidencyStore {
                     .collect();
                 let urgent = seismic_io::Urgent { parts, records: magnitude_batching::MAX_CLASS_ROWS as u64 };
                 Ok(crate::stored_table::RowRange {
-                    source: seismic_io::Reader::of_urgent(&*tensor.source, seismic_io::CachePolicy::Uncached, &urgent)?,
+                    source: seismic_io::Reader::of_urgent(&*tensor.source, seismic_io::CachePolicy::Cached, &urgent)?,
                     first: tensor.offset,
                     bytes: usize::try_from(range).map_err(|_| invalid("a table row's range exceeds the host address range"))?,
                 })

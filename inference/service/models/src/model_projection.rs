@@ -36,10 +36,21 @@ pub(crate) fn primary_model_path(installed: &InstalledModelPackage) -> std::path
     if !installed.path.is_dir() {
         return installed.path.clone();
     }
-    installed
-        .package
-        .primary_weights()
-        .map_or_else(|| installed.path.clone(), |file| installed.path.join(&file.path))
+    installed.package.primary_weights().map_or_else(
+        || installed.path.clone(),
+        |file| join_relative_path(&installed.path, &file.path),
+    )
+}
+
+/// Joins a relative package path (which may carry POSIX `/` separators from a
+/// Hugging Face repository) onto a local base directory using the platform's
+/// native path separator.
+fn join_relative_path(base: &std::path::Path, relative: &std::path::Path) -> std::path::PathBuf {
+    let mut joined = base.to_path_buf();
+    for component in relative.components() {
+        joined.push(component);
+    }
+    joined
 }
 
 pub(crate) fn effective_configuration_model(
@@ -150,5 +161,116 @@ pub(crate) fn bundle_packages(
                 Box::new([target, draft].into_iter())
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use magnitude_service_contracts::models::{
+        InstalledModelPackage, ModelFile, ModelFileId, ModelFileRelationship, ModelFileRole,
+        ModelPackage, ModelPackageId, ModelPackageInstallationOrigin, ModelPackageProperties,
+        ModelPackageSource, PackageValidation,
+    };
+
+    use super::primary_model_path;
+
+    fn sample_package(files: Vec<ModelFile>, relationships: Vec<ModelFileRelationship>) -> ModelPackage {
+        ModelPackage {
+            id: ModelPackageId("pkg".to_owned()),
+            source: ModelPackageSource::HuggingFace {
+                repository: "magnitudedev/Qwen4-35B-A3B-GGUF".to_owned(),
+                revision: "6205f4e2717c518d64219e7e67013b1553b12290".to_owned(),
+            },
+            files,
+            relationships,
+            properties: ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "NVFP4".to_owned(),
+                quantization_name: "NVFP4".to_owned(),
+                architecture: "qwen3moe".to_owned(),
+                maximum_context_length: Some(32_768),
+                intrinsic_model_id: None,
+                intrinsic_quality_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn primary_model_path_joins_subdirectory_and_flat_and_standalone_file_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let subdir = dir.path().join("NVFP4");
+        std::fs::create_dir_all(&subdir).expect("create subdir");
+        let shard1 = subdir.join("model-00001-of-00002.gguf");
+        std::fs::write(&shard1, b"x").expect("write shard1");
+
+        let sharded_installed = InstalledModelPackage {
+            path: dir.path().to_path_buf(),
+            origin: ModelPackageInstallationOrigin::Magnitude,
+            validation: PackageValidation::Valid,
+            package: sample_package(
+                vec![
+                    ModelFile {
+                        id: ModelFileId("s2".to_owned()),
+                        path: PathBuf::from("NVFP4/model-00002-of-00002.gguf"),
+                        role: ModelFileRole::Weights,
+                        size_bytes: 1,
+                        tensor_storage_bytes: None,
+                        sha256: "b".repeat(64),
+                    },
+                    ModelFile {
+                        id: ModelFileId("s1".to_owned()),
+                        path: PathBuf::from("NVFP4/model-00001-of-00002.gguf"),
+                        role: ModelFileRole::Weights,
+                        size_bytes: 1,
+                        tensor_storage_bytes: None,
+                        sha256: "a".repeat(64),
+                    },
+                ],
+                vec![
+                    ModelFileRelationship::Shard {
+                        file_id: ModelFileId("s1".to_owned()),
+                        index: 1,
+                        count: 2,
+                    },
+                    ModelFileRelationship::Shard {
+                        file_id: ModelFileId("s2".to_owned()),
+                        index: 2,
+                        count: 2,
+                    },
+                ],
+            ),
+        };
+        assert_eq!(primary_model_path(&sharded_installed), shard1);
+
+        let flat_installed = InstalledModelPackage {
+            path: dir.path().to_path_buf(),
+            origin: ModelPackageInstallationOrigin::Magnitude,
+            validation: PackageValidation::Valid,
+            package: sample_package(
+                vec![ModelFile {
+                    id: ModelFileId("w".to_owned()),
+                    path: PathBuf::from("model-Q4_K_M.gguf"),
+                    role: ModelFileRole::Weights,
+                    size_bytes: 1,
+                    tensor_storage_bytes: None,
+                    sha256: "c".repeat(64),
+                }],
+                Vec::new(),
+            ),
+        };
+        assert_eq!(
+            primary_model_path(&flat_installed),
+            dir.path().join("model-Q4_K_M.gguf")
+        );
+
+        let standalone_installed = InstalledModelPackage {
+            path: shard1.clone(),
+            origin: ModelPackageInstallationOrigin::Folder,
+            validation: PackageValidation::Valid,
+            package: flat_installed.package,
+        };
+        assert_eq!(primary_model_path(&standalone_installed), shard1);
     }
 }

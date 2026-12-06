@@ -46,10 +46,19 @@ export function ServingUsage() {
         </div>
       </div>
     </div>
-    {snapshot?._tag === "Available" ? <UsageActivity days={snapshot.dailyActivity} /> : Result.isInitial(result) ? <UsageActivity days={null} /> : null}
-    <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
-      {snapshot?._tag === "Available" ? <UsageFigures usage={snapshot} /> : Result.isInitial(result) ? <LoadingRegion label="Loading usage"><div className="space-y-6"><UsageFigures usage={null} /></div></LoadingRegion> : <ErrorNotice title="Couldn’t load usage history" description="Usage information is unavailable right now. This does not mean there has been no activity." />}
-    </div>
+    {snapshot?._tag === "Available" ? <>
+      <UsageActivity days={snapshot.dailyActivity} />
+      <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
+        <UsageFigures usage={snapshot} />
+      </div>
+    </> : Result.isInitial(result) ? <LoadingRegion label="Loading usage" pulse innerClassName="space-y-6">
+      <UsageActivity days={null} />
+      <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
+        <UsageFigures usage={null} />
+      </div>
+    </LoadingRegion> : <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
+      <ErrorNotice title="Couldn’t load usage history" description="Usage information is unavailable right now. This does not mean there has been no activity." />
+    </div>}
   </section>
 }
 export function UsageFigures({ usage }: { usage: Extract<ServingUsageSnapshot, { _tag: "Available" }> | null }) {

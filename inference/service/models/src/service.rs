@@ -97,6 +97,33 @@ fn ensure_deletable_status(model: &InventoryModel) -> Result<(), InventoryError>
     }
 }
 
+/// The base directory that a model's relative component paths resolve from.
+/// For a standalone `ModelLocation::File`, this is the file's parent directory.
+pub(crate) fn location_base_path(
+    root: &Path,
+    location: &ModelLocation,
+    source: &ModelSource,
+) -> Option<PathBuf> {
+    match (location, source) {
+        (
+            ModelLocation::MagnitudeCache { .. },
+            ModelSource::HuggingFace {
+                repository, commit, ..
+            },
+        ) => Some(
+            root.join(repository_record(repository))
+                .join("snapshots")
+                .join(commit),
+        ),
+        (ModelLocation::HuggingFaceCache { cache_root, .. }, _) => Some(cache_root.clone()),
+        (ModelLocation::Directory { root, .. } | ModelLocation::External { root, .. }, _) => {
+            Some(root.clone())
+        }
+        (ModelLocation::File { path, .. }, _) => path.parent().map(Path::to_path_buf),
+        (ModelLocation::MagnitudeCache { .. }, ModelSource::Local { .. }) => None,
+    }
+}
+
 /// The files a model is served from, each contained in the root its location scans. A file found
 /// in a user folder (or listed by its own path, which its folder contains) or in LM Studio's folder
 /// lies there itself or as a link to anywhere. Ollama's files are the blobs its manifests name,

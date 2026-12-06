@@ -372,7 +372,14 @@ template <> struct LowPlane<1> {
 };
 
 // Sub-byte codes: a LOW-bit low plane with a 1-bit high plane (bit LOW of a
-// code) or none.
+// code) or none. Empty bases eliminate zero-high padding (`PlaneHigh<false>`)
+// so `Planes<4, 0, WHOLE>` keeps `sizeof(Raw) == 16` and `sizeof(Super) == 64`
+// (`can_kblock_pipe`).
+template <bool HAS_HIGH, class High> struct PlaneHigh {
+    High high;
+};
+template <class High> struct PlaneHigh<false, High> {};
+
 template <int LOW, int HIGH, bool WHOLE> struct Planes {
     static_assert(HIGH <= 1, "a 2-bit high plane needs rows of whole superblocks (Planes<4, 2, true>)");
     static constexpr int BITS = LOW + HIGH;
@@ -382,24 +389,22 @@ template <int LOW, int HIGH, bool WHOLE> struct Planes {
     static constexpr int LANE_BYTES = 4 * LOW;
     static constexpr int KBLOCK_BYTES = 32 * LANE_BYTES;
     static constexpr int LOW_CHUNKS = KBLOCK_BYTES / 16;
-    struct Raw {
+    struct Raw : PlaneHigh<HIGH == 1, u32> {
         typename L::Words low;
-        u32 high;
     };
     template <class W> __device__ static __forceinline__ Raw fetch(const W &w, u64 tile, u64 kblock, u32 lane) {
         Raw raw;
         raw.low = L::load(w.low.chunk(w.base, w.stride, tile, kblock * KBLOCK_BYTES + lane * LANE_BYTES));
         if constexpr (HIGH == 1)
             raw.high = seismic_ld_nc_u32(w.high.chunk(w.base, w.stride, tile, kblock * 128 + lane * 4));
-        else
-            raw.high = 0;
         return raw;
     }
     template <class W> __device__ static __forceinline__ Raw fetch_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
         const Raw x = fetch(w, a / 16, kblock, row_lane(a, t)), y = fetch(w, b / 16, kblock, row_lane(b, t));
         Raw raw;
         raw.low = RowsWord<LOW>::of(x.low, row_half(a), y.low, row_half(b));
-        raw.high = HIGH == 1 ? RowsWord<1>::of(x.high, row_half(a), y.high, row_half(b)) : 0u;
+        if constexpr (HIGH == 1)
+            raw.high = RowsWord<1>::of(x.high, row_half(a), y.high, row_half(b));
         return raw;
     }
     // The lane chunks of one superblock (4 k-blocks). With WHOLE the warp's
@@ -407,9 +412,8 @@ template <int LOW, int HIGH, bool WHOLE> struct Planes {
     // 16 B load per lane and redistributed by `raw` (warp-collective);
     // otherwise a row's last superblock may be partial and its missing
     // k-blocks are not fetched.
-    struct Super {
+    struct Super : PlaneHigh<WHOLE && HIGH == 1, uint4> {
         Raw raw[4];
-        typename Select<WHOLE && HIGH == 1, uint4, None>::type high;
     };
     template <class W>
     __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64 kblocks,
@@ -421,7 +425,6 @@ template <int LOW, int HIGH, bool WHOLE> struct Planes {
                 if constexpr (WHOLE) {
                     super.raw[q].low = L::load(w.low.chunk(w.base, w.stride, tile,
                                                            (4 * superblock + q) * KBLOCK_BYTES + lane * LANE_BYTES));
-                    super.raw[q].high = 0;
                 } else {
                     super.raw[q] = fetch(w, tile, 4 * superblock + q, lane);
                 }
@@ -503,8 +506,6 @@ template <int LOW, int HIGH, bool WHOLE> struct Planes {
         raw.low = L::shared(staged + lane * LANE_BYTES);
         if constexpr (HIGH == 1)
             raw.high = *reinterpret_cast<const u32 *>(staged + KBLOCK_BYTES + lane * 4);
-        else
-            raw.high = 0;
         return raw;
     }
 };
@@ -1872,7 +1873,6 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
             raw.low.y = ub ? y.low.y : y.low.x;
             raw.low.z = ua ? x.low.w : x.low.z;
             raw.low.w = ub ? y.low.w : y.low.z;
-            raw.high = 0;
             return raw;
         } else {
             return P::fetch_rows(*this, a, b, kblock, t);
@@ -1935,7 +1935,6 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
                 words[s] = fp4_step_word(staged, lane, s);
             Raw raw;
             raw.low = make_uint4(words[0], words[1], words[2], words[3]);
-            raw.high = 0;
             return raw;
         } else {
             return P::from_shared(staged, lane);

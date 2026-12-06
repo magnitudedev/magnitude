@@ -20,12 +20,14 @@ __device__ __forceinline__ void select_row(unsigned long long row, Logit logit, 
         [&](int expert) { return bias[static_cast<unsigned long long>(expert) * SEISMIC_BIAS_STRIDE_0]; }, lane,
         keys);
     float denominator = 0.0f;
+#pragma unroll
     for (unsigned slot = 0; slot < K; ++slot)
         denominator = seismic_add_rn(denominator, selected.chosen[slot]);
     if (lane == 0) {
         const int normalization = static_cast<int>(SEISMIC_PARAM_NORMALIZATION);
         const float scale = __uint_as_float(static_cast<unsigned>(SEISMIC_PARAM_SCALE));
         const float epsilon = __uint_as_float(static_cast<unsigned>(SEISMIC_PARAM_NORMALIZATION_EPSILON));
+#pragma unroll
         for (unsigned slot = 0; slot < K; ++slot) {
             float weight = seismic_mul_rn(select::normalized(normalization, selected.chosen[slot], denominator, epsilon), scale);
             if (SEISMIC_DIM_ES != 0)

@@ -7,5 +7,8 @@ license.workspace = true
 # The threads this process may run at once (its share of the machine, which
 # every thread pool of the process sizes itself by), and every thread and
 # runtime worker the process starts, with the stack they run on.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

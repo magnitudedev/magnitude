@@ -8,9 +8,9 @@ mod common;
 mod declared;
 
 use magnitude_kernels::{
-    dense_expand, dense_output, embedding_rows, project_rows, readout_features_rows,
-    readout_head_rows, readout_project_rows, readout_selected_rows, sample_rows, shape_rows,
-    short_conv_project,
+    dense_expand, dense_output, embedding_rows, gated_delta_project, project_rows,
+    readout_features_rows, readout_head_rows, readout_project_rows, readout_selected_rows,
+    sample_rows, shape_rows, short_conv_project,
 };
 mod cuda_common;
 
@@ -86,6 +86,8 @@ fn output_projection(
             mapping.dense_pair_params(
                 NativeSpecialization::new()
                     .with_static("H", h as u64)
+                    .with_static("SN", 1)
+                    .with_static("IN", 0)
                     .with_static("F", f as u64)
                     .with_static("DS", 0),
             )
@@ -185,6 +187,7 @@ fn dense_output_cases(device: &Device, format: Format, h: usize, f: usize, rng: 
                 .kernel(&device, mapping)
                 .call(&charges, dense_output::Args {
                     residual: &residual,
+                    inject: &f32_tensor(&device, &[o as u64, 0], &[]),
                     product: &product,
                     down_weight: &down.tensor,
                     out_rows: &out_rows,
@@ -441,6 +444,7 @@ fn gemm_row_bands_match_host_model(format: Format) {
                 .kernel(&device, rotation)
                 .call(&charges, dense_output::Args {
                     residual: &residual,
+                    inject: &f32_tensor(&device, &[o as u64, 0], &[]),
                     product: &product,
                     down_weight: &down.tensor,
                     out_rows: &out_rows,
@@ -530,6 +534,8 @@ fn cuda_dense_expand_scoped_tuning_is_factored() {
     });
     let statics = NativeSpecialization::new()
         .with_static("H", h as u64)
+        .with_static("PT", 1)
+        .with_static("NM", h as u64)
         .with_static("F", f as u64)
         .with_static("GS", 0)
         .with_static("US", 0)
@@ -583,6 +589,7 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
                 .collect::<Vec<_>>();
             (
                 f32_tensor(&device, &[m as u64, h as u64], &residual),
+                f32_tensor(&device, &[m as u64, 0], &[]),
                 bf16_tensor(&device, &[m as u64, f as u64], &product),
                 i32_tensor(&device, &[m as u64], &(0..m as i32).collect::<Vec<_>>()),
             )
@@ -592,7 +599,7 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
         .iter()
         .zip(&inputs)
         .map(
-            |(rows, (residual, product, out_rows))| seismic::TuningPoint {
+            |(rows, (residual, inject, product, out_rows))| seismic::TuningPoint {
                 label: format!("rows{rows}"),
                 weight: 1.0,
                 class: None,
@@ -600,6 +607,7 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
                 workload: seismic::WorkloadRotation::All,
                 rotation: vec![dense_output::Args {
                     residual,
+                    inject,
                     product,
                     down_weight: &down.tensor,
                     out_rows,
@@ -620,6 +628,8 @@ fn cuda_dense_output_scoped_tuning_is_factored() {
     });
     let statics = NativeSpecialization::new()
         .with_static("H", h as u64)
+        .with_static("SN", 1)
+        .with_static("IN", 0)
         .with_static("F", f as u64)
         .with_static("DS", 0);
     let result = dense_output::native_tune_with(
@@ -713,6 +723,7 @@ fn cuda_dense_weights_match_host_model() {
                 .kernel(&device, mapping)
                 .call(&charges, dense_output::Args {
                     residual: &residual,
+                    inject: &f32_tensor(&device, &[o as u64, 0], &[]),
                     product: &product,
                     down_weight: &down.tensor,
                     out_rows: &out_rows,
@@ -1808,6 +1819,7 @@ fn dense_output_timing_at_shape() {
             let residual: Vec<f32> = (0..rows * h).map(|_| rng.uniform(-2.0, 2.0)).collect();
             let product = bf16_tensor(&device, &[rows as u64, f as u64], &product);
             let residual = f32_tensor(&device, &[rows as u64, h as u64], &residual);
+            let inject = f32_tensor(&device, &[rows as u64, 0], &[]);
             let out_rows = i32_tensor(&device, &[rows as u64], &(0..rows as i32).collect::<Vec<_>>());
             let absent = f32_tensor(&device, &[0], &[]);
             let point = seismic::TuningPoint {
@@ -1818,6 +1830,7 @@ fn dense_output_timing_at_shape() {
                 workload: seismic::WorkloadRotation::All,
                 rotation: vec![dense_output::Args {
                     residual: &residual,
+                    inject: &inject,
                     product: &product,
                     down_weight: &down_weight,
                     out_rows: &out_rows,
@@ -1932,6 +1945,8 @@ fn dense_output_int8_gemm_at_shape() {
             move |_: &Device, blocks: u64| {
                 NativeSpecialization::new()
                     .with_static("H", h as u64)
+                    .with_static("SN", 1)
+                    .with_static("IN", 0)
                     .with_static("F", f as u64)
                     .with_static("DS", 0)
                     .with_param("INT8", 1)
@@ -1942,6 +1957,7 @@ fn dense_output_int8_gemm_at_shape() {
         let residual: Vec<f32> = (0..rows * h).map(|_| rng.uniform(-2.0, 2.0)).collect();
         let product = bf16_tensor(&device, &[rows as u64, f as u64], &product);
         let residual = f32_tensor(&device, &[rows as u64, h as u64], &residual);
+        let inject = f32_tensor(&device, &[rows as u64, 0], &[]);
         let out_rows = i32_tensor(&device, &[rows as u64], &(0..rows as i32).collect::<Vec<_>>());
         let absent = f32_tensor(&device, &[0], &[]);
         for blocks in [1, 2].into_iter().filter(|&blocks| output.admits(&device, blocks)) {
@@ -1959,6 +1975,7 @@ fn dense_output_int8_gemm_at_shape() {
             let point = kernel
                 .point(&charges, vec![dense_output::Args {
                     residual: &residual,
+                    inject: &inject,
                     product: &product,
                     down_weight: &down_weight,
                     out_rows: &out_rows,
@@ -1980,5 +1997,250 @@ fn dense_output_int8_gemm_at_shape() {
                 statistic("local bytes")
             );
         }
+    }
+}
+
+/// Verifies production qualification and admission (`dense_output::native_tune_with`)
+/// for CUDA `K64` (`[0, 1]`) on `q3k` (`form(W, INT8_LOCAL) == 1 && !W::BIAS`),
+/// plus mixed segmented `gated_delta_project` (`QW=q3k`, `GW=q4k`, `AW=bf16`,
+/// `BW=bf16`) parity when `K64=1` folds `q3k` while `q4k` consumes per-half
+/// `(d_64, d_64 * sum_q_h)` and `bf16` consumes `stage_row_s8_and_act`.
+#[test]
+fn cuda_dense_k64_fold_q3k_qualification_and_mixed_segmented_parity() {
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let mut rng = Rng(6401);
+    let (h, f, rows) = (256usize, 256usize, 70usize);
+    let q3k = Format::rounded(magnitude_ggml::Encoding::Q3K);
+    let down = weight(&device, q3k, h, f, &mut rng);
+    let product_vals: Vec<f32> = (0..rows * f)
+        .map(|i| {
+            let col = i % f;
+            let base = bf16_round(rng.uniform(-1.0, 1.0));
+            match col % 64 {
+                0..=31 => base,
+                32 => 64.0,
+                33 => -64.0,
+                _ => 0.0,
+            }
+        })
+        .collect();
+    let product = bf16_tensor(&device, &[rows as u64, f as u64], &product_vals);
+    let residual = f32_tensor(&device, &[rows as u64, h as u64], &vec![0.0f32; rows * h]);
+    let inject = f32_tensor(&device, &[rows as u64, 0], &[]);
+    let out_rows = i32_tensor(&device, &[rows as u64], &(0..rows as i32).collect::<Vec<_>>());
+    let absent = f32_tensor(&device, &[0], &[]);
+    let configuration = NativeSpecialization::new()
+        .with_static("H", h as u64)
+        .with_static("SN", 1)
+        .with_static("IN", 0)
+        .with_static("F", f as u64)
+        .with_static("DS", 0)
+        .with_param("OPERAND", 0)
+        .with_param("SPLIT", 1)
+        .with_launch_param(DENSE_PAIR_GEMM, "ROTATE", 2)
+        .with_launch_param(DENSE_PAIR_GEMM, "BLOCKS", 1);
+    let q3k_requirement = seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: seismic::MARGIN_BITS,
+        activation: Some(seismic::DType::BF16),
+        weight_noise: seismic_lang::registry::representation_info(
+            seismic_lang::registry::representation("q3k").expect("q3k representation"),
+        )
+        .relative_rounding_noise(),
+    };
+    let qualify = |label: &str, requirement: seismic::NumericalRequirement| -> seismic::TuningResult {
+        dense_output::native_tune_with(
+            &charges,
+            dense_output::Elements {
+                DW: q3k.resident(),
+                A: Element::bf16(),
+            },
+            &configuration,
+            vec![seismic::TuningPoint {
+                label: label.into(),
+                weight: 1.0,
+                class: None,
+                cost: 1.0,
+                workload: seismic::WorkloadRotation::All,
+                rotation: vec![dense_output::Args {
+                    residual: &residual,
+                    inject: &inject,
+                    product: &product,
+                    down_weight: &down.tensor,
+                    out_rows: &out_rows,
+                    down_scale: &absent,
+                    down_bound: &absent,
+                }],
+                initialize: None,
+                written: Default::default(),
+            }],
+            requirement,
+            seismic::Strategy::Search(seismic::SearchPlan {
+                allowance: std::time::Duration::from_secs(30),
+                settings: seismic::SearchSettings { error_rate: 0.05 },
+                min_sample_seconds: 0.0001,
+                start: Vec::new(),
+            }),
+        )
+        .unwrap()
+    };
+    fn outcome_for(result: &seismic::TuningResult, int8: u64, k64: u64) -> &seismic::Outcome {
+        &result
+            .configurations
+            .iter()
+            .find(|r| {
+                r.configuration.params.get("INT8") == Some(&int8)
+                    && r.configuration.params.get("K64") == Some(&k64)
+            })
+            .unwrap_or_else(|| panic!("missing configuration (INT8={int8}, K64={k64})"))
+            .outcome
+    }
+
+    // 1. Production q3k requirement admits both K64=0 and K64=1.
+    let q3k_res = qualify("q3k_admitted", q3k_requirement);
+    assert!(
+        matches!(outcome_for(&q3k_res, 1, 0), seismic::Outcome::Measured { .. }),
+        "q3k requirement must admit K64=0, got {:?}",
+        outcome_for(&q3k_res, 1, 0)
+    );
+    assert!(
+        matches!(outcome_for(&q3k_res, 1, 1), seismic::Outcome::Measured { .. }),
+        "q3k requirement must admit K64=1, got {:?}",
+        outcome_for(&q3k_res, 1, 1)
+    );
+
+    // 2. Stricter fidelity margin (3.5 bits at BF16 floor) rejects K64=1 via
+    // Validation while admitting K64=0 (32-wide INT8 retention) and never
+    // serving K64=1.
+    let strict_req = seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: 3.5,
+        activation: Some(seismic::DType::BF16),
+        weight_noise: None,
+    };
+    let strict_res = qualify("strict_bf16_floor", strict_req);
+    assert!(
+        matches!(outcome_for(&strict_res, 1, 0), seismic::Outcome::Measured { .. }),
+        "strict BF16-floor requirement must admit K64=0, got {:?}",
+        outcome_for(&strict_res, 1, 0)
+    );
+    assert!(
+        matches!(
+            outcome_for(&strict_res, 1, 1),
+            seismic::Outcome::Excluded(seismic::Exclusion::Validation { .. })
+        ),
+        "strict BF16-floor requirement must reject K64=1 via Validation, got {:?}",
+        outcome_for(&strict_res, 1, 1)
+    );
+    assert_eq!(
+        strict_res.overall.params.get("K64").copied(),
+        Some(0),
+        "production qualification must never select rejected K64=1 (selected {:?})",
+        strict_res.overall.params
+    );
+
+    // 3. Mixed segmented gated_delta_project (QW=iq4xs, GW=q4k, AW=bf16, BW=bf16):
+    // K64=1 folds iq4xs while q4k consumes per-half (d_64, d_64 * sum_q_h) and
+    // bf16 consumes stage_row_s8_and_act<..., GROUP64=true>.
+    let (nk, nv, w) = (2usize, 4usize, 32usize);
+    let qkv_rows = (2 * nk + nv) * w;
+    let z_rows = nv * w;
+    let qkv_w = weight(&device, q3k, qkv_rows, h, &mut rng);
+    let gate_w = weight(&device, Format::Q4K, z_rows, h, &mut rng);
+    let alpha_w = bf16_tensor(
+        &device,
+        &[nv as u64, h as u64],
+        &(0..nv * h).map(|_| bf16_round(rng.uniform(-0.5, 0.5))).collect::<Vec<_>>(),
+    );
+    let beta_w = f32_tensor(
+        &device,
+        &[nv as u64, h as u64],
+        &(0..nv * h).map(|_| rng.uniform(-0.5, 0.5)).collect::<Vec<_>>(),
+    );
+    let hidden = f32_tensor(
+        &device,
+        &[rows as u64, h as u64],
+        &(0..rows * h).map(|_| rng.uniform(-1.5, 1.5)).collect::<Vec<_>>(),
+    );
+    let norm = f32_tensor(
+        &device,
+        &[h as u64],
+        &(0..h).map(|_| rng.uniform(0.5, 1.5)).collect::<Vec<_>>(),
+    );
+    let entry = gated_delta_project::native_entry_with(gated_delta_project::Elements {
+        NW: Element::f32(),
+        QW: q3k.resident(),
+        GW: Format::Q4K.resident(),
+        AW: Element::bf16(),
+        BW: Element::f32(),
+        A: Element::bf16(),
+    });
+    let run_gd = |int8: u64, k64: u64| -> Vec<f32> {
+        let spec = declared::declared(
+            &device,
+            &entry,
+            |dim| match dim {
+                "H" => h as u64,
+                "NK" => nk as u64,
+                "NV" => nv as u64,
+                "W" => w as u64,
+                "NM" => h as u64,
+                "PT" => 1,
+                other => panic!("unexpected static {other}"),
+            },
+            &[("INT8", int8), ("K64", k64), ("OPERAND", 0), ("GEMM_SPLIT", 1)],
+        )
+        .unwrap();
+        assert_eq!(spec.param("INT8"), Some(int8), "expected INT8={int8}");
+        assert_eq!(spec.param("K64"), Some(k64), "expected K64={k64}");
+        let out = declared::prepared(&device, &entry, &spec)
+            .unwrap()
+            .call(
+                &charges,
+                gated_delta_project::Args {
+                    hidden: &hidden,
+                    input_norm: &norm,
+                    qkv_weight: &qkv_w.tensor,
+                    gate_weight: &gate_w.tensor,
+                    alpha_weight: &alpha_w,
+                    beta_weight: &beta_w,
+                    qkv_bound: &absent,
+                    gate_bound: &absent,
+                    epsilon: 1e-6,
+                },
+            )
+            .unwrap()
+            .value;
+        read_bf16(&out)
+    };
+    let gd_ref = run_gd(0, 0);
+    let gd_k64 = run_gd(1, 1);
+    let total_cols = qkv_rows + z_rows + 2 * nv;
+    assert_eq!(gd_ref.len(), rows * total_cols);
+    assert_eq!(gd_k64.len(), rows * total_cols);
+    let segments = [
+        ("qkv (q3k K64)", 0usize, qkv_rows, 0.02f64),
+        ("gate (q4k per-half)", qkv_rows, qkv_rows + z_rows, 0.02f64),
+        ("alpha (bf16 dense S8)", qkv_rows + z_rows, qkv_rows + z_rows + nv, 0.02f64),
+        ("beta (f32 non-S8)", qkv_rows + z_rows + nv, total_cols, 1e-4f64),
+    ];
+    for (name, c0, c1, max_rel_rms) in segments {
+        let mut err_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for row in 0..rows {
+            for col in c0..c1 {
+                let idx = row * total_cols + col;
+                let r = gd_ref[idx];
+                let c = gd_k64[idx];
+                assert!(c.is_finite(), "non-finite {name} output at ({row},{col}): {c}");
+                let d = (c - r) as f64;
+                err_sq += d * d;
+                ref_sq += (r as f64) * (r as f64);
+            }
+        }
+        let rel_rms = (err_sq / ref_sq.max(1e-30)).sqrt();
+        assert!(
+            rel_rms <= max_rel_rms,
+            "mixed segmented gated_delta_project {name} relative RMS {rel_rms:.6} exceeds {max_rel_rms}"
+        );
     }
 }

@@ -4,7 +4,7 @@
 // which it projects against every operand row: result = the residual row
 // plus the projection published to A, as the portable body adds it.
 
-use lib::core::activation;
+use lib::core::{activation, functions};
 use lib::projection::projection;
 
 #[inline(always)]
@@ -19,13 +19,15 @@ fn dense_output_rows<L: Isa, E: Elements>(
         cx.dim_h() as usize,
         cx.dim_f() as usize,
     );
-    let rows = projection::item_rows(group[0], cx.param_rows(), h);
-    let (down_weight, residual, out_rows, result) = (
+    let rows = seismic::cpu::quant::panel_part_rows(group[0], cx.groups()[0], h);
+    let (down_weight, residual, inject, out_rows, result) = (
         cx.arg_down_weight(),
         cx.arg_residual(),
+        cx.arg_inject(),
         cx.arg_out_rows(),
         cx.result_0(),
     );
+    let (streams, inject_width) = (cx.dim_sn() as usize, cx.dim_in() as usize);
     let down_scale = if cx.dim_ds() == 0 { 1.0 } else { cx.arg_down_scale().get([0]) };
     // SAFETY: the form launch (or the operand's producer) wrote every row before this launch.
     let staged = unsafe { cx.scratch_rows().slice::<f32>(0, o * f) };
@@ -38,11 +40,19 @@ fn dense_output_rows<L: Isa, E: Elements>(
         staged,
         quantized,
         |row, projected| {
-            let source = residual.span([out_rows.get([row]) as usize, rows.start], rows.len());
-            // SAFETY: each work item writes its own columns of every row.
-            let mut out = unsafe { result.span_mut([row, rows.start], rows.len()) };
-            for ((target, residual), projected) in out.iter_mut().zip(source).zip(projected.iter()) {
-                target.set(residual + activation::publish::<E::A>(down_scale * *projected));
+            let source_row = out_rows.get([row]) as usize;
+            for stream in 0..streams {
+                // SAFETY: each work item writes its own columns of every row.
+                let out = unsafe { result.span_mut([row, stream * h + rows.start], rows.len()) };
+                functions::scatter(
+                    streams,
+                    inject_width,
+                    stream,
+                    |column| activation::publish::<E::A>(down_scale * projected[column]),
+                    |at| inject.get([row, at]),
+                    |from| residual.span([source_row, from * h + rows.start], rows.len()),
+                    out,
+                );
             }
         },
     );

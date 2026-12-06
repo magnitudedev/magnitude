@@ -67,9 +67,17 @@ fn attention_prefill_k8v4_prepare<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E
     if !form.fresh {
         return;
     }
-    // SAFETY: each work item writes its own row of the scratch.
-    let keys = unsafe { cx.scratch_keys().slice_mut::<f32>(4 * row * kv * w, kv * w) };
-    let values = unsafe { cx.scratch_values().slice_mut::<f32>(4 * row * kv * w, kv * w) };
+    let mut keys_tmp = [0.0f32; 4096];
+    let mut values_tmp = [0.0f32; 4096];
+    let mut keys_vec;
+    let mut values_vec;
+    let (keys, values): (&mut [f32], &mut [f32]) = if kv * w <= keys_tmp.len() {
+        (&mut keys_tmp[..kv * w], &mut values_tmp[..kv * w])
+    } else {
+        keys_vec = vec![0.0f32; kv * w];
+        values_vec = vec![0.0f32; kv * w];
+        (&mut keys_vec, &mut values_vec)
+    };
     let norms = (form.key_norm.then(|| key_norm.row([0, 0])), form.value_norm.then(|| value_norm.row([0, 0])));
     let (key, value) = (cx.arg_key(), cx.arg_value());
     attention::prepare_form_row::<E::A>(
@@ -111,36 +119,184 @@ fn attention_prefill_k8v4_prepare<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E
         }
     }
     // The row's keys and values as the history row it becomes reads: each
-    // encoded as its append encodes it, decoded back.
+    // encoded as its append encodes it, decoded back, stored contiguously
+    // per KV head `[KV, M, W]` so `attend` reads fresh key/value blocks with
+    // zero copy.
     for head in 0..kv {
         attention::affine_round_trip(&mut keys[head * w..][..w], KEY_BITS);
         attention::affine_round_trip(&mut values[head * w..][..w], VALUE_BITS);
+        // SAFETY: each work item writes its own row of each kv head's scratch.
+        unsafe {
+            cx.scratch_keys()
+                .slice_mut::<f32>(4 * (head * m + row) * w, w)
+                .copy_from_slice(&keys[head * w..][..w]);
+            cx.scratch_values()
+                .slice_mut::<f32>(4 * (head * m + row) * w, w)
+                .copy_from_slice(&values[head * w..][..w]);
+        }
+    }
+}
+
+/// Single eligibility predicate governing AMX-BF16 pre-packed K/V panels in
+/// both `pack_kv` and `attend` (matches `attention.seismic`'s `when` guard on
+/// `k_panels`/`v_panels`/`kv_meta` allocation and `pack_kv` launch dispatch).
+#[inline(always)]
+fn prepack_kv_eligible<E: Elements>(form: Form) -> bool {
+    form.fresh
+        && <E::A as seismic::cpu::Element>::NAME == seismic::cpu::Bf16::NAME
+        && seismic::cpu::amx::amx_bf16_available()
+}
+
+#[inline(always)]
+fn attention_prefill_k8v4_pack_kv<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {
+    let form = form(cx);
+    if !prepack_kv_eligible::<E>(form) {
+        return;
+    }
+    const AMX_BLOCK: usize = 128;
+    let (k_blk, kv_head) = (group[0] as usize, group[1] as usize);
+    let (w, m) = (form.heads.w, cx.dim_m() as usize);
+    let pos = k_blk * AMX_BLOCK;
+    if pos >= m {
+        return;
+    }
+    let blk = (m - pos).min(AMX_BLOCK);
+    let k_blocks = m.div_ceil(AMX_BLOCK);
+    let block_bytes = 256 * w;
+    let panel_off = (kv_head * k_blocks + k_blk) * block_bytes;
+    // SAFETY: prepare wrote all `[KV, M, W]` keys/values; each work item owns
+    // its distinct `(kv_head, k_blk)` slice of `k_panels`, `v_panels`, `kv_meta`.
+    let (k_src, v_src) = unsafe {
+        (
+            cx.scratch_keys().slice::<f32>(4 * (kv_head * m + pos) * w, blk * w),
+            cx.scratch_values().slice::<f32>(4 * (kv_head * m + pos) * w, blk * w),
+        )
+    };
+    let k_dst = unsafe { cx.scratch_k_panels().slice_mut::<u8>(panel_off, block_bytes) };
+    let v_dst = unsafe { cx.scratch_v_panels().slice_mut::<u8>(panel_off, block_bytes) };
+    let v_finite = v_src.iter().all(|v| v.is_finite());
+    seismic::cpu::amx::pack_b_nt_bf16_block(k_src, blk, w, w, k_dst);
+    if v_finite {
+        seismic::cpu::amx::pack_b_nn_bf16_block(v_src, blk, w, w, AMX_BLOCK / 32, v_dst);
+    }
+    unsafe {
+        cx.scratch_kv_meta().slice_mut::<u8>(kv_head * k_blocks + k_blk, 1)[0] = u8::from(v_finite);
+        // Compute the contiguous destination range `[d0, d0 + dest_len)` ONCE
+        // per launch (work item `(0, 0)`) and stash `[d0, dest_len]` as 8 LE
+        // bytes at the tail of `kv_meta` so `attend` work items read it in O(1).
+        if k_blk == 0 && kv_head == 0 {
+            let (d0, dest_len) = if cx.dim_r() > 0 && m > 0 {
+                let destinations = cx.arg_destinations();
+                let d0 = destinations.get([0]);
+                if d0 >= 0 {
+                    let mut len = 1usize;
+                    while len < m
+                        && d0.checked_add(len as i32).is_some_and(|expected| destinations.get([len]) == expected)
+                    {
+                        len += 1;
+                    }
+                    if d0.checked_add(len as i32).is_some() {
+                        (d0, len as i32)
+                    } else {
+                        (-1, 0)
+                    }
+                } else {
+                    (-1, 0)
+                }
+            } else {
+                (-1, 0)
+            };
+            let tail = cx.scratch_kv_meta().slice_mut::<u8>(form.heads.kv * k_blocks, 8);
+            tail[0..4].copy_from_slice(&d0.to_le_bytes());
+            tail[4..8].copy_from_slice(&dest_len.to_le_bytes());
+        }
     }
 }
 
 #[inline(always)]
 fn attention_prefill_k8v4_attend<L: Isa, E: Elements>(l: L, cx: &Context<'_, E>, group: [u64; 3], shared: &mut [u8]) {
-    let (block, kv_head) = (group[0] as usize, group[1] as usize);
+    // Schedule heaviest causal row blocks first (LPT) so the longest-context
+    // blocks never land at the tail of the worker pool queue.
+    let num_blocks = cx.groups()[0] as usize;
+    let (block, kv_head) = ((num_blocks - 1) - group[0] as usize, group[1] as usize);
     let form = form(cx);
-    let (g, w, kv) = (form.heads.g, form.heads.w, form.heads.kv);
+    let (g, w) = (form.heads.g, form.heads.w);
     let (m, r) = (cx.dim_m() as usize, cx.dim_r() as usize);
     let size = m.div_ceil(cx.groups()[0] as usize);
     let first = block * size;
     assert!(first < m, "row block {block} of {} past the {m} rows", cx.groups()[0]);
     let count = size.min(m - first);
     let (visible, fresh, selection) = (cx.arg_visible(), cx.arg_fresh(), cx.arg_selection());
+    // Read the contiguous destination range `[d0, d0 + dest_len)` computed once
+    // per launch by `pack_kv` (only when AMX-BF16 pre-packing is active and
+    // history spans exist). Any trailing `visible` span ending at `d0 + f_lo`
+    // inside `[d0, d0 + dest_len)` reads the exact same affine-round-tripped
+    // keys/values staged in `scratch_keys`/`scratch_values` and pre-packed in
+    // `k_panels`/`v_panels`, so folding that suffix into `fresh` unifies
+    // cached-causal sequences into nested fresh prefixes for AMX-BF16.
+    let batch_dest = if r > 0 && m > 0 && prepack_kv_eligible::<E>(form) {
+        let k_blocks = m.div_ceil(128);
+        // SAFETY: `pack_kv` work item `(0, 0)` wrote these 8 bytes before `attend`.
+        let tail = unsafe { cx.scratch_kv_meta().slice::<u8>(form.heads.kv * k_blocks, 8) };
+        let d0 = i32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        let dest_len = i32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
+        if d0 >= 0 && dest_len > 0 {
+            d0.checked_add(dest_len).map(|d1| (d0, d1, dest_len))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Row `local` of the block's key sequence: its spans, its fresh span (none
     // for a layer without fresh rows, the portable `for layer in 0..F`) and
     // its WorkList bitmap (none in the Visible form).
     let sequence = |local: usize| {
         let row = first + local;
+        let (mut f_lo, f_hi) = if form.fresh { (fresh.get([row, 0]), fresh.get([row, 1])) } else { (0, 0) };
+        let mut trim_span = r;
+        let mut trim_hi = 0i32;
+        if let Some((d0, d1, dest_len)) = batch_dest {
+            if f_hi > f_lo && f_lo > 0 && f_hi <= dest_len {
+                let mut s = r;
+                while s > 0 {
+                    s -= 1;
+                    let sp = spans::span(visible.get([row, s, 0]), visible.get([row, s, 1]));
+                    if sp.is_empty() {
+                        continue;
+                    }
+                    if let Some(expected_hi) = d0.checked_add(f_lo) {
+                        if sp.end == expected_hi && sp.end <= d1 && sp.end > d0 {
+                            let fold_lo = sp.start.max(d0);
+                            f_lo = fold_lo - d0;
+                            trim_span = s;
+                            trim_hi = fold_lo;
+                            if fold_lo > d0 && f_lo > 0 {
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         let spans = (0..r)
-            .map(move |span| spans::span(visible.get([row, span, 0]), visible.get([row, span, 1])))
+            .map(move |span| {
+                if span > trim_span {
+                    0..0
+                } else {
+                    let sp = spans::span(visible.get([row, span, 0]), visible.get([row, span, 1]));
+                    if span == trim_span {
+                        sp.start..trim_hi.max(sp.start)
+                    } else {
+                        sp
+                    }
+                }
+            })
             .filter(|rows| !rows.is_empty())
             .map(|rows| (rows.start, rows.end));
-        let fresh = if form.fresh { (fresh.get([row, 0]), fresh.get([row, 1])) } else { (0, 0) };
         let bitmap: &[u32] = if cx.dim_b() == 0 { &[] } else { selection.row([row, 0]) };
-        (spans, fresh, bitmap)
+        (spans, (f_lo, f_hi), bitmap)
     };
     let turning = 2 * form.heads.p * usize::from(form.output_rotary);
     let heads = count * g;
@@ -156,8 +312,8 @@ fn attention_prefill_k8v4_attend<L: Isa, E: Elements>(l: L, cx: &Context<'_, E>,
     let (queries, keys, values) = unsafe {
         (
             cx.scratch_queries().slice::<f32>(4 * (kv_head * m + first) * g * w, heads * w),
-            cx.scratch_keys().slice::<f32>(0, m * kv * w),
-            cx.scratch_values().slice::<f32>(0, m * kv * w),
+            cx.scratch_keys().slice::<f32>(4 * kv_head * m * w, m * w),
+            cx.scratch_values().slice::<f32>(4 * kv_head * m * w, m * w),
         )
     };
     let slab_rows = cx.arg_slab_rows() as usize;
@@ -173,20 +329,51 @@ fn attention_prefill_k8v4_attend<L: Isa, E: Elements>(l: L, cx: &Context<'_, E>,
         attention::affine_rows::<KEY_BITS, _>(&key_codes, &key_coefficients, kv_head),
         attention::affine_rows::<VALUE_BITS, _>(&value_codes, &value_coefficients, kv_head),
     );
-    let batch = (attention::batch_rows(keys, kv, kv_head, w), attention::batch_rows(values, kv, kv_head, w));
-    attention::attend_rows(
-        l,
-        &mut state,
-        queries,
-        cx.arg_scale(),
-        scores,
-        work,
-        count,
-        sequence,
-        cx.dim_br() as i32,
-        (&history.0, &history.1),
-        (&batch.0, &batch.1),
-    );
+    let batch = (attention::contiguous_batch_rows(keys, w), attention::contiguous_batch_rows(values, w));
+    if <E::A as seismic::cpu::Element>::NAME == seismic::cpu::Bf16::NAME {
+        let prepacked = prepack_kv_eligible::<E>(form).then(|| {
+            let k_blocks = m.div_ceil(128);
+            let block_bytes = 256 * w;
+            let head_bytes = k_blocks * block_bytes;
+            // SAFETY: pack_kv wrote all `(kv_head, k_blk)` slices before attend.
+            unsafe {
+                attention::PrepackedKv {
+                    k_panels: cx.scratch_k_panels().slice::<u8>(kv_head * head_bytes, head_bytes),
+                    v_panels: cx.scratch_v_panels().slice::<u8>(kv_head * head_bytes, head_bytes),
+                    v_finite: cx.scratch_kv_meta().slice::<u8>(kv_head * k_blocks, k_blocks),
+                    block_bytes,
+                }
+            }
+        });
+        attention::attend_rows_bf16_prepacked(
+            l,
+            &mut state,
+            queries,
+            cx.arg_scale(),
+            scores,
+            work,
+            count,
+            sequence,
+            cx.dim_br() as i32,
+            (&history.0, &history.1),
+            (&batch.0, &batch.1),
+            prepacked,
+        );
+    } else {
+        attention::attend_rows(
+            l,
+            &mut state,
+            queries,
+            cx.arg_scale(),
+            scores,
+            work,
+            count,
+            sequence,
+            cx.dim_br() as i32,
+            (&history.0, &history.1),
+            (&batch.0, &batch.1),
+        );
+    }
     let (query, gate, result, sinks) = (cx.arg_query(), cx.arg_gate(), cx.result_0(), cx.arg_sinks());
     let softplus = cx.arg_gate_function() != 0;
     for local in 0..count {

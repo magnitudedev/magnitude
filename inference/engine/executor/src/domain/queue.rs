@@ -1090,6 +1090,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.family.expert_bank().is_some_and(|bank| bank.wants_gap()) {
             return Ok(None);
         }
+        // When transitioning to decode (`Behind::Continuation`), pause one
+        // pipelined step if an open prompt group (`group_class`) needs to
+        // close into `IdleClass` or an `IdleClass` release is waiting for a
+        // quiet flight gap (`wants_idle_class_gap`). Otherwise continuous
+        // decode pipelining keeps `self.quiet()` perpetually `None` and traps
+        // gigabytes of prompt-group buffers for the entire decode.
+        if matches!(behind, Behind::Continuation { .. })
+            && (self.group_class.is_some() || (self.wants_idle_class_gap && self.idle_class.bytes() > 0))
+        {
+            return Ok(None);
+        }
         // Tokens are the flight's selection rows, one per slot in slot
         // order, so the continuation keeps every slot in the same order.
         if operations.len() != flight.requests.len()
@@ -1120,6 +1131,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             Behind::NextChunk { operations } => Some((operations, TokenSource::Host)),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn can_queue(
+        &self,
+        flight: &TargetWork<F>,
+        operations: &[Operation],
+        behind: Behind,
+    ) -> Result<bool, DomainError> {
+        Ok(self.queueable(flight, operations, behind)?.is_some())
     }
 
     /// Whether a plain pipelined decode continuation should pause so the next

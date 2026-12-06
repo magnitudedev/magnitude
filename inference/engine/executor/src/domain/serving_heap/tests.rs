@@ -1400,6 +1400,96 @@ fn device_bank_growth_defers_while_async_slot_release_is_in_flight() {
     }
 }
 
+/// Host-tier `BankHolding::Host` growth must evict yielding `IdleClass`
+/// (`CacheKind::GraphSlots`) on the host ledger just like device-tier
+/// `BankHolding::Experts` does on the device ledger: setting
+/// `wants_idle_class_gap` when not quiet and releasing `IdleClass` when quiet.
+#[test]
+fn host_bank_growth_evicts_yielding_idle_graph_slots() {
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    let (mut domain, mut bindings) = banked(seismic::BackendName::Cuda, 4, 4);
+    let host_ledger = domain.resources.ledgers().host().clone();
+    let device_ledger = domain.resources.ledgers().device().clone();
+    if host_ledger.store() == device_ledger.store() {
+        return;
+    }
+
+    // Configure a host tier at 0 slots (ceiling = 3 GiB, 1 byte/slot in FakeBank)
+    // inside a 4 GiB host budget and hold 2 GiB of yielding `IdleClass`
+    // (`CacheKind::GraphSlots`) so growing Host 0 -> 3 GiB cannot fit without
+    // evicting `GraphSlots`.
+    let gib = 1u64 << 30;
+    super::super::fixtures::host_tier(&mut domain, 3 * gib);
+    let start = Instant::now();
+    // Give device ample room so Experts holds at 4/4, and give host 4 GiB total
+    // budget so growing Host 0 -> 3 GiB requires releasing the 2 GiB
+    // `GraphSlots` held in `IdleClass`.
+    read(&device_ledger, start + Duration::from_millis(100));
+    read(&device_ledger, start + Duration::from_millis(200));
+    let read_host = |at: Instant| {
+        let available = (4 * gib).saturating_sub(host_ledger.estimate().allocated());
+        host_ledger.read(host_ledger.sampled(at), Reading::device(4 * gib, available, NO_LAG));
+    };
+    read_host(start + Duration::from_millis(100));
+    read_host(start + Duration::from_millis(200));
+
+    let idle_bytes = 2 * gib;
+    let claim = host_ledger
+        .change(|keeping| host_ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+        .expect("claim host idle graph slots");
+    let entry = claim.entry();
+    host_ledger
+        .change(|_| entry.take(&entry.change(), idle_bytes, seismic::memory::Wiring::Pageable))
+        .expect("allocate host idle graph slots");
+    host_ledger.change(|_| domain.idle_class.idle(None, [claim]));
+    read_host(start + Duration::from_millis(300));
+    assert_eq!(host_ledger.estimate().cache_of(CacheKind::GraphSlots), idle_bytes);
+    assert!(host_ledger.estimate().graph_slots_yield_to_bank(), "unvalued GraphSlots yields to host Bank");
+
+    // 1. While the bank is NOT in a gap (`quiet() == None`), growing the host
+    //    tier defers and requests a quiet gap (`wants_idle_class_gap == true`).
+    super::super::fixtures::fake_bank_mut(&mut domain)
+        .steps
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    let step = domain
+        .follow_cache_targets(
+            &mut bindings,
+            crate::CompletionWake::new(|| {}),
+            crate::CompletionWake::new(|| {}),
+        )
+        .unwrap();
+    assert_eq!(step, Followed::Grew(BankStep::Deferred));
+    assert!(
+        domain.wants_idle_class_gap,
+        "host-tier growth blocked on non-quiet bank must set wants_idle_class_gap"
+    );
+    assert_eq!(domain.idle_class.bytes(), idle_bytes, "IdleClass must remain intact while not quiet");
+
+    // 2. Once the bank is quiet (`steps == 0`), `follow_cache_targets` clears
+    //    `wants_idle_class_gap`, releases `IdleClass` (synchronously when no
+    //    recorded graph slots or retired group buffers exist), and immediately
+    //    begins growing `BankHolding::Host` into the freed host room.
+    host_ledger.change(|_| entry.freed(&entry.change(), idle_bytes, seismic::memory::Wiring::Pageable));
+    super::super::fixtures::fake_bank_mut(&mut domain)
+        .steps
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let step = domain
+        .follow_cache_targets(
+            &mut bindings,
+            crate::CompletionWake::new(|| {}),
+            crate::CompletionWake::new(|| {}),
+        )
+        .unwrap();
+    assert_eq!(
+        step,
+        Followed::Grew(BankStep::Begun(crate::planning::BankTier::Host)),
+        "host-tier bank growth begins immediately after synchronous IdleClass release"
+    );
+    assert!(!domain.wants_idle_class_gap, "wants_idle_class_gap must clear once IdleClass detaches");
+    assert_eq!(domain.idle_class.bytes(), 0, "IdleClass must be released");
+}
+
 /// WholeForm::Bank + MTP width selection with high acceptance (~95%):
 /// 1. With clean unobserved `fresh = [None; ...]` (no corrupt `0.0` prefix from
 ///    empty whole-bank route reads), `TwoRowPricing::regime()` extrapolates
@@ -1643,4 +1733,674 @@ fn discrete_gpu_parks_taken_idle_drafter_to_host_and_falls_back_cleanly() {
 
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);
+}
+
+/// `vision_idle()` must track pending image encodings rather than whether any
+/// resident request carried images in its prompt:
+/// - While an image has not yet reconciled into `image_features`, `vision_idle()`
+///   is `false` and `vision_component` stays `Bound`.
+/// - Once all images of every resident request have been encoded and installed
+///   into `image_features`, `reconcile(PendingPayload::Encode)` immediately
+///   transitions `vision_component` to evictable `CacheKind::Vision` and
+///   `vision_idle()` returns `true` even while the multimodal request remains
+///   resident for text prefill and decode.
+#[test]
+fn vision_idle_releases_after_encode_reconciles_while_request_remains_resident() {
+    use crate::domain::{
+        FeatureRef, Outcome, PendingOperationOutcome, PendingPayload, PhysicalDecision,
+        ProgramFamily as _, ReservationLane, Timed, WorkKind,
+    };
+    use crate::memory::ledger::CacheKind;
+    use crate::Operation;
+    use magnitude_artifacts::{
+        BoundaryRule, InputLayout, InputSpan,
+        media::{DType, PreparedTensor},
+    };
+    use magnitude_family_contracts::{
+        PreparedModelInput, PreparedVisionInput, TokenId, TokenPlan, VisionPositionBlend,
+        VisionSpatialControls,
+    };
+
+    let (directory, definition, mut domain, mut bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("vision-idle-after-encode");
+    let device_ledger = domain.resources.ledgers().device().clone();
+
+    let make_image = || {
+        let pixels = PreparedTensor::new(
+            "pixel_values".into(),
+            DType::F32,
+            vec![4, 24],
+            vec![0; 4 * 24 * 4],
+        )
+        .unwrap();
+        let spatial = VisionSpatialControls::new(
+            (0..4).collect(),
+            vec![[0, 0]; 4],
+            Some(VisionPositionBlend {
+                indices: std::array::from_fn(|_| vec![0; 4]),
+                coefficients: std::array::from_fn(|_| vec![0.25; 4]),
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+        PreparedVisionInput::new(&definition, [1, 2, 2], pixels, spatial).unwrap()
+    };
+    let placements = [(1usize, "img-a"), (3usize, "img-b")];
+    let count = 5usize;
+    let mut tokens = vec![TokenId(1); count];
+    let spans = placements
+        .iter()
+        .map(|&(start, identity)| {
+            tokens[start] = TokenId(2);
+            InputSpan {
+                start,
+                end: start + 1,
+                identity: identity.into(),
+                boundaries: BoundaryRule::Causal,
+                language_history: false,
+            }
+        })
+        .collect();
+    let input = PreparedModelInput::new(
+        &definition,
+        TokenPlan::new(tokens, InputLayout::new(count, spans).unwrap()).unwrap(),
+        (0..count as i32).map(|position| [position; 3]).collect(),
+        count,
+        (0..=count).collect(),
+        placements
+            .iter()
+            .map(|&(_, identity)| (identity.to_owned(), make_image()))
+            .collect(),
+    )
+    .unwrap();
+
+    let req = crate::RequestId(1);
+    domain.install_input(req, input).unwrap();
+    let encodes = domain.open_served(&mut bindings, req, None).unwrap();
+    assert_eq!(encodes.len(), 2, "2-image prompt opens 2 Encode operations");
+
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    assert!(domain.family.vision_is_bound());
+    assert!(!domain.vision_idle(), "2 unencoded images keep vision_idle() false");
+    domain.idle_optional();
+    assert!(
+        domain.vision_component.idle_cache().is_none(),
+        "pending image encodes prevent idling vision_component"
+    );
+
+    let encode_images: Vec<_> = encodes
+        .into_iter()
+        .map(|op| match op {
+            Operation::Encode { image, .. } => image,
+            other => panic!("expected Encode operation, got {other:?}"),
+        })
+        .collect();
+
+    let resource_id = domain.resource_identity().clone();
+    let make_outcome = |image: crate::ImageRef| PendingOperationOutcome {
+        request: req,
+        outcome: Outcome::Encode {
+            features: FeatureRef::logical(
+                resource_id.clone(),
+                1,
+                definition.decoder.hidden as usize,
+            )
+            .unwrap(),
+        },
+        payload: PendingPayload::Encode { image },
+        rows: 0,
+        committed_rows: 0,
+        kind: WorkKind::Prefill,
+        physical_duration: Duration::ZERO,
+        timed: Timed::Settled,
+    };
+
+    // After reconciling the first image, one image still awaits encoding.
+    domain
+        .reconcile(make_outcome(encode_images[0].clone()), PhysicalDecision::rows(0))
+        .unwrap();
+    assert!(!domain.vision_idle(), "1 remaining unencoded image keeps vision_idle() false");
+    assert!(domain.vision_component.idle_cache().is_none());
+
+    // After reconciling the second image, `vision_idle()` immediately becomes
+    // true and `vision_component` transitions to evictable `CacheKind::Vision`
+    // while the multimodal request remains resident for text prefill & decode.
+    domain
+        .reconcile(make_outcome(encode_images[1].clone()), PhysicalDecision::rows(0))
+        .unwrap();
+    assert!(domain.resident(req).is_some(), "request remains resident after vision encode");
+    assert!(!domain.optional_idle(), "resident request keeps optional_idle() false");
+    assert!(
+        domain.vision_idle(),
+        "once all images are installed in image_features, vision_idle() must be true"
+    );
+    assert!(
+        domain.vision_component.idle_cache().is_some(),
+        "reconcile(Encode) must immediately idle vision_component once vision_idle() is true"
+    );
+    assert!(
+        device_ledger.estimate().cache_of(CacheKind::Vision) > 0,
+        "idled vision_component must be reclaimable as CacheKind::Vision during text prefill/decode"
+    );
+
+    domain.close(req).unwrap();
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// Demand-triggered `Head` XOR `Vision` residency under tight device VRAM:
+/// - On a discrete GPU (`host.store() != device.store()`), when device VRAM
+///   holds `Head` OR `Vision` individually but not both simultaneously,
+///   `bind_component(Vision)` reversibly parks `Head` into host RAM (holding a
+///   host claim and releasing device VRAM), and once `vision_idle()` is true
+///   `bind_component(Head)` parks `Vision` (if host RAM has room; otherwise
+///   unloads `Vision`) and restores `Head` from host RAM, and vice versa.
+/// - On unified memory (`host.store() == device.store()`), neither component
+///   parks to host RAM; each demand-unloads the opposing component cleanly and
+///   re-imports on demand.
+#[test]
+fn head_and_vision_mutually_exclude_via_host_park_on_discrete_and_unload_on_unified() {
+    use crate::domain::{ProgramFamily as _, ReservationLane};
+    use crate::memory::ledger::CommittedKind;
+
+    let (directory, _, mut domain, _bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("head-xor-vision");
+
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let device_ledger = unified_ledgers.device().clone();
+
+    // Probe real resident weight bytes of each component by binding once on
+    // ample memory, then unloading both before shaping the tight VRAM ceiling.
+    domain.bind_component(ReservationLane::Head).unwrap();
+    let head_own = domain.head_component.own_bytes().unwrap();
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    let vision_own = domain.vision_component.own_bytes().unwrap();
+    assert!(head_own > 0, "fixture MTP head has non-zero resident weight bytes");
+    assert!(vision_own > 0, "fixture vision projector has non-zero resident weight bytes");
+    domain.unload_component(crate::domain::OptionalComponent::Drafter, ());
+    domain.unload_component(crate::domain::OptionalComponent::Vision, ());
+
+    // Exact per-component peak needed to bind each component alone (weights +
+    // upload peak + binding constants), plus a small margin strictly smaller
+    // than `min(head_own, vision_own)` so both cannot coexist simultaneously.
+    let head_consts = domain
+        .head_component
+        .loader()
+        .unwrap()
+        .binding_constant_allocations()
+        .unwrap()
+        .into_iter()
+        .sum::<u64>();
+    let vision_consts = domain
+        .vision_component
+        .loader()
+        .unwrap()
+        .binding_constant_allocations()
+        .unwrap()
+        .into_iter()
+        .sum::<u64>();
+    let margin = head_own.min(vision_own) / 2;
+    let head_peak = domain.execution.resources().bytes().head_weights
+        + domain.execution.load().head_upload_peak_bytes()
+        + head_consts;
+    let vision_peak = domain.execution.resources().bytes().vision_weights
+        + domain.execution.load().vision_upload_peak_bytes()
+        + vision_consts;
+
+    // Helper: claim a temporary filler on `device_ledger` leaving only
+    // `keep_free` bytes free so the target component cannot fit beside the
+    // currently bound opposing component, but DOES fit once it is evicted.
+    let fill_device_to_leave = |keep_free: u64| {
+        let free_now = device_ledger.estimate().free();
+        let take = free_now.saturating_sub(keep_free);
+        assert!(take > 0, "test machine must have enough free memory to shape tight VRAM budget");
+        device_ledger
+            .change(|keeping| {
+                device_ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, take)
+            })
+            .expect("filler claim fits")
+    };
+
+    // 1. Discrete GPU (`host.store() != device.store()`):
+    //    Bind `Head` first, then constrain VRAM so `Vision` cannot fit beside
+    //    `Head` (`free < vision_peak`), while `free + head_own >= vision_peak`.
+    let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+    domain.resources.set_test_ledgers(split_ledgers.clone());
+
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.family.head_is_bound());
+    assert!(!domain.family.vision_is_bound());
+
+    let filler_for_vision =
+        fill_device_to_leave((vision_peak + margin).saturating_sub(head_own).min(vision_peak - 1));
+    assert!(
+        device_ledger.estimate().free() < vision_peak,
+        "sanity: Vision cannot fit alongside bound Head"
+    );
+
+    // `bind_component(Vision)` must park `Head` to host RAM and bind `Vision`.
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    drop(filler_for_vision);
+    assert!(domain.family.vision_is_bound(), "Vision bound after parking Head");
+    assert!(domain.vision_component.imported());
+    assert!(!domain.family.head_is_bound(), "Head unbound while Vision is bound");
+    assert!(domain.head_component.is_parked(), "discrete GPU parks Head to host RAM");
+    assert!(!domain.head_component.imported(), "parked Head releases device weights");
+    assert!(
+        host_ledger.estimate().committed() >= head_own,
+        "host ledger holds parked Head ({} >= {head_own})",
+        host_ledger.estimate().committed()
+    );
+
+    // With `vision_idle() == true`, shape VRAM so restoring `Head` (`head_own +
+    // head_consts`) cannot fit beside `Vision`, forcing `Vision` to park to
+    // host RAM (since host has ample free RAM) while restoring `Head`.
+    assert!(domain.vision_idle());
+    let head_restore_peak = head_own + head_consts;
+    let filler_for_head = fill_device_to_leave(
+        (head_restore_peak + margin)
+            .saturating_sub(vision_own)
+            .min(head_restore_peak - 1),
+    );
+    domain.bind_component(ReservationLane::Head).unwrap();
+    drop(filler_for_head);
+    assert!(domain.family.head_is_bound(), "Head restored from host RAM");
+    assert!(domain.head_component.imported());
+    assert!(!domain.head_component.is_parked());
+    assert!(!domain.family.vision_is_bound(), "Vision evicted when Head restored");
+    assert!(domain.vision_component.is_parked(), "Vision parked to host RAM when host RAM is free");
+    assert!(!domain.vision_component.imported());
+    assert!(
+        host_ledger.estimate().committed() >= vision_own,
+        "host ledger holds parked Vision ({} >= {vision_own})",
+        host_ledger.estimate().committed()
+    );
+
+    // Switching back to `Vision` restores `Vision` from parked host RAM and
+    // parks `Head` back to host RAM.
+    let vision_restore_peak = vision_own + vision_consts;
+    let filler_for_vision_restore = fill_device_to_leave(
+        (vision_restore_peak + margin)
+            .saturating_sub(head_own)
+            .min(vision_restore_peak - 1),
+    );
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    drop(filler_for_vision_restore);
+    assert!(domain.family.vision_is_bound(), "Vision restored from parked host RAM");
+    assert!(!domain.vision_component.is_parked());
+    assert!(domain.head_component.is_parked(), "Head parked back to host RAM");
+    assert!(host_ledger.estimate().committed() >= head_own);
+
+    // Tight host RAM (`free = 0`): `bind_component(Head)` falls back cleanly to
+    // unloading `Vision` (instead of parking it) while still restoring `Head`.
+    let (tight_host_ledgers, tight_host) = unified_ledgers.with_split_host_store(1 << 30, 0);
+    domain.resources.set_test_ledgers(tight_host_ledgers);
+    let filler_tight_host = fill_device_to_leave(
+        (head_restore_peak + margin)
+            .saturating_sub(vision_own)
+            .min(head_restore_peak - 1),
+    );
+    domain.bind_component(ReservationLane::Head).unwrap();
+    drop(filler_tight_host);
+    assert!(domain.family.head_is_bound());
+    assert!(!domain.head_component.is_parked());
+    assert!(!domain.family.vision_is_bound());
+    assert!(
+        !domain.vision_component.is_parked() && !domain.vision_component.imported(),
+        "tight host RAM falls back to unloading Vision instead of parking"
+    );
+    assert_eq!(tight_host.estimate().committed(), 0);
+    assert_eq!(host_ledger.estimate().committed(), 0, "restoring Head released its prior host claim");
+
+    // 2. Unified memory (`host.store() == device.store()`):
+    //    `bind_component(Vision)` unloads `Head` cleanly (never parks), and
+    //    `bind_component(Head)` unloads `Vision` cleanly (never parks).
+    domain.resources.set_test_ledgers(unified_ledgers);
+    let filler_uma_vision =
+        fill_device_to_leave((vision_peak + margin).saturating_sub(head_own).min(vision_peak - 1));
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    drop(filler_uma_vision);
+    assert!(domain.family.vision_is_bound());
+    assert!(!domain.family.head_is_bound());
+    assert!(
+        !domain.head_component.is_parked() && !domain.head_component.imported(),
+        "unified memory unloads Head instead of parking"
+    );
+
+    let filler_uma_head =
+        fill_device_to_leave((head_peak + margin).saturating_sub(vision_own).min(head_peak - 1));
+    domain.bind_component(ReservationLane::Head).unwrap();
+    drop(filler_uma_head);
+    assert!(domain.family.head_is_bound());
+    assert!(!domain.family.vision_is_bound());
+    assert!(
+        !domain.vision_component.is_parked() && !domain.vision_component.imported(),
+        "unified memory unloads Vision instead of parking"
+    );
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// Idle optional components are valued from their measured import+bind time
+/// (even without streamed `expert_measures`), with at least one use credited
+/// so freshly loaded components are never treated as zero-cost cache.
+#[test]
+fn idle_drafter_valued_from_measured_import_seconds() {
+    use crate::memory::ledger::{CacheKind, Holding, Value};
+    let (directory, mut domain, _bindings, ledger) = holding_an_idle_drafter("idle-drafter-import-seconds", false);
+    domain.served.drafter_import_seconds = 4.8;
+    domain.value_cache(None).unwrap();
+    let drafter_value = ledger
+        .entries()
+        .into_iter()
+        .find(|entry| entry.holding == Holding::Cache(CacheKind::Drafter))
+        .expect("idle drafter entry")
+        .value;
+    let expected = Value::recompute(4.8, 1, std::num::NonZeroU64::new(4096).unwrap());
+    assert_eq!(drafter_value, expected, "drafter cache must reflect measured import seconds");
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn served_surrender_rate_scales_proportionally_across_class_sizes() {
+    let mut served = super::Served::default();
+    assert_eq!(served.graph_slots_surrender_seconds_for(1_000_000_000, true), None);
+    assert_eq!(served.graph_slots_surrender_seconds_for(1_000_000_000, false), None);
+
+    // Observe surrender at `1 GB` (`0.1 s`), then value at `1 GB` and `2 GB`:
+    // - Discrete CUDA (`scale_by_bytes = true`) scales proportionally (`0.1 s -> 0.2 s`).
+    // - Non-discrete (`scale_by_bytes = false`) preserves raw `0.1 s` verbatim.
+    let bytes_1 = 1_000_000_000_u64;
+    let bytes_2 = 2 * bytes_1;
+    served.record_graph_slots_surrender(0.1, bytes_1);
+
+    let cuda_1 = served.graph_slots_surrender_seconds_for(bytes_1, true).unwrap();
+    let cuda_2 = served.graph_slots_surrender_seconds_for(bytes_2, true).unwrap();
+    assert!((cuda_1 - 0.1).abs() < 1e-12, "expected 0.1s at 1 GB on discrete CUDA, got {cuda_1}");
+    assert!((cuda_2 - 0.2).abs() < 1e-12, "expected 0.2s at 2 GB on discrete CUDA, got {cuda_2}");
+
+    let fallback_1 = served.graph_slots_surrender_seconds_for(bytes_1, false).unwrap();
+    let fallback_2 = served.graph_slots_surrender_seconds_for(bytes_2, false).unwrap();
+    assert!((fallback_1 - 0.1).abs() < 1e-12, "expected raw 0.1s at 1 GB on non-discrete, got {fallback_1}");
+    assert!((fallback_2 - 0.1).abs() < 1e-12, "expected raw 0.1s preserved at 2 GB on non-discrete, got {fallback_2}");
+
+    // Zero-byte detach: byte-scaled rate returns None while raw preserves observed seconds.
+    served.record_graph_slots_surrender(0.05, 0);
+    assert_eq!(served.graph_slots_surrender_s_per_byte(), None);
+    assert!((served.graph_slots_surrender_raw_seconds().unwrap() - 0.05).abs() < 1e-12);
+}
+
+/// Across multiple prompt groups (`prompt_groups = 1, 2, 4`) with proportional
+/// `decode_steps`, `value_idle_class` must scale `CacheKind::GraphSlots` by
+/// `prompt_groups` alongside `CacheKind::Bank`'s multi-step horizon, instead of
+/// pinning `GraphSlots` at `uses = 1` so `Bank` unconditionally evicts warm
+/// `GraphSlots` after the first prompt (preventing prompt-to-prompt slot thrash).
+#[test]
+fn idle_graph_slots_do_not_yield_to_bank_across_multiple_prompts() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::CommittedKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        // Price marginal bank savings at low value relative to a heavy
+        // `IdleClass` rebuild cost so prompt 1 keeps `GraphSlots` ahead of
+        // extra `Bank` slots.
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        let idle_bytes = 64 * (1 << 20);
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+            .expect("claim idle graph slots");
+        ledger
+            .change(|_| claim.entry().take(&claim.entry().change(), idle_bytes, seismic::memory::Wiring::Pageable))
+            .expect("allocate idle graph slots");
+        ledger.change(|_| domain.idle_class.idle(None, [claim]));
+        domain.idle_class.record_rebuild(5.0, false);
+
+        let steps_per_prompt = domain.prior().unwrap().decode_steps().max(1);
+        for prompt_groups in [1u64, 2, 4] {
+            domain.served.prompt_groups = prompt_groups;
+            domain.served.decode_steps = prompt_groups * steps_per_prompt;
+            domain.value_cache(None).unwrap();
+            assert!(
+                !ledger.estimate().graph_slots_yield_to_bank(),
+                "{backend:?}: GraphSlots valuation must scale with prompt_groups={prompt_groups} and never yield to Bank across prompts"
+            );
+        }
+
+        let released = domain.idle_class.release();
+        for cached in &released {
+            let bytes = cached.bytes();
+            ledger.change(|_| cached.entry().freed(&cached.entry().change(), bytes, seismic::memory::Wiring::Pageable));
+        }
+        drop(released);
+    }
+}
+
+/// Partial and full ledger takes move `IdleClass` bytes from `bytes` to
+/// `releasing` before `release_yielded` or `release_idle_class_now` detaches
+/// the group. Surrender measurement must record the full detached device bytes
+/// (`bytes + releasing`) so a full take never erases the learned rate and a
+/// partial take never overstates `s_per_byte`, while zero-device-byte detaches
+/// preserve any prior sample.
+#[test]
+fn idle_graph_slots_surrender_records_full_detached_bytes_across_partial_and_full_takes() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::domain::serving_heap::Yielded;
+    use crate::memory::ledger::{CacheKind, CommittedKind, Frees, ReliefBoundary};
+
+    let idle_bytes = 64 * (1 << 20);
+    let places = std::num::NonZeroUsize::new(1).unwrap();
+    let yield_graph_slots = |ledger: &Ledger, bytes: u64| {
+        let excluded = [CacheKind::Spare, CacheKind::Bank];
+        let plan = ledger
+            .plan_relief(bytes, Relief::CacheExcluding(&excluded), Frees::Room)
+            .expect("relief plan covers IdleClass GraphSlots");
+        ledger.change(|keeping| {
+            ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight)
+        });
+    };
+
+    for backend in bank_backends() {
+        let setup_case = || {
+            let (mut domain, mut bindings) = banked(backend, 4, 4);
+            domain.shrink_state(&mut bindings, wake()).unwrap();
+            domain.family.release_group_retired = true;
+            let ledger = domain.resources.ledgers().device().clone();
+            let start = Instant::now();
+            read(&ledger, start + Duration::from_millis(100));
+            read(&ledger, start + Duration::from_millis(200));
+            // Price bank slots well above IdleClass and attach held group places.
+            price_growth(&mut domain, &mut bindings, misses_at(2, 1000));
+            let claim = ledger
+                .change(|keeping| {
+                    ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes)
+                })
+                .expect("claim idle graph slots");
+            ledger
+                .change(|_| {
+                    claim.entry().take(
+                        &claim.entry().change(),
+                        idle_bytes,
+                        seismic::memory::Wiring::Pageable,
+                    )
+                })
+                .expect("allocate idle graph slots");
+            ledger.change(|_| domain.idle_class.idle(Some(places), [claim]));
+            domain.idle_class.record_rebuild(0.0001, false);
+            domain.value_cache(None).unwrap();
+            domain.served.record_graph_slots_surrender(0.5, idle_bytes);
+            (domain, bindings, ledger)
+        };
+
+        // 1. 75% partial ledger take before `release_yielded`: must record full
+        // `idle_bytes` (never the remaining 25% `idle_bytes / 4`, which would 4x-overstate).
+        {
+            let (mut domain, mut bindings, ledger) = setup_case();
+            let device_store = ledger.store();
+            let take_75 = idle_bytes * 3 / 4;
+            yield_graph_slots(&ledger, take_75);
+            assert_eq!(domain.idle_class.bytes_in(&device_store), idle_bytes - take_75);
+            assert_eq!(domain.idle_class.detached_bytes_in(&device_store), idle_bytes);
+            assert!(matches!(
+                domain.release_yielded(&mut bindings, wake()).unwrap(),
+                Yielded::Pending
+            ));
+            let rate_after_partial = domain
+                .served
+                .graph_slots_surrender_s_per_byte()
+                .expect("partial take preserves s/byte");
+            assert_eq!(
+                domain.served.graph_slots_surrender.map(|(bytes, _)| bytes),
+                Some(idle_bytes),
+                "{backend:?}: 75% take must record full detached bytes, not remaining 25%"
+            );
+            let raw_partial = domain.served.graph_slots_surrender_raw_seconds().unwrap();
+            assert!(raw_partial < 0.05, "{backend:?}: release_yielded must update raw seconds");
+            if raw_partial > 0.0 {
+                let implied_bytes = raw_partial / rate_after_partial;
+                assert!(
+                    (implied_bytes - idle_bytes as f64).abs() <= 1.0,
+                    "{backend:?}: rate must reflect full {idle_bytes}, implied {implied_bytes}"
+                );
+            }
+        }
+
+        // 2. 100% full ledger take before `release_yielded`: `idle_class.bytes_in`
+        // drops to 0, yet `detached_bytes` must record full `idle_bytes` so a prior
+        // CUDA rate is updated accurately rather than zeroed to `None`.
+        {
+            let (mut domain, mut bindings, ledger) = setup_case();
+            let device_store = ledger.store();
+            yield_graph_slots(&ledger, idle_bytes);
+            assert_eq!(domain.idle_class.bytes_in(&device_store), 0);
+            assert_eq!(domain.idle_class.detached_bytes_in(&device_store), idle_bytes);
+            assert!(matches!(
+                domain.release_yielded(&mut bindings, wake()).unwrap(),
+                Yielded::Pending
+            ));
+            assert!(
+                domain.served.graph_slots_surrender_s_per_byte().is_some(),
+                "{backend:?}: 100% full take must never erase s/byte to None"
+            );
+            assert_eq!(
+                domain.served.graph_slots_surrender.map(|(bytes, _)| bytes),
+                Some(idle_bytes),
+                "{backend:?}: 100% take must record full detached bytes"
+            );
+            assert!(domain.served.graph_slots_surrender_raw_seconds().unwrap() < 0.05);
+        }
+
+        // 3. `release_idle_class_now` after a 75% partial take must measure and
+        // record full detached device bytes, and a subsequent zero-device-byte
+        // detach must preserve a prior good surrender rate.
+        {
+            let (mut domain, _bindings, ledger) = setup_case();
+            let take_75 = idle_bytes * 3 / 4;
+            yield_graph_slots(&ledger, take_75);
+            domain.release_idle_class_now().unwrap();
+            assert!(domain.served.graph_slots_surrender_s_per_byte().is_some());
+            assert_eq!(
+                domain.served.graph_slots_surrender.map(|(bytes, _)| bytes),
+                Some(idle_bytes),
+                "{backend:?}: release_idle_class_now must record full detached bytes"
+            );
+            assert!(domain.served.graph_slots_surrender_raw_seconds().unwrap() < 0.05);
+
+            domain.served.record_graph_slots_surrender(0.5, idle_bytes);
+            let prior_rate = domain.served.graph_slots_surrender_s_per_byte();
+            ledger.change(|_| domain.idle_class.idle(Some(places), std::iter::empty()));
+            domain.release_idle_class_now().unwrap();
+            assert_eq!(domain.served.graph_slots_surrender_s_per_byte(), prior_rate);
+            assert_eq!(domain.served.graph_slots_surrender, Some((idle_bytes, 0.5)));
+        }
+    }
+}
+
+/// Evicting `IdleClass` (`CacheKind::GraphSlots`) on the `grow_expert_bank_to`
+/// path must detach held places via `release_idle_class_slots` and record
+/// `graph_slots_surrender` identically to `release_yielded`.
+#[test]
+fn grow_expert_bank_evicting_idle_graph_slots_records_surrender() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::CommittedKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 2);
+        domain.family.release_group_retired = true;
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        // Park idle `GraphSlots` holding places (`2 * row`), then claim enough
+        // active `Load` memory so `est.free() < row` forces `grow_expert_bank_to`
+        // (`2 -> 4`, needing `2 * row`) to evict `IdleClass`.
+        let idle_bytes = row * 2;
+        let idle_claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+            .expect("claim idle graph slots");
+        ledger
+            .change(|_| idle_claim.entry().take(&idle_claim.entry().change(), idle_bytes, seismic::memory::Wiring::Pageable))
+            .expect("allocate idle graph slots");
+        ledger.change(|_| {
+            domain.idle_class.idle(Some(std::num::NonZeroUsize::new(1).unwrap()), [idle_claim]);
+        });
+        domain.idle_class.record_rebuild(0.0001, false);
+
+        let filler_bytes = ledger
+            .estimate()
+            .free()
+            .saturating_sub(ledger.estimate().guarantee())
+            .saturating_sub(row / 2);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("claim load filler leaving free < growth target");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("allocate load filler");
+        read(&ledger, start + Duration::from_millis(300));
+
+        assert_eq!(domain.served.graph_slots_surrender_raw_seconds(), None);
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        assert!(
+            ledger.estimate().graph_slots_yield_to_bank(),
+            "{backend:?}: GraphSlots must yield to Bank before grow eviction"
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let step = domain
+            .follow_cache_targets(
+                &mut bindings,
+                wake(),
+                crate::CompletionWake::new(move || {
+                    let _ = done_tx.send(());
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            step,
+            Followed::Grew(BankStep::Deferred),
+            "{backend:?}: evicting held GraphSlots must start async release and defer grow"
+        );
+        assert!(
+            domain.served.graph_slots_surrender_raw_seconds().is_some(),
+            "{backend:?}: grow_expert_bank_to eviction must record graph_slots_surrender raw seconds"
+        );
+        assert!(
+            domain.served.graph_slots_surrender_s_per_byte().is_some(),
+            "{backend:?}: grow_expert_bank_to eviction must record graph_slots_surrender s/byte"
+        );
+
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("release worker finishes");
+        assert!(domain.advance_slot_release().is_some(), "{backend:?}");
+        drop(filler);
+    }
 }

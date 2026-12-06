@@ -828,6 +828,10 @@ mod tests {
             fn worker_cores(&self) -> Option<u64> {
                 Some(8)
             }
+
+            fn bf16_tiles(&self) -> Option<bool> {
+                Some(false)
+            }
         }
         let device = seismic::device::DeviceProperties::Cpu(seismic::device::cpu::describe(&Cores, &Default::default()).unwrap());
         let trace = TuningTrace::begin(

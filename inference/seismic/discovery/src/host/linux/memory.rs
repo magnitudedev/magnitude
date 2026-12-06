@@ -80,7 +80,9 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
         .max(cma_free);
     let cma_used = cma_total.saturating_sub(cma_free);
     let free = free.saturating_sub(cma_free);
-    let clean_cache = clean_cache.saturating_sub(cma_used);
+    let clean_cache = clean_cache
+        .saturating_sub(cma_used)
+        .saturating_add(kernel_misc_reclaimable(meminfo.as_deref()));
     // When host swap is explicitly disabled (`SwapTotal: 0 kB`), kswapd has no
     // anonymous escape valve once clean file cache drains: reserve the same
     // swapless OOM-safety floor as a swapless cgroup (`min(total / 12, 4 GiB)`).
@@ -563,6 +565,21 @@ pub(super) fn clean_cache(
         || 0,
     )
     .0
+}
+
+/// Shrinker-reclaimable non-slab kernel pools (`NR_KERNEL_MISC_RECLAIMABLE`),
+/// in bytes: `KReclaimable − SReclaimable` from `/proc/meminfo` (Linux 4.20+).
+///
+/// Linux accounts shrinker-backed driver and filesystem page pools here —
+/// notably NVIDIA's `EnableSystemMemoryPools` (Vulkan/CUDA pinned host page
+/// pool after model unload), DRM/TTM pools, and ZFS ARC — and counts them in
+/// `MemAvailable`. Unlike movable file page cache, these are non-CMA kernel
+/// allocations (`GFP_KERNEL` / `alloc_pages`), so `cma_used` is excluded only
+/// from file cache before adding them.
+pub(super) fn kernel_misc_reclaimable(meminfo: Option<&str>) -> u64 {
+    meminfo_field(meminfo, "KReclaimable:")
+        .unwrap_or(0)
+        .saturating_sub(meminfo_field(meminfo, "SReclaimable:").unwrap_or(0))
 }
 
 /// The field `name` of a `/proc/meminfo` text, none where the text or the

@@ -285,7 +285,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let advances = core.into_advances();
                 self.restore_advances(requests, advances);
                 abort(self, priming, front);
-                return Err(Unsubmitted::Failed(error.into()));
+                return Err(match error {
+                    crate::SubmitError::Capacity(capacity) => {
+                        Unsubmitted::Refused(DomainError::Capacity(capacity))
+                    }
+                    other => Unsubmitted::Failed(other.into()),
+                });
             }
         };
         let flight_requests = requests.iter().map(|(request, ..)| *request).collect::<Vec<_>>();

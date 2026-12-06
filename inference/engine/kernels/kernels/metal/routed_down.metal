@@ -9,7 +9,9 @@
 #if defined(SEISMIC_FORMING_ROUTED_DOWN_WHOLE) || defined(SEISMIC_FORMING_ROUTED_DOWN_RESIDENT)                   \
     || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_ONE_WHOLE)                                                    \
     || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_ONE_RESIDENT)                                                 \
-    || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_WHOLE) || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_RESIDENT)
+    || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_WHOLE) || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_RESIDENT) \
+    || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_MATRIX_WHOLE)                                                 \
+    || defined(SEISMIC_FORMING_ROUTED_DOWN_GATHERED_MATRIX_RESIDENT)
 // A whole or a resident layer's: nothing lands in its records while it runs,
 // so plain loads read them (8% of the launch at Gemma 26B's shape).
 #define PACKETS_CONFIG_PLAIN_RECORDS
@@ -174,21 +176,22 @@ kernel void routed_down_resident(ROUTED_DOWN_PORTS) {
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHER
-template <uint ROWS, uint LANES>
+template <uint ROWS, uint LANES, uint MATRIX>
 kernel void routed_down_gather(
     device const int *routes [[buffer(SEISMIC_BUFFER_ROUTES)]],
     device const int *sources [[buffer(SEISMIC_BUFFER_SOURCES)]],
     device routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]],
     device int *gather_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_GRID)]],
     device int *gather_one_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_ONE_GRID)]],
+    device int *gather_matrix_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_MATRIX_GRID)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup int cache[routed::WORKLIST_CACHE_WORDS];
     constexpr uint GROUP_TILE = routed::GATHERED_SUMMED_SIMDGROUPS * routed::down_tile<ROWS, LANES>();
     const uint x_groups = (uint(SEISMIC_DIM_H) + GROUP_TILE - 1u) / GROUP_TILE;
     routed::build_worklist(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1, sources, ROUTED_SOURCE_ROWS,
-        SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_K), x_groups, 0u,
-        worklist, gather_grid, gather_one_grid, cache, lane);
+        SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_K), x_groups,
+        MATRIX != 0u, 0u, worklist, gather_grid, gather_one_grid, gather_matrix_grid, cache, lane);
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED_ONE
@@ -212,25 +215,45 @@ kernel void routed_down_gathered_one_resident(ROUTED_DOWN_GATHERED_PORTS) {
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED
-template <uint ROWS, uint LANES, uint MATRIX>
-kernel void routed_down_gathered(ROUTED_DOWN_GATHERED_PORTS,
-    threadgroup uchar *shared [[threadgroup(0)]]) {
-    ROUTED_DOWN_GATHERED_BODY(false, (MATRIX != 0), shared)
+template <uint ROWS, uint LANES>
+kernel void routed_down_gathered(ROUTED_DOWN_GATHERED_PORTS) {
+    ROUTED_DOWN_GATHERED_BODY(false, false, nullptr)
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED_WHOLE
-template <uint ROWS, uint LANES, uint MATRIX>
-kernel void routed_down_gathered_whole(ROUTED_DOWN_GATHERED_PORTS,
-    threadgroup uchar *shared [[threadgroup(0)]]) {
-    ROUTED_DOWN_GATHERED_BODY(false, (MATRIX != 0), shared)
+template <uint ROWS, uint LANES>
+kernel void routed_down_gathered_whole(ROUTED_DOWN_GATHERED_PORTS) {
+    ROUTED_DOWN_GATHERED_BODY(false, false, nullptr)
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED_RESIDENT
 // A resident layer's (XS 0), as the whole layer's: its records read with
 // plain loads.
+template <uint ROWS, uint LANES>
+kernel void routed_down_gathered_resident(ROUTED_DOWN_GATHERED_PORTS) {
+    ROUTED_DOWN_GATHERED_BODY(false, false, nullptr)
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED_MATRIX
 template <uint ROWS, uint LANES, uint MATRIX>
-kernel void routed_down_gathered_resident(ROUTED_DOWN_GATHERED_PORTS,
+kernel void routed_down_gathered_matrix(ROUTED_DOWN_GATHERED_PORTS,
     threadgroup uchar *shared [[threadgroup(0)]]) {
-    ROUTED_DOWN_GATHERED_BODY(false, (MATRIX != 0), shared)
+    ROUTED_DOWN_GATHERED_BODY(false, true, shared)
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED_MATRIX_WHOLE
+template <uint ROWS, uint LANES, uint MATRIX>
+kernel void routed_down_gathered_matrix_whole(ROUTED_DOWN_GATHERED_PORTS,
+    threadgroup uchar *shared [[threadgroup(0)]]) {
+    ROUTED_DOWN_GATHERED_BODY(false, true, shared)
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED_MATRIX_RESIDENT
+// A resident layer's (XS 0), as the whole layer's: its records read with
+// plain loads.
+template <uint ROWS, uint LANES, uint MATRIX>
+kernel void routed_down_gathered_matrix_resident(ROUTED_DOWN_GATHERED_PORTS,
+    threadgroup uchar *shared [[threadgroup(0)]]) {
+    ROUTED_DOWN_GATHERED_BODY(false, true, shared)
 }
 #endif

@@ -1657,6 +1657,30 @@ fn a_change_keeps_cache_whole_or_not_at_all() {
     assert_eq!(cached[0].bytes(), 4 * GB, "the weights kept their value as they came back");
 }
 
+/// `Relief::CacheExcluding` skips excluded cache kinds even when they have
+/// lower value than remaining cache, taking the remaining cache instead, and
+/// returns `None` if only excluded cache exists.
+#[test]
+fn relief_cache_excluding_skips_required_optional_components() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let drafter = ledger.cached_with(CacheKind::Drafter, 4 * GB, Reclaim::Deferred).expect("drafter fits");
+    drafter.value(Value::per_byte(0.1, NonZeroU64::new(4 * GB).unwrap()));
+    let bank = ledger.cached_with(CacheKind::Bank, 8 * GB, Reclaim::Deferred).expect("bank fits");
+    bank.value(Value::per_byte(10.0, NonZeroU64::new(8 * GB).unwrap()));
+
+    let plan = ledger
+        .plan_relief(2 * GB, Relief::CacheExcluding(&[CacheKind::Drafter]), crate::memory::ledger::Frees::Room)
+        .expect("bank covers 2 GB while drafter is excluded");
+    assert_eq!(ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle)).yielded, 2 * GB);
+    assert_eq!(drafter.bytes(), 4 * GB, "excluded drafter is untouched");
+    assert_eq!(bank.bytes(), 6 * GB, "bank yields instead of excluded drafter");
+
+    let none = ledger.plan_relief(10 * GB, Relief::CacheExcluding(&[CacheKind::Drafter]), crate::memory::ledger::Frees::Room);
+    assert!(none.is_none(), "excluded drafter cannot cover shortfall beyond remaining bank");
+}
+
 /// A change keeps nothing once it claims: a change joined to one that
 /// claims already panics at a keep, so no claim of a change takes the cache
 /// it keeps.
@@ -3560,10 +3584,88 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
     assert_eq!(cuda_primary_ctx_reserve(Some(VRAM), VRAM - RESERVE, VRAM), RESERVE);
     assert_eq!(cuda_primary_ctx_reserve(Some(12 * GB), 12 * GB - 280 * MIB, 12 * GB), 280 * MIB);
     assert_eq!(cuda_primary_ctx_reserve(None, 32 * GB - 410 * MIB, 32 * GB), 410 * MIB);
-    assert_eq!(discrete_device_cache_reserve(VRAM), 512 * MIB);
-    assert_eq!(discrete_device_cache_reserve(16 * GB), 512 * MIB);
-    assert_eq!(discrete_device_cache_reserve(12 * GB), 384 * MIB);
-    assert_eq!(discrete_device_cache_reserve(8 * GB), 384 * MIB);
+    use crate::memory::supply::discrete_device_safe_occupancy;
+    // Below 75% spill point: keeps only the baseline (capacity / 32).min(512 MiB).
+    assert_eq!(discrete_device_cache_reserve(8 * GB, 0), (8 * GB) / 32);
+    assert_eq!(discrete_device_cache_reserve(8 * GB, 6 * GB), (8 * GB) / 32);
+    assert_eq!(discrete_device_cache_reserve(VRAM, 12 * GB), 512 * MIB);
+    // Above 75% spill point: ramps smoothly at 2x excess up to 2560 MiB extra.
+    assert!(
+        discrete_device_cache_reserve(8 * GB, 7 * GB) > discrete_device_cache_reserve(8 * GB, 6 * GB),
+        "projected occupancy above 75% spill point must reserve more headroom"
+    );
+    // Monotonicity around 4 GiB for both unpressured reserve and safe-occupancy ceiling.
+    let below_4g = 4 * GB - 1;
+    let at_4g = 4 * GB;
+    let above_4g = 4 * GB + 1;
+    for &(lo, hi) in &[(below_4g, at_4g), (at_4g, above_4g), (8 * GB, 12 * GB)] {
+        assert!(
+            lo - discrete_device_cache_reserve(lo, 0) <= hi - discrete_device_cache_reserve(hi, 0),
+            "unpressured usable cache must be monotone across {lo} -> {hi}"
+        );
+        assert!(
+            discrete_device_safe_occupancy(lo, 0, lo) <= discrete_device_safe_occupancy(hi, 0, hi),
+            "safe occupancy ceiling must be monotone across {lo} -> {hi}"
+        );
+    }
+
+    // Same 8 GiB Vulkan grant (`2 GiB` committed):
+    // - Shared ceiling between `import_room` and `hold_room`: a fitting 3 GiB
+    //   bank fits unshrunk (`<= import_room`), while saturating growth stops at
+    //   `discrete_device_safe_occupancy(8 GiB, 0, 8 GiB)` without reducing
+    //   resident admission (`budget()`, `room()`).
+    // - External occupancy (`2 GiB` held by another process, `budget = 6 GiB`):
+    //   `u + reserve(8 GiB, 2 GiB + u) <= 6 GiB` leaves full TTM headroom
+    //   (`external + owned <= safe_occupancy(8 GiB, 0, 8 GiB)`), never 0.25 GiB.
+    let (_vk_scope, vk_ledger, _vk_pool) = host();
+    let mut vk_clock = Clock::new();
+    let vk_t0 = vk_clock.next();
+    let vk_cap = 8 * GB;
+    let vk_committed = 2 * GB;
+    vk_ledger.read(
+        vk_ledger.sampled(vk_t0),
+        Reading::device(vk_cap, vk_cap, NOW)
+            .with_cache_reserve(discrete_device_cache_reserve(vk_cap, 0))
+            .with_pressure_cache_reserve(),
+    );
+    let _vk_weights = commit(&vk_ledger, vk_committed);
+    let vk_est = vk_ledger.estimate();
+    assert_eq!(vk_est.budget(), vk_cap, "resident admission budget unaffected");
+    assert_eq!(vk_est.room(), vk_cap - vk_committed, "resident admission room unaffected");
+    let solo_ceiling = discrete_device_safe_occupancy(vk_cap, 0, vk_cap);
+    assert_eq!(vk_est.import_room(), solo_ceiling - vk_committed);
+    assert_eq!(vk_est.hold_room(), solo_ceiling - vk_committed);
+    assert!(vk_est.import_room() >= 4 * GB, "fitting 4 GiB bank fits unshrunk on 8 GiB Vulkan GPU");
+
+    // Same 8 GiB Vulkan grant with 2 GiB already held by another process
+    // (`free = 6 GiB` at open => `others = 2 GiB`, `budget = 6 GiB`): owned
+    // ceiling solves `u + reserve(8 GiB, 2 GiB + u) <= 6 GiB` for both import
+    // and later growth.
+    let vk_external = 2 * GB;
+    let (_ext_scope, ext_ledger, _ext_pool) = host();
+    let mut ext_clock = Clock::new();
+    let ext_t0 = ext_clock.next();
+    ext_ledger.read(
+        ext_ledger.sampled(ext_t0),
+        Reading::device(vk_cap, vk_cap - vk_external, NOW)
+            .with_cache_reserve(discrete_device_cache_reserve(vk_cap, vk_external))
+            .with_pressure_cache_reserve(),
+    );
+    let _ext_weights = commit(&ext_ledger, vk_committed);
+    let vk_ext_est = ext_ledger.estimate();
+    let ext_budget = vk_cap - vk_external;
+    let ext_ceiling = discrete_device_safe_occupancy(vk_cap, vk_external, ext_budget);
+    assert_eq!(vk_ext_est.budget(), ext_budget);
+    assert_eq!(vk_ext_est.import_room(), ext_ceiling - vk_committed);
+    assert_eq!(vk_ext_est.hold_room(), ext_ceiling - vk_committed);
+    assert!(
+        ext_ceiling + discrete_device_cache_reserve(vk_cap, vk_external + ext_ceiling) <= ext_budget,
+        "owned + reserve(cap, external + owned) must stay within process budget"
+    );
+    assert!(
+        vk_cap - (vk_external + ext_ceiling) >= 1 * GB,
+        "external 2 GiB occupancy must preserve full TTM headroom, not 0.25 GiB"
+    );
 
     let (_scope, ledger, _pool) = host();
     let mut clock = Clock::new();
@@ -4380,4 +4482,88 @@ fn arena_reserved_floor_survives_temporary_frees_and_blocks_bank_growth() {
     assert_eq!(unreserved.bytes(), 40 * MIB);
     ledger.change(|_| unreserved_entry.freed(&unreserved_entry.change(), 10 * MIB, Pageable));
     assert_eq!(unreserved.bytes(), 30 * MIB, "unreserved claim must still shrink on free");
+}
+
+/// Regression test for Issue #370 (`Recorded::claim_arena` reserve-stealing):
+/// when an earlier `CommittedKind::Arena` claim (e.g. graph `scratch`) has
+/// unallocated slack, `Recorded::record_with_reserve` + `claim_arena` MUST
+/// shrink `scratch` to its exact allocated bytes and preserve the entire
+/// runtime-scratch reserve exclusively on the target `constants` claim.
+#[test]
+fn recorded_claim_arena_targets_reserve_to_owning_claim() {
+    const MIB: u64 = 1 << 20;
+    const BUDGET: u64 = 512 * MIB;
+    const SCRATCH_CLAIM: u64 = 120 * MIB;
+    const SCRATCH_ALLOC: u64 = 40 * MIB; // 80 MiB slack — must NOT steal reserve!
+    const CONSTANTS_CLAIM: u64 = 140 * MIB;
+    const CONSTANTS_ALLOC: u64 = 60 * MIB;
+    const RESERVE: u64 = 50 * MIB;
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let store = seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([6; 16]));
+    let ledger = scope.ledger(store.clone(), shape());
+    let records_pool = ledger
+        .pool_block(PoolClass::Records, NonZeroU64::new(64 * MIB).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    let scratch_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, SCRATCH_CLAIM))
+        .expect("scratch claim fits");
+    let scratch_entry = scratch_claim.entry();
+    ledger
+        .change(|_| scratch_entry.take(&scratch_entry.change(), SCRATCH_ALLOC, Pageable))
+        .expect("scratch alloc fits");
+
+    let constants_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, CONSTANTS_CLAIM))
+        .expect("constants claim fits");
+    let constants_entry = constants_claim.entry();
+    ledger
+        .change(|_| constants_entry.take(&constants_entry.change(), CONSTANTS_ALLOC, Pageable))
+        .expect("constants alloc fits");
+
+    let mut recorded = Recorded::default();
+    recorded.record(Held::from_claim(scratch_claim));
+    recorded.record_with_reserve(Held::from_claim(constants_claim), &store, RESERVE);
+
+    let arena = recorded.claim_arena(&ledger);
+    assert_eq!(
+        arena.bytes(),
+        SCRATCH_ALLOC + CONSTANTS_ALLOC + RESERVE,
+        "scratch must shrink to exact allocated bytes while constants keeps full reserve"
+    );
+
+    // Fill all remaining non-reserved VRAM with bank cache.
+    let bank_room = BUDGET - (SCRATCH_ALLOC + CONSTANTS_ALLOC + RESERVE);
+    assert_eq!(ledger.estimate().free(), bank_room);
+    let bank = ledger
+        .cache(CacheKind::Bank, bank_room, super::Reclaim::Unbacked)
+        .expect("bank fills remaining non-reserved room");
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), bank_room, Pageable))
+        .expect("bank physically fills non-reserved VRAM");
+    assert_eq!(ledger.estimate().free(), 0);
+
+    // The entire `RESERVE` must be usable through `constants_entry` (not trapped on `scratch_entry`).
+    ledger
+        .change(|_| constants_entry.take(&constants_entry.change(), RESERVE, Pageable))
+        .expect("full runtime-scratch reserve must belong to constants_claim, not scratch");
+    // And `scratch_entry` must NOT hold any reserved slack.
+    assert!(
+        ledger
+            .change(|_| scratch_entry.take(&scratch_entry.change(), MIB, Pageable))
+            .is_err(),
+        "scratch claim must have 0 unallocated reserve once fitted"
+    );
+
+    ledger.change(|_| constants_entry.freed(&constants_entry.change(), CONSTANTS_ALLOC + RESERVE, Pageable));
+    ledger.change(|_| scratch_entry.freed(&scratch_entry.change(), SCRATCH_ALLOC, Pageable));
+    drop(constants_entry);
+    drop(scratch_entry);
+    drop(arena);
+    drop(bank);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), bank_room, Pageable));
+    assert_eq!(ledger.estimate().free(), BUDGET);
 }

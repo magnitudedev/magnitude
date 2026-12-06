@@ -95,6 +95,21 @@ pub enum Preparation {
     Incomplete(LoadError),
 }
 
+/// Whether one price-settling attempt inside [`run_priced`] recorded
+/// measurement progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettleProgress {
+    /// At least one new measurement record was stored (or the outstanding
+    /// request set shrank). Another preview/settle cycle is warranted even
+    /// when the coarse pending request (such as a multi-point
+    /// `CostWalk::Required`) still has points left to measure.
+    Progressed,
+    /// Settling ended without recording progress (for example, the job failed,
+    /// stalled, or stored nothing). Continue only if the pending set itself
+    /// changed; otherwise propagate `PricesPending`.
+    Unchanged,
+}
+
 /// Failure of the `run` capability inside [`run_priced`].
 pub enum PricedFailure<H, C, S = ()> {
     /// A load or Prepare worker failed with [`LoadError`], carrying caller
@@ -127,8 +142,9 @@ pub enum PricedError<H, C> {
 /// 2. Preview while holding the device. If preview reports
 ///    [`PreviewError::PricesPending`], release the device via `release_device`
 ///    first (never settling while holding the device), compare its typed
-///    pending set against the previous attempt's: if unchanged, propagate the
-///    pending error immediately; otherwise call `settle` and return to step 1.
+///    pending set against the previous attempt's: if unchanged and the last
+///    settle reported [`SettleProgress::Unchanged`], propagate the pending
+///    error immediately; otherwise call `settle` and return to step 1.
 ///    If preview reports any other error, release the device and propagate it.
 /// 3. Run the operation with the preview, held device, and caller state `S`.
 ///    If it reports [`LoadError::PricesPending`], release the device via
@@ -145,12 +161,13 @@ pub async fn run_priced<P, D, S, T, H, C, PF, SF, AF, RF>(
 ) -> Result<(T, P, D), PricedError<H, C>>
 where
     PF: Future<Output = Result<P, PreviewError>>,
-    SF: Future<Output = Result<(), H>>,
+    SF: Future<Output = Result<SettleProgress, H>>,
     AF: Future<Output = Result<D, H>>,
     RF: Future<Output = Result<T, PricedFailure<H, C, S>>>,
 {
     let mut pending_load: Option<(LoadError, C)> = None;
     let mut previous_pending: Option<crate::error::PendingPrices> = None;
+    let mut last_settle = SettleProgress::Progressed;
     loop {
         let mut settled = false;
         let (previewed, device) = loop {
@@ -158,11 +175,14 @@ where
             match preview().await {
                 Ok(value) => {
                     previous_pending = None;
+                    last_settle = SettleProgress::Progressed;
                     break (value, device);
                 }
                 Err(PreviewError::PricesPending { reason, pending }) => {
                     release_device(device);
-                    if previous_pending.as_ref() == Some(&pending) {
+                    if previous_pending.as_ref() == Some(&pending)
+                        && last_settle == SettleProgress::Unchanged
+                    {
                         return Err(PricedError::Preview(PreviewError::PricesPending {
                             reason,
                             pending,
@@ -170,7 +190,7 @@ where
                     }
                     tracing::info!(%reason, "the load waits for the machine's standing figures");
                     previous_pending = Some(pending);
-                    settle().await.map_err(PricedError::Host)?;
+                    last_settle = settle().await.map_err(PricedError::Host)?;
                     settled = true;
                 }
                 Err(error) => {
@@ -715,7 +735,7 @@ mod tests {
             || {
                 assert!(!device_held.get(), "settle must never run while holding the device");
                 events.borrow_mut().push("settle");
-                std::future::ready(Ok::<(), &'static str>(()))
+                std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged))
             },
             || {
                 assert!(!device_held.replace(true), "acquire while already held");
@@ -793,7 +813,7 @@ mod tests {
                     std::future::ready(Ok("plan-after-preempt"))
                 }
             },
-            || std::future::ready(Ok::<(), &'static str>(())),
+            || std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged)),
             || {
                 background_job_running.set(false);
                 std::future::ready(Ok("share"))
@@ -816,7 +836,7 @@ mod tests {
                     },
                 }))
             },
-            || std::future::ready(Ok::<(), &'static str>(())),
+            || std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged)),
             || {
                 assert!(!held_on_err.replace(true));
                 std::future::ready(Ok("share"))
@@ -840,7 +860,7 @@ mod tests {
             || std::future::ready(Ok("plan")),
             || {
                 settled.set(true);
-                std::future::ready(Ok::<(), &'static str>(()))
+                std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged))
             },
             || {
                 assert!(!held_no_progress.replace(true));
@@ -866,9 +886,10 @@ mod tests {
             Err(PricedError::Load(LoadError::PricesPending { .. }, "worker-2"))
         ));
 
-        // Termination by construction (preview pending unchanged after settle):
-        // settles once, observes the same pending set, releases the device, and
-        // propagates PreviewError::PricesPending instead of looping forever.
+        // Termination by construction (preview pending unchanged after settle
+        // reports Unchanged): settles once, observes the same pending set,
+        // releases the device, and propagates PreviewError::PricesPending
+        // instead of looping forever.
         let settles = Cell::new(0);
         let held_unchanged = Cell::new(false);
         let outcome = crate::preview::now(run_priced(
@@ -881,7 +902,7 @@ mod tests {
             || {
                 assert!(!held_unchanged.get());
                 settles.set(settles.get() + 1);
-                std::future::ready(Ok::<(), &'static str>(()))
+                std::future::ready(Ok::<_, &'static str>(SettleProgress::Unchanged))
             },
             || {
                 assert!(!held_unchanged.replace(true));
@@ -893,6 +914,64 @@ mod tests {
         ));
         assert_eq!(settles.get(), 1);
         assert!(!held_unchanged.get());
+        assert!(matches!(
+            outcome,
+            Err(PricedError::Preview(PreviewError::PricesPending { .. }))
+        ));
+
+        // Multi-job progress on the same coarse `PendingPrices` (e.g. a
+        // multi-point `CostWalk::Required` spanning multiple measurement jobs)
+        // keeps waiting while settling reports `Progressed`, then succeeds once
+        // preview completes; if a subsequent job reports `Unchanged`, it stops.
+        let remaining_jobs = Cell::new(2usize);
+        let settles_progressed = Cell::new(0usize);
+        let outcome = crate::preview::now(run_priced(
+            || {
+                if remaining_jobs.get() == 0 {
+                    std::future::ready(Ok("settled-plan"))
+                } else {
+                    std::future::ready(Err(PreviewError::PricesPending {
+                        reason: "still measuring required costs".into(),
+                        pending: pending_a.clone(),
+                    }))
+                }
+            },
+            || {
+                settles_progressed.set(settles_progressed.get() + 1);
+                remaining_jobs.set(remaining_jobs.get().saturating_sub(1));
+                std::future::ready(Ok::<_, &'static str>(SettleProgress::Progressed))
+            },
+            || std::future::ready(Ok("share")),
+            |_share| {},
+            (),
+            |&plan, &_share, ()| std::future::ready(Ok::<_, PricedFailure<&str, (), ()>>(plan)),
+        ));
+        assert_eq!(settles_progressed.get(), 2);
+        assert_eq!(outcome.unwrap(), ("settled-plan", "settled-plan", "share"));
+
+        let mut progress_outcomes = std::collections::VecDeque::from([
+            SettleProgress::Progressed,
+            SettleProgress::Unchanged,
+        ]);
+        let settles_then_stall = Cell::new(0usize);
+        let outcome = crate::preview::now(run_priced(
+            || {
+                std::future::ready(Err::<&str, _>(PreviewError::PricesPending {
+                    reason: "stalled on second job".into(),
+                    pending: pending_a.clone(),
+                }))
+            },
+            || {
+                settles_then_stall.set(settles_then_stall.get() + 1);
+                let next = progress_outcomes.pop_front().unwrap();
+                std::future::ready(Ok::<_, &'static str>(next))
+            },
+            || std::future::ready(Ok("share")),
+            |_share| {},
+            (),
+            |&_plan, &_share, ()| std::future::ready(Ok::<_, PricedFailure<&str, (), ()>>(())),
+        ));
+        assert_eq!(settles_then_stall.get(), 2);
         assert!(matches!(
             outcome,
             Err(PricedError::Preview(PreviewError::PricesPending { .. }))

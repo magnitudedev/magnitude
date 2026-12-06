@@ -463,6 +463,15 @@ impl GraphHold {
         let census = one.times(graphs).ok_or_else(|| {
             ExecutionError::SubmissionFailed("whole-step graph census overflows".into())
         })?;
+        Self::whole_step_census(device, census)
+    }
+
+    /// Reserve an exact private [`GraphCensus`] in `device`'s graph ledger,
+    /// excluded from the device's ordinary replay budget. Released on `Drop`.
+    pub fn whole_step_census(
+        device: &Arc<DeviceInner>,
+        census: GraphCensus,
+    ) -> Result<Self, ExecutionError> {
         let mut budget = device
             .native
             .graph_budget
@@ -472,7 +481,9 @@ impl GraphHold {
         let grown_private = budget
             .private_census
             .plus(census)
-            .expect("a device's private graph budget fits u64");
+            .ok_or_else(|| {
+                ExecutionError::SubmissionFailed("private graph budget overflows".into())
+            })?;
         budget.charge(device, ordinary, grown_private)?;
         Ok(Self {
             device: device.clone(),
@@ -650,13 +661,22 @@ struct FamilyHold {
     /// Defaults to `u64::MAX` (all slots decode-capable) until capped by
     /// [`FamilyGraphs::cap_decode_flights`].
     decode_cap: u64,
+    /// Decode-class copies pinned per decode-capable slot (default `1`,
+    /// optionally grown to `2` via [`FamilyGraphs::try_set_decode_copies`]
+    /// when VRAM headroom permits so alternating decode classes such as
+    /// `M=4` and `M=8` stay warm without `cuGraphExecUpdate`).
+    decode_copies: u64,
     /// Active graph budget hold, `None` while `slots == 0`.
     hold: Option<GraphHold>,
 }
 
 impl FamilyHold {
-    fn decode_flights(&self) -> u64 {
+    fn decode_slots(&self) -> u64 {
         self.slots.min(self.decode_cap)
+    }
+
+    fn decode_flights(&self) -> u64 {
+        self.decode_slots().saturating_mul(self.decode_copies)
     }
 }
 
@@ -687,7 +707,7 @@ impl FamilyGraphs {
             device: device.clone(),
             layouts,
             launches,
-            held: Mutex::new(FamilyHold { slots: 0, decode_cap: u64::MAX, hold: None }),
+            held: Mutex::new(FamilyHold { slots: 0, decode_cap: u64::MAX, decode_copies: 1, hold: None }),
             flights: Arc::default(),
         })
     }
@@ -708,8 +728,9 @@ impl FamilyGraphs {
     /// only and never run decode (`LaunchGraphs::held_with_decode`).
     pub(crate) fn cap_decode_flights(&self, cap: u64) -> Result<(), ExecutionError> {
         let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
-        let decode_flights = held.slots.min(cap);
-        let census = self.census(held.slots, decode_flights);
+        let decode_slots = held.slots.min(cap);
+        let decode_flights = decode_slots.saturating_mul(held.decode_copies);
+        let census = self.census(held.slots, decode_slots, held.decode_copies);
         let prev = self.flights.load(std::sync::atomic::Ordering::Acquire) as u64;
         if decode_flights <= prev {
             // Uncount before shrinking so `fit_graphs` can evict surplus pins.
@@ -726,12 +747,47 @@ impl FamilyGraphs {
         Ok(())
     }
 
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// slot. Returns `true` if the hold covered `copies`, or `false` (leaving
+    /// the prior count untouched) if the device ledger lacked headroom.
+    pub(crate) fn try_set_decode_copies(&self, copies: u64) -> bool {
+        let copies = copies.max(1);
+        let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
+        if held.decode_copies == copies {
+            return true;
+        }
+        let decode_slots = held.decode_slots();
+        let next_flights = decode_slots.saturating_mul(copies);
+        let census = self.census(held.slots, decode_slots, copies);
+        let prev = self.flights.load(std::sync::atomic::Ordering::Acquire) as u64;
+        if next_flights <= prev {
+            self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(hold) = &mut held.hold {
+            if hold.resize(census).is_err() {
+                self.flights.store(prev as usize, std::sync::atomic::Ordering::Release);
+                return false;
+            }
+        }
+        held.decode_copies = copies;
+        self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
+        true
+    }
+
     /// What the family's graphs hold at most with `slots` live slots of which
-    /// `decode_flights` (`<= slots`) run decode (`LaunchGraphs::held_with_decode`).
-    fn census(&self, slots: u64, decode_flights: u64) -> GraphCensus {
-        self.launches
-            .held_with_decode(slots, decode_flights)
-            .expect("a family's graph census fits u64")
+    /// `decode_slots` (`<= slots`) run decode, each pinning `decode_copies`
+    /// copies of the family's pinned decode layouts.
+    fn census(&self, slots: u64, decode_slots: u64, decode_copies: u64) -> GraphCensus {
+        let base = self
+            .launches
+            .held_with_decode(slots, decode_slots)
+            .expect("a family's graph census fits u64");
+        let extra = self
+            .launches
+            .pinned
+            .times(decode_slots.saturating_mul(decode_copies.saturating_sub(1)))
+            .expect("a family's extra decode copies census fits u64");
+        base.plus(extra).expect("a family's graph census fits u64")
     }
 
     /// A live slot's share: the family's hold grown to one more slot's
@@ -740,15 +796,16 @@ impl FamilyGraphs {
     pub(crate) fn slot(self: &Arc<Self>) -> Result<Arc<SlotGraphs>, ExecutionError> {
         let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
         let next_slots = held.slots + 1;
-        let next_decode = next_slots.min(held.decode_cap);
-        let census = self.census(next_slots, next_decode);
+        let next_decode_slots = next_slots.min(held.decode_cap);
+        let next_flights = next_decode_slots.saturating_mul(held.decode_copies);
+        let census = self.census(next_slots, next_decode_slots, held.decode_copies);
         match &mut held.hold {
             Some(hold) => drop(hold.resize(census)?),
             None => held.hold = Some(GraphHold::new(&self.device, census)?),
         }
         held.slots = next_slots;
         // Counted once the hold covers it.
-        self.flights.store(next_decode as usize, std::sync::atomic::Ordering::Release);
+        self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
         Ok(Arc::new(SlotGraphs { family: self.clone() }))
     }
 }
@@ -786,10 +843,11 @@ impl SlotGraphs {
     fn unhold(family: &FamilyGraphs) -> u64 {
         let mut held = family.held.lock().expect("family graph hold lock is never poisoned");
         held.slots -= 1;
+        let decode_slots = held.decode_slots();
         let decode_flights = held.decode_flights();
         // Uncounted before the hold shrinks and releases graphs beyond it.
         family.flights.store(decode_flights as usize, std::sync::atomic::Ordering::Release);
-        let census = family.census(held.slots, decode_flights);
+        let census = family.census(held.slots, decode_slots, held.decode_copies);
         let hold = held.hold.take().expect("a family holds its graphs while a slot lives");
         match held.slots {
             0 => hold.release(),
@@ -1705,11 +1763,73 @@ fn cpu_route(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Identify prepared packed-weight projection compute launches eligible for
+    // SMT sibling scaling at logical `M == 1`: strictly driven by the checked
+    // `formation` metadata (single-group ungrouped operands sharing one logical
+    // row-count dimension, bound to packed weights, sole non-staging compute
+    // launch with automatic worker count).
+    let has_packed_weights = bindings.iter().any(|(element, representation)| {
+        implementation.cpu_binding(entry, element) == Some(seismic_lang::checked::CpuBinding::Weights)
+            && matches!(
+                seismic_lang::registry::representation_info(representation).kind,
+                seismic_lang::registry::RepresentationKind::PackedRows(_)
+            )
+    });
+    let formation_row_dim = implementation.formation.as_ref().and_then(|formation| {
+        if !has_packed_weights || formation.operands.is_empty() {
+            return None;
+        }
+        let mut dim_idx: Option<usize> = None;
+        for operand in &formation.operands {
+            if operand.groups != seismic_lang::checked::NativeNatExpr::Constant(1) {
+                return None;
+            }
+            let seismic_lang::checked::NativeNatExpr::Dimension(ref dim_name) = operand.rows else {
+                return None;
+            };
+            let idx = entry.dimensions.iter().position(|d| d == dim_name)?;
+            match dim_idx {
+                None => dim_idx = Some(idx),
+                Some(prev) if prev != idx => return None,
+                Some(_) => {}
+            }
+        }
+        dim_idx
+    });
+    let compute_launches = implementation
+        .launches
+        .iter()
+        .enumerate()
+        .filter(|(idx, launch)| {
+            !launch.staging
+                && implementation
+                    .formation
+                    .as_ref()
+                    .is_none_or(|f| *idx != f.launch as usize)
+        })
+        .count();
+    let smt_single_row_dim = implementation
+        .launches
+        .iter()
+        .enumerate()
+        .map(|(idx, launch)| {
+            let eligible = compute_launches == 1
+                && !launch.staging
+                && launch.grid.is_none()
+                && workers[idx] == 0
+                && implementation
+                    .formation
+                    .as_ref()
+                    .is_some_and(|f| idx != f.launch as usize);
+            eligible.then_some(formation_row_dim).flatten()
+        })
+        .collect::<Vec<_>>();
     Ok(cpu::CpuRoute {
         opened: opened.clone(),
         tier,
         launches,
         workers,
+        smt_single_row_dim,
         params,
     })
 }
@@ -3434,10 +3554,18 @@ impl NativePrepared {
             representations.push(representation_name(tensor.representation()));
         }
         // Each launch condition's word is one the host reads as the call is
-        // encoded: refused here unless the host addresses its storage.
-        if let Some(buffer) = self.conditioned().find(|&buffer| buffers[buffer].0.storage().host_address().is_none()) {
-            let parameter = abi::tensor_buffer_name(schema, buffer).to_owned();
-            return Err(CallError::Workflow(crate::api::WorkflowError::UnaddressedCondition { parameter }));
+        // encoded (through `condition_allocation()`, so mirrored device views
+        // read their paired host mirror): refused here unless the host
+        // addresses its storage.
+        let mut condition_buffers = Vec::new();
+        for buffer in self.conditioned() {
+            let tensor = tensors[buffer].1;
+            let alloc = tensor.condition_allocation().clone();
+            if alloc.storage().host_address().is_none() {
+                let parameter = abi::tensor_buffer_name(schema, buffer).to_owned();
+                return Err(CallError::Workflow(crate::api::WorkflowError::UnaddressedCondition { parameter }));
+            }
+            condition_buffers.push((buffer, alloc, tensor.byte_offset()));
         }
         for tensor in &results {
             access.extend(tensor.bound_allocations().map(|allocation| (allocation, true)));
@@ -3463,6 +3591,7 @@ impl NativePrepared {
         Ok(NativeBoundCall {
             results,
             buffers,
+            condition_buffers,
             slabs,
             records,
             representations: bound,
@@ -3653,6 +3782,9 @@ struct NativeBoundCall {
     /// Buffers in ABI order with their byte offsets and the bytes the call
     /// reaches there.
     buffers: Vec<(Arc<Allocation>, u64, u64)>,
+    /// Condition-reading allocations (from `condition_allocation()`) for ABI
+    /// buffers referenced by kernel launch conditions.
+    condition_buffers: Vec<(usize, Arc<Allocation>, u64)>,
     /// Each buffer bound to a slab view, by ABI ordinal, with what it
     /// reaches (the encodings order by it).
     slabs: Vec<(usize, Arc<crate::api::tensor::SlabReach>)>,
@@ -3679,7 +3811,11 @@ impl NativeBoundCall {
     /// ([`condition_holds`]).
     fn encodes(&self, kernel: &NativePrepared, ordinal: usize) -> bool {
         kernel.conditions(ordinal).iter().all(|&(buffer, index, encoded)| {
-            let (allocation, offset, _) = &self.buffers[buffer];
+            let (_, allocation, offset) = self
+                .condition_buffers
+                .iter()
+                .find(|(b, _, _)| *b == buffer)
+                .expect("every conditioned buffer was validated in prepare_call");
             condition_holds(allocation, offset + 4 * index, encoded)
         })
     }
@@ -3904,6 +4040,26 @@ pub(crate) trait DispatchList {
     /// `index`, in the exact order appended by [`Self::dispatch`]. Empty for
     /// lists that do not distinguish sub-views from their parent allocation.
     fn buffer_views(&self, _index: usize, _views: &mut Vec<(u64, Option<(u64, graph_replays::WeakDep)>)>) {}
+    /// Optional O(ports) binding-key summary for a replayable run `range`
+    /// (bypassing per-call `dispatch()`/`buffer_views()` when a sealed plan
+    /// owns all internal sites). Returns `true` if `bindings` was populated.
+    fn extend_run_bindings(
+        &self,
+        _range: std::ops::Range<usize>,
+        _bindings: &mut Vec<u64>,
+        _pointer: &dyn Fn(&Allocation) -> u64,
+    ) -> bool {
+        false
+    }
+    /// Optional dependency-set collection for a replayable run `range`, called
+    /// lazily only on Tier-1 cache misses when updating/recording a replay.
+    fn collect_run_deps(
+        &self,
+        _range: std::ops::Range<usize>,
+        _push_dep: &mut dyn FnMut(graph_replays::WeakDep),
+    ) -> bool {
+        false
+    }
 }
 
 /// One entry per access group with merged write access, in group order:
@@ -4075,6 +4231,14 @@ pub(crate) fn submit(
     submit_after_transfers(list, access, retained, graph_replays::BindingLease::new(), repetitions, observed, queue, &[])
 }
 
+pub(crate) struct LeadingCopy {
+    pub(crate) source: Arc<Allocation>,
+    pub(crate) source_offset: u64,
+    pub(crate) destination: Arc<Allocation>,
+    pub(crate) destination_offset: u64,
+    pub(crate) bytes: u64,
+}
+
 pub(crate) fn submit_after_transfers(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
@@ -4085,11 +4249,11 @@ pub(crate) fn submit_after_transfers(
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
 ) -> Result<NativeSubmission, CallError> {
-    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, false)
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, &[], false)
         .map(|(sub, _)| sub)
 }
 
-fn submit_signaled_after_transfers(
+pub(crate) fn submit_after_transfers_with_copies(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
     retained: Arc<dyn std::any::Any + Send + Sync>,
@@ -4098,8 +4262,24 @@ fn submit_signaled_after_transfers(
     observed: bool,
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
+) -> Result<NativeSubmission, CallError> {
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, false)
+        .map(|(sub, _)| sub)
+}
+
+fn submit_signaled_after_transfers_with_copies(
+    list: &impl DispatchList,
+    access: &[(Arc<Allocation>, bool)],
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    lease: graph_replays::BindingLease,
+    repetitions: usize,
+    observed: bool,
+    queue: NativeQueue,
+    after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
 ) -> Result<(NativeSubmission, transfer::TransferSync), CallError> {
-    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, true)
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, true)
         .map(|(sub, fence)| (sub, fence.expect("signal=true always produces a TransferSync")))
 }
 
@@ -4112,6 +4292,7 @@ fn submit_after_transfers_inner(
     observed: bool,
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
     signal: bool,
 ) -> Result<(NativeSubmission, Option<transfer::TransferSync>), CallError> {
     if list.count() == 0 {
@@ -4212,21 +4393,14 @@ fn submit_after_transfers_inner(
         queue,
         after: &after,
         after_transfers,
+        leading_copies,
         #[cfg(target_os = "macos")]
         signal_metal: metal_signal_event.as_deref().map(|ev| (ev, 1u64)),
     };
-    let route = match encode(first, &work)
-        .map(RouteSubmission::Committed)
-        .or_else(EncodeFailure::completion)
-    {
-        Ok(route) => Arc::new(route),
-        Err(err) => {
-            if matches!(err, CallError::Unfenced { .. }) {
-                lease.quarantine();
-            }
-            return Err(err);
-        }
-    };
+    let (route, lease) = resolve_encoded_lease(
+        encode(first, &work),
+        lease,
+    )?;
     let route = issued.0.insert(route);
     // Fences are published before any trace allocation that could unwind:
     // later host access and the storage's release order after the work.
@@ -4294,6 +4468,64 @@ pub fn submit_fill_copies(
     device: &Arc<crate::api::device::DeviceInner>,
     runs: &[FillCopyRun<'_>],
 ) -> Result<graph::NativeGraphCompletion, CallError> {
+    submit_fill_copies_with(device, runs, |device, after, runs| match &device.kind {
+        OpenedKind::Cuda(opened) => cuda::encode_fill_copies(opened.service(), after, runs),
+        OpenedKind::Cpu(_) => {
+            let start = trace::host_seconds();
+            let mut steps = Vec::with_capacity(runs.len());
+            for run in runs {
+                if run.bytes == 0 {
+                    continue;
+                }
+                let src_base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(run.source.allocation())
+                    .data_pointer()
+                    .cast_const();
+                let dst_base = run
+                    .destination
+                    .allocation()
+                    .storage()
+                    .host_address()
+                    .ok_or_else(|| {
+                        EncodeFailure::uncommitted(CallError::Execution(ExecutionError::SubmissionFailed(
+                            "a CPU fill copy destination has no host address".into(),
+                        )))
+                    })?;
+                let src_off = (run.source.byte_offset() + run.source_offset) as usize;
+                let dst_off = (run.destination.byte_offset() + run.destination_offset) as usize;
+                // SAFETY: bounds checked above.
+                steps.push((unsafe { src_base.add(src_off) }, unsafe { dst_base.as_ptr().add(dst_off) }, run.bytes as usize));
+            }
+            for (src, dst, len) in steps {
+                // SAFETY: live, bounds-checked views held by `access` permits.
+                unsafe { std::ptr::copy(src, dst, len) };
+            }
+            let end = trace::host_seconds();
+            Ok(Committed::Cpu { outcome: Ok(()), interval: (start, end), launches: None })
+        }
+        #[cfg(target_os = "macos")]
+        OpenedKind::Metal(_) => Err(EncodeFailure::uncommitted(CallError::Execution(
+            ExecutionError::SubmissionFailed("fill DMA copies are not supported on Metal".into()),
+        ))),
+        #[cfg(not(target_os = "macos"))]
+        OpenedKind::Vulkan(opened) => vulkan::encode_fill_copies(
+            opened.service(),
+            &device.native.vulkan_fill_queue,
+            device.device_id(),
+            after,
+            runs,
+        ),
+    })
+}
+
+fn submit_fill_copies_with(
+    device: &Arc<crate::api::device::DeviceInner>,
+    runs: &[FillCopyRun<'_>],
+    encode_runs: impl FnOnce(
+        &Arc<crate::api::device::DeviceInner>,
+        &[Arc<dyn DeviceCompletion>],
+        &[FillCopyRun<'_>],
+    ) -> Result<Committed, EncodeFailure>,
+) -> Result<graph::NativeGraphCompletion, CallError> {
     if runs.is_empty() {
         return Err(CallError::Workflow(crate::api::WorkflowError::Empty));
     }
@@ -4306,7 +4538,10 @@ pub fn submit_fill_copies(
         if run.source.is_slab_view() || run.destination.is_slab_view() {
             return Err(refused("a fill copy cannot transfer a slab view directly".into()));
         }
-        if run.destination.is_read_only() {
+        if run.destination.is_read_only()
+            && !(run.destination.is_host_mirror_of(run.source)
+                && run.source_offset == run.destination_offset)
+        {
             return Err(refused("a fill copy destination is read-only".into()));
         }
         let within = |tensor: &crate::api::tensor::TensorInner, offset: u64| {
@@ -4346,62 +4581,12 @@ pub fn submit_fill_copies(
         }
     }
     device.ran_work();
-    let encoded: Result<Committed, EncodeFailure> = match &device.kind {
-        OpenedKind::Cuda(opened) => cuda::encode_fill_copies(opened.service(), &after, runs),
-        OpenedKind::Cpu(_) => {
-            let start = trace::host_seconds();
-            let mut steps = Vec::with_capacity(runs.len());
-            for run in runs {
-                if run.bytes == 0 {
-                    continue;
-                }
-                let src_base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(run.source.allocation())
-                    .data_pointer()
-                    .cast_const();
-                let dst_base = run
-                    .destination
-                    .allocation()
-                    .storage()
-                    .host_address()
-                    .ok_or_else(|| refused("a CPU fill copy destination has no host address".into()))?;
-                let src_off = (run.source.byte_offset() + run.source_offset) as usize;
-                let dst_off = (run.destination.byte_offset() + run.destination_offset) as usize;
-                // SAFETY: bounds checked above.
-                steps.push((unsafe { src_base.add(src_off) }, unsafe { dst_base.as_ptr().add(dst_off) }, run.bytes as usize));
-            }
-            for (src, dst, len) in steps {
-                // SAFETY: live, bounds-checked views held by `access` permits.
-                unsafe { std::ptr::copy(src, dst, len) };
-            }
-            let end = trace::host_seconds();
-            Ok(Committed::Cpu { outcome: Ok(()), interval: (start, end), launches: None })
-        }
-        #[cfg(target_os = "macos")]
-        OpenedKind::Metal(_) => Err(EncodeFailure::uncommitted(refused(
-            "fill DMA copies are not supported on Metal".into(),
-        ))),
-        #[cfg(not(target_os = "macos"))]
-        OpenedKind::Vulkan(opened) => vulkan::encode_fill_copies(
-            opened.service(),
-            &device.native.vulkan_fill_queue,
-            device.device_id(),
-            &after,
-            runs,
-        ),
-    };
+    let encoded = encode_runs(device, &after, runs);
     let mut lease = graph_replays::BindingLease::new();
     for (allocation, _) in &access {
         lease.push(allocation.clone());
     }
-    let route = match encoded.map(RouteSubmission::Committed).or_else(EncodeFailure::completion) {
-        Ok(route) => Arc::new(route),
-        Err(err) => {
-            if matches!(err, CallError::Unfenced { .. }) {
-                lease.quarantine();
-            }
-            return Err(err);
-        }
-    };
+    let (route, lease) = resolve_encoded_lease(encoded, lease)?;
     let route = issued.0.insert(route);
     let completion: Arc<dyn DeviceCompletion> = route.clone();
     for (allocation, write) in &access {
@@ -4414,6 +4599,21 @@ pub fn submit_fill_copies(
         barriers: Vec::new(),
         _lease: lease,
     }))
+}
+
+fn resolve_encoded_lease(
+    encoded: Result<Committed, EncodeFailure>,
+    lease: graph_replays::BindingLease,
+) -> Result<(Arc<RouteSubmission>, graph_replays::BindingLease), CallError> {
+    match encoded.map(RouteSubmission::Committed).or_else(EncodeFailure::completion) {
+        Ok(route) => Ok((Arc::new(route), lease)),
+        Err(err) => {
+            if matches!(err, CallError::Unfenced { .. }) {
+                lease.quarantine();
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Mirror `bytes` bytes from pinned host upload storage `host` into its paired
@@ -4465,6 +4665,21 @@ pub(super) fn submit_upload_mirror(
             }
             return Err(match failure.error {
                 CallError::Execution(error) => error,
+                CallError::Unfenced { issue, fence } => {
+                    let mut lease = graph_replays::BindingLease::new();
+                    for (allocation, _) in &access {
+                        lease.push(allocation.clone());
+                    }
+                    lease.quarantine();
+                    let issue = match *issue {
+                        CallError::Execution(exec) => exec,
+                        other => ExecutionError::SubmissionFailed(other.to_string()),
+                    };
+                    ExecutionError::IssueAndCompletionFailed {
+                        issue: Box::new(issue),
+                        completion: Box::new(fence),
+                    }
+                }
                 other => ExecutionError::SubmissionFailed(other.to_string()),
             });
         }
@@ -4605,6 +4820,7 @@ struct Encoding<'a, L> {
     queue: NativeQueue,
     after: &'a [Arc<dyn DeviceCompletion>],
     after_transfers: &'a [transfer::TransferSync],
+    leading_copies: &'a [LeadingCopy],
     #[cfg(target_os = "macos")]
     signal_metal: Option<(&'a seismic_metal::SharedEvent, u64)>,
 }
@@ -4612,9 +4828,9 @@ struct Encoding<'a, L> {
 /// Encode and commit `work`.
 fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Result<Committed, EncodeFailure> {
     #[cfg(target_os = "macos")]
-    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers, signal_metal } = *work;
+    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers, leading_copies: _, signal_metal } = *work;
     #[cfg(not(target_os = "macos"))]
-    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers: _ } = *work;
+    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers: _, leading_copies: _ } = *work;
     #[cfg(target_os = "macos")]
     let mut buffers = Vec::new();
     assert!(
@@ -5411,6 +5627,127 @@ mod issue_lifecycle_tests {
     }
 
     #[test]
+    fn prepared_packed_projection_marks_only_compute_launch_smt_eligible() {
+        static KERNELS: CpuNativeKernels = CpuNativeKernels {
+            digest: "smt-projection-route",
+            elements: &[],
+            launches: &[
+                CpuLaunchVariants {
+                    kernel: "form",
+                    variants: &crate::native::cpu::UNRUN_VARIANTS,
+                },
+                CpuLaunchVariants {
+                    kernel: "proj_rows",
+                    variants: &crate::native::cpu::UNRUN_VARIANTS,
+                },
+            ],
+        };
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "proj.seismic".into(),
+            text: "\
+fn proj[M, N, K](x: &tensor[M, K] f32, w: &tensor[N, K] W) -> tensor[M, N] f32:
+    let mut out = tensor[M, N] f32
+    parallel for m in 0..M:
+        parallel for n in 0..N:
+            let mut sum = 0.0
+            for k in 0..K:
+                sum = sum + x[m, k] * f32(w[n, k])
+            out[m, n] = sum
+    return out
+
+projection quantized for cpu:
+    let FORM_ROWS = M for tiled
+    params (ROWS in [8, 4, 2, 1] default 8, arithmetic form INT8 in [0, 1] default 0 for tiled)
+    scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand formed (INT8 == 1) for tiled
+    scratch rows bytes (M * K * 4) operand rows for tiled
+    launch form for tiled:
+        threadgroups (FORM_ROWS, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+native proj for cpu from \"proj.rs\":
+    project quantized tiled (W) over (M, K) operand (x)
+    launch proj_rows:
+        threadgroups (ceil_div(N, ROWS), 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"
+            .into(),
+        }]))
+        .expect("proj source checks");
+        let entry = module.entry_named("proj").expect("proj entry");
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let q4k = seismic_lang::registry::representation("q4k@rows8").expect("q4k@rows8 representation");
+        let prepared = NativePrepared::prepare(
+            &device,
+            &module,
+            entry,
+            ElementBindings::new().bind("W", q4k),
+            NativeSpecialization::new().with_param("ROWS", 8).with_param("INT8", 1),
+            Some(&KERNELS),
+        )
+        .expect("packed projection prepares");
+        let NativeRoute::Cpu(route) = &prepared.route else {
+            unreachable!("CPU device prepares a CPU route");
+        };
+        assert_eq!(route.smt_single_row_dim, vec![None, Some(0)]);
+        // Staging/form launch stays on physical cores even at M == 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[0], route.smt_single_row_dim[0], &[1, 2560, 2560], 64),
+            8
+        );
+        // Compute launch scales to sibling count at logical M == 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[1], route.smt_single_row_dim[1], &[1, 2560, 2560], 64),
+            16
+        );
+        // Compute launch stays on physical cores at M > 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[1], route.smt_single_row_dim[1], &[2, 2560, 2560], 64),
+            8
+        );
+
+        // Unpacked weight binding (f32) is never SMT-eligible.
+        let f32_rep = seismic_lang::registry::representation("f32").expect("f32 representation");
+        let unpacked = NativePrepared::prepare(
+            &device,
+            &module,
+            entry,
+            ElementBindings::new().bind("W", f32_rep),
+            NativeSpecialization::new().with_param("ROWS", 8).with_param("INT8", 0),
+            Some(&KERNELS),
+        )
+        .expect("unpacked projection prepares");
+        let NativeRoute::Cpu(unpacked_route) = &unpacked.route else {
+            unreachable!("CPU device prepares a CPU route");
+        };
+        assert_eq!(unpacked_route.smt_single_row_dim, vec![None, None]);
+
+        let x = Arc::new(
+            TensorInner::zeros(&crate::memory::Charges::tally(&device), f32_rep, &[1, 16]).unwrap(),
+        );
+        let w = Arc::new(
+            TensorInner::zeros(&crate::memory::Charges::tally(&device), f32_rep, &[16, 16]).unwrap(),
+        );
+        let mut args = EncodedArgs::new();
+        args.push_tensor(x);
+        args.push_tensor(w);
+        let call = unpacked
+            .prepare_call(
+                &mut ScratchArena::new(crate::memory::Charges::tally(&device)),
+                args,
+                None,
+                Parking::Unanswered,
+            )
+            .unwrap();
+        let calls = [call];
+        StandaloneCalls { kernel: &unpacked, calls: &calls }
+            .submit(1, false)
+            .unwrap();
+    }
+
+    #[test]
     fn standalone_awaited_calls_require_kernel_parking() {
         for borrow in ["&", "&await ", "&await mut "] {
             let module = check_source(SourceSet::new(vec![SourceFile {
@@ -5629,6 +5966,92 @@ mod graph_segments_tests {
             graph,
         };
         assert_eq!(graph_segments(&list, Some(&[direct_run])), vec![(0..2, 2), (2..4, 4)]);
+    }
+
+    #[test]
+    fn cuda_fill_commit_issue_and_completion_failure_quarantines_source_and_destination_on_owner_drop() {
+        use super::*;
+        use seismic_lang::registry::BackendName;
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let make_tensor = |fill: u8| {
+            let repr = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+            crate::api::tensor::TensorInner::from_host(
+                &crate::memory::Charges::tally(&device),
+                repr,
+                &[4],
+                &[fill; 16],
+            )
+            .unwrap()
+        };
+
+        // Case 1: proven pre-issue `ExecutionError::SubmissionFailed` through `cuda::commit_batch_error`
+        // remains `CallError::Execution` (retryable) and drops source/destination cleanly on owner drop.
+        let src_ok = make_tensor(1);
+        let dst_ok = make_tensor(2);
+        let weak_src_ok = Arc::downgrade(src_ok.allocation());
+        let weak_dst_ok = Arc::downgrade(dst_ok.allocation());
+        let run_ok = FillCopyRun {
+            source: &src_ok,
+            source_offset: 0,
+            destination: &dst_ok,
+            destination_offset: 0,
+            bytes: 16,
+        };
+        let Err(err_ok) = submit_fill_copies_with(&device, &[run_ok], |_, _, _| {
+            Err(EncodeFailure::uncommitted(cuda::commit_batch_error(
+                ExecutionError::SubmissionFailed("synthetic proven pre-issue failure".into()),
+            )))
+        }) else {
+            panic!("proven pre-issue failure must return Err");
+        };
+        assert!(matches!(err_ok, CallError::Execution(ExecutionError::SubmissionFailed(_))));
+        drop(src_ok);
+        drop(dst_ok);
+        assert!(weak_src_ok.upgrade().is_none(), "proven pre-issue error must release source");
+        assert!(weak_dst_ok.upgrade().is_none(), "proven pre-issue error must release destination");
+
+        // Case 2: commit-time `ExecutionError::IssueAndCompletionFailed` through `cuda::commit_batch_error`
+        // surfaces as `CallError::Unfenced` and quarantines BOTH source and destination backings across
+        // owner drop via `submit_fill_copies_with`'s `BindingLease`.
+        let src_unfenced = make_tensor(3);
+        let dst_unfenced = make_tensor(4);
+        let weak_src_unfenced = Arc::downgrade(src_unfenced.allocation());
+        let weak_dst_unfenced = Arc::downgrade(dst_unfenced.allocation());
+        let run_unfenced = FillCopyRun {
+            source: &src_unfenced,
+            source_offset: 0,
+            destination: &dst_unfenced,
+            destination_offset: 0,
+            bytes: 16,
+        };
+        let Err(err_unfenced) = submit_fill_copies_with(&device, &[run_unfenced], |_, _, _| {
+            Err(EncodeFailure::uncommitted(cuda::commit_batch_error(
+                ExecutionError::IssueAndCompletionFailed {
+                    issue: Box::new(ExecutionError::SubmissionFailed(
+                        "synthetic end-event record failure".into(),
+                    )),
+                    completion: Box::new(ExecutionError::SynchronizationFailed(
+                        "synthetic stream synchronize failure".into(),
+                    )),
+                },
+            )))
+        }) else {
+            panic!("commit-time IssueAndCompletionFailed must return Err");
+        };
+        assert!(matches!(err_unfenced, CallError::Unfenced { .. }));
+        drop(src_unfenced);
+        drop(dst_unfenced);
+        assert!(
+            weak_src_unfenced.upgrade().is_some(),
+            "unfenced IssueAndCompletionFailed must quarantine source allocation across owner drop"
+        );
+        assert!(
+            weak_dst_unfenced.upgrade().is_some(),
+            "unfenced IssueAndCompletionFailed must quarantine destination allocation across owner drop"
+        );
     }
 
     #[test]

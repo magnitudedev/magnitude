@@ -201,9 +201,9 @@ native indexer_score for cuda from "cuda/indexer_score.cu":
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (min((H * (2 * P + S + 4) + 16 * (2 * P + S)) * 4, device.shared_bytes_per_group))
     launch indexer_score_rows when M >= 2 and M <= VERIFY_ROWS:
-        threadgroups (ceil_div(N, 32), 1, 1)
+        threadgroups (ceil_div(N, 32), M, 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (min((H * (2 * P + S + 4) + 32 * (2 * P + S) + 36) * 4, device.shared_bytes_per_group))
+        shared_bytes (min((H * (2 * P + S + 4) + 32 * (2 * P + S)) * 4, device.shared_bytes_per_group))
 
 # Vulkan: CUDA/Metal's subgroup-cooperative form, each head's subgroup rotating
 # by shuffles before storing the prepared head (padded by 4 floats per head),
@@ -510,3 +510,66 @@ native candidate_rows for vulkan from "vulkan/candidate_rows.comp":
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes ((8 + 2 + 65) * 4)
+
+# Fused decode selection for a token source over pooled keys: selects each row's
+# top K unit ordinals in [0, complete[row]) (exact `rows_topk` order, ties to
+# lower ordinal), appends the tail unit `complete[row]`, and maps the resulting
+# ascending units of size BU through the row's visible spans `spans` into
+# coalesced token segments (`candidate_rows` with no fill), padded with [-1, -1].
+fn select_unit_segments[M, N, R, K, BU](scores: &tensor[M, N] f32, complete: &tensor[M] i32,
+    spans: &tensor[M, R, 2] i32, form: &host tensor[0, K, BU] i32) -> tensor[M, K + 1 + R, 2] i32
+    where N >= 0 and K >= 0 and BU >= 1 and R <= 64:
+    let mut pool = tensor[M, K + 1 + R, 2] i32
+    for row in 0..M:
+        for entry in 0..K + 1 + R:
+            pool[row, entry, 0] = -1
+            pool[row, entry, 1] = -1
+        let tail = complete[row]
+        let scored = min(max(tail, 0), i32(N))
+        let dense = tail <= i32(K)
+        let mut count = 0
+        let mut ordinal = 0
+        for span in 0..R:
+            let first = spans[row, span, 0]
+            let last = spans[row, span, 1]
+            if first >= 0 and last >= first:
+                let mut open = 0
+                for at in first..last:
+                    let unit = ordinal / i32(BU)
+                    let mut taken = 0
+                    if tail >= 0 and unit == tail:
+                        taken = 1
+                    else if unit < scored and i32(K) > 0:
+                        if dense:
+                            taken = 1
+                        else:
+                            let mut better = 0
+                            let unit_score = scores[row, unit]
+                            for other in 0..N:
+                                if i32(other) < scored:
+                                    let other_score = scores[row, other]
+                                    if (other_score == other_score and unit_score == unit_score and (other_score > unit_score or (other_score == unit_score and i32(other) < unit))) or (other_score != other_score and unit_score == unit_score) or (other_score != other_score and unit_score != unit_score and i32(other) < unit):
+                                        better = better + 1
+                            if better < i32(K):
+                                taken = 1
+                    if taken == 1:
+                        if open == 0:
+                            if count >= 0 and count < K + 1 + R:
+                                pool[row, count, 0] = i32(at)
+                            count = count + 1
+                            open = 1
+                        if count >= 1 and count <= K + 1 + R:
+                            pool[row, count - 1, 1] = i32(at) + 1
+                    else:
+                        open = 0
+                    ordinal = ordinal + 1
+    return pool
+
+# CUDA: one 256-thread block per row; holds up to 2048 score keys in registers
+# and up to 4096 picked unit ordinals plus 65 visible span offsets in shared
+# memory, falling back to `picks` scratch only when K + 1 > 4096.
+native select_unit_segments for cuda from "cuda/select_unit_segments.cu":
+    scratch picks bytes (M * (K + 1) * 4)
+    launch select_unit_segments:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)

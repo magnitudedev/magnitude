@@ -2072,3 +2072,179 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         );
     }
 }
+
+/// On non-unwired stores (discrete VRAM `DeviceGrant::Own` and wired unified
+/// `DeviceGrant::Wired`), elastic bank slots yield synchronously at prefill
+/// admission and regrow into freed `IdleClass` memory during decode:
+/// - `import_slots_in_estimate` must NOT withhold `prefill_idle_class_bytes`,
+///   while continuing to charge `remaining_non_bank_load`.
+/// - `derive` must regrow into freed `IdleClass` headroom even when free room
+///   is below `prefill_idle_class_bytes`, matching `Estimate::bank_growth_room`
+///   on the exact same ledger snapshot.
+#[test]
+fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_growth_room() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample, Value};
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    const MB: u64 = 1_000_000;
+    const SLOT_BYTES: u64 = 96 * MB;
+    const POOL_BLOCK: u64 = 96 * MB;
+    const PREFILL_IDLE: u64 = 1_802 * MB;
+    const REMAINING_LOAD: u64 = 250 * MB;
+    const FLOOR_SLOTS: u64 = 10;
+    const BANK_AT: u64 = 66;
+    const CEILING_SLOTS: u64 = 100;
+    const COMMITTED_BYTES: u64 = 4_000 * MB;
+    // Strictly below `PREFILL_IDLE` (1,802 MB), reproducing post-prefill decode
+    // headroom on 12 GB discrete CUDA after `IdleClass` release.
+    const FREE_AFTER_RELEASE: u64 = 1_400 * MB;
+
+    let lag = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
+    let start = Instant::now();
+    let charge = |slots: u64| slots * SLOT_BYTES;
+    let charge_ok = |slots: u64| Ok::<_, std::convert::Infallible>(charge(slots));
+    let bank_bytes = charge(BANK_AT) - charge(FLOOR_SLOTS);
+    let total_used = COMMITTED_BYTES + bank_bytes;
+    let bank_shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
+
+    let mk_host = |at: Instant, free: u64, wired: Option<seismic::WiredFigures>| seismic::HostSample {
+        at,
+        page_bytes: 4_096,
+        total: 36_000 * MB,
+        supply: seismic::Supply { free_beyond_target: free as i64, clean_cache: 0, cold_reclaimable: 0 },
+        reclaim_band: 64 * MB,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: Some(0) },
+        own_reclaimed: None,
+        wired,
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: None,
+        lag,
+    };
+
+    let wired_at = |at: Instant, wire_count: u64| {
+        Some(seismic::WiredFigures { limit: seismic::WiredLimit::OsDefault, wire_count, at })
+    };
+
+    // For `DeviceGrant::Own`, `free` is reported directly beyond all live
+    // device memory (`total_used`). For `DeviceGrant::Wired`, host RAM has
+    // ample free space (`25 GB`) so the Metal `working_set` (`total_used +
+    // FREE_AFTER_RELEASE`) is the binding ceiling; `ledger.cached` does not
+    // call `take`, so `visible_allocated == COMMITTED_BYTES` and live `left`
+    // is `working_set - COMMITTED_BYTES` (`bank_bytes + FREE_AFTER_RELEASE`).
+    // In both cases, free headroom above `COMMITTED_BYTES + bank_bytes` is
+    // `<= FREE_AFTER_RELEASE < PREFILL_IDLE`.
+    const HOST_FREE_WIRED: u64 = 25_000 * MB;
+    let cases: [(&str, bool, DeviceGrant, DeviceGrant, u64, u64, Option<seismic::WiredFigures>, Option<seismic::WiredFigures>); 2] = [
+        (
+            "discrete DeviceGrant::Own",
+            true,
+            DeviceGrant::Own { capacity: total_used + FREE_AFTER_RELEASE, free: total_used + FREE_AFTER_RELEASE, cache_reserve: 0, pressure_cache_reserve: false },
+            DeviceGrant::Own { capacity: total_used + FREE_AFTER_RELEASE, free: FREE_AFTER_RELEASE, cache_reserve: 0, pressure_cache_reserve: false },
+            total_used + FREE_AFTER_RELEASE,
+            FREE_AFTER_RELEASE,
+            None,
+            None,
+        ),
+        (
+            "wired DeviceGrant::Wired",
+            false,
+            DeviceGrant::Wired { working_set: total_used + FREE_AFTER_RELEASE, left: Some(total_used + FREE_AFTER_RELEASE) },
+            DeviceGrant::Wired { working_set: total_used + FREE_AFTER_RELEASE, left: Some(bank_bytes + FREE_AFTER_RELEASE) },
+            HOST_FREE_WIRED,
+            HOST_FREE_WIRED - COMMITTED_BYTES,
+            wired_at(start, 0),
+            wired_at(start + Duration::from_secs(1), COMMITTED_BYTES),
+        ),
+    ];
+
+    for (label, is_discrete, import_grant, decode_grant, s0_free, s1_free, s0_wired, s1_wired) in cases {
+        let scope = Ledgers::new();
+        let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
+        let s0 = Sample::scripted(scope.changes(), mk_host(start, s0_free, s0_wired));
+        let unread = if is_discrete {
+            DeviceLedgers::discrete_in(&scope, shape)
+        } else {
+            DeviceLedgers::unified_in(&scope, shape)
+        };
+        let (ledgers, _) = unread.read_granted(&s0, import_grant);
+        let ledger = ledgers.device().clone();
+        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap());
+
+        let committed = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED_BYTES))
+            .expect("committed fits");
+        let wiring = if is_discrete {
+            seismic::memory::Wiring::Pageable
+        } else {
+            seismic::memory::Wiring::Wired
+        };
+        ledger
+            .change(|_| committed.entry().take(&committed.entry().change(), COMMITTED_BYTES, wiring))
+            .expect("committed allocated");
+
+        let est_import = ledger.estimate();
+        assert!(!est_import.is_unwired_unified_host(), "{label}: must take non-unwired branch");
+
+        // 1. Import: `prefill_idle_class_bytes` is NOT withheld, while
+        //    `remaining_non_bank_load` remains charged.
+        let with_prefill = import_slots_in_estimate(&est_import, (FLOOR_SLOTS, CEILING_SLOTS), PREFILL_IDLE, 0, &charge_ok).unwrap();
+        let without_prefill = import_slots_in_estimate(&est_import, (FLOOR_SLOTS, CEILING_SLOTS), 0, 0, &charge_ok).unwrap();
+        let with_remaining =
+            import_slots_in_estimate(&est_import, (FLOOR_SLOTS, CEILING_SLOTS), PREFILL_IDLE, REMAINING_LOAD, &charge_ok).unwrap();
+        assert_eq!(with_prefill, without_prefill, "{label}: import must not withhold prefill_idle_class_bytes");
+        assert!(with_prefill > BANK_AT, "{label}: import should admit slots beyond BANK_AT ({with_prefill})");
+        assert!(
+            with_remaining < with_prefill,
+            "{label}: import must still charge remaining_non_bank_load ({with_remaining} < {with_prefill})"
+        );
+
+        // 2. Decode: hold `BANK_AT` slots with `FREE_AFTER_RELEASE < PREFILL_IDLE`
+        //    and `GraphSlots` yielding to `Bank`; `derive` must regrow and match
+        //    `Estimate::bank_growth_room` from the exact same ledger snapshot.
+        let bank_entry = ledger.cached(CacheKind::Bank, bank_bytes).expect("bank fits");
+        let gs_entry = ledger.cached(CacheKind::GraphSlots, 0).expect("graph slots fits");
+        bank_entry.value(Value::recompute(10.0, 1, NonZeroU64::new(bank_bytes).unwrap()));
+        gs_entry.value(Value::NONE);
+
+        let s1 = Sample::scripted(scope.changes(), mk_host(start + Duration::from_secs(1), s1_free, s1_wired));
+        ledgers.read_granted(&s1, decode_grant);
+        // One settled follow-up reading closes the initial allocation's growth
+        // step window (`Boundary::admits_growth() == true`) on paged stores.
+        let s2_wired = s1_wired.map(|w| seismic::WiredFigures { at: start + Duration::from_secs(2), ..w });
+        let s2 = Sample::scripted(scope.changes(), mk_host(start + Duration::from_secs(2), s1_free, s2_wired));
+        ledgers.read_granted(&s2, decode_grant);
+        let est_decode = ledger.estimate();
+        assert!(est_decode.graph_slots_yield_to_bank(), "{label}: GraphSlots should yield to Bank during decode");
+
+        let targets = [HoldingTarget {
+            holding: BankHolding::Experts,
+            tier: BankTier::Bank,
+            at: BANK_AT,
+            owed: 0,
+            prefill_reserve: PREFILL_IDLE,
+            shape: bank_shape,
+            charge: Box::new(charge),
+        }];
+        let derived = derive(&ledgers, &targets)[0].1;
+        let from_growth_room = slots_within(
+            est_decode.bank_growth_room(0, false, PREFILL_IDLE),
+            (BANK_AT, CEILING_SLOTS),
+            &charge_ok,
+        )
+        .unwrap();
+        assert!(
+            derived > BANK_AT,
+            "{label}: decode derive must regrow into freed IdleClass room even when free ({FREE_AFTER_RELEASE}) < prefill_reserve ({PREFILL_IDLE})"
+        );
+        assert_eq!(
+            derived, from_growth_room,
+            "{label}: derive ({derived}) and Estimate::bank_growth_room ({from_growth_room}) must agree on the same snapshot"
+        );
+
+        drop(gs_entry);
+        drop(bank_entry);
+        drop(committed);
+    }
+}

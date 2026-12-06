@@ -3,7 +3,7 @@
 # from it, which the library's decode functions are dispatched by
 # (`producers::lane`, `producers::PACK`, ..); form admission reads it too.
 # A pattern lists the axis values it takes: `codes` (kind), `planes`
-# (low.high bits), `locals` (direct, plane[:unsigned], carried); `*` is any.
+# (low.high bits), `locals` (direct, plane[:KIND], carried); `*` is any.
 # A lane producer's pattern also states how its codes `enter` the lanes:
 # as `pairs`, at any zero from the code's own, or as `bytes`, at the code's
 # own zero or at `bytes:ZERO`, which also serve pairs at any zero (one add
@@ -36,9 +36,15 @@ form MATRIX_SYMMETRIC uses lane locals=direct|plane
 # (`packets::LocalUnsigned`) only.
 form MATRIX_CODES uses lane codes=unsigned locals=direct|plane:unsigned
 
-# The int8 product's own producers: unsigned 4-bit codes of one plane with
-# plain unsigned local codes (`Nibbles`), or 8-bit two's complement codes
-# under a stored scale (`Bytes`).
+# The int8 product's own producers: unsigned 4- or 5-bit codes with
+# unsigned local codes (`q4k`, `q5k`), 4-bit codebook or 3-bit offset codes
+# with offset local codes (`iq4xs`, `q3k`), and unsigned/offset 2- or
+# 4-bit codes, 4-bit codebook codes, or 8-bit two's complement codes under
+# a stored scale.
 form INT8
-codes=unsigned planes=4.0 locals=plane:unsigned
+codes=unsigned planes=4.0|4.1 locals=plane:unsigned
+codes=table planes=4.0 locals=plane:offset
+codes=offset planes=2.1 locals=plane:offset
+codes=unsigned|offset planes=2.0|4.0 locals=direct
+codes=table planes=4.0 locals=direct
 codes=twos planes=8.0 locals=direct

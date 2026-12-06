@@ -133,6 +133,13 @@ pub trait Entry: Send + Sync + 'static {
     fn remaining_claim_bytes(&self) -> Option<u64> {
         None
     }
+    /// Residency priority hint in `[0.0, 1.0]` for device memory allocators
+    /// that support hardware eviction ordering (such as Vulkan
+    /// `VK_EXT_memory_priority`). Higher values keep hot mandatory state and
+    /// resident weights in device-local VRAM ahead of elastic caches.
+    fn residency_priority(&self) -> f32 {
+        0.5
+    }
 }
 
 /// Bytes charged to an entry, held with what they back and freed from it

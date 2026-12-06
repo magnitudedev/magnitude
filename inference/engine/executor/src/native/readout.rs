@@ -186,6 +186,7 @@ impl ReadoutRecipe {
 
     fn form(self, device: &seismic::Device) -> Result<ProgressiveReadoutKernels, CatalogFailure> {
         Ok(ProgressiveReadoutKernels {
+            depth: self.depth,
             top: self.at_defaults(device, self.top_entry())?,
             refine: self.at_defaults(device, self.refine_entry())?,
             exact: self.at_defaults(device, self.exact_entry())?,

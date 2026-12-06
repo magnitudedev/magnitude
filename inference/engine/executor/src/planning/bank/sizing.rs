@@ -301,6 +301,20 @@ impl ExpertBankPlan {
         Ok(largest)
     }
 
+    /// Largest single device allocation the expert bank makes: its largest
+    /// lent record allocation, its largest unpooled device allocation, or any
+    /// of its record pools' block/absent allocations.
+    pub fn largest_single_allocation(&self) -> Result<u64, String> {
+        let mut largest = self.largest_lent()?;
+        for bytes in self.unpooled_device_allocations()? {
+            largest = largest.max(bytes);
+        }
+        for block in &self.blocks {
+            largest = largest.max(block.bytes).max(block.absent);
+        }
+        Ok(largest)
+    }
+
     /// What the bank demands ([`Self::storage_demand`]), by the part that
     /// owns each byte: its layout's ([`BankLayout::owned`]), the places a
     /// group holds at its floor's one, its shared tail decode-stage backing,

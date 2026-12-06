@@ -259,17 +259,111 @@ void routed_zero_features(projection_epilogue out_, uint rows, uint first, uint 
     }
 }
 
-// The grids of an expert pass over `rows` grouped rows and `used` blocks of
-// `tile_rows` rows (`routed_experts`): a stage workgroup per row, a quantize
-// workgroup per block row, and `subtiles` row tiles of each used block by
-// the expand's and down's column tiles.
-void routed_expert_grids(uint rows, uint used, uint tile_rows, uint subtiles, uint expand_columns, uint down_columns,
-    uint64_t stage, uint64_t expand, uint64_t quantize, uint64_t down) {
-    routed_write_grid(stage, rows, 1u);
-    routed_write_grid(expand, expand_columns, used * subtiles);
-    routed_write_grid(quantize, tile_rows, used);
-    routed_write_grid(down, down_columns, used * subtiles);
+#ifdef STREAMING_FN
+// Whether consecutive full blocks of the same expert are coalesced into spans
+// in `spans`: true iff `can_coalesce` holds and at least two blocks fit in one
+// `tm` tile (`tm / tile_rows > 1`). Shared by writer (`routed_expert_grids`)
+// and reader (`routed_expert_span`) so they can never disagree (e.g. T=96,
+// TM=128).
+bool routed_expert_coalesced(uint tile_rows, uint tm, bool can_coalesce) {
+    return can_coalesce && tm / tile_rows > 1u;
 }
+
+// Whether `routed_expert_grids` populates `spans` and `routed_expert_span`
+// reads from it: true whenever blocks are coalesced OR a streaming map filters
+// out skipped (`slot == -1`) experts (`mapped_dim != 0`).
+bool routed_expert_uses_spans(uint tile_rows, uint tm, bool can_coalesce, uint64_t mapped_dim) {
+    return routed_expert_coalesced(tile_rows, tm, can_coalesce) || mapped_dim != 0ul;
+}
+
+// The grids of an expert pass over `rows` grouped rows and `used` blocks of
+// `tile_rows` rows (`routed_experts`, `routed_experts_up`): a stage workgroup
+// per row, a quantize workgroup per block row, and `subtiles` row tiles per
+// emitted span by the expand's and down's column tiles. When
+// `routed_expert_uses_spans` holds, skipped (`slot == -1`) blocks are filtered
+// out before dispatch and (when `routed_expert_coalesced` holds) consecutive
+// full blocks of the same active expert are merged into spans of up to
+// `tm / tile_rows` blocks in `spans`.
+void routed_expert_grids(uint rows, uint used, uint tile_rows, uint tm, uint expand_columns, uint down_columns,
+    bool can_coalesce, uint64_t mapped_dim, uint64_t map, uint64_t map_stride_0, uint64_t map_stride_1,
+    uint64_t step_ptr, uint64_t step_stride_0, uint64_t blocks, uint64_t blocks_stride_0, uint64_t order,
+    uint64_t order_stride_0, uint64_t order_stride_1, uint64_t spans, uint64_t stage, uint64_t expand,
+    uint64_t quantize, uint64_t down) {
+    const uint subtiles = (tile_rows + tm - 1u) / tm;
+    const bool coalesced = routed_expert_coalesced(tile_rows, tm, can_coalesce);
+    const bool uses_spans = routed_expert_uses_spans(tile_rows, tm, can_coalesce, mapped_dim);
+    const uint64_t step_val = (uses_spans && mapped_dim != 0ul) ? streaming_step(step_ptr, step_stride_0) : 0ul;
+    const bool cached_map = uses_spans && mapped_dim != 0ul && mapped_dim <= 1024ul;
+    if (cached_map) {
+        for (uint ex = gl_LocalInvocationIndex; ex < uint(mapped_dim); ex += gl_WorkGroupSize.x) {
+            seismic_shared_i32[ex] =
+                streaming_held_input(map + uint64_t(ex) * map_stride_0 * 4ul, map_stride_1, step_val);
+        }
+        barrier();
+    }
+    if (gl_LocalInvocationIndex != 0u)
+        return;
+    const uint max_span = coalesced ? tm / tile_rows : 1u;
+    uint span_count = 0u;
+    if (uses_spans) {
+        uint b = 0u;
+        while (b < used) {
+            const int ex = element_i32_at(blocks + uint64_t(b) * blocks_stride_0 * 4ul);
+            if (mapped_dim != 0ul) {
+                const int slot = cached_map
+                    ? seismic_shared_i32[ex]
+                    : streaming_held_input(map + uint64_t(ex) * map_stride_0 * 4ul, map_stride_1, step_val);
+                if (slot == -1) {
+                    ++b;
+                    while (b < used && element_i32_at(blocks + uint64_t(b) * blocks_stride_0 * 4ul) == ex)
+                        ++b;
+                    continue;
+                }
+            }
+            uint count = 1u;
+            while (count < max_span && b + count < used) {
+                const uint64_t prev_last = order
+                    + (uint64_t(b + count - 1u) * order_stride_0 + uint64_t(tile_rows - 1u) * order_stride_1) * 4ul;
+                if (element_i32_at(prev_last) < 0)
+                    break;
+                if (element_i32_at(blocks + uint64_t(b + count) * blocks_stride_0 * 4ul) != ex)
+                    break;
+                ++count;
+            }
+            element_i32_put(spans + uint64_t(span_count) * 8ul, int(b));
+            element_i32_put(spans + uint64_t(span_count) * 8ul + 4ul, int(count));
+            ++span_count;
+            b += count;
+        }
+    } else {
+        span_count = used;
+    }
+    routed_write_grid(stage, rows, 1u);
+    routed_write_grid(expand, expand_columns, span_count * subtiles);
+    routed_write_grid(quantize, tile_rows, used);
+    routed_write_grid(down, down_columns, span_count * subtiles);
+}
+
+// Decode a workgroup's Y index into its starting block, row subtile, and
+// coalesced block count (matching `routed_expert_grids`).
+void routed_expert_span(uint wg_y, uint tile_rows, uint tm, bool can_coalesce, uint64_t mapped_dim, uint64_t spans,
+    out uint64_t block, out uint subtile, out uint span_blocks) {
+    const uint subtiles = (tile_rows + tm - 1u) / tm;
+    if (routed_expert_uses_spans(tile_rows, tm, can_coalesce, mapped_dim)) {
+        uint64_t span_idx, sub;
+        seismic_split(wg_y, subtiles, span_idx, sub);
+        const uint64_t at = spans + span_idx * 8ul;
+        block = uint64_t(element_i32_at(at));
+        span_blocks = uint(element_i32_at(at + 4ul));
+        subtile = uint(sub);
+    } else {
+        uint64_t sub;
+        seismic_split(wg_y, subtiles, block, sub);
+        subtile = uint(sub);
+        span_blocks = 1u;
+    }
+}
+#endif
 
 // The live rows of a grouped block: its `order` entries are one expert's rows
 // followed by -1 padding, so the count is the index of the first -1. The

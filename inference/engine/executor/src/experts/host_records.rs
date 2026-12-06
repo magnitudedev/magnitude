@@ -2493,20 +2493,18 @@ impl HostRecords {
         may_evict: bool,
         mut copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
     ) -> (bool, Vec<Staged>) {
+        // At group start (`may_evict`), claim up to `self.lent` (including any
+        // bulk-prefill extension `[seeded_from, lent)`). Once tiers are active
+        // (`!may_evict`), bound both full and partial leases to the permanently
+        // lent core `[0, seeded_from)` so released/seeded extension records are
+        // never re-claimed or evicted.
+        let cap = if may_evict { self.lent } else { self.seeded_from };
         let records: Vec<u32> = match target_records {
-            Some(subset) => subset.iter().copied().filter(|&r| r < self.lent).collect(),
-            None => {
-                // At group start (`may_evict`), claim the full `[0, lent)`
-                // including any bulk-prefill extension `[seeded_from, lent)`.
-                // Once tiers are active (`!may_evict`), only maintain the
-                // permanently lent core `[0, seeded_from)` so released/seeded
-                // extension records are never re-claimed or evicted.
-                let cap = if may_evict { self.lent } else { self.seeded_from };
-                (0..cap).collect()
-            }
+            Some(subset) => subset.iter().copied().filter(|&r| r < cap).collect(),
+            None => (0..cap).collect(),
         };
         if records.iter().all(|&r| self.is_claimed(r)) {
-            return (true, Vec::new());
+            return (self.leased_records(target_records), Vec::new());
         }
         let mut unmapped = Vec::new();
         let mut kept_in_lent = Vec::new();
@@ -2597,7 +2595,7 @@ impl HostRecords {
                 self.set(record, Host::Claimed);
             }
         }
-        (records.iter().all(|&r| self.is_claimed(r)), unmapped)
+        (self.leased_records(target_records), unmapped)
     }
 
     /// Whether the prompt group holds every permanently lent record
@@ -2611,11 +2609,14 @@ impl HostRecords {
         }
     }
 
-    /// Whether every record in `target_records` (or all `0..self.lent` when
-    /// `None`) is currently `Host::Claimed`.
+    /// Whether every permanently lent core record (`< self.seeded_from`) in
+    /// `target_records` (or all `0..self.seeded_from` when `None`) is currently
+    /// `Host::Claimed`. Bulk-extension records in `[self.seeded_from, self.lent)`
+    /// are opportunistic and may transition to `Host::Seeding` / `Host::Kept`
+    /// once released at prompt end without breaking the lease.
     pub fn leased_records(&self, target_records: Option<&[u32]>) -> bool {
         match target_records {
-            Some(subset) => subset.iter().all(|&r| r >= self.lent || self.is_claimed(r)),
+            Some(subset) => subset.iter().all(|&r| r >= self.seeded_from || self.is_claimed(r)),
             None => self.leased(),
         }
     }
@@ -4179,5 +4180,85 @@ mod tests {
         );
         host.return_lease();
         assert_eq!(host.located((0, 5)), Located::Kept(base_lent + 1));
+    }
+
+    /// Partial host-record leases (`Some(&subset)`) that include records in the
+    /// bulk conveyor extension `[seeded_from, lent)`:
+    /// 1. At group start (`may_evict = true`), `lease_records` claims both the
+    ///    core (`< seeded_from`) and extension (`[seeded_from, lent)`) records
+    ///    in `subset`.
+    /// 2. After `release_claimed_records` -> `seed` (`Host::Seeding`) ->
+    ///    `reclaim_ready_extension`, `leased_records(Some(&subset))` stays
+    ///    `true` (extension records are opportunistic and bounded to
+    ///    `seeded_from`, never deadlocking subsequent passes).
+    /// 3. Subsequent mid-group `lease_records(..., Some(&subset), ..., may_evict = false, ...)`
+    ///    neither blocks on `Host::Seeding` nor evicts a committed `Host::Kept`
+    ///    seed in `[seeded_from, lent)`.
+    #[test]
+    fn partial_lease_with_extension_bounds_leased_check_and_mid_group_reclaim_to_seeded_from() {
+        let base_lent: u32 = 2; // [0, 2): permanently lent core
+        let wide_lent: u32 = 4; // [2, 4): bulk conveyor extension
+        let total: u32 = 6;     // [4, 6): always-unlent records
+        let mut host = HostRecords::new(
+            total,
+            2,
+            vec![(0, 8, None), (1, 8, None)],
+            Resolution::BeforeStamp,
+            (wide_lent, 0),
+            inbound(2),
+        );
+        host.set_seeded_from(base_lent);
+
+        let group1 = ScratchGroup::at(10, 4);
+        let at = Unbegun::at(20);
+        // Demand-derived partial subset covering core record 0 and extension records 2, 3
+        // (leaving core record 1 unrequested).
+        let partial_subset = [0u32, base_lent, base_lent + 1];
+
+        // 1. Initial group-start lease (`may_evict = true`) claims core + extension records in subset.
+        let (ok, unmapped) =
+            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, true, None);
+        assert!(ok);
+        assert!(unmapped.is_empty());
+        assert!(host.is_claimed(0));
+        assert!(!host.is_claimed(1), "unrequested core record stays unclaimed");
+        assert!(host.is_claimed(base_lent));
+        assert!(host.is_claimed(base_lent + 1));
+        assert!(host.leased_records(Some(&partial_subset)));
+
+        // 2. Prompt-end release + seed into extension record `base_lent + 1` (Host::Seeding)
+        //    and reclaim of unused extension record `base_lent` (Host::Ready -> Host::Claimed).
+        host.release_claimed_records(&[base_lent, base_lent + 1]);
+        assert!(host.seed((0, 5), base_lent + 1, group1).is_none());
+        host.reclaim_ready_extension();
+        assert!(host.is_claimed(base_lent), "unused Ready extension record reclaimed");
+        assert!(!host.is_claimed(base_lent + 1), "seeding extension record stays un-reclaimed");
+        assert!(
+            host.leased_records(Some(&partial_subset)),
+            "partial lease must stay satisfied once extension record moves to Host::Seeding"
+        );
+
+        // 3. Mid-group `lease_records(..., may_evict = false)` must not block on Host::Seeding.
+        let (ok_seeding, unmapped_seeding) =
+            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, false, None);
+        assert!(ok_seeding, "mid-group partial lease must not block on Host::Seeding in extension");
+        assert!(unmapped_seeding.is_empty());
+        assert!(!host.is_claimed(base_lent + 1));
+
+        // 4. Even after the seed commits to `Host::Kept` in `[seeded_from, lent)`,
+        //    mid-group `lease_records(..., may_evict = false)` must keep it resident and untouched.
+        assert!(host.seeded(base_lent + 1, (0, 5), 11, true, &at));
+        assert_eq!(host.located((0, 5)), Located::Kept(base_lent + 1));
+        assert!(host.leased_records(Some(&partial_subset)));
+
+        let (ok_kept, unmapped_kept) =
+            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, false, None);
+        assert!(ok_kept, "mid-group partial lease must succeed without reclaiming Kept seed");
+        assert!(unmapped_kept.is_empty(), "committed extension seed must never be evicted");
+        assert_eq!(
+            host.located((0, 5)),
+            Located::Kept(base_lent + 1),
+            "committed extension seed remains Host::Kept"
+        );
     }
 }

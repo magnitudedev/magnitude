@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
-    AssessmentEnvironmentId, ExploreCatalog, ExploreModel, LocalModel, LocalModelState,
-    LocalModels, MeasurementState, ModelAssessment, ModelAssessmentDomainSnapshot,
+    AssessmentEnvironmentId, DrafterWithheldReason, ExploreCatalog, ExploreModel, LocalModel,
+    LocalModelState, LocalModels, MeasurementState, ModelAssessment, ModelAssessmentDomainSnapshot,
     ModelAssessmentEntry, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
     ModelAssessmentsInvalidation, ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure,
     ModelId, ServingProfile,
@@ -145,7 +145,7 @@ struct AssessmentTarget {
     entry: ModelAssessmentEntry,
     key: AssessmentWorkKey,
     work: Option<AssessmentWork>,
-    drafter_withheld: bool,
+    drafter_withheld_reason: Option<DrafterWithheldReason>,
 }
 
 /// Every model to assess: all ready local models plus all not-yet-installed Explore models.
@@ -186,7 +186,8 @@ fn model_candidates(
 struct AssessmentPoolCurrent {
     snapshot: ModelAssessmentsSnapshot,
     entry_keys: std::collections::BTreeMap<ModelAssessmentSubject, AssessmentWorkKey>,
-    entry_withheld: std::collections::BTreeMap<ModelAssessmentSubject, bool>,
+    entry_withheld:
+        std::collections::BTreeMap<ModelAssessmentSubject, Option<DrafterWithheldReason>>,
     /// The work of every key an entry references, with its preparation: a new environment
     /// finishes each assessed model again from it.
     works: std::collections::BTreeMap<AssessmentWorkKey, AssessmentWork>,
@@ -197,13 +198,14 @@ struct AssessmentPoolCurrent {
 /// The entry state of a model with `assessment` as its verdict.
 fn assessed_state(
     assessment: &CachedModelAssessment,
-    drafter_withheld: bool,
+    drafter_withheld_reason: Option<DrafterWithheldReason>,
 ) -> ModelAssessmentEntryState {
     ModelAssessmentEntryState::Assessed {
         capabilities: assessment.capabilities.clone(),
         template_fingerprint: assessment.template_fingerprint.clone(),
         fingerprint: assessment.fingerprint.clone(),
-        drafter_withheld,
+        drafter_withheld: drafter_withheld_reason.is_some(),
+        drafter_withheld_reason,
         profiles: vec![assessment.profile.clone()],
     }
 }
@@ -218,7 +220,10 @@ fn assessment_domain_entries(domain: &ModelAssessmentDomainSnapshot) -> &[ModelA
 impl AssessmentPoolCurrent {
     fn retained_terminal_states(
         &self,
-    ) -> std::collections::BTreeMap<(AssessmentWorkKey, bool), ModelAssessmentEntryState> {
+    ) -> std::collections::BTreeMap<
+        (AssessmentWorkKey, Option<DrafterWithheldReason>),
+        ModelAssessmentEntryState,
+    > {
         assessment_domain_entries(&self.snapshot.models)
             .iter()
             .filter(|entry| !self.revalidating.contains(&entry.subject))
@@ -228,7 +233,7 @@ impl AssessmentPoolCurrent {
                     .entry_withheld
                     .get(&entry.subject)
                     .copied()
-                    .unwrap_or(false);
+                    .flatten();
                 Some(((key.clone(), withheld), entry.state.clone()))
             })
             .filter(|(_, state)| {
@@ -248,7 +253,12 @@ impl AssessmentPoolCurrent {
             .collect::<std::collections::BTreeMap<_, _>>();
         let withheld_by_entry = targets
             .iter()
-            .map(|target| (target.entry.subject.clone(), target.drafter_withheld))
+            .map(|target| {
+                (
+                    target.entry.subject.clone(),
+                    target.drafter_withheld_reason,
+                )
+            })
             .collect::<std::collections::BTreeMap<_, _>>();
         let previous_results = assessment_domain_entries(&self.snapshot.models)
             .iter()
@@ -260,7 +270,9 @@ impl AssessmentPoolCurrent {
             .iter()
             .map(|target| {
                 let mut entry = target.entry.clone();
-                if let Some(state) = retained.get(&(target.key.clone(), target.drafter_withheld)) {
+                if let Some(state) =
+                    retained.get(&(target.key.clone(), target.drafter_withheld_reason))
+                {
                     entry.state = state.clone();
                 } else if matches!(entry.state, ModelAssessmentEntryState::Assessing)
                     && let Some(state) = previous_results.get(&entry.subject)
@@ -367,7 +379,7 @@ impl AssessmentPoolCurrent {
                         .entry_withheld
                         .get(&entry.subject)
                         .copied()
-                        .unwrap_or(false);
+                        .flatten();
                     apply_entry_outcome(entry, outcome, withheld, &mut applied);
                 }
             }
@@ -463,7 +475,7 @@ impl AssessmentPoolCurrent {
                         .entry_withheld
                         .get(&entry.subject)
                         .copied()
-                        .unwrap_or(false);
+                        .flatten();
                     apply_entry_outcome(entry, outcome, withheld, &mut applied);
                 }
             }
@@ -475,12 +487,12 @@ impl AssessmentPoolCurrent {
 fn apply_entry_outcome(
     entry: &mut ModelAssessmentEntry,
     outcome: &AssessmentOutcome,
-    drafter_withheld: bool,
+    drafter_withheld_reason: Option<DrafterWithheldReason>,
     applied: &mut AppliedAssessmentOutcome,
 ) {
     match &outcome.result {
         Ok(assessment) => {
-            entry.state = assessed_state(assessment, drafter_withheld);
+            entry.state = assessed_state(assessment, drafter_withheld_reason);
         }
         Err(failure) => {
             entry.state = ModelAssessmentEntryState::Dropped;
@@ -711,7 +723,9 @@ impl ManagedModelAssessments {
         profile: ServingProfile,
         dropped: &std::collections::BTreeMap<ModelAssessmentSubject, AssessmentWorkKey>,
     ) -> AssessmentTarget {
-        let drafter_withheld = self.assessor.model_drafter_withheld(subject.model_id());
+        let drafter_withheld_reason = self
+            .assessor
+            .model_drafter_withheld_reason(subject.model_id());
         let unresolved_key = AssessmentWorkKey(
             serde_json::to_string(&(&subject, &profile, "unresolved"))
                 .expect("assessment target identity is serializable"),
@@ -724,7 +738,7 @@ impl ManagedModelAssessments {
                 },
                 key: unresolved_key,
                 work: None,
-                drafter_withheld,
+                drafter_withheld_reason,
             };
         }
         if self.assessor.awaits_explore_drafter_fit(&subject) {
@@ -738,7 +752,7 @@ impl ManagedModelAssessments {
                     state: ModelAssessmentEntryState::Assessing,
                 },
                 work: None,
-                drafter_withheld,
+                drafter_withheld_reason,
             };
         }
         let environment = self.assessor.environment();
@@ -752,7 +766,7 @@ impl ManagedModelAssessments {
                     },
                     key: work.key.clone(),
                     work: Some(work),
-                    drafter_withheld,
+                    drafter_withheld_reason,
                 }
             }
             Err(InventoryError::ModelUnsupported { message, reasons }) => AssessmentTarget {
@@ -762,10 +776,10 @@ impl ManagedModelAssessments {
                 ),
                 entry: ModelAssessmentEntry {
                     subject,
-                    state: assessed_state(&assessor::refused_assessment(reasons, message), false),
+                    state: assessed_state(&assessor::refused_assessment(reasons, message), None),
                 },
                 work: None,
-                drafter_withheld: false,
+                drafter_withheld_reason: None,
             },
             Err(error) => {
                 let failure = inventory_model_failure(error);
@@ -782,7 +796,7 @@ impl ManagedModelAssessments {
                     },
                     key: unresolved_key,
                     work: None,
-                    drafter_withheld,
+                    drafter_withheld_reason,
                 }
             }
         }
@@ -1199,7 +1213,7 @@ mod tests {
             },
             key: AssessmentWorkKey(key.to_owned()),
             work: None,
-            drafter_withheld: false,
+            drafter_withheld_reason: None,
         }
     }
 
@@ -1666,7 +1680,7 @@ mod tests {
                 },
                 key: key.clone(),
                 work: None,
-                drafter_withheld: false,
+                drafter_withheld_reason: None,
             }],
         ));
         assert!(!current.read_failed);
@@ -1680,7 +1694,7 @@ mod tests {
                 },
                 key,
                 work: None,
-                drafter_withheld: false,
+                drafter_withheld_reason: None,
             }],
         ));
     }

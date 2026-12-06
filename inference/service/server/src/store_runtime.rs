@@ -224,6 +224,7 @@ impl StoreRuntime {
             host.clone(),
         );
         candidates.start_enrichment(model_variants.clone());
+        instances.attach_auto_drafter_settler(candidates.clone());
         model_downloads.set_model_acquisition(candidates.clone());
         let resume_task = magnitude_service_utils::owner::spawn("the requested downloads' resumption", {
             let downloads = model_downloads.clone();

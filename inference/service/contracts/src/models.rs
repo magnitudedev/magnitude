@@ -18,7 +18,8 @@ pub use schema::{
     CandidateInspectionProgress, CandidateInspectionRequest, CandidateSource, CandidateVersion,
     CandidateVersionProgress, ColdExperts, DrafterAttachment, DrafterCandidate,
     DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory, DrafterChoice,
-    DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, EffectiveModel,
+    DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
+    EffectiveModel,
     ExploreDrafter, ExploreModel, ExploreProjector, ExploreQuant, ExploreResponse, FoundSource,
     HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
     InstalledModelPackagesResponse, KernelStatic, KnownUnsupportedReason, LabId, LocalModel,
@@ -1069,8 +1070,23 @@ mod schema {
         None,
     }
 
+    /// Why a model's automatic drafter was withheld on this machine.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum DrafterWithheldReason {
+        /// The model does not fit this computer with its automatic drafter (or does not fit
+        /// plain).
+        DoesNotFit,
+        /// Measured decode-speed estimates show the drafter does not improve decode speed enough
+        /// on this machine to justify its memory, download, or context-tier cost.
+        NotFasterOnThisMachine,
+    }
+
     /// One drafter a model may use. `automatic` says whether automatic choice may take it: the engine
-    /// binds it, the user didn't enter it, and with it the model still fits when it fits without one.
+    /// binds it, the user didn't enter it, with it the model still fits when it fits without one, and
+    /// when measured decode speeds are available it meaningfully speeds up decoding on this machine.
+    /// `withheld_reason` names why an eligible bound candidate was not marked `automatic`.
     /// The first automatic candidate, in order, is the preselected drafter.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,6 +1100,9 @@ mod schema {
         pub lineage: DrafterLineage,
         pub verdict: DrafterVerdict,
         pub automatic: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub withheld_reason: Option<DrafterWithheldReason>,
         pub on_this_computer: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -1169,6 +1188,9 @@ mod schema {
         pub drafter_pending: bool,
         #[serde(default)]
         pub drafter_withheld: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter_withheld_reason: Option<DrafterWithheldReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub recommended_drafter: Option<DrafterCandidate>,
@@ -1785,6 +1807,9 @@ mod schema {
             fingerprint: Option<ModelFingerprint>,
             #[serde(default)]
             drafter_withheld: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            drafter_withheld_reason: Option<DrafterWithheldReason>,
             profiles: Vec<ModelAssessment>,
         },
         Dropped,
@@ -3453,5 +3478,47 @@ mod custom_model_wire_tests {
             serde_json::to_value(&subject).expect("serialize")["modelId"],
             "local:model:000000000000"
         );
+    }
+
+    #[test]
+    fn drafter_withheld_reason_is_explicit_and_backward_compatible() {
+        assert_eq!(
+            serde_json::to_value(DrafterWithheldReason::DoesNotFit).expect("serialize"),
+            json!("DoesNotFit")
+        );
+        assert_eq!(
+            serde_json::to_value(DrafterWithheldReason::NotFasterOnThisMachine).expect("serialize"),
+            json!("NotFasterOnThisMachine")
+        );
+        let candidate = DrafterCandidate {
+            category: DrafterCategory::CuratedDrafter,
+            reference: DrafterReference::Embedded,
+            name: "DFlash2".to_owned(),
+            label: "Trained for model".to_owned(),
+            size_bytes: 790_000_000,
+            lineage: DrafterLineage::Exact,
+            verdict: DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash2,
+                memory_bytes: 790_000_000,
+            },
+            automatic: false,
+            withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+            on_this_computer: false,
+            method: Some(SpeculativeMethod::DFlash2),
+        };
+        let encoded = serde_json::to_value(&candidate).expect("serialize candidate");
+        assert_eq!(encoded["withheldReason"], "NotFasterOnThisMachine");
+        assert_eq!(
+            serde_json::from_value::<DrafterCandidate>(encoded).expect("round trip"),
+            candidate
+        );
+        // Legacy payload without `withheldReason` deserializes cleanly to `None`.
+        let mut legacy = serde_json::to_value(&candidate).expect("serialize");
+        legacy.as_object_mut().unwrap().remove("withheldReason");
+        let decoded: DrafterCandidate = serde_json::from_value(legacy).expect("legacy deserialize");
+        assert_eq!(decoded.withheld_reason, None);
+        // `None` is omitted on the wire.
+        let omitted = serde_json::to_value(&decoded).expect("serialize omitted");
+        assert!(omitted.get("withheldReason").is_none());
     }
 }

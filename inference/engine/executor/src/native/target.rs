@@ -22,7 +22,8 @@ use magnitude_kernels::{
 };
 use magnitude_kernels::{short_conv_project, short_conv_rows};
 use magnitude_kernels::{
-    candidate_blocks, candidate_rows, indexer_keys, indexer_score, pool_rows, rows_topk, unit_reads,
+    candidate_blocks, candidate_rows, indexer_keys, indexer_score, pool_rows, rows_topk,
+    select_unit_segments, unit_reads,
 };
 use seismic::{Dim, Entry, NativeKernel};
 use std::collections::HashMap;
@@ -469,6 +470,7 @@ pub enum ReadoutHeadKernels {
 /// A progressive head's certified levels and its full exact pass.
 #[derive(Clone, Debug)]
 pub struct ProgressiveReadoutKernels {
+    pub depth: magnitude_family_contracts::ProgressiveCodeDepth,
     pub top: NativeKernel<readout_top_rows::Entry>,
     pub refine: NativeKernel<readout_refine_rows::Entry>,
     pub exact: NativeKernel<readout_exact_rows::Entry>,
@@ -598,6 +600,7 @@ pub struct SelectionKernels {
     pub indexer: IndexerKernels,
     pub reads: NativeKernel<unit_reads::Entry>,
     pub rows: NativeKernel<candidate_rows::Entry>,
+    pub unit_segments: Option<NativeKernel<select_unit_segments::Entry>>,
     pub prefill: SelectedPrefillKernel,
 }
 
@@ -614,7 +617,10 @@ pub struct SelectionKeyKernels {
 #[derive(Clone, Debug)]
 pub enum SelectedPrefillKernel {
     Dense(NativeKernel<attention_prefill::Entry>),
-    AffineK8V4(NativeKernel<attention_prefill_k8v4::Entry>),
+    AffineK8V4 {
+        prefill: NativeKernel<attention_prefill_k8v4::Entry>,
+        prefill_listed: Option<NativeKernel<attention_prefill_k8v4::Entry>>,
+    },
 }
 
 /// A sublayer's output entries by its `SublayerTail`: the operator's own

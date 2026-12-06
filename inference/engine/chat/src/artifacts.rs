@@ -134,14 +134,16 @@ impl Profile {
             sequence_start: SequenceStart::Declared { default: add_bos },
         };
         Ok(match (model, pre) {
-            ("gpt2", Some("qwen35")) => Self {
+            // Qwen 3.5 and Qwen 4 share the same pre-tokenizer regex and NFC
+            // normalization; Qwen 4 is tiktoken-encoded (`ignore_merges = true`).
+            ("gpt2", Some("qwen35" | "qwen4")) => Self {
                 normalization: Normalization::Nfc,
                 ..byte_level(
                     &[(
                         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                         Isolated,
                     )],
-                    false,
+                    pre == Some("qwen4"),
                     false,
                 )
             },
@@ -625,10 +627,16 @@ mod normalization_tests {
     /// normalization, and refused, naming it, when it does not.
     #[test]
     fn an_nfc_declaration_must_agree_with_the_profile() {
-        for (pre, nfc) in [("qwen35", None), ("qwen35", Some(true)), ("llama-bpe", Some(false))] {
+        for (pre, nfc) in [
+            ("qwen35", None),
+            ("qwen35", Some(true)),
+            ("qwen4", None),
+            ("qwen4", Some(true)),
+            ("llama-bpe", Some(false)),
+        ] {
             assert_eq!(gguf_tokenizer_vocabulary(&payload(pre, nfc)).unwrap(), 1, "{pre} {nfc:?}");
         }
-        for (pre, nfc) in [("qwen35", false), ("llama-bpe", true)] {
+        for (pre, nfc) in [("qwen35", false), ("qwen4", false), ("llama-bpe", true)] {
             match gguf_tokenizer_vocabulary(&payload(pre, Some(nfc))) {
                 Err(TokenizerError::Unsupported(reasons)) => assert_eq!(
                     reasons,
@@ -638,6 +646,16 @@ mod normalization_tests {
                 other => panic!("{pre} {nfc}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn qwen4_profile_ignores_merges_and_uses_nfc() {
+        let qwen35 = gguf_byte_bpe(&payload("qwen35", None), "qwen35".into()).unwrap();
+        let qwen4 = gguf_byte_bpe(&payload("qwen4", None), "qwen4".into()).unwrap();
+        assert!(!qwen35.ignore_merges);
+        assert!(qwen4.ignore_merges);
+        assert_eq!(qwen4.normalization, Normalization::Nfc);
+        assert_eq!(qwen4.splits, qwen35.splits);
     }
 
     #[test]

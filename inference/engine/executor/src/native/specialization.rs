@@ -106,6 +106,32 @@ pub(crate) struct InvocationDemand {
     pub objective: super::tuning::Objective,
 }
 
+/// The device target a demand walk resolves prerequisite units against.
+#[derive(Clone, Copy)]
+enum DemandTarget<'a> {
+    Device(&'a Device),
+    #[cfg(test)]
+    Properties(seismic::device::DeviceProperties),
+}
+
+impl DemandTarget<'_> {
+    fn properties(self) -> seismic::device::DeviceProperties {
+        match self {
+            Self::Device(device) => *device.properties(),
+            #[cfg(test)]
+            Self::Properties(properties) => properties,
+        }
+    }
+
+    fn device(self) -> Option<Device> {
+        match self {
+            Self::Device(device) => Some(device.clone()),
+            #[cfg(test)]
+            Self::Properties(_) => None,
+        }
+    }
+}
+
 pub(super) enum Tuning<'a> {
     /// A preparation's tuner, in its count, census or search phase.
     Tuner(Tuner<'a>),
@@ -123,7 +149,7 @@ pub(super) enum Tuning<'a> {
     /// every key it records is the key the tuner later looks up.
     Demand {
         model: ModelInputs<'a>,
-        device: &'a Device,
+        target: DemandTarget<'a>,
         invocations: InvocationDemand,
         current: crate::programs::invocation_demand::InvocationCounts,
         repeat_case: bool,
@@ -153,9 +179,33 @@ impl<'a> Tuning<'a> {
         objective: super::tuning::Objective,
         served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
     ) -> Self {
+        Self::demand_for(model, DemandTarget::Device(device), objective, served_rows)
+    }
+
+    #[cfg(test)]
+    pub(super) fn demand_properties(
+        model: ModelInputs<'a>,
+        properties: seismic::device::DeviceProperties,
+        objective: super::tuning::Objective,
+        served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
+    ) -> Self {
+        Self::demand_for(
+            model,
+            DemandTarget::Properties(properties),
+            objective,
+            served_rows,
+        )
+    }
+
+    fn demand_for(
+        model: ModelInputs<'a>,
+        target: DemandTarget<'a>,
+        objective: super::tuning::Objective,
+        served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
+    ) -> Self {
         Self::Demand {
             model,
-            device,
+            target,
             invocations: InvocationDemand {
                 units: Default::default(),
                 served_rows,
@@ -265,13 +315,13 @@ impl<'a> Tuning<'a> {
     ) -> Result<NativeSpecialization, CatalogFailure> {
         match self {
             Self::Tuner(tuner) => {
-                let key = unit_of(&tuner.device(), &tuner.model(), prerequisite)?;
+                let key = unit_of(tuner.device().properties(), &tuner.model(), prerequisite)?;
                 tuner
                     .following(&key, implementation, fixed)
                     .map_err(|outcome| failure(entry, bindings, outcome))
             }
-            Self::Demand { model, device, .. } => {
-                let key = unit_of(device, model, prerequisite)?;
+            Self::Demand { model, target, .. } => {
+                let key = unit_of(&target.properties(), model, prerequisite)?;
                 self.record_demand(
                     prerequisite,
                     (key.0, key.1, key.2.statics),
@@ -286,7 +336,7 @@ impl<'a> Tuning<'a> {
     pub fn device(&self) -> Option<Device> {
         match self {
             Self::Tuner(tuner) => Some(tuner.device()),
-            Self::Demand { device, .. } => Some((*device).clone()),
+            Self::Demand { target, .. } => target.device(),
             Self::Listing(_) | Self::ServedRanges { .. } => None,
         }
     }
@@ -417,6 +467,20 @@ impl<'a> Specializer<'a> {
             backend: device.backend(),
             tensor_operations: device.forms_tensor_operations(),
             mode: Mode::Count(*device.properties()),
+        }
+    }
+
+    /// A counting specializer against explicit device properties and tensor-op
+    /// availability (for offline demand walks).
+    #[cfg(test)]
+    pub(super) fn count_properties(
+        properties: seismic::device::DeviceProperties,
+        tensor_operations: bool,
+    ) -> Self {
+        Self {
+            backend: properties.backend(),
+            tensor_operations,
+            mode: Mode::Count(properties),
         }
     }
 
@@ -831,21 +895,21 @@ fn case_statics<T: EntryTuning>(
     domain_statics(implementation, entry, &bindings, &values)
 }
 
-/// The unit of `case` on `device` for `model`.
+/// The unit of `case` on a device with `properties` for `model`.
 fn unit_of<T: EntryTuning>(
-    device: &Device,
+    properties: &seismic::device::DeviceProperties,
     model: &ModelInputs<'_>,
     case: &T,
 ) -> Result<super::tuning::TuningKey, CatalogFailure> {
     let entry = <T::Entry as Entry>::NAME;
     let bindings = case.bindings();
     let implementation = seismic::generated::native_implementation_at::<T::Entry>(
-        device.backend(),
+        properties.backend(),
         case.entry().elements(),
     )
     .map_err(|error| failure(entry, &bindings, error.to_string()))?
     .ok_or_else(|| failure(entry, &bindings, "native implementation absent".into()))?
-    .at_device(device.properties());
+    .at_device(properties);
     let fixed = case_statics(model, case, &implementation)?;
     Ok(super::tuning::unit_key(entry, bindings, &fixed))
 }

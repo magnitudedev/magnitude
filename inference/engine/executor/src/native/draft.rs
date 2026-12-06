@@ -8,9 +8,10 @@ use magnitude_family_contracts::{
 };
 use magnitude_kernels::{
     corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
-    corrector_rows, dense_output, draft_convolve_input, draft_convolve_residual, draft_gated_rows,
-    draft_select_chain, draft_top_k, embedding_rows, post_norm_residual, project_rows,
-    project_segments, readout_features_rows, repeat_rows, sample_rows, shape_rows, widen_rows,
+    corrector_rows, dense_expand, dense_output, draft_convolve_input, draft_convolve_residual,
+    draft_convolve_residual_norm, draft_gated_rows, draft_select_chain, draft_top_k,
+    embedding_rows, post_norm_residual, project_rows, project_segments, readout_features_rows,
+    repeat_rows, sample_rows, shape_rows, widen_rows,
 };
 use seismic::{Element, NativeKernel};
 use std::collections::HashMap;
@@ -77,12 +78,17 @@ pub type DraftNormKey = (Element, u64);
 
 pub type DraftNorms = HashMap<DraftNormKey, NativeKernel<readout_features_rows::Entry>>;
 
-/// A convolved backbone's entries beside its projections and norms: the two
-/// convolution halves and the feed-forward's gated product.
+/// A convolved backbone's entries beside its projections and norms: the
+/// convolution halves (publishing A for QKV/separate and F32 for fused
+/// `dense_expand`), fused residual+RMSNorm, fused pre-normed `dense_expand`,
+/// and the fallback gated product.
 #[derive(Clone, Debug)]
 pub struct ConvolvedKernels {
     pub convolve_input: NativeKernel<draft_convolve_input::Entry>,
+    pub convolve_input_f32: NativeKernel<draft_convolve_input::Entry>,
     pub convolve_residual: NativeKernel<draft_convolve_residual::Entry>,
+    pub convolve_residual_norm: HashMap<Element, NativeKernel<draft_convolve_residual_norm::Entry>>,
+    pub expand: HashMap<(Element, Element), RangedKernels<dense_expand::Entry>>,
     pub gated: NativeKernel<draft_gated_rows::Entry>,
 }
 
@@ -154,7 +160,7 @@ pub enum ConvolvedQkvKernels {
 /// `project_rows`.
 #[derive(Clone, Debug)]
 pub enum ConvolvedGateUpKernels {
-    Fused(RangedKernels<project_segments::Entry>),
+    Expanded(RangedKernels<dense_expand::Entry>),
     Separate {
         gate: RangedKernels<project_rows::Entry>,
         up: RangedKernels<project_rows::Entry>,
@@ -162,19 +168,22 @@ pub enum ConvolvedGateUpKernels {
 }
 
 /// One convolved draft layer's entries, in graph order: the attention norm,
-/// its coefficient projection, the query/key/value and output projections;
-/// the feed-forward norm, its coefficient projection, and the gate/up and
-/// down projections.
+/// its coefficient projection, the query/key/value and output projections,
+/// fused attention residual + FFN norm, FFN coefficient projection, gate/up
+/// (fused `dense_expand` or separate) and down projections, and optional fused
+/// FFN residual + next layer's attention norm.
 #[derive(Clone, Debug)]
 pub struct ConvolvedLayerKernels {
     pub attention_norm: NativeKernel<readout_features_rows::Entry>,
     pub attention_coefficients: RangedKernels<project_rows::Entry>,
     pub qkv: ConvolvedQkvKernels,
     pub output: RangedKernels<project_rows::Entry>,
+    pub attention_residual_norm: NativeKernel<draft_convolve_residual_norm::Entry>,
     pub feed_forward_norm: NativeKernel<readout_features_rows::Entry>,
     pub feed_forward_coefficients: RangedKernels<project_rows::Entry>,
     pub gate_up: ConvolvedGateUpKernels,
     pub down: RangedKernels<project_rows::Entry>,
+    pub feed_forward_residual_norm: Option<NativeKernel<draft_convolve_residual_norm::Entry>>,
 }
 
 /// A convolved backbone's entries resolved in draft order.
@@ -182,6 +191,7 @@ pub struct ConvolvedLayerKernels {
 pub struct AttestedConvolved {
     pub layers: Vec<ConvolvedLayerKernels>,
     pub convolve_input: NativeKernel<draft_convolve_input::Entry>,
+    pub convolve_input_f32: NativeKernel<draft_convolve_input::Entry>,
     pub convolve_residual: NativeKernel<draft_convolve_residual::Entry>,
     pub gated: NativeKernel<draft_gated_rows::Entry>,
 }
@@ -287,7 +297,8 @@ impl DraftKernels {
         let layers = binding
             .layers
             .iter()
-            .map(|layer| {
+            .enumerate()
+            .map(|(index, layer)| {
                 let qkv = if layer.query.element == layer.key.element
                     && layer.key.element == layer.value.element
                 {
@@ -305,18 +316,50 @@ impl DraftKernels {
                     }
                 };
                 let gate_up = if layer.gate.element == layer.up.element {
-                    let e = layer.gate.element;
-                    ConvolvedGateUpKernels::Fused(self.segment(
-                        [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
-                        [e, e, e, e],
-                        activation,
-                    )?)
+                    let expand = kernels
+                        .expand
+                        .get(&(layer.gate.element, layer.up.element))
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!(
+                                "convolved dense_expand GW={} UW={}",
+                                layer.gate.element.name(),
+                                layer.up.element.name()
+                            )
+                        })?;
+                    ConvolvedGateUpKernels::Expanded(expand)
                 } else {
                     ConvolvedGateUpKernels::Separate {
                         gate: self.projection(WeightKind::DenseGate, layer.gate, activation)?,
                         up: self.projection(WeightKind::DenseUp, layer.up, activation)?,
                     }
                 };
+                let attention_residual_norm = kernels
+                    .convolve_residual_norm
+                    .get(&layer.feed_forward_norm)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "draft_convolve_residual_norm NW={}",
+                            layer.feed_forward_norm.name()
+                        )
+                    })?;
+                let feed_forward_residual_norm = binding
+                    .layers
+                    .get(index + 1)
+                    .map(|next| {
+                        kernels
+                            .convolve_residual_norm
+                            .get(&next.attention_norm)
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!(
+                                    "draft_convolve_residual_norm NW={}",
+                                    next.attention_norm.name()
+                                )
+                            })
+                    })
+                    .transpose()?;
                 Ok(ConvolvedLayerKernels {
                     attention_norm: self.norm(layer.attention_norm, hidden)?,
                     attention_coefficients: self.projection(
@@ -326,6 +369,7 @@ impl DraftKernels {
                     )?,
                     qkv,
                     output: self.projection(WeightKind::AttentionOutput, layer.output, f32)?,
+                    attention_residual_norm,
                     feed_forward_norm: self.norm(layer.feed_forward_norm, hidden)?,
                     feed_forward_coefficients: self.projection(
                         WeightKind::ConvolutionProjection,
@@ -334,12 +378,14 @@ impl DraftKernels {
                     )?,
                     gate_up,
                     down: self.projection(WeightKind::DenseDown, layer.down, f32)?,
+                    feed_forward_residual_norm,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(AttestedConvolved {
             layers,
             convolve_input: kernels.convolve_input.clone(),
+            convolve_input_f32: kernels.convolve_input_f32.clone(),
             convolve_residual: kernels.convolve_residual.clone(),
             gated: kernels.gated.clone(),
         })
@@ -566,15 +612,7 @@ pub(crate) fn stage_entries(
                 f32,
                 feed_forward,
             );
-            if layer.gate.element == layer.up.element {
-                let e = layer.gate.element;
-                add_segment(
-                    [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
-                    [e, e, e, e],
-                    activation,
-                    feed_forward,
-                );
-            } else {
+            if layer.gate.element != layer.up.element {
                 add(WeightKind::DenseGate, layer.gate, activation, feed_forward);
                 add(WeightKind::DenseUp, layer.up, activation, feed_forward);
             }

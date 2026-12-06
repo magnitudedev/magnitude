@@ -108,6 +108,9 @@ pub(super) struct Read {
     /// compaction floor); 0 on plain host stores and wired-ceiling Metal.
     /// Never subtracted from `budget()` or resident admission `room()`.
     cache_reserve: u64,
+    /// When true (discrete Vulkan), elastic bank growth evaluates projected
+    /// occupancy (`in_use + proposed_growth`) against the 75% TTM spill point.
+    pressure_cache_reserve: bool,
     /// The store's pool block unit at the reading (`State::unit`).
     unit: u64,
     /// What the process had allocated as the sample shows it (including any
@@ -400,6 +403,12 @@ impl Estimate {
         self.budget().saturating_sub(self.held().saturating_add(self.shed))
     }
 
+    /// Room a new pinned host holding may take: `pinned_budget` less everything
+    /// held and what cache shed to a shortage still releases.
+    pub fn pinned_free(&self) -> u64 {
+        self.pinned_budget().saturating_sub(self.held().saturating_add(self.shed))
+    }
+
     /// The one bound on an allocation (Seismic's, through an entry): the
     /// bytes the budget leaves beside what the process has allocated,
     /// releasing bytes included. A claim that took cache in process
@@ -497,6 +506,13 @@ impl Estimate {
                 .saturating_sub(self.read.cache_reserve)
                 .saturating_sub(self.read.unit);
                 budget.min(immediate_budget)
+            }
+            _ if self.read.pressure_cache_reserve => {
+                crate::memory::supply::discrete_device_safe_occupancy(
+                    self.read.total,
+                    self.read.others,
+                    self.budget(),
+                )
             }
             _ => self.budget().saturating_sub(self.read.cache_reserve),
         }
@@ -870,6 +886,19 @@ impl Estimate {
         total.saturating_sub(held)
     }
 
+    /// Additional admissible bytes available to pinned host-tier bank growth
+    /// above current bank/table/bank-spare holdings if `reclaimed_cache` bytes
+    /// of non-bank cache (`GraphSlots`) were evicted, matching
+    /// [`Self::pinned_grow_room`].
+    pub fn pinned_bank_growth_room(&self, reclaimed_cache: u64) -> u64 {
+        if !self.read.grows {
+            return 0;
+        }
+        let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let rise = self.read.rise.max(self.read.peak_rise);
+        self.room_in_with(self.pinned_budget(), rise, reclaimed_cache).saturating_sub(held)
+    }
+
     /// Least physical release (whole multiples of `release_unit`, capped at
     /// `victim_bytes`) of non-`GraphSlots` cache (`Prefix`) whose admissible
     /// bank growth room reaches `needed_growth`, or `None` when even releasing
@@ -1191,6 +1220,7 @@ impl State {
         let immediate_supply = reading.immediate_supply();
         let pinned_reserve = reading.pinned_reserve(unit);
         let cache_reserve = reading.cache_reserve();
+        let pressure_cache_reserve = reading.pressure_cache_reserve();
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
@@ -1224,6 +1254,7 @@ impl State {
             immediate_supply,
             pinned_reserve,
             cache_reserve,
+            pressure_cache_reserve,
             unit,
             visible: visible_allocated,
             nonresident,

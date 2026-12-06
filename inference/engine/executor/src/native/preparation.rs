@@ -59,10 +59,10 @@ use magnitude_kernels::{
     cluster_token_rows,
     conditioning_overlay, corrector_attention,
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
-    draft_convolve_input,
-    draft_convolve_residual, draft_gated_rows, draft_select_chain, draft_top_k, feature_copy,
+    draft_convolve_input, draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows,
+    draft_select_chain, draft_top_k, feature_copy,
     feature_rows, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
-    ngram_inject, ngram_rows, pool_rows, rows_topk, unit_reads,
+    ngram_inject, ngram_rows, pool_rows, rows_topk, select_unit_segments, unit_reads,
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
     select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, tap_rows,
@@ -1536,6 +1536,58 @@ impl<'a> Preparation<'a> {
         )
     }
 
+    /// Prepare the affine history prefill kernels: `Unlisted` and, when a
+    /// launch lists the tiles its rows see, `Listed` as well.
+    fn affine_prefill_kernels(
+        &mut self,
+        binding: AttentionBinding,
+        window: Option<u64>,
+        base: AttentionMix,
+    ) -> Result<
+        Option<(
+            NativeKernel<attention_prefill_k8v4::Entry>,
+            Option<NativeKernel<attention_prefill_k8v4::Entry>>,
+        )>,
+        CatalogFailure,
+    > {
+        let lists = crate::operators::attention::graph::lists_history_tiles(binding)
+            && crate::planning::reads_decoded_history(
+                self.spec.backend(),
+                self.spec.forms_tensor_operations(),
+                binding.shape.widths.width,
+                binding.selection.is_some(),
+            );
+        // A launch whose rows see at most one request's history lists the tiles
+        // they see; the unlisted kernel serves the others, or every launch
+        // where nothing lists.
+        let capacity = super::tuning::request_history_rows(
+            &self.tuning.model(),
+            magnitude_state::KvCodec::AffineK8V4,
+            window,
+        )
+        .map_err(|outcome| CatalogFailure::Preparation {
+            entry: "attention_prefill_k8v4",
+            bindings: format!("{:?}", binding.shape),
+            outcome,
+        })?;
+        let mut unlisted = base.clone();
+        if lists {
+            unlisted.listing = PrefillListing::Unlisted { capacity };
+        }
+        let prefill = self
+            .spec
+            .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(unlisted))?;
+        let prefill_listed = if lists {
+            let mut listed = base;
+            listed.listing = PrefillListing::Listed { capacity };
+            self.spec
+                .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(listed))?
+        } else {
+            None
+        };
+        Ok(prefill.map(|prefill| (prefill, prefill_listed)))
+    }
+
     fn attention(
         &mut self,
         binding: AttentionBinding,
@@ -1668,40 +1720,7 @@ impl<'a> Preparation<'a> {
                 // are two kernels with their own admissible forms.
                 // (`StateResourcePlan::lists_history_tiles`, of the opened
                 // device's own fact; graph preparation checks they agree.)
-                let lists = crate::operators::attention::graph::lists_history_tiles(binding)
-                    && crate::planning::reads_decoded_history(
-                        self.spec.backend(),
-                        self.spec.forms_tensor_operations(),
-                        shape.widths.width,
-                    );
-                // A launch whose rows see at most one request's history
-                // lists the tiles they see; the unlisted kernel serves the
-                // others, or every launch where nothing lists.
-                let capacity = super::tuning::request_history_rows(
-                    &self.tuning.model(),
-                    magnitude_state::KvCodec::AffineK8V4,
-                    window,
-                )
-                .map_err(|outcome| CatalogFailure::Preparation {
-                    entry: "attention_prefill_k8v4",
-                    bindings: format!("{shape:?}"),
-                    outcome,
-                })?;
-                let mut unlisted = visible();
-                if lists {
-                    unlisted.listing = PrefillListing::Unlisted { capacity };
-                }
-                let prefill = self
-                    .spec
-                    .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(unlisted))?;
-                let prefill_listed = if lists {
-                    let mut listed = visible();
-                    listed.listing = PrefillListing::Listed { capacity };
-                    self.spec
-                        .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(listed))?
-                } else {
-                    None
-                };
+                let prefill = self.affine_prefill_kernels(binding, window, visible())?;
                 let append = fixed!(
                     self.spec,
                     attention_append_k8v4,
@@ -1715,11 +1734,13 @@ impl<'a> Preparation<'a> {
                     .zip(prefill)
                     .zip(append)
                     .map(
-                        |((decode, prefill), append)| AttentionHistoryKernels::AffineK8V4 {
-                            append,
-                            decode,
-                            prefill,
-                            prefill_listed,
+                        |((decode, (prefill, prefill_listed)), append)| {
+                            AttentionHistoryKernels::AffineK8V4 {
+                                append,
+                                decode,
+                                prefill,
+                                prefill_listed,
+                            }
                         },
                     )
             }
@@ -1734,9 +1755,11 @@ impl<'a> Preparation<'a> {
             Some(selection) => {
                 let prefill = match binding.history.encoding() {
                     magnitude_state::HistoryEncoding::Affine => self
-                        .spec
-                        .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(mix()))?
-                        .map(SelectedPrefillKernel::AffineK8V4),
+                        .affine_prefill_kernels(binding, window, mix())?
+                        .map(|(prefill, prefill_listed)| SelectedPrefillKernel::AffineK8V4 {
+                            prefill,
+                            prefill_listed,
+                        }),
                     _ => self
                         .spec
                         .tuned(&mut self.tuning, &AttentionPrefillTuning(mix(), PrefillRows::Prefill))?
@@ -2083,6 +2106,15 @@ impl<'a> Preparation<'a> {
         )?;
         let reads = fixed!(self.spec, unit_reads, format!("{selection:?}"));
         let rows = fixed!(self.spec, candidate_rows, format!("{selection:?}"));
+        let unit_segments = if <select_unit_segments::Entry as seismic::EntryContract>::contract_node_shape(
+            self.spec.backend(),
+        )
+        .is_ok()
+        {
+            fixed!(self.spec, select_unit_segments, format!("{selection:?}"))
+        } else {
+            None
+        };
         Ok(match (project, pool, indexer, reads, rows, prefill) {
             (Some(project), Some(pool), Some(indexer), Some(reads), Some(rows), Some(prefill)) => {
                 Some(SelectionKernels {
@@ -2090,6 +2122,7 @@ impl<'a> Preparation<'a> {
                     indexer,
                     reads,
                     rows,
+                    unit_segments,
                     prefill,
                 })
             }
@@ -2368,6 +2401,7 @@ impl<'a> Preparation<'a> {
             limit,
             scopes: scopes.clone(),
             epsilon: self.epsilon,
+            pre_normed: false,
         })?;
         let output = match tail {
             SublayerTail::Residual => self
@@ -2692,6 +2726,7 @@ impl<'a> Preparation<'a> {
             limit: dense.limit,
             scopes: dense_scopes.clone(),
             epsilon: self.epsilon,
+            pre_normed: false,
         })?;
         let down = self.projection(ProjectRowsTuning::single(
             dense.down,
@@ -3613,6 +3648,7 @@ impl<'a> Preparation<'a> {
                             limit: expansion.limit,
                             scopes: scopes.clone(),
                             epsilon,
+                            pre_normed: false,
                         })?
                         .map(DenseExpansionKernel::Gated),
                     None => self
@@ -5017,28 +5053,123 @@ impl<'a> Preparation<'a> {
             }
         }
         let bindings = format!("A={}", activation.name());
-        if plan.convolutions().is_some() {
+        if let Some(convolutions) = plan.convolutions() {
             let convolve_input = fixed!(
                 self.spec,
                 draft_convolve_input,
-                bindings,
-                draft_convolve_input::Elements { A: activation }
+                format!("A={},Y={}", activation.name(), activation.name()),
+                draft_convolve_input::Elements {
+                    A: activation,
+                    Y: activation,
+                }
+            );
+            let convolve_input_f32 = fixed!(
+                self.spec,
+                draft_convolve_input,
+                format!("A={},Y=f32", activation.name()),
+                draft_convolve_input::Elements {
+                    A: activation,
+                    Y: Element::f32(),
+                }
             );
             let convolve_residual = fixed!(self.spec, draft_convolve_residual, "");
+            let mut convolve_residual_norm = HashMap::new();
+            let mut all_residual_norms = true;
+            for layer in &convolutions.layers {
+                for nw in [layer.attention_norm, layer.feed_forward_norm] {
+                    if !convolve_residual_norm.contains_key(&nw) {
+                        if let Some(kernel) = fixed!(
+                            self.spec,
+                            draft_convolve_residual_norm,
+                            format!("NW={},A={}", nw.name(), activation.name()),
+                            draft_convolve_residual_norm::Elements {
+                                NW: nw,
+                                A: activation,
+                            }
+                        ) {
+                            convolve_residual_norm.insert(nw, kernel);
+                        } else {
+                            all_residual_norms = false;
+                        }
+                    }
+                }
+            }
+            let mut expand_groups: Vec<((Element, Element), u64, Vec<WeightScope>)> = Vec::new();
+            for (index, layer) in convolutions.layers.iter().enumerate() {
+                if layer.gate.element == layer.up.element {
+                    let key = (layer.gate.element, layer.up.element);
+                    let features = match plan.blocks().get(index).map(|l| l.feed_forward) {
+                        Some(FeedForwardProgramSlot::Dense(dense)) => dense.features,
+                        _ => 0,
+                    };
+                    let scope = WeightScope::DraftSublayer(SublayerIndex {
+                        block: index as u32,
+                        sublayer: 1,
+                    });
+                    if let Some((_, _, scopes)) =
+                        expand_groups.iter_mut().find(|(k, _, _)| *k == key)
+                    {
+                        scopes.push(scope);
+                    } else {
+                        expand_groups.push((key, features, vec![scope]));
+                    }
+                }
+            }
+            let mut expand = HashMap::new();
+            let mut all_expands = true;
+            let expand_served = bounds.map_or(EVERY_ROW, |bounds| bounds.block.clone());
+            for ((gate, up), features, scopes) in expand_groups {
+                if let Some(kernel) = self.with_served_rows(expand_served.clone(), |this| {
+                    this.projection(DenseExpandTuning {
+                        hidden: plan.hidden(),
+                        features,
+                        norm: Element::f32(),
+                        gate,
+                        up,
+                        activation,
+                        gate_kind: WeightKind::DenseGate,
+                        up_kind: WeightKind::DenseUp,
+                        function: 0,
+                        limit: None,
+                        scopes,
+                        epsilon: this.epsilon,
+                        pre_normed: true,
+                    })
+                })? {
+                    expand.insert((gate, up), kernel);
+                } else {
+                    all_expands = false;
+                }
+            }
             let gated = fixed!(
                 self.spec,
                 draft_gated_rows,
                 bindings,
                 draft_gated_rows::Elements { A: activation }
             );
-            self.draft_kernels().convolved = match (convolve_input, convolve_residual, gated) {
-                (Some(convolve_input), Some(convolve_residual), Some(gated)) => {
-                    Some(ConvolvedKernels {
-                        convolve_input,
-                        convolve_residual,
-                        gated,
-                    })
-                }
+            self.draft_kernels().convolved = match (
+                convolve_input,
+                convolve_input_f32,
+                convolve_residual,
+                gated,
+                all_residual_norms,
+                all_expands,
+            ) {
+                (
+                    Some(convolve_input),
+                    Some(convolve_input_f32),
+                    Some(convolve_residual),
+                    Some(gated),
+                    true,
+                    true,
+                ) => Some(ConvolvedKernels {
+                    convolve_input,
+                    convolve_input_f32,
+                    convolve_residual,
+                    convolve_residual_norm,
+                    expand,
+                    gated,
+                }),
                 _ => None,
             };
         }
@@ -5315,5 +5446,254 @@ impl<'a> Preparation<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planning::fixtures::{LIMITS, descriptor, fixture_definition, fixture_manifest};
+    use crate::{ComponentSelection, ModelLoadPlan, PlannedMethod};
+    use magnitude_family_contracts::{
+        HeadNorm, HistoryRows, Operator, OutputProjection, ProjectedRows, QueryProjection, RmsNorm,
+        Rotary, RowProducer, ValueSource,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Layout};
+
+    struct TestMetalQueries {
+        tensor_ops: bool,
+    }
+
+    impl seismic::device::metal::Queries for TestMetalQueries {
+        fn max_threadgroup_memory_length(&self) -> Option<u64> {
+            Some(32 * 1024)
+        }
+        fn gpu_cores(&self) -> Option<u64> {
+            Some(16)
+        }
+        fn thread_execution_width(&self) -> Option<u64> {
+            Some(32)
+        }
+        fn max_threads_per_threadgroup(&self) -> Option<u64> {
+            Some(1024)
+        }
+        fn max_grid_dim(&self) -> Option<u64> {
+            Some(u64::from(u32::MAX))
+        }
+        fn apple10_family(&self) -> Option<bool> {
+            Some(self.tensor_ops)
+        }
+        fn tensor_matmul_forms(&self) -> Option<bool> {
+            Some(self.tensor_ops)
+        }
+    }
+
+    struct TestCpuQueries;
+
+    impl seismic::device::cpu::Queries for TestCpuQueries {
+        fn worker_cores(&self) -> Option<u64> {
+            Some(4)
+        }
+        fn bf16_tiles(&self) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    fn metal_properties(tensor_ops: bool) -> seismic::device::DeviceProperties {
+        seismic::device::DeviceProperties::Metal(
+            seismic::device::metal::describe(
+                &TestMetalQueries { tensor_ops },
+                &seismic::device::metal::Probed::default(),
+            )
+            .expect("all Metal queries answered"),
+        )
+    }
+
+    fn cpu_properties() -> seismic::device::DeviceProperties {
+        seismic::device::DeviceProperties::Cpu(
+            seismic::device::cpu::describe(
+                &TestCpuQueries,
+                &seismic::device::cpu::Probed::default(),
+            )
+            .expect("all CPU queries answered"),
+        )
+    }
+
+    fn affine_fixture(head_width: u64) -> (ModelDefinition, ModelLoadPlan, ProgramPlan) {
+        let mut definition = fixture_definition();
+        let hidden = definition.decoder.hidden;
+        let Operator::Attention(attention) =
+            &mut definition.decoder.blocks[0].sublayers[0].op
+        else {
+            unreachable!("fixture block starts with attention");
+        };
+        attention.width = head_width;
+        attention.query = QueryProjection::Full(descriptor(
+            "qg",
+            &[2 * attention.heads * head_width, hidden],
+        ));
+        attention.query_norm = HeadNorm::Rms(RmsNorm {
+            weight: descriptor("qn", &[head_width]),
+            epsilon: 1e-6,
+        });
+        if let HistoryRows::Own(RowProducer::Projected(ProjectedRows {
+            key,
+            value: ValueSource::Projected(value),
+            key_norm: HeadNorm::Rms(key_norm),
+            ..
+        })) = &mut attention.history[0].rows
+        {
+            *key = descriptor("k", &[attention.kv_heads * head_width, hidden]);
+            *value = descriptor("v", &[attention.kv_heads * head_width, hidden]);
+            key_norm.weight = descriptor("kn", &[head_width]);
+        }
+        if let Rotary::Interleaved {
+            width, sections, ..
+        } = &mut attention.rotary
+        {
+            *width = head_width / 2;
+            *sections = vec![head_width / 4];
+        }
+        attention.scale = 1.0 / (head_width as f64).sqrt();
+        attention.output = OutputProjection::Full(descriptor(
+            "o",
+            &[hidden, attention.heads * head_width],
+        ));
+        let manifest = fixture_manifest(&definition);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            Layout::Rows16,
+            PlannedMethod::Plain,
+            LIMITS,
+        )
+        .unwrap();
+        let programs = load.program_plan(&definition, KvCodec::AffineK8V4).unwrap();
+        (definition, load, programs)
+    }
+
+    fn prefill_listings_in_requests(
+        backend: BackendName,
+        definition: &ModelDefinition,
+        load: &ModelLoadPlan,
+        programs: &ProgramPlan,
+    ) -> Vec<Option<u64>> {
+        let limits = TuningLimits::of(LIMITS, load, definition);
+        let mut levels: Vec<Option<u64>> =
+            kernel_requests(backend, programs, definition, load, limits)
+                .unwrap()
+                .into_iter()
+                .filter(|request| request.entry == "attention_prefill_k8v4")
+                .map(|request| request.statics.get("L").copied())
+                .collect();
+        levels.sort_unstable();
+        levels
+    }
+
+    fn prefill_listings_in_demand(
+        definition: &ModelDefinition,
+        load: &ModelLoadPlan,
+        programs: &ProgramPlan,
+        properties: seismic::device::DeviceProperties,
+        tensor_operations: bool,
+    ) -> Vec<Option<u64>> {
+        let limits = TuningLimits::of(LIMITS, load, definition);
+        let terms = super::tuning::workload::terms(limits, &[], false);
+        let graph_demand = GraphInvocationDemand::new(
+            PlannedMethod::Plain,
+            terms.clone(),
+            None,
+            limits.max_rows,
+            limits.max_pass_rows,
+        );
+        let walks = Walks {
+            plan: programs,
+            definition,
+            limits,
+            epsilon: epsilon(definition).unwrap(),
+            recipe_states: ReadoutRecipeStates::default(),
+            selection_limits: Some(LIMITS),
+            method: Some(PlannedMethod::Plain),
+            graph_demand: Some(Rc::new(graph_demand)),
+        };
+        let model = ModelInputs {
+            definition,
+            limits,
+            load,
+        };
+        let (_, served) = walks
+            .walk(
+                Specializer::count_properties(properties, tensor_operations),
+                Tuning::served_ranges(model),
+                None,
+            )
+            .unwrap();
+        let (_, demand) = walks
+            .walk(
+                Specializer::count_properties(properties, tensor_operations),
+                Tuning::demand_properties(
+                    model,
+                    properties,
+                    super::tuning::Objective::new(terms),
+                    served.into_served_rows(),
+                ),
+                None,
+            )
+            .unwrap();
+        let mut levels: Vec<Option<u64>> = demand
+            .into_invocations()
+            .units
+            .into_keys()
+            .filter(|(entry, _, _)| *entry == "attention_prefill_k8v4")
+            .map(|(_, _, statics)| statics.get("L").copied())
+            .collect();
+        levels.sort_unstable();
+        levels
+    }
+
+    #[test]
+    fn affine_prefill_demand_and_listing_visit_listed_only_when_decoded_history_is_read() {
+        let (def64, load64, prog64) = affine_fixture(64);
+        let (def128, load128, prog128) = affine_fixture(128);
+
+        // Listing: Metal enables tensor operations (reads decoded history for any head width);
+        // Vulkan and CPU never read decoded history.
+        assert_eq!(
+            prefill_listings_in_requests(BackendName::Metal, &def64, &load64, &prog64),
+            vec![Some(0), Some(1)]
+        );
+        assert_eq!(
+            prefill_listings_in_requests(BackendName::Vulkan, &def64, &load64, &prog64),
+            vec![None]
+        );
+        assert_eq!(
+            prefill_listings_in_requests(BackendName::Cpu, &def64, &load64, &prog64),
+            vec![None]
+        );
+
+        // Demand: Metal 3 (`tensor_operations = false`) reads decoded history at head width 128
+        // (both unlisted and listed) and does not at head width 64 (only unlisted); Metal 4
+        // reads decoded history at head width 64 (both); CPU does not (only unlisted).
+        assert_eq!(
+            prefill_listings_in_demand(&def128, &load128, &prog128, metal_properties(false), false),
+            vec![Some(0), Some(1)]
+        );
+        assert_eq!(
+            prefill_listings_in_demand(&def64, &load64, &prog64, metal_properties(true), true),
+            vec![Some(0), Some(1)]
+        );
+        assert_eq!(
+            prefill_listings_in_demand(&def64, &load64, &prog64, metal_properties(false), false),
+            vec![Some(0)]
+        );
+        assert_eq!(
+            prefill_listings_in_demand(&def64, &load64, &prog64, cpu_properties(), false),
+            vec![None]
+        );
     }
 }

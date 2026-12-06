@@ -315,11 +315,11 @@ native attention_project for metal from "metal/attention_project.metal":
     where D > 0
     project dense segmented (query_weight, gate_weight, key_weight, value_weight, indexer_query_weight, indexer_key_weight)
     scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * D * 2) when M > 16 or M >= MATRIX_FROM
-    launch attention_project_stage before batch when (M > 16 or M >= MATRIX_FROM) and (M <= 64 or TALL == 0 or PACK == 1):
+    launch attention_project_stage before batch when (M > 16 or M >= MATRIX_FROM) and (M <= 64 or TALL == 0 or INT8 == 1 or PACK == 1):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch attention_project_stage_tall before tall when M > 64 and TALL == 1 and PACK == 0:
+    launch attention_project_stage_tall before tall when M > 64 and TALL == 1 and INT8 == 0 and PACK == 0:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -359,7 +359,7 @@ native attention_project for cpu from "cpu/attention_project.rs":
     where D > 0
     project quantized tiled (QW, GW, KW, VW, IQW, IKW) over (M, D) operand (hidden normed (input_norm, epsilon))
     launch attention_project_rows:
-        threadgroups (ceil_div(Q, ROWS) + ceil_div(GR, ROWS) + ceil_div(K, ROWS) + ceil_div(V, ROWS) + ceil_div(IQ, ROWS) + ceil_div(IK, ROWS), 1, 1)
+        threadgroups (ceil_div(Q, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(GR, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(K, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(V, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(IQ, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(IK, min(128, ROWS * (1 + BF16_TILES))), 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
 # A row as the model holds it in its activation element A: each value
@@ -786,15 +786,15 @@ native attention_decode for metal from "metal/attention_decode.metal":
 # so the query tile and operand stages share storage.
 native attention_decode for cuda from "cuda/attention_decode.cu":
     static (KV, G, P, S, I, U, F, NQ, N, NV, SK, RA, RT, RO, VK, KR, AB, KS)
-    params (arithmetic PARTS in [12, 24, 48, 96, 192, 384] default least where KV * PARTS >= 2 * device.units or PARTS == 384, arithmetic WARPS in [4, 8, 1, 2] default 4,
-        arithmetic form MATRIX in [0, 1] default least where MATRIX == 1 or (2 * P + S) > 256 or G < 4 or G > WARPS * 16 or max(WARPS * 16 * (2 * P + S), 128 * (2 * P + S)) * 2 + WARPS * (2 * P + S) * 4 + 576 > device.shared_bytes_per_group reference 0,
+    params (arithmetic PARTS in [12, 24, 48, 96, 192, 384] default least where KV * PARTS >= 2 * device.units or PARTS == 384, arithmetic WARPS in [4, 8, 1, 2] default least where (WARPS == 2 and (2 * P + S) == 256 and G >= 4 and G <= 32 and 256 <= device.max_group_threads and 90688 <= device.shared_bytes_per_group) or (WARPS == 1 and (2 * P + S) == 256 and G >= 4 and G <= 16 and 128 <= device.max_group_threads and 78400 <= device.shared_bytes_per_group and (90688 > device.shared_bytes_per_group or 256 > device.max_group_threads)) or WARPS == 4,
+        arithmetic form MATRIX in [0, 1] default least where MATRIX == 1 or (2 * P + S) > 256 or (2 * P + S) <= 128 or G < 4 or G > WARPS * 16 or max(WARPS * 16 * (2 * P + S), 128 * (2 * P + S)) * 2 + WARPS * (2 * P + S) * 4 + 576 > device.shared_bytes_per_group reference 0,
         arithmetic SLICES in [1, 2, 4, 8] default least where (MATRIX == 1 and SLICES == 1) or (MATRIX == 0 and G % SLICES == 0 and WARPS % SLICES == 0 and ((G / SLICES) * (2 * P + S) <= 1024 or SLICES == WARPS or G % (2 * SLICES) != 0)),
-        arithmetic STAGES in [2, 3, 4] default 2, arithmetic COLUMNS in [1, 2, 4] default 1, arithmetic QREG in [0, 1] default MATRIX)
+        arithmetic STAGES in [2, 3, 4] default 2, arithmetic COLUMNS in [1, 2, 4] default greatest where COLUMNS == 1 or (MATRIX == 1 and (WARPS == 1 or WARPS == 2) and (2 * P + S) == 256 and COLUMNS == 4 and COLUMNS * WARPS * 32 <= device.max_group_threads), arithmetic QREG in [0, 1] default least where (QREG == 0 and MATRIX == 1 and COLUMNS == 4) or (QREG == MATRIX))
     where KR == 0 and KS == 0 and NQ == N and RA == 0 and RT == 0 and RO == 0 and VK == 0 and SK <= 1 and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and G % SLICES == 0 and WARPS % SLICES == 0 and (MATRIX == 1 or (WARPS >= 4 and STAGES == 2 and COLUMNS == 1 and QREG == 0)) and (MATRIX == 1 or (G + WARPS) * (2 * P + S) * 4 + WARPS * (G / SLICES) * 8 <= device.shared_bytes_per_group) and (MATRIX == 0 or (SLICES == 1 and (QREG == 0 or 2 * P + S <= 256 or COLUMNS >= 2) and G <= WARPS * 16 and min((2 * P + S), 256 * COLUMNS) % (16 * COLUMNS) == 0 and ((2 * P + S) <= 256 or (2 * P + S) % 256 == 0) and ((1 - QREG) * (WARPS * 16 * (2 * P + S) + STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS))) + QREG * max(WARPS * 16 * (2 * P + S), STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS)))) * 2 + WARPS * COLUMNS * (2 * P + S) * 4 + 576 + min(1, COLUMNS - 1) * min(1, (2 * P + S) / 257) * COLUMNS * WARPS * 1024 <= device.shared_bytes_per_group))
-    scratch partials bytes (M * KV * G * PARTS * (2 * P + S) * 4)
-    scratch statistics bytes (M * KV * G * PARTS * 8)
+    scratch partials bytes (M * KV * G * ceil_div(PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G))) * (2 * P + S) * 4)
+    scratch statistics bytes (M * KV * G * ceil_div(PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G))) * 8)
     launch attention_decode_partial:
-        threadgroups (KV, PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G)))
+        threadgroups (KV, ceil_div(PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G))), (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G)))
         threads_per_threadgroup (COLUMNS * WARPS * 32, 1, 1)
         shared_bytes ((1 - MATRIX) * ((G + WARPS) * (2 * P + S) * 4 + WARPS * (G / SLICES) * 8) + MATRIX * (((1 - QREG) * (WARPS * 16 * (2 * P + S) + STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS))) + QREG * max(WARPS * 16 * (2 * P + S), STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS)))) * 2 + WARPS * COLUMNS * (2 * P + S) * 4 + 576 + min(1, COLUMNS - 1) * min(1, (2 * P + S) / 257) * COLUMNS * WARPS * 1024))
     launch attention_decode_merge:
@@ -972,9 +972,9 @@ fn attention_prefill[M, T, KV, G, P, S, I, U, F, NQ, N, NV, R, B, BR, SK, RA, RT
 # launch does not run (HEADS at the least that holds min(G, 16)).
 native attention_prefill for metal from "metal/attention_prefill.metal":
     static (KV, G, P, S, I, U, F, NQ, N, NV, B, SK, RA, RT, RO, VK, KR, AB, KS)
-    params (arithmetic QT in [16, 8, 32] default 16, arithmetic HEADS in [16, 8, 4, 2, 1] default greatest where (KS > 0 and HEADS >= min(G, 16) and HEADS / 2 < min(G, 16)) or (KS == 0 and (HEADS <= G or HEADS / 2 < G) and (HEADS >= G or G % HEADS == 0) and (QT * min(HEADS, G) * 4 <= device.max_group_threads / 2 or HEADS == 1)), arithmetic SPLIT_GROUPS in [256, 128, 512, 1] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512,
-        arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and KS == 0 and B == 0 and QT >= 16 and (32 - 16 * min(1, (2 * P + S) / 257)) * (2 * P + S + 8) * 2 + 65 * 16 + 65 * 48 + 16 <= device.shared_bytes_per_group) reference 0, arithmetic KEYS in [8, 16, 32] default 8)
-    where KR <= 1 and (KS > 0 or KEYS == 8) and (KS == 0 or (B == 0 and DIRECT == 0 and QT == 16 and HEADS >= min(G, 16) and HEADS / 2 < min(G, 16) and SPLIT_GROUPS == 256 and ceil_div(G, 8) * max(1, (2 * P + S) / 128) * device.subgroup_width <= device.max_group_threads and (2 * P + S) % max(1, (2 * P + S) / 128) == 0 and ((2 * P + S) / max(1, (2 * P + S) / 128)) % 32 == 0 and 4 * KEYS * ((2 * P + S) + 8) + min(1, max(1, (2 * P + S) / 128) - 1) * max(1, (2 * P + S) / 128) * ceil_div(G, 8) * 8 * KEYS * 4 <= device.shared_bytes_per_group)) and NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or 2 * P + S == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK <= 1 and SK <= 1 and (B == 0 or DIRECT == 0) and (DIRECT == 0 or QT >= 16) and (HEADS <= G or HEADS / 2 < G) and QT * min(HEADS, G) * (4 - 2 * DIRECT) <= device.max_group_threads and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and P % ((2 * P + S) / 32) == 0 and (2 * P + S <= 256 or (2 * P + S) % 256 == 0) and (32 - 16 * min(1, (2 * P + S) / 257)) * (2 * P + S + 8) * 2 + 65 * 16 + DIRECT * (65 * 48 + 16) <= device.shared_bytes_per_group
+    params (arithmetic QT in [16, 8, 32] default 16, arithmetic HEADS in [32, 16, 8, 4, 2, 1] default greatest where (KS > 0 and (HEADS <= G or HEADS / 2 < G) and (HEADS >= 8 or HEADS >= G) and (ceil_div(min(HEADS, G), 8) * max(1, (2 * P + S) / 128) * device.subgroup_width <= device.max_group_threads / 2 or HEADS <= 8)) or (KS == 0 and HEADS <= 16 and (HEADS <= G or HEADS / 2 < G) and (HEADS >= G or G % HEADS == 0) and (QT * min(HEADS, G) * 4 <= device.max_group_threads / 2 or HEADS == 1)), arithmetic SPLIT_GROUPS in [256, 128, 512, 1] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512,
+        arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and KS == 0 and B == 0 and QT >= 16 and (32 - 16 * min(1, (2 * P + S) / 257)) * (2 * P + S + 8) * 2 + 65 * 16 + 65 * 48 + 16 <= device.shared_bytes_per_group) reference 0, arithmetic KEYS in [16, 8, 32] default greatest where KEYS == 8 or (KS > 0 and KEYS == 16 and (2 - VK) * 2 * KEYS * ((2 * P + S) + 8) + min(1, max(1, (2 * P + S) / 128) - 1) * max(1, (2 * P + S) / 128) * ceil_div(min(HEADS, G), 8) * 8 * KEYS * 4 <= device.shared_bytes_per_group))
+    where KR <= 1 and (KS > 0 or (KEYS == 8 and HEADS <= 16)) and (KS == 0 or (B == 0 and DIRECT == 0 and QT == 16 and (HEADS <= G or HEADS / 2 < G) and (HEADS >= 8 or HEADS >= G) and SPLIT_GROUPS == 256 and ceil_div(min(HEADS, G), 8) * max(1, (2 * P + S) / 128) * device.subgroup_width <= device.max_group_threads and (2 * P + S) % max(1, (2 * P + S) / 128) == 0 and ((2 * P + S) / max(1, (2 * P + S) / 128)) % 32 == 0 and (2 - VK) * 2 * KEYS * ((2 * P + S) + 8) + min(1, max(1, (2 * P + S) / 128) - 1) * max(1, (2 * P + S) / 128) * ceil_div(min(HEADS, G), 8) * 8 * KEYS * 4 <= device.shared_bytes_per_group)) and NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or 2 * P + S == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK <= 1 and SK <= 1 and (B == 0 or DIRECT == 0) and (DIRECT == 0 or QT >= 16) and (HEADS <= G or HEADS / 2 < G) and (KS > 0 or QT * min(HEADS, G) * (4 - 2 * DIRECT) <= device.max_group_threads) and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and P % ((2 * P + S) / 32) == 0 and (2 * P + S <= 256 or (2 * P + S) % 256 == 0) and (32 - 16 * min(1, (2 * P + S) / 257)) * (2 * P + S + 8) * 2 + 65 * 16 + DIRECT * (65 * 48 + 16) <= device.shared_bytes_per_group
     scratch queries bytes (ceil_div(M, QT) * QT * KV * G * (2 * P + S) * 2) when KS == 0
     scratch keys bytes ((M + 32 * DIRECT) * KV * (2 * P + S) * 2) when KS == 0
     scratch values bytes ((M + 32 * DIRECT) * KV * (2 * P + S) * 2) when KS == 0
@@ -994,9 +994,9 @@ native attention_prefill for metal from "metal/attention_prefill.metal":
         threads_per_threadgroup (QT * min(HEADS, G) * (4 - 2 * DIRECT), 1, 1)
         shared_bytes ((32 - 16 * min(1, (2 * P + S) / 257)) * (2 * P + S + 8) * 2 + (R + 1) * 16 + DIRECT * ((R + 1) * 48 + 16))
     launch attention_prefill_shared when KS > 0:
-        threadgroups (KV, M, 1)
-        threads_per_threadgroup (ceil_div(G, 8) * max(1, (2 * P + S) / 128) * 32, 1, 1)
-        shared_bytes (max((2 - VK) * 2 * KEYS * ((2 * P + S) + 8) + min(1, max(1, (2 * P + S) / 128) - 1) * max(1, (2 * P + S) / 128) * ceil_div(G, 8) * 8 * KEYS * 4, 8 * (2 * P + S) * 4))
+        threadgroups (KV * ceil_div(G, min(HEADS, G)), M, 1)
+        threads_per_threadgroup (ceil_div(min(HEADS, G), 8) * max(1, (2 * P + S) / 128) * 32, 1, 1)
+        shared_bytes (max((2 - VK) * 2 * KEYS * ((2 * P + S) + 8) + min(1, max(1, (2 * P + S) / 128) - 1) * max(1, (2 * P + S) / 128) * ceil_div(min(HEADS, G), 8) * 8 * KEYS * 4, 8 * (2 * P + S) * 4))
     launch attention_prefill_merge when KS == 0 and ceil_div(SPLIT_GROUPS, ceil_div(M, QT) * KV * ceil_div(G, HEADS)) > 1:
         threadgroups (ceil_div(M, QT), KV * G, 1)
         threads_per_threadgroup (2 * P + S, 1, 1)
@@ -1624,26 +1624,31 @@ fn attention_prefill_k8v4[M, T, KV, G, P, S, I, U, F, NQ, N, NV, R, B, BR, L, HT
 # keys on `attention_decode`'s grid, rows that are prefixes of the longest
 # sharing its tiles. So under one specialization a row's result is bit for
 # bit the same whatever rows share its launch.
+#
+# Narrow GQA (G <= 8, W <= 256) packs TOKENS = 2 rows in `partial` rather than
+# entering `partial_multi`, whose 8-simdgroup M-tile underutilizes narrow groups.
 native attention_decode_k8v4 for metal from "metal/attention_decode_k8v4.metal":
     static (KV, G, P, S, I, U, F, NQ, N, NV, KC, KP, VC, VP, SK, RA, RT, RO, VK)
     params (arithmetic SPAN in [32, 64, 128, 256] default 32, arithmetic PARTS in [16, 8, 32, 64, 128, 256, 512] default least where KV * PARTS >= 2 * device.units or PARTS == 512,
-        arithmetic form HEAD_BAND in [0, 8] default 0,
-        arithmetic TOKENS in [1, 2, 4, 8] default 1,
-        arithmetic SIMDS in [4, 8, 2, 16] default 4,
         arithmetic form MATRIX in [0, 1] default greatest where MATRIX == 0 or (G * 2 >= 8 and (G % 8 == 0 or ((G % 4 != 0 or (G / 4) * ((2 * P + S) / 32) > 32) and (G % 2 != 0 or (G / 2) * ((2 * P + S) / 32) > 32) and G * ((2 * P + S) / 32) > 32)) and (2 * P + S) % max(1, ceil_div(G, 8) * (2 * P + S) / 128) == 0 and ((2 * P + S) / max(1, ceil_div(G, 8) * (2 * P + S) / 128)) % 32 == 0 and 4 % max(1, ceil_div(G, 8) * (2 * P + S) / 128) == 0 and ((2 - min(2, max(1, 4 / max(1, ceil_div(G, 8) * (2 * P + S) / 128)))) * (((ceil_div(G, 8) * 8) * (2 * P + S) * 2) + max((4 * 16 * ((2 * P + S) / max(1, ceil_div(G, 8) * (2 * P + S) / 128)) * 2), (min(1, max(1, ceil_div(G, 8) * (2 * P + S) / 128) - 1) * 2 * 4 * (ceil_div(G, 8) * 8) * 16 * 4))) + min(1, max(1, 4 / max(1, ceil_div(G, 8) * (2 * P + S) / 128)) - 1) * (((ceil_div(G, 8) * 8) * (2 * P + S) * 2) + max(4 * 16 * (((2 * P + S) / max(1, ceil_div(G, 8) * (2 * P + S) / 128)) + 8) * 2 + (min(1, max(1, ceil_div(G, 8) * (2 * P + S) / 128) - 1) * 2 * 4 * (ceil_div(G, 8) * 8) * 16 * 4), (ceil_div(G, 8) * 8) * (2 * P + S) * 4) + (4 / max(1, ceil_div(G, 8) * (2 * P + S) / 128) * (ceil_div(G, 8) * 8) * 8))) <= device.shared_bytes_per_group) reference 0,
+        arithmetic form HEAD_BAND in [0, 8] default 0,
+        arithmetic TOKENS in [1, 2, 4, 8] default least where (TOKENS == 2 and MATRIX == 1 and G <= 8 and (2 * P + S) <= 256) or (TOKENS == 1 and (MATRIX == 0 or G > 8 or (2 * P + S) > 256)),
+        arithmetic SIMDS in [4, 8, 2, 16] default 4,
         arithmetic SLICES in [2, 1, 4, 8] default least where (MATRIX == 1 and SLICES == 1) or (MATRIX == 0 and G % SLICES == 0 and 4 % SLICES == 0 and ((G / SLICES) * ((2 * P + S) / 32) <= 32 or SLICES == 4 or G % (2 * SLICES) != 0)),
         arithmetic KEYS in [16, 8, 32] default 16)
+    let WIDE_BANDED = min(1, G / 9) * min(1, (2 * P + S) / 256)
+    let MULTI_SHARED = max(4 * 8 * (2 * P + S) * 2, KEYS * (2 * P + S) * 4 + WIDE_BANDED * 2 * 8 * 8 * KEYS * 4) + 64
     where NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or 2 * P + S == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0 and 2 * P + S <= device.max_group_threads)) and VK == 0 and SK <= 1 and ((HEAD_BAND == 0 and (32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S == 32 or 2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and P % ((2 * P + S) / 32) == 0 and G % SLICES == 0 and SIMDS % SLICES == 0 and (MATRIX == 1 or (KEYS == 16 and TOKENS == 1)) and (MATRIX == 1 or (G / SLICES) * ((2 * P + S) / 32) <= 32 or SLICES == 8 or G % (2 * SLICES) != 0) and (MATRIX == 1 or SIMDS * (G / SLICES) * 8 + max(SIMDS * (2 * P + S) * 4, G * (2 * P + S) * 2) <= device.shared_bytes_per_group) and (MATRIX == 0 or SLICES == 1) and (MATRIX == 0 or ((2 * P + S) % max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) == 0 and ((2 * P + S) / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)) % 32 == 0 and SIMDS % max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) == 0 and ((2 - min(2, max(1, SIMDS / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)))) * (((ceil_div(TOKENS * G, 8) * 8) * (2 * P + S) * 2) + max((SIMDS * KEYS * ((2 * P + S) / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)) * 2), (min(1, max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) - 1) * 2 * SIMDS * (ceil_div(TOKENS * G, 8) * 8) * KEYS * 4))) + min(1, max(1, SIMDS / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)) - 1) * (((ceil_div(TOKENS * G, 8) * 8) * (2 * P + S) * 2) + max(SIMDS * KEYS * (((2 * P + S) / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)) + 8) * 2 + (min(1, max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) - 1) * 2 * SIMDS * (ceil_div(TOKENS * G, 8) * 8) * KEYS * 4), (ceil_div(TOKENS * G, 8) * 8) * (2 * P + S) * 4) + (SIMDS / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) * (ceil_div(TOKENS * G, 8) * 8) * 8))) <= device.shared_bytes_per_group or (min(TOKENS / 4, 4 / TOKENS) * min(1, 8 / G) * min((2 * P + S) / 128, 256 / (2 * P + S)) * min(SIMDS / TOKENS, TOKENS / SIMDS) * min(1, device.shared_bytes_per_group / (max(TOKENS * 8 * (2 * P + S) * 2, max(KEYS * (2 * P + S) * 4, 8 * (2 * P + S) * 4)) + 8 * 8))) == 1)))) or (32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and P % ((2 * P + S) / 32) == 0 and HEAD_BAND == 8 and MATRIX == 1 and ((TOKENS == 2 and SIMDS == 4) or (TOKENS == 4 and SIMDS == 8)) and SLICES == 1 and (2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and max(TOKENS * 8 * (2 * P + S) * 2, KEYS * (2 * P + S) * 4 + 2 * SIMDS * 8 * KEYS * 4) + 64 <= device.shared_bytes_per_group))
     scratch partials bytes (M * KV * G * PARTS * (2 * P + S) * 4)
     scratch statistics bytes (M * KV * G * PARTS * 8)
-    launch attention_decode_k8v4_partial when M == 1 or MATRIX == 0 or TOKENS != 1 or HEAD_BAND != 0 or (2 * P + S != 64 and 2 * P + S != 128 and 2 * P + S != 256) or KEYS % 8 != 0 or max(4 * 8 * (2 * P + S) * 2, KEYS * (2 * P + S) * 4 + (min(1, max(0, G - 8)) * min(1, (2 * P + S) / 256)) * 2 * 8 * 8 * KEYS * 4) + 64 > device.shared_bytes_per_group:
+    launch attention_decode_k8v4_partial when M == 1 or MATRIX == 0 or TOKENS != 1 or HEAD_BAND != 0 or G <= 8 or (2 * P + S != 64 and 2 * P + S != 128 and 2 * P + S != 256) or KEYS % 8 != 0 or MULTI_SHARED > device.shared_bytes_per_group:
         threadgroups (KV * (1 + min(1, HEAD_BAND) * (ceil_div(G, 8) - 1)), PARTS, ceil_div(M, TOKENS))
         threads_per_threadgroup (SIMDS * 32, 1, 1)
         shared_bytes ((1 - min(1, HEAD_BAND)) * ((1 - MATRIX) * (SIMDS * (G / SLICES) * 8 + max(SIMDS * (2 * P + S) * 4, G * (2 * P + S) * 2)) + MATRIX * ((1 - (min(TOKENS / 4, 4 / TOKENS) * min(1, 8 / G) * min((2 * P + S) / 128, 256 / (2 * P + S)) * min(SIMDS / TOKENS, TOKENS / SIMDS) * min(1, device.shared_bytes_per_group / (max(TOKENS * 8 * (2 * P + S) * 2, max(KEYS * (2 * P + S) * 4, 8 * (2 * P + S) * 4)) + 8 * 8)))) * ((2 - min(2, max(1, SIMDS / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)))) * (((ceil_div(TOKENS * G, 8) * 8) * (2 * P + S) * 2) + max(SIMDS * KEYS * ((2 * P + S) / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)) * 2, (min(1, max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) - 1) * 2 * SIMDS * (ceil_div(TOKENS * G, 8) * 8) * KEYS * 4))) + min(1, max(1, SIMDS / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)) - 1) * (((ceil_div(TOKENS * G, 8) * 8) * (2 * P + S) * 2) + max(SIMDS * KEYS * (((2 * P + S) / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128)) + 8) * 2 + (min(1, max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) - 1) * 2 * SIMDS * (ceil_div(TOKENS * G, 8) * 8) * KEYS * 4), (ceil_div(TOKENS * G, 8) * 8) * (2 * P + S) * 4) + (SIMDS / max(1, ceil_div(TOKENS * G, 8) * (2 * P + S) / 128) * (ceil_div(TOKENS * G, 8) * 8) * 8)))) + (min(TOKENS / 4, 4 / TOKENS) * min(1, 8 / G) * min((2 * P + S) / 128, 256 / (2 * P + S)) * min(SIMDS / TOKENS, TOKENS / SIMDS) * min(1, device.shared_bytes_per_group / (max(TOKENS * 8 * (2 * P + S) * 2, max(KEYS * (2 * P + S) * 4, 8 * (2 * P + S) * 4)) + 8 * 8))) * (max(TOKENS * 8 * (2 * P + S) * 2, max(KEYS * (2 * P + S) * 4, 8 * (2 * P + S) * 4)) + 8 * 8)) + min(1, HEAD_BAND) * (max(TOKENS * 8 * (2 * P + S) * 2, KEYS * (2 * P + S) * 4 + 2 * SIMDS * 8 * KEYS * 4) + 64))
-    launch attention_decode_k8v4_partial_multi when M >= 2 and MATRIX == 1 and TOKENS == 1 and HEAD_BAND == 0 and (2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256) and KEYS % 8 == 0 and max(4 * 8 * (2 * P + S) * 2, KEYS * (2 * P + S) * 4 + (min(1, max(0, G - 8)) * min(1, (2 * P + S) / 256)) * 2 * 8 * 8 * KEYS * 4) + 64 <= device.shared_bytes_per_group:
-        threadgroups (KV * ceil_div(G, 8), PARTS, ceil_div(M, 8 - 4 * (min(1, max(0, G - 8)) * min(1, (2 * P + S) / 256))))
+    launch attention_decode_k8v4_partial_multi when M >= 2 and MATRIX == 1 and TOKENS == 1 and HEAD_BAND == 0 and G > 8 and (2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256) and KEYS % 8 == 0 and MULTI_SHARED <= device.shared_bytes_per_group:
+        threadgroups (KV * ceil_div(G, 8), PARTS, ceil_div(M, 8 - 4 * WIDE_BANDED))
         threads_per_threadgroup (8 * 32, 1, 1)
-        shared_bytes (max(4 * 8 * (2 * P + S) * 2, KEYS * (2 * P + S) * 4 + (min(1, max(0, G - 8)) * min(1, (2 * P + S) / 256)) * 2 * 8 * 8 * KEYS * 4) + 64)
+        shared_bytes (MULTI_SHARED)
     launch attention_decode_k8v4_merge:
         threadgroups (KV * G, M, 1)
         threads_per_threadgroup (2 * P + S, 1, 1)
@@ -1685,17 +1690,17 @@ native attention_decode_k8v4 for metal from "metal/attention_decode_k8v4.metal":
 # wider heads, or 48 KB devices fall back to the MATRIX = 0 vector form.
 native attention_decode_k8v4 for cuda from "cuda/attention_decode_k8v4.cu":
     static (KV, G, P, S, I, U, F, NQ, N, NV, KC, KP, VC, VP, SK, RA, RT, RO, VK)
-    params (arithmetic PARTS in [12, 24, 48, 96, 192, 384] default least where KV * PARTS >= 2 * device.units or PARTS == 384, arithmetic WARPS in [4, 8, 1, 2] default least where WARPS >= 4 and (WARPS == 8 or G % 8 != 0 or G * (2 * P + S) <= 4096),
-        arithmetic form MATRIX in [0, 1] default least where MATRIX == 1 or (2 * P + S) > 256 or G < 4 or G > WARPS * 16 or 2 * WARPS * 32 > device.max_group_threads or max(WARPS * 16 * (2 * P + S), 128 * (2 * P + S)) * 2 + WARPS * (2 * P + S) * 4 + 576 > device.shared_bytes_per_group,
+    params (arithmetic PARTS in [12, 24, 48, 96, 192, 384] default least where KV * PARTS >= device.units or PARTS == 384, arithmetic WARPS in [4, 8, 1, 2] default least where (WARPS == 2 and (2 * P + S) == 256 and G >= 4 and G <= 32 and 512 <= device.max_group_threads and 57920 <= device.shared_bytes_per_group) or (WARPS == 1 and (2 * P + S) == 256 and G >= 4 and G <= 16 and 256 <= device.max_group_threads and 45632 <= device.shared_bytes_per_group and (57920 > device.shared_bytes_per_group or 512 > device.max_group_threads)) or (WARPS >= 4 and (WARPS == 8 or G % 8 != 0 or G * (2 * P + S) <= 4096)),
+        arithmetic form MATRIX in [0, 1] default least where MATRIX == 1 or (2 * P + S) > 256 or G < 4 or G > WARPS * 16 or 2 * WARPS * 32 > device.max_group_threads or max(WARPS * 16 * (2 * P + S), (128 - 64 * min(1, (2 * P + S) / 256)) * (2 * P + S)) * 2 + WARPS * (2 * P + S) * 4 + 576 > device.shared_bytes_per_group,
         arithmetic SLICES in [1, 2, 4, 8] default least where (MATRIX == 1 and SLICES == 1) or (MATRIX == 0 and G % SLICES == 0 and WARPS % SLICES == 0 and ((G / SLICES) * ((2 * P + S) / 32) <= 32 or SLICES == WARPS or G % (2 * SLICES) != 0)),
-        arithmetic STAGES in [2, 3, 4] default 2, arithmetic COLUMNS in [1, 2, 4] default 1, arithmetic QREG in [0, 1] default MATRIX)
-    where NQ == N and RA == 0 and RT == 0 and RO == 0 and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S == 32 or 2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and G % SLICES == 0 and WARPS % SLICES == 0 and (1 + MATRIX) * COLUMNS * WARPS * 32 <= device.max_group_threads and (MATRIX == 1 or (WARPS >= 4 and STAGES == 2 and COLUMNS == 1 and QREG == 0)) and (MATRIX == 1 or (G / SLICES) * ((2 * P + S) / 32) <= 64 or SLICES == 8 or G % (2 * SLICES) != 0) and (MATRIX == 1 or (G + WARPS) * (2 * P + S) * 4 + WARPS * (G / SLICES) * 8 <= device.shared_bytes_per_group) and (MATRIX == 0 or (SLICES == 1 and (QREG == 0 or 2 * P + S <= 256 or COLUMNS >= 2) and G <= WARPS * 16 and min((2 * P + S), 256 * COLUMNS) % (16 * COLUMNS) == 0 and ((2 * P + S) <= 256 or (2 * P + S) % 256 == 0) and ((1 - QREG) * (WARPS * 16 * (2 * P + S) + STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS))) + QREG * max(WARPS * 16 * (2 * P + S), STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS)))) * 2 + WARPS * COLUMNS * (2 * P + S) * 4 + min(1, COLUMNS - 1) * min(1, (2 * P + S) / 257) * 2 * COLUMNS * WARPS * 1024 + 576 <= device.shared_bytes_per_group))
+        arithmetic STAGES in [2, 3, 4] default 2, arithmetic COLUMNS in [1, 2, 4] default greatest where COLUMNS == 1 or (MATRIX == 1 and (WARPS == 1 or WARPS == 2) and (2 * P + S) == 256 and COLUMNS == 4 and 2 * COLUMNS * WARPS * 32 <= device.max_group_threads), arithmetic QREG in [0, 1] default least where (QREG == 0 and MATRIX == 1 and COLUMNS == 4) or (QREG == MATRIX))
+    where NQ == N and RA == 0 and RT == 0 and RO == 0 and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S == 32 or 2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and G % SLICES == 0 and WARPS % SLICES == 0 and (1 + MATRIX) * COLUMNS * WARPS * 32 <= device.max_group_threads and (MATRIX == 1 or (WARPS >= 4 and STAGES == 2 and COLUMNS == 1 and QREG == 0)) and (MATRIX == 1 or (G / SLICES) * ((2 * P + S) / 32) <= 64 or SLICES == 8 or G % (2 * SLICES) != 0) and (MATRIX == 1 or (G + WARPS) * (2 * P + S) * 4 + WARPS * (G / SLICES) * 8 <= device.shared_bytes_per_group) and (MATRIX == 0 or (SLICES == 1 and (QREG == 0 or 2 * P + S <= 256 or COLUMNS >= 2) and G <= WARPS * 16 and min((2 * P + S), 256 * COLUMNS) % (16 * COLUMNS) == 0 and ((2 * P + S) <= 256 or (2 * P + S) % 256 == 0) and ((1 - QREG) * (WARPS * 16 * (2 * P + S) + STAGES * (32 - 16 * min(1, (2 * P + S) / 256)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS))) + QREG * max(WARPS * 16 * (2 * P + S), STAGES * (32 - 16 * min(1, (2 * P + S) / 256)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS)))) * 2 + WARPS * COLUMNS * (2 * P + S) * 4 + min(1, COLUMNS - 1) * min(1, (2 * P + S) / 257) * 2 * COLUMNS * WARPS * 1024 + 576 <= device.shared_bytes_per_group))
     scratch partials bytes (M * KV * G * ceil_div(PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G))) * (2 * P + S) * 4)
     scratch statistics bytes (M * KV * G * ceil_div(PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G))) * 8)
     launch attention_decode_k8v4_partial:
         threadgroups (KV, ceil_div(PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G))), (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G)))
         threads_per_threadgroup ((1 + MATRIX) * COLUMNS * WARPS * 32, 1, 1)
-        shared_bytes ((1 - MATRIX) * ((G + WARPS) * (2 * P + S) * 4 + WARPS * (G / SLICES) * 8) + MATRIX * (((1 - QREG) * (WARPS * 16 * (2 * P + S) + STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS))) + QREG * max(WARPS * 16 * (2 * P + S), STAGES * (32 - 16 * min(1, (2 * P + S) / 257)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS)))) * 2 + WARPS * COLUMNS * (2 * P + S) * 4 + min(1, COLUMNS - 1) * min(1, (2 * P + S) / 257) * 2 * COLUMNS * WARPS * 1024 + 576))
+        shared_bytes ((1 - MATRIX) * ((G + WARPS) * (2 * P + S) * 4 + WARPS * (G / SLICES) * 8) + MATRIX * (((1 - QREG) * (WARPS * 16 * (2 * P + S) + STAGES * (32 - 16 * min(1, (2 * P + S) / 256)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS))) + QREG * max(WARPS * 16 * (2 * P + S), STAGES * (32 - 16 * min(1, (2 * P + S) / 256)) * ((min((2 * P + S), 256) + min(1, COLUMNS - 1) * ((2 * P + S) - min((2 * P + S), 256))) + min((2 * P + S), 256 * COLUMNS)))) * 2 + WARPS * COLUMNS * (2 * P + S) * 4 + min(1, COLUMNS - 1) * min(1, (2 * P + S) / 257) * 2 * COLUMNS * WARPS * 1024 + 576))
     launch attention_decode_k8v4_merge:
         threadgroups (KV * G, M, 1)
         threads_per_threadgroup (2 * P + S, 1, 1)
@@ -1815,7 +1820,7 @@ native attention_decode_k8v4 for cpu from "cpu/attention_decode_k8v4.rs":
 native attention_prefill_k8v4 for metal from "metal/attention_prefill_k8v4.metal":
     static (KV, G, P, S, I, U, F, NQ, N, NV, B, L, KC, KP, VC, VP, SK, RA, RT, RO, VK)
     params (arithmetic QT in [16, 8, 32] default 16, arithmetic HEADS in [16, 8, 4, 2, 1] default greatest where (HEADS <= G or HEADS / 2 < G) and (HEADS >= G or G % HEADS == 0) and (QT * min(HEADS, G) * 4 <= device.max_group_threads / 2 or HEADS == 1), arithmetic SPLIT_GROUPS in [256, 128, 512, 1] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512,
-        arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and B == 0 and L == 1 and KV * ceil_div(G, 16) <= 8 and QT >= 16) reference 0, arithmetic form COISSUE in [0, 1] default 0)
+        arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and L == 1 and KV * ceil_div(G, 16) <= 8 and QT >= 16) reference 0, arithmetic form COISSUE in [0, 1] default 0)
     let SPLIT = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, QT) * KV * ceil_div(G, HEADS)))
     # Larger row grids keep the per-row reserve of the 512-row grid;
     # the fold state and one decoded history round must still fit.
@@ -1826,7 +1831,7 @@ native attention_prefill_k8v4 for metal from "metal/attention_prefill_k8v4.metal
     let WINDOW = SPARE / 256 * 256
     let ROUND = max((SPARE - STATE) / 256 * 256, 256 * (1 - DIRECT))
     let ROUNDS = max(1, DIRECT * min(1, HT * 256 / (WINDOW + 1)) * ceil_div(HT * 256, ROUND))
-    where NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or 2 * P + S == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK == 0 and SK <= 1 and (B == 0 or (DIRECT == 0 and COISSUE == 0 and L == 0)) and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and L <= 1 and (DIRECT == 0 or (L == 1 and KV * ceil_div(G, 16) <= 8)) and (DIRECT == 0 or QT >= 16 or (COISSUE == 1 and 2 * P + S == 512)) and (COISSUE == 0 or (DIRECT == 1 and (2 * P + S == 128 or 2 * P + S == 256 or (2 * P + S == 512 and QT == 8)) and 32 + QT * min(HEADS, G) / 8 * max(1, (2 * P + S) / 256) * (48 + 2 * ((96 - 64 * min(1, (2 * P + S) / 129)) * 16 + 32) + 32 * min(2 * P + S, 256) + 2048 * min(1, (2 * P + S) / 512)) + 65 * 64 + 16 <= device.shared_bytes_per_group)) and (HEADS <= G or HEADS / 2 < G) and QT * min(HEADS, G) * (4 - 2 * DIRECT + 6 * COISSUE + 8 * COISSUE * ((2 * P + S) / 512)) <= device.max_group_threads and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S == 32 or 2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and P % ((2 * P + S) / 32) == 0
+    where NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or 2 * P + S == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK == 0 and SK <= 1 and (B == 0 or (COISSUE == 0 and (L == 0 or device.tensor_ops == 1))) and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and L <= 1 and (DIRECT == 0 or (L == 1 and KV * ceil_div(G, 16) <= 8)) and (DIRECT == 0 or QT >= 16 or (COISSUE == 1 and 2 * P + S == 512)) and (COISSUE == 0 or (DIRECT == 1 and (2 * P + S == 128 or 2 * P + S == 256 or (2 * P + S == 512 and QT == 8)) and 32 + QT * min(HEADS, G) / 8 * max(1, (2 * P + S) / 256) * (48 + 2 * ((96 - 64 * min(1, (2 * P + S) / 129)) * 16 + 32) + 32 * min(2 * P + S, 256) + 2048 * min(1, (2 * P + S) / 512)) + 65 * 64 + 16 <= device.shared_bytes_per_group)) and (HEADS <= G or HEADS / 2 < G) and QT * min(HEADS, G) * (4 - 2 * DIRECT + 6 * COISSUE + 8 * COISSUE * ((2 * P + S) / 512)) <= device.max_group_threads and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S == 32 or 2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and P % ((2 * P + S) / 32) == 0
     scratch queries bytes (ceil_div(M, QT) * QT * KV * G * (2 * P + S) * 2)
     scratch keys bytes (max(M + 32 * DIRECT, COISSUE * (96 - 64 * min(1, (2 * P + S) / 129))) * KV * (2 * P + S) * 2)
     scratch values bytes (max(M + 32 * DIRECT, COISSUE * (96 - 64 * min(1, (2 * P + S) / 129))) * KV * (2 * P + S) * 2)
@@ -1971,15 +1976,21 @@ native attention_prefill_k8v4 for vulkan from "vulkan/attention_prefill_k8v4.com
 # and values (F32) as it absorbs them. W is whole affine groups.
 native attention_prefill_k8v4 for cpu from "cpu/attention_prefill_k8v4.rs":
     static (P, S, I, U, F, NQ, N, NV, KC, KP, VC, VP, SK, RA, RT, RO, VK)
-    params (ROWS in [16, 8, 32, 4] default 16)
-    where NQ <= 1 and RA <= 1 and RT <= 1 and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % AFFINE_GROUP == 0
+    params (ROWS in [32, 16, 8, 4] default 32, arithmetic BF16_TILES in [0, 1] default greatest where BF16_TILES == device.bf16_tiles)
+    where BF16_TILES == device.bf16_tiles and NQ <= 1 and RA <= 1 and RT <= 1 and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % AFFINE_GROUP == 0
     scratch queries bytes (M * KV * G * (2 * P + S) * 4)
     scratch keys bytes (M * KV * (2 * P + S) * 4)
     scratch values bytes (M * KV * (2 * P + S) * 4)
+    scratch k_panels bytes (KV * ceil_div(M, 128) * 256 * (2 * P + S)) when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2
+    scratch v_panels bytes (KV * ceil_div(M, 128) * 256 * (2 * P + S)) when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2
+    scratch kv_meta bytes (KV * ceil_div(M, 128) + 8) when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2
     launch attention_prefill_k8v4_prepare:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (P * 8)
+    launch attention_prefill_k8v4_pack_kv when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2:
+        threadgroups (ceil_div(M, 128), KV, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch attention_prefill_k8v4_attend:
         threadgroups (ceil_div(M, max(1, min(ROWS, M / ceil_div(device.units, KV)))), KV, 1)
         threads_per_threadgroup (1, 1, 1)
@@ -2045,6 +2056,11 @@ native head_l2_clip for cpu from "cpu/head_l2_clip.rs":
 
 const REL_BIAS_PARTS = 16
 const REL_BIAS_MAX_WIDTH = 256
+const REL_BIAS_M4_ROWS = 16
+const REL_BIAS_M4_KEYS = 16
+const REL_BIAS_M4_STAGE_PAD = 8
+const REL_BIAS_M4_RB_COLS = 32
+const REL_BIAS_M4_RB_PITCH = 33
 
 # Attention with in-kernel relative-position bias, LSE-fused static (`SK = 1`)
 # or dynamic per-token (`SK = M`) attention sinks, and optional output gate
@@ -2178,10 +2194,14 @@ native attention_rel_bias for metal from "metal/attention_rel_bias.metal":
     launch attention_rel_bias_merge when M <= VERIFY_ROWS:
         threadgroups (KV * G, M, 1)
         threads_per_threadgroup (32, 1, 1)
-    launch attention_rel_bias_prefill when M > VERIFY_ROWS:
+    launch attention_rel_bias_prefill when M > VERIFY_ROWS and (device.tensor_ops == 0 or W != 128 or dense_bytes(A) != 2):
         threadgroups (KV * G, ceil_div(M, 32), 1)
         threads_per_threadgroup (128, 1, 1)
         shared_bytes (min(128 * (W + 8), 32768))
+    launch attention_rel_bias_prefill_m4 when M > VERIFY_ROWS and device.tensor_ops == 1 and W == 128 and dense_bytes(A) == 2:
+        threadgroups (KV, ceil_div(M, REL_BIAS_M4_ROWS), ceil_div(G, 4))
+        threads_per_threadgroup (min(G, 4) * 32, 1, 1)
+        shared_bytes (max(REL_BIAS_M4_KEYS * (W + REL_BIAS_M4_STAGE_PAD) * 2, min(G, 4) * REL_BIAS_M4_ROWS * REL_BIAS_M4_RB_PITCH * 4))
 
 native attention_rel_bias for cuda from "cuda/attention_rel_bias.cu":
     params (arithmetic ACC_F16 in [0, 1] default 0)

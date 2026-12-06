@@ -106,6 +106,11 @@ impl ResolvedConfigurations {
         }
     }
 
+    /// The kernel cache directory where standing machine measurement records are stored.
+    pub fn kernel_directory(&self) -> &std::path::Path {
+        &self.kernel_directory
+    }
+
     /// The configuration's resolution at its profile's context, held by the caller, resolving the
     /// configuration once for concurrent callers. A resolution is kept by its bundle, its context and the files its packages are at
     /// now: a package is named by its content, which may be in several places or move, so a file

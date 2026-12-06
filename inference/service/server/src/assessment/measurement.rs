@@ -885,6 +885,14 @@ async fn run_job<M: MeasuredMachine>(
     if outcome.is_ok() {
         exclusive.finished();
     }
+    let job_failed = match &outcome {
+        Ok(Ok(failures)) => failures.iter().any(MeasureFailure::fails_job),
+        Ok(Err(_)) | Err(Killed::Hung | Killed::Shutdown) => true,
+        Err(Killed::Preempted) => false,
+    };
+    if recorded > 0 && !job_failed {
+        exclusive.progressed();
+    }
     let mut retiring = (process, exclusive);
     let retired_exit = loop {
         let (process, exclusive) = retiring;

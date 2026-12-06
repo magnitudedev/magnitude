@@ -1853,6 +1853,7 @@ fn custom_model(model_id: ModelId, size_bytes: u64) -> LocalModel {
         drafter: None,
         drafter_pending: false,
         drafter_withheld: false,
+        drafter_withheld_reason: None,
         recommended_drafter: None,
         legacy_aliases: Vec::new(),
         license: None,
@@ -2637,6 +2638,7 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
         CustomModelEnrichment, CustomModelEnrichmentResult, CustomModelFacts,
     };
     let enrichment = super::CandidateEnrichment::default();
+    let env = magnitude_service_contracts::models::AssessmentEnvironmentId("env-1".to_owned());
     let model_id: ModelId = "local:model:aaaaaaaaaaaa".parse().unwrap();
     let result = CustomModelEnrichmentResult {
         variant_of: Some(llama_test_id()),
@@ -2644,14 +2646,14 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
         ..CustomModelEnrichmentResult::default()
     };
     let key = (model_id.clone(), "package_a".to_owned());
-    assert!(enrichment.record(key.clone(), 1, Hub, result.clone()));
-    assert!(enrichment.is_current(&key, 1, Hub));
+    assert!(enrichment.record(key.clone(), 1, env.clone(), Hub, result.clone()));
+    assert!(enrichment.is_current(&key, 1, &env, Hub));
     assert!(
-        !enrichment.is_current(&key, 2, Hub),
+        !enrichment.is_current(&key, 2, &env, Hub),
         "a result is stale once the inputs it was computed from change"
     );
-    assert!(!enrichment.record(key.clone(), 2, Hub, result.clone()));
-    assert!(enrichment.is_current(&key, 2, Hub));
+    assert!(!enrichment.record(key.clone(), 2, env.clone(), Hub, result.clone()));
+    assert!(enrichment.is_current(&key, 2, &env, Hub));
     let origin = LocalModelOrigin::Found {
         source: FoundSource::Folder {
             path: PathBuf::from("/models"),
@@ -2702,6 +2704,7 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
     assert!(enrichment.record(
         (model_id.clone(), "package_b".to_owned()),
         2,
+        env,
         Hub,
         CustomModelEnrichmentResult::default()
     ));
@@ -2763,22 +2766,23 @@ fn a_local_enrichment_answers_until_the_hub_reaching_one_and_never_replaces_it()
         architecture: Some("llama"),
         base_models: &[],
     };
-    assert!(enrichment.record(key.clone(), 1, Local, local.clone()));
+    let env = magnitude_service_contracts::models::AssessmentEnvironmentId("env-1".to_owned());
+    assert!(enrichment.record(key.clone(), 1, env.clone(), Local, local.clone()));
     assert_eq!(enrichment.enrich(&facts), local);
     assert!(
         !enrichment.knows(&facts),
         "a local answer leaves the automatic drafter pending"
     );
-    assert!(enrichment.is_current(&key, 1, Local));
-    assert!(!enrichment.is_current(&key, 1, Hub));
-    assert!(enrichment.record(key.clone(), 1, Hub, hub.clone()));
+    assert!(enrichment.is_current(&key, 1, &env, Local));
+    assert!(!enrichment.is_current(&key, 1, &env, Hub));
+    assert!(enrichment.record(key.clone(), 1, env.clone(), Hub, hub.clone()));
     assert_eq!(enrichment.enrich(&facts), hub);
     assert!(enrichment.knows(&facts));
     assert!(
-        enrichment.is_current(&key, 2, Local),
+        enrichment.is_current(&key, 2, &env, Local),
         "once the Hub has answered, the local pass leaves the model to it"
     );
-    assert!(!enrichment.record(key.clone(), 2, Local, local));
+    assert!(!enrichment.record(key.clone(), 2, env, Local, local));
     assert_eq!(
         enrichment.enrich(&facts),
         hub,
@@ -3015,9 +3019,21 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
         reach: super::Reach::Hub,
         weights: None,
     };
+    let env = fixture.assessor.environment();
+    let plain = fixture
+        .candidates
+        .assess_in(&env, &target.material, None, magnitude_engine::options::ModelMethod::Plain)
+        .await
+        .expect("plain assessment");
     let offered = fixture
         .candidates
-        .next_to_model(&target, None, &crate::assessment::inspection_progress::InspectionProgress::silent())
+        .next_to_model(
+            &env,
+            &target,
+            &plain.profile,
+            None,
+            &crate::assessment::inspection_progress::InspectionProgress::silent(),
+        )
         .await
         .expect("drafters next to the model");
     assert_eq!(
@@ -5369,7 +5385,7 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
         target.material.target_shards
     );
     let checked = candidates
-        .chosen_candidate(&target, &dflash_ref, &[])
+        .chosen_candidate(&candidates.assessor.environment(), &target, &dflash_ref, &[])
         .await
         .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
     assert!(
@@ -5445,7 +5461,7 @@ async fn built_in_heads_fitting_when_curated_drafter_does_not_clears_drafter_wit
         "built-in MTP heads remain automatic when DFlash doesn't fit: {enriched:#?}"
     );
     assert!(
-        !enriched.drafter_withheld,
+        !enriched.drafter_withheld(),
         "drafter_withheld must be false when BuiltIn MTP heads are automatic: {enriched:#?}"
     );
 }
@@ -6391,21 +6407,39 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
 /// soon, every model still waiting is released to serve as before.
 #[test]
 fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
+    use magnitude_service_contracts::models::{AssessmentEnvironmentId, DrafterWithheldReason};
     use magnitude_service_models::CustomModelEnrichment;
     let knows = |enrichment: &super::CandidateEnrichment, model: &ModelId| {
         CustomModelEnrichment::knows_explore_drafter_fit(enrichment, model)
     };
     let enrichment = super::CandidateEnrichment::default();
     let model = qwen_catalog_id();
+    let env_pending = AssessmentEnvironmentId("env-pending".to_owned());
+    let env_measured = AssessmentEnvironmentId("env-measured".to_owned());
     assert!(!knows(&enrichment, &model));
-    assert!(enrichment.record_explore_drafter_withheld(model.clone(), false));
+    assert!(enrichment.record_explore_drafter_withheld(model.clone(), env_pending.clone(), None));
     assert!(knows(&enrichment, &model));
-    assert!(!enrichment.record_explore_drafter_withheld(model.clone(), false));
-    assert!(enrichment.record_explore_drafter_withheld(model.clone(), true));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured));
+    assert!(!enrichment.record_explore_drafter_withheld(
+        model.clone(),
+        env_pending.clone(),
+        None
+    ));
+    assert!(enrichment.record_explore_drafter_withheld(
+        model.clone(),
+        env_measured.clone(),
+        Some(DrafterWithheldReason::NotFasterOnThisMachine)
+    ));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured));
     assert!(CustomModelEnrichment::explore_drafter_withheld(
         &enrichment,
         &model
     ));
+    assert_eq!(
+        CustomModelEnrichment::explore_drafter_withheld_reason(&enrichment, &model),
+        Some(DrafterWithheldReason::NotFasterOnThisMachine)
+    );
 
     let unreachable = super::CandidateEnrichment::default();
     let other = qwen_catalog_id();
@@ -6413,6 +6447,212 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
     assert!(unreachable.record_explore_drafter_fits_unreachable());
     assert!(!unreachable.record_explore_drafter_fits_unreachable());
     assert!(knows(&unreachable, &other));
+}
+
+/// Startup `Pending` -> `assessor.adopt(Measured)` re-evaluates Explore drafter admission and
+/// flips the withholding decision automatically when measured speeds show the drafter does not
+/// speed up decoding on this machine (and admits it again if a faster measured environment is
+/// adopted).
+#[tokio::test(flavor = "multi_thread")]
+async fn explore_drafter_admission_re_evaluates_on_environment_adoption() {
+    use magnitude_engine::assessment::{AssessmentSetup, Measurements};
+    use magnitude_executor::assessment::{
+        ChainCost, ExecutorCosts, HISTORY_LAYOUTS, HistoryCosts, MatrixCosts, MeasuredCost,
+        Placement, Placements, Priced, RouteCosts, WeightRate,
+    };
+    use magnitude_service_contracts::models::DrafterWithheldReason;
+    use magnitude_service_models::ModelDomainResolver;
+
+    let make_costs = |weight_bps: f64, flops: f64| -> ExecutorCosts {
+        let cost = |value| MeasuredCost {
+            value,
+            interval: None,
+            samples: 1,
+        };
+        let route = seismic::NativeKind {
+            backend: seismic::BackendName::Cpu,
+            id: 0,
+        };
+        let rate = WeightRate {
+            bytes_per_second: cost(weight_bps),
+            features: 16384,
+        };
+        let matrix = MatrixCosts {
+            flops: cost(flops),
+            features: 16384,
+        };
+        ExecutorCosts {
+            placements: Placements {
+                device: Placement::along(route),
+                upload: Placement::along(route),
+                host: Placement::along(route),
+            },
+            first: RouteCosts {
+                route,
+                activation: rate,
+                formats: Vec::new(),
+            },
+            routes: Vec::new(),
+            activation_matrix: Some(matrix),
+            decode_line: None,
+            matrices: Vec::new(),
+            dense: HistoryCosts::new(HISTORY_LAYOUTS[0], Vec::new()).expect("dense history"),
+            affine: HistoryCosts::new(HISTORY_LAYOUTS[1], Vec::new()).expect("affine history"),
+            chain: ChainCost {
+                timing: seismic::measure::Timing {
+                    median: 1.2 * 8.0 * 5e-6,
+                    interval: None,
+                    samples: 8,
+                },
+                layers: 8,
+                calls: vec![seismic::measure::pricing::Work::default()],
+            },
+            launch_seconds: cost(5e-6),
+            step_pipelined_seconds: cost(50e-6),
+            step_round_trip_seconds: cost(150e-6),
+            unobtainable: Vec::new(),
+        }
+    };
+    let make_record = |case_id: u64| {
+        vec![(
+            seismic::PointKey {
+                subject: seismic::PointSubject::Host(seismic::PhysicalIdentity::Host {
+                    machine: "test".to_owned(),
+                }),
+                kernels: Vec::new(),
+                configuration: BTreeMap::new(),
+                point: BTreeMap::from([("case".to_owned(), case_id)]),
+            },
+            seismic::measure::Record::Measured(seismic::measure::Timing {
+                median: 1e-3,
+                interval: None,
+                samples: 1,
+            }),
+        )]
+    };
+
+    let fixture = fixture_from(
+        Vec::new(),
+        LocalModelsConfiguration::default(),
+        false,
+        BTreeMap::new(),
+        true,
+        cpu_environment(),
+    )
+    .await;
+    let resolver = ModelDomainResolver::new(
+        Arc::clone(&fixture.models),
+        fixture.assessor.release_catalog().catalog().clone(),
+    );
+    let model_id = qwen_catalog_id();
+    fixture.candidates.start_enrichment(Arc::clone(&resolver));
+
+    let wait_until = |pred: Box<dyn Fn() -> bool + Send>| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if pred() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for explore drafter admission update"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+
+    // 1. Under Pending measurements, both plain and DFlash fit, so DFlash is admitted.
+    {
+        let resolver = Arc::clone(&resolver);
+        let model_id = model_id.clone();
+        wait_until(Box::new(move || resolver.knows_explore_drafter_fit(&model_id))).await;
+    }
+    assert_eq!(resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(!resolver.explore_drafter_withheld(&model_id));
+
+    // 2. Adopt a Measured environment whose compute throughput is heavily compute-bound (low
+    //    matrix FLOPs, high memory bandwidth), so batched speculative verification + drafting is
+    //    slower than plain decode. `run_explore_drafter_fits` must wake up and flip withholding
+    //    automatically to `NotFasterOnThisMachine`.
+    let structure = Arc::clone(&fixture.assessor.environment().setup.structure);
+    let slow_setup = AssessmentSetup {
+        structure: Arc::clone(&structure),
+        measurements: Measurements::Measured {
+            costs: Arc::new(make_costs(300e9, 1e9)),
+            records: Arc::new(make_record(1)),
+            pending: false,
+            streamed: Priced::Unavailable("resident test".to_owned()),
+        },
+    };
+    assert!(
+        fixture.assessor.adopt(slow_setup).is_some(),
+        "adopting measured environment must advance environment ID"
+    );
+
+    {
+        let resolver = Arc::clone(&resolver);
+        let model_id = model_id.clone();
+        wait_until(Box::new(move || {
+            resolver.explore_drafter_withheld_reason(&model_id)
+                == Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        }))
+        .await;
+    }
+    assert!(resolver.explore_drafter_withheld(&model_id));
+    assert!(matches!(
+        resolver
+            .assessment_configuration(&magnitude_service_contracts::models::ModelAssessmentSubject {
+                model_id: model_id.clone(),
+            })
+            .expect("assessment configuration")
+            .bundle,
+        ServableModelBundle::Standalone { .. }
+    ));
+
+    // Drafter listing also reflects the speed-based withholding while keeping the candidate bound
+    // so manual override remains available.
+    let listed = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: model_id.clone(),
+            other: None,
+        })
+        .await
+        .expect("drafter candidates")
+        .candidates;
+    let curated = listed
+        .iter()
+        .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
+        .expect("curated DFlash candidate listed");
+    assert!(is_bound(&curated.verdict));
+    assert!(!curated.automatic);
+    assert_eq!(
+        curated.withheld_reason,
+        Some(DrafterWithheldReason::NotFasterOnThisMachine)
+    );
+
+    // 3. Adopt a fast memory-bound Measured environment: DFlash delivers a clear speedup and is
+    //    automatically re-admitted!
+    let fast_setup = AssessmentSetup {
+        structure,
+        measurements: Measurements::Measured {
+            costs: Arc::new(make_costs(300e9, 20e12)),
+            records: Arc::new(make_record(2)),
+            pending: false,
+            streamed: Priced::Unavailable("resident test".to_owned()),
+        },
+    };
+    assert!(fixture.assessor.adopt(fast_setup).is_some());
+    {
+        let resolver = Arc::clone(&resolver);
+        let model_id = model_id.clone();
+        wait_until(Box::new(move || {
+            resolver.explore_drafter_withheld_reason(&model_id).is_none()
+        }))
+        .await;
+    }
+    assert!(!resolver.explore_drafter_withheld(&model_id));
+    fixture.candidates.shutdown();
 }
 
 /// What an assessment concludes from a header: its fingerprint and its whole header's verdict.

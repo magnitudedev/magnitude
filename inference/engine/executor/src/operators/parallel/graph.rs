@@ -206,6 +206,8 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
             &[
                 dimensions.as_slice(),
                 &[
+                    ("PT", Dim::from(1)),
+                    ("NM", dense_numbers.hidden.clone()),
                     ("GS", gate.operands.scale.extent.clone()),
                     ("US", up.operands.scale.extent.clone()),
                     ("GB", gate.operands.bound.extent.clone()),

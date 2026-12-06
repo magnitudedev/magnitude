@@ -19,8 +19,8 @@
 #define KERNEL_W0 SEISMIC_EXPERT_UP
 #define KERNEL_W1 SEISMIC_EXPERT_DOWN
 #include "lib/core/activation.glsl"
-#include "lib/routed/routed.glsl"
 #include "lib/streaming/control.glsl"
+#include "lib/routed/routed.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
 #error "routed_experts_up requires a bf16 or f16 activation"
@@ -39,15 +39,23 @@
 #define PROJECTION_GEMM_TN EXPERTS_TN
 #define PROJECTION_GEMM_WM EXPERTS_WM
 #define PROJECTION_GEMM_WN EXPERTS_WN
+#define PROJECTION_GEMM_WIDE_K 1
 #include "lib/projection/gemm.glsl"
+
+#define EXPERTS_CAN_COALESCE (EXPERTS_TM > uint(SEISMIC_DIM_T) \
+    && SEISMIC_ORDER_STRIDE_0 == SEISMIC_DIM_T * SEISMIC_ORDER_STRIDE_1 \
+    && SEISMIC_RESULT_0_STRIDE_0 == SEISMIC_DIM_T * SEISMIC_RESULT_0_STRIDE_1)
 
 void routed_experts_up_grids() {
     routed_expert_grids(uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROWS))),
-        uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_USED))), uint(SEISMIC_DIM_T),
-        (uint(SEISMIC_DIM_T) + EXPERTS_TM - 1u) / EXPERTS_TM, (uint(SEISMIC_DIM_F) + EXPERTS_TN - 1u) / EXPERTS_TN,
-        (uint(SEISMIC_DIM_H) + EXPERTS_TN - 1u) / EXPERTS_TN, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGE_GRID),
-        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPAND_GRID), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_QUANTIZE_GRID),
-        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_DOWN_GRID));
+        uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_USED))), uint(SEISMIC_DIM_T), EXPERTS_TM,
+        (uint(SEISMIC_DIM_F) + EXPERTS_TN - 1u) / EXPERTS_TN, (uint(SEISMIC_DIM_H) + EXPERTS_TN - 1u) / EXPERTS_TN,
+        EXPERTS_CAN_COALESCE, SEISMIC_DIM_X, SEISMIC_PTR(SEISMIC_BUFFER_MAP), SEISMIC_MAP_STRIDE_0,
+        SEISMIC_MAP_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0,
+        SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS), SEISMIC_BLOCKS_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_ORDER),
+        SEISMIC_ORDER_STRIDE_0, SEISMIC_ORDER_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SPANS),
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGE_GRID), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPAND_GRID),
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_QUANTIZE_GRID), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_DOWN_GRID));
 }
 
 // The source the layer's map holds expert `expert` in for the step
@@ -79,16 +87,18 @@ void routed_experts_up_quantize() {
 }
 
 void routed_experts_up_expand() {
-    packets_stage_tables();
     const uint64_t tile_rows = SEISMIC_DIM_T;
-    uint64_t block, subtile;
-    seismic_split(gl_WorkGroupID.y, (uint(tile_rows) + EXPERTS_TM - 1u) / EXPERTS_TM, block, subtile);
-    const uint tm_index = uint(subtile);
+    uint64_t block;
+    uint tm_index, span_blocks;
+    routed_expert_span(gl_WorkGroupID.y, uint(tile_rows), EXPERTS_TM, EXPERTS_CAN_COALESCE, SEISMIC_DIM_X,
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SPANS), block, tm_index, span_blocks);
     const int expert = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS) + block * SEISMIC_BLOCKS_STRIDE_0 * 4ul);
     const int slot = EXPERTS_SLOT(expert);
     if (slot == -1)
         return;
+    packets_stage_tables();
     const uint hidden = uint(SEISMIC_DIM_H);
+    const uint span_rows = span_blocks * uint(tile_rows);
     const uint64_t order = SEISMIC_PTR(SEISMIC_BUFFER_ORDER) + block * SEISMIC_ORDER_STRIDE_0 * 4ul;
 #if PACKETS_OPERANDS_NVFP4(SEISMIC_EXPERT_UP)
     const projection_prologue x = projection_grouped(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
@@ -105,22 +115,27 @@ void routed_experts_up_expand() {
         projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,
             uint64_t(expert)),
         1.0);
-    const uint live = routed_block_rows(order, SEISMIC_ORDER_STRIDE_1, uint(tile_rows));
-    projection_gemm(PACKETS_W0, x, out_, up, uint(tile_rows),
+    const uint64_t last_order = SEISMIC_PTR(SEISMIC_BUFFER_ORDER)
+        + (block + uint64_t(span_blocks - 1u)) * SEISMIC_ORDER_STRIDE_0 * 4ul;
+    const uint live = (span_blocks - 1u) * uint(tile_rows)
+        + routed_block_rows(last_order, SEISMIC_ORDER_STRIDE_1, uint(tile_rows));
+    projection_gemm(PACKETS_W0, x, out_, up, span_rows,
         uint(SEISMIC_DIM_F), hidden, tm_index, gl_WorkGroupID.x, live);
 }
 
 void routed_experts_up_down() {
-    packets_stage_tables();
     const uint64_t tile_rows = SEISMIC_DIM_T;
-    uint64_t block, subtile;
-    seismic_split(gl_WorkGroupID.y, (uint(tile_rows) + EXPERTS_TM - 1u) / EXPERTS_TM, block, subtile);
-    const uint tm_index = uint(subtile);
+    uint64_t block;
+    uint tm_index, span_blocks;
+    routed_expert_span(gl_WorkGroupID.y, uint(tile_rows), EXPERTS_TM, EXPERTS_CAN_COALESCE, SEISMIC_DIM_X,
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SPANS), block, tm_index, span_blocks);
     const int expert = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS) + block * SEISMIC_BLOCKS_STRIDE_0 * 4ul);
     const int slot = EXPERTS_SLOT(expert);
     if (slot == -1)
         return;
+    packets_stage_tables();
     const uint features = uint(SEISMIC_DIM_F);
+    const uint span_rows = span_blocks * uint(tile_rows);
     const uint64_t bytes = uint64_t(ELEMENT_BYTES(ROUTED_ACT));
     const projection_prologue x = projection_plain(ROUTED_ACT,
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT) + block * tile_rows * SEISMIC_DIM_F * bytes, SEISMIC_DIM_F, 1ul,
@@ -130,8 +145,10 @@ void routed_experts_up_down() {
     const projection_epilogue out_ = projection_store(
         out_offset(SEISMIC_RESULT_0_OUT, block * SEISMIC_RESULT_0_STRIDE_0), SEISMIC_RESULT_0_STRIDE_1,
         SEISMIC_RESULT_0_STRIDE_2, 0ul);
-    const uint live = routed_block_rows(SEISMIC_PTR(SEISMIC_BUFFER_ORDER) + block * SEISMIC_ORDER_STRIDE_0 * 4ul,
-        SEISMIC_ORDER_STRIDE_1, uint(tile_rows));
-    projection_gemm(PACKETS_W1, x, out_, down, uint(tile_rows),
+    const uint64_t last_order = SEISMIC_PTR(SEISMIC_BUFFER_ORDER)
+        + (block + uint64_t(span_blocks - 1u)) * SEISMIC_ORDER_STRIDE_0 * 4ul;
+    const uint live = (span_blocks - 1u) * uint(tile_rows)
+        + routed_block_rows(last_order, SEISMIC_ORDER_STRIDE_1, uint(tile_rows));
+    projection_gemm(PACKETS_W1, x, out_, down, span_rows,
         uint(SEISMIC_DIM_H), features, tm_index, gl_WorkGroupID.x, live);
 }

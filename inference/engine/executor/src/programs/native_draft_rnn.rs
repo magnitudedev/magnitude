@@ -30,13 +30,120 @@ use magnitude_kernels::{
 };
 use magnitude_state::LayerRef;
 use seismic::{
-    BoundNativeGraphPlan, Charges, Device, Element, NativeGraphFamily, NativeGraphFamilySlot,
-    NativeGraphPlan, NativeKernel, NativePort, NativeQueue, Tensor,
+    BoundNativeGraphPlan, Charges, Device, Element, NativeExecutionArena, NativeGraphFamily,
+    NativeGraphFamilySlot, NativeGraphPlan, NativeKernel, NativePort, NativeQueue, Tensor,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 type ProjectKey = (Element, Element, Element, u64, u64, u64, u64);
+type RnnKvShapes = Vec<(u64, u32)>;
+
+/// Maximum cached entries per RNN DSpark graph cache so varying chunk sizes,
+/// span counts, or proposal counts stay strictly O(1).
+const MAX_RNN_INJECT_CACHE: usize = 2;
+const MAX_RNN_BLOCK_CACHE: usize = 4;
+const MAX_RNN_MARKOV_CACHE: usize = 4;
+
+/// Authoritative device-memory budget for an RNN DSpark drafter, shared by
+/// `certify_draft_family`, `PreparedDraftGraphs::binding_constant_allocations`,
+/// and `BoundDraftGraphs::constant_bytes`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RnnDraftBudget {
+    /// Byte extents of the eagerly allocated Markov GPU weight/bias tensors.
+    pub(crate) markov_tensors: Vec<u64>,
+    /// Single shared [`NativeExecutionArena`] eagerly allocated at bind time
+    /// and reused across all 6 sealed graph caches via `new_slot_in`.
+    pub(crate) workspace_arena_bytes: u64,
+    /// Bounded lazy reserve for per-graph I/O upload/output tensors preserved
+    /// on the head component's binding claim via `fit_allocated_with_reserve`.
+    pub(crate) runtime_scratch_bytes: u64,
+}
+
+impl RnnDraftBudget {
+    pub(crate) fn of(
+        draft: &DraftDefinition,
+        hidden: u64,
+        max_entry: u64,
+        max_slots: u64,
+        max_proposals: u64,
+        max_spans: u64,
+    ) -> Self {
+        let mut markov_tensors = Vec::new();
+        if let DraftMethod::DSpark {
+            markov: MarkovHead::RnnHidden(cfg),
+            ..
+        } = &draft.method
+        {
+            let r = cfg.rank;
+            let r3 = r.saturating_mul(3);
+            for bytes in [
+                r3.saturating_mul(r).saturating_mul(2),      // w_h_gpu (BF16)
+                r3.saturating_mul(r).saturating_mul(2),      // w_e_gpu (BF16)
+                r3.saturating_mul(hidden).saturating_mul(2), // w_x_gpu (BF16)
+                r3.saturating_mul(hidden).saturating_mul(2), // w_frnn_gpu (BF16)
+                r3.saturating_mul(4),                        // rnn_b_gpu (F32)
+                hidden.saturating_mul(r).saturating_mul(2),  // hidden_out_w_gpu (BF16)
+                hidden.saturating_mul(4),                    // hidden_out_b_gpu (F32)
+            ] {
+                if bytes > 0 {
+                    markov_tensors.push(bytes);
+                }
+            }
+        }
+        let layers = draft.blocks.len() as u64;
+        let block_rows = max_slots.saturating_mul(max_proposals.saturating_add(1));
+        let workspace_arena_bytes = max_entry
+            .saturating_mul(hidden)
+            .saturating_mul(4)
+            .saturating_mul(layers.saturating_add(4))
+            .saturating_add(block_rows.saturating_mul(hidden).saturating_mul(4));
+        let inject_io = max_entry
+            .saturating_mul(hidden)
+            .saturating_mul(2)
+            .saturating_mul(layers.max(1))
+            .saturating_add(max_entry.saturating_mul(16u64.saturating_add(layers.saturating_mul(4))));
+        let block_io = block_rows
+            .saturating_mul(hidden)
+            .saturating_mul(8)
+            .saturating_add(
+                block_rows
+                    .saturating_mul(max_spans.max(1))
+                    .saturating_mul(8)
+                    .saturating_mul(layers.max(1)),
+            );
+        let markov_io = block_rows.saturating_mul(hidden).saturating_mul(8);
+        let runtime_scratch_bytes = inject_io
+            .saturating_mul(MAX_RNN_INJECT_CACHE as u64)
+            .saturating_add(block_io.saturating_mul(MAX_RNN_BLOCK_CACHE as u64))
+            .saturating_add(markov_io.saturating_mul(MAX_RNN_MARKOV_CACHE as u64));
+        Self {
+            markov_tensors,
+            workspace_arena_bytes,
+            runtime_scratch_bytes,
+        }
+    }
+
+    pub(crate) fn allocations(&self) -> Vec<u64> {
+        let mut allocs = self.markov_tensors.clone();
+        if self.workspace_arena_bytes > 0 {
+            allocs.push(self.workspace_arena_bytes);
+        }
+        if self.runtime_scratch_bytes > 0 {
+            allocs.push(self.runtime_scratch_bytes);
+        }
+        allocs
+    }
+
+    pub(crate) fn total_bytes(&self) -> Result<u64, String> {
+        self.allocations()
+            .into_iter()
+            .try_fold(0u64, |acc, b| {
+                acc.checked_add(b)
+                    .ok_or_else(|| "RNN draft binding constant bytes overflow".to_owned())
+            })
+    }
+}
 
 fn invalid(message: impl Into<String>) -> SubmitError {
     SubmitError::Invariant(InvariantError {
@@ -55,12 +162,12 @@ fn bf16_tensor(charges: &Charges, shape: &[u64], values: &[f32]) -> Result<Tenso
         .map(|v| ((v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1))) >> 16) as u16)
         .flat_map(|b| b.to_le_bytes())
         .collect();
-    Tensor::from_host(charges, Element::bf16(), shape, &bytes).map_err(device_err)
+    Tensor::from_host(charges, Element::bf16(), shape, &bytes).map_err(SubmitError::from_tensor)
 }
 
 fn f32_tensor(charges: &Charges, shape: &[u64], values: &[f32]) -> Result<Tensor, SubmitError> {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    Tensor::from_host(charges, Element::f32(), shape, &bytes).map_err(device_err)
+    Tensor::from_host(charges, Element::f32(), shape, &bytes).map_err(SubmitError::from_tensor)
 }
 
 fn act_bytes(elem: Element, values: &[f32]) -> Result<Vec<u8>, SubmitError> {
@@ -109,7 +216,7 @@ fn rotary_tables(rotary: &Rotary, head_dim: u64) -> (u64, u64, u64, u64, Vec<i32
 
 fn i32_tensor(charges: &Charges, shape: &[u64], values: &[i32]) -> Result<Tensor, SubmitError> {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(device_err)
+    Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(SubmitError::from_tensor)
 }
 
 fn read_f32(t: &Tensor) -> Result<Vec<f32>, SubmitError> {
@@ -510,6 +617,7 @@ pub(crate) struct PreparedRnnDraft {
     pub(crate) active_vocab: u64,
     pub(crate) hidden: u64,
     pub(crate) layer_history: Vec<(u64, u32)>,
+    pub(crate) budget: RnnDraftBudget,
     device: Device,
 }
 
@@ -520,14 +628,24 @@ impl PreparedRnnDraft {
         active_vocab: u64,
         hidden: u64,
         layer_history: Vec<(u64, u32)>,
+        budget: RnnDraftBudget,
     ) -> Self {
         Self {
             draft,
             active_vocab,
             hidden,
             layer_history,
+            budget,
             device: device.clone(),
         }
+    }
+
+    pub(crate) fn binding_constant_allocations(&self) -> Vec<u64> {
+        self.budget.allocations()
+    }
+
+    pub(crate) fn binding_constant_bytes(&self) -> Result<u64, String> {
+        self.budget.total_bytes()
     }
 
     pub(crate) fn bind(
@@ -920,8 +1038,11 @@ impl PreparedRnnDraft {
             .ok(),
             _ => None,
         };
-        let empty_f32 =
-            Tensor::from_host(charges, Element::f32(), &[0], &[]).map_err(device_err)?;
+        let empty_f32 = Tensor::from_host(charges, Element::f32(), &[0], &[])
+            .map_err(SubmitError::from_tensor)?;
+        let workspace_arena =
+            NativeExecutionArena::new(charges, self.budget.workspace_arena_bytes)
+                .map_err(SubmitError::from_tensor)?;
 
         let num_layers = self.draft.blocks.len();
         Ok(BoundRnnDraft {
@@ -933,12 +1054,14 @@ impl PreparedRnnDraft {
             readout_project,
             top_k_kernel,
             conf_kernel,
+            workspace_arena,
             lm_select_graphs: Mutex::new(HashMap::new()),
             markov_prep_graphs: Mutex::new(HashMap::new()),
             markov_step_graphs: Mutex::new(HashMap::new()),
             markov_chain_graphs: Mutex::new(HashMap::new()),
             inject_graphs: Mutex::new(HashMap::new()),
             block_graphs: Mutex::new(HashMap::new()),
+            kernels: DraftKernels::default(),
             empty_f32,
             projects,
             mask_emb,
@@ -989,6 +1112,42 @@ struct MarkovWeights {
     gate_kernel: Option<NativeKernel<rnn_markov_gate::Entry>>,
 }
 
+/// The kernels the inject and block graphs launch, each prepared once per draft. Their statics
+/// are the model's dimensions, never a graph key's rows or spans, so a graph for a new key
+/// (`spans` grows with the context) launches kernels already prepared instead of decoding and
+/// specializing every kernel of every layer again on the request's path.
+#[derive(Default)]
+struct DraftKernels {
+    prepared: Mutex<HashMap<DraftKernelKey, Box<dyn std::any::Any + Send + Sync>>>,
+}
+
+/// A prepared kernel's identity: its entry, its element bindings and its statics.
+type DraftKernelKey = (&'static str, Vec<(&'static str, Element)>, Vec<(&'static str, u64)>);
+
+impl DraftKernels {
+    fn prepare<E: seismic::Entry + 'static>(
+        &self,
+        device: &Device,
+        entry: seismic::BoundEntry<E>,
+        statics: &[(&'static str, u64)],
+    ) -> Result<NativeKernel<E>, String>
+    where
+        NativeKernel<E>: Send + Sync,
+    {
+        let key = (E::NAME, entry.elements().to_vec(), statics.to_vec());
+        let mut prepared = self.prepared.lock().expect("draft kernels lock");
+        if let Some(kernel) = prepared.get(&key) {
+            let kernel = kernel
+                .downcast_ref::<NativeKernel<E>>()
+                .expect("a draft kernel key names its entry");
+            return Ok(kernel.clone());
+        }
+        let kernel = prepare_kernel(device, entry, statics)?;
+        prepared.insert(key, Box::new(kernel.clone()));
+        Ok(kernel)
+    }
+}
+
 pub(crate) struct BoundRnnDraft {
     prepared: PreparedRnnDraft,
     weights: HashMap<WeightRole, BoundWeight>,
@@ -998,12 +1157,17 @@ pub(crate) struct BoundRnnDraft {
     readout_project: Option<NativeKernel<readout_project_rows::Entry>>,
     top_k_kernel: Option<NativeKernel<draft_top_k::Entry>>,
     conf_kernel: Option<NativeKernel<token_confidence::Entry>>,
+    /// Single pre-allocated workspace arena shared across all 6 sealed graph
+    /// caches via `NativeGraphFamily::new_slot_in` so draft execution never
+    /// lazily allocates device workspaces at request time.
+    workspace_arena: NativeExecutionArena,
     lm_select_graphs: Mutex<HashMap<u64, BoundLmSelectGraph>>,
     markov_prep_graphs: Mutex<HashMap<(u64, u64), BoundMarkovPrepGraph>>,
     markov_step_graphs: Mutex<HashMap<u64, BoundMarkovStepGraph>>,
     markov_chain_graphs: Mutex<HashMap<(u64, u64), BoundMarkovChainGraph>>,
-    inject_graphs: Mutex<HashMap<(u64, Element), BoundInjectGraph>>,
-    block_graphs: Mutex<HashMap<(u64, u64, Element), BoundBlockGraph>>,
+    inject_graphs: Mutex<HashMap<(u64, Element, RnnKvShapes), BoundInjectGraph>>,
+    block_graphs: Mutex<HashMap<(u64, u64, Element, RnnKvShapes), BoundBlockGraph>>,
+    kernels: DraftKernels,
     empty_f32: Tensor,
     projects: HashMap<ProjectKey, NativeKernel<project_rows::Entry>>,
     mask_emb: Vec<f32>,
@@ -1017,6 +1181,51 @@ pub(crate) struct BoundRnnDraft {
 }
 
 impl BoundRnnDraft {
+    pub(crate) fn runtime_scratch_bytes(&self) -> u64 {
+        self.prepared.budget.runtime_scratch_bytes
+    }
+
+    pub(crate) fn constant_bytes(&self) -> Result<u64, &'static str> {
+        let mut total = 0u64;
+        for t in [
+            &self.markov.w_h_gpu,
+            &self.markov.w_e_gpu,
+            &self.markov.w_x_gpu,
+            &self.markov.w_frnn_gpu,
+            &self.markov.rnn_b_gpu,
+            &self.markov.hidden_out_w_gpu,
+            &self.markov.hidden_out_b_gpu,
+        ] {
+            total = total
+                .checked_add(t.storage_bytes())
+                .ok_or("RNN draft constant charge overflows")?;
+        }
+        total = total
+            .checked_add(self.workspace_arena.bytes())
+            .and_then(|v| v.checked_add(self.prepared.budget.runtime_scratch_bytes))
+            .ok_or("RNN draft constant charge overflows")?;
+        Ok(total)
+    }
+
+    fn new_slot(&self, family: &NativeGraphFamily) -> Result<NativeGraphFamilySlot, SubmitError> {
+        let required = family.workspace_bytes();
+        if required <= self.workspace_arena.bytes() {
+            family
+                .new_slot_in(&self.charges, &self.workspace_arena, &[])
+                .map_err(SubmitError::from_workflow)
+        } else {
+            if self.workspace_arena.bytes() > 0 {
+                tracing::warn!(
+                    required,
+                    arena_bytes = self.workspace_arena.bytes(),
+                    "RNN draft family workspace exceeded pre-allocated arena; falling back to standalone slot"
+                );
+            }
+            family
+                .new_slot(&self.charges, &[])
+                .map_err(SubmitError::from_tensor)
+        }
+    }
     fn project_gpu(&self, input: &[f32], rows: usize, w: &BoundWeight) -> Result<Vec<f32>, SubmitError> {
         if rows == 0 {
             return Ok(Vec::new());
@@ -1232,23 +1441,26 @@ impl BoundRnnDraft {
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
                 .bind_static(&self.charges, &bind_refs)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from_call)?;
             let family = NativeGraphFamily::with_launches(
                 std::slice::from_ref(&plan),
                 &[vec![plan.clone()]],
                 1,
                 &[],
             )
-            .map_err(device_err)?;
-            let slot = family.new_slot(&self.charges, &[]).map_err(device_err)?;
-            let src_buf =
-                Tensor::upload(&self.charges, Element::bf16(), &[m, k]).map_err(device_err)?;
-            let cand_buf =
-                Tensor::zeros(&self.charges, Element::i32(), &[m, 2]).map_err(device_err)?;
-            let unary_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[m, 1]).map_err(device_err)?;
-            let conf_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[m]).map_err(device_err)?;
+            .map_err(SubmitError::from_workflow)?;
+            if cache.len() >= MAX_RNN_MARKOV_CACHE {
+                cache.clear();
+            }
+            let slot = self.new_slot(&family)?;
+            let src_buf = Tensor::upload(&self.charges, Element::bf16(), &[m, k])
+                .map_err(SubmitError::from_tensor)?;
+            let cand_buf = Tensor::zeros(&self.charges, Element::i32(), &[m, 2])
+                .map_err(SubmitError::from_tensor)?;
+            let unary_buf = Tensor::zeros(&self.charges, Element::f32(), &[m, 1])
+                .map_err(SubmitError::from_tensor)?;
+            let conf_buf = Tensor::zeros(&self.charges, Element::f32(), &[m])
+                .map_err(SubmitError::from_tensor)?;
             cache.insert(
                 m,
                 BoundLmSelectGraph {
@@ -1430,23 +1642,26 @@ impl BoundRnnDraft {
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
                 .bind_static(&self.charges, &bind_refs)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from_call)?;
             let family = NativeGraphFamily::with_launches(
                 std::slice::from_ref(&plan),
                 &[vec![plan.clone()]],
                 1,
                 &[],
             )
-            .map_err(device_err)?;
-            let slot = family.new_slot(&self.charges, &[]).map_err(device_err)?;
-            let frnn_buf =
-                Tensor::upload(&self.charges, Element::bf16(), &[m, h]).map_err(device_err)?;
-            let hdraft_buf =
-                Tensor::upload(&self.charges, Element::bf16(), &[total, h]).map_err(device_err)?;
-            let frnn_out_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[m, r3]).map_err(device_err)?;
-            let x_out_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[total, r3]).map_err(device_err)?;
+            .map_err(SubmitError::from_workflow)?;
+            if cache.len() >= MAX_RNN_MARKOV_CACHE {
+                cache.clear();
+            }
+            let slot = self.new_slot(&family)?;
+            let frnn_buf = Tensor::upload(&self.charges, Element::bf16(), &[m, h])
+                .map_err(SubmitError::from_tensor)?;
+            let hdraft_buf = Tensor::upload(&self.charges, Element::bf16(), &[total, h])
+                .map_err(SubmitError::from_tensor)?;
+            let frnn_out_buf = Tensor::zeros(&self.charges, Element::f32(), &[m, r3])
+                .map_err(SubmitError::from_tensor)?;
+            let x_out_buf = Tensor::zeros(&self.charges, Element::f32(), &[total, r3])
+                .map_err(SubmitError::from_tensor)?;
             cache.insert(
                 key,
                 BoundMarkovPrepGraph {
@@ -1702,23 +1917,26 @@ impl BoundRnnDraft {
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
                 .bind_static(&self.charges, &bind_refs)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from_call)?;
             let family = NativeGraphFamily::with_launches(
                 std::slice::from_ref(&plan),
                 &[vec![plan.clone()]],
                 1,
                 &[],
             )
-            .map_err(device_err)?;
-            let slot = family.new_slot(&self.charges, &[]).map_err(device_err)?;
-            let latent_buf =
-                Tensor::upload(&self.charges, Element::bf16(), &[m, r]).map_err(device_err)?;
-            let cand_buf =
-                Tensor::zeros(&self.charges, Element::i32(), &[m, 2]).map_err(device_err)?;
-            let unary_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[m, 1]).map_err(device_err)?;
-            let conf_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[m]).map_err(device_err)?;
+            .map_err(SubmitError::from_workflow)?;
+            if cache.len() >= MAX_RNN_MARKOV_CACHE {
+                cache.clear();
+            }
+            let slot = self.new_slot(&family)?;
+            let latent_buf = Tensor::upload(&self.charges, Element::bf16(), &[m, r])
+                .map_err(SubmitError::from_tensor)?;
+            let cand_buf = Tensor::zeros(&self.charges, Element::i32(), &[m, 2])
+                .map_err(SubmitError::from_tensor)?;
+            let unary_buf = Tensor::zeros(&self.charges, Element::f32(), &[m, 1])
+                .map_err(SubmitError::from_tensor)?;
+            let conf_buf = Tensor::zeros(&self.charges, Element::f32(), &[m])
+                .map_err(SubmitError::from_tensor)?;
             cache.insert(
                 m,
                 BoundMarkovStepGraph {
@@ -2209,29 +2427,32 @@ impl BoundRnnDraft {
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
                 .bind_static(&self.charges, &bind_refs)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from_call)?;
             let family = NativeGraphFamily::with_launches(
                 std::slice::from_ref(&plan),
                 &[vec![plan.clone()]],
                 1,
                 &[],
             )
-            .map_err(device_err)?;
-            let slot = family.new_slot(&self.charges, &[]).map_err(device_err)?;
-            let frnn_buf =
-                Tensor::upload(&self.charges, Element::bf16(), &[m, h]).map_err(device_err)?;
-            let hdraft_act_buf =
-                Tensor::upload(&self.charges, Element::bf16(), &[total, h]).map_err(device_err)?;
-            let hdraft_f32_buf =
-                Tensor::upload(&self.charges, Element::f32(), &[st, m, h]).map_err(device_err)?;
-            let anchor_buf =
-                Tensor::upload(&self.charges, Element::i32(), &[m, 2]).map_err(device_err)?;
-            let tokens_out_buf =
-                Tensor::zeros(&self.charges, Element::i32(), &[total, 2]).map_err(device_err)?;
-            let unary_out_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[total, 1]).map_err(device_err)?;
-            let conf_out_buf =
-                Tensor::zeros(&self.charges, Element::f32(), &[total]).map_err(device_err)?;
+            .map_err(SubmitError::from_workflow)?;
+            if cache.len() >= MAX_RNN_MARKOV_CACHE {
+                cache.clear();
+            }
+            let slot = self.new_slot(&family)?;
+            let frnn_buf = Tensor::upload(&self.charges, Element::bf16(), &[m, h])
+                .map_err(SubmitError::from_tensor)?;
+            let hdraft_act_buf = Tensor::upload(&self.charges, Element::bf16(), &[total, h])
+                .map_err(SubmitError::from_tensor)?;
+            let hdraft_f32_buf = Tensor::upload(&self.charges, Element::f32(), &[st, m, h])
+                .map_err(SubmitError::from_tensor)?;
+            let anchor_buf = Tensor::upload(&self.charges, Element::i32(), &[m, 2])
+                .map_err(SubmitError::from_tensor)?;
+            let tokens_out_buf = Tensor::zeros(&self.charges, Element::i32(), &[total, 2])
+                .map_err(SubmitError::from_tensor)?;
+            let unary_out_buf = Tensor::zeros(&self.charges, Element::f32(), &[total, 1])
+                .map_err(SubmitError::from_tensor)?;
+            let conf_out_buf = Tensor::zeros(&self.charges, Element::f32(), &[total])
+                .map_err(SubmitError::from_tensor)?;
 
             cache.insert(
                 key,
@@ -2428,10 +2649,15 @@ impl BoundRnnDraft {
         let h = self.prepared.hidden;
         let m = rows_in as u64;
         let kv_elem = slabs[0].1.element();
-        let key = (m, kv_elem);
+        let kv_shapes: RnnKvShapes = slabs.iter().map(|s| (s.3, s.4)).collect();
+        let key = (m, kv_elem, kv_shapes.clone());
 
         let mut map = self.inject_graphs.lock().expect("inject_graphs lock");
+        map.retain(|(_, _, shapes), _| *shapes == kv_shapes);
         if !map.contains_key(&key) {
+            if map.len() >= MAX_RNN_INJECT_CACHE {
+                map.clear();
+            }
             let mut graph = self.charges.device().native_graph();
             let mut static_binds: Vec<(NativePort, Tensor)> = Vec::new();
             let mut owned: Vec<Tensor> = Vec::new();
@@ -2531,7 +2757,7 @@ impl BoundRnnDraft {
                     empty_f32_p.clone()
                 };
 
-                let pk_k = prepare_kernel(
+                let pk_k = self.kernels.prepare(
                     &self.prepared.device,
                     project_rows::native_entry_with(project_rows::Elements {
                         A: kv_elem,
@@ -2547,7 +2773,7 @@ impl BoundRnnDraft {
                     ],
                 )
                 .map_err(device_err)?;
-                let pv_k = prepare_kernel(
+                let pv_k = self.kernels.prepare(
                     &self.prepared.device,
                     project_rows::native_entry_with(project_rows::Elements {
                         A: kv_elem,
@@ -2610,7 +2836,7 @@ impl BoundRnnDraft {
                 static_binds.push((ra_p.clone(), ra_t.clone()));
                 owned.extend([kn_t, vn_t, rc_t, rf_t, ra_t]);
 
-                let append_k = prepare_kernel(
+                let append_k = self.kernels.prepare(
                     &self.prepared.device,
                     attention_append_dense::native_entry_with(attention_append_dense::Elements {
                         A: kv_elem,
@@ -2667,29 +2893,31 @@ impl BoundRnnDraft {
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
                 .bind_static(&self.charges, &bind_refs)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from_call)?;
             let family = NativeGraphFamily::with_launches(
                 std::slice::from_ref(&plan),
                 &[vec![plan.clone()]],
                 1,
                 &[],
             )
-            .map_err(device_err)?;
-            let slot = family.new_slot(&self.charges, &[]).map_err(device_err)?;
-            let coords_buf =
-                Tensor::upload(&self.charges, Element::i32(), &[m, 4]).map_err(device_err)?;
+            .map_err(SubmitError::from_workflow)?;
+            let slot = self.new_slot(&family)?;
+            let coords_buf = Tensor::upload(&self.charges, Element::i32(), &[m, 4])
+                .map_err(SubmitError::from_tensor)?;
             let mut fused_bufs = Vec::with_capacity(num_layers);
             let mut dest_bufs = Vec::with_capacity(num_layers);
             for _ in 0..num_layers {
                 fused_bufs.push(
-                    Tensor::upload(&self.charges, kv_elem, &[m, h]).map_err(device_err)?,
+                    Tensor::upload(&self.charges, kv_elem, &[m, h])
+                        .map_err(SubmitError::from_tensor)?,
                 );
                 dest_bufs.push(
-                    Tensor::upload(&self.charges, Element::i32(), &[m]).map_err(device_err)?,
+                    Tensor::upload(&self.charges, Element::i32(), &[m])
+                        .map_err(SubmitError::from_tensor)?,
                 );
             }
             map.insert(
-                key,
+                key.clone(),
                 BoundInjectGraph {
                     plan,
                     bound,
@@ -2778,10 +3006,15 @@ impl BoundRnnDraft {
         let h = self.prepared.hidden;
         let m = block_rows as u64;
         let kv_elem = slabs[0].1.element();
-        let key = (m, spans, kv_elem);
+        let kv_shapes: RnnKvShapes = slabs.iter().map(|s| (s.3, s.4)).collect();
+        let key = (m, spans, kv_elem, kv_shapes.clone());
 
         let mut map = self.block_graphs.lock().expect("block_graphs lock");
+        map.retain(|(_, _, _, shapes), _| *shapes == kv_shapes);
         if !map.contains_key(&key) {
+            if map.len() >= MAX_RNN_BLOCK_CACHE {
+                map.clear();
+            }
             let mut graph = self.charges.device().native_graph();
             let mut static_binds: Vec<(NativePort, Tensor)> = Vec::new();
             let mut owned: Vec<Tensor> = Vec::new();
@@ -2878,7 +3111,7 @@ impl BoundRnnDraft {
                 static_binds.push((an_p.clone(), an_reshaped.clone()));
                 owned.push(an_reshaped);
 
-                let vnorm_k = prepare_kernel(
+                let vnorm_k = self.kernels.prepare(
                     &self.prepared.device,
                     vision_norm::native_entry_with(vision_norm::Elements {
                         NWE: attn_norm_w.element(),
@@ -2926,7 +3159,7 @@ impl BoundRnnDraft {
                     } else {
                         empty_f32_p.clone()
                     };
-                    let pk = prepare_kernel(
+                    let pk = self.kernels.prepare(
                         &self.prepared.device,
                         project_rows::native_entry_with(project_rows::Elements {
                             A: kv_elem,
@@ -3000,7 +3233,7 @@ impl BoundRnnDraft {
                 static_binds.push((ra_p.clone(), ra_t.clone()));
                 owned.extend([qn_t, kn_t, vn_t, sinks_t, gate_t, sel_slab_t, rc_t, rf_t, ra_t]);
 
-                let dec_k = prepare_kernel(
+                let dec_k = self.kernels.prepare(
                     &self.prepared.device,
                     attention_decode::native_entry_with(attention_decode::Elements { A: kv_elem }),
                     &[
@@ -3089,7 +3322,7 @@ impl BoundRnnDraft {
                 } else {
                     empty_f32_p.clone()
                 };
-                let ao_k = prepare_kernel(
+                let ao_k = self.kernels.prepare(
                     &self.prepared.device,
                     attention_output::native_entry_with(attention_output::Elements {
                         A: kv_elem,
@@ -3188,7 +3421,7 @@ impl BoundRnnDraft {
                     empty_f32_p.clone()
                 };
 
-                let exp_k = prepare_kernel(
+                let exp_k = self.kernels.prepare(
                     &self.prepared.device,
                     dense_expand::native_entry_with(dense_expand::Elements {
                         NW: ffn_norm_w.element(),
@@ -3198,6 +3431,8 @@ impl BoundRnnDraft {
                     }),
                     &[
                         ("H", h),
+                        ("PT", 1),
+                        ("NM", h),
                         ("F", f_dim),
                         ("GS", wg.scale_extent()),
                         ("US", wu.scale_extent()),
@@ -3232,7 +3467,7 @@ impl BoundRnnDraft {
                     .map_err(device_err)?
                     .value;
 
-                let out_k = prepare_kernel(
+                let out_k = self.kernels.prepare(
                     &self.prepared.device,
                     dense_output::native_entry_with(dense_output::Elements {
                         A: kv_elem,
@@ -3240,17 +3475,21 @@ impl BoundRnnDraft {
                     }),
                     &[
                         ("H", h),
+                        ("SN", 1),
+                        ("IN", 0),
                         ("F", f_dim),
                         ("DS", wd.scale_extent()),
                         ("DB", wd.bound_extent()),
                     ],
                 )
                 .map_err(device_err)?;
+                let inject = x.slice_leading(0, 0).reshape(&[m, 0]);
                 x = graph
                     .enqueue(
                         &out_k,
                         dense_output::WorkflowArgs {
                             residual: (&x).into(),
+                            inject: (&inject).into(),
                             product: (&prod).into(),
                             down_weight: wd_p.tensor().into(),
                             out_rows: out_rows_p.tensor().into(),
@@ -3271,7 +3510,7 @@ impl BoundRnnDraft {
             static_binds.push((on_p.clone(), on_reshaped.clone()));
             owned.push(on_reshaped);
 
-            let out_vnorm_k = prepare_kernel(
+            let out_vnorm_k = self.kernels.prepare(
                 &self.prepared.device,
                 vision_norm::native_entry_with(vision_norm::Elements {
                     NWE: out_norm_w.element(),
@@ -3305,32 +3544,32 @@ impl BoundRnnDraft {
                 static_binds.iter().map(|(p, t)| (p, t)).collect();
             let bound = plan
                 .bind_static(&self.charges, &bind_refs)
-                .map_err(device_err)?;
+                .map_err(SubmitError::from_call)?;
             let family = NativeGraphFamily::with_launches(
                 std::slice::from_ref(&plan),
                 &[vec![plan.clone()]],
                 1,
                 &[],
             )
-            .map_err(device_err)?;
-            let slot = family.new_slot(&self.charges, &[]).map_err(device_err)?;
-            let x_in_buf =
-                Tensor::upload(&self.charges, Element::f32(), &[m, h]).map_err(device_err)?;
-            let coords_buf =
-                Tensor::upload(&self.charges, Element::i32(), &[m, 4]).map_err(device_err)?;
-            let fresh_buf =
-                Tensor::upload(&self.charges, Element::i32(), &[m, 2]).map_err(device_err)?;
+            .map_err(SubmitError::from_workflow)?;
+            let slot = self.new_slot(&family)?;
+            let x_in_buf = Tensor::upload(&self.charges, Element::f32(), &[m, h])
+                .map_err(SubmitError::from_tensor)?;
+            let coords_buf = Tensor::upload(&self.charges, Element::i32(), &[m, 4])
+                .map_err(SubmitError::from_tensor)?;
+            let fresh_buf = Tensor::upload(&self.charges, Element::i32(), &[m, 2])
+                .map_err(SubmitError::from_tensor)?;
             let mut vis_bufs = Vec::with_capacity(num_layers);
             for _ in 0..num_layers {
                 vis_bufs.push(
                     Tensor::upload(&self.charges, Element::i32(), &[m, spans, 2])
-                        .map_err(device_err)?,
+                        .map_err(SubmitError::from_tensor)?,
                 );
             }
             let out_buf = Tensor::zeros(&self.charges, Element::f32(), &[m, h])
-                .map_err(device_err)?;
+                .map_err(SubmitError::from_tensor)?;
             map.insert(
-                key,
+                key.clone(),
                 BoundBlockGraph {
                     plan,
                     bound,
@@ -4445,7 +4684,14 @@ mod tests {
         };
 
         let bound = BoundRnnDraft {
-            prepared: PreparedRnnDraft::new(&device, draft_def, vu, hu, Vec::new()),
+            prepared: PreparedRnnDraft::new(
+                &device,
+                draft_def,
+                vu,
+                hu,
+                Vec::new(),
+                RnnDraftBudget::default(),
+            ),
             weights: HashMap::new(),
             lm_head: BoundWeight {
                 tensor: lm_head_t,
@@ -4457,12 +4703,14 @@ mod tests {
             readout_project,
             top_k_kernel: Some(top_k_kernel),
             conf_kernel: Some(conf_kernel),
+            workspace_arena: NativeExecutionArena::new(&charges, 0).unwrap(),
             lm_select_graphs: Mutex::new(HashMap::new()),
             markov_prep_graphs: Mutex::new(HashMap::new()),
             markov_step_graphs: Mutex::new(HashMap::new()),
             markov_chain_graphs: Mutex::new(HashMap::new()),
             inject_graphs: Mutex::new(HashMap::new()),
             block_graphs: Mutex::new(HashMap::new()),
+            kernels: DraftKernels::default(),
             empty_f32: f32_tensor(&charges, &[0], &[]).unwrap(),
             projects,
             mask_emb: Vec::new(),
@@ -4589,5 +4837,22 @@ mod tests {
                 prev_toks[s] = best_tok;
             }
         }
+
+        let budget = RnnDraftBudget::of(&bound.prepared.draft, hu, 16, slots as u64, steps as u64, 4);
+        assert_eq!(
+            budget.markov_tensors.len(),
+            7,
+            "RnnDraftBudget must account for all 7 eagerly allocated Markov GPU tensors"
+        );
+        let markov_sum: u64 = budget.markov_tensors.iter().sum();
+        assert_eq!(
+            bound.constant_bytes().unwrap(),
+            markov_sum,
+            "BoundRnnDraft::constant_bytes (with 0 test arena/scratch) must equal exact 7 Markov GPU tensor bytes"
+        );
+        assert!(
+            bound.markov_chain_graphs.lock().unwrap().len() <= MAX_RNN_MARKOV_CACHE,
+            "markov_chain_graphs cache must stay bounded"
+        );
     }
 }

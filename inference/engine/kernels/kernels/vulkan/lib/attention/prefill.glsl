@@ -240,32 +240,34 @@ void prefill_prepare(attention_history h, prefill_scratch scratch_planes) {
                 element_f32_put(scratch_planes.query_factors + query_row * 4ul, ldexp(1.0, exponent));
         }
     }
-    bool is_fresh;
-    if (!seismic_steer(is_fresh, ATTENTION_FRESH && tiled && head >= KV * G && row < rows))
-        return;
-    const uint kv_head = is_fresh ? head - KV * G : 0u;
-    const uint64_t token = is_fresh ? row : 0ul;
-    const uint64_t source = (token * KV + kv_head) * W;
-    const int destination =
-        is_fresh ? element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + token * 4ul) : -1;
-    float k[ATTENTION_E], v[ATTENTION_E];
-    history_fresh_row(true, token, kv_head, lane, k);
-    history_hold(h, true, destination, kv_head, lane, true, k);
-    // A stored-key value is the key.
-    if (ATTENTION_STORED_KEY) {
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-            v[i] = k[i];
-    } else {
-        history_fresh_row(false, token, kv_head, lane, v);
-        history_hold(h, false, destination, kv_head, lane, true, v);
-    }
-    if (!is_fresh)
-        return;
-    const uint64_t keys = scratch_planes.keys;
-    const uint64_t values = scratch_planes.values;
-    [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-        element_put(ELEMENT_F16, keys, source + lane * E + i, k[i]);
-        element_put(ELEMENT_F16, values, source + lane * E + i, v[i]);
+    if (ATTENTION_FRESH) {
+        bool is_fresh;
+        if (seismic_steer(is_fresh, tiled && head >= KV * G && row < rows)) {
+            const uint kv_head = is_fresh ? head - KV * G : 0u;
+            const uint64_t token = is_fresh ? row : 0ul;
+            const uint64_t source = (token * KV + kv_head) * W;
+            const int destination =
+                is_fresh ? element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + token * 4ul) : -1;
+            float k[ATTENTION_E], v[ATTENTION_E];
+            history_fresh_row(true, token, kv_head, lane, k);
+            history_hold(h, true, destination, kv_head, lane, true, k);
+            // A stored-key value is the key.
+            if (ATTENTION_STORED_KEY) {
+                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
+                    v[i] = k[i];
+            } else {
+                history_fresh_row(false, token, kv_head, lane, v);
+                history_hold(h, false, destination, kv_head, lane, true, v);
+            }
+            if (is_fresh) {
+                const uint64_t keys = scratch_planes.keys;
+                const uint64_t values = scratch_planes.values;
+                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
+                    element_put(ELEMENT_F16, keys, source + lane * E + i, k[i]);
+                    element_put(ELEMENT_F16, values, source + lane * E + i, v[i]);
+                }
+            }
+        }
     }
 }
 
@@ -652,7 +654,8 @@ void prefill_list() {
             base += max(hi - lo, 0);
         }
     }
-    memoryBarrierBuffer();
+    memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
     barrier();
     const uint total = prefill_total_tiles(visible, fresh, tile_first, rows, spans);
     uint listed = 0u;
@@ -846,16 +849,18 @@ void prefill_attend(attention_history h, prefill_scratch scratch_planes) {
                 seismic_shared_f32[query_factors + i] = ldexp(1.0, exponent);
         }
     }
-    if (ATTENTION_FRESH && part == 0u) {
-        // A tile row a logical subgroup; one past the tile's rows has no
-        // destination (`history_append_fresh`, the tile's first row
-        // existing).
-        bool appending;
-        for (uint64_t token = tile_first + SEISMIC_SUBGROUP;
-             seismic_steer(appending, token < min(tile_first + PREFILL_QT, rows)); token += SEISMIC_SUBGROUPS) {
-            const int destination =
-                appending ? element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + token * 4ul) : -1;
-            history_append_fresh(h, token, tile_first, kv_head, destination);
+    if (ATTENTION_FRESH) {
+        if (part == 0u) {
+            // A tile row a logical subgroup; one past the tile's rows has no
+            // destination (`history_append_fresh`, the tile's first row
+            // existing).
+            bool appending;
+            for (uint64_t token = tile_first + SEISMIC_SUBGROUP;
+                 seismic_steer(appending, token < min(tile_first + PREFILL_QT, rows)); token += SEISMIC_SUBGROUPS) {
+                const int destination =
+                    appending ? element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + token * 4ul) : -1;
+                history_append_fresh(h, token, tile_first, kv_head, destination);
+            }
         }
     }
     barrier();

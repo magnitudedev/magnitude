@@ -175,13 +175,36 @@ pub(super) fn chain_element(backend: seismic::BackendName) -> Option<Element> {
 }
 
 /// The measured formats: every element a load on `backend` holds weights
-/// resident as ([`resident_elements`]), whatever any model reads, so the
-/// job's points are fixed for the executor and every model's speed is
-/// arithmetic over them. The activation dtype's (bf16, which also prices
-/// the bytes no weight format holds: rows, state and uploads) and the
-/// chain's ([`CHAIN_FORMAT`]) are among them.
+/// resident as ([`resident_elements`]) that `backend`'s `dense_expand`
+/// contract does not unconditionally refute (e.g., operand recipes that a
+/// backend has no native projection for), so the job's points are fixed for
+/// the executor and every model's speed is arithmetic over them. The
+/// activation dtype's (bf16, which also prices the bytes no weight format
+/// holds: rows, state and uploads) and the chain's ([`CHAIN_FORMAT`]) are
+/// among them.
 fn measured_formats(backend: seismic::BackendName) -> Vec<Element> {
     resident_elements(resident_layout(ExecutionPath::Native, backend))
+        .into_iter()
+        .filter(|&format| {
+            seismic::generated::native_implementation_at::<dense_expand::Entry>(
+                backend,
+                &[
+                    ("NW", Element::f32()),
+                    ("GW", format),
+                    ("UW", format),
+                    ("A", Element::bf16()),
+                ],
+            )
+            .expect("dense_expand checked module resolves")
+            .is_some_and(|implementation| {
+                implementation
+                    .constraint
+                    .as_ref()
+                    .and_then(|constraint| constraint.decided(&|_| None, &|_| None))
+                    != Some(false)
+            })
+        })
+        .collect()
 }
 
 /// The history layouts whose decode attention is measured: every codec
@@ -2754,6 +2777,7 @@ impl ExpandCase {
 /// its down weight along one route.
 struct OutputCase {
     residual: Tensor,
+    inject: Tensor,
     product: Tensor,
     down: Tensor,
     out_rows: Tensor,
@@ -2783,6 +2807,7 @@ impl OutputCase {
             Tensor::zeros(charges, element, extents).map_err(|cause| error(&cause))
         };
         let residual = zeros(Element::f32(), &[rows, HIDDEN])?;
+        let inject = zeros(Element::f32(), &[rows, 0])?;
         let product = zeros(Element::bf16(), &[rows, features])?;
         let out_rows = every_row(charges, rows)?;
         let scale = zeros(Element::f32(), &[0])?;
@@ -2791,6 +2816,7 @@ impl OutputCase {
             .into_iter()
             .map(|down| Self {
                 residual: residual.clone(),
+                inject: inject.clone(),
                 product: product.clone(),
                 down,
                 out_rows: out_rows.clone(),
@@ -2803,6 +2829,7 @@ impl OutputCase {
     fn args(&mut self) -> dense_output::Args<'_> {
         dense_output::Args {
             residual: &self.residual,
+            inject: &self.inject,
             product: &self.product,
             down_weight: &self.down,
             out_rows: &self.out_rows,
@@ -2840,6 +2867,8 @@ fn expand(weight: Element, features: u64) -> Formation<dense_expand::Entry> {
         }),
         &[
             ("H", HIDDEN),
+            ("PT", 1),
+            ("NM", HIDDEN),
             ("F", features),
             ("GS", 0),
             ("US", 0),
@@ -3444,6 +3473,8 @@ fn output(weight: Element, features: u64) -> Formation<dense_output::Entry> {
         }),
         &[
             ("H", HIDDEN),
+            ("SN", 1),
+            ("IN", 0),
             ("F", features),
             ("DS", 0),
             ("DB", bound_extent(weight)),
@@ -3674,11 +3705,13 @@ fn composition_chain(
                 },
             )
             .map_err(|cause| error(&cause))?;
+        let inject = residual.tensor().slice_leading(0, 0).reshape(&[residual_tensor.extents()[0], 0]);
         let summed = graph
             .enqueue(
                 output_kernel,
                 dense_output::WorkflowArgs {
                     residual: residual.tensor().into(),
+                    inject: (&inject).into(),
                     product: (&product).into(),
                     down_weight: down.tensor().into(),
                     out_rows: rows.tensor().into(),
@@ -5397,6 +5430,7 @@ impl ExecutorCosts {
         let (backings, kernels) = Self::backings(topology, executor)?;
         let process = crate::planning::measurement_process_bytes(
             executor.backend(),
+            Some(executor.driver()),
             kernels,
             topology.shared_ranges_lie_in_device_memory(executor),
         )
@@ -5416,7 +5450,10 @@ impl ExecutorCosts {
         let chain = chain_element(backend).ok_or_else(|| {
             ExecutorCostsError(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
         })?;
-        let converts = ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>();
+        let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
+            true => ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>(),
+            false => Vec::new(),
+        };
         let programs = ProgramSet::new(
             backend,
             executor.forms_tensor_operations(),
@@ -5916,6 +5953,38 @@ mod tests {
             for (at, format) in formats.iter().enumerate() {
                 assert!(!formats[..at].contains(format), "{backend:?} {format:?}");
             }
+        }
+    }
+
+    /// Formats unconditionally refuted by a backend's `dense_expand` contract
+    /// (such as `nvfp4g16a4f@rows16` and `mxfp8g32a8@rows16` on Vulkan, where
+    /// `where each(W, operands(W) <= 1)` rejects recipes 2 and 3) are excluded
+    /// from `measured_formats(backend)` while admitted backends keep them.
+    #[test]
+    fn measured_formats_excludes_elements_refuted_by_backend_dense_expand() {
+        let vulkan = measured_formats(seismic::BackendName::Vulkan);
+        let a4f_rows16 = Element::named("nvfp4g16a4f@rows16").unwrap();
+        let a8_rows16 = Element::named("mxfp8g32a8@rows16").unwrap();
+        assert!(!vulkan.contains(&a4f_rows16), "Vulkan dense_expand rejects nvfp4g16a4f@rows16");
+        assert!(!vulkan.contains(&a8_rows16), "Vulkan dense_expand rejects mxfp8g32a8@rows16");
+        assert!(
+            vulkan.contains(&Element::named("nvfp4g16a4@rows16").unwrap()),
+            "Vulkan dense_expand admits nvfp4g16a4@rows16 (operands == 1)"
+        );
+        for (backend, suffix) in [
+            (seismic::BackendName::Cpu, "rows16"),
+            (seismic::BackendName::Metal, "rows16"),
+            (seismic::BackendName::Cuda, "mma16"),
+        ] {
+            let formats = measured_formats(backend);
+            assert!(
+                formats.iter().any(|e| e.name().starts_with("nvfp4g16a4f@")),
+                "{backend:?} ({suffix}) must measure nvfp4g16a4f"
+            );
+            assert!(
+                formats.iter().any(|e| e.name().starts_with("mxfp8g32a8@")),
+                "{backend:?} ({suffix}) must measure mxfp8g32a8"
+            );
         }
     }
 

@@ -593,18 +593,17 @@ pub(crate) fn preview_package(resolved: &ResolvedModel) -> Result<ModelPackage, 
     validated_package_from_resolved(resolved).map(|validated| validated.package)
 }
 
-fn installed_path(model: &InventoryModel, resolved: &ResolvedModel) -> PathBuf {
+fn installed_path(root: &Path, model: &InventoryModel, resolved: &ResolvedModel) -> PathBuf {
     match &model.location {
-        ModelLocation::Directory { root, .. } | ModelLocation::External { root, .. } => {
-            root.clone()
-        }
         ModelLocation::File { path, .. } => path.clone(),
-        ModelLocation::HuggingFaceCache { cache_root, .. } => cache_root.clone(),
-        ModelLocation::MagnitudeCache { .. } => resolved
-            .components
-            .first()
-            .and_then(|component| component.path.parent())
-            .map(Path::to_path_buf)
+        _ => crate::service::location_base_path(root, &model.location, &model.source)
+            .or_else(|| {
+                resolved
+                    .components
+                    .first()
+                    .and_then(|component| component.path.parent())
+                    .map(Path::to_path_buf)
+            })
             .unwrap_or_default(),
     }
 }
@@ -896,7 +895,7 @@ impl ManagedModelStore {
             } = self.inspect_package_from_resolved(&resolved)?;
             let record = InstalledPackageRecord {
                 installed: InstalledModelPackage {
-                    path: installed_path(model, &resolved),
+                    path: installed_path(&self.config.root, model, &resolved),
                     origin: installation_origin(&model.location),
                     validation,
                     package,
@@ -1544,5 +1543,102 @@ mod tests {
             PackageValidation::Invalid { failure }
                 if failure.code == "invalid_projector_relationship"
         ));
+    }
+
+    #[test]
+    fn subdirectory_sharded_magnitude_cache_primary_model_path_does_not_duplicate_subdir() {
+        let store = tempfile::tempdir().expect("tempdir");
+        let repository = "magnitudedev/Qwen4-35B-A3B-GGUF";
+        let commit = "6205f4e2717c518d64219e7e67013b1553b12290";
+        let snapshot = store
+            .path()
+            .join(crate::store_fs::repository_record(repository))
+            .join("snapshots")
+            .join(commit);
+        let subdir = snapshot.join("NVFP4");
+        std::fs::create_dir_all(&subdir).expect("create snapshot subdir");
+
+        let shard1_rel = PathBuf::from("NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf");
+        let shard2_rel = PathBuf::from("NVFP4/Qwen4-35B-A3B-NVFP4-00002-of-00002.gguf");
+        let shard1_disk = subdir.join("Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf");
+        let shard2_disk = subdir.join("Qwen4-35B-A3B-NVFP4-00002-of-00002.gguf");
+        std::fs::write(&shard1_disk, b"shard1").expect("write shard1");
+        std::fs::write(&shard2_disk, b"shard2").expect("write shard2");
+
+        let components = vec![
+            ModelComponent {
+                path: shard1_rel.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: 6,
+                content: ContentIdentity::Sha256 {
+                    value: "a".repeat(64),
+                },
+                shard_index: Some(1),
+                relationship: None,
+            },
+            ModelComponent {
+                path: shard2_rel.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: 6,
+                content: ContentIdentity::Sha256 {
+                    value: "b".repeat(64),
+                },
+                shard_index: Some(2),
+                relationship: None,
+            },
+        ];
+        let model = InventoryModel {
+            id: InventoryEntryId("qwen4-nvfp4".to_owned()),
+            content_id: ContentId("content".to_owned()),
+            created: 0,
+            name: "Qwen4-35B-A3B-NVFP4".to_owned(),
+            supported_parameters: Vec::new(),
+            availability: ModelAvailability::Available { ready_at: 0 },
+            source: ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: "main".to_owned(),
+                commit: commit.to_owned(),
+                metadata: None,
+            },
+            location: ModelLocation::MagnitudeCache {
+                components: components.clone(),
+                total_bytes: 12,
+                integrity: Integrity::Unverified {
+                    reason: "test".to_owned(),
+                },
+            },
+            properties: InventoryProperties::Inspected {
+                architecture: Some("qwen3moe".to_owned()),
+                quantization: Some("NVFP4".to_owned()),
+                quantization_name: Some("NVFP4".to_owned()),
+                parameter_count: None,
+                active_parameter_count: None,
+                training_context_length: Some(32_768),
+                nextn_predict_layers: None,
+                tokenizer: None,
+                base_models: Vec::new(),
+                evidence_fingerprint: "test".to_owned(),
+            },
+            operations: Vec::new(),
+            updated_at: 0,
+        };
+        let resolved = ResolvedModel {
+            components: crate::service::resolve_components(store.path(), &model)
+                .expect("resolve components"),
+            model: model.clone(),
+        };
+        let validated = super::validated_package_from_resolved(&resolved).expect("package");
+        let installed = magnitude_service_contracts::models::InstalledModelPackage {
+            path: super::installed_path(store.path(), &model, &resolved),
+            origin: magnitude_service_contracts::models::ModelPackageInstallationOrigin::Magnitude,
+            validation: validated.validation,
+            package: validated.package,
+        };
+
+        assert_eq!(installed.path, snapshot);
+        assert_eq!(
+            crate::model_projection::primary_model_path(&installed),
+            shard1_disk
+        );
     }
 }

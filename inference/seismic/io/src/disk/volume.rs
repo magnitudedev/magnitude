@@ -158,16 +158,18 @@ impl EarlierChoice {
 
 impl Curve {
     /// The rule a curve is kept by, a term of a stored curve's key, so a
-    /// curve probed by another is probed again: 9, minimum probe depth/window
-    /// for range lines, 95% peak-rate floor on `range_knee` with cross-check
-    /// against `points`, and non-collapsing `due_read` tie-break (8 allowed
-    /// premature plateau / noisy `range_knee` collapse to depth 1 and
+    /// curve probed by another is probed again: 10, Windows concurrent
+    /// overlapped reads (`FILE_FLAG_OVERLAPPED`) replacing synchronous
+    /// `FO_SYNCHRONOUS_IO` serialization to QD = 1 (9 added minimum probe
+    /// depth/window for range lines, 95% peak-rate floor on `range_knee` with
+    /// cross-check against `points`, and non-collapsing `due_read` tie-break;
+    /// 8 allowed premature plateau / noisy `range_knee` collapse to depth 1 and
     /// `due_read` `.max()` collapse to `whole_range()`; 7 stopped on the first
     /// flat step and approximated the knee as `⌈D/R₁⌉`; 6 held the line by a
     /// thread a range and counted a range by its bytes; 5 had none and took
     /// the knee of the power-of-two read sizes; 4 timed one record of a
     /// request; [`EarlierChoice`] the rule before).
-    pub const SCHEMA: u64 = 9;
+    pub const SCHEMA: u64 = 10;
 }
 
 /// Each volume's lines, by volume.
@@ -177,8 +179,9 @@ fn volume_lines(file: &File) -> Result<(Volume, Arc<Mutex<VolumeLines>>), Error>
     Ok((key, VOLUMES.get_or_init(Default::default).lock().expect("volumes").entry(key).or_default().clone()))
 }
 
-/// Read `source`'s volume by `curve`, probed for `urgent`, from now on:
-/// for `urgent`, and for every request that adopted nothing.
+/// Read `source`'s volume for `urgent` by `curve` from now on.
+/// Unprobed requests on the same volume are unaffected and continue to read
+/// at the unprobed pending [`Shape`] until their own curve is adopted.
 /// Each volume owns its own `VolumeLines` curve and shape without mutating
 /// process-wide `LINK_STORAGE_NVME` defaults for other volumes.
 pub fn adopt_volume(source: &impl AsRef<OpenFile>, urgent: Option<&Urgent>, curve: &Curve) -> Result<(), Error> {

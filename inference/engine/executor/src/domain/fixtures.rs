@@ -582,6 +582,7 @@ fn fixture_over_with_state_block_granules(
             bank: None,
             waiting: usize::MAX,
             optional: None,
+            release_group_retired: false,
             pressed,
             clock,
             reading,
@@ -990,7 +991,9 @@ pub(crate) fn fake_bank_mut(domain: &mut ExecutorDomain<TestFamily>) -> &mut Fak
 
 /// The planning fixture's streamed model: a domain over it plans an expert
 /// bank, which a load's pricing prices.
-pub use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
+pub use crate::planning::fixtures::{
+    qwen4exp_fixture_definition, qwen4exp_fixture_definition_of, streamed_experts_manifest,
+};
 
 #[derive(Default)]
 struct PendingState {
@@ -1184,6 +1187,9 @@ pub struct TestFamily {
     /// An optional component's constants, a tensor of its own: what the
     /// optional holding classifies.
     pub(crate) optional: Option<seismic::Tensor>,
+    /// Test hook: when true, `release_group` returns `Some` so async detach
+    /// surrender accounting in `ServingHeap` can be exercised deterministically.
+    pub(crate) release_group_retired: bool,
     /// What other programs hold of each store its reader reads ([`press`]).
     pressed: Pressed,
     /// The clock its reader reads memory at ([`clock`]).
@@ -1204,7 +1210,7 @@ pub struct FakeBank {
     slots: Arc<seismic::SlabTensor>,
     resize: std::sync::Mutex<FakeResize>,
     pub(crate) decode: Option<magnitude_cost_model::LiveDecode>,
-    steps: std::sync::atomic::AtomicUsize,
+    pub(crate) steps: std::sync::atomic::AtomicUsize,
     /// A host tier's slots and the most it holds (none without a tier),
     /// each a byte of upload storage, and its growth's outcome until an
     /// advance reports it.
@@ -1958,7 +1964,7 @@ impl ProgramFamily for TestFamily {
 
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
         self.in_gap()?;
-        Ok(None)
+        Ok(self.release_group_retired.then(|| Box::new(|| {}) as Box<dyn FnOnce() + Send>))
     }
 
     fn prepared_program_bytes(&self) -> u64 {

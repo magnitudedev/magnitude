@@ -3562,6 +3562,15 @@ struct Ground {
     validator: Validator,
 }
 
+impl Ground {
+    /// The artifact whose output the unit treats as its ground truth:
+    /// the distinct reference kernel when one was prepared, otherwise the
+    /// grounded canonical kernel.
+    fn reference_artifact(&self) -> &str {
+        &self.reference.as_ref().unwrap_or(&self.kernel).artifact().0
+    }
+}
+
 /// Whether `default` and `reference` activate the exact same launches with
 /// the exact same read parameter values on every served shape of the unit.
 fn same_work_on_served(
@@ -6080,7 +6089,7 @@ fn promote_leader<'a>(
         indices: untimed,
         validator: &ground.validator,
         covered,
-        default: &ground.reference.as_ref().unwrap_or(&ground.kernel).artifact().0,
+        default: ground.reference_artifact(),
         key: &key,
         building_seconds: 0.,
         validating_seconds: 0.,
@@ -8670,7 +8679,7 @@ impl Tuned<'_> {
             .enumerate()
             .map(|(index, observation)| ((observation.point.as_str(), &observation.key), index))
             .collect::<HashMap<_, _>>();
-        let reference = &self.ground.kernel.artifact().0;
+        let reference = self.ground.reference_artifact();
         let parameters = super::survey::surveyed_parameters(&self.domain.implementation);
         let surveyed = rows
             .into_iter()
@@ -12747,5 +12756,161 @@ mod session_golden {
             ledger.best_for_expiry("default", |_| false).artifact,
             "default"
         );
+    }
+
+    #[test]
+    fn a_survey_with_a_distinct_reference_records_default_and_admits_reference() {
+        use crate::native::cpu::{CpuInvocation, CpuLaunchVariants, CpuVariant};
+        use seismic_lang::checked::{check_source, SourceFile, SourceSet};
+        use seismic_native_cpu::Tier;
+
+        unsafe fn run_copy(invocation: &CpuInvocation<'_>, _: [u64; 3], _: &mut [u8]) {
+            let approx = invocation.param(0);
+            let src = invocation.buffer(0) as *const f32;
+            let dst = invocation.buffer(1) as *mut f32;
+            let offset = if approx != 0 { 0.25f32 } else { 0.0f32 };
+            for i in 0..8usize {
+                unsafe { dst.add(i).write(src.add(i).read() + offset) };
+            }
+        }
+
+        static VARIANTS: [CpuVariant; Tier::EVERY.len()] = {
+            const ENTRY: CpuVariant = CpuVariant {
+                tier: Tier::X86V2,
+                elements: &[],
+                function: run_copy,
+            };
+            let mut variants = [ENTRY; Tier::EVERY.len()];
+            let mut i = 0;
+            while i < variants.len() {
+                variants[i].tier = Tier::EVERY[i];
+                i += 1;
+            }
+            variants
+        };
+        static KERNELS: CpuNativeKernels = CpuNativeKernels {
+            digest: "survey-distinct-reference-test",
+            elements: &[],
+            launches: &[CpuLaunchVariants {
+                kernel: "copy",
+                variants: &VARIANTS,
+            }],
+        };
+
+        struct SinglePoint {
+            rotation: Vec<crate::api::kernel::EncodedArgs>,
+        }
+        impl super::PointSource<'static> for SinglePoint {
+            fn points(&self) -> Vec<super::PointSpec> {
+                vec![super::PointSpec {
+                    label: "n8".into(),
+                    weight: 1.0,
+                    class: None,
+                    cost: 1.0,
+                    census: true,
+                }]
+            }
+            fn build(&mut self, _: usize) -> Result<super::PointInputs<'static>, super::BuildError> {
+                Ok(super::PointInputs {
+                    rotation: self.rotation.clone(),
+                    workload: super::WorkloadRotation::All,
+                    initialize: None,
+                    written: BTreeMap::new(),
+                })
+            }
+        }
+
+        let module = Arc::new(
+            check_source(SourceSet::new(vec![SourceFile {
+                path: "survey-distinct-reference.seismic".into(),
+                text: "fn copy[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut y = tensor[N] f32\n    for i in 0..N:\n        y[i] = x[i]\n    return y\n\nnative copy for cpu from \"copy.rs\":\n    static (N)\n    params (arithmetic APPROX in [1, 0] default 1 reference 0)\n    launch copy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]))
+            .unwrap(),
+        );
+        let entry = module.entry_named("copy").unwrap();
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let bytes: Vec<u8> = [1000.0f32; 8].into_iter().flat_map(f32::to_le_bytes).collect();
+        let x = Arc::new(
+            crate::api::tensor::TensorInner::from_host(
+                &charges,
+                seismic_lang::registry::dense(seismic_lang::types::DType::F32),
+                &[8],
+                &bytes,
+            )
+            .unwrap(),
+        );
+        let mut args = crate::api::kernel::EncodedArgs::new();
+        args.push_tensor(x);
+        let statics = NativeSpecialization::new().with_static("N", 8);
+        let plan = super::Strategy::Survey(super::SurveyPlan {
+            samples: 2,
+            min_sample_seconds: 0.0001,
+            domains: Default::default(),
+        });
+
+        let exact = super::tune(super::TuneRequest {
+            charges: &charges,
+            module: module.clone(),
+            entry,
+            bindings: ElementBindings::new(),
+            statics: statics.clone(),
+            cpu: Some(&KERNELS),
+            points: &mut SinglePoint {
+                rotation: vec![args.clone()],
+            },
+            validation: NumericalRequirement::BitExact,
+            strategy: plan.clone(),
+        })
+        .unwrap();
+        let default_tier = exact.configurations[0].configuration.params["cpu.tier"];
+        let default_workers = exact.configurations[0].configuration.params["cpu.workers.0"];
+        assert!(
+            exact.observations.iter().any(|obs| {
+                obs.key.values.get("APPROX") == Some(&1)
+                    && obs.key.values.get("cpu.tier") == Some(&default_tier)
+                    && obs.key.values.get("cpu.workers.0") == Some(&default_workers)
+            }),
+            "distinct default (APPROX=1) must be recorded in observations"
+        );
+        assert!(
+            !exact.observations.iter().any(|obs| {
+                obs.key.values.get("APPROX") == Some(&0)
+                    && obs.key.values.get("cpu.tier") == Some(&default_tier)
+                    && obs.key.values.get("cpu.workers.0") == Some(&default_workers)
+            }),
+            "reference (APPROX=0) must not be self-observed"
+        );
+        assert!(exact.admitted(&exact.configurations[0]).is_err());
+        assert_eq!(exact.overall.specialization().params().get("APPROX"), Some(&0));
+        assert_eq!(exact.admitted(&exact.configurations[1]), Ok(()));
+
+        let lenient = super::tune(super::TuneRequest {
+            charges: &charges,
+            module,
+            entry,
+            bindings: ElementBindings::new(),
+            statics,
+            cpu: Some(&KERNELS),
+            points: &mut SinglePoint {
+                rotation: vec![args],
+            },
+            validation: NumericalRequirement::FidelityMargin {
+                margin_bits: 0.0,
+                activation: Some(seismic_lang::types::DType::F32),
+                weight_noise: None,
+            },
+            strategy: plan,
+        })
+        .unwrap();
+        assert!(lenient.observations.iter().any(|obs| {
+            obs.key.values.get("APPROX") == Some(&1)
+                && obs.key.values.get("cpu.tier") == Some(&default_tier)
+                && obs.key.values.get("cpu.workers.0") == Some(&default_workers)
+        }));
+        assert_eq!(lenient.admitted(&lenient.configurations[0]), Ok(()));
     }
 }

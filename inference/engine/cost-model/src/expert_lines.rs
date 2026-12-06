@@ -939,6 +939,20 @@ impl ExpertLines {
     /// resident compute. Single owner shared by runtime `Stages` and plan-time
     /// [`crate::BankPrices::prompt_seconds`].
     pub fn group_stage(&self, line: &ReadLine, tiered: u64, filed: u64) -> f64 {
+        self.group_stage_with_dma(line, None, tiered, filed)
+    }
+
+    /// [`Self::group_stage`], pricing host-tier fills along the measured CE
+    /// H2D DMA line (`tier_dma`, capped at `self.gpu.link.weights`) when
+    /// `tier_copy_dma` moves cold experts asynchronously over DMA rather than
+    /// via SM zero-copy.
+    pub fn group_stage_with_dma(
+        &self,
+        line: &ReadLine,
+        tier_dma: Option<ReadLine>,
+        tiered: u64,
+        filed: u64,
+    ) -> f64 {
         if tiered == 0 && filed == 0 {
             return 0.;
         }
@@ -946,11 +960,20 @@ impl ExpertLines {
             0 => 0.,
             count => self.filed(line, count),
         };
+        let mut lines = *self;
+        if let (Some(_), Some(dma)) = (lines.host.memory, tier_dma) {
+            let dma_ns = dma.transfer_seconds(lines.host.record_bytes as f64) * 1e9;
+            if dma_ns.is_finite() && dma_ns > 0.0 && dma_ns < lines.gpu.link.weights.get() {
+                if let Ok(weights) = Nanoseconds::try_from(dma_ns.round() as u32) {
+                    lines.gpu.link.weights = weights;
+                }
+            }
+        }
         let misses: Vec<Miss> = std::iter::repeat_n(0., tiered as usize)
             .chain(std::iter::repeat_n(filed_seconds, filed as usize))
             .map(|ready_seconds| Miss { rows: 1., ready_seconds })
             .collect();
-        self.staged(&misses)
+        lines.staged(&misses)
     }
 
     /// The policy words of the layer's lines (`streaming_words.seismic`'s

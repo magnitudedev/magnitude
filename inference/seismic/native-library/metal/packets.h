@@ -701,11 +701,14 @@ struct E4M3Codes {
     // scaling by 2^8 forms it; its sign bit is the F16's but a NaN code's,
     // and a NaN code's magnitude, which alone carries into bit 7 when
     // incremented, takes the F16 quiet NaN 0x7e00 (F32 0x7fc00000).
-    static float2 pair_of(uint two) {
+    static half2 halves_of(uint two) {
         const uint magnitude = two & 0x007f007fu;
         const uint nan = ((magnitude + 0x00010001u) >> 7) & 0x00010001u;
         const uint halves = (magnitude << 7) | (((two & 0x00800080u) << 8) & ~(nan * 0x8000u)) | nan * 0x7e00u;
-        return float2(as_type<half2>(halves)) * 256.0f;
+        return as_type<half2>(halves);
+    }
+    static float2 pair_of(uint two) {
+        return float2(halves_of(two)) * 256.0f;
     }
     template <typename P>
     static void codes(thread const typename P::words &w, uint step, thread float4 &even, thread float4 &odd) {
@@ -1608,6 +1611,7 @@ template <typename W>
 struct HalfPacket {
     static constant constexpr bool supported = false;
     static constant constexpr bool direct_half = false;
+    static constant constexpr bool predecode_half = false;
     struct half_packet {};
 };
 
@@ -1615,6 +1619,7 @@ template <typename C, typename S, uint GROUP, uint STORAGE, int EXPONENT, typena
 struct HalfPacket<Packet<detail::Planes<4, 0>, C, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
     static constant constexpr bool supported = true;
     static constant constexpr bool direct_half = false;
+    static constant constexpr bool predecode_half = false;
     struct half_packet {
         uint2 codes;
         float scale;
@@ -1638,6 +1643,31 @@ struct HalfPacket<Packet<detail::Planes<4, 0>, C, detail::Direct<S, GROUP, false
     }
 };
 
+// Whether every reconstructed weight of packet decoder `W` is bit-for-bit
+// exact in `bfloat` (8 significand bits, full F32 exponent range):
+//   - Dense BF16 (`Dense<element::Bf16>`).
+//   - Unbiased MXFP4 (`SEISMIC_CODEBOOK_MXFP4`, <= 2 sig bits) with UE4M3
+//     (<= 4 sig bits, product <= 6 sig bits) or E8M0 (1 sig bit, min nonzero
+//     2^-128 exact in bfloat subnormals) direct scales.
+template <typename W>
+struct bf16_exact {
+    static constant constexpr bool value = false;
+};
+template <>
+struct bf16_exact<Dense<element::Bf16>> {
+    static constant constexpr bool value = true;
+};
+template <typename P, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
+    detail::Direct<detail::UE4M3Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
+    static constant constexpr bool value = (EXPONENT >= -116 && EXPONENT <= 116);
+};
+template <typename P, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
+    detail::Direct<detail::E8M0Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
+    static constant constexpr bool value = (EXPONENT == 0);
+};
+
 // Branchless FP16 E2M1 + UE4M3 group-16 decode for NVFP4 (`nvfp4g16`,
 // `nvfp4g16a4`, `nvfp4_e2m1_block16`): every finite E2M1 * UE4M3 product has
 // at most 6 significand bits and magnitude in [2^-10, 2688], so FP16 is
@@ -1647,9 +1677,10 @@ struct HalfPacket<Packet<detail::Planes<4, 0>, detail::Table<SEISMIC_CODEBOOK_MX
     detail::Direct<detail::UE4M3Scale, 16u, false, STORAGE, -1>, F>> {
     static constant constexpr bool supported = true;
     static constant constexpr bool direct_half = true;
+    static constant constexpr bool predecode_half = false;
     struct half_packet {
         uint2 codes;
-        half scale;
+        uchar raw_scale;
     };
     static half scale_of(uint raw) {
         const uint placed = (raw & 0x7fu) << 7;
@@ -1661,14 +1692,14 @@ struct HalfPacket<Packet<detail::Planes<4, 0>, detail::Table<SEISMIC_CODEBOOK_MX
         out.codes = *slab::as<uint2>(
             at.geometry.at(at.row, at.geometry.codes, 16ul, p) + 8ul * half_index);
         const uint g = p * 2u + half_index;
-        out.scale = scale_of(at.geometry.super_at(at.row, ulong(g))[0]);
+        out.raw_scale = at.geometry.super_at(at.row, ulong(g))[0];
         return out;
     }
     static void values_half4(thread const half_packet &h, uint step, thread half4 &lo, thread half4 &hi) {
         uint word = step == 0u ? h.codes.x : h.codes.y;
         const uint nz = ((word & 0x77777777u) + 0x77777777u) & 0x88888888u;
         word &= (nz | 0x77777777u);
-        const half2 s = half2(h.scale);
+        const half2 s = half2(scale_of(h.raw_scale));
         const half2 k = half2(32768.0h);
         const uint r04 = ((word << 9) & 0x0e000e00u) | ((word << 12) & 0x80008000u);
         const uint r15 = ((word << 5) & 0x0e000e00u) | ((word << 8) & 0x80008000u);
@@ -1695,6 +1726,7 @@ template <typename C, typename S, uint GROUP, uint STORAGE, int EXPONENT, typena
 struct HalfPacket<Packet<detail::Planes<8, 0>, C, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
     static constant constexpr bool supported = true;
     static constant constexpr bool direct_half = false;
+    static constant constexpr bool predecode_half = false;
     struct half_packet {
         uint4 codes;
         float scale;
@@ -1719,36 +1751,51 @@ struct HalfPacket<Packet<detail::Planes<8, 0>, C, detail::Direct<S, GROUP, false
     }
 };
 
-// Native FP16 decode for unbiased E4M3 + E8M0 (mxfp8g32): preserves the
-// full F32 E8M0 exponent through the exact product before rounding once to
-// half4, avoiding float4 even/odd interleaving and FMA bias overhead.
+// Native FP16 SWAR decode for unbiased E4M3 + E8M0 (mxfp8g32): for any E8M0
+// scale whose scaled exponent `e + EXPONENT + 8` lies in FP16 normal range
+// `[-14, +15]`, multiplying the bit-packed `half2` E4M3 codes by the exact
+// power-of-two `half2` scale is bit-for-bit identical to F32 -> half2 with
+// zero float conversions; extreme exponents and NaN fall back to exact F32.
 template <uint GROUP, uint STORAGE, int EXPONENT, typename F>
 struct HalfPacket<Packet<detail::Planes<8, 0>, detail::E4M3Codes,
     detail::Direct<detail::E8M0Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
     static constant constexpr bool supported = true;
     static constant constexpr bool direct_half = true;
+    static constant constexpr bool predecode_half = true;
     struct half_packet {
         uint4 codes;
-        float scale;
+        uint e8m0;
     };
     static half_packet load(thread const Located &at, uint p, uint half_index) {
         half_packet out;
         out.codes = *slab::as<uint4>(
             at.geometry.at(at.row, at.geometry.codes, 32ul, p) + 16ul * half_index);
         const uint g = GROUP < 32u ? (p * (32u / GROUP) + half_index) : (p / (GROUP / 32u));
-        out.scale = detail::ScalesTimes<detail::E8M0Scale, EXPONENT>::read(at.geometry.super_at(at.row, ulong(g)));
+        out.e8m0 = *at.geometry.super_at(at.row, ulong(g));
         return out;
     }
     static void values_half4(thread const half_packet &h, uint step, thread half4 &lo, thread half4 &hi) {
         const uint word0 = (step == 0u) ? h.codes.x : h.codes.z;
         const uint word1 = (step == 0u) ? h.codes.y : h.codes.w;
-        const float s = h.scale;
-        const float2 p0 = detail::E4M3Codes::pair_of((word0 & 0xffu) | ((word0 & 0xff00u) << 8)) * s;
-        const float2 p1 = detail::E4M3Codes::pair_of(((word0 >> 16) & 0xffu) | ((word0 >> 8) & 0xff0000u)) * s;
-        const float2 p2 = detail::E4M3Codes::pair_of((word1 & 0xffu) | ((word1 & 0xff00u) << 8)) * s;
-        const float2 p3 = detail::E4M3Codes::pair_of(((word1 >> 16) & 0xffu) | ((word1 >> 8) & 0xff0000u)) * s;
-        lo = half4(half2(p0), half2(p1));
-        hi = half4(half2(p2), half2(p3));
+        const int exp = int(h.e8m0) - 127 + EXPONENT + 8;
+        if (h.e8m0 != 0u && h.e8m0 != 255u && exp >= -14 && exp <= 15) {
+            const half2 s = half2(as_type<half>(ushort((exp + 15) << 10)));
+            const half2 h0 = detail::E4M3Codes::halves_of((word0 & 0xffu) | ((word0 & 0xff00u) << 8));
+            const half2 h1 = detail::E4M3Codes::halves_of(((word0 >> 16) & 0xffu) | ((word0 >> 8) & 0xff0000u));
+            const half2 h2 = detail::E4M3Codes::halves_of((word1 & 0xffu) | ((word1 & 0xff00u) << 8));
+            const half2 h3 = detail::E4M3Codes::halves_of(((word1 >> 16) & 0xffu) | ((word1 >> 8) & 0xff0000u));
+            lo = half4(h0 * s, h1 * s);
+            hi = half4(h2 * s, h3 * s);
+        } else {
+            const float s = EXPONENT == 0 ? detail::E8M0Scale::value(h.e8m0)
+                : detail::E8M0Scale::value(h.e8m0) * power2<EXPONENT>();
+            const float2 p0 = detail::E4M3Codes::pair_of((word0 & 0xffu) | ((word0 & 0xff00u) << 8)) * s;
+            const float2 p1 = detail::E4M3Codes::pair_of(((word0 >> 16) & 0xffu) | ((word0 >> 8) & 0xff0000u)) * s;
+            const float2 p2 = detail::E4M3Codes::pair_of((word1 & 0xffu) | ((word1 & 0xff00u) << 8)) * s;
+            const float2 p3 = detail::E4M3Codes::pair_of(((word1 >> 16) & 0xffu) | ((word1 >> 8) & 0xff0000u)) * s;
+            lo = half4(half2(p0), half2(p1));
+            hi = half4(half2(p2), half2(p3));
+        }
     }
     static void values(thread const half_packet &h, uint step, thread float4 &even, thread float4 &odd) {
         half4 lo, hi;

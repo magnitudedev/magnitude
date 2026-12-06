@@ -4,14 +4,13 @@
 //! storage, all allocated at load and empty (no warming), and the watcher
 //! that serves its steps.
 
+mod flight;
 mod open;
 #[cfg(test)]
 pub(in crate::experts) use open::group_tier_reserve;
 mod reactor;
-pub use reactor::{MeshBankStats, MeshRateSource, MissedExpertTrace};
-pub(crate) use reactor::{
-    DecodeReactor, MeshBankCounters, MeshReactorPeer, OmittedPickRegistry, UnifiedDecodeFlight,
-};
+pub(crate) use flight::UnifiedDecodeFlight;
+pub(crate) use reactor::DecodeReactor;
 mod resize;
 mod served;
 pub(crate) mod derived;
@@ -153,6 +152,10 @@ pub(crate) struct ExpertBank {
     /// A host tier's records' stores and the host slots they commit; none
     /// on unified memory.
     host: Option<Mutex<HostTier>>,
+    /// Whether post-startup host-tier backing (`ExpertBank::begin_host_backing`)
+    /// has already been started; makes `begin_host_backing` idempotent across
+    /// both `P = 1` (`ServedBank`) and `P >= 2` (`ShardedMeshExecutor`).
+    host_backing_started: std::sync::atomic::AtomicBool,
     /// Each layer's slot map: its view of its group's map
     /// (`BankPart::SlotMap`).
     slot_maps: Vec<Tensor>,
@@ -196,6 +199,9 @@ pub(crate) struct ExpertBank {
     /// Dedicated async decode DMA reactor (present when M7 decode DMA is active),
     /// eliminating per-layer synchronous host barriers from `StepSubmitter`.
     decode_reactor: Option<DecodeReactor>,
+    /// Single-owner device-VRAM mirror of `policy`, `tier`, and `map` words
+    /// `0..5` on discrete CUDA (`None` on unified-memory / non-CUDA backends).
+    mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
 }
 
 /// The threads a bank's resizes keep busy beside decode: the host tier's
@@ -278,65 +284,11 @@ impl ExpertBank {
         &self.transport
     }
 
-    /// Attach a multi-GPU [`MeshReactorPeer`] to this bank's [`DecodeReactor`]
-    /// so `P >= 2` streamed decode routes through `MeshWatcher`,
-    /// `MeshExpertBank`, and `serve_mesh_misses`.
-    pub(crate) fn attach_mesh_peer(&self, peer: MeshReactorPeer) {
-        if let Some(reactor) = &self.decode_reactor {
-            reactor.attach_mesh_peer(peer);
-        }
-    }
-
-    /// Resolve a `front_sources` / `back_sources` word (`>= 0` VRAM slot or
-    /// `<= -2` host-tier record) at `layer` to its exact expert ID.
-    pub(crate) fn decode_source_expert(&self, layer: usize, raw_word: i32) -> Option<u32> {
-        let group = self.plan.layers().get(layer)?.group;
-        self.watcher.decode_source_expert(group, raw_word)
-    }
-
-    /// Return the actual host-tier record slot holding `(layer, expert)`, or
-    /// `None` if it is file-backed / not resident in host RAM.
-    pub(crate) fn host_tier_slot(&self, layer: usize, expert: u32) -> Option<u32> {
-        let group = self.plan.layers().get(layer)?.group;
-        let stack = self.plan.stack_of(layer);
-        self.watcher.host_tier_slot(group, stack, expert)
-    }
-
-    /// Settle pending decode reactor retirements and completed prefill seed
-    /// commits, then snapshot every settled Tier-0 `(group, physical_stack,
-    /// expert, slot_id)` entry strictly from `Record::Held`.
-    ///
-    /// - Propagates any terminal `DecodeReactor::drain()` error as `Err(...)`
-    ///   (never disguising a terminal fault as `Ok(None)`).
-    /// - Returns `Ok(None)` if any seed commit, `LinkMover` promotion, or
-    ///   `DemandLanding` commitment is still pending settlement so the caller
-    ///   defers snapshot publication and watermark advancement together.
-    /// - Returns `Ok(Some(Vec::new()))` when genuinely settled and empty.
-    pub(crate) fn snapshot_settled_tier0_slots(
-        &self,
-    ) -> Result<Option<Vec<(u32, u32, u32, u32)>>, String> {
-        if let Some(reactor) = &self.decode_reactor {
-            reactor.drain()?;
-        }
-        let stacks: Vec<(u32, u32, u32)> = self
-            .plan
-            .layers()
-            .stack_representatives()
-            .iter()
-            .enumerate()
-            .map(|(stack_id, &rep)| {
-                let layer = &self.plan.layers()[rep];
-                (layer.group as u32, stack_id as u32, layer.experts as u32)
-            })
-            .collect();
-        Ok(self.watcher.snapshot_settled_gpu_tier0_slots(&stacks))
-    }
-
-    /// Reserve one strictly monotonic generation number from this bank's
-    /// transport `TransferId` sequence for quiescent `MeshExpertBank`
-    /// reconciliation.
-    pub(crate) fn reserve_transfer_generation(&self) -> u64 {
-        self.transport.reserve_transfer_generation()
+    /// Configure static Expert-Parallelism ownership `[start, end)` on every
+    /// target streamed layer (`!layer.draft`) so `streaming_resolve` serves only
+    /// `[start, end)` on this rank, or clear masking (`None`) for unsharded `P = 1`.
+    pub(crate) fn configure_owned_experts(&self, owned: Option<(u64, u64)>) -> Result<(), String> {
+        self.watcher.configure_owned_experts(owned)
     }
 
     /// Latest measured per-layer [`magnitude_cost_model::ExpertLines`] for this
@@ -355,13 +307,14 @@ impl ExpertBank {
         sequence: u64,
         rows: u64,
         mask_hits_back: bool,
+        direct_tier: bool,
     ) -> Result<UnifiedDecodeFlight, String> {
         let group = self.plan.layers()[layer].group;
         let reactor = self
             .decode_reactor
             .as_ref()
             .ok_or_else(|| "prepare_unified_decode_flight called without async DecodeReactor".to_string())?;
-        reactor.prepare_flight(group, layer, sequence, rows, mask_hits_back)
+        reactor.prepare_flight(group, layer, sequence, rows, mask_hits_back, direct_tier)
     }
 
     /// Commit a reserved unified decode flight after its GPU submission
@@ -377,6 +330,16 @@ impl ExpertBank {
     pub(crate) fn cancel_unified_decode_flight(&self, gen: u64) {
         if let Some(reactor) = &self.decode_reactor {
             reactor.cancel_flight(gen);
+        }
+    }
+
+    /// Fail and unblock a batch of pending unified decode flights after a
+    /// partial `NativeGraphSequence::submit` issue failure so any issued GPU
+    /// `WAIT_VALUE_32` prefix cannot hang while unissued trailing flights never
+    /// wedge `drain_decode_reactor`.
+    pub(crate) fn fail_unified_decode_flights(&self, max_gen: u64, err: &str) {
+        if let Some(reactor) = &self.decode_reactor {
+            reactor.fail_flights(max_gen, err);
         }
     }
 
@@ -399,6 +362,15 @@ impl ExpertBank {
         }
     }
 
+    /// Highest unified decode flight generation settled on this bank's
+    /// [`DecodeReactor`] (`0` when no reactor is active or no flight has settled).
+    pub(crate) fn decode_settled_gen(&self) -> u64 {
+        match &self.decode_reactor {
+            Some(reactor) => reactor.settled_gen(),
+            None => 0,
+        }
+    }
+
     /// Drain all unified decode flights in the async [`DecodeReactor`], retire
     /// all pending landings, and return any reactor error.
     pub(crate) fn drain_decode_reactor(&self) -> Result<(), String> {
@@ -406,6 +378,12 @@ impl ExpertBank {
             Some(reactor) => reactor.drain(),
             None => Ok(()),
         }
+    }
+
+    /// Wake the CPU site noticer when `DecodeReactor` takes the zero-DMA fast
+    /// path on a layer with inline CPU-sited experts (`READY_FLAG_CPU_SITED`).
+    pub(crate) fn wake_site_noticer(&self) {
+        self.watcher.shared().wake_site_noticer();
     }
 
     /// Service residual `HOST_WORK` (`FILE_PENDING`, `CPU_SITED`, or `CE_DMA`
@@ -418,100 +396,29 @@ impl ExpertBank {
         layer: usize,
         sequence: u64,
         rows: u64,
-        prev_landings: Vec<super::transport::DecodeLanding>,
+        prev_landings: reactor::CompletedLandings<'_>,
         mask_hits_back: bool,
-        preserve_back_sources: bool,
+        direct_tier: bool,
         slot_idx: usize,
-        mut signal_host_gate: impl FnMut(bool, &[seismic::TransferSync]) -> Result<(), String>,
+        signal_host_gate: impl FnMut(bool, &[seismic::TransferSync]) -> Result<(), String>,
+        wait_host_done: impl FnMut() -> Result<(), String>,
         signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
     ) -> Result<super::transport::DecodeLanding, String> {
-        let group = self.plan.layers()[layer].group;
-        let shared = self.watcher.shared();
-        let park_guard = seismic_io::global_plane().enter_demand_claim(super::copies::LINK_H2D);
-        let result = self.transport.land_decode_misses_slot(
-            group,
+        land_decode_misses_unified_with(
+            self.plan.layers()[layer].group,
             layer,
             sequence,
             rows,
+            &self.watcher,
+            &self.transport,
+            prev_landings,
             mask_hits_back,
+            direct_tier,
             slot_idx,
-            None,
-            true,
-            preserve_back_sources,
-            |g, tier_records, replenish_target, nonblocking| {
-                // Keep `prev_to_finish` off the pre-gate critical path and
-                // allow `try_lock_deferred` -> lock-free tail decode-stage
-                // fallback when `Residency` is contended by the background
-                // watcher thread; `prev_to_finish` runs immediately after
-                // `signal_gate` opens while the GPU executes `DecodeBack(L)`.
-                self.watcher.claim_demand_slots(
-                    g,
-                    layer,
-                    sequence,
-                    rows,
-                    tier_records,
-                    &[],
-                    replenish_target,
-                    None,
-                    nonblocking,
-                )
-            },
-            |aborted| self.watcher.abort_demand_slots(aborted),
-            || shared.wake_site_noticer(),
-            || shared.events().notify(),
-            || shared.is_ended(),
-            |fast_path, experts, bytes, overflow| {
-                shared.record_dma_call(fast_path, experts, bytes, overflow);
-            },
-            |has_own_dma, joined_syncs| signal_host_gate(has_own_dma, joined_syncs),
-        );
-        let retire_prev = |prev_landings: Vec<super::transport::DecodeLanding>| {
-            if prev_landings.is_empty() {
-                return;
-            }
-            let prev_to_finish: Vec<super::watcher::DemandLandingToFinish> = prev_landings
-                .into_iter()
-                .filter_map(|prev| {
-                    let (prev_layer, prev_sequence, slots) = prev.release_transport(&self.transport);
-                    (!slots.is_empty()).then_some(super::watcher::DemandLandingToFinish {
-                        layer: prev_layer,
-                        sequence: prev_sequence,
-                        slots,
-                    })
-                })
-                .collect();
-            if !prev_to_finish.is_empty() {
-                self.watcher.finish_demand_landings_batch(&prev_to_finish, false);
-            }
-        };
-        match result {
-            Ok(landing) => {
-                let sig_t0 = std::time::Instant::now();
-                let gate_res = if mask_hits_back {
-                    signal_file_gate(landing.has_own_dma(), landing.joined_syncs())
-                } else {
-                    signal_host_gate(landing.has_own_dma(), landing.joined_syncs())
-                };
-                let sig_ns = sig_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                drop(park_guard);
-                // Wake `Requests::serve` / `LinkMover` ONCE after `land_gate`
-                // opens so background staging/prefetch overlaps with
-                // `DecodeBack(L) + DecodeFront(L+1)` without contending on
-                // `Residency` while `DecodeReactor` is parked.
-                shared.events().notify();
-                let p = landing.phases_ns;
-                shared.record_dma_wait_phases([p[0], p[1], p[2], p[3], sig_ns]);
-                retire_prev(prev_landings);
-                gate_res?;
-                Ok(landing)
-            }
-            Err(err) => {
-                drop(park_guard);
-                shared.events().notify();
-                retire_prev(prev_landings);
-                Err(err)
-            }
-        }
+            signal_host_gate,
+            wait_host_done,
+            signal_file_gate,
+        )
     }
 
     /// Complete a decode DMA landing once `DecodeBack` has finished on the GPU:
@@ -535,6 +442,17 @@ impl ExpertBank {
     /// producer-enqueued hardware DMA instead of SM zero-copy `routed_copy`.
     pub fn tier_copy_dma(&self) -> bool {
         self.plan.tier_copy_dma()
+    }
+
+    /// Register an in-flight prefill `Pass` GPU reader on `key.generation`
+    /// without closing reader admission (for non-final pass sets sharing a
+    /// `windows == 1` generation).
+    pub(crate) fn register_pass_reader(
+        &self,
+        key: super::transport::PassKey,
+        completion: seismic::NativeGraphCompletion,
+    ) {
+        self.transport.register_pass_reader(key, completion);
     }
 
     /// Retire per-request token history and pass counters in this bank's
@@ -739,6 +657,15 @@ impl ExpertBank {
             whole = self.resident()?;
             Ok(ChainServing { whole: Arc::clone(&whole), has_homes, grouped }.scratch())
         })?;
+        if let Some(mirror) = &self.mirror {
+            if let Err(err) = mirror.sync() {
+                let launches = steps.map(|(launch, step)| {
+                    let _ = step.refuse();
+                    launch
+                });
+                return Err((err, launches));
+            }
+        }
         let serving = ChainServing { whole, has_homes, grouped };
         #[cfg(test)]
         if serving.has_homes && serving.all_whole() {
@@ -993,13 +920,13 @@ impl ExpertBank {
                 return Err(format!("bank part {part:?} is bound at a window"));
             }
             BankPart::Resident => &self.layer_residents[index],
-            BankPart::SlotMap => &self.slot_maps[index],
-            BankPart::Map => &group.map,
+            BankPart::SlotMap => self.mirror.as_ref().map_or(&self.slot_maps[index], |mirror| mirror.slot_map_dev(index)),
+            BankPart::Map => self.mirror.as_ref().map_or(&group.map, |mirror| mirror.map_dev(group_index)),
             BankPart::TierMap => {
                 let rep = self.plan.stack_representative(self.plan.stack_of(index));
-                self.layout.layers[rep]
-                    .tier
+                self.mirror
                     .as_ref()
+                    .map_or(self.layout.layers[rep].tier.as_ref(), |mirror| mirror.tier_dev(rep))
                     .ok_or_else(|| format!("bank part {part:?} of a bank without a host tier"))?
             }
             BankPart::Tier { kind } => self
@@ -1013,7 +940,7 @@ impl ExpertBank {
             BankPart::Routing => &layer.routing,
             BankPart::Keys => &layer.keys,
             BankPart::Front => &layer.front,
-            BankPart::Policy => &layer.policy,
+            BankPart::Policy => self.mirror.as_ref().map_or(&layer.policy, |mirror| mirror.policy_dev(index)),
             BankPart::SiteTable | BankPart::SiteRows | BankPart::SiteOutput => {
                 let sited = layer.sited.as_ref().ok_or_else(|| format!("bank part {part:?} of a layer without a CPU site"))?;
                 match part {
@@ -1058,7 +985,10 @@ impl ExpertBank {
             .chain(self.floor.iter())
             .for_each(&mut *visit);
         if let Some(held) = self.held.lock().expect("held places").as_ref() {
-            held.iter().for_each(visit);
+            held.iter().for_each(&mut *visit);
+        }
+        if let Some(mirror) = &self.mirror {
+            mirror.visit_storage(visit);
         }
     }
 
@@ -1152,6 +1082,130 @@ impl ExpertBank {
     /// a load that records none (`Shared::take_routes`).
     pub fn take_routes(&self) -> Option<RecordedRoutes> {
         self.watcher.shared().take_routes()
+    }
+}
+
+/// Inner unified decode-miss landing helper taking explicit `watcher` and
+/// `transport` so `DecodeReactor` unit tests can exercise real `CompletedLandings`
+/// / `IoPlane` lifecycle without standing up a full `ExpertBank`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn land_decode_misses_unified_with(
+    group: usize,
+    layer: usize,
+    sequence: u64,
+    rows: u64,
+    watcher: &Watcher,
+    transport: &Arc<super::transport::ExpertTransport>,
+    prev_landings: reactor::CompletedLandings<'_>,
+    mask_hits_back: bool,
+    direct_tier: bool,
+    slot_idx: usize,
+    mut signal_host_gate: impl FnMut(bool, &[seismic::TransferSync]) -> Result<(), String>,
+    mut wait_host_done: impl FnMut() -> Result<(), String>,
+    signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
+) -> Result<super::transport::DecodeLanding, String> {
+    let shared = watcher.shared();
+    let park_guard = transport.io_plane().enter_demand_claim(copies::LINK_H2D);
+    let pending_prev = std::cell::RefCell::new(Some(prev_landings));
+    let retire_prev = || {
+        if let Some(mut prev) = pending_prev.borrow_mut().take() {
+            let prev_to_finish = prev.release_into_finishes(transport);
+            if !prev_to_finish.is_empty() {
+                watcher.finish_demand_landings_batch(&prev_to_finish, false);
+            }
+            drop(prev);
+        }
+    };
+    let result = transport.land_decode_misses_slot(
+        group,
+        layer,
+        sequence,
+        rows,
+        mask_hits_back,
+        slot_idx,
+        None,
+        true,
+        false,
+        direct_tier,
+        |g, tier_records, replenish_target, nonblocking| {
+            // Fold completed `prev_landings` into the first blocking
+            // `claim_demand_slots` call so layer `L-1`'s completed slots
+            // are immediately returned to `Free` (or promoted in place)
+            // in the SAME `Residency` lock hold before layer `L` claims,
+            // eliminating cross-layer slot starvation and saving a lock.
+            // Drop `taken_prev` immediately once `claim_demand_slots`
+            // finishes retiring those prior slots so `drain_through` does
+            // not stay blocked while this layer waits on `FILE_ANSWER` or host work.
+            let mut taken_prev = if !nonblocking {
+                pending_prev.borrow_mut().take()
+            } else {
+                None
+            };
+            let prev_to_finish = taken_prev
+                .as_mut()
+                .map(|prev| prev.release_into_finishes(transport))
+                .unwrap_or_default();
+            let claims = watcher.claim_demand_slots(
+                g,
+                layer,
+                sequence,
+                rows,
+                tier_records,
+                &prev_to_finish,
+                replenish_target,
+                None,
+                nonblocking,
+            );
+            drop(taken_prev);
+            claims
+        },
+        |aborted| watcher.abort_demand_slots(aborted),
+        || shared.wake_site_noticer(),
+        || {
+            retire_prev();
+            shared.events().notify();
+        },
+        || shared.is_ended(),
+        |fast_path, experts, bytes, overflow| {
+            shared.record_dma_call(fast_path, experts, bytes, overflow);
+        },
+        |has_own_dma, joined_syncs| {
+            let res = signal_host_gate(has_own_dma, joined_syncs);
+            retire_prev();
+            res
+        },
+        || {
+            retire_prev();
+            wait_host_done()
+        },
+    );
+    match result {
+        Ok(landing) => {
+            let sig_t0 = std::time::Instant::now();
+            let gate_res = if mask_hits_back {
+                signal_file_gate(landing.has_own_dma(), landing.joined_syncs())
+            } else {
+                signal_host_gate(landing.has_own_dma(), landing.joined_syncs())
+            };
+            let sig_ns = sig_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            drop(park_guard);
+            // Wake `Requests::serve` / `LinkMover` ONCE after `land_gate`
+            // opens so background staging/prefetch overlaps with
+            // `DecodeBack(L) + DecodeFront(L+1)` without contending on
+            // `Residency` while `DecodeReactor` is parked.
+            shared.events().notify();
+            let p = landing.phases_ns;
+            shared.record_dma_wait_phases([p[0], p[1], p[2], p[3], sig_ns]);
+            retire_prev();
+            gate_res?;
+            Ok(landing)
+        }
+        Err(err) => {
+            drop(park_guard);
+            shared.events().notify();
+            retire_prev();
+            Err(err)
+        }
     }
 }
 

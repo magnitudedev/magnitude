@@ -59,7 +59,7 @@ const VULKAN_FORMS: [&str; 2] = ["DECODED", "TABLE"];
 
 /// Metal's forms, in emission order (`packets::Forms` reads those its
 /// library selects on). [`metal_forms`] values them in this order.
-const METAL_FORMS: [&str; 12] = [
+const METAL_FORMS: [&str; 11] = [
     "PACK",
     "PACK_CENTRE",
     "PACK_OFFSET",
@@ -67,7 +67,6 @@ const METAL_FORMS: [&str; 12] = [
     "PACK_FOLDS",
     "PACK_SUMS",
     "INT8",
-    "INT8_INTERLEAVED",
     "MATRIX_CODES",
     "MATRIX_RUNS",
     "MATRIX_SYMMETRIC",
@@ -149,7 +148,7 @@ fn admitted(backend: BackendName, id: RepresentationId) -> Option<Vec<u32>> {
     };
     Some(match backend {
         BackendName::Cuda => cuda_forms(rows, &weight, info.operands).to_vec(),
-        BackendName::Metal => metal_forms(&weight).to_vec(),
+        BackendName::Metal => metal_forms(&weight, info.operands).to_vec(),
         BackendName::Cpu | BackendName::Vulkan => Vec::new(),
     })
 }
@@ -308,9 +307,10 @@ const CUDA_FOLD: KStep = KStep { codes: 32, halves: true, multiples: false };
 /// CUDA's int8 GEMM multiplying local codes into its codes: one local code a
 /// k16 step.
 const CUDA_LOCAL: KStep = KStep { codes: 16, halves: false, multiples: true };
-/// Metal's int8 GEMM on tensor operations: one coefficient group a 32-code
-/// step.
-const METAL_TENSOR_INT8: KStep = KStep { codes: 32, halves: false, multiples: false };
+/// Metal's int8 GEMM on tensor operations: one coefficient group per 32-code
+/// step (16-code half-steps pre-folded into i8 codes, or a whole multiple of
+/// 32 columns sharing one stored scale).
+const METAL_TENSOR_INT8: KStep = KStep { codes: 32, halves: true, multiples: true };
 /// Metal's matrix GEMV products over a 32-column packet: `Codes` one group
 /// a packet, `Runs` one or two, `Symmetric` one per whole packets.
 const METAL_CODES_STEP: KStep = KStep { codes: 32, halves: false, multiples: false };
@@ -325,18 +325,18 @@ const METAL_FACTOR_GROUP: u32 = 256;
 
 /// How Metal's int8 GEMM folds a factor times a local code: in F32, exact
 /// for factors of at most 16 bits (every encoding but F32) per
-/// [`METAL_FACTOR_GROUP`] columns over local codes `locals` holds.
-struct LocalFold {
-    locals: Carrier,
-}
+/// [`METAL_FACTOR_GROUP`] columns over local codes of a byte (`u8` or `i8`).
+struct LocalFold;
 
 impl LocalFold {
     fn exact(self, upper: Upper, locals: Domain) -> bool {
-        upper.group == METAL_FACTOR_GROUP && upper.factor != registry::ScaleEncoding::F32 && self.locals.holds(locals)
+        upper.group == METAL_FACTOR_GROUP
+            && upper.factor != registry::ScaleEncoding::F32
+            && (Carrier::U8.holds(locals) || Carrier::I8.holds(locals))
     }
 }
 
-const METAL_INT8_LOCALS: LocalFold = LocalFold { locals: Carrier::U8 };
+const METAL_INT8_LOCALS: LocalFold = LocalFold;
 
 impl TryFrom<(BackendName, String)> for Form {
     type Error = String;
@@ -500,19 +500,18 @@ fn cuda_int8_local(weight: &Weight, operands: OperandRecipe) -> Option<bool> {
 /// Metal's forms, in the order of [`METAL_FORMS`]: the token-packing GEMM
 /// with its codes' entry and its operand's layout (`PACK`, `PACK_CENTRE`,
 /// `PACK_OFFSET`, `PACK_RESIDUE`, `PACK_FOLDS`, `PACK_SUMS`; 0 where not
-/// admitted), the int8 GEMM with its operand's order (`INT8`,
-/// `INT8_INTERLEAVED`) and the matrix GEMV, by one of its three products or
-/// none (`MATRIX_CODES`, `MATRIX_RUNS` with its operands' type,
+/// admitted), the int8 GEMM (`INT8`) and the matrix GEMV, by one of its three
+/// products or none (`MATRIX_CODES`, `MATRIX_RUNS` with its operands' type,
 /// `MATRIX_SYMMETRIC`; `MATRIX` whether one serves it, which a declaration
 /// offers its batched rows as the alternative to). Each admits
 /// the weight on any device; whether a device runs the form (tensor
 /// operations) is the library's condition. One operand serves several weights of a declaration only
-/// where their operand layout (`PACK_FOLDS`, `PACK_RESIDUE`, `PACK_SUMS`) or
-/// order (`INT8_INTERLEAVED`) agree.
-fn metal_forms(weight: &Weight) -> [u32; METAL_FORMS.len()] {
-    let packing = metal_packing(weight);
-    let int8 = metal_int8(weight);
-    let matrix = metal_matrix(weight);
+/// where their operand layout (`PACK_FOLDS`, `PACK_RESIDUE`, `PACK_SUMS`)
+/// agrees. None of these forms execute explicit non-rounded activation recipes
+/// (`OperandRecipe`), so they admit `OperandRecipe::Rounded` only.
+fn metal_forms(weight: &Weight, operands: OperandRecipe) -> [u32; METAL_FORMS.len()] {
+    let packing = metal_packing(weight, operands);
+    let matrix = metal_matrix(weight, operands);
     [
         u32::from(packing.is_some()),
         packing.map_or(0, |packing| packing.centre),
@@ -520,8 +519,7 @@ fn metal_forms(weight: &Weight) -> [u32; METAL_FORMS.len()] {
         packing.map_or(0, |packing| u32::from(packing.residue)),
         packing.map_or(0, |packing| packing.folds),
         packing.map_or(0, |packing| u32::from(packing.sums)),
-        u32::from(int8.is_some()),
-        u32::from(int8 == Some(MetalInt8::Nibbles)),
+        u32::from(metal_int8(weight, operands)),
         u32::from(matrix == Some(MetalMatrix::Codes)),
         match matrix {
             Some(MetalMatrix::Runs { halves }) => 1 + u32::from(halves),
@@ -624,7 +622,14 @@ pub fn metal_packing_of(id: RepresentationId) -> Option<MetalPacking> {
 /// in runs of 32 or 16 columns (`packing_layout`), entries of 8 bits only as
 /// bytes in runs of 32 (the residue bits' layout); local codes come from the
 /// scales plane, which its declaration covers.
-fn metal_packing(weight: &Weight) -> Option<MetalPacking> {
+///
+/// Only weights with rounded activations (`OperandRecipe::Rounded`) qualify;
+/// packing transforms activations into integer packets rather than executing
+/// an activation recipe.
+fn metal_packing(weight: &Weight, operands: OperandRecipe) -> Option<MetalPacking> {
+    if operands != OperandRecipe::Rounded {
+        return None;
+    }
     let profile = weight.axes.profile();
     let lanes = producers::lanes(METAL_PACK, weight)?;
     let (bits, offset) = lane_entries(profile.codes)?;
@@ -645,46 +650,38 @@ fn metal_packing(weight: &Weight) -> Option<MetalPacking> {
     })
 }
 
-/// The codes of Metal's int8 GEMM (`int8_codes`), by the order a lane's
-/// fragment takes them in, which the quantized operand matches
-/// (`int8_codes::interleaved`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MetalInt8 {
-    /// Unsigned 4-bit codes, a byte two of them: a lane's fragment takes
-    /// its even columns, then its odd ones (`INT8_INTERLEAVED`).
-    Nibbles,
-    /// Two's complement 8-bit codes, in column order.
-    Bytes,
-}
-
 /// Metal's int8 GEMM (`int8_codes`, on tensor operations), whose operands
-/// are the weight's codes as int8.
+/// are the weight's codes as int8 in column order.
 ///
 /// Its arithmetic requires integer codes of `i8` under groups of 32
-/// columns, not scaled by a power of two of their own: under a factor per
-/// 256 columns of at most 16 bits over local codes of `u8`, so a factor
-/// times a local code is exact in F32, or under a stored scale without a
-/// bias.
+/// columns (or halves of 16 columns whose products with local codes fit `i8`
+/// without bias), not scaled by a power of two of their own: under a factor
+/// per 256 columns of at most 16 bits over byte local codes (`u8` or `i8`),
+/// so a factor times a local code or pre-folded product is exact in F32, or
+/// under a stored scale per whole 32-column group without a bias.
 ///
-/// Its producer reads unsigned 4-bit codes of one plane with plain unsigned
-/// local codes of the scales plane (`Nibbles`), or 8-bit two's complement
-/// codes (`Bytes`).
-fn metal_int8(weight: &Weight) -> Option<MetalInt8> {
+/// Its producer (`METAL_INT8`) reads unsigned 4- or 5-bit codes with
+/// unsigned local codes, 4-bit table or 3-bit offset codes with offset
+/// local codes, or direct 2-/4-bit linear, 4-bit table, or 8-bit two's
+/// complement codes. Only `OperandRecipe::Rounded` qualifies, as quantization
+/// replaces activation rounding with integer scaling.
+fn metal_int8(weight: &Weight, operands: OperandRecipe) -> bool {
+    if operands != OperandRecipe::Rounded {
+        return false;
+    }
     let profile = weight.axes.profile();
-    let codes = integer_product(&profile, METAL_TENSOR_INT8) && profile.code_exponent == 0;
+    let codes = integer_product(&profile, METAL_TENSOR_INT8)
+        && (profile.code_exponent == 0 || profile.upper.is_none());
     let coefficients = match (profile.upper, profile.local.scale, profile.local.bias) {
-        (Some(upper), LocalScale::Code(locals), _) => METAL_INT8_LOCALS.exact(upper, locals),
-        (None, LocalScale::Stored(_), Bias::None) => true,
+        (Some(upper), LocalScale::Code(locals), bias) => {
+            METAL_INT8_LOCALS.exact(upper, locals)
+                && (profile.local.group >= METAL_TENSOR_INT8.codes
+                    || (bias == Bias::None && local_products(profile.codes, locals, Carrier::I8).is_some()))
+        }
+        (None, LocalScale::Stored(_), Bias::None) => profile.local.group >= METAL_TENSOR_INT8.codes,
         _ => false,
     };
-    let produced = if !producers::covers(METAL_INT8, weight) {
-        None
-    } else if profile.upper.is_some() {
-        Some(MetalInt8::Nibbles)
-    } else {
-        Some(MetalInt8::Bytes)
-    };
-    produced.filter(|_| codes && coefficients)
+    producers::covers(METAL_INT8, weight) && codes && coefficients
 }
 
 /// Whether the CPU's quantized dot (`weights::Format::dot_q8`, a
@@ -802,8 +799,12 @@ enum MetalMatrix {
 /// the weight's lane codes (`producers::lanes`): unsigned codes with plain
 /// unsigned local codes of the scales plane (`Codes`), any lane codes with
 /// local codes of the scales plane (`Runs`), or any lane codes
-/// (`Symmetric`), as its declaration states.
-fn metal_matrix(weight: &Weight) -> Option<MetalMatrix> {
+/// (`Symmetric`), as its declaration states. Admits `OperandRecipe::Rounded`
+/// only, as matrix GEMV reads raw activations rather than recipe transforms.
+fn metal_matrix(weight: &Weight, operands: OperandRecipe) -> Option<MetalMatrix> {
+    if operands != OperandRecipe::Rounded {
+        return None;
+    }
     let profile = weight.axes.profile();
     let factors = profile.upper.is_some_and(|upper| upper.group == METAL_FACTOR_GROUP);
     let group = profile.local.group;
@@ -858,7 +859,7 @@ mod tests {
             };
             Some(match backend {
                 BackendName::Cuda => cuda_forms(rows, &weight, info.operands).to_vec(),
-                BackendName::Metal => metal_forms(&weight).to_vec(),
+                BackendName::Metal => metal_forms(&weight, info.operands).to_vec(),
                 BackendName::Cpu | BackendName::Vulkan => Vec::new(),
             })
         }
@@ -985,10 +986,9 @@ mod tests {
             }
         }
 
-        fn metal_forms(weight: &Weight) -> [u32; METAL_FORMS.len()] {
-            let packing = metal_packing(weight);
-            let int8 = metal_int8(weight);
-            let matrix = metal_matrix(weight);
+        fn metal_forms(weight: &Weight, operands: OperandRecipe) -> [u32; METAL_FORMS.len()] {
+            let packing = metal_packing(weight, operands);
+            let matrix = metal_matrix(weight, operands);
             [
                 u32::from(packing.is_some()),
                 packing.map_or(0, |packing| packing.centre),
@@ -996,8 +996,7 @@ mod tests {
                 packing.map_or(0, |packing| u32::from(packing.residue)),
                 packing.map_or(0, |packing| packing.folds),
                 packing.map_or(0, |packing| u32::from(packing.sums)),
-                u32::from(int8.is_some()),
-                u32::from(int8 == Some(MetalInt8::Nibbles)),
+                u32::from(metal_int8(weight, operands)),
                 u32::from(matrix == Some(MetalMatrix::Codes)),
                 match matrix {
                     Some(MetalMatrix::Runs { halves }) => 1 + u32::from(halves),
@@ -1015,7 +1014,10 @@ mod tests {
             if group < METAL_PACKET { METAL_PACKET / group } else { 1 }
         }
 
-        fn metal_packing(weight: &Weight) -> Option<MetalPacking> {
+        fn metal_packing(weight: &Weight, operands: OperandRecipe) -> Option<MetalPacking> {
+            if operands != OperandRecipe::Rounded {
+                return None;
+            }
             let profile = weight.axes.profile();
             let lanes = producers::lanes(METAL_PACK, weight)?;
             let (bits, offset) = if profile.codes.least >= 0 {
@@ -1045,25 +1047,27 @@ mod tests {
             })
         }
 
-        fn metal_int8(weight: &Weight) -> Option<MetalInt8> {
+        fn metal_int8(weight: &Weight, operands: OperandRecipe) -> bool {
+            if operands != OperandRecipe::Rounded {
+                return false;
+            }
             let profile = weight.axes.profile();
-            let codes = profile.codes.fits_i8() && profile.code_exponent == 0 && profile.local.group == 32;
+            let codes = profile.codes.fits_i8()
+                && (profile.code_exponent == 0 || profile.upper.is_none())
+                && (profile.local.group == 16
+                    || (profile.local.group >= 32 && profile.local.group % 32 == 0));
             let coefficients = match (profile.upper, profile.local.scale, profile.local.bias) {
-                (Some(upper), LocalScale::Code(locals), _) => {
+                (Some(upper), LocalScale::Code(locals), bias) => {
                     let narrow = upper.factor != registry::ScaleEncoding::F32;
-                    upper.group == 256 && narrow && 0 <= locals.least && locals.greatest <= i32::from(u8::MAX)
+                    let byte = (0 <= locals.least && locals.greatest <= i32::from(u8::MAX)) || locals.fits_i8();
+                    let group = profile.local.group >= 32
+                        || (bias == Bias::None && local_products(profile.codes, locals, Carrier::I8).is_some());
+                    upper.group == 256 && narrow && byte && group
                 }
-                (None, LocalScale::Stored(_), Bias::None) => true,
+                (None, LocalScale::Stored(_), Bias::None) => profile.local.group >= 32,
                 _ => false,
             };
-            let produced = if !producers::covers(METAL_INT8, weight) {
-                None
-            } else if profile.upper.is_some() {
-                Some(MetalInt8::Nibbles)
-            } else {
-                Some(MetalInt8::Bytes)
-            };
-            produced.filter(|_| codes && coefficients)
+            producers::covers(METAL_INT8, weight) && codes && coefficients
         }
 
         fn cpu_forms(info: &RepresentationInfo) -> [u32; CPU_FORMS.len()] {
@@ -1107,7 +1111,10 @@ mod tests {
             }
         }
 
-        fn metal_matrix(weight: &Weight) -> Option<MetalMatrix> {
+        fn metal_matrix(weight: &Weight, operands: OperandRecipe) -> Option<MetalMatrix> {
+            if operands != OperandRecipe::Rounded {
+                return None;
+            }
             let profile = weight.axes.profile();
             let factors = profile.upper.is_some_and(|upper| upper.group == 256);
             match (profile.local.group, profile.local.scale, profile.local.bias) {
@@ -1307,7 +1314,12 @@ mod tests {
         for info in registry::representations() {
             let packed = matches!(info.kind, registry::RepresentationKind::PackedRows(_));
             let axes = registry::decode_axes(info.id);
-            assert_eq!(metal_packing_of(info.id), Weight::of(info).as_ref().and_then(metal_packing), "{}", info.name);
+            assert_eq!(
+                metal_packing_of(info.id),
+                Weight::of(info).and_then(|weight| metal_packing(&weight, info.operands)),
+                "{}",
+                info.name
+            );
             assert_eq!(
                 cuda_gemm_fold_of(info.id),
                 packed && axes.as_ref().is_some_and(cuda_gemm_fold),
@@ -1338,38 +1350,42 @@ mod tests {
         }
     }
 
-    /// The operand layout and order Metal's library takes for every
+    /// The operand layout Metal's library takes for every
     /// representation of the registry, as main's library read them from an
     /// admitted weight's decoder: the token-packing operand's runs a block,
     /// the coefficient groups of a packet (`packing_codes::folds`,
-    /// `Packet::groups`), and whether the int8 operand is interleaved, its
-    /// codes unsigned nibbles (`int8_codes::interleaved`); 0 for weights not
+    /// `Packet::groups`), and int8 admission (`INT8`); 0 for weights not
     /// admitted.
     #[test]
     fn metal_operand_layouts_are_mains() {
         let name = |form| Form::named(BackendName::Metal, form).unwrap();
-        let (pack, folds, int8, interleaved) = (name("PACK"), name("PACK_FOLDS"), name("INT8"), name("INT8_INTERLEAVED"));
+        let (pack, folds, int8) = (name("PACK"), name("PACK_FOLDS"), name("INT8"));
         for info in registry::representations() {
             let groups = registry::decode_axes(info.id).map_or(0, |axes| runs(axes.profile().local.group, METAL_PACKET));
-            let nibbles = registry::decode_axes(info.id)
-                .is_some_and(|axes| {
-                    axes.coding.codes() == registry::ValueCodes::Fields(registry::CodeInterpretation::Unsigned)
-                        && (axes.low, axes.high) == (4, 0)
-                });
             assert_eq!(folds.of(info.id), pack.of(info.id) * groups, "{}", info.name);
-            assert_eq!(interleaved.of(info.id), int8.of(info.id) * u32::from(nibbles), "{}", info.name);
         }
         let expected = [
             ("q4k", 1, 1),
+            ("q5k", 1, 1),
+            ("iq4xs", 1, 1),
+            ("q3k", 2, 1),
             ("q6k", 2, 0),
-            ("q8g32s", 1, 0),
-            ("q4g32s", 1, 0),
-            ("mxfp4g32", 1, 0),
+            ("q8g32s", 1, 1),
+            ("q4g32s", 1, 1),
+            ("q2g64", 1, 1),
+            ("mxfp4g32", 1, 1),
             ("nvfp4g16", 2, 0),
+            ("nvfp4g16a4", 0, 0),
+            ("nvfp4g16a4f", 0, 0),
+            ("mxfp8g32a8", 0, 0),
         ];
-        for (storage, runs, nibbles) in expected {
+        let matrix = name("MATRIX");
+        for (storage, runs, int8_ok) in expected {
             let id = registry::storage(storage, registry::Layout::Rows32).unwrap();
-            assert_eq!((folds.of(id), interleaved.of(id)), (runs, nibbles), "{storage}");
+            assert_eq!((folds.of(id), int8.of(id)), (runs, int8_ok), "{storage}");
+            if registry::representation_info(id).operands != OperandRecipe::Rounded {
+                assert_eq!((pack.of(id), matrix.of(id), metal_packing_of(id)), (0, 0, None), "{storage}");
+            }
         }
     }
 
