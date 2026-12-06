@@ -449,7 +449,7 @@ export const showHardware = (options: JsonOption = {}) => commandEffect({
   json: asJson(options, hardwareJson),
 })
 
-export interface GpuEntryView {
+export interface DeviceEntryView {
   readonly index: number
   readonly name: string
   readonly vramBytes: number | null
@@ -458,13 +458,13 @@ export interface GpuEntryView {
   readonly deviceId: string
 }
 
-export interface GpusView {
+export interface DevicesView {
   readonly mode: "automatic" | "custom"
   readonly interconnect: string | null
-  readonly gpus: readonly GpuEntryView[]
+  readonly devices: readonly DeviceEntryView[]
 }
 
-export const gpusViewFromHardware = (hardware: LocalInferenceHardware): GpusView => {
+export const devicesViewFromHardware = (hardware: LocalInferenceHardware): DevicesView => {
   const roles = deriveHardwareRoles(hardware)
   const activeIds = new Set(
     hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
@@ -473,7 +473,7 @@ export const gpusViewFromHardware = (hardware: LocalInferenceHardware): GpusView
   )
   const discrete = roles.devices.filter(({ dedicatedMemoryBytes }) => Option.isSome(dedicatedMemoryBytes))
   const list = discrete.length > 0 ? discrete : roles.devices
-  const gpus: GpuEntryView[] = list.map((device, index) => {
+  const devices: DeviceEntryView[] = list.map((device, index) => {
     const activeExec = device.accelerator.executors.find((e) => activeIds.has(e.deviceId))
     const primaryExec = activeExec ?? device.accelerator.executors[0]
     return {
@@ -488,37 +488,37 @@ export const gpusViewFromHardware = (hardware: LocalInferenceHardware): GpusView
   return {
     mode: hardware.deviceSelectionMode ?? "automatic",
     interconnect: formatInterconnect(hardware.interconnect),
-    gpus,
+    devices,
   }
 }
 
-export const renderGpus = (view: GpusView): string => {
-  if (view.gpus.length === 0) {
-    return "No GPUs detected on this computer.\n"
+export const renderDevices = (view: DevicesView): string => {
+  if (view.devices.length === 0) {
+    return "No devices detected on this computer.\n"
   }
-  const activeCount = view.gpus.filter((g) => g.active).length
+  const activeCount = view.devices.filter((d) => d.active).length
   const headerParts = [
     `Mode: ${view.mode}`,
-    `${activeCount} of ${view.gpus.length} active`,
+    `${activeCount} of ${view.devices.length} active`,
     ...(activeCount > 1 && view.interconnect !== null ? [`Interconnect: ${view.interconnect}`] : []),
   ]
   return ensureTrailingNewline([
     headerParts.join(" · "),
     "",
-    renderTable(view.gpus, [
-      { heading: "GPU", value: (gpu) => String(gpu.index) },
-      { heading: "NAME", value: (gpu) => gpu.name },
-      { heading: "MEMORY", value: (gpu) => gpu.vramBytes === null ? "Unified" : formatMemoryCapacity(gpu.vramBytes) },
-      { heading: "BACKEND", value: (gpu) => gpu.backend },
-      { heading: "STATUS", value: (gpu) => gpu.active ? "Active" : "Inactive" },
+    renderTable(view.devices, [
+      { heading: "DEVICE", value: (device) => String(device.index) },
+      { heading: "NAME", value: (device) => device.name },
+      { heading: "MEMORY", value: (device) => device.vramBytes === null ? "Unified" : formatMemoryCapacity(device.vramBytes) },
+      { heading: "BACKEND", value: (device) => device.backend },
+      { heading: "STATUS", value: (device) => device.active ? "Active" : "Inactive" },
     ]).trimEnd(),
   ].join("\n"))
 }
 
-export const GpusJsonSchema = Schema.Struct({
+export const DevicesJsonSchema = Schema.Struct({
   mode: Schema.Literal("automatic", "custom"),
   interconnect: Schema.NullOr(Schema.String),
-  gpus: Schema.Array(Schema.Struct({
+  devices: Schema.Array(Schema.Struct({
     index: Schema.Int,
     name: Schema.String,
     vramBytes: Schema.NullOr(Schema.Int),
@@ -527,10 +527,10 @@ export const GpusJsonSchema = Schema.Struct({
   })),
 })
 
-export const gpusJson = jsonDocument(GpusJsonSchema, (view: GpusView) => ({
+export const devicesJson = jsonDocument(DevicesJsonSchema, (view: DevicesView) => ({
   mode: view.mode,
   interconnect: view.interconnect,
-  gpus: view.gpus.map(({ index, name, vramBytes, backend, active }) => ({
+  devices: view.devices.map(({ index, name, vramBytes, backend, active }) => ({
     index,
     name,
     vramBytes,
@@ -539,24 +539,24 @@ export const gpusJson = jsonDocument(GpusJsonSchema, (view: GpusView) => ({
   })),
 }))
 
-export const listGpus = (options: JsonOption = {}) => commandEffect({
-  effect: withClient((client) => readHardware(client)).pipe(Effect.map(gpusViewFromHardware)),
-  render: renderGpus,
-  json: asJson(options, gpusJson),
+export const listDevices = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => readHardware(client)).pipe(Effect.map(devicesViewFromHardware)),
+  render: renderDevices,
+  json: asJson(options, devicesJson),
 })
 
-export const setGpus = (targets: readonly string[], options: JsonOption = {}) => commandEffect({
+export const setDevices = (targets: readonly string[], options: JsonOption = {}) => commandEffect({
   effect: withClient((client) => Effect.gen(function* () {
     const tokens = targets
       .flatMap((token) => token.split(","))
       .map((token) => token.trim())
       .filter((token) => token.length > 0)
     if (tokens.length === 0) {
-      return yield* new ModelCommandError({ message: "Specify 'auto' or one or more GPU numbers (for example: magnitude gpus set 1 2)." })
+      return yield* new ModelCommandError({ message: "Specify 'auto' or one or more device numbers (for example: magnitude devices set 1 2)." })
     }
     const configuration = client.configuration
     if (!configuration) {
-      return yield* new ModelCommandError({ message: "GPU device configuration is not available on this connection." })
+      return yield* new ModelCommandError({ message: "Device configuration is not available on this connection." })
     }
     const isAuto = tokens.length === 1 && (tokens[0]!.toLowerCase() === "auto" || tokens[0]!.toLowerCase() === "automatic")
     if (isAuto) {
@@ -567,17 +567,17 @@ export const setGpus = (targets: readonly string[], options: JsonOption = {}) =>
       )
     } else {
       const hardware = yield* readHardware(client)
-      const current = gpusViewFromHardware(hardware)
+      const current = devicesViewFromHardware(hardware)
       const deviceIds: string[] = []
       for (const token of tokens) {
         const numeric = Number(token)
-        const byIndex = Number.isInteger(numeric) && numeric >= 1 && numeric <= current.gpus.length
-          ? current.gpus[numeric - 1]
+        const byIndex = Number.isInteger(numeric) && numeric >= 1 && numeric <= current.devices.length
+          ? current.devices[numeric - 1]
           : undefined
-        const match = byIndex ?? current.gpus.find((gpu) => gpu.deviceId === token)
+        const match = byIndex ?? current.devices.find((device) => device.deviceId === token)
         if (!match || !match.deviceId) {
           return yield* new ModelCommandError({
-            message: `Unknown GPU '${token}'. Run 'magnitude gpus list' to see available GPUs (1-${current.gpus.length}).`,
+            message: `Unknown device '${token}'. Run 'magnitude devices list' to see available devices (1-${current.devices.length}).`,
           })
         }
         if (!deviceIds.includes(match.deviceId)) {
@@ -591,8 +591,8 @@ export const setGpus = (targets: readonly string[], options: JsonOption = {}) =>
       )
     }
     const updated = yield* readHardware(client)
-    return gpusViewFromHardware(updated)
+    return devicesViewFromHardware(updated)
   })),
-  render: renderGpus,
-  json: asJson(options, gpusJson),
+  render: renderDevices,
+  json: asJson(options, devicesJson),
 })

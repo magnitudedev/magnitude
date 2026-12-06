@@ -14,6 +14,7 @@ const noopPicker: MachineGpuPickerProps = {
 const singleGpuMachine: MachineView = {
   name: "Linux workstation",
   chip: "AMD Ryzen 9 7950X",
+  photo: null,
   unifiedMemoryBytes: null,
   ramBytes: 64 * GiB,
   freeDiskBytes: 512 * GiB,
@@ -24,12 +25,13 @@ const singleGpuMachine: MachineView = {
 const dualGpuMachine: MachineView = {
   name: "Linux workstation",
   chip: "AMD Ryzen Threadripper 7970X",
+  photo: null,
   unifiedMemoryBytes: null,
   ramBytes: 128 * GiB,
   freeDiskBytes: 840 * GiB,
   servingGpu: 0,
   interconnect: "pcie",
-  deviceSelectionMode: "automatic",
+  gpuMode: "automatic",
   gpus: [
     { id: "cuda:0", name: "NVIDIA GeForce RTX 5090", memoryBytes: 32 * GiB, active: true, backend: "CUDA" },
     { id: "cuda:1", name: "NVIDIA GeForce RTX 5090", memoryBytes: 32 * GiB, active: true, backend: "CUDA" },
