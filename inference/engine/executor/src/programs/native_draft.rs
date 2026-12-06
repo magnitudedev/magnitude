@@ -1968,11 +1968,64 @@ impl DraftFamilyComposition {
         let census = crate::programs::graph::sizing::DraftFamilySizingCensus {
             widths: widths.into_values().map(|(_, width)| width).collect(),
         };
-        Ok((family.finish()?, kernels, census))
+        let mut resources = family.finish()?;
+        include_conditioning_scratch(&mut resources, split, numbers.hidden.fixed(), classes)?;
+        Ok((resources, kernels, census))
     }
 }
 
 /// The family's storage and each class's layout. Every class field but
+/// Fixed device conditioning scratch `[rows, hidden]` for CUDA proposing
+/// flights so `DraftConditioning::Features` binds a single invariant
+/// allocation instead of rotating Target's `GraphOutputTensor` slots.
+fn conditioning_scratch_spec(
+    backend: BackendName,
+    activation: Element,
+    hidden: u64,
+    classes: &[DraftGraphClass],
+) -> Option<(Element, u64, u64)> {
+    if backend != BackendName::Cuda {
+        return None;
+    }
+    let rows = classes
+        .iter()
+        .filter(|class| class.device && class.slots > 0)
+        .map(|class| class.entry_rows)
+        .max()?;
+    (rows > 0 && hidden > 0).then_some((activation, rows, hidden))
+}
+
+fn conditioning_scratch_bytes(spec: Option<(Element, u64, u64)>) -> Result<u64, String> {
+    let Some((element, rows, hidden)) = spec else {
+        return Ok(0);
+    };
+    element
+        .canonical_byte_len(&[rows, hidden])
+        .map_err(|error| format!("draft conditioning scratch charge: {error}"))
+}
+
+fn include_conditioning_scratch(
+    resources: &mut CheckedGraphResources,
+    split: &DraftSplit<'_>,
+    hidden: u64,
+    classes: &[DraftGraphClass],
+) -> Result<(), GraphError> {
+    let scratch_bytes = conditioning_scratch_bytes(conditioning_scratch_spec(
+        split.model.topology.backend,
+        split.model.topology.activation,
+        hidden,
+        classes,
+    ))?;
+    if scratch_bytes > 0 {
+        resources.binding_constant_allocations.push(scratch_bytes);
+        resources.binding_constant_bytes = resources
+            .binding_constant_bytes
+            .checked_add(scratch_bytes)
+            .ok_or("draft binding constant charge overflows")?;
+    }
+    Ok(())
+}
+
 /// `entry_rows` and `slots` fixes a graph's topology ([`ClassTopology`]), as do
 /// the attention forms (`RowForm`) of its injection and block passes. Each
 /// topology group is certified directly over all of its concrete classes.
@@ -1997,7 +2050,9 @@ fn certify_draft_family<L: Certified>(
             layouts.insert(class, layout.clone());
         }
     }
-    Ok((family.finish()?, layouts))
+    let mut resources = family.finish()?;
+    include_conditioning_scratch(&mut resources, split, numbers.hidden.fixed(), classes)?;
+    Ok((resources, layouts))
 }
 
 /// The draft family over `classes` as `L` certifies it
@@ -2040,7 +2095,8 @@ pub(crate) fn verify_draft_family_certificates(
         }
         exact.include(seismic::NativeGraphStorageBytes::default(), parts.constants);
     }
-    let exact = exact.finish()?;
+    let mut exact = exact.finish()?;
+    include_conditioning_scratch(&mut exact, &split, numbers.hidden.fixed(), classes)?;
     if exact.binding_constant_bytes != resources.binding_constant_bytes {
         return Err(format!(
             "the draft family charges {} constant bytes, its classes hold {}",
@@ -2263,6 +2319,7 @@ fn draft_graph<'a, G: GraphDraft + 'a>(
     let (block, output) = pass.build(
         &mut graph,
         &layer_weights,
+        &injection,
         drafting,
         &mut weights,
         &mut constants,
@@ -2362,6 +2419,7 @@ fn inject<'a, G: GraphDraft + 'a>(
             SublayerInput::single(conditioning),
             conditioning,
             &Join::single(None),
+            None,
         )?;
         injection.push(Some(LayerPorts { controls, planes: state.planes }));
         injected = Some(mixed);
@@ -2553,6 +2611,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         &self,
         graph: &mut G,
         layer_weights: &[Option<AttentionWeights>],
+        injection: &[Option<LayerPorts>],
         drafting: &[DraftingLayer<AttentionPass<Dim, AttentionTopology>>],
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
@@ -2570,6 +2629,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             graph,
             (&table, &direct),
             layer_weights,
+            injection,
             drafting,
             weights,
             constants,
@@ -2608,6 +2668,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         graph: &mut G,
         (table, direct): (&GatheredTable, &RowDirectory),
         layer_weights: &[Option<AttentionWeights>],
+        injection: &[Option<LayerPorts>],
         drafting: &[DraftingLayer<AttentionPass<Dim, AttentionTopology>>],
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
@@ -2693,6 +2754,10 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             let Some(injection_weights) = layer_weight.as_ref() else {
                 continue;
             };
+            let shared_planes = injection
+                .get(index)
+                .and_then(|ports| ports.as_ref())
+                .map(|ports| ports.planes.as_slice());
             let (topology, block) = (&drafting.block.topology, &drafting.block.numbers);
             if let Some((stages, kernel, group, rows_map)) = &convolved {
                 let FeedForwardNumbers::Dense(dense_numbers) = &numbers.feed_forward[index] else {
@@ -2708,6 +2773,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         mix: layer.attention.history,
                         topology,
                         block,
+                        shared_planes,
                         epsilon,
                         index,
                         attention_weights: injection_weights,
@@ -2757,6 +2823,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 SublayerInput::single(&attn_input),
                 &carry.rows,
                 &attn_join,
+                shared_planes,
             )?;
             layers.push(LayerPorts { controls, planes: state.planes });
             carry = ResidualCarry { rows: mixed, pre: attn_pre };
@@ -3525,6 +3592,10 @@ struct ConvolvedLayer<'a, 'o, G: GraphDraft + 'a> {
     /// numbers (its rows the block rows).
     topology: &'o AttentionTopology,
     block: &'o AttentionBlock,
+    /// Shared history plane ports from this layer's injection pass so injection
+    /// writes and block reads share one port per plane (preserving DAG edges
+    /// without cross-port aliasing).
+    shared_planes: Option<&'o [NativePort]>,
     /// Its norms' epsilon.
     epsilon: Argument<f32>,
     index: usize,
@@ -3768,6 +3839,7 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
         None,
         None,
         None,
+        layer.shared_planes,
     )?;
     let attended = attended.ok_or("draft block attention result is absent")?;
     let output = project_attention(
@@ -4708,6 +4780,10 @@ pub struct PreparedDraftGraphs {
     family: NativeGraphFamily,
     /// The block pass's visible spans.
     segments: u64,
+    /// Fixed device conditioning scratch `(element, rows, hidden)` for CUDA
+    /// proposing flights so `DraftConditioning::Features` binds one invariant
+    /// allocation.
+    conditioning_scratch: Option<(Element, u64, u64)>,
     dspark_rnn: Option<PreparedRnnDraft>,
 }
 
@@ -4715,6 +4791,8 @@ pub(crate) struct BoundDraftGraphs {
     prepared: Rc<PreparedDraftGraphs>,
     bound: BTreeMap<DraftGraphClass, BoundNativeGraphPlan>,
     constants: Vec<Tensor>,
+    /// Fixed device conditioning scratch on CUDA.
+    conditioning_scratch: Option<Tensor>,
     /// The block embedding as the block's tokens gather it.
     embedding: crate::device_table::ResidentTable,
     dspark_rnn: Option<BoundRnnDraft>,
@@ -4725,22 +4803,30 @@ impl PreparedDraftGraphs {
         if let Some(rnn) = &self.dspark_rnn {
             return Ok(rnn.binding_constant_allocations());
         }
-        crate::programs::native_constants::distinct_storage_allocations(
+        let mut allocations = crate::programs::native_constants::distinct_storage_allocations(
             self.classes
                 .values()
                 .flat_map(|graph| graph.constants.iter()),
-        )
+        )?;
+        let scratch = conditioning_scratch_bytes(self.conditioning_scratch)?;
+        if scratch > 0 {
+            allocations.push(scratch);
+        }
+        Ok(allocations)
     }
 
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         if let Some(rnn) = &self.dspark_rnn {
             return rnn.binding_constant_bytes();
         }
-        distinct_storage_bytes(
+        let base = distinct_storage_bytes(
             self.classes
                 .values()
                 .flat_map(|graph| graph.constants.iter()),
-        )
+        )?;
+        let scratch = conditioning_scratch_bytes(self.conditioning_scratch)?;
+        base.checked_add(scratch)
+            .ok_or_else(|| "draft binding constant charge overflows".to_owned())
     }
 
     /// Every class's graph, sealed into the layout its topology is certified
@@ -4782,6 +4868,7 @@ impl PreparedDraftGraphs {
                 classes: BTreeMap::new(),
                 family,
                 segments: geometry.segments,
+                conditioning_scratch: None,
                 dspark_rnn: Some(PreparedRnnDraft::new(
                     target_device,
                     geometry.draft.clone(),
@@ -4797,6 +4884,12 @@ impl PreparedDraftGraphs {
         let (resources, layouts) = certify_draft_family::<NativeGraphLayout>(&split, &classes)
             .map_err(|error| invalid(error.to_string()))?;
         let numbers = split.numbers();
+        let conditioning_scratch = conditioning_scratch_spec(
+            split.model.topology.backend,
+            split.model.topology.activation,
+            numbers.hidden.fixed(),
+            &classes,
+        );
         let mut prepared = BTreeMap::new();
         for class in classes {
             let class_error =
@@ -4835,6 +4928,7 @@ impl PreparedDraftGraphs {
             classes: prepared,
             family,
             segments: geometry.segments,
+            conditioning_scratch,
             dspark_rnn: None,
         })
     }
@@ -4859,6 +4953,7 @@ impl PreparedDraftGraphs {
                 prepared: self.clone(),
                 bound: BTreeMap::new(),
                 constants: Vec::new(),
+                conditioning_scratch: None,
                 embedding: resident.embedding.table().clone(),
                 dspark_rnn: Some(bound_rnn),
             });
@@ -4927,10 +5022,24 @@ impl PreparedDraftGraphs {
                 .collect::<Result<Vec<_>, SubmitError>>()?;
             bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(device)?);
         }
+        let conditioning_scratch = if let Some((element, rows, hidden)) = self.conditioning_scratch {
+            let bytes = element
+                .canonical_byte_len(&[rows, hidden])
+                .map_err(|error| invalid(format!("draft conditioning scratch: {error}")))?;
+            let bytes_usize = usize::try_from(bytes)
+                .map_err(|_| invalid("draft conditioning scratch exceeds usize"))?;
+            let zeros = vec![0u8; bytes_usize];
+            let tensor =
+                Tensor::from_host(charges, element, &[rows, hidden], &zeros).map_err(device)?;
+            Some(tensor)
+        } else {
+            None
+        };
         Ok(BoundDraftGraphs {
             prepared: self.clone(),
             bound,
             constants: uploaded.into_tensors(),
+            conditioning_scratch,
             embedding: resident.embedding.table().clone(),
             dspark_rnn: None,
         })
@@ -4942,11 +5051,17 @@ impl BoundDraftGraphs {
         if let Some(rnn) = &self.dspark_rnn {
             return rnn.constant_bytes();
         }
-        self.constants.iter().try_fold(0u64, |bytes, tensor| {
+        let base = self.constants.iter().try_fold(0u64, |bytes, tensor| {
             bytes
                 .checked_add(tensor.storage_bytes())
                 .ok_or("draft graph constant charge overflows")
-        })
+        })?;
+        let scratch = self
+            .conditioning_scratch
+            .as_ref()
+            .map_or(0, |tensor| tensor.storage_bytes());
+        base.checked_add(scratch)
+            .ok_or("draft graph constant charge overflows")
     }
 
     fn runtime_scratch_bytes(&self) -> u64 {
@@ -5219,7 +5334,6 @@ impl NativeDraftProgram {
         let block = batch.chain().next();
         let steps = batch.steps();
         let actual_slots = batch.actual_slots();
-        let entry_rows = entry.class.rows();
         let (slots, shaped) = match &block {
             Some(block) => (
                 row_class(actual_slots).ok_or_else(|| invalid("draft slots have no class"))?,
@@ -5234,6 +5348,42 @@ impl NativeDraftProgram {
         } = core.state()
         else {
             return Err(invalid("draft batch has no state advance"));
+        };
+        let use_conditioning_scratch = block.is_some()
+            && matches!(
+                conditioning,
+                crate::HeadConditioning::Features { previous: None, .. }
+            )
+            && self
+                .graphs
+                .conditioning_scratch
+                .as_ref()
+                .is_some_and(|scratch| entry.actual_rows as u64 <= scratch.extents()[0]);
+        let entry_rows = if block.is_some()
+            && slots == 1
+            && self.graphs.conditioning_scratch.is_some()
+        {
+            let pinned = self
+                .graphs
+                .conditioning_scratch
+                .as_ref()
+                .expect("conditioning scratch verified above")
+                .extents()[0] as usize;
+            let pinned_class = DraftGraphClass {
+                entry_rows: pinned as u64,
+                slots: slots as u64,
+                proposals: steps as u64,
+                shaped,
+                windowed: true,
+                device: matches!(conditioning, crate::HeadConditioning::Features { .. }),
+            };
+            if pinned >= entry.class.rows() && self.graphs.bound.contains_key(&pinned_class) {
+                pinned
+            } else {
+                entry.class.rows()
+            }
+        } else {
+            entry.class.rows()
         };
         let class = DraftGraphClass {
             entry_rows: entry_rows as u64,
@@ -5267,10 +5417,13 @@ impl NativeDraftProgram {
                 .domain
                 .0;
             layer_domains.push(domain);
-            let passes = graph.injection[layer]
-                .iter()
-                .chain(graph.block.iter().map(|block| &block.layers[layer]));
-            for ports in passes {
+            // Injection and block passes share the same history plane ports per
+            // layer when both exist, so binding the first present pass binds
+            // every consumer in the layer without duplicate ports.
+            let ports = graph.injection[layer]
+                .as_ref()
+                .or_else(|| graph.block.as_ref().map(|block| &block.layers[layer]));
+            if let Some(ports) = ports {
                 if ports.planes.len() != layer_planes.len() {
                     return Err(invalid(
                         "draft history planes differ from the attention entry",
@@ -5282,6 +5435,7 @@ impl NativeDraftProgram {
             }
         }
         let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut conditioning_copy: Option<(&Tensor, &Tensor, u64)> = None;
         match (&graph.conditioning, conditioning) {
             // Host rows in entry-row order, widened to F32 and padded.
             (DraftConditioning::Rows(port), crate::HeadConditioning::Rows(rows)) => {
@@ -5307,11 +5461,32 @@ impl NativeDraftProgram {
                     previous: None,
                 },
             ) => {
-                let features = features
-                    .tensor()
-                    .slice_leading(0, entry_rows as u64)
-                    .map_err(|error| invalid(format!("draft conditioning features: {error}")))?;
-                bindings.set(&self.unallocating, port, &features).map_err(device)?;
+                if use_conditioning_scratch {
+                    let scratch = self
+                        .graphs
+                        .conditioning_scratch
+                        .as_ref()
+                        .expect("conditioning scratch verified above");
+                    let copy_bytes = scratch
+                        .element()
+                        .canonical_byte_len(&[entry.actual_rows as u64, decoder.hidden])
+                        .map_err(|error| invalid(format!("draft conditioning copy size: {error}")))?;
+                    if copy_bytes > 0 {
+                        conditioning_copy = Some((features.tensor(), scratch, copy_bytes));
+                    }
+                    let pinned_features = scratch
+                        .slice_leading(0, entry_rows as u64)
+                        .map_err(|error| invalid(format!("draft conditioning scratch: {error}")))?;
+                    bindings
+                        .set(&self.unallocating, port, &pinned_features)
+                        .map_err(device)?;
+                } else {
+                    let features = features
+                        .tensor()
+                        .slice_leading(0, entry_rows as u64)
+                        .map_err(|error| invalid(format!("draft conditioning features: {error}")))?;
+                    bindings.set(&self.unallocating, port, &features).map_err(device)?;
+                }
             }
             _ => return Err(invalid("draft conditioning differs from its graph class")),
         }
@@ -5530,13 +5705,18 @@ impl NativeDraftProgram {
         let mut registered = Ok(());
         let (active_output, completion) = match active_output.run(|outputs| {
             let ready = active.attach(bindings, outputs)?;
-            if let Some((bank, sequence)) = &step_ref {
+            if step_ref.is_some() || conditioning_copy.is_some() {
                 let mut seq = self
                     .unallocating
                     .device()
                     .native_sequence(NativeQueue::Compute);
+                if let Some((source, destination, bytes)) = conditioning_copy.take() {
+                    seq.copy_device(source, destination, bytes)?;
+                }
                 let graph_outputs = ready.queue(&mut seq)?;
-                registered = register_draft_parks(bank, *sequence, &graph.parks, &graph_outputs);
+                if let Some((bank, sequence)) = &step_ref {
+                    registered = register_draft_parks(bank, *sequence, &graph.parks, &graph_outputs);
+                }
                 let completion = seq.submit()?;
                 Ok((graph_outputs, completion))
             } else {

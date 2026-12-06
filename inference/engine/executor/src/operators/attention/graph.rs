@@ -1559,6 +1559,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
     input: SublayerInput<'_>,
     residual: &WorkflowTensor,
     join: &Join,
+    shared_planes: Option<&[NativePort]>,
 ) -> Result<(WorkflowTensor, AttentionStatePorts, AttentionControlPorts), GraphError> {
     let block = AttentionPair::of(topology, numbers);
     let (form, widths) = (&topology.form, &numbers.widths);
@@ -1909,6 +1910,7 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
         selection,
         picked,
         join.class,
+        shared_planes,
     )?;
     if inject_only {
         return Ok((residual.clone(), state, controls));
@@ -2051,6 +2053,7 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
     selection: Option<SelectionInputs<'_, '_, 'a, G>>,
     picked: Option<Picked<'_, '_, 'a, G>>,
     row_class: Option<&'static str>,
+    shared_planes: Option<&[NativePort]>,
 ) -> Result<
     (
         Option<WorkflowTensor>,
@@ -2319,21 +2322,28 @@ pub(crate) fn mix<'a, G: GraphDraft + 'a>(
         AttentionHistoryEntries::Dense { codec, .. }
         | AttentionHistoryEntries::AffineK8V4 { codec, .. } => *codec,
     };
-    let mut planes = codec
-        .planes()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|descriptor| {
-            graph.port(
-                Element::from(descriptor.dtype),
-                &[
-                    numbers.history_rows.clone(),
-                    kv_heads.clone(),
-                    Dim::from(descriptor.row_elements as u64),
-                ],
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let descriptors = codec.planes().map_err(|e| e.to_string())?;
+    let mut planes = match shared_planes {
+        Some(existing) => {
+            if existing.len() != descriptors.len() {
+                return Err("shared history planes disagree with the attention history codec".into());
+            }
+            existing.to_vec()
+        }
+        None => descriptors
+            .into_iter()
+            .map(|descriptor| {
+                graph.port(
+                    Element::from(descriptor.dtype),
+                    &[
+                        numbers.history_rows.clone(),
+                        kv_heads.clone(),
+                        Dim::from(descriptor.row_elements as u64),
+                    ],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     // A history without a value plane (stored-key values) binds the dense
     // entries' `history_value` to zero rows of one, which they never touch.
     let mut absent_values = match codec.value {

@@ -1892,6 +1892,12 @@ pub mod tensor {
             }
         }
 
+        /// Whether the view has canonical row-major contiguous strides.
+        pub(crate) fn is_contiguous(&self) -> bool {
+            layout::canonical(self.representation, &self.extents)
+                .is_ok_and(|layout| layout.strides == self.strides)
+        }
+
         /// Whether writes through this view are forbidden — either its
         /// underlying storage is read-only, it is a `TensorBacking::Upload`
         /// shared input view ("written once"), or it is a device-local mirror

@@ -1235,11 +1235,13 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     let mut entry_features = None;
     let mut previous: Option<WorkflowTensor> = None;
     for pass in 0..steps.max(1) {
+        let shared_planes = passes.first().map(|first: &PassPorts| first.planes.as_slice());
         match head_pass(
             &mut graph,
             &context,
             pass,
             previous.as_ref(),
+            shared_planes,
             &mut table,
             &mut weights,
             &mut constants,
@@ -1426,6 +1428,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
     context: &HeadPassContext<'_, 'a, G>,
     pass: u64,
     previous: Option<&WorkflowTensor>,
+    shared_planes: Option<&[NativePort]>,
     table: &mut GatheredTable,
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
@@ -1483,6 +1486,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
         },
         &input,
         &join,
+        shared_planes,
     )?;
     let (Some(output_norm), Some(out_rows)) = (context.output_norm, context.out_rows) else {
         graph.export(&attended)?;
@@ -2950,15 +2954,17 @@ impl NativeHeadProgram {
             return Err(invalid("head graph passes differ from the batch's steps"));
         }
         let mut bindings = bound.bindings();
-        for pass in &graph.passes {
-            if pass.planes.len() != planes.len() {
+        if let Some(first) = graph.passes.first() {
+            if first.planes.len() != planes.len() {
                 return Err(invalid(
                     "head history planes differ from the attention entry",
                 ));
             }
-            for (port, plane) in pass.planes.iter().zip(&planes) {
+            for (port, plane) in first.planes.iter().zip(&planes) {
                 bindings.set(&self.unallocating, port, plane).map_err(device)?;
             }
+        }
+        for pass in &graph.passes {
             match (&pass.indexer, &keys) {
                 (Some(ports), Some([window, blocks])) => {
                     let ([window_keys, window_coordinates], [block_keys]) = (&window[..], &blocks[..]) else {

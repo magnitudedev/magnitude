@@ -1469,7 +1469,7 @@ impl MethodState for DrafterState {
                 tokens.push(verification.next);
                 if pending.is_none()
                     && transition.maintenance.is_none()
-                    && self.drafter == Drafter::Mtp
+                    && matches!(self.drafter, Drafter::Mtp | Drafter::DFlash)
                     && features.is_device_backed()
                 {
                     let joined_len = tokens.len();

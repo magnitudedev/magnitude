@@ -4811,6 +4811,11 @@ impl NativeGraphFamily {
     pub fn cap_decode_flights(&self, flights: usize) -> Result<(), TensorError> {
         self.inner.cap_decode_flights(flights)
     }
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// flight on CUDA when multiple decode plans share a layout.
+    pub fn try_set_decode_copies(&self, copies: usize) -> bool {
+        self.inner.try_set_decode_copies(copies)
+    }
     /// Record, ahead of it, every graph its decode launch replays that is
     /// not kept, once the device's queued work has drained (CUDA's; other
     /// backends record at a shape's first use, with no wait): a step of it
@@ -5215,6 +5220,17 @@ impl NativeGraphSequence {
     /// (delegates to [`Self::wait_fence`]).
     pub fn follow_transfer(&mut self, sync: TransferSync) -> Result<(), CallError> {
         self.wait_fence(sync)
+    }
+    /// Issue a same-stream device-to-device copy (`cuMemcpyDtoDAsync` on CUDA)
+    /// from `source` to `destination` immediately before this sequence's graph
+    /// launches.
+    pub fn copy_device(
+        &mut self,
+        source: &Tensor,
+        destination: &Tensor,
+        bytes: u64,
+    ) -> Result<(), CallError> {
+        self.inner.copy_device(source.inner(), destination.inner(), bytes)
     }
     /// Insert a `Timeline<Gate>` wait at the current point in the sequence
     /// (before the next queued run), enabling non-blocking submission ahead of

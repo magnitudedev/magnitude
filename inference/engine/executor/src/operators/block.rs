@@ -1131,8 +1131,18 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     None,
                     (&mut *weights, &mut *constants),
                 )?;
-                let (mixed, ports, controls) =
-                    attention(graph, entries, topology, numbers, &attention_weights, constants, input, hidden, &join)?;
+                let (mixed, ports, controls) = attention(
+                    graph,
+                    entries,
+                    topology,
+                    numbers,
+                    &attention_weights,
+                    constants,
+                    input,
+                    hidden,
+                    &join,
+                    None,
+                )?;
                 let read = controls.read.ok_or("attention read controls are absent")?;
                 (
                     mixed,

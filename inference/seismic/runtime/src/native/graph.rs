@@ -5789,6 +5789,8 @@ pub fn bindings_heap(ports: usize, timelines: usize) -> HostHeap {
 /// exclusively; two classes cannot use the same arena concurrently.
 pub struct NativeGraphFamily {
     plans: Vec<Arc<NativeGraphPlan>>,
+    /// O(1) lookup from `plan.identity` to its index in `plans`.
+    plan_index: std::collections::HashMap<u64, usize>,
     device: Arc<DeviceInner>,
     workspace_bytes: u64,
     /// The largest sync region of its plans: each slot's own.
@@ -6101,12 +6103,18 @@ impl NativeGraphFamily {
             let graph = Arc::new(graph);
             graph.plans.iter().map(|plan| (plan.identity, graph.clone())).collect::<Vec<_>>()
         }));
+        let plan_index = plans
+            .iter()
+            .enumerate()
+            .map(|(idx, plan)| (plan.identity, idx))
+            .collect();
         Ok(Self {
             graphs: super::FamilyGraphs::new(&first.device, layouts, graphs),
             layouts: count,
             decode_layouts,
             launch_graphs,
             plans: plans.to_vec(),
+            plan_index,
             device: first.device.clone(),
             workspace_bytes: plans
                 .iter()
@@ -6250,6 +6258,27 @@ impl NativeGraphFamily {
             .map_err(TensorError::Execution)
     }
 
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// flight on CUDA when multiple decode plans share a layout (e.g., `M=4`
+    /// and `M=8` verify classes). No-op returning `false` when unnecessary or
+    /// when VRAM headroom does not cover the extra graph hold.
+    pub fn try_set_decode_copies(&self, copies: usize) -> bool {
+        if self.cuda().is_none() {
+            return false;
+        }
+        if copies <= 1 {
+            return self.graphs.try_set_decode_copies(1);
+        }
+        let has_shared_decode = self
+            .decode_layouts
+            .iter()
+            .any(|&(layout, _)| self.graphs.layout(layout).plans.len() > 1);
+        if !has_shared_decode {
+            return false;
+        }
+        self.graphs.try_set_decode_copies(copies as u64)
+    }
+
     /// What its graphs are made of ([`GraphFamilyCensus`]).
     pub fn census(&self) -> GraphFamilyCensus {
         GraphFamilyCensus { layouts: self.layouts, launches: self.launch_graphs.clone() }
@@ -6317,7 +6346,7 @@ impl NativeGraphFamily {
             scratch_bytes: self.workspace_bytes,
             sync: zeroed_region(charges, self.sync_bytes)?,
             uploads: self.upload_regions(charges, regions)?,
-            preferred_upload: vec![None; self.plans.len()],
+            preferred_upload: vec![Vec::new(); self.plans.len()],
             preferred_shared_upload: None,
             lent_locals: Vec::new(),
             hold: self.slot_hold()?,
@@ -6386,7 +6415,7 @@ impl NativeGraphFamily {
             uploads: self
                 .upload_regions(charges, regions)
                 .map_err(WorkflowError::TensorView)?,
-            preferred_upload: vec![None; self.plans.len()],
+            preferred_upload: vec![Vec::new(); self.plans.len()],
             preferred_shared_upload: None,
             lent_locals: Vec::new(),
             hold: self.slot_hold().map_err(WorkflowError::TensorView)?,
@@ -6627,12 +6656,12 @@ impl NativeGraphFamilyOutputSlot {
         self,
         plan: &Arc<NativeGraphPlan>,
     ) -> Result<NativeGraphOutputs, WorkflowError> {
-        if !self
+        let valid = self
             .family
-            .plans
-            .iter()
-            .any(|member| Arc::ptr_eq(member, plan))
-        {
+            .plan_index
+            .get(&plan.identity)
+            .is_some_and(|&idx| Arc::ptr_eq(&self.family.plans[idx], plan));
+        if !valid {
             return Err(WorkflowError::NativeGraphSlotMismatch);
         }
         Ok(plan.outputs_from_arena(self.arena, Some(self.family)))
@@ -6672,11 +6701,12 @@ pub struct NativeGraphFamilySlot {
     /// launch writes input for. Activation takes one no run or view of the
     /// launch holds, idle by construction ([`idle_upload`]).
     uploads: Vec<UploadRegion>,
-    /// Last upload region index taken by each family plan (indexed by member
-    /// ordinal in `family.plans`), kept as a tie-breaker among equal-sized
-    /// smallest free regions so optional runs (e.g. `Host` vs `Selected` entry)
-    /// do not shift upload pointers across subsequent blocks.
-    preferred_upload: Vec<Option<usize>>,
+    /// Upload region indices previously taken by each family plan (indexed by
+    /// member ordinal in `family.plans`), kept in occurrence order as a
+    /// tie-breaker among equal-sized smallest free regions so optional runs
+    /// and multi-block shared plans never shift or cyclically rotate upload
+    /// pointers across steps.
+    preferred_upload: Vec<Vec<usize>>,
     /// Last upload region index taken by [`Self::upload`] (shared launch
     /// control uploads).
     preferred_shared_upload: Option<usize>,
@@ -6762,11 +6792,11 @@ impl NativeGraphFamilySlot {
             return Err(WorkflowError::NativeExportStillLive);
         }
         self.lent_locals.clear();
-        let Some(member) = self
+        let Some(&member) = self
             .family
-            .plans
-            .iter()
-            .position(|member| Arc::ptr_eq(member, plan))
+            .plan_index
+            .get(&plan.identity)
+            .filter(|&&idx| Arc::ptr_eq(&self.family.plans[idx], plan))
         else {
             return Err(WorkflowError::NativeGraphSlotMismatch);
         };
@@ -6774,8 +6804,10 @@ impl NativeGraphFamilySlot {
         let upload = match plan.upload_bytes {
             0 => None,
             bytes => {
-                let (index, region) = idle_upload(&self.uploads, bytes, self.preferred_upload[member])?;
-                self.preferred_upload[member] = Some(index);
+                let (index, region) = idle_upload(&self.uploads, bytes, &self.preferred_upload[member])?;
+                if !self.preferred_upload[member].contains(&index) {
+                    self.preferred_upload[member].push(index);
+                }
                 Some(region)
             }
         };
@@ -6805,7 +6837,8 @@ impl NativeGraphFamilySlot {
             .map(|&(representation, extents, _)| (representation, extents))
             .collect::<Vec<_>>();
         let (placed, bytes) = upload_placement(&layouts)?;
-        let (index, region) = idle_upload(&self.uploads, bytes, self.preferred_shared_upload)?;
+        let preferred = self.preferred_shared_upload.as_slice();
+        let (index, region) = idle_upload(&self.uploads, bytes, preferred)?;
         self.preferred_shared_upload = Some(index);
         write_upload_host(&self.family.device, &region.host, tensors, &placed)?;
         if let Some(device_alloc) = &region.device {
@@ -6883,7 +6916,7 @@ fn upload_views(
 fn idle_upload(
     uploads: &[UploadRegion],
     bytes: u64,
-    preferred: Option<usize>,
+    preferred: &[usize],
 ) -> Result<(usize, UploadRegion), WorkflowError> {
     let holding = || uploads.iter().enumerate().filter(|(_, upload)| upload.bytes() >= bytes);
     if holding().next().is_none() {
@@ -6899,8 +6932,14 @@ fn idle_upload(
         let min_bytes = first_region.bytes();
         Some(
             preferred
-                .and_then(|idx| uploads.get(idx).map(|upload| (idx, upload)))
-                .filter(|(_, upload)| ready(upload) && upload.bytes() == min_bytes)
+                .iter()
+                .copied()
+                .find_map(|idx| {
+                    uploads
+                        .get(idx)
+                        .map(|upload| (idx, upload))
+                        .filter(|(_, upload)| ready(upload) && upload.bytes() == min_bytes)
+                })
                 .unwrap_or((first_index, first_region)),
         )
     };
@@ -7672,6 +7711,9 @@ pub struct NativeGraphSequence {
     /// `MTLSharedEvent` on Metal), enabling non-blocking submission ahead of
     /// asynchronous host/DMA completion.
     gate_waits: Vec<(usize, TimelineOperation)>,
+    /// Same-stream device-to-device copies issued immediately before the
+    /// sequence's graph launches (`cuMemcpyDtoDAsync` on CUDA).
+    leading_copies: Vec<super::LeadingCopy>,
 }
 
 impl NativeGraphSequence {
@@ -7685,7 +7727,86 @@ impl NativeGraphSequence {
             binding_leases: Vec::new(),
             after_transfers: Vec::new(),
             gate_waits: Vec::new(),
+            leading_copies: Vec::new(),
         }
+    }
+
+    /// Issue a same-stream device-to-device copy (`cuMemcpyDtoDAsync` on CUDA)
+    /// from `source` to `destination` immediately before this sequence's graph
+    /// launches, avoiding cross-stream transfer locks and event round-trips.
+    pub fn copy_device(
+        &mut self,
+        source: &Arc<TensorInner>,
+        destination: &Arc<TensorInner>,
+        bytes: u64,
+    ) -> Result<(), CallError> {
+        if super::backend_name(&self.device.kind) != BackendName::Cuda {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "NativeGraphSequence::copy_device is only supported on CUDA".to_owned(),
+            )));
+        }
+        if source.device().device_id() != self.device.device_id()
+            || destination.device().device_id() != self.device.device_id()
+        {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device tensors must belong to the sequence's device".to_owned(),
+            )));
+        }
+        if source.slab_reach().is_some()
+            || source.slab_hold().is_some()
+            || destination.slab_reach().is_some()
+            || destination.slab_hold().is_some()
+        {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device does not support slab-backed or pooled-slab tensors".to_owned(),
+            )));
+        }
+        if !source.is_contiguous() || !destination.is_contiguous() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device requires contiguous source and destination views".to_owned(),
+            )));
+        }
+        if source.record_stride().is_some() || destination.record_stride().is_some() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device does not support padded-record tensor views".to_owned(),
+            )));
+        }
+        if destination.is_read_only() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                "copy_device destination must be writable and non-mirrored".to_owned(),
+            )));
+        }
+        if bytes > source.byte_len() || bytes > destination.byte_len() {
+            return Err(CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                "copy_device size {bytes} exceeds source ({}) or destination ({})",
+                source.byte_len(),
+                destination.byte_len(),
+            ))));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        if source.allocation().identity() == destination.allocation().identity() {
+            let src_start = source.byte_offset();
+            let dst_start = destination.byte_offset();
+            let src_end = src_start.saturating_add(bytes);
+            let dst_end = dst_start.saturating_add(bytes);
+            if src_end > dst_start && dst_end > src_start {
+                return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                    "copy_device source and destination byte ranges must not overlap".to_owned(),
+                )));
+            }
+        }
+        self.access.push((source.allocation().clone(), false));
+        self.access.push((destination.allocation().clone(), true));
+        self.leading_copies.push(super::LeadingCopy {
+            source: source.allocation().clone(),
+            source_offset: source.byte_offset(),
+            destination: destination.allocation().clone(),
+            destination_offset: destination.byte_offset(),
+            bytes,
+        });
+        Ok(())
     }
 
     /// Insert a `TimelineHost<Gate>` wait at the current point in the sequence
@@ -7824,7 +7945,7 @@ impl NativeGraphSequence {
             access_summary: std::sync::OnceLock::new(),
         };
         let (submission, fence) = if signal {
-            let (sub, fence) = super::submit_signaled_after_transfers(
+            let (sub, fence) = super::submit_signaled_after_transfers_with_copies(
                 &list,
                 &access,
                 plan_retained,
@@ -7833,10 +7954,11 @@ impl NativeGraphSequence {
                 observed,
                 self.queue,
                 &self.after_transfers,
+                &self.leading_copies,
             )?;
             (sub, Some(fence))
         } else {
-            let sub = super::submit_after_transfers(
+            let sub = super::submit_after_transfers_with_copies(
                 &list,
                 &access,
                 plan_retained,
@@ -7845,6 +7967,7 @@ impl NativeGraphSequence {
                 observed,
                 self.queue,
                 &self.after_transfers,
+                &self.leading_copies,
             )?;
             (sub, None)
         };
@@ -8135,6 +8258,9 @@ impl QueuedRun {
     /// The launches, (node, ordinal), whose launch conditions' words, as
     /// the host reads them now, leave them out.
     fn left_out(&self) -> Vec<(usize, usize)> {
+        if self.plan.conditions.is_empty() {
+            return Vec::new();
+        }
         (0..self.plan.topology.nodes.len())
             .flat_map(|node| {
                 self.plan
@@ -8467,6 +8593,21 @@ impl DispatchList for SequenceList<'_> {
         self.runs[run].encodes(node, ordinal)
     }
 
+    fn encoded(&self) -> Vec<Vec<bool>> {
+        self.nodes
+            .iter()
+            .map(|&(run_idx, node_idx)| {
+                let run = &self.runs[run_idx];
+                let launches = run.plan.node_launches(node_idx).len();
+                if run.left_out.is_empty() {
+                    vec![true; launches]
+                } else {
+                    (0..launches).map(|ordinal| run.encodes(node_idx, ordinal)).collect()
+                }
+            })
+            .collect()
+    }
+
     fn reaches(&self, index: usize, reaches: &mut Vec<Reach>) {
         let access_summary = self
             .access_summary
@@ -8641,6 +8782,114 @@ impl DispatchList for SequenceList<'_> {
     ) {
         let (run, node) = self.nodes[index];
         self.runs[run].buffer_views(node, views);
+    }
+
+    fn extend_run_bindings(
+        &self,
+        calls: std::ops::Range<usize>,
+        into: &mut Vec<u64>,
+        ptr: &dyn Fn(&Allocation) -> u64,
+    ) -> bool {
+        if calls.is_empty() {
+            return false;
+        }
+        let Some(&(run_idx, _)) = self.nodes.get(calls.start) else {
+            return false;
+        };
+        if calls.end > self.nodes.len() || self.nodes[calls.end - 1].0 != run_idx {
+            return false;
+        }
+        let run = &self.runs[run_idx];
+        let push_opt = |into: &mut Vec<u64>, slot: &Option<Arc<Allocation>>| match slot {
+            Some(alloc) => into.extend([alloc.identity(), ptr(alloc)]),
+            None => into.extend([0, 0]),
+        };
+        push_opt(into, &run.workspace);
+        push_opt(into, &run.workspace_records);
+        push_opt(into, &run.sync);
+        push_opt(into, &run.outputs);
+        match &run.upload {
+            Some(upload) => {
+                let host_addr = upload
+                    .host
+                    .storage()
+                    .host_address()
+                    .map_or(0, |p| p.as_ptr() as usize as u64);
+                into.extend([upload.host.identity(), host_addr]);
+                push_opt(into, &upload.device);
+            }
+            None => into.extend([0, 0, 0, 0]),
+        }
+        for ext in &run.externals {
+            match ext {
+                Some(ext) => {
+                    let suballoc_id = ext.slab_hold.as_ref().map_or(0, |h| h.identity());
+                    let alloc_ptr = ptr(&ext.allocation);
+                    into.extend([
+                        ext.allocation.identity(),
+                        suballoc_id,
+                        ext.offset,
+                        alloc_ptr.wrapping_add(ext.offset),
+                    ]);
+                    match &ext.records {
+                        Some(records) => {
+                            let tbl_ptr = ptr(&records.table);
+                            into.extend([
+                                records.table.identity(),
+                                records.table_offset,
+                                tbl_ptr.wrapping_add(records.table_offset),
+                            ]);
+                        }
+                        None => into.extend([0, 0, 0]),
+                    }
+                }
+                None => into.extend([0, 0, 0, 0, 0, 0, 0]),
+            }
+        }
+        true
+    }
+
+    fn collect_run_deps(
+        &self,
+        calls: std::ops::Range<usize>,
+        push_dep: &mut dyn FnMut(super::graph_replays::WeakDep),
+    ) -> bool {
+        if calls.is_empty() {
+            return false;
+        }
+        let Some(&(run_idx, _)) = self.nodes.get(calls.start) else {
+            return false;
+        };
+        if calls.end > self.nodes.len() || self.nodes[calls.end - 1].0 != run_idx {
+            return false;
+        }
+        let run = &self.runs[run_idx];
+        for slot in [&run.workspace, &run.workspace_records, &run.sync, &run.outputs] {
+            if let Some(alloc) = slot {
+                push_dep(alloc.weak());
+            }
+        }
+        if let Some(upload) = &run.upload {
+            push_dep(upload.host.weak());
+            if let Some(dev) = &upload.device {
+                push_dep(dev.weak());
+            }
+        }
+        for ext in run.externals.iter().flatten() {
+            push_dep(ext.allocation.weak());
+            if let Some(hold) = &ext.slab_hold {
+                push_dep(Arc::downgrade(hold) as super::graph_replays::WeakDep);
+            }
+            if let Some(records) = &ext.records {
+                push_dep(records.table.weak());
+            }
+        }
+        for kernel in &run.plan.kernels {
+            if let Some(slots) = kernel.scalar_slots() {
+                push_dep(slots.weak());
+            }
+        }
+        true
     }
 }
 
@@ -10070,15 +10319,15 @@ mod upload_region_tests {
             .map(|bytes| UploadRegion::allocate(&charges, bytes).unwrap())
             .to_vec();
         assert!(matches!(
-            idle_upload(&uploads, 512, None),
+            idle_upload(&uploads, 512, &[]),
             Err(WorkflowError::UploadRegionTooSmall { bytes: 512, largest: 256 })
         ));
         // The free region holding it, the smallest such; a taken one is
         // passed over.
-        let (idx_large, taken) = idle_upload(&uploads, 100, None).unwrap();
+        let (idx_large, taken) = idle_upload(&uploads, 100, &[]).unwrap();
         assert_eq!(idx_large, 1);
         assert_eq!(taken.bytes(), 256);
-        let (idx_small, small) = idle_upload(&uploads, 10, None).unwrap();
+        let (idx_small, small) = idle_upload(&uploads, 10, &[]).unwrap();
         assert_eq!(idx_small, 0);
         assert_eq!(small.bytes(), 64);
     }
@@ -10098,20 +10347,45 @@ mod upload_region_tests {
             .map(|bytes| UploadRegion::allocate(&charges, bytes).unwrap())
             .to_vec();
         // Step 1 (`Host` entry): entry takes 0, block0 takes 1, block1 takes 2.
-        let (e_idx, e_reg) = idle_upload(&uploads, 32, None).unwrap();
-        let (b0_idx, b0_reg) = idle_upload(&uploads, 32, None).unwrap();
-        let (b1_idx, b1_reg) = idle_upload(&uploads, 32, None).unwrap();
+        let (e_idx, e_reg) = idle_upload(&uploads, 32, &[]).unwrap();
+        let (b0_idx, b0_reg) = idle_upload(&uploads, 32, &[]).unwrap();
+        let (b1_idx, b1_reg) = idle_upload(&uploads, 32, &[]).unwrap();
         assert_eq!((e_idx, b0_idx, b1_idx), (0, 1, 2));
         drop((e_reg, b0_reg, b1_reg));
         // Step 2 (`Selected` entry — entry takes no upload): block0 and block1
         // still get their preferred regions 1 and 2 instead of shifting to 0, 1.
-        let (b0_next, _r0) = idle_upload(&uploads, 32, Some(b0_idx)).unwrap();
-        let (b1_next, _r1) = idle_upload(&uploads, 32, Some(b1_idx)).unwrap();
+        let (b0_next, _r0) = idle_upload(&uploads, 32, &[b0_idx]).unwrap();
+        let (b1_next, _r1) = idle_upload(&uploads, 32, &[b1_idx]).unwrap();
         assert_eq!((b0_next, b1_next), (1, 2));
         // A strictly larger preferred region (index 3, 256B) is NOT chosen when
         // a smaller free region (index 0, 64B) fits 32B.
-        let (small_idx, _) = idle_upload(&uploads, 32, Some(3)).unwrap();
+        let (small_idx, _) = idle_upload(&uploads, 32, &[3]).unwrap();
         assert_eq!(small_idx, 0);
+        // A shared plan activated multiple times in one step keeps each
+        // occurrence on the exact same upload region across steps instead of
+        // cyclically rotating through the last occurrence's index.
+        drop((_r0, _r1));
+        let mut shared_pref = Vec::new();
+        let mut step1 = Vec::new();
+        let mut held1 = Vec::new();
+        for _ in 0..3 {
+            let (idx, reg) = idle_upload(&uploads, 32, &shared_pref).unwrap();
+            if !shared_pref.contains(&idx) {
+                shared_pref.push(idx);
+            }
+            step1.push(idx);
+            held1.push(reg);
+        }
+        drop(held1);
+        let mut step2 = Vec::new();
+        let mut held2 = Vec::new();
+        for _ in 0..3 {
+            let (idx, reg) = idle_upload(&uploads, 32, &shared_pref).unwrap();
+            step2.push(idx);
+            held2.push(reg);
+        }
+        assert_eq!(step1, vec![0, 1, 2]);
+        assert_eq!(step2, step1);
     }
 
     /// A launch whose runs take more regions than its slot holds breaks the
@@ -10125,8 +10399,8 @@ mod upload_region_tests {
             .unwrap();
         let charges = crate::memory::Charges::tally(&device);
         let uploads = vec![UploadRegion::allocate(&charges, 64).unwrap()];
-        let _taken = idle_upload(&uploads, 10, None).unwrap();
-        let _ = idle_upload(&uploads, 10, None);
+        let _taken = idle_upload(&uploads, 10, &[]).unwrap();
+        let _ = idle_upload(&uploads, 10, &[]);
     }
 
     /// Unified/CPU devices skip allocating a separate device mirror, whereas
@@ -10324,7 +10598,7 @@ mod upload_region_tests {
             let bytes = policy_bytes(words);
             let tensors = [(i32s, &[3u64][..], bytes.as_slice())];
             let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
-            let (_, taken) = idle_upload(&slot.uploads, 12, None).unwrap();
+            let (_, taken) = idle_upload(&slot.uploads, 12, &[]).unwrap();
             write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
             let views = upload_views(&device, &taken, &tensors, placed);
             let view = views.into_iter().next().unwrap();
@@ -10936,7 +11210,7 @@ mod upload_region_tests {
         let view_nonzero = {
             let tensors = [(i32s, &[3u64][..], nonzero.as_slice())];
             let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
-            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, None).unwrap();
+            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, &[]).unwrap();
             write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
             upload_views(&device, &taken, &tensors, placed)
                 .into_iter()
@@ -10959,7 +11233,7 @@ mod upload_region_tests {
         let view_zero = {
             let tensors = [(i32s, &[3u64][..], zero.as_slice())];
             let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
-            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, None).unwrap();
+            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, &[]).unwrap();
             write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
             upload_views(&device, &taken, &tensors, placed)
                 .into_iter()
@@ -11031,7 +11305,7 @@ mod upload_region_tests {
         assert!(r1.is_idle());
 
         let uploads = [r0, r1];
-        let (picked_idx, picked_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        let (picked_idx, picked_region) = idle_upload(&uploads, 64, &[0]).unwrap();
         assert_eq!(picked_idx, 1, "must prefer device-idle spare region over busy preferred region");
         assert!(!retired0.load(Ordering::SeqCst), "must not block on region 0 when region 1 is free");
         drop(picked_region);
@@ -11049,7 +11323,7 @@ mod upload_region_tests {
         uploads[1].device.as_ref().unwrap().record_device_use(queue, fence1, true);
         assert!(!uploads[0].is_idle() && !uploads[1].is_idle());
 
-        let (waited_idx, waited_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        let (waited_idx, waited_region) = idle_upload(&uploads, 64, &[0]).unwrap();
         assert_eq!(waited_idx, 0);
         assert!(retired0.load(Ordering::SeqCst), "must retire pending H2D work before reuse");
         assert!(waited_region.is_device_idle());

@@ -76,6 +76,7 @@ impl NativeGraphPool {
         arena: &NativeExecutionArena,
         charges: &seismic::Charges,
         outputs: Outputs,
+        decode_copies: usize,
     ) -> Result<Self, super::AllocationError> {
         assert_eq!(
             family.mirrors_upload(),
@@ -120,9 +121,40 @@ impl NativeGraphPool {
         // shrink's under pressure). Extra slots grown later for prompt-group
         // chains (`grow_class`) serve prefill chains only and never run decode.
         if floor.activations > 0 {
+            if decode_copies > 1 {
+                pool.family.try_set_decode_copies(decode_copies);
+            }
             pool.family.record_decode().map_err(super::AllocationError::Tensor)?;
         }
         Ok(pool)
+    }
+
+    /// Additional `GraphCensus` required to pin one extra decode-class copy
+    /// per floor decode flight (`pinned * floor.activations`).
+    pub(crate) fn decode_extra_census(&self) -> Option<seismic::GraphCensus> {
+        if self.floor.activations == 0 {
+            return None;
+        }
+        self.family
+            .graphs()
+            .pinned
+            .times(u64::try_from(self.floor.activations).ok()?)
+    }
+
+    /// Enable `copies` pinned decode-class copies when post-load headroom
+    /// covers them, falling back cleanly to `1` copy if recording fails.
+    pub(crate) fn try_enable_decode_copies(&self, copies: usize) -> bool {
+        if self.floor.activations == 0 || copies <= 1 {
+            return false;
+        }
+        if !self.family.try_set_decode_copies(copies) {
+            return false;
+        }
+        if self.family.record_decode().is_err() {
+            self.family.try_set_decode_copies(1);
+            return false;
+        }
+        true
     }
 
     /// Per-contract claim demand [`Self::grow`] of `slots` allocates, from
@@ -1032,6 +1064,7 @@ mod tests {
             &arena,
             &charges,
             super::Outputs::Host,
+            1,
         )
         .expect("pool");
         assert_eq!(pool.available_output(), 1);
@@ -1125,6 +1158,7 @@ mod tests {
             &arena,
             &charges,
             super::Outputs::Host,
+            1,
         )
         .expect("pool");
         let floor = crate::GraphSlots { activations: 1, output: 1 };

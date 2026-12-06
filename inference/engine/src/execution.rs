@@ -1418,6 +1418,10 @@ fn assemble_domain(
         })
         .transpose()
         .map_err(|error| internal(error.to_string()))?;
+    // All mandatory startup allocations (weights, KV floor, expert bank,
+    // drafter, vision) are now claimed on `startup.ledgers`; opportunistically
+    // pin a second decode-class graph copy only where remaining room covers it.
+    resources.enable_decode_copies_if_headroom(&device);
     let (mut domain, mut bindings) = ExecutorDomain::new(
         Rc::new(execution_plan),
         definition,

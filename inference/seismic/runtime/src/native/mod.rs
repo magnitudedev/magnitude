@@ -475,13 +475,22 @@ struct FamilyHold {
     /// Defaults to `u64::MAX` (all slots decode-capable) until capped by
     /// [`FamilyGraphs::cap_decode_flights`].
     decode_cap: u64,
+    /// Decode-class copies pinned per decode-capable slot (default `1`,
+    /// optionally grown to `2` via [`FamilyGraphs::try_set_decode_copies`]
+    /// when VRAM headroom permits so alternating decode classes such as
+    /// `M=4` and `M=8` stay warm without `cuGraphExecUpdate`).
+    decode_copies: u64,
     /// Active graph budget hold, `None` while `slots == 0`.
     hold: Option<GraphHold>,
 }
 
 impl FamilyHold {
-    fn decode_flights(&self) -> u64 {
+    fn decode_slots(&self) -> u64 {
         self.slots.min(self.decode_cap)
+    }
+
+    fn decode_flights(&self) -> u64 {
+        self.decode_slots().saturating_mul(self.decode_copies)
     }
 }
 
@@ -512,7 +521,7 @@ impl FamilyGraphs {
             device: device.clone(),
             layouts,
             launches,
-            held: Mutex::new(FamilyHold { slots: 0, decode_cap: u64::MAX, hold: None }),
+            held: Mutex::new(FamilyHold { slots: 0, decode_cap: u64::MAX, decode_copies: 1, hold: None }),
             flights: Arc::default(),
         })
     }
@@ -533,8 +542,9 @@ impl FamilyGraphs {
     /// only and never run decode (`LaunchGraphs::held_with_decode`).
     pub(crate) fn cap_decode_flights(&self, cap: u64) -> Result<(), ExecutionError> {
         let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
-        let decode_flights = held.slots.min(cap);
-        let census = self.census(held.slots, decode_flights);
+        let decode_slots = held.slots.min(cap);
+        let decode_flights = decode_slots.saturating_mul(held.decode_copies);
+        let census = self.census(held.slots, decode_slots, held.decode_copies);
         let prev = self.flights.load(std::sync::atomic::Ordering::Acquire) as u64;
         if decode_flights <= prev {
             // Uncount before shrinking so `fit_graphs` can evict surplus pins.
@@ -551,12 +561,47 @@ impl FamilyGraphs {
         Ok(())
     }
 
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// slot. Returns `true` if the hold covered `copies`, or `false` (leaving
+    /// the prior count untouched) if the device ledger lacked headroom.
+    pub(crate) fn try_set_decode_copies(&self, copies: u64) -> bool {
+        let copies = copies.max(1);
+        let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
+        if held.decode_copies == copies {
+            return true;
+        }
+        let decode_slots = held.decode_slots();
+        let next_flights = decode_slots.saturating_mul(copies);
+        let census = self.census(held.slots, decode_slots, copies);
+        let prev = self.flights.load(std::sync::atomic::Ordering::Acquire) as u64;
+        if next_flights <= prev {
+            self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(hold) = &mut held.hold {
+            if hold.resize(census).is_err() {
+                self.flights.store(prev as usize, std::sync::atomic::Ordering::Release);
+                return false;
+            }
+        }
+        held.decode_copies = copies;
+        self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
+        true
+    }
+
     /// What the family's graphs hold at most with `slots` live slots of which
-    /// `decode_flights` (`<= slots`) run decode (`LaunchGraphs::held_with_decode`).
-    fn census(&self, slots: u64, decode_flights: u64) -> GraphCensus {
-        self.launches
-            .held_with_decode(slots, decode_flights)
-            .expect("a family's graph census fits u64")
+    /// `decode_slots` (`<= slots`) run decode, each pinning `decode_copies`
+    /// copies of the family's pinned decode layouts.
+    fn census(&self, slots: u64, decode_slots: u64, decode_copies: u64) -> GraphCensus {
+        let base = self
+            .launches
+            .held_with_decode(slots, decode_slots)
+            .expect("a family's graph census fits u64");
+        let extra = self
+            .launches
+            .pinned
+            .times(decode_slots.saturating_mul(decode_copies.saturating_sub(1)))
+            .expect("a family's extra decode copies census fits u64");
+        base.plus(extra).expect("a family's graph census fits u64")
     }
 
     /// A live slot's share: the family's hold grown to one more slot's
@@ -565,15 +610,16 @@ impl FamilyGraphs {
     pub(crate) fn slot(self: &Arc<Self>) -> Result<Arc<SlotGraphs>, ExecutionError> {
         let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
         let next_slots = held.slots + 1;
-        let next_decode = next_slots.min(held.decode_cap);
-        let census = self.census(next_slots, next_decode);
+        let next_decode_slots = next_slots.min(held.decode_cap);
+        let next_flights = next_decode_slots.saturating_mul(held.decode_copies);
+        let census = self.census(next_slots, next_decode_slots, held.decode_copies);
         match &mut held.hold {
             Some(hold) => drop(hold.resize(census)?),
             None => held.hold = Some(GraphHold::new(&self.device, census)?),
         }
         held.slots = next_slots;
         // Counted once the hold covers it.
-        self.flights.store(next_decode as usize, std::sync::atomic::Ordering::Release);
+        self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
         Ok(Arc::new(SlotGraphs { family: self.clone() }))
     }
 }
@@ -611,10 +657,11 @@ impl SlotGraphs {
     fn unhold(family: &FamilyGraphs) -> u64 {
         let mut held = family.held.lock().expect("family graph hold lock is never poisoned");
         held.slots -= 1;
+        let decode_slots = held.decode_slots();
         let decode_flights = held.decode_flights();
         // Uncounted before the hold shrinks and releases graphs beyond it.
         family.flights.store(decode_flights as usize, std::sync::atomic::Ordering::Release);
-        let census = family.census(held.slots, decode_flights);
+        let census = family.census(held.slots, decode_slots, held.decode_copies);
         let hold = held.hold.take().expect("a family holds its graphs while a slot lives");
         match held.slots {
             0 => hold.release(),
@@ -3786,6 +3833,26 @@ pub(crate) trait DispatchList {
     /// `index`, in the exact order appended by [`Self::dispatch`]. Empty for
     /// lists that do not distinguish sub-views from their parent allocation.
     fn buffer_views(&self, _index: usize, _views: &mut Vec<(u64, Option<(u64, graph_replays::WeakDep)>)>) {}
+    /// Optional O(ports) binding-key summary for a replayable run `range`
+    /// (bypassing per-call `dispatch()`/`buffer_views()` when a sealed plan
+    /// owns all internal sites). Returns `true` if `bindings` was populated.
+    fn extend_run_bindings(
+        &self,
+        _range: std::ops::Range<usize>,
+        _bindings: &mut Vec<u64>,
+        _pointer: &dyn Fn(&Allocation) -> u64,
+    ) -> bool {
+        false
+    }
+    /// Optional dependency-set collection for a replayable run `range`, called
+    /// lazily only on Tier-1 cache misses when updating/recording a replay.
+    fn collect_run_deps(
+        &self,
+        _range: std::ops::Range<usize>,
+        _push_dep: &mut dyn FnMut(graph_replays::WeakDep),
+    ) -> bool {
+        false
+    }
 }
 
 /// One entry per access group with merged write access, in group order:
@@ -3934,6 +4001,14 @@ pub(crate) fn submit(
     submit_after_transfers(list, access, retained, graph_replays::BindingLease::new(), repetitions, observed, queue, &[])
 }
 
+pub(crate) struct LeadingCopy {
+    pub(crate) source: Arc<Allocation>,
+    pub(crate) source_offset: u64,
+    pub(crate) destination: Arc<Allocation>,
+    pub(crate) destination_offset: u64,
+    pub(crate) bytes: u64,
+}
+
 pub(crate) fn submit_after_transfers(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
@@ -3944,11 +4019,11 @@ pub(crate) fn submit_after_transfers(
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
 ) -> Result<NativeSubmission, CallError> {
-    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, false)
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, &[], false)
         .map(|(sub, _)| sub)
 }
 
-fn submit_signaled_after_transfers(
+pub(crate) fn submit_after_transfers_with_copies(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
     retained: Arc<dyn std::any::Any + Send + Sync>,
@@ -3957,8 +4032,24 @@ fn submit_signaled_after_transfers(
     observed: bool,
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
+) -> Result<NativeSubmission, CallError> {
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, false)
+        .map(|(sub, _)| sub)
+}
+
+fn submit_signaled_after_transfers_with_copies(
+    list: &impl DispatchList,
+    access: &[(Arc<Allocation>, bool)],
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    lease: graph_replays::BindingLease,
+    repetitions: usize,
+    observed: bool,
+    queue: NativeQueue,
+    after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
 ) -> Result<(NativeSubmission, transfer::TransferSync), CallError> {
-    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, true)
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, true)
         .map(|(sub, fence)| (sub, fence.expect("signal=true always produces a TransferSync")))
 }
 
@@ -3971,6 +4062,7 @@ fn submit_after_transfers_inner(
     observed: bool,
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
     signal: bool,
 ) -> Result<(NativeSubmission, Option<transfer::TransferSync>), CallError> {
     if list.count() == 0 {
@@ -4071,6 +4163,7 @@ fn submit_after_transfers_inner(
         queue,
         after: &after,
         after_transfers,
+        leading_copies,
         #[cfg(target_os = "macos")]
         signal_metal: metal_signal_event.as_deref().map(|ev| (ev, 1u64)),
     };
@@ -4497,6 +4590,7 @@ struct Encoding<'a, L> {
     queue: NativeQueue,
     after: &'a [Arc<dyn DeviceCompletion>],
     after_transfers: &'a [transfer::TransferSync],
+    leading_copies: &'a [LeadingCopy],
     #[cfg(target_os = "macos")]
     signal_metal: Option<(&'a seismic_metal::SharedEvent, u64)>,
 }
@@ -4504,9 +4598,9 @@ struct Encoding<'a, L> {
 /// Encode and commit `work`.
 fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Result<Committed, EncodeFailure> {
     #[cfg(target_os = "macos")]
-    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers, signal_metal } = *work;
+    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers, leading_copies: _, signal_metal } = *work;
     #[cfg(not(target_os = "macos"))]
-    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers: _ } = *work;
+    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers: _, leading_copies: _ } = *work;
     #[cfg(target_os = "macos")]
     let mut buffers = Vec::new();
     assert!(
