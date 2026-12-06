@@ -110,6 +110,7 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
       prepareStartup: prepareServeStartup(runtime, profile, stateDirectory).pipe(
         Effect.provide(process.platform === "win32" ? bundledWindowsNative.host : nativeHostLayer(addon))),
       initializeUpdates, ...(container ? { container: { image: containerImage(CLI_VERSION) } } : {}),
+      currentVersion: CLI_VERSION,
       ...updateHooks,
       stopping: reason => Effect.sync(() => { process.stderr.write(reason === "DesktopTakeover"
         ? "The desktop app was opened and is taking over. This server will resume when it quits.\n"

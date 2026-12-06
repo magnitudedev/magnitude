@@ -210,9 +210,15 @@ describe("downloaded notice", () => {
 describe("available notice", () => {
   it("prints once per version offered while automatic downloads are off, with the command that gets it", async () => {
     const lines: string[] = []
-    const offer = (version: string, autoDownload: boolean): ApplicationUpdateState => ({ transfer: { _tag: "Available", version, bytes: 1, failed: Option.none() },
-      check: { _tag: "Succeeded", at: 0 }, preference: { _tag: "Known", autoDownload } })
-    const states = [offer("2.0.0", false), offer("2.0.0", false), offer("2.1.0", true), offer("2.2.0", false)]
+    const offer = (version: string, autoDownload: boolean, pinnedVersion: Option.Option<string> = Option.none()): ApplicationUpdateState => ({
+      transfer: { _tag: "Available", version, bytes: 1, failed: Option.none() },
+      check: { _tag: "Succeeded", at: 0 },
+      preference: { _tag: "Known", autoDownload, pinnedVersion },
+      previousVersion: Option.none(),
+      availableVersions: Option.some({ _tag: "Idle" }),
+      downgradeMode: Option.some("InPlace"),
+    })
+    const states = [offer("2.0.0", false), offer("2.0.0", false), offer("2.1.0", true), offer("2.1.5", false, Option.some("1.9.0")), offer("2.2.0", false)]
     const updates = { changes: Stream.fromIterable(states) } as unknown as ApplicationUpdate
     await Effect.runPromise(Effect.gen(function* () {
       const notify = (line: string) => Effect.sync(() => { lines.push(line) })
@@ -231,7 +237,14 @@ describe("available notice", () => {
 describe("failed update notice", () => {
   it("prints each failure's reason once", async () => {
     const lines: string[] = []
-    const with_ = (transfer: ApplicationUpdateState["transfer"]): ApplicationUpdateState => ({ transfer, check: { _tag: "Succeeded", at: 0 }, preference: { _tag: "Known", autoDownload: true } })
+    const with_ = (transfer: ApplicationUpdateState["transfer"]): ApplicationUpdateState => ({
+      transfer,
+      check: { _tag: "Succeeded", at: 0 },
+      preference: { _tag: "Known", autoDownload: true, pinnedVersion: Option.none() },
+      previousVersion: Option.none(),
+      availableVersions: Option.some({ _tag: "Idle" }),
+      downgradeMode: Option.some("InPlace"),
+    })
     const refused = "The download of Magnitude 2.0.0 did not match its signed size and checksum, so it was not installed."
     const states = [
       with_({ _tag: "Downloading", version: "2.0.0", completed: 0, total: 1 }),

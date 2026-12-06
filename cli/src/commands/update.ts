@@ -5,7 +5,8 @@ const loadRuntime = () => import("./update-runtime")
 export const registerUpdateCommand = (program: Command): void => {
   program
     .command("update")
-    .description("Check, download or install application updates")
-    .addArgument(new Argument("[action]", "install: with nothing running it installs now; a running `magnitude serve` installs it once idle (on Windows, except the desktop app's); the desktop app restarts into it").choices(["check", "status", "download", "install", "discard"]).default("check"))
-    .action(action => loadRuntime().then(({ runUpdate }) => runUpdate(action)))
+    .description("Check, download, install, pin or unpin application updates")
+    .addArgument(new Argument("[action]", "install [version]: installs the latest release or switches to and pins a specific version; pin/unpin freezes or resumes updates").choices(["check", "status", "download", "install", "discard", "pin", "unpin"]).default("check"))
+    .addArgument(new Argument("[version]", "Specific version to install and pin (used with `install` or `pin`)"))
+    .action((action, version) => loadRuntime().then(({ runUpdate }) => runUpdate(action, version)))
 }

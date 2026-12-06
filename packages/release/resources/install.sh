@@ -6,6 +6,8 @@ origin='@MAGNITUDE_INSTALL_ORIGIN@'
 apple_team='@MAGNITUDE_APPLE_TEAM@'
 publisher_key='@MAGNITUDE_PUBLISHER_KEY@'
 channel=${MAGNITUDE_CHANNEL:-stable}
+channel_explicit=${MAGNITUDE_CHANNEL:+yes}
+requested_version=${MAGNITUDE_VERSION:-}
 destination=/Applications/Magnitude.app
 linux_desktop=/usr/lib/magnitude-desktop/resources/magnitude
 server_marker=/etc/magnitude/server
@@ -13,6 +15,7 @@ fail() { [ -z "${progress_pid:-}" ] || stop_progress; printf '%s\n' "$*" >&2; ex
 usage='Run `curl -fsSL https://magnitude.dev/install.sh | sh` for the CLI only, or `curl -fsSL https://magnitude.dev/install.sh | sh -s -- --desktop` for the desktop app.'
 # No options installs the CLI only; --desktop installs the desktop app, which includes the CLI.
 # --channel <stable|alpha> (or MAGNITUDE_CHANNEL) selects the release channel.
+# --version <semver> (or MAGNITUDE_VERSION) installs and pins a specific version.
 desktop=no
 raw_args=$*
 while [ "$#" -gt 0 ]; do
@@ -21,13 +24,30 @@ while [ "$#" -gt 0 ]; do
     --channel)
       [ "$#" -ge 2 ] || fail "install.sh does not accept: $raw_args. $usage"
       channel=$2
+      channel_explicit=yes
       shift 2 ;;
     --channel=*)
       channel=${1#--channel=}
+      channel_explicit=yes
+      shift ;;
+    --version)
+      [ "$#" -ge 2 ] || fail "install.sh does not accept: $raw_args. $usage"
+      requested_version=$2
+      shift 2 ;;
+    --version=*)
+      requested_version=${1#--version=}
       shift ;;
     *) fail "install.sh does not accept: $raw_args. $usage" ;;
   esac
 done
+if [ -n "$requested_version" ] && [ -n "$channel_explicit" ]; then
+  fail 'install.sh does not accept both --version and --channel.'
+fi
+if [ -n "$requested_version" ]; then
+  [ "${#requested_version}" -le 96 ] || fail "install.sh does not accept version: $requested_version."
+  printf '%s' "$requested_version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' \
+    || fail "install.sh does not accept version: $requested_version."
+fi
 case "$channel" in
   stable|alpha) ;;
   *) fail "install.sh does not accept channel: $channel. Supported channels: stable, alpha." ;;
@@ -182,7 +202,11 @@ download() {
   stop_progress
   cat "$scratch/download-error.log" >&2
   case "$download_status" in
-    22) fail 'The download server answered with an error. Try again later; if it keeps failing, this release may have been withdrawn.' ;;
+    22)
+      if [ -n "$requested_version" ] && [ "${2##*/}" = offer.json ]; then
+        fail "Magnitude $requested_version is not available for this platform."
+      fi
+      fail 'The download server answered with an error. Try again later; if it keeps failing, this release may have been withdrawn.' ;;
     23) fail "Could not save the download in $scratch. Check that there is free disk space." ;;
     63) fail 'The download is larger than the release says.' ;;
     28) fail 'The download timed out: the connection could not be made or stopped delivering data. Check the network connection and run the installer again.' ;;
@@ -191,19 +215,106 @@ download() {
 }
 # The landing server counts each request and answers with the publisher-signed offer for this target.
 offer() {
-  start_progress 'Checking latest release'
-  channel_query=''
-  [ "$channel" = stable ] || channel_query="&channel=$channel"
-  download "$origin/api/installer?os=$1&arch=$arch&package=$2$channel_query&offer=1" "$scratch/offer.json" 16384
+  if [ -n "$requested_version" ]; then
+    start_progress "Checking release $requested_version"
+    download "$origin/api/installer?os=$1&arch=$arch&package=$2&version=$requested_version&offer=1" "$scratch/offer.json" 16384
+  else
+    start_progress 'Checking latest release'
+    channel_query=''
+    [ "$channel" = stable ] || channel_query="&channel=$channel"
+    download "$origin/api/installer?os=$1&arch=$arch&package=$2$channel_query&offer=1" "$scratch/offer.json" 16384
+  fi
 }
-# The stable channel takes no prerelease; the alpha channel admits stable and -alpha.* prereleases.
+# Explicit version installs require an exact match; otherwise the stable channel takes no prerelease
+# and the alpha channel admits stable and -alpha.* prereleases.
 check_release_channel() {
+  if [ -n "$requested_version" ]; then
+    [ "$1" = "$requested_version" ] || fail "Application release verification failed: Release $1 does not match requested version $requested_version"
+    return 0
+  fi
   case "$channel:${1%%+*}" in
     stable:*-*) fail 'Application release verification failed: Release does not match the selected channel' ;;
     alpha:*-alpha|alpha:*-alpha.*) ;;
     alpha:*-*) fail 'Application release verification failed: Release does not match the selected channel' ;;
     *) ;;
   esac
+}
+# Infers the release channel of a version string for pre-pin bootstrap commands that only accept `channel`.
+inferred_channel_of() {
+  case "${1%%+*}" in
+    *-alpha|*-alpha.*) printf '%s' alpha ;;
+    *-beta|*-beta.*) printf '%s' beta ;;
+    *) printf '%s' stable ;;
+  esac
+}
+# Writes or clears the version pin in ~/.magnitude/config.json. Falls back cleanly for pre-pin releases
+# that predate `_set-update-pin` by also disabling `autoDownloadUpdates` so they stay on the requested version.
+apply_install_pin() {
+  [ -n "${HOME:-}" ] && [ -d "$HOME" ] || return 0
+  if [ -n "$requested_version" ]; then
+    if "$1" _set-update-pin "$version" >/dev/null 2>&1; then
+      return 0
+    fi
+    config_dir="$HOME/.magnitude"
+    config_file="$config_dir/config.json"
+    mkdir -p "$config_dir"
+    if [ ! -f "$config_file" ]; then
+      printf '{"autoDownloadUpdates":false,"pinnedVersion":"%s"}\n' "$version" > "$config_file"
+      return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$config_file" "$version" <<'PY' 2>/dev/null && return 0
+import json, os, sys
+path, ver = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    sys.exit(1)
+data["pinnedVersion"] = ver
+data["autoDownloadUpdates"] = False
+tmp = f"{path}.pin-{os.getpid()}.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+PY
+    elif command -v node >/dev/null 2>&1; then
+      node -e '
+        const fs = require("fs");
+        const [path, ver] = process.argv.slice(1);
+        const data = JSON.parse(fs.readFileSync(path, "utf8"));
+        if (!data || typeof data !== "object" || Array.isArray(data)) process.exit(1);
+        data.pinnedVersion = ver;
+        data.autoDownloadUpdates = false;
+        const tmp = `${path}.pin-${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
+        fs.renameSync(tmp, path);
+      ' "$config_file" "$version" 2>/dev/null && return 0
+    fi
+    printf 'Note: Magnitude %s predates version pinning. Set "autoDownloadUpdates": false in %s to prevent automatic upgrades.\n' "$version" "$config_file" >&2
+  else
+    if "$1" _clear-update-pin >/dev/null 2>&1; then
+      return 0
+    fi
+    config_file="$HOME/.magnitude/config.json"
+    [ -f "$config_file" ] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$config_file" <<'PY' 2>/dev/null || true
+import json, os, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict) or "pinnedVersion" not in data:
+    sys.exit(0)
+del data["pinnedVersion"]
+tmp = f"{path}.pin-{os.getpid()}.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+PY
+    fi
+  fi
 }
 # Answers come from the terminal, never from the script's piped stdin.
 has_terminal() { (: </dev/tty) 2>/dev/null; }
@@ -218,10 +329,12 @@ installed_version() {
 }
 # What the package step did, from the versions installed before and after it.
 installed_summary() {
-  if [ -z "$after" ]; then printf '%s\n' 'Magnitude was installed.'
-  elif [ "$after" = "$before" ]; then printf '%s\n' "Magnitude $after is already up to date."
-  elif [ -n "$before" ]; then printf '%s\n' "Magnitude was upgraded from $before to $after."
-  else printf '%s\n' "Magnitude $after was installed."
+  pin_note=''
+  [ -z "$requested_version" ] || pin_note=' (pinned)'
+  if [ -z "$after" ]; then printf 'Magnitude was installed%s.\n' "$pin_note"
+  elif [ "$after" = "$before" ]; then printf 'Magnitude %s is already up to date%s.\n' "$after" "$pin_note"
+  elif [ -n "$before" ]; then printf 'Magnitude was changed from %s to %s%s.\n' "$before" "$after" "$pin_note"
+  else printf 'Magnitude %s was installed%s.\n' "$after" "$pin_note"
   fi
 }
 # Open only in the installing user's graphical session, never through SSH or as root.
@@ -423,12 +536,21 @@ install_cli() {
     cat "$scratch/path-error.log" >&2
     printf '%s\n' 'To use the magnitude command in a terminal, add ~/.magnitude/bin to your PATH.' >&2
   }
+  apply_install_pin "$cli_root/$version/magnitude"
   if [ "$updated" = yes ]; then
-    printf '✓ Installed the Magnitude CLI %s (CLI only, no desktop app)\n\n' "$version"
+    if [ -n "$requested_version" ]; then
+      printf '✓ Installed and pinned the Magnitude CLI %s (CLI only, no desktop app)\n\n' "$version"
+    else
+      printf '✓ Installed the Magnitude CLI %s (CLI only, no desktop app)\n\n' "$version"
+    fi
     printf '%s\n%s\n' 'Next: run `magnitude docs` for how to use `magnitude serve` and how to' \
       'keep it running in the background at login on macOS, Linux and Windows.'
   else
-    printf '%s\n' "The Magnitude CLI $version is already up to date (CLI only, no desktop app)."
+    if [ -n "$requested_version" ]; then
+      printf '%s\n' "The Magnitude CLI $version is already installed and pinned (CLI only, no desktop app)."
+    else
+      printf '%s\n' "The Magnitude CLI $version is already up to date (CLI only, no desktop app)."
+    fi
   fi
   case ":$PATH:" in *":$command_directory:"*) ;; *) printf '%s\n' 'Open a new terminal to use the magnitude command.' ;; esac
 }
@@ -457,13 +579,27 @@ install_desktop_macos() {
   /usr/bin/plutil -create xml1 "$scratch/request.plist"
   /usr/bin/plutil -insert bundle -string "$destination" "$scratch/request.plist"
   /usr/bin/plutil -insert archive -string "$scratch/magnitude.zip" "$scratch/request.plist"
-  /usr/bin/plutil -insert channel -string "$channel" "$scratch/request.plist"
+  if [ -n "${requested_version:-}" ]; then
+    case "$requested_version" in
+      0.[12].*|0.3.[0-9]|0.3.1[0-9])
+        /usr/bin/plutil -insert channel -string "$(inferred_channel_of "$requested_version")" "$scratch/request.plist" ;;
+      *)
+        /usr/bin/plutil -insert version -string "$requested_version" "$scratch/request.plist" ;;
+    esac
+  else
+    /usr/bin/plutil -insert channel -string "$channel" "$scratch/request.plist"
+  fi
   /usr/bin/plutil -insert offer -json "$(cat "$scratch/offer.json")" "$scratch/request.plist"
   /usr/bin/plutil -convert json -o "$scratch/request.json" "$scratch/request.plist"
   run_step 'Installing app and registering CLI' 'Installed app and registered CLI' \
     "$app/Contents/Resources/magnitude" _install-mac-application "$(cat "$scratch/request.json")"
   absorb_cli_install macos
-  printf '%s\n' 'Magnitude was installed.'
+  apply_install_pin "$destination/Contents/Resources/magnitude"
+  if [ -n "$requested_version" ]; then
+    printf 'Magnitude %s was installed and pinned.\n' "$version"
+  else
+    printf '%s\n' 'Magnitude was installed.'
+  fi
   open_desktop macos
   printf '%s\n' 'Open a new terminal to use the magnitude command.'
 }
@@ -515,14 +651,27 @@ install_desktop_linux() {
     $privilege systemctl stop magnitude.service
   fi
   printf 'Installing Magnitude with the package manager...\n' >&2
-  if [ "$package" = deb ]; then $privilege env DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=300 "$scratch/magnitude.deb"
-  elif [ "$package" = rpm ]; then $privilege dnf install -y "$scratch/magnitude.rpm"
+  if [ "$package" = deb ]; then
+    if [ -n "$requested_version" ]; then
+      $privilege env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades -o DPkg::Lock::Timeout=300 "$scratch/magnitude.deb"
+    else
+      $privilege env DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=300 "$scratch/magnitude.deb"
+    fi
+  elif [ "$package" = rpm ]; then
+    if [ -n "$requested_version" ]; then
+      $privilege dnf install -y "$scratch/magnitude.rpm" || $privilege dnf downgrade -y "$scratch/magnitude.rpm"
+    else
+      $privilege dnf install -y "$scratch/magnitude.rpm"
+    fi
   else $privilege pacman -U --noconfirm "$scratch/magnitude.pacman"
   fi || fail 'The Magnitude package could not be installed; see the package manager output above.'
   restart=$stopped_server
   stopped_server=''
   after=$(installed_version)
   absorb_cli_install linux
+  if [ "$(id -u)" -ne 0 ] && [ -x "$linux_desktop" ]; then
+    apply_install_pin "$linux_desktop"
+  fi
   installed_summary
 
   # 3. Start a server this installer stopped; one an administrator stopped stays stopped.

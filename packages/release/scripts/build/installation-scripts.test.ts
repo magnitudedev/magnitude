@@ -31,6 +31,13 @@ describe("installation script generation", () => {
       expect(JSON.parse(readFileSync(join(scratch, "request.json"), "utf8"))).toEqual({
         bundle: destination, archive: join(scratch, "magnitude.zip"), channel: "stable", offer,
       })
+      const versionResult = spawnSync("/bin/sh", ["-eu", "-c", script.slice(start, end)], {
+        encoding: "utf8", timeout: 15000, env: { ...process.env, scratch, destination, channel: "stable", requested_version: "1.2.3" },
+      })
+      expect(versionResult.status, versionResult.stderr).toBe(0)
+      expect(JSON.parse(readFileSync(join(scratch, "request.json"), "utf8"))).toEqual({
+        bundle: destination, archive: join(scratch, "magnitude.zip"), version: "1.2.3", offer,
+      })
     } finally { rmSync(scratch, { recursive: true, force: true }) }
   })
   it("canonicalizes a linked temporary directory with a trailing slash before download", async () => {
@@ -61,9 +68,12 @@ describe("installation script generation", () => {
     const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
     expect(script).toContain("[ValidateSet('stable', 'alpha')]")
     expect(script).toContain("[string]$Channel = $(if ($env:MAGNITUDE_CHANNEL) { $env:MAGNITUDE_CHANNEL } else { 'stable' })")
-    expect(script).toContain("Assert-ReleaseChannel $version")
-    expect(script).toContain("package=cli-only$channelQuery&offer=1")
-    expect(script).toContain("package=windows-exe$channelQuery&offer=1")
+    expect(script).toContain("Assert-ReleaseChannel $resolvedVersion")
+    expect(script).toContain("$script:RequestedVersion = $Version")
+    expect(script).not.toMatch(/^\s+\$version\s*=/m)
+    expect(script).toContain("[string]$Version = $(if ($env:MAGNITUDE_VERSION) { $env:MAGNITUDE_VERSION } else { '' })")
+    expect(script).toContain("package=cli-only$selectorQuery&offer=1")
+    expect(script).toContain("package=windows-exe$selectorQuery&offer=1")
     // Never invoke bare 'tar.exe', which may resolve to Git Bash/MSYS tar on PATH.
     expect(script).not.toMatch(/Invoke-InstallerProcess\s+'tar\.exe'/)
     expect(script.match(/Join-Path \$env:SystemRoot 'System32\\tar\.exe'/g)).toHaveLength(2)

@@ -36,10 +36,19 @@ registerHuggingFaceCommand(program)
 registerConnectionsCommand(program)
 registerUpdateCommand(program)
 registerDocsCommand(program)
-program.command("_verify-windows-installation", { hidden: true }).argument("<offer>").argument("<artifact>").argument("<channel>").argument("[package]", "", "windows-exe")
-  .action(async (offer, artifact, channel, windowsPackage) => {
+program.command("_verify-windows-installation", { hidden: true })
+  .argument("<offer>")
+  .argument("<artifact>")
+  .option("--version <version>")
+  .argument("[selector]")
+  .argument("[package]")
+  .action(async (offer, artifact, selector, windowsPackage, options) => {
     const { verifyInstallationDownload } = await import("./startup/verify-installation")
-    await verifyInstallationDownload(offer, artifact, channel, windowsPackage)
+    if (options.version) {
+      await verifyInstallationDownload({ offer, artifact, version: options.version, package: selector ?? "windows-exe" })
+    } else {
+      await verifyInstallationDownload({ offer, artifact, channel: selector ?? "", package: windowsPackage ?? "windows-exe" })
+    }
   })
 // Runs as root through sudo, or Polkit's installer wrapper. It validates the raw arguments itself instead of commander's parsing.
 program.command("_install-application-update", { hidden: true }).argument("[arguments...]").allowUnknownOption().helpOption(false).action(async () => {
@@ -61,6 +70,14 @@ program.command("_install-mac-application", { hidden: true }).argument("<request
 program.command("_install-cli", { hidden: true }).action(async () => {
   const { runCliInstallation } = await import("./startup/install-cli")
   await runCliInstallation()
+})
+program.command("_set-update-pin", { hidden: true }).argument("<version>").action(async (version: string) => {
+  const { runSetUpdatePin } = await import("./startup/update-pin")
+  await runSetUpdatePin(version)
+})
+program.command("_clear-update-pin", { hidden: true }).action(async () => {
+  const { runClearUpdatePin } = await import("./startup/update-pin")
+  await runClearUpdatePin()
 })
 
 program.command("_complete-windows-application-update", { hidden: true }).action(async () => {
