@@ -585,28 +585,160 @@ fn vocabulary_rejects_out_of_range_stop_tokens() {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn compile_cache_deduplicates_concurrent_misses() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let cache = Arc::new(CompileCache::new(8, 1024 * 1024));
     let gbnf = r#"root ::= "hello" | "world""#;
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let leader_entered = Arc::new(std::sync::Barrier::new(2));
+    let release_leader = Arc::new(std::sync::Barrier::new(2));
+
     let results: Vec<Arc<Compiled>> = std::thread::scope(|scope| {
-        let barrier = Arc::new(std::sync::Barrier::new(4));
-        let handles = (0..4)
+        let cache1 = cache.clone();
+        let inv1 = invocations.clone();
+        let entered = leader_entered.clone();
+        let release = release_leader.clone();
+        let h1 = scope.spawn(move || {
+            cache1
+                .compile_with(gbnf, |src| {
+                    inv1.fetch_add(1, Ordering::SeqCst);
+                    entered.wait();
+                    release.wait();
+                    compile(src)
+                })
+                .unwrap()
+        });
+
+        // Wait until the leader is inside the compiler so waiters definitely
+        // hit the single-flight path rather than racing on the initial lock.
+        leader_entered.wait();
+
+        let waiters = (0..3)
             .map(|_| {
                 let cache = cache.clone();
-                let barrier = barrier.clone();
+                let inv = invocations.clone();
                 scope.spawn(move || {
-                    barrier.wait();
-                    cache.compile(gbnf).unwrap()
+                    cache
+                        .compile_with(gbnf, |src| {
+                            inv.fetch_add(1, Ordering::SeqCst);
+                            compile(src)
+                        })
+                        .unwrap()
                 })
             })
             .collect::<Vec<_>>();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+
+        // Wait deterministically until all 3 waiters have attached to the
+        // in-flight compilation before releasing the leader.
+        while cache.in_flight_waiters(gbnf) < 3 {
+            std::thread::yield_now();
+        }
+        release_leader.wait();
+
+        let mut out = vec![h1.join().unwrap()];
+        for h in waiters {
+            out.push(h.join().unwrap());
+        }
+        out
     });
+
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        1,
+        "single-flight cache must compile a concurrent miss exactly once"
+    );
     for compiled in &results[1..] {
         assert!(
             Arc::ptr_eq(&results[0], compiled),
             "concurrent misses must converge on one cached Arc<Compiled>"
         );
     }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn compile_cache_single_flight_handles_errors_and_leader_panic() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cache = Arc::new(CompileCache::new(8, 1024 * 1024));
+
+    // 1. Compilation error is shared with waiters without running twice or deadlocking.
+    let err_gbnf = "root ::= missing";
+    let err_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        let c1 = cache.clone();
+        let calls1 = err_calls.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let h1 = scope.spawn(move || {
+            c1.compile_with(err_gbnf, |src| {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                e1.wait();
+                r1.wait();
+                compile(src)
+            })
+        });
+        entered.wait();
+        let c2 = cache.clone();
+        let calls2 = err_calls.clone();
+        let h2 = scope.spawn(move || {
+            c2.compile_with(err_gbnf, |src| {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                compile(src)
+            })
+        });
+        while cache.in_flight_waiters(err_gbnf) < 1 {
+            std::thread::yield_now();
+        }
+        release.wait();
+        assert!(matches!(h1.join().unwrap(), Err(GrammarError::Syntax(_))));
+        assert!(matches!(h2.join().unwrap(), Err(GrammarError::Syntax(_))));
+    });
+    assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+
+    // 2. If the leader panics mid-compile, waiters unblock, retry, and succeed.
+    let panic_gbnf = r#"root ::= "recovered""#;
+    let panic_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let recovered = std::thread::scope(|scope| {
+        let c1 = cache.clone();
+        let calls1 = panic_calls.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let h1 = scope.spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = c1.compile_with(panic_gbnf, |_| {
+                    calls1.fetch_add(1, Ordering::SeqCst);
+                    e1.wait();
+                    r1.wait();
+                    panic!("simulated compiler panic");
+                });
+            }));
+        });
+        entered.wait();
+        let c2 = cache.clone();
+        let calls2 = panic_calls.clone();
+        let h2 = scope.spawn(move || {
+            c2.compile_with(panic_gbnf, |src| {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                compile(src)
+            })
+            .unwrap()
+        });
+        while cache.in_flight_waiters(panic_gbnf) < 1 {
+            std::thread::yield_now();
+        }
+        release.wait();
+        h1.join().unwrap();
+        h2.join().unwrap()
+    });
+    assert_eq!(panic_calls.load(Ordering::SeqCst), 2);
+    // Subsequent lookup hits the cache populated by the recovered waiter.
+    let cached = cache.compile(panic_gbnf).unwrap();
+    assert!(Arc::ptr_eq(&recovered, &cached));
 }
 
 #[test]
