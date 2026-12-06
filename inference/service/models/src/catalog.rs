@@ -687,6 +687,8 @@ struct CatalogModelSource {
     repository: String,
     variants: Vec<CatalogVariant>,
     #[serde(default)]
+    shared_shards: Vec<PathBuf>,
+    #[serde(default)]
     projector: Option<CatalogProjectorSource>,
     license: String,
 }
@@ -937,9 +939,23 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
                     .iter()
                     .map(|variant| variant.format.as_str())
                     .collect::<BTreeSet<_>>();
+                let shared_shards = source
+                    .shared_shards
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .collect::<BTreeSet<_>>();
                 source.repository.is_empty()
                     || source.variants.is_empty()
                     || formats.len() != source.variants.len()
+                    || shared_shards.len() != source.shared_shards.len()
+                    || source.shared_shards.iter().any(|path| {
+                        path.as_os_str().is_empty()
+                            || path.is_absolute()
+                            || !path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+                    })
                     || source
                         .projector
                         .as_ref()
@@ -2665,7 +2681,7 @@ impl ResolvingRecommendableCatalog {
             .collect();
         let target_shards = self
             .models
-            .resolve_snapshot_shards(snapshot, &primary.path)
+            .resolve_snapshot_shards_with_shared(snapshot, &primary.path, &source.shared_shards)
             .await?;
         let target_prepared = self
             .models

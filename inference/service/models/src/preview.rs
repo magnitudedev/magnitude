@@ -963,6 +963,32 @@ impl ManagedModelStore {
         snapshot: &HuggingFaceRepositorySnapshot,
         primary: &Path,
     ) -> Result<Vec<PathBuf>, InventoryError> {
+        Box::pin(self.resolve_snapshot_shards_with_shared(snapshot, primary, &[])).await
+    }
+
+    /// Resolve the explicit ordered shard paths for `primary` inside `snapshot`, using any
+    /// explicitly declared `shared_shards` to disambiguate shared split slots (for example an
+    /// n-gram table published in multiple precisions).
+    pub async fn resolve_snapshot_shards_with_shared(
+        &self,
+        snapshot: &HuggingFaceRepositorySnapshot,
+        primary: &Path,
+        shared_shards: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, InventoryError> {
+        let mut declared = Vec::with_capacity(shared_shards.len());
+        for path in shared_shards {
+            let Some(file) = snapshot.gguf_files.iter().find(|file| file.path == *path) else {
+                return Err(InventoryError::Integrity(format!(
+                    "declared shared shard {} does not exist in {}",
+                    path.display(),
+                    snapshot.repository
+                )));
+            };
+            declared.push(crate::candidate_files::CandidateGguf {
+                path: file.path.clone(),
+                size_bytes: file.size_bytes,
+            });
+        }
         let files = snapshot
             .gguf_files
             .iter()
@@ -977,12 +1003,26 @@ impl ManagedModelStore {
             .iter()
             .find(|group| group.primary().path == primary)
         {
+            if !declared.is_empty() {
+                return Err(InventoryError::Integrity(format!(
+                    "preview GGUF {} already has a complete split set in {}, so declared shared shards are unused",
+                    primary.display(),
+                    snapshot.repository
+                )));
+            }
             return Ok(group.files.iter().map(|file| file.path.clone()).collect());
         }
         if partitioned.unstemmed.iter().any(|file| file.path == primary) {
+            if !declared.is_empty() {
+                return Err(InventoryError::Integrity(format!(
+                    "preview GGUF {} is not a split GGUF in {}, so declared shared shards are unused",
+                    primary.display(),
+                    snapshot.repository
+                )));
+            }
             return Ok(vec![primary.to_path_buf()]);
         }
-        Box::pin(self.complete_snapshot_shards(snapshot, primary, partitioned)).await
+        Box::pin(self.complete_snapshot_shards(snapshot, primary, partitioned, declared)).await
     }
 
     async fn complete_snapshot_shards(
@@ -990,6 +1030,7 @@ impl ManagedModelStore {
         snapshot: &HuggingFaceRepositorySnapshot,
         primary: &Path,
         partitioned: crate::candidate_files::PartitionedGgufs,
+        declared: Vec<crate::candidate_files::CandidateGguf>,
     ) -> Result<Vec<PathBuf>, InventoryError> {
         let Some(incomplete) = partitioned
             .incomplete_splits
@@ -1001,12 +1042,18 @@ impl ManagedModelStore {
                 primary.display()
             )));
         };
-        let mut to_inspect = Vec::new();
+        let missing_slots = (incomplete.total as usize).saturating_sub(incomplete.present.len());
+        let mut to_inspect = std::collections::BTreeSet::new();
         if let Some(probe) = incomplete.probe_shard() {
-            to_inspect.push(probe.path.clone());
+            to_inspect.insert(probe.path.clone());
         }
-        for file in &partitioned.unstemmed {
-            to_inspect.push(file.path.clone());
+        for file in &declared {
+            to_inspect.insert(file.path.clone());
+        }
+        if declared.len() < missing_slots {
+            for file in &partitioned.unstemmed {
+                to_inspect.insert(file.path.clone());
+            }
         }
         let fetched = futures_util::stream::iter(to_inspect)
             .map(|path| async move {
@@ -1031,18 +1078,28 @@ impl ManagedModelStore {
             let (path, split) = item?;
             headers.insert(path, split);
         }
-        let resolved = crate::candidate_files::resolve_split_groups(partitioned, &headers);
-        resolved
-            .into_iter()
-            .find(|group| group.primary().path == primary)
-            .map(|group| group.files.into_iter().map(|file| file.path).collect())
-            .ok_or_else(|| {
-                InventoryError::Integrity(format!(
-                    "preview GGUF {} has missing or ambiguous split shards in {}",
-                    primary.display(),
-                    snapshot.repository
-                ))
+        let stray_later_shards = partitioned
+            .unstemmed
+            .iter()
+            .filter_map(|file| {
+                let meta = headers.get(&file.path).copied().flatten()?;
+                (meta.index > 0).then(|| (file.clone(), meta))
             })
+            .collect::<Vec<_>>();
+        crate::candidate_files::complete_split_with_declared(
+            incomplete,
+            &declared,
+            &stray_later_shards,
+            &headers,
+        )
+        .map(|group| group.files.into_iter().map(|file| file.path).collect())
+        .map_err(|detail| {
+            InventoryError::Integrity(format!(
+                "preview GGUF {} in {}: {detail}",
+                primary.display(),
+                snapshot.repository
+            ))
+        })
     }
 
     /// Write `artifact`'s exact header, every shard's of a split GGUF, each extended sparsely
