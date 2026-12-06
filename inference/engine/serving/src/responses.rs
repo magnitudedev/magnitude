@@ -19,6 +19,8 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, Stream, StreamExt};
 use futures_util::stream::SplitSink;
 use magnitude_chat::output::{Completion, Output, OutputEvent, Progress, Termination};
@@ -42,10 +44,12 @@ use crate::chat::{
 use crate::error::{ApiError, ApiErrorBody, ErrorResponse, ServingError};
 use crate::sampling::{SamplingRequest, sampling};
 use crate::source::{GenerationEvent, GenerationStream, LoadProgress, ModelLoadProgress};
-use crate::{Serving, include_progress, media, unix_timestamp, with_request_id};
+use crate::{Serving, include_progress, media, unix_timestamp, wire, with_request_id};
 
 pub use schema::{
-    FunctionCallOutput, FunctionCallOutputPart, IncompleteDetails, ResponseContentPart,
+    FunctionCallOutput, FunctionCallOutputPart, IncompleteDetails, ResponseCompactionInput,
+    ResponseCompactionInputType, ResponseCompactionTrigger, ResponseCompactionTriggerType,
+    ResponseConfigurationUpdate, ResponseConfigurationUpdateType, ResponseContentPart,
     ResponseCreateRequest, ResponseError, ResponseFunctionCall, ResponseFunctionCallOutput,
     ResponseFunctionCallOutputType, ResponseFunctionCallType, ResponseFunctionChoice,
     ResponseFunctionTool, ResponseFunctionType, ResponseInput, ResponseInputMessage,
@@ -56,6 +60,30 @@ pub use schema::{
     ResponseTextFormat, ResponseTextFormatResult, ResponseTextResult, ResponseToolChoice,
     ResponseToolChoiceMode, ResponseUsage,
 };
+
+const LOCAL_COMPACTION_PREFIX: &str = "mag_cmp_v1:";
+
+const COMPACTION_SUMMARIZATION_PROMPT: &str = "\
+You are performing a context checkpoint compaction so the assistant can continue this session cleanly in a fresh context window. \
+Write a concise, information-dense handoff summary of the conversation so far. Preserve:\n\
+- The user's overarching goal, instructions, and preferences.\n\
+- Exact file paths, symbols, constants, identifiers, values, and code facts already discovered.\n\
+- Work completed, tool results, and key decisions made.\n\
+- Any remaining tasks or open questions.\n\
+Output only the handoff summary, without meta-commentary or tool calls.";
+
+fn encode_compaction_summary(summary: &str) -> String {
+    format!(
+        "{LOCAL_COMPACTION_PREFIX}{}",
+        BASE64_STANDARD.encode(summary.as_bytes())
+    )
+}
+
+fn decode_compaction_summary(encrypted_content: &str) -> Option<String> {
+    let payload = encrypted_content.strip_prefix(LOCAL_COMPACTION_PREFIX)?;
+    let bytes = BASE64_STANDARD.decode(payload).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 /// The Responses wire types, in a module of their own for the lint their
 /// derived schemas need.
@@ -75,14 +103,14 @@ mod schema {
         pub max_output_tokens: Option<u32>,
         pub temperature: Option<f32>,
         pub top_p: Option<f32>,
-        pub seed: Option<u32>,
+        pub seed: Option<i64>,
         pub tools: Option<Vec<ResponseTool>>,
         #[schema(value_type = Object, nullable = false)]
         pub tool_choice: Option<ResponseToolChoice>,
         pub parallel_tool_calls: Option<bool>,
         pub reasoning: Option<ResponseReasoning>,
         pub text: Option<ResponseText>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub stream: bool,
         pub store: Option<bool>,
         pub metadata: Option<Map<String, Value>>,
@@ -164,6 +192,10 @@ mod schema {
             call_id: String,
             name: String,
             arguments: String,
+        },
+        Compaction {
+            id: String,
+            encrypted_content: String,
         },
     }
 
@@ -249,9 +281,9 @@ mod schema {
         pub id: Option<String>,
         #[serde(default)]
         pub status: Option<String>,
-        #[serde(default, deserialize_with = "null_as_empty")]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub content: Vec<ResponseReasoningInputContent>,
-        #[serde(default, deserialize_with = "null_as_empty")]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub summary: Vec<ResponseReasoningInputContent>,
         #[serde(default)]
         pub encrypted_content: Option<String>,
@@ -312,6 +344,43 @@ mod schema {
     }
 
     #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResponseCompactionInputType {
+        #[serde(alias = "compaction_summary")]
+        Compaction,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ResponseCompactionInput {
+        pub r#type: ResponseCompactionInputType,
+        #[serde(default)]
+        pub id: Option<String>,
+        pub encrypted_content: String,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResponseCompactionTriggerType {
+        CompactionTrigger,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ResponseCompactionTrigger {
+        pub r#type: ResponseCompactionTriggerType,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ResponseConfigurationUpdateType {
+        ConfigurationUpdate,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
+    pub struct ResponseConfigurationUpdate {
+        pub r#type: ResponseConfigurationUpdateType,
+    }
+
+    #[derive(Debug, Deserialize, ToSchema)]
     #[serde(untagged)]
     pub enum FunctionCallOutput {
         Text(String),
@@ -349,7 +418,7 @@ mod schema {
         },
         OutputText {
             text: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             annotations: Vec<Value>,
         },
         InputImage {
@@ -362,7 +431,8 @@ mod schema {
         pub r#type: ResponseFunctionType,
         pub name: String,
         pub description: Option<String>,
-        pub parameters: Map<String, Value>,
+        #[serde(default)]
+        pub parameters: Option<Value>,
         pub strict: Option<bool>,
     }
 
@@ -401,18 +471,20 @@ mod schema {
 
     #[derive(Debug, Deserialize, ToSchema)]
     pub struct ResponseText {
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub format: ResponseTextFormat,
     }
 
-    #[derive(Debug, Deserialize, ToSchema)]
+    #[derive(Debug, Default, Deserialize, ToSchema)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ResponseTextFormat {
+        #[default]
         Text,
         JsonObject,
         JsonSchema {
             name: String,
             schema: Map<String, Value>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             strict: bool,
         },
     }
@@ -478,6 +550,13 @@ pub(crate) fn function_call_item(
     }
 }
 
+pub(crate) fn compaction_item(id: String, summary: &str) -> ResponseOutputItem {
+    ResponseOutputItem::Compaction {
+        id,
+        encrypted_content: encode_compaction_summary(summary),
+    }
+}
+
 fn arguments(call: &ToolCall) -> String {
     serde_json::to_string(&call.arguments).expect("a JSON object serializes")
 }
@@ -496,30 +575,46 @@ pub fn from_result(
 ) -> ResponseObject {
     let suffix = response_suffix(id);
     let mut items = Vec::new();
-    if let Some(reasoning) = &output.reasoning {
-        items.push(reasoning_item(
-            format!("rs_{suffix}"),
-            "completed",
-            Some(reasoning.clone()),
-        ));
-    }
-    if let Some(text) = &output.text {
-        items.push(message_item(
-            format!("msg_{suffix}"),
-            "completed",
-            Some(text.clone()),
-        ));
-    }
-    items.extend(output.tool_calls.iter().map(|call| {
-        function_call_item(
-            format!("fc_{}", call.id),
-            "completed",
-            call.id.clone(),
-            call.name.clone(),
-            arguments(call),
-        )
-    }));
-    let incomplete = completion.termination == Termination::OutputLimit;
+    let incomplete = if projection.compaction {
+        let summary = output
+            .text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| {
+                output
+                    .reasoning
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+            })
+            .unwrap_or("");
+        items.push(compaction_item(format!("cmp_{suffix}"), summary));
+        false
+    } else {
+        if let Some(reasoning) = &output.reasoning {
+            items.push(reasoning_item(
+                format!("rs_{suffix}"),
+                "completed",
+                Some(reasoning.clone()),
+            ));
+        }
+        if let Some(text) = &output.text {
+            items.push(message_item(
+                format!("msg_{suffix}"),
+                "completed",
+                Some(text.clone()),
+            ));
+        }
+        items.extend(output.tool_calls.iter().map(|call| {
+            function_call_item(
+                format!("fc_{}", call.id),
+                "completed",
+                call.id.clone(),
+                call.name.clone(),
+                arguments(call),
+            )
+        }));
+        completion.termination == Termination::OutputLimit
+    };
     let usage = completion.usage;
     ResponseObject {
         id: id.to_owned(),
@@ -579,6 +674,7 @@ pub struct ResponseProjection {
     top_p: Option<f32>,
     truncation: String,
     metadata: Map<String, Value>,
+    compaction: bool,
 }
 
 macro_rules! json_object {
@@ -717,6 +813,33 @@ impl StreamProjector {
     }
 
     async fn observe(&mut self, event: OutputEvent) -> Result<(), ProjectionError> {
+        if self.projection.compaction {
+            match event {
+                OutputEvent::ReasoningDelta(text) => match &mut self.reasoning {
+                    Some(reasoning) => reasoning.text.push_str(&text),
+                    None => {
+                        self.reasoning = Some(ProjectedText {
+                            output_index: 0,
+                            text,
+                        });
+                    }
+                },
+                OutputEvent::TextDelta(text) => match &mut self.message {
+                    Some(message) => message.text.push_str(&text),
+                    None => {
+                        self.message = Some(ProjectedText {
+                            output_index: 0,
+                            text,
+                        });
+                    }
+                },
+                OutputEvent::Started
+                | OutputEvent::ToolCallStarted { .. }
+                | OutputEvent::ToolInputDelta { .. }
+                | OutputEvent::ToolCallFinished { .. } => {}
+            }
+            return Ok(());
+        }
         match event {
             OutputEvent::Started => {}
             OutputEvent::ToolCallFinished { index } => {
@@ -843,6 +966,42 @@ impl StreamProjector {
     /// call the output limit cut off concludes `incomplete` and, as in a
     /// complete response, is not part of `output`.
     async fn finish(mut self, completion: &Completion) -> Result<(), Disconnected> {
+        if self.projection.compaction {
+            let summary = self
+                .message
+                .take()
+                .map(|m| m.text)
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    self.reasoning
+                        .take()
+                        .map(|r| r.text)
+                        .filter(|text| !text.trim().is_empty())
+                })
+                .unwrap_or_default();
+            let item = serde_json::to_value(compaction_item(self.compaction_id(), &summary))
+                .expect("compaction output item is serializable");
+            self.send(
+                "response.output_item.added",
+                json_object! { "output_index": 0, "item": item },
+            )
+            .await?;
+            self.send(
+                "response.output_item.done",
+                json_object! { "output_index": 0, "item": item },
+            )
+            .await?;
+            let items = vec![item];
+            let mut completed = self.base("completed", Value::Array(items.clone()));
+            completed["usage"] = usage_value(completion);
+            self.send(
+                "response.completed",
+                json_object! { "response": completed },
+            )
+            .await?;
+            let _ = self.concluded.send(items);
+            return Ok(());
+        }
         let tool_calls = std::mem::take(&mut self.tool_calls);
         let mut projected = Vec::with_capacity(
             usize::from(self.reasoning.is_some())
@@ -999,6 +1158,10 @@ impl StreamProjector {
     fn reasoning_id(&self) -> String {
         format!("rs_{}", response_suffix(&self.id))
     }
+
+    fn compaction_id(&self) -> String {
+        format!("cmp_{}", response_suffix(&self.id))
+    }
 }
 
 fn tool_event_before_start() -> ProjectionError {
@@ -1076,16 +1239,9 @@ pub enum ResponseInputItem {
     Reasoning(ResponseReasoningInput),
     FunctionCall(ResponseFunctionCall),
     FunctionCallOutput(ResponseFunctionCallOutput),
-}
-
-/// A replayed list that a client re-serialized as `null` (Codex does for the
-/// reasoning fields we omit) is empty.
-fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+    Compaction(ResponseCompactionInput),
+    CompactionTrigger(ResponseCompactionTrigger),
+    ConfigurationUpdate(ResponseConfigurationUpdate),
 }
 
 impl PartialSchema for ResponseInputItem {
@@ -1095,6 +1251,9 @@ impl PartialSchema for ResponseInputItem {
             .item(Ref::from_schema_name(ResponseReasoningInput::name()))
             .item(Ref::from_schema_name(ResponseFunctionCall::name()))
             .item(Ref::from_schema_name(ResponseFunctionCallOutput::name()))
+            .item(Ref::from_schema_name(ResponseCompactionInput::name()))
+            .item(Ref::from_schema_name(ResponseCompactionTrigger::name()))
+            .item(Ref::from_schema_name(ResponseConfigurationUpdate::name()))
             .into()
     }
 }
@@ -1117,6 +1276,18 @@ impl ToSchema for ResponseInputItem {
                 ResponseFunctionCallOutput::name(),
                 ResponseFunctionCallOutput::schema(),
             ),
+            (
+                ResponseCompactionInput::name(),
+                ResponseCompactionInput::schema(),
+            ),
+            (
+                ResponseCompactionTrigger::name(),
+                ResponseCompactionTrigger::schema(),
+            ),
+            (
+                ResponseConfigurationUpdate::name(),
+                ResponseConfigurationUpdate::schema(),
+            ),
         ] {
             schemas.push((name.into_owned(), schema));
         }
@@ -1124,6 +1295,9 @@ impl ToSchema for ResponseInputItem {
         ResponseReasoningInput::schemas(schemas);
         ResponseFunctionCall::schemas(schemas);
         ResponseFunctionCallOutput::schemas(schemas);
+        ResponseCompactionInput::schemas(schemas);
+        ResponseCompactionTrigger::schemas(schemas);
+        ResponseConfigurationUpdate::schemas(schemas);
     }
 }
 
@@ -1174,7 +1348,7 @@ fn invalid(error: magnitude_chat::ChatError) -> ApiError {
 }
 
 pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, ApiError> {
-    let projection = response_projection(&request);
+    let mut projection = response_projection(&request);
     if request.model.is_empty() {
         return Err(ApiError::invalid("model is required"));
     }
@@ -1196,15 +1370,27 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
         return Err(ApiError::invalid("automatic truncation is not supported"));
     }
     let partition = crate::chat::cache_salt(request.cache_salt)?;
-    let conversation = context(request.instructions, request.input)?;
+    let (conversation, compaction) = context(request.instructions, request.input)?;
+    projection.compaction = compaction;
     let mut definitions = Vec::new();
     for tool in request.tools.unwrap_or_default() {
         match tool {
-            ResponseTool::Function(function) => definitions.push(ToolDefinition {
-                name: function.name,
-                description: function.description,
-                parameters: JsonSchema::new(function.parameters).map_err(invalid)?,
-            }),
+            ResponseTool::Function(function) => {
+                let parameters = match function.parameters {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(parameters)) => parameters,
+                    Some(_) => {
+                        return Err(ApiError::invalid(
+                            "tool function parameters must be a JSON Schema object",
+                        ));
+                    }
+                };
+                definitions.push(ToolDefinition {
+                    name: function.name,
+                    description: function.description,
+                    parameters: JsonSchema::new(parameters).map_err(invalid)?,
+                });
+            }
             // Opaque declarations are projection-only. The one guard: a
             // function-typed declaration that failed strict parsing must stay
             // a request error, never a silent demotion to non-executable.
@@ -1225,26 +1411,37 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
             ToolChoice::Named(name)
         }
     };
-    let tools = Tools::new(
-        definitions,
-        choice,
-        request.parallel_tool_calls.unwrap_or(true),
-    )
-    .map_err(invalid)?;
+    // Compaction requests must summarize conversation history in plain text,
+    // never invoke tools. Dropping tool declarations also frees prompt tokens
+    // when compaction fires near the context window limit.
+    let tools = if compaction {
+        Tools::new(Vec::new(), ToolChoice::None, false).map_err(invalid)?
+    } else {
+        Tools::new(
+            definitions,
+            choice,
+            request.parallel_tool_calls.unwrap_or(true),
+        )
+        .map_err(invalid)?
+    };
     let reasoning = match request.reasoning.and_then(|value| value.effort) {
         Some(effort) => ReasoningIntent::Effort {
             effort: effort.normalize()?.into(),
         },
         None => ReasoningIntent::ModelDefault,
     };
-    let output = match request.text.map(|value| value.format) {
-        None | Some(ResponseTextFormat::Text) => OutputFormat::Text,
-        Some(ResponseTextFormat::JsonObject) => OutputFormat::JsonObject,
-        // Output is constrained best effort whether or not it is strict.
-        Some(ResponseTextFormat::JsonSchema { name, schema, .. }) => OutputFormat::JsonSchema {
-            name,
-            schema: JsonSchema::new(schema).map_err(invalid)?,
-        },
+    let output = if compaction {
+        OutputFormat::Text
+    } else {
+        match request.text.map(|value| value.format) {
+            None | Some(ResponseTextFormat::Text) => OutputFormat::Text,
+            Some(ResponseTextFormat::JsonObject) => OutputFormat::JsonObject,
+            // Output is constrained best effort whether or not it is strict.
+            Some(ResponseTextFormat::JsonSchema { name, schema, .. }) => OutputFormat::JsonSchema {
+                name,
+                schema: JsonSchema::new(schema).map_err(invalid)?,
+            },
+        }
     };
     let max_output_tokens = request
         .max_output_tokens
@@ -1353,6 +1550,7 @@ fn response_projection(request: &ResponseCreateRequest) -> ResponseProjection {
             .clone()
             .unwrap_or_else(|| "disabled".into()),
         metadata: request.metadata.clone().unwrap_or_default(),
+        compaction: false,
     }
 }
 
@@ -1361,7 +1559,10 @@ fn joined(parts: &mut Vec<String>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn context(instructions: Option<String>, input: ResponseInput) -> Result<Conversation, ApiError> {
+fn context(
+    instructions: Option<String>,
+    input: ResponseInput,
+) -> Result<(Conversation, bool), ApiError> {
     let mut system = instructions
         .into_iter()
         .filter(|value| !value.is_empty())
@@ -1377,6 +1578,7 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
         })],
         ResponseInput::Items(items) => items,
     };
+    let mut compaction = false;
     let mut entries = Vec::new();
     let mut pending_reasoning = Vec::new();
     let mut index = 0;
@@ -1384,14 +1586,20 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
         match &items[index] {
             ResponseInputItem::Message(ResponseInputMessage { role, content, .. }) => match role {
                 ResponseRole::System | ResponseRole::Developer => {
-                    if !entries.is_empty() || !pending_reasoning.is_empty() {
-                        return Err(ApiError::invalid(
-                            "system and developer messages must precede conversation entries",
-                        ));
-                    }
                     let text = text_content(content)?;
                     if !text.is_empty() {
-                        system.push(text);
+                        if entries.is_empty() && pending_reasoning.is_empty() {
+                            system.push(text);
+                        } else {
+                            if !pending_reasoning.is_empty() {
+                                entries.push(Entry::Assistant(AssistantTurn {
+                                    reasoning: joined(&mut pending_reasoning),
+                                    text: None,
+                                    tool_calls: Vec::new(),
+                                }));
+                            }
+                            entries.push(Entry::User(vec![UserPart::Text(text)]));
+                        }
                     }
                 }
                 ResponseRole::User => {
@@ -1419,6 +1627,26 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
                     pending_reasoning.push(text);
                 }
             }
+            ResponseInputItem::Compaction(item) => {
+                if let Some(summary) = decode_compaction_summary(&item.encrypted_content)
+                    && !summary.trim().is_empty()
+                {
+                    if !pending_reasoning.is_empty() {
+                        entries.push(Entry::Assistant(AssistantTurn {
+                            reasoning: joined(&mut pending_reasoning),
+                            text: None,
+                            tool_calls: Vec::new(),
+                        }));
+                    }
+                    entries.push(Entry::User(vec![UserPart::Text(format!(
+                        "<conversation_summary>\n{summary}\n</conversation_summary>"
+                    ))]));
+                }
+            }
+            ResponseInputItem::CompactionTrigger(_) => {
+                compaction = true;
+            }
+            ResponseInputItem::ConfigurationUpdate(_) => {}
             ResponseInputItem::FunctionCall(_) => {
                 let mut calls = Vec::new();
                 let mut call_ids = BTreeSet::new();
@@ -1507,11 +1735,18 @@ fn context(instructions: Option<String>, input: ResponseInput) -> Result<Convers
             tool_calls: Vec::new(),
         }));
     }
+    if compaction {
+        entries.push(Entry::User(vec![UserPart::Text(
+            COMPACTION_SUMMARIZATION_PROMPT.to_owned(),
+        )]));
+    }
     let system = (!system.is_empty()).then(|| system.join("\n"));
     if entries.is_empty() {
         return Err(ApiError::invalid("input must not be empty"));
     }
-    Conversation::new(system, entries).map_err(invalid)
+    Conversation::new(system, entries)
+        .map(|conversation| (conversation, compaction))
+        .map_err(invalid)
 }
 
 fn reasoning_input_text(reasoning: &ResponseReasoningInput) -> String {
@@ -1932,7 +2167,17 @@ impl WebsocketHistory {
     }
 
     /// Record a concluded response: its logical input, then its output items.
+    /// A compaction response replaces the connection's prior logical history
+    /// with its compaction output so follow-up turns do not replay the
+    /// pre-compaction history or re-fire `compaction_trigger`.
     pub(crate) fn record(&mut self, id: String, mut input: Vec<Value>, output: Vec<Value>) {
+        if output
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+        {
+            self.latest = Some((id, output));
+            return;
+        }
         input.extend(output);
         self.latest = Some((id, input));
     }
@@ -2483,5 +2728,156 @@ mod websocket_tests {
             assert_eq!(projector.message_id, format!("msg_{expected_suffix}"));
             assert_eq!(projector.reasoning_id(), format!("rs_{expected_suffix}"));
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_trigger_emits_compaction_item_and_replays_cleanly() {
+        use magnitude_chat::output::{GenerationTimings, TokenUsage};
+
+        let request: ResponseCreateRequest = serde_json::from_value(serde_json::json!({
+            "model": "local-model",
+            "instructions": "Be helpful.",
+            "tools": [tool()],
+            "tool_choice": "required",
+            "text": { "format": { "type": "json_object" } },
+            "input": [
+                { "role": "user", "content": "STAGE_NAME is ALPHA_42" },
+                { "role": "assistant", "content": "Noted ALPHA_42." },
+                { "role": "developer", "content": "<environment_context>cwd=/repo</environment_context>" },
+                { "type": "configuration_update", "model": "local-model" },
+                { "type": "compaction_trigger" }
+            ]
+        }))
+        .unwrap();
+
+        let adapted = adapt(request).unwrap_or_else(|error| panic!("{}", error.body.message));
+        assert!(adapted.projection.compaction);
+        assert!(adapted.request.input.tools.definitions().is_empty());
+        assert_eq!(adapted.request.input.tools.choice(), &ToolChoice::None);
+        assert_eq!(adapted.request.input.output, OutputFormat::Text);
+        // user + assistant + mid-conversation developer + appended compaction prompt
+        assert_eq!(adapted.request.input.conversation.entries().len(), 4);
+
+        let output = Output {
+            reasoning: Some("thinking".into()),
+            text: Some("Session summary: STAGE_NAME is ALPHA_42.".into()),
+            tool_calls: Vec::new(),
+        };
+        let completion = Completion {
+            usage: TokenUsage::default(),
+            termination: Termination::Natural,
+            timings: GenerationTimings::default(),
+        };
+
+        // Non-streaming emits exactly one compaction item.
+        let response = from_result(
+            "resp_icn_99",
+            0,
+            "local-model",
+            &adapted.projection,
+            &output,
+            &completion,
+        );
+        assert_eq!(response.status, "completed");
+        assert_eq!(response.output.len(), 1);
+        let emitted = serde_json::to_value(&response.output[0]).unwrap();
+        assert_eq!(emitted["type"], "compaction");
+        assert_eq!(emitted["id"], "cmp_icn_99");
+        let encrypted = emitted["encrypted_content"].as_str().unwrap();
+        assert!(encrypted.starts_with(LOCAL_COMPACTION_PREFIX));
+
+        // Streaming suppresses text/reasoning deltas and emits added -> done -> completed.
+        let (tx, rx) = mpsc::channel(16);
+        let (concluded_tx, concluded_rx) = oneshot::channel();
+        let mut projector = StreamProjector::new(
+            "resp_icn_99".into(),
+            0,
+            "local-model".into(),
+            tx,
+            adapted.projection.clone(),
+            concluded_tx,
+        );
+        assert!(projector.created().await.is_ok());
+        assert!(projector.in_progress().await.is_ok());
+        assert!(
+            projector
+                .observe(OutputEvent::ReasoningDelta("thinking".into()))
+                .await
+                .is_ok()
+        );
+        assert!(
+            projector
+                .observe(OutputEvent::TextDelta(
+                    "Session summary: STAGE_NAME is ALPHA_42.".into(),
+                ))
+                .await
+                .is_ok()
+        );
+        assert!(projector.finish(&completion).await.is_ok());
+        let concluded = concluded_rx.await.unwrap();
+        assert_eq!(concluded.len(), 1);
+        assert_eq!(concluded[0]["type"], "compaction");
+
+        let mut events = ResponseEvents::new(rx);
+        let mut event_types = Vec::new();
+        while let Some(event) = events.recv().await {
+            event_types.push(event["type"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            event_types,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+
+        // Replay closure: local compaction item + foreign opaque compaction item.
+        let replay: ResponseCreateRequest = serde_json::from_value(serde_json::json!({
+            "model": "local-model",
+            "input": [
+                emitted,
+                { "type": "compaction_summary", "encrypted_content": "foreign_opaque_ciphertext" },
+                { "role": "user", "content": "What was STAGE_NAME?" }
+            ]
+        }))
+        .unwrap();
+        let replayed = adapt(replay).unwrap_or_else(|error| panic!("{}", error.body.message));
+        assert!(!replayed.projection.compaction);
+        let entries = replayed.request.input.conversation.entries();
+        assert_eq!(entries.len(), 2);
+        let Entry::User(parts) = &entries[0] else {
+            panic!("replayed compaction item must become a user summary entry");
+        };
+        assert!(matches!(
+            parts.as_slice(),
+            [UserPart::Text(text)]
+                if text.contains("<conversation_summary>")
+                    && text.contains("STAGE_NAME is ALPHA_42")
+        ));
+
+        // WebSocket history resets to the compaction output so follow-ups do not re-trigger.
+        let mut history = WebsocketHistory::default();
+        history.record(
+            "resp_icn_99".into(),
+            vec![
+                serde_json::json!({ "role": "user", "content": "old turn" }),
+                serde_json::json!({ "type": "compaction_trigger" }),
+            ],
+            concluded,
+        );
+        let next = history
+            .resolve(serde_json::json!({
+                "type": "response.create",
+                "model": "local-model",
+                "previous_response_id": "resp_icn_99",
+                "input": [{ "role": "user", "content": "continue" }]
+            }))
+            .unwrap();
+        assert_eq!(next.input.len(), 2);
+        assert_eq!(next.input[0]["type"], "compaction");
+        assert_eq!(next.input[1]["role"], "user");
     }
 }

@@ -45,7 +45,9 @@ The projector is locked as a related component of the target package.
 
 Each variant's primary GGUF is the one file (or first shard) whose path contains its `format`.
 When other repository files also contain that format, such as MTP heads, the variant declares its
-exact `path` instead.
+exact `path` instead. When split variants in a source share a later shard (such as an n-gram or
+Engram table) and the repository publishes multiple candidates for that split slot, the source
+declares the chosen paths in `sharedShards`.
 
 A catalog entry declares no context length. Its serving profile is the target's supported maximum
 context from its GGUF metadata, which is the context the engine resolves, serves and assesses.

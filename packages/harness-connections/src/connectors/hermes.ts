@@ -1,9 +1,11 @@
 import { Effect, Option } from "effect"
 import type { HarnessConnectionPaths } from "../paths"
 import {
+  HERMES_PROXY_BASE_URL,
+  LOCAL_HERMES_MODEL_PREFIX,
   LOCAL_TOKEN,
-  OPENAI_BASE_URL,
   defineConnector,
+  hermesLocalModelId,
   magnitudeSelection,
   readOr,
   qualifiedModelSelection,
@@ -17,21 +19,40 @@ import {
 import { parseDocument } from "yaml"
 import type { HarnessConnectionSpec } from "../contract"
 
-export const hermesProviderConfig = (baseUrl = OPENAI_BASE_URL) => ({
+export const hermesProviderConfig = (
+  models: HarnessConnectionSpec["models"] = [],
+  baseUrl = HERMES_PROXY_BASE_URL,
+) => ({
   name: "Magnitude",
   base_url: baseUrl,
   api_key: LOCAL_TOKEN,
   transport: "chat_completions",
+  ...(models.length > 0
+    ? {
+        models: Object.fromEntries(models.map((model) => [
+          hermesLocalModelId(model.id),
+          { context_length: model.contextWindow },
+        ])),
+      }
+    : {}),
 })
 
 export const hermesReasoningOverrides = (models: HarnessConnectionSpec["models"]) => Object.fromEntries(
   models.map((model) => [
-    model.id,
+    hermesLocalModelId(model.id),
     model.capabilities.reasoning.supported ? model.capabilities.reasoning.defaultEffort : "none",
   ]),
 )
 
-export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = OPENAI_BASE_URL) => defineConnector({
+const ownedReasoningOverrides = (models: HarnessConnectionSpec["models"]) => models.flatMap((model) => {
+  const effort = model.capabilities.reasoning.supported ? model.capabilities.reasoning.defaultEffort : "none"
+  return [
+    [["agent", "reasoning_overrides", hermesLocalModelId(model.id)], effort] as const,
+    [["agent", "reasoning_overrides", model.id], effort] as const,
+  ]
+})
+
+export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HERMES_PROXY_BASE_URL) => defineConnector({
   id: "hermes",
   name: "Hermes",
   executable: "hermes",
@@ -39,18 +60,19 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = OPE
   configurationFiles: [paths.hermes],
   selectedModel: readOr(paths.hermes, "{}\n").pipe(Effect.map((source) => {
     const document = parseDocument(source.trim() === "" ? "{}\n" : source).toJS()
-    return valueAt(document, ["model", "provider"]) === "custom:magnitude"
-      ? magnitudeSelection(valueAt(document, ["model", "default"]), "")
-      : Option.none()
+    if (valueAt(document, ["model", "provider"]) !== "custom:magnitude") return Option.none()
+    const raw = valueAt(document, ["model", "default"])
+    return Option.orElse(
+      magnitudeSelection(raw, LOCAL_HERMES_MODEL_PREFIX),
+      () => magnitudeSelection(raw, ""),
+    )
   })),
   connect: (spec) => Effect.gen(function* () {
     const original = yield* readOr(paths.hermes, "{}\n")
-    const source = removeOwnedYaml(original, Object.entries(hermesReasoningOverrides(spec.previousModels ?? [])).map(
-      ([modelId, effort]) => [["agent", "reasoning_overrides", modelId], effort] as const,
-    ))
+    const source = removeOwnedYaml(original, ownedReasoningOverrides(spec.previousModels ?? []))
     const existing = parseDocument(source.trim() === "" ? "{}\n" : source).toJS()
     const changes: Array<readonly [ReadonlyArray<string>, unknown]> = [[
-      ["providers", "magnitude"], hermesProviderConfig(baseUrl),
+      ["providers", "magnitude"], hermesProviderConfig(spec.models, baseUrl),
     ]]
     const restore = Option.map(spec.model, () => ({
       model: qualifiedModelSelection(
@@ -61,7 +83,7 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = OPE
     if (Option.isSome(spec.model)) {
       changes.push(
         [["model", "provider"], "custom:magnitude"],
-        [["model", "default"], spec.model.value],
+        [["model", "default"], hermesLocalModelId(spec.model.value)],
       )
     }
     for (const [modelId, effort] of Object.entries(hermesReasoningOverrides(spec.models))) {
@@ -74,11 +96,20 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = OPE
     return restore
   }),
   disconnect: (spec) => readOr(paths.hermes, "{}\n").pipe(Effect.flatMap((source) => {
-    const withoutOverrides = removeOwnedYaml(source, Object.entries(hermesReasoningOverrides(spec.models)).map(
-      ([modelId, effort]) => [["agent", "reasoning_overrides", modelId], effort] as const,
-    ))
-    const withoutProvider = removeYamlPaths(withoutOverrides, [["providers", "magnitude"]])
     const current = parseDocument(source.trim() === "" ? "{}\n" : source).toJS()
+    let withoutOverrides = removeOwnedYaml(source, ownedReasoningOverrides(spec.models))
+    if (spec.models.length === 0) {
+      const existingOverrides = valueAt(current, ["agent", "reasoning_overrides"])
+      if (existingOverrides !== null && typeof existingOverrides === "object" && !Array.isArray(existingOverrides)) {
+        const managedKeys = Object.keys(existingOverrides as Record<string, unknown>)
+          .filter((key) => key.startsWith(LOCAL_HERMES_MODEL_PREFIX))
+          .map((key) => ["agent", "reasoning_overrides", key] as const)
+        if (managedKeys.length > 0) {
+          withoutOverrides = removeYamlPaths(withoutOverrides, managedKeys)
+        }
+      }
+    }
+    const withoutProvider = removeYamlPaths(withoutOverrides, [["providers", "magnitude"]])
     if (valueAt(current, ["model", "provider"]) !== "custom:magnitude" || Option.isNone(spec.restore)) {
       return writeIfChanged(paths.hermes, source, withoutProvider)
     }

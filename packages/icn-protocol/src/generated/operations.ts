@@ -940,6 +940,57 @@ export const inspectModelCandidateOperation = {
   payloadRequired: true,
 } as const
 
+export const listContextCandidatesOperation = {
+  operationId: "listContextCandidates",
+  transport: "http",
+  method: "POST",
+  path: "/api/v1/candidates/contexts",
+  group: "candidates",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ContextCandidatesResponse, Schemas.ContextCandidatesResponseEncoded> =>
+          Schemas.ContextCandidatesResponse,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 404,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 409,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 422,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.ContextCandidatesRequest, Schemas.ContextCandidatesRequestEncoded> =>
+      Schemas.ContextCandidatesRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
 export const listDrafterCandidatesOperation = {
   operationId: "listDrafterCandidates",
   transport: "http",

@@ -170,6 +170,86 @@
         }
       }
     },
+    "/api/v1/candidates/contexts": {
+      "post": {
+        "tags": [
+          "candidates"
+        ],
+        "operationId": "listContextCandidates",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContextCandidatesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Context rungs for the target, assessed from its native limit down to 4K",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContextCandidatesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The operation conflicts with the model's current state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The repository's metadata or a file's header is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Context rung assessment failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/candidates/drafters": {
       "post": {
         "tags": [
@@ -3326,8 +3406,7 @@
           },
           "seed": {
             "type": "integer",
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "n": {
             "type": "integer",
@@ -3351,8 +3430,14 @@
           "store": {
             "type": "boolean"
           },
+          "reasoning": {
+            "$ref": "#/components/schemas/ChatReasoningRequest"
+          },
           "reasoning_effort": {
             "$ref": "#/components/schemas/ReasoningEffortRequest"
+          },
+          "enable_thinking": {
+            "type": "boolean"
           },
           "thinking_budget_tokens": {
             "type": "integer",
@@ -3475,6 +3560,24 @@
           {
             "type": "object",
             "required": [
+              "refusal",
+              "type"
+            ],
+            "properties": {
+              "refusal": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "refusal"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
               "image_url",
               "type"
             ],
@@ -3515,7 +3618,7 @@
             ],
             "properties": {
               "content": {
-                "type": "string"
+                "$ref": "#/components/schemas/ChatContentRequest"
               },
               "role": {
                 "type": "string",
@@ -3533,7 +3636,7 @@
             ],
             "properties": {
               "content": {
-                "type": "string"
+                "$ref": "#/components/schemas/ChatContentRequest"
               },
               "role": {
                 "type": "string",
@@ -3568,9 +3671,13 @@
             ],
             "properties": {
               "content": {
-                "type": [
-                  "string",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatContentRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "reasoning_content": {
@@ -3594,7 +3701,6 @@
             "type": "object",
             "required": [
               "tool_call_id",
-              "content",
               "role"
             ],
             "properties": {
@@ -3602,7 +3708,14 @@
                 "type": "string"
               },
               "content": {
-                "$ref": "#/components/schemas/ChatContentRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatContentRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "name": {
                 "type": "string"
@@ -3616,6 +3729,23 @@
             }
           }
         ]
+      },
+      "ChatReasoningRequest": {
+        "type": "object",
+        "properties": {
+          "effort": {
+            "$ref": "#/components/schemas/ReasoningEffortRequest"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ChatToolCallRequest": {
         "type": "object",
@@ -4034,6 +4164,214 @@
             }
           }
         ]
+      },
+      "ContextAttachment": {
+        "type": "object",
+        "required": [
+          "modelId",
+          "context"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "context": {
+            "$ref": "#/components/schemas/ContextChoice"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextCandidatesRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "candidate",
+              "_tag"
+            ],
+            "properties": {
+              "candidate": {
+                "$ref": "#/components/schemas/ModelCandidate"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Candidate"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "modelId",
+              "_tag"
+            ],
+            "properties": {
+              "modelId": {
+                "$ref": "#/components/schemas/ModelId"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Model"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ContextCandidatesResponse": {
+        "type": "object",
+        "required": [
+          "nativeLimit",
+          "rungs"
+        ],
+        "properties": {
+          "nativeLimit": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "autoRung": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "autoShortfallBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rungs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextRungPreview"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContextChoice": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "tokens",
+              "_tag"
+            ],
+            "properties": {
+              "tokens": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Fixed"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A model's configured serving context: automatic (largest fitting rung at or above 32K) or a\nfixed rung on the model's context ladder."
+      },
+      "ContextDrafterEffect": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "method",
+              "_tag"
+            ],
+            "properties": {
+              "method": {
+                "$ref": "#/components/schemas/SpeculativeMethod"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Unlocks"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "method",
+              "_tag"
+            ],
+            "properties": {
+              "method": {
+                "$ref": "#/components/schemas/SpeculativeMethod"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Withholds"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "ContextRungPreview": {
+        "type": "object",
+        "required": [
+          "tokens",
+          "isNative",
+          "fits",
+          "memoryBytes"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "isNative": {
+            "type": "boolean"
+          },
+          "fits": {
+            "type": "boolean"
+          },
+          "shortfallBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "memoryBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "placement": {
+            "$ref": "#/components/schemas/ModelPlacement"
+          },
+          "residency": {
+            "$ref": "#/components/schemas/ModelResidency"
+          },
+          "drafterEffect": {
+            "$ref": "#/components/schemas/ContextDrafterEffect"
+          }
+        },
+        "additionalProperties": false
       },
       "CountTokensRequest": {
         "type": "object",
@@ -5030,8 +5368,7 @@
       "FunctionDefinitionRequest": {
         "type": "object",
         "required": [
-          "name",
-          "parameters"
+          "name"
         ],
         "properties": {
           "name": {
@@ -6855,6 +7192,9 @@
           "profile": {
             "$ref": "#/components/schemas/ServingProfile"
           },
+          "contextChoice": {
+            "$ref": "#/components/schemas/ContextChoice"
+          },
           "state": {
             "$ref": "#/components/schemas/LocalModelState"
           },
@@ -7059,6 +7399,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/DrafterAttachment"
+            }
+          },
+          "contexts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextAttachment"
             }
           }
         },
@@ -7426,8 +7772,7 @@
               "integer",
               "null"
             ],
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "tools": {
             "type": "array",
@@ -7580,6 +7925,9 @@
               "drafter": {
                 "$ref": "#/components/schemas/DrafterVerdict"
               },
+              "tightFitContext": {
+                "$ref": "#/components/schemas/TightFitContext"
+              },
               "_tag": {
                 "type": "string",
                 "enum": [
@@ -7724,6 +8072,9 @@
               "drafterWithheld": {
                 "type": "boolean"
               },
+              "contextChoice": {
+                "$ref": "#/components/schemas/ContextChoice"
+              },
               "drafterWithheldReason": {
                 "$ref": "#/components/schemas/DrafterWithheldReason"
               },
@@ -7822,6 +8173,9 @@
           },
           "drafter": {
             "$ref": "#/components/schemas/CandidateDrafter"
+          },
+          "context": {
+            "$ref": "#/components/schemas/ContextChoice"
           }
         },
         "additionalProperties": false
@@ -9869,6 +10223,67 @@
           }
         ]
       },
+      "ResponseCompactionInput": {
+        "type": "object",
+        "required": [
+          "type",
+          "encrypted_content"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseCompactionInputType"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encrypted_content": {
+            "type": "string"
+          }
+        }
+      },
+      "ResponseCompactionInputType": {
+        "type": "string",
+        "enum": [
+          "compaction"
+        ]
+      },
+      "ResponseCompactionTrigger": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseCompactionTriggerType"
+          }
+        }
+      },
+      "ResponseCompactionTriggerType": {
+        "type": "string",
+        "enum": [
+          "compaction_trigger"
+        ]
+      },
+      "ResponseConfigurationUpdate": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/ResponseConfigurationUpdateType"
+          }
+        }
+      },
+      "ResponseConfigurationUpdateType": {
+        "type": "string",
+        "enum": [
+          "configuration_update"
+        ]
+      },
       "ResponseContentBlock": {
         "oneOf": [
           {
@@ -10052,8 +10467,7 @@
               "integer",
               "null"
             ],
-            "format": "int32",
-            "minimum": 0
+            "format": "int64"
           },
           "tools": {
             "type": [
@@ -10328,8 +10742,7 @@
         "type": "object",
         "required": [
           "type",
-          "name",
-          "parameters"
+          "name"
         ],
         "properties": {
           "type": {
@@ -10344,13 +10757,7 @@
               "null"
             ]
           },
-          "parameters": {
-            "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
-          },
+          "parameters": {},
           "strict": {
             "type": [
               "boolean",
@@ -10392,6 +10799,15 @@
           },
           {
             "$ref": "#/components/schemas/ResponseFunctionCallOutput"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseCompactionInput"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseCompactionTrigger"
+          },
+          {
+            "$ref": "#/components/schemas/ResponseConfigurationUpdate"
           }
         ]
       },
@@ -10717,6 +11133,28 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "encrypted_content",
+              "type"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "encrypted_content": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "compaction"
+                ]
+              }
+            }
           }
         ]
       },
@@ -10904,9 +11342,6 @@
       },
       "ResponseText": {
         "type": "object",
-        "required": [
-          "format"
-        ],
         "properties": {
           "format": {
             "$ref": "#/components/schemas/ResponseTextFormat"
@@ -11644,6 +12079,25 @@
             }
           }
         ]
+      },
+      "TightFitContext": {
+        "type": "object",
+        "description": "The highest context rung below 32K at which an otherwise `DoesNotFit` model still fits.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "estimatedTokensPerSecond": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "additionalProperties": false
       },
       "Timings": {
         "type": "object",

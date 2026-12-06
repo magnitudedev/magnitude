@@ -278,7 +278,10 @@ export class ModelVersionNotRunnable extends Schema.TaggedError<ModelVersionNotR
     version: Schema.String,
     verdict: Schema.Union(
       Schema.TaggedStruct("Unsupported", { reasons: Schema.NonEmptyArray(UnsupportedReasonSchema) }),
-      Schema.TaggedStruct("DoesNotFit", { deficitBytes: Schema.NonNegativeInt }),
+      Schema.TaggedStruct("DoesNotFit", {
+        deficitBytes: Schema.NonNegativeInt,
+        tightFitContextTokens: Schema.optionalWith(Schema.Int.pipe(Schema.positive()), { as: "Option", exact: true }),
+      }),
     ),
   },
 ) {}

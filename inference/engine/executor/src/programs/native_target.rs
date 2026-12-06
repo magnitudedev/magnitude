@@ -49,14 +49,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
     })
 }
 
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
-}
-
-fn device_call(error: seismic::CallError) -> SubmitError {
-    SubmitError::Device(DeviceError::from_call(error))
-}
-
 /// Host tokens as entry input rows: the `sample_rows` result layout
 /// (token, status), status 0.
 fn token_rows(tokens: &[i32]) -> Vec<u8> {
@@ -102,7 +94,7 @@ fn step_bytes(step: u64, front: u32, active_rows: u32) -> Vec<u8> {
 /// the caller regains the storage the runs use. The first failure is reported.
 fn wait_all(completions: Vec<NativeGraphCompletion>) -> Result<(), SubmitError> {
     completions.into_iter().fold(Ok(()), |outcome, completion| {
-        outcome.and(completion.wait().map_err(device_call))
+        outcome.and(completion.wait().map_err(SubmitError::from_call))
     })
 }
 
@@ -590,8 +582,8 @@ impl<'p> StepSubmitter<'p> {
             "host-gated unified flight must flush immediately as the terminal graph of its sequence"
         );
         let (outputs, spans) = match sampled {
-            true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(device_call)?,
-            false => (ready.queue(&mut self.sequence).map_err(device_call)?, None),
+            true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(SubmitError::from_call)?,
+            false => (ready.queue(&mut self.sequence).map_err(SubmitError::from_call)?, None),
         };
         register(&outputs)?;
         if let Some(flight) = unified {
@@ -633,9 +625,9 @@ impl<'p> StepSubmitter<'p> {
             return self.queue(ready, register).map(drop);
         }
         let mut sequence = self.device.native_sequence(NativeQueue::Fill);
-        let outputs = ready.queue(&mut sequence).map_err(device_call)?;
+        let outputs = ready.queue(&mut sequence).map_err(SubmitError::from_call)?;
         register(&outputs);
-        self.completions.push((0, sequence.submit().map_err(device_call)?));
+        self.completions.push((0, sequence.submit().map_err(SubmitError::from_call)?));
         Ok(())
     }
 
@@ -737,7 +729,7 @@ impl<'p> StepSubmitter<'p> {
                 .bank
                 .transport()
                 .take_prefill_sync(pending.layer, pending.sequence, pending.window)
-                .map_err(device)?;
+                .map_err(SubmitError::execution)?;
             match &tracked {
                 Some(existing) => {
                     debug_assert_eq!(
@@ -801,7 +793,7 @@ impl<'p> StepSubmitter<'p> {
                 if let Some((bank, gen)) = unified {
                     bank.fail_unified_decode_flights(gen, "GPU compute sequence submission failed");
                 }
-                Err(device_call(err))
+                Err(SubmitError::from_call(err))
             }
         }
     }
@@ -897,7 +889,7 @@ impl<'p> StepSubmitter<'p> {
     /// CUDA, timeline semaphore wait on Vulkan) before running any work queued
     /// in the current compute sequence.
     fn follow_transfer(&mut self, sync: seismic::TransferSync) -> Result<(), SubmitError> {
-        self.sequence.follow_transfer(sync).map_err(device_call)
+        self.sequence.follow_transfer(sync).map_err(SubmitError::from_call)
     }
 
     /// Adaptive non-blocking poll budget derived from the most recently
@@ -934,7 +926,7 @@ impl<'p> StepSubmitter<'p> {
             }
             if let Err(err) = completion.wait() {
                 self.wait_failed = true;
-                return Err(device_call(err));
+                return Err(SubmitError::from_call(err));
             }
             self.last_wait = Some(started.elapsed());
             self.schedule = self.schedule.after_drain();
@@ -1406,7 +1398,7 @@ impl ChainRegion {
             .checked_add(rows)
             .filter(|&end| end <= buffer.extents()[0])
             .ok_or_else(|| invalid("a chained launch's rows exceed its chain region"))?;
-        buffer.slice_leading(self.start, end).map_err(device)
+        buffer.slice_leading(self.start, end).map_err(SubmitError::from)
     }
 }
 
@@ -1762,7 +1754,7 @@ impl NativeTargetProgram {
             kind,
         };
         let (graph, bound) = self.readout_graphs.class(class, features).map_err(invalid)?;
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
         let mut bindings = bound.bindings();
         match &graph.feature_inputs {
             PreparedFeatureInputs::Output(_) => {}
@@ -1773,19 +1765,19 @@ impl NativeTargetProgram {
                         port,
                         residual.ok_or_else(|| invalid("residual conditioning was not exported"))?,
                     )
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             PreparedFeatureInputs::Taps(ports) => {
                 let tap_rows = self.tap_rows(region, class.rows)?;
                 bindings
                     .set(&self.unallocating(), &ports.taps, &tap_rows)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
         }
         if let Some(rows) = graph.final_rows() {
             bindings
                 .set(&self.unallocating(), &rows.hidden, hidden)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
         }
         let mut out_rows = vec![0_i32; output_class];
         for (index, &row) in batch.out_rows.iter().enumerate() {
@@ -1793,7 +1785,7 @@ impl NativeTargetProgram {
         }
         active
             .write_input(&graph.out_rows, &i32_bytes(&out_rows))
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         if let Some(projection) = &graph.projection {
             // The head gathers the hidden rows of the projected outputs.
             let mut rows = vec![0_i32; projected_class];
@@ -1807,7 +1799,7 @@ impl NativeTargetProgram {
             }
             active
                 .write_input(&projection.logit_rows, &i32_bytes(&rows))
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             if let Some(selection) = &projection.selection {
                 write_selection(
                     batch,
@@ -1827,7 +1819,7 @@ impl NativeTargetProgram {
                     };
                     bindings
                         .set(&self.unallocating(), &ports.tokens, &window.slice(&tokens)?)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
             }
         }
@@ -1835,7 +1827,7 @@ impl NativeTargetProgram {
             .activate(&graph.plan)
             .map_err(SubmitError::Invariant)?;
         let active_output = active_output.run_outputs(|outputs| {
-            let ready = active.attach(bindings, outputs).map_err(device)?;
+            let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})
         })?;
         let owner = active_output.publish();
@@ -1906,10 +1898,10 @@ impl NativeTargetProgram {
         let mut graph = self.device.native_graph();
         let source = graph
             .port(element, &[1, width])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let mut destination = graph
             .port(element, &[1, width])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         graph
             .enqueue(
                 &self.state.feature_copy,
@@ -1918,8 +1910,8 @@ impl NativeTargetProgram {
                     out: destination.tensor_mut().into(),
                 },
             )
-            .map_err(device)?;
-        let plan = graph.seal_launched().map_err(device)?;
+            .map_err(SubmitError::from)?;
+        let plan = graph.seal_launched().map_err(SubmitError::from)?;
         if plan.slot_storage_bytes() != 0 || plan.upload_bytes() != 0 {
             return Err(invalid(
                 "boundary capture unexpectedly requires graph storage",
@@ -1946,10 +1938,10 @@ impl NativeTargetProgram {
         let mut graph = self.device.native_graph();
         let source = graph
             .port(Element::f32(), &[rows, self.geometry.hidden])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let mut destination = graph
             .port(Element::f32(), &[rows, self.geometry.hidden])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         graph
             .enqueue(
                 kernel,
@@ -1958,8 +1950,8 @@ impl NativeTargetProgram {
                     out: destination.tensor_mut().into(),
                 },
             )
-            .map_err(device)?;
-        let plan = graph.seal_launched().map_err(device)?;
+            .map_err(SubmitError::from)?;
+        let plan = graph.seal_launched().map_err(SubmitError::from)?;
         if plan.slot_storage_bytes() != 0 || plan.upload_bytes() != 0 {
             return Err(invalid(
                 "conditioning overlay unexpectedly requires graph storage",
@@ -2037,7 +2029,7 @@ impl NativeTargetProgram {
             if let ([token], true) = (batch.tokens, media_rows.is_empty()) {
                 let slot = |slot: usize| {
                     let row = last - slot as u64;
-                    per_layer_rows.slice_leading(row, row + 1).map_err(device)
+                    per_layer_rows.slice_leading(row, row + 1).map_err(SubmitError::from)
                 };
                 let token = u64::try_from(*token)
                     .map_err(|_| invalid(format!("token {token} has no per-layer row")))?;
@@ -2056,21 +2048,21 @@ impl NativeTargetProgram {
             .graph_workspace
             .slot_mut()
             .activate(&graph.plan)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         per_layer
             .table
             .gather(&table_rows, |gathered| {
                 active
                     .write_input(&graph.ports.gathered, gathered)
-                    .map_err(device)
+                    .map_err(SubmitError::from)
             })
             .map_err(|error: HostTableError| invalid(error.to_string()))??;
         let mut bindings = bound.bindings();
-        bindings.set(&self.unallocating(), &graph.ports.hidden, hidden).map_err(device)?;
-        bindings.set(&self.unallocating(), &graph.ports.rows, &inputs).map_err(device)?;
+        bindings.set(&self.unallocating(), &graph.ports.hidden, hidden).map_err(SubmitError::from)?;
+        bindings.set(&self.unallocating(), &graph.ports.rows, &inputs).map_err(SubmitError::from)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         submitter.queue(ready, |_| {})?;
         if let Some((token, slot)) = written {
             per_layer.token_rows.hold(token, slot);
@@ -2199,9 +2191,9 @@ impl NativeTargetProgram {
                     let source = conditioning
                         .allocation()
                         .tensor()
-                        .map_err(device)?
+                        .map_err(|error| SubmitError::execution(error.to_string()))?
                         .slice_leading(range.destination.start as u64, range.destination.end as u64)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     sources.push((
                         source,
                         start + range.destination.start,
@@ -2229,9 +2221,9 @@ impl NativeTargetProgram {
                     .features
                     .allocation()
                     .tensor()
-                    .map_err(device)?
+                    .map_err(|error| SubmitError::execution(error.to_string()))?
                     .slice_leading(slice.source.start as u64, source_end as u64)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 sources.push((source, destination_start, destination_end));
             }
         }
@@ -2510,7 +2502,7 @@ impl NativeTargetProgram {
         runs.try_map(|run| {
             let (readout, commits) = self.finish_run(run, &mut rotation, submitter)?;
             submitter.flush()?;
-            Ok(QueuedRuns {
+            Ok::<_, SubmitError>(QueuedRuns {
                 readout,
                 commits,
                 sequences: submitter.completions.len(),
@@ -2688,7 +2680,7 @@ impl NativeTargetProgram {
                 let mut active = graph_workspace
                     .slot_mut()
                     .activate(&entry.plan)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let mut bindings = entry_bound.bindings();
                 match state.tokens() {
                     TargetTokens::Host(..) => {
@@ -2699,23 +2691,23 @@ impl NativeTargetProgram {
                             .map_err(invalid)?;
                         active
                             .write_input(&entry.tokens, &token_rows(&mapped))
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                     }
                     TargetTokens::Selected { selected, .. } => bindings
                         .set(&self.unallocating(), &entry.tokens, selected.tensor())
-                        .map_err(device)?,
+                        .map_err(SubmitError::from)?,
                 }
                 if let Some(kept) = &entry.kept_guesses {
                     active
                         .write_input(&kept.uploaded, &i32_bytes(state.host_guesses().as_flattened()))
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     bindings
                         .set(
                             &self.unallocating(),
                             &kept.rows,
                             &self.kept_guess_rows(&region, rows)?,
                         )
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 if let Some(ports) = &entry.notice {
                     let step = self
@@ -2727,10 +2719,10 @@ impl NativeTargetProgram {
                         .map_err(invalid)?;
                     bindings
                         .set(&self.unallocating(), &ports.tokens, &step.tokens)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     bindings
                         .set_timeline(ports.signal, &step.timeline, step.value)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 if let Some(ports) = &entry.landed {
                     let read = ports
@@ -2742,7 +2734,7 @@ impl NativeTargetProgram {
                     .activate(&entry.plan)
                     .map_err(SubmitError::Invariant)?
                     .run_outputs(|outputs| {
-                        let ready = active.attach(bindings, outputs).map_err(device)?;
+                        let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
                         submitter.queue(ready, |_| {})
                     })?;
                 graph_output.hold(active_out);
@@ -2757,27 +2749,27 @@ impl NativeTargetProgram {
                 let overlay = self.overlay((end - start) as u64)?;
                 let destination = entry_hidden
                     .slice_leading(start as u64, end as u64)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let mut bindings = overlay.plan.bindings();
                 bindings
                     .set(&self.unallocating(), &overlay.source, &source)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 bindings
                     .set(&self.unallocating(), &overlay.destination, &destination)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let mut slot = overlay
                     .plan
                     .new_slot(&self.unallocating())
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 let ready = slot
                     .attach(
                         bindings,
                         overlay
                             .plan
                             .new_outputs(&self.unallocating())
-                            .map_err(device)?,
+                            .map_err(SubmitError::from)?,
                     )
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 submitter.queue(ready, |_| {})?;
             }
             let overlay_bufs: Vec<(usize, usize, Vec<f32>)> = Vec::new();
@@ -3163,7 +3155,7 @@ impl NativeTargetProgram {
                 last: Instant::now(),
             };
             submitter.flush()?;
-            Ok(QueuedRuns {
+            Ok::<_, SubmitError>(QueuedRuns {
                 readout,
                 commits,
                 sequences: submitter.completions.len(),
@@ -3206,7 +3198,7 @@ impl NativeTargetProgram {
             let mut active = graph_workspace
                 .slot_mut()
                 .activate(&entry.plan)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let mut bindings = entry_bound.bindings();
             match tokens {
                 TargetTokens::Host(..) => {
@@ -3217,32 +3209,32 @@ impl NativeTargetProgram {
                         .map_err(invalid)?;
                     active
                         .write_input(&entry.tokens, &token_rows(&rows))
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     // A model whose blocks read the step's token rows keeps
                     // the host's tokens in the bound token rows.
                     if let Some(kept) = &entry.kept_tokens {
                         active
                             .write_input(&kept.uploaded, &token_rows(batch.tokens))
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                         bindings
                             .set(
                                 &self.unallocating(),
                                 &kept.rows,
                                 &self.kept_token_rows(&region, batch.tokens.len() as u64)?,
                             )
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                     }
                 }
                 TargetTokens::Selected { selected, .. } => bindings
                     .set(&self.unallocating(), &entry.tokens, selected.tensor())
-                    .map_err(device)?,
+                    .map_err(SubmitError::from)?,
             }
             // Of host tokens, the host's guesses are kept for the step words.
             if let Some(kept) = &entry.kept_guesses {
                 active
                     .write_input(&kept.uploaded, &i32_bytes(state.host_guesses().as_flattened()))
-                    .map_err(device)?;
-                bindings.set(&self.unallocating(), &kept.rows, &self.kept_guess_rows(&region, rows)?).map_err(device)?;
+                    .map_err(SubmitError::from)?;
+                bindings.set(&self.unallocating(), &kept.rows, &self.kept_guess_rows(&region, rows)?).map_err(SubmitError::from)?;
             }
             // Selected tokens are copied for the host, which learns from
             // them the stored tables' rows the step names.
@@ -3254,10 +3246,10 @@ impl NativeTargetProgram {
                     .ok_or_else(|| invalid("an entry notice without a selection notice"))?
                     .next(rows)
                     .map_err(invalid)?;
-                bindings.set(&self.unallocating(), &ports.tokens, &step.tokens).map_err(device)?;
+                bindings.set(&self.unallocating(), &ports.tokens, &step.tokens).map_err(SubmitError::from)?;
                 bindings
                     .set_timeline(ports.signal, &step.timeline, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 notice = Some(Arc::new(step));
             }
             // Selected tokens of a table with landing slots: a landed read.
@@ -3268,7 +3260,7 @@ impl NativeTargetProgram {
                 submitter.lands(read);
             }
             rotation.entry(region.place, &entry.plan, |outputs| {
-                let ready = active.attach(bindings, outputs).map_err(device)?;
+                let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
                 submitter.queue(ready, |_| {})
             })?
         };
@@ -3301,16 +3293,16 @@ impl NativeTargetProgram {
             let overlay = self.overlay((end - start) as u64)?;
             let destination = hidden
                 .slice_leading(start as u64, end as u64)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let mut bindings = overlay.plan.bindings();
-            bindings.set(&self.unallocating(), &overlay.source, &source).map_err(device)?;
+            bindings.set(&self.unallocating(), &overlay.source, &source).map_err(SubmitError::from)?;
             bindings
                 .set(&self.unallocating(), &overlay.destination, &destination)
-                .map_err(device)?;
-            let mut slot = overlay.plan.new_slot(&self.unallocating()).map_err(device)?;
+                .map_err(SubmitError::from)?;
+            let mut slot = overlay.plan.new_slot(&self.unallocating()).map_err(SubmitError::from)?;
             let ready = slot
-                .attach(bindings, overlay.plan.new_outputs(&self.unallocating()).map_err(device)?)
-                .map_err(device)?;
+                .attach(bindings, overlay.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})?;
         }
         if self.trace.batch {
@@ -3641,8 +3633,8 @@ impl NativeTargetProgram {
         }
         let mut active = self.activate_target(run.launch.graph_workspace.slot_mut(), &graph.plan)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         let mut registered = Ok(());
         submitter.fill(ready, |outputs| {
             registered = run.bank.as_ref().map_or(Ok(()), |bank| bank.register_fill_parks(graph, index, window, outputs));
@@ -3660,10 +3652,10 @@ impl NativeTargetProgram {
     ) -> Result<seismic::NativeGraphFamilyActive<'a>, SubmitError> {
         if plan.workspace_bytes() > self.graphs.workspace_bytes() {
             if let Some(arena) = self.graphs.prefill_arena() {
-                return slot.activate_in(plan, &arena).map_err(device);
+                return slot.activate_in(plan, &arena).map_err(SubmitError::from);
             }
         }
-        slot.activate(plan).map_err(device)
+        slot.activate(plan).map_err(SubmitError::from)
     }
 
     /// Queue block `index`'s pass over merge set `set` of the chain's runs,
@@ -3722,12 +3714,12 @@ impl NativeTargetProgram {
         let chain_rows = crossing.routes.extents()[0];
         let view = first.min(chain_rows - pass_rows);
         let first = first - view;
-        let rows_of = |buffer: &seismic::Tensor| buffer.slice_leading(view, view + pass_rows).map_err(device);
+        let rows_of = |buffer: &seismic::Tensor| buffer.slice_leading(view, view + pass_rows).map_err(SubmitError::from);
         let mut bindings = bound.bindings_for(&graph.plan);
         let routes_override = submitter.prompt_routes_tensor(index);
         for (idx, (port, buffer)) in into.crossing.iter().zip(crossing.pass().iter()).enumerate() {
             let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
-            bindings.set(&self.unallocating(), port, &rows_of(buffer)?).map_err(device)?;
+            bindings.set(&self.unallocating(), port, &rows_of(buffer)?).map_err(SubmitError::from)?;
         }
         if let Some(bank) = &run.bank {
             bank.bind_window(graph, index, window, &self.unallocating(), &mut bindings).map_err(invalid)?;
@@ -3737,22 +3729,22 @@ impl NativeTargetProgram {
         if let Some((bank, record)) = reads {
             let at = bank.group_reads_at(record, set.start);
             for (port, words) in super::native_target_graph::placed_banks(bank, graph, index, at).map_err(invalid)? {
-                bindings.set(&self.unallocating(), port, &words).map_err(device)?;
+                bindings.set(&self.unallocating(), port, &words).map_err(SubmitError::from)?;
             }
         }
         bindings
-            .set(&self.unallocating(), &into.experts, &merged.experts.slice_leading(0, graph.ports.blocks).map_err(device)?)
-            .map_err(device)?;
-        bindings.set(&self.unallocating(), &into.inverse, &rows_of(&merged.inverse)?).map_err(device)?;
+            .set(&self.unallocating(), &into.experts, &merged.experts.slice_leading(0, graph.ports.blocks).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
+        bindings.set(&self.unallocating(), &into.inverse, &rows_of(&merged.inverse)?).map_err(SubmitError::from)?;
         for (port, entry) in [(&into.rows, rows), (&into.first, first)] {
             bindings
-                .set(&self.unallocating(), port, &merged.table.slice_leading(entry, entry + 1).map_err(device)?)
-                .map_err(device)?;
+                .set(&self.unallocating(), port, &merged.table.slice_leading(entry, entry + 1).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
         }
         let mut active = self.activate_target(run.launch.graph_workspace.slot_mut(), &graph.plan)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         submitter.queue(ready, |_| {})?;
         if let Some(tracked) = tracked_pass {
             submitter.flush_tracked_pass(tracked)?;
@@ -3810,9 +3802,9 @@ impl NativeTargetProgram {
                 .transpose()?;
             let mut bindings = bound.bindings_for(&graph.plan);
             if let Some(hidden) = graph.hidden.as_ref() {
-                bindings.set(&self.unallocating(), &hidden.rows, &run.hidden.rows).map_err(device)?;
+                bindings.set(&self.unallocating(), &hidden.rows, &run.hidden.rows).map_err(SubmitError::from)?;
                 match (&hidden.pre, &run.hidden.pre) {
-                    (Some(port), Some(pre)) => bindings.set(&self.unallocating(), port, pre).map_err(device)?,
+                    (Some(port), Some(pre)) => bindings.set(&self.unallocating(), port, pre).map_err(SubmitError::from)?,
                     (None, None) => {}
                     _ => return Err(invalid("a block graph's pre port disagrees with the carry it reads")),
                 }
@@ -3828,8 +3820,8 @@ impl NativeTargetProgram {
                     let carries = run.region.group.operands(run.region.place).map_err(invalid)?;
                     let mut bind = |ports: &CarryPorts, at: usize| {
                         let [rows, quantized] = &carries[at];
-                        bindings.set(&self.unallocating(), &ports.carry.rows, rows).map_err(device)?;
-                        bindings.set(&self.unallocating(), &ports.carry.quantized, quantized).map_err(device)
+                        bindings.set(&self.unallocating(), &ports.carry.rows, rows).map_err(SubmitError::from)?;
+                        bindings.set(&self.unallocating(), &ports.carry.quantized, quantized).map_err(SubmitError::from)
                     };
                     let read = match (operand_in, run.carried) {
                         (None, _) => None,
@@ -3871,7 +3863,7 @@ impl NativeTargetProgram {
                 };
                 unified
                     .bind_flight(&self.unallocating(), &flight, &mut bindings)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 reserved_unified = Some(guard);
             }
             if let Some(ports) = &graph.ports {
@@ -3881,18 +3873,18 @@ impl NativeTargetProgram {
                         let routes_override = submitter.prompt_routes_tensor(index);
                         for (idx, (port, buffer)) in ports.iter().zip(crossing.iter()).enumerate() {
                             let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
-                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
                     }
                     SplitPorts::Back(ports) => {
                         let SplitValues { crossing, merged } = run.region.group.split(index).map_err(invalid)?;
                         for (port, buffer) in ports.crossing.iter().zip(crossing.back().iter()) {
-                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
-                        bindings.set(&self.unallocating(), &ports.experts, &merged.experts).map_err(device)?;
+                        bindings.set(&self.unallocating(), &ports.experts, &merged.experts).map_err(SubmitError::from)?;
                         bindings
                             .set(&self.unallocating(), &ports.inverse, &run.region.rows(&merged.inverse, rows)?)
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                     }
                 }
             }
@@ -3916,7 +3908,7 @@ impl NativeTargetProgram {
                 );
                 active
                     .write_input(&inputs.sequence, &step_bytes(bank.sequence, bank.front, bank.actual_rows))
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 match &inputs.guesses {
                     Some(port) => {
                         let guesses = match state.tokens() {
@@ -3929,14 +3921,14 @@ impl NativeTargetProgram {
                                 return Err(invalid("a step of selected tokens on a load that fronts has no guesses"));
                             }
                         };
-                        bindings.set(&self.unallocating(), port, guesses).map_err(device)?;
+                        bindings.set(&self.unallocating(), port, guesses).map_err(SubmitError::from)?;
                     }
                     None => assert_eq!(bank.front, 0, "step {}'s graph of no token rows runs front rows", bank.sequence),
                 }
             }
             match (&graph.per_layer, &run.per_layer_rows) {
                 (None, _) => {}
-                (Some(port), Some(inputs)) => bindings.set(&self.unallocating(), port, inputs).map_err(device)?,
+                (Some(port), Some(inputs)) => bindings.set(&self.unallocating(), port, inputs).map_err(SubmitError::from)?,
                 (Some(_), None) => {
                     return Err(invalid("a per-layer block graph has no per-layer rows"));
                 }
@@ -3947,10 +3939,10 @@ impl NativeTargetProgram {
                 match state.tokens() {
                     TargetTokens::Host(..) => bindings
                         .set(&self.unallocating(), &ports.tokens, &self.kept_token_rows(&run.region, rows)?)
-                        .map_err(device)?,
+                        .map_err(SubmitError::from)?,
                     TargetTokens::Selected { selected, .. } => bindings
                         .set(&self.unallocating(), &ports.tokens, selected.tensor())
-                        .map_err(device)?,
+                        .map_err(SubmitError::from)?,
                 }
                 // Its table's rows: written by the host before the step's
                 // gate opens, from the step's tokens and the ones before.
@@ -3973,14 +3965,14 @@ impl NativeTargetProgram {
                 };
                 bindings
                     .set_timeline(ports.table.gate, &step.gate, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 bindings
                     .set_timeline(ports.table.read, &step.read, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             if let (Some(ports), Some(tap_rows)) = (&graph.taps, &tap_rows) {
                 let taps = self.graphs.prepared.block_taps(index);
-                bindings.set(&self.unallocating(), &ports.taps, tap_rows).map_err(device)?;
+                bindings.set(&self.unallocating(), &ports.taps, tap_rows).map_err(SubmitError::from)?;
                 let [entry, middle, output] = stage.taps();
                 for (port, tap) in [
                     (&ports.entry, taps.entry.filter(|_| entry)),
@@ -3990,7 +3982,7 @@ impl NativeTargetProgram {
                     match (port, tap) {
                         (Some(port), Some(tap)) => active
                             .write_input(port, &i32_bytes(&[tap as i32]))
-                            .map_err(device)?,
+                            .map_err(SubmitError::from)?,
                         (None, None) => {}
                         _ => return Err(invalid("a block's tap ports differ from its taps")),
                     }
@@ -4036,20 +4028,20 @@ impl NativeTargetProgram {
                         let used = batch_rows * top;
                         let packed = region_picks
                             .reshape(&[total])
-                            .map_err(device)?
+                            .map_err(SubmitError::from)?
                             .slice_leading(0, used)
-                            .map_err(device)?
+                            .map_err(SubmitError::from)?
                             .reshape(&[batch_rows, top])
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                         run.window.slice(&packed)?
                     };
-                    bindings.set(&self.unallocating(), &picked.plane, pooled.rows).map_err(device)?;
-                    bindings.set(&self.unallocating(), &picked.picks, &picks_view).map_err(device)?;
+                    bindings.set(&self.unallocating(), &picked.plane, pooled.rows).map_err(SubmitError::from)?;
+                    bindings.set(&self.unallocating(), &picked.picks, &picks_view).map_err(SubmitError::from)?;
                     if let Some(index) = &picked.index {
                         let index_keys = pooled
                             .index_keys
                             .ok_or_else(|| invalid("an indexed pooled source has no index keys"))?;
-                        bindings.set(&self.unallocating(), &index.index_keys, index_keys).map_err(device)?;
+                        bindings.set(&self.unallocating(), &index.index_keys, index_keys).map_err(SubmitError::from)?;
                         let pool_view = || -> Result<Tensor, SubmitError> {
                             let (pool_buf, pool_blocks) = run.region.group.pool(block_read).map_err(invalid)?;
                             let region_pool = run.region.rows(pool_buf, batch_rows)?;
@@ -4064,11 +4056,11 @@ impl NativeTargetProgram {
                                 let used = batch_rows * pool_spans * 2;
                                 let packed = region_pool
                                     .reshape(&[total])
-                                    .map_err(device)?
+                                    .map_err(SubmitError::from)?
                                     .slice_leading(0, used)
-                                    .map_err(device)?
+                                    .map_err(SubmitError::from)?
                                     .reshape(&[batch_rows, pool_spans, 2])
-                                    .map_err(device)?;
+                                    .map_err(SubmitError::from)?;
                                 run.window.slice(&packed)
                             }
                         };
@@ -4077,11 +4069,11 @@ impl NativeTargetProgram {
                             ListPorts::Visible { spans, pool: stored } => {
                                 tables.push((spans, LaunchControl::Visible { read: block_read }));
                                 if let Some(stored) = stored {
-                                    bindings.set(&self.unallocating(), stored, &pool_view()?).map_err(device)?;
+                                    bindings.set(&self.unallocating(), stored, &pool_view()?).map_err(SubmitError::from)?;
                                 }
                             }
                             ListPorts::Pool(listed) => {
-                                bindings.set(&self.unallocating(), listed, &pool_view()?).map_err(device)?;
+                                bindings.set(&self.unallocating(), listed, &pool_view()?).map_err(SubmitError::from)?;
                             }
                         }
                         if let Some(own) = &index.own {
@@ -4091,10 +4083,10 @@ impl NativeTargetProgram {
                             ));
                             match (&own.window, pooled.window) {
                                 (Some(window), Some((window_read, [window_rows, window_coordinates]))) => {
-                                    bindings.set(&self.unallocating(), &window.rows, window_rows).map_err(device)?;
+                                    bindings.set(&self.unallocating(), &window.rows, window_rows).map_err(SubmitError::from)?;
                                     bindings
                                         .set(&self.unallocating(), &window.coordinates, window_coordinates)
-                                        .map_err(device)?;
+                                        .map_err(SubmitError::from)?;
                                     tables.push((&window.visible, LaunchControl::Visible { read: window_read }));
                                     tables.push((
                                         &window.destinations,
@@ -4106,7 +4098,7 @@ impl NativeTargetProgram {
                             }
                         }
                         for (port, control) in tables {
-                            bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                         }
                     }
                 }
@@ -4128,7 +4120,7 @@ impl NativeTargetProgram {
                         (&planes.window_coordinates, window_coordinates),
                         (&planes.block_keys, block_keys),
                     ] {
-                        bindings.set(&self.unallocating(), port, plane).map_err(device)?;
+                        bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
                     }
                     let read = |read| LaunchControl::Visible { read };
                     let index_tables = tables.index.iter().flat_map(|index| {
@@ -4151,7 +4143,7 @@ impl NativeTargetProgram {
                     .into_iter()
                     .chain(index_tables)
                     {
-                        bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                        bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                     }
                 }
                 let (read, history) = state.history(LayerRef::Target(index as u32))?;
@@ -4161,7 +4153,7 @@ impl NativeTargetProgram {
                     ));
                 }
                 for (port, plane) in ports.iter().zip(history) {
-                    bindings.set(&self.unallocating(), port, plane).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
                 }
                 // A listing class sealed for more segments than the
                 // launch has reads its spans padded.
@@ -4175,11 +4167,11 @@ impl NativeTargetProgram {
                     (fresh, LaunchControl::Fresh { read }),
                     (destinations, LaunchControl::Destinations { read }),
                 ] {
-                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                 }
                 match (history_tiles, &listed_tiles) {
                     (Some(tiles), Some((_, bytes))) => {
-                        active.write_input(&tiles.port, bytes).map_err(device)?
+                        active.write_input(&tiles.port, bytes).map_err(SubmitError::from)?
                     }
                     (None, None) => {}
                     _ => {
@@ -4200,7 +4192,7 @@ impl NativeTargetProgram {
                                 .get(run.recurrent_component + offset)
                                 .ok_or_else(|| invalid("recurrent bank arena is absent"))?,
                         )
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 for (port, control) in [
                     (&recurrent.segments, LaunchControl::Segments),
@@ -4209,14 +4201,14 @@ impl NativeTargetProgram {
                     (&recurrent.previous_tape, LaunchControl::PreviousTape),
                     (&recurrent.following_bank, LaunchControl::FollowingBank),
                 ] {
-                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                 }
             }
             // A sampled step times each block whose routed layer streams.
             let sampled = bank.is_some_and(|bank| bank.samples(graph));
             let mut reserved_unified = reserved_unified;
             let (next, spans) = rotation.run_free(&graph.plan, |outputs| {
-                let ready = active.attach(bindings, outputs).map_err(device)?;
+                let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
                 submitter.queue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs| {
                     bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs).map_err(invalid))
                 })
@@ -4288,18 +4280,21 @@ impl NativeTargetProgram {
             let source = features
                 .tensor()
                 .slice_leading(row as u64, row as u64 + 1)
-                .map_err(device)?;
-            let destination = boundary.allocation().tensor().map_err(device)?;
+                .map_err(SubmitError::from)?;
+            let destination = boundary
+                .allocation()
+                .tensor()
+                .map_err(|error| SubmitError::execution(error.to_string()))?;
             let copy = self.boundary_copy()?;
             let mut bindings = copy.plan.bindings();
-            bindings.set(&self.unallocating(), &copy.source, &source).map_err(device)?;
+            bindings.set(&self.unallocating(), &copy.source, &source).map_err(SubmitError::from)?;
             bindings
                 .set(&self.unallocating(), &copy.destination, destination)
-                .map_err(device)?;
-            let mut slot = copy.plan.new_slot(&self.unallocating()).map_err(device)?;
+                .map_err(SubmitError::from)?;
+            let mut slot = copy.plan.new_slot(&self.unallocating()).map_err(SubmitError::from)?;
             let ready = slot
-                .attach(bindings, copy.plan.new_outputs(&self.unallocating()).map_err(device)?)
-                .map_err(device)?;
+                .attach(bindings, copy.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})?;
         }
         let last_commit = Instant::now();
@@ -4360,7 +4355,7 @@ impl RowWindow {
     /// The window's rows of a tensor over the batch rows.
     fn slice(self, rows: &Tensor) -> Result<Tensor, SubmitError> {
         rows.slice_leading(self.first, self.first + self.rows)
-            .map_err(device)
+            .map_err(SubmitError::from)
     }
 
     /// Batch row `row` as a row of the window.
@@ -4547,7 +4542,7 @@ impl GraphControls {
                 .zip(&bytes)
                 .map(|((_, extents), bytes)| (Element::i32(), extents.as_slice(), bytes.as_ref()))
                 .collect::<Vec<_>>();
-            slot.upload(&tensors).map_err(device)?
+            slot.upload(&tensors).map_err(SubmitError::from)?
         };
         let launch = controls
             .into_iter()

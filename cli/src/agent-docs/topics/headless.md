@@ -228,14 +228,19 @@ background, waits until no inference request is running, installs it beside the 
 restarts in place. Clients reconnect when it is back, and a background service keeps running through
 the update. If a new version fails, it is held back and the current one keeps serving.
 
-To stop the automatic downloads, set `"autoDownloadUpdates": false` in `~/.magnitude/config.json`.
+To stop the automatic downloads while staying on the release channel, set `"autoDownloadUpdates": false` in `~/.magnitude/config.json`.
 `serve` then only prints that an update is available. Install one on demand with:
 
 ```sh
 magnitude update install
 ```
 
-Without a running `serve`, nothing updates by itself; `magnitude update install` still works.
+To pin a specific version (pausing automatic downloads, idle installs, and update notices), install
+with `--version <semver>` (`-Version <semver>` on Windows), run `magnitude update install <semver>`
+or `magnitude update pin`, or set `"pinnedVersion": "<semver>"` in `~/.magnitude/config.json`. Run
+`magnitude update unpin` (or clear `pinnedVersion`) to resume normal channel updates.
+
+Without a running `serve`, nothing updates by itself; `magnitude update install [version]` still works.
 
 ## Switching to the desktop app
 

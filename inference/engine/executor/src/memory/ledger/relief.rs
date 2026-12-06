@@ -25,6 +25,13 @@ pub enum Relief<'a> {
     /// now (the lowest value first, never the earliest admitted): a plan
     /// names no other, so its holder carries out every plan it is given.
     CacheAndRequests(&'a BTreeSet<RequestId>),
+    /// Like [`Self::CacheAndRequests`], while skipping cache kinds required by
+    /// the operation being relieved (e.g. a mandatory 1-place `GraphSlots`
+    /// arena whose eviction would only force an identical reallocation).
+    CacheAndRequestsExcluding {
+        requests: &'a BTreeSet<RequestId>,
+        excluded: &'a [CacheKind],
+    },
 }
 
 /// Whether a relief plan executes at an idle boundary between flights or
@@ -104,7 +111,7 @@ impl State {
         exhausted: &BTreeSet<EntryId>,
     ) -> Option<ReliefPlan> {
         let excluded = match allow {
-            Relief::CacheExcluding(kinds) => kinds,
+            Relief::CacheExcluding(kinds) | Relief::CacheAndRequestsExcluding { excluded: kinds, .. } => kinds,
             Relief::CacheOnly | Relief::CacheAndRequests(_) => &[],
         };
         let mut order: Vec<(Value, CacheKind, EntryId, u64)> = self
@@ -129,7 +136,12 @@ impl State {
             plan.yields.push((id, yields));
             plan.covers += yields;
         }
-        if let Relief::CacheAndRequests(evictable) = allow {
+        let evictable = match allow {
+            Relief::CacheAndRequests(evictable)
+            | Relief::CacheAndRequestsExcluding { requests: evictable, .. } => Some(evictable),
+            Relief::CacheOnly | Relief::CacheExcluding(_) => None,
+        };
+        if let Some(evictable) = evictable {
             for (sequence, bytes) in self.preemptible_by_value(frees).into_iter().filter(|(sequence, _)| evictable.contains(sequence)) {
                 if plan.covers >= need {
                     break;

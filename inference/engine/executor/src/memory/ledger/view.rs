@@ -201,6 +201,21 @@ impl Ledger {
         self.state().wired
     }
 
+    /// Bytes currently releasing on `class`'s granule pool entry (0 before the
+    /// pool opens or once all yielded pool granules are freed or reconciled).
+    pub fn pool_releasing(&self, class: PoolClass) -> u64 {
+        self.state().pool_releasing(class)
+    }
+
+    /// Reconcile any unreleasable residual `releasing` bytes on `class`'s
+    /// granule pool entry back into `allocated` (and spare pool granules) once
+    /// its holder has finished shrinking and no asynchronous pool block drop is
+    /// in flight, preventing permanent `shed` leakage for granules sitting in
+    /// partially-occupied blocks.
+    pub fn reconcile_pool_releasing(&self, class: PoolClass) -> u64 {
+        self.state().reconcile_pool_releasing(class)
+    }
+
     /// The shortest interval measured so far between two readings of the
     /// store across which others' memory moved, kept per store from its
     /// readings alone: how soon another program's change has been seen to

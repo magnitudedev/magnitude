@@ -1,4 +1,4 @@
-import { Effect, Exit, Layer, Ref, Stream } from "effect"
+import { Effect, Exit, Layer, Option, Ref, Stream } from "effect"
 import { describe, expect, it } from "vitest"
 import { IcnClient, type IcnClientService } from "../client.js"
 import { IcnEvents } from "../events/index.js"
@@ -88,6 +88,7 @@ describe("ICN local models", () => {
       added: [],
       hidden: [],
       drafters: [],
+      contexts: Option.none(),
     }
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const localModels = yield* IcnLocalModels

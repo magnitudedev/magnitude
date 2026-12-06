@@ -24,8 +24,12 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows source compilation failed.' }
   & cl.exe /nologo /c /W4 /WX /O2 /MT /std:c++17 (Join-Path $packageRoot 'native\windows-delay-load.cc')
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows host binding compilation failed.' }
-  & link.exe /nologo /DLL /MACHINE:X64 /DELAYLOAD:node.exe "/OUT:$Output" `
-    desktop-host.obj application-memory.obj windows-job.obj windows-job-napi.obj windows-security.obj windows-update-signature.obj windows-update-napi.obj windows-process-napi.obj windows-pipe.obj windows-pipe-napi.obj windows-delay-load.obj $NodeLibrary delayimp.lib advapi32.lib shell32.lib ole32.lib user32.lib wintrust.lib crypt32.lib
+  $versionResource = Join-Path $buildRoot 'desktop-host.res'
+  & (Join-Path $PSScriptRoot 'windows-version-resource.ps1') `
+    -FileDescription 'Magnitude Desktop Host' -InternalName 'desktop-host' `
+    -OriginalFilename 'desktop-host.node' -FileType dll -OutputRes $versionResource
+  & link.exe /nologo /DLL /MACHINE:X64 /DYNAMICBASE /NXCOMPAT /DELAYLOAD:node.exe "/OUT:$Output" `
+    desktop-host.obj application-memory.obj windows-job.obj windows-job-napi.obj windows-security.obj windows-update-signature.obj windows-update-napi.obj windows-process-napi.obj windows-pipe.obj windows-pipe-napi.obj windows-delay-load.obj $versionResource $NodeLibrary delayimp.lib advapi32.lib shell32.lib ole32.lib user32.lib wintrust.lib crypt32.lib
   if ($LASTEXITCODE -ne 0) { throw 'Native Windows addon linking failed.' }
 } finally {
   Pop-Location

@@ -178,6 +178,26 @@ impl DomainError {
         }
         None
     }
+
+    /// Classify a [`seismic::TensorError`] into a typed [`DomainError`],
+    /// preserving capacity refusals as [`Self::Capacity`] and device loss as
+    /// [`Self::Device`] instead of erasing them to [`Self::Invariant`].
+    pub(crate) fn from_tensor(context: &str, error: seismic::TensorError) -> Self {
+        match error {
+            seismic::TensorError::Execution(execution) => {
+                if let Some(capacity) = Self::execution_capacity_refusal(&execution, true, 0, 0) {
+                    return Self::Capacity(capacity);
+                }
+                match execution {
+                    seismic::ExecutionError::DeviceLost(reason) => {
+                        Self::Device(crate::DeviceError::Lost(reason))
+                    }
+                    other => Self::invariant(format!("{context}: {other}")),
+                }
+            }
+            other => Self::invariant(format!("{context}: {other}")),
+        }
+    }
 }
 
 impl std::fmt::Display for DomainError {
@@ -2934,12 +2954,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// begin background backing of the linked host tier, clamped to live pinned
     /// host room.
     ///
-    /// Called after all mandatory startup allocations (domain construction and
-    /// drafter head binding) have completed so background host-tier backing
-    /// never races with or starves them, and so the host tier can immediately
-    /// use the transient `head_upload_peak_bytes` staging room freed when
-    /// [`Self::bind_head`] finishes. Idempotent and a no-op when no host tier
-    /// is planned.
+    /// Called after all mandatory startup allocations, pricing (`measure_load`),
+    /// and `warm_up` have completed so background host-tier backing never races
+    /// with or starves them, and so the host tier clamps against settled
+    /// post-warmup host and device non-local headroom (including transient
+    /// `head_upload_peak_bytes` staging freed after [`Self::bind_head`]).
+    /// Idempotent and a no-op when no host tier is planned.
     pub fn begin_host_backing(&self) -> Result<(), DomainError> {
         if !self.family.has_planned_host_tier() {
             return Ok(());
@@ -3867,5 +3887,62 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Host timing of the most recently finished target step.
     pub fn target_timing(&self) -> Option<TargetHostTiming> {
         self.target_timing
+    }
+}
+
+#[cfg(test)]
+mod domain_error_tests {
+    use super::{DomainError, ResourceKind};
+
+    #[test]
+    fn from_tensor_preserves_capacity_and_device_loss_errors() {
+        let device_oom = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 12,
+            reading: seismic::RefusalReading::DeviceFree {
+                free: 0,
+                total: 8 << 30,
+            },
+        });
+        assert!(matches!(
+            DomainError::from_tensor("a list grid's blocks", device_oom),
+            DomainError::Capacity(cap)
+                if cap.resource == ResourceKind::DeviceMemory && cap.required == 12 && cap.available == 0
+        ));
+
+        let host_oom = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 4 << 20,
+            reading: seismic::RefusalReading::Host,
+        });
+        assert!(matches!(
+            DomainError::from_tensor("a list grid's blocks", host_oom),
+            DomainError::Capacity(cap)
+                if cap.resource == ResourceKind::HostStaging && cap.required == (4 << 20)
+        ));
+
+        let alloc_failed = seismic::TensorError::Execution(seismic::ExecutionError::AllocationFailed(
+            "out of memory".into(),
+        ));
+        assert!(matches!(
+            DomainError::from_tensor("a list grid's blocks", alloc_failed),
+            DomainError::Capacity(cap) if cap.resource == ResourceKind::DeviceMemory
+        ));
+
+        let lost = seismic::TensorError::Execution(seismic::ExecutionError::DeviceLost(
+            "CUDA device lost".into(),
+        ));
+        assert!(matches!(
+            DomainError::from_tensor("a list grid's blocks", lost),
+            DomainError::Device(crate::DeviceError::Lost(_))
+        ));
+
+        let submission = seismic::TensorError::Execution(seismic::ExecutionError::SubmissionFailed(
+            "invalid argument".into(),
+        ));
+        let invariant = DomainError::from_tensor("a list grid's blocks", submission);
+        assert!(matches!(invariant, DomainError::Invariant(_)));
+        assert!(
+            invariant.to_string().contains("a list grid's blocks"),
+            "non-capacity error should preserve context: {invariant}"
+        );
     }
 }

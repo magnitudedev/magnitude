@@ -163,7 +163,34 @@ Unregister-ScheduledTask -TaskName "Magnitude" -Confirm:$false
 
 While `magnitude serve` runs, it checks for updates, downloads them, and installs them when no inference request is running, then restarts in place. Clients reconnect after a short pause, and a background service keeps running through the update. If a new version fails, it is held back and the current one keeps serving.
 
-To turn off automatic downloads, set `"autoDownloadUpdates": false` in `~/.magnitude/config.json`. `serve` then prints that an update is available, and `magnitude update install` installs it.
+To turn off automatic downloads while continuing to track the release channel, set `"autoDownloadUpdates": false` in `~/.magnitude/config.json`. `serve` then prints that an update is available, and `magnitude update install` installs it.
+
+### Pinning a specific version
+
+To install and pin a specific version from the start (works for both CLI-only and `--desktop` / `-Desktop`):
+
+<Tabs>
+<Tab title="macOS / Linux">
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh -s -- --version 0.3.16
+```
+</Tab>
+<Tab title="Windows PowerShell">
+```powershell
+& ([scriptblock]::Create((irm https://magnitude.dev/install.ps1))) -Version 0.3.16
+```
+</Tab>
+</Tabs>
+
+You can also manage pins after installation with the CLI, **Settings → About**, or `"pinnedVersion"` in `~/.magnitude/config.json`:
+
+```sh
+magnitude update install 0.3.16   # switch to 0.3.16 (upgrade or downgrade) and pin it
+magnitude update pin              # pin the currently installed version
+magnitude update unpin            # resume normal channel updates
+```
+
+While pinned, automatic downloads, unattended restarts, and update notices are paused. Rerunning the installer without `--version` (`-Version`) installs the latest release and clears the pin. Rolling back patch versions within a minor series is safe against `~/.magnitude`; for running distant versions side-by-side in reproducible evaluations, use pinned [Docker](/installation/docker) images with separate `/data` volumes and a shared read-only model mount.
 
 ## The desktop app on the same machine
 

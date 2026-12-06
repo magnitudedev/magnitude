@@ -291,8 +291,7 @@ impl State {
             .allocated
             .checked_sub(held)
             .unwrap_or_else(|| panic!("invariant violated: an entry frees {bytes} of its {} allocated and {} releasing bytes", entry.allocated, entry.releasing));
-        self.entry(id).releasing -= released;
-        self.released(released);
+        self.release_from_entry(id, released);
         self.allocated -= released;
         self.allocate(id, allocated);
         // A pool's entry holds spare granules that follow `allocated`; an

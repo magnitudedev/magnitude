@@ -103,9 +103,15 @@ pub(crate) const TIMESTAMP_SLAB_QUERIES: u32 = 1024;
 /// `vkFreeCommandBuffers`.
 const MIN_FREE_COMMANDS: usize = 64;
 
-/// Structural retention cap for submission free lists (`free_queries`,
-/// `free_chunks`): one ready resource for the next submission plus one per
-/// active in-flight submission (`recording.retired.len()`).
+/// Minimum pooled argument chunks retained across queue drains (2 × 256 KiB =
+/// 512 KiB) so steady-state pipelined / multi-chunk submissions keep an upload
+/// slab resident and never hit a 256 KiB mid-submit `AllocationCapacity` cliff
+/// once the expert bank fills VRAM.
+const MIN_FREE_CHUNKS: usize = 2;
+
+/// Structural retention cap for submission free lists (`free_queries`): one
+/// ready resource for the next submission plus one per active in-flight
+/// submission (`recording.retired.len()`).
 fn free_cap(in_flight: usize) -> usize {
     in_flight.saturating_add(1)
 }
@@ -114,6 +120,12 @@ fn free_cap(in_flight: usize) -> usize {
 /// [`MIN_FREE_COMMANDS`] steady-state floor.
 fn free_command_cap(in_flight: usize) -> usize {
     free_cap(in_flight).max(MIN_FREE_COMMANDS)
+}
+
+/// Retention cap for pooled argument chunks: [`free_cap`] with a
+/// [`MIN_FREE_CHUNKS`] steady-state floor.
+fn free_chunk_cap(in_flight: usize) -> usize {
+    free_cap(in_flight).max(MIN_FREE_CHUNKS)
 }
 
 /// Drain excess entries beyond `cap` from the tail so steady-state low-index
@@ -2264,13 +2276,14 @@ impl Inner {
         recording.timestamp_slabs.reclaim_overflow(|pool| unsafe {
             self.device.destroy_query_pool(pool, None);
         });
+        let chunk_cap = free_chunk_cap(recording.retired.len());
         for opened in touched_opens {
             let excess_chunks = {
                 let mut free = opened
                     .free_chunks
                     .lock()
                     .expect("free chunks lock is never poisoned");
-                trim_to_cap(&mut free, cap)
+                trim_to_cap(&mut free, chunk_cap)
             };
             for chunk in excess_chunks {
                 self.memory.release(&self.device, &chunk);
@@ -2715,6 +2728,9 @@ mod reconcile_tests {
         assert_eq!(free_cap(3), 4);
         assert_eq!(free_command_cap(0), MIN_FREE_COMMANDS);
         assert_eq!(free_command_cap(MIN_FREE_COMMANDS + 5), MIN_FREE_COMMANDS + 6);
+        assert_eq!(free_chunk_cap(0), MIN_FREE_CHUNKS);
+        assert_eq!(free_chunk_cap(1), MIN_FREE_CHUNKS);
+        assert_eq!(free_chunk_cap(3), 4);
         assert_eq!(TIMESTAMP_SLAB_QUERIES % 2, 0);
 
         let mut pool = vec![10, 20, 30, 40, 50];

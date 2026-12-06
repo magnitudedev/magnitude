@@ -25,9 +25,9 @@ const SAVE_DELAY_MS = 400
  * Settings → Chat: each model's settings, which every chat with that model uses from its next message. A chat
  * itself chooses only its model and thinking level.
  */
-export function ChatModelSettings() {
+export function ChatModelSettings({ onOpenModels }: { onOpenModels?: () => void } = {}) {
   const client = useAgentClient()
-  const { result, local, models, nameOf, contextFor, contextLimitFor } = useChatModels()
+  const { result, local, models, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
   const savedResult = useAtomValue(client.Chat.ListChatModelDefaults({})).result
   const [chosen, setChosen] = useState<string | undefined>(undefined)
   const model = models.find(entry => entry.id === chosen) ?? models[0]
@@ -35,6 +35,13 @@ export function ChatModelSettings() {
   if (chatModelsPending({ servable: result, local, defaults: savedResult, models })) return <ChatModelSettingsSkeleton />
   if (!Result.isSuccess(result) || !Result.isSuccess(savedResult)) return null
   if (!model) return <p className="text-sm text-slate-500">Download a model to set its chat settings.</p>
+  const localModel = localFor(model.id)
+  const limit = contextLimitFor(model)
+  const contextMode = localModel?.contextChoice._tag === "Fixed"
+    ? "custom"
+    : limit !== undefined
+      ? "auto-limited"
+      : "auto-native"
   return <>
     <SettingsGroup>
       <SettingsRow label="Model" hint="Each model keeps its own settings. Every chat with it uses them from its next message."
@@ -43,12 +50,19 @@ export function ChatModelSettings() {
           <SelectContent>{models.map(entry => <SelectItem key={entry.id} value={entry.id}>{nameOf(entry)}</SelectItem>)}</SelectContent>
         </Select>} />
     </SettingsGroup>
-    <ModelSettings key={model.id} model={model} saved={savedResult.value} context={contextFor(model)} contextLimit={contextLimitFor(model)} />
+    <ModelSettings key={model.id} model={model} saved={savedResult.value} context={contextFor(model)} contextLimit={limit} contextMode={contextMode} onOpenModels={onOpenModels} />
   </>
 }
 
 /** One model's settings, saved a moment after each change; Reset returns it to its standard settings. */
-function ModelSettings({ model, saved, context, contextLimit }: { model: InferenceModel; saved: SavedChatModelDefaults; context: number; contextLimit: number | undefined }) {
+function ModelSettings({ model, saved, context, contextLimit, contextMode, onOpenModels }: {
+  model: InferenceModel
+  saved: SavedChatModelDefaults
+  context: number
+  contextLimit: number | undefined
+  contextMode: "auto-native" | "auto-limited" | "custom"
+  onOpenModels?: () => void
+}) {
   const client = useAgentClient()
   const save = useAtomSet(client.Chat.SaveChatModelDefaults)
   const clear = useAtomSet(client.Chat.ClearChatModelDefaults)
@@ -85,6 +99,7 @@ function ModelSettings({ model, saved, context, contextLimit }: { model: Inferen
     <div className="px-4 pb-5">
       {!valid(shown) && <p role="alert" className="mt-3 text-xs text-red-600 dark:text-red-400">Some values are out of range, so they haven't been saved.</p>}
       <ChatSettingsFields settings={shown} patch={patch} context={context || undefined} contextLimit={contextLimit}
+        contextMode={contextMode} onOpenModels={onOpenModels}
         maxOutput={model.top_provider.max_completion_tokens || undefined} changed={standard} />
     </div>
   </SettingsGroup>

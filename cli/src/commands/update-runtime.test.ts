@@ -2,7 +2,18 @@ import { Effect, Option } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import { ApplicationUpdateState } from "@magnitudedev/sdk/desktop-host"
 import { awaitUpdateCheck, renderApplicationUpdate, renderIdleInstallation, updateCommand, updateFailureMessage } from "./update-runtime"
-const state = (transfer: ApplicationUpdateState["transfer"], check: ApplicationUpdateState["check"] = { _tag: "Succeeded", at: 1 }) => ApplicationUpdateState.make({ transfer, check, preference: { _tag: "Known", autoDownload: false } })
+const state = (
+  transfer: ApplicationUpdateState["transfer"],
+  check: ApplicationUpdateState["check"] = { _tag: "Succeeded", at: 1 },
+  pinnedVersion: Option.Option<string> = Option.none(),
+) => ApplicationUpdateState.make({
+  transfer,
+  check,
+  preference: { _tag: "Known", autoDownload: false, pinnedVersion },
+  previousVersion: Option.none(),
+  availableVersions: Option.some({ _tag: "Idle" }),
+  downgradeMode: Option.some("InPlace"),
+})
 describe("headless application update output", () => {
   it("gives owner-specific installation instructions without suggesting a live server restart", () => {
     const ready = state({ _tag: "Ready", version: "2.0.0" })
@@ -103,6 +114,59 @@ describe("headless application update output", () => {
       process.exitCode = previousExitCode
       stdoutSpy.mockRestore()
       stderrSpy.mockRestore()
+    }
+  })
+
+  it("renders pinned status, running-vs-pinned mismatch, and pin/unpin/install-version output", async () => {
+    expect(renderApplicationUpdate(
+      state({ _tag: "Available", version: "0.3.20", bytes: 100, failed: Option.none() }, { _tag: "Succeeded", at: 1 }, Option.some("0.3.16")),
+      "Headless",
+      true,
+      "0.3.16",
+    )).toBe("Pinned to Magnitude 0.3.16.\nMagnitude 0.3.20 is available (100 B).\nUnpin to resume updates: magnitude update unpin\n")
+
+    expect(renderApplicationUpdate(
+      state({ _tag: "Idle" }, { _tag: "Succeeded", at: 1 }, Option.some("0.3.16")),
+      "Desktop",
+      false,
+      "0.3.20",
+    )).toBe("Pinned to Magnitude 0.3.16 (currently running 0.3.20).\nSwitch: magnitude update install 0.3.16\nUnpin: magnitude update unpin\n")
+
+    const stdoutChunks: string[] = []
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { stdoutChunks.push(String(chunk)); return true })
+    try {
+      await Effect.runPromise(updateCommand("pin", {
+        isStandalone: Effect.succeed(true),
+        runningVersion: "0.3.16",
+        runAction: (action, target) => {
+          expect(action).toBe("pin")
+          expect(target).toEqual(Option.none())
+          return Effect.succeed({ state: state({ _tag: "Idle" }, { _tag: "Idle" }, Option.some("0.3.16")), owner: "Headless" })
+        },
+      }))
+      expect(stdoutChunks.join("")).toContain("Pinned to Magnitude 0.3.16")
+
+      stdoutChunks.length = 0
+      await Effect.runPromise(updateCommand("install", {
+        isStandalone: Effect.succeed(true),
+        runningVersion: "0.3.20",
+        runAction: (action, target) => {
+          expect(action).toBe("install")
+          expect(target).toEqual(Option.some("0.3.16"))
+          return Effect.succeed({ state: state({ _tag: "Idle" }, { _tag: "Idle" }, Option.some("0.3.16")), owner: "None" })
+        },
+      }, "0.3.16"))
+      expect(stdoutChunks.join("")).toBe("Magnitude 0.3.16 was installed and pinned.\n")
+
+      stdoutChunks.length = 0
+      await Effect.runPromise(updateCommand("unpin", {
+        isStandalone: Effect.succeed(true),
+        runningVersion: "0.3.16",
+        runAction: () => Effect.succeed({ state: state({ _tag: "Idle" }), owner: "Headless" }),
+      }))
+      expect(stdoutChunks.join("")).toContain("Unpinned Magnitude")
+    } finally {
+      stdoutSpy.mockRestore()
     }
   })
 })

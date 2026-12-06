@@ -79,28 +79,39 @@ const session = Atom.make(Result.success(service))
 const usage = Atom.keepAlive(Atom.make({result:Result.initial()}))
 // Each query reads a writable source, so a refresh recomputes the current fixture value as a refetch would.
 const querySource = () => Atom.keepAlive(Atom.make<any>({result:Result.initial()}))
-const sources = { modelStorage: querySource(), networkAccess: querySource(), machine: querySource(), connections: querySource(), owner: querySource(), health: querySource(), folders: querySource(), servableModels: querySource(), chats: querySource(), chatDefaults: querySource() }
+const sources = { modelStorage: querySource(), networkAccess: querySource(), machine: querySource(), connections: querySource(), owner: querySource(), health: querySource(), folders: querySource(), servableModels: querySource(), chats: querySource(), chatDefaults: querySource(), huggingFace: querySource() }
 const derived = (source: Atom.Writable<any>) => Atom.keepAlive(Atom.make(get => get(source)))
 const queries = Object.fromEntries(Object.entries(sources).map(([key, source]) => [key, derived(source)])) as Record<keyof typeof sources, Atom.Atom<any>>
 const client = {runtime:{atom:()=>session,fn:(f:any)=>Atom.fn((input:any)=>f(input))},Models:{GetServingUsage:()=>usage,ListServableModels:()=>queries.servableModels,ListModelLocations:()=>querySource(),GetRecommendations:()=>querySource()},
  Chat:{ListChats:()=>queries.chats,WatchChat:()=>querySource(),ListChatModelDefaults:()=>queries.chatDefaults,StartChat:action(),SendChatMessage:action(),RetryChatResponse:action(),StopChatResponse:action(),RenameChat:action(),RemoveChat:action(),SaveChatModelDefaults:action(),ClearChatModelDefaults:action()},
  Configuration:{GetModelStorage:()=>queries.modelStorage,GetNetworkAccess:()=>queries.networkAccess,GetServerMachine:()=>queries.machine,BrowseDirectories:()=>queries.folders,SetModelStorage:action(),SetNetworkAccess:action(),RegenerateNetworkApiKey:action()},
  Connections:{WatchHarnessConnections:()=>queries.connections,ConnectHarness:action(),DisconnectHarness:action(),SyncHarnessConnections:action()},
- Application:{WatchApplicationOwner:()=>queries.owner,CheckApplicationUpdate:action(),DownloadApplicationUpdate:action(),DiscardApplicationUpdate:action(),InstallApplicationUpdate:action(),SetApplicationAutoDownload:action(),SetLaunchAtLogin:action(),RestartApplication:Atom.fn(()=>Effect.fail('PRIVATE host diagnostics')),QuitApplication:action()},
+ Application:{WatchApplicationOwner:()=>queries.owner,CheckApplicationUpdate:action(),DownloadApplicationUpdate:action(),DiscardApplicationUpdate:action(),InstallApplicationUpdate:action(),InstallApplicationVersion:action(),SetApplicationAutoDownload:action(),SetApplicationUpdatePin:action(),RefreshApplicationUpdateState:action(),SetLaunchAtLogin:action(),RestartApplication:Atom.fn(()=>Effect.fail('PRIVATE host diagnostics')),QuitApplication:action()},
+ HuggingFace:{GetHuggingFaceAccount:()=>queries.huggingFace,StartHuggingFaceSignIn:action(),StartHuggingFaceDeviceSignIn:action(),CancelHuggingFaceSignIn:action(),SignOutOfHuggingFace:action()},
  Connection:{Health:()=>queries.health}}
 export const useAgentClient = () => client
 export const AgentClientProvider = ({children}:any) => children
 // Renderer has its own provider; use this same registry for controlled fixture transitions.
 export { registry }
 const connections = ['pi','opencode','hermes','openclaw','codex','claude-code','oh-my-pi','cline'].map((id,index)=>({id,name:['Pi','OpenCode','Hermes','OpenClaw','Codex','Claude Code','Oh My Pi','Cline'][index],installed:index<4,managed:false,plugin:Option.none(),inspection:phase==='connection-error'?{_tag:'Unavailable',reason:'private diagnostic'}:{_tag:'Disconnected'},configurationFiles:[]}))
+let customVersion: string | null = null
+let customUpdates: any = null
+export function setUpdateScenario(scenario: { version?: string; updates?: any } | null) {
+ customVersion = scenario?.version ?? null
+ customUpdates = scenario?.updates ?? null
+ setPhase(phase)
+}
 export function setPhase(value:string) {
  phase=value
  const result=(data:any)=>value==='loading'?Result.initial():value==='error'?Result.fail('offline'):Result.success(data,{waiting:value==="refreshing"})
  const settingsResult=(data:any)=>errorPhase === 'error' ? Result.fail('PRIVATE host diagnostics') : Result.success(data)
- registry.set(sources.health,{result:result({service:'magnitude-acn',version:'0.0.14',revision:1,id:'fixture',pid:1,state:{_tag:'Ready'},rpcVersion:1})})
+ const activeVersion = customVersion ?? '0.0.14'
+ registry.set(service.application, Result.success({version:1,pid:1,endpoint:'http://127.0.0.1:1',service:{_tag:'Ready',health:{service:'magnitude-acn',version:activeVersion,revision:1,id:'fixture',pid:1,state:{_tag:'Ready'},rpcVersion:1}},owner:{_tag:'Desktop',tray:{_tag:'Registered'}}}))
+ registry.set(sources.health,{result:result({service:'magnitude-acn',version:activeVersion,revision:1,id:'fixture',pid:1,state:{_tag:'Ready'},rpcVersion:1})})
  registry.set(sources.machine,{result:result({platform:'darwin',identity:{_tag:'Identified',manufacturer:'Apple Inc.',model:'Mac16,5',family:Option.none(),version:Option.none(),formFactor:'Unknown'}})})
  registry.set(sources.connections,{result:result({_tag:'Ready',connections})})
- registry.set(sources.owner,{result:result({owner:'Desktop',capabilities:['Updates','LaunchAtLogin','RestartService','Quit'],loginStartup:Option.some({_tag:'Disabled'}),updates:Option.some({preference:{_tag:'Known',autoDownload:true},transfer:value==='update-error'?{_tag:'InstallationFailed',version:'0.1.6',message:'private installer diagnostic'}:{_tag:'Idle'},check:{_tag:'Idle'}})})})
+ const defaultUpdates = {preference:{_tag:'Known',autoDownload:true,pinnedVersion:Option.none()},transfer:value==='update-error'?{_tag:'InstallationFailed',version:'0.1.6',message:'private installer diagnostic',explicit:false}:{_tag:'Idle'},check:{_tag:'Idle'},previousVersion:Option.none(),availableVersions:Option.some({_tag:'Idle'}),downgradeMode:Option.some('InPlace')}
+ registry.set(sources.owner,{result:result({owner:'Desktop',capabilities:['Updates','LaunchAtLogin','RestartService','Quit'],loginStartup:Option.some({_tag:'Disabled'}),updates:Option.some(customUpdates ?? defaultUpdates)})})
  registry.set(sources.modelStorage,{result:settingsResult({active:'/models',path:errorPhase === 'restart-error' ? '/new-models' : '/models',source:'Default',defaultPath:'/models',warning:Option.none()})})
  const remoteViewer=new URLSearchParams(location.search).get("remote")==="1"
  registry.set(sources.networkAccess,{result:settingsResult(remoteViewer
@@ -109,8 +120,9 @@ export function setPhase(value:string) {
  registry.set(sources.servableModels,{result:result(servableModels)})
  registry.set(sources.chats,{result:result(fixtureChats)})
  registry.set(sources.chatDefaults,{result:result({})})
+ registry.set(sources.huggingFace,{result:result({_tag:'SignedOut',reason:'NotSignedIn'})})
  registry.set(usage,{result:result({_tag:'Available',dailyActivity:Array.from({length:368},(_,index)=>({date:new Date(Date.UTC(2025,8,14+index)).toISOString().slice(0,10),totalTokens:index%5===0?0:Math.round((Math.sin(index*7)+1)*50000)})),requests:2,inputTokens:100,cachedInputTokens:40,outputTokens:20,totalTokens:120,cachedInputRequests:2,tokensPerSecond:80,timeToFirstTokenMs:125,incompleteRequests:0,recordingFailures:0,speedSamples:2,latencySamples:2,models:[],since:null})})
  for (const listener of listeners) listener()
 }
 setPhase(phase)
-window.loadingFixture={setPhase,navigate:(value:string)=>{page=value;registry.set(service.page,value);if(value==='chat'||value==='models'||value==='connections') registry.set(service.mainPage,value)}}
+window.loadingFixture={setPhase,setUpdateScenario,Option,navigate:(value:string)=>{page=value;registry.set(service.page,value);if(value==='chat'||value==='models'||value==='connections') registry.set(service.mainPage,value)}}

@@ -407,35 +407,28 @@
       },
       "sources": [
         {
-          "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+          "repository": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
           "variants": [
             {
-              "variantId": "gguf:q2",
-              "format": "UD-Q2_K_XL",
-              "variantLabel": "Q2",
+              "variantId": "gguf:iq2",
+              "format": "IQ2_S",
+              "path": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+              "variantLabel": "IQ2",
               "quantizationAware": false
             },
             {
-              "variantId": "gguf:q3",
-              "format": "UD-Q3_K_XL",
-              "variantLabel": "Q3",
-              "quantizationAware": false
-            },
-            {
-              "variantId": "gguf:q6",
-              "format": "UD-Q6_K_XL",
-              "variantLabel": "Q6",
-              "quantizationAware": false
-            },
-            {
-              "variantId": "gguf:q8",
-              "format": "UD-Q8_K_XL",
-              "variantLabel": "Q8",
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+              "variantLabel": "IQ3",
               "quantizationAware": false
             }
           ],
+          "sharedShards": [
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+          ],
           "projector": {
-            "path": "mmproj-BF16.gguf"
+            "path": "mmproj-Qwen4-35B-A3B-BF16.gguf"
           },
           "license": "apache-2.0"
         },
@@ -447,6 +440,27 @@
               "format": "NVFP4",
               "path": "NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf",
               "variantLabel": "NVFP4",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "UD-Q8_K_XL",
+              "variantLabel": "Q8",
               "quantizationAware": false
             }
           ],

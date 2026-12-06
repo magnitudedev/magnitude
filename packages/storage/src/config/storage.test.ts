@@ -1,5 +1,6 @@
 import { BunFileSystem, BunPath } from "@effect/platform-bun"
-import { Effect, Layer, Option } from "effect"
+import { Effect, Either, Layer, Option, Schema } from "effect"
+import { MagnitudeConfigSchema } from "../types/config"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
@@ -60,5 +61,23 @@ describe("authored configuration boundary", () => {
     const persisted = await Bun.file(paths.configFile).json()
     expect(persisted.futureDomain).toEqual({ value: 42 })
     expect(persisted.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
+  })
+
+  it("decodes a valid semver pinnedVersion and recovers from malformed values", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    await Bun.write(paths.configFile, JSON.stringify({ pinnedVersion: "0.3.16" }))
+    const loaded = await Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      return yield* config.load()
+    }).pipe(Effect.provide(dependencies())))
+    expect(loaded.pinnedVersion).toEqual(Option.some("0.3.16"))
+
+    expect(Either.isLeft(Schema.decodeUnknownEither(MagnitudeConfigSchema)({ pinnedVersion: "v0.3.16" }))).toBe(true)
+    await Bun.write(paths.configFile, JSON.stringify({ pinnedVersion: "v0.3.16" }))
+    const recovered = await Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      return yield* config.load()
+    }).pipe(Effect.provide(dependencies())))
+    expect(recovered.pinnedVersion).toEqual(Option.none())
   })
 })

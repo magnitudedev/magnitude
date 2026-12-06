@@ -18,6 +18,7 @@ export const makeIcnApiClient = (options: GeneratedClientOptions) =>
       },
       candidates: {
         inspectModelCandidate: makeHttpOperation(http, options, Operations.inspectModelCandidateOperation),
+        listContextCandidates: makeHttpOperation(http, options, Operations.listContextCandidatesOperation),
         listDrafterCandidates: makeHttpOperation(http, options, Operations.listDrafterCandidatesOperation),
         streamModelCandidateInspection: makeStreamOperation(
           http,

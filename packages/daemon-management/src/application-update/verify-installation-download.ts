@@ -1,5 +1,5 @@
 import { FileSystem } from "@effect/platform"
-import { InstallationChannel, verifyInstallationOffer, decodePublisherPublicKey } from "@magnitudedev/release/hosted-update"
+import { InstallationChannel, Version, verifyInstallationOffer, decodePublisherPublicKey, type InstallationSelector } from "@magnitudedev/release/hosted-update"
 import { Effect, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
 import { ApplicationUpdateFailed } from "./application-update"
@@ -11,7 +11,8 @@ export const WindowsInstallationPackage = Schema.Literal("windows-exe", "cli-onl
 export const verifyWindowsInstallationDownload = (options: {
   readonly offer: string
   readonly artifact: string
-  readonly channel: string
+  readonly channel?: string
+  readonly version?: string
   readonly package: string
   readonly publicKey: string
 }) => Effect.gen(function* () {
@@ -20,10 +21,12 @@ export const verifyWindowsInstallationDownload = (options: {
   const bytes = Buffer.concat(Array.from(chunks))
   if (bytes.length > 16384) return yield* new ApplicationUpdateFailed({ message: "The installation offer is too large." })
   const input = yield* Schema.decodeUnknown(Schema.parseJson(Schema.Unknown))(bytes.toString("utf8"))
-  const channel = yield* Schema.decodeUnknown(InstallationChannel)(options.channel)
+  const selector: InstallationSelector = options.version !== undefined
+    ? { _tag: "Version", version: yield* Schema.decodeUnknown(Version)(options.version) }
+    : { _tag: "Channel", channel: yield* Schema.decodeUnknown(InstallationChannel)(options.channel) }
   const windowsPackage = yield* Schema.decodeUnknown(WindowsInstallationPackage)(options.package)
   const key = yield* decodePublisherPublicKey(options.publicKey)
-  const offer = yield* verifyInstallationOffer(input, { os: "windows", arch: "x64", package: windowsPackage }, channel, new Map([["publisher", key]]))
+  const offer = yield* verifyInstallationOffer(input, { os: "windows", arch: "x64", package: windowsPackage }, selector, new Map([["publisher", key]]))
   const hash = yield* Effect.sync(() => createHash("sha256"))
   const size = yield* fs.stream(options.artifact).pipe(Stream.runFoldEffect(0, (count, chunk) => Effect.gen(function* () {
     if (count + chunk.length > offer.release.bytes) return yield* new ApplicationUpdateFailed({ message: "The installer size does not match its signed release." })

@@ -2,15 +2,30 @@ import { MagnitudeHealthResponseSchema } from "@magnitudedev/acn-protocol"
 export { MachineFormFactor, MachineIdentity, MachineIdentityObservation } from "@magnitudedev/acn-protocol"
 import { Schema } from "effect"
 import { ApplicationUpdateState, LoginStartupState } from "@magnitudedev/acn-protocol"
-export { ApplicationUpdateState, ApplicationUpdateUnavailableKind, LoginStartupState, HuggingFaceArtifactSelectorSchema, HuggingFaceRepositoryIdSchema, type HuggingFaceArtifactSelector, type HuggingFaceRepositoryId } from "@magnitudedev/acn-protocol"
+export {
+  ApplicationUpdateState,
+  ApplicationUpdateAvailableVersions,
+  ApplicationUpdateDowngradeMode,
+  ApplicationUpdateUnavailableKind,
+  LoginStartupState,
+  HuggingFaceArtifactSelectorSchema,
+  HuggingFaceRepositoryIdSchema,
+  type HuggingFaceArtifactSelector,
+  type HuggingFaceRepositoryId,
+} from "@magnitudedev/acn-protocol"
 
 export const AppearancePreference = Schema.Literal("system", "light", "dark")
 export type AppearancePreference = typeof AppearancePreference.Type
 
-export const ApplicationUpdateAction = Schema.Literal("status", "check", "download", "install", "discard")
+export const ApplicationUpdateAction = Schema.Literal("status", "check", "download", "install", "discard", "pin", "unpin")
 export type ApplicationUpdateAction = typeof ApplicationUpdateAction.Type
 export class ApplicationUpdateControlFailed extends Schema.TaggedError<ApplicationUpdateControlFailed>()("ApplicationUpdateControlFailed", { message: Schema.String }) {}
-export const ApplicationUpdateRequest = Schema.Struct({ version: Schema.Literal(1), update: ApplicationUpdateAction })
+export const ApplicationUpdateRequest = Schema.Struct({
+  version: Schema.Literal(1),
+  update: ApplicationUpdateAction,
+  targetVersion: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+})
+export type ApplicationUpdateRequest = typeof ApplicationUpdateRequest.Type
 export const ApplicationUpdateReply = Schema.Union(Schema.TaggedStruct("Update", { state: ApplicationUpdateState }), ApplicationUpdateControlFailed)
 
 export class Starting extends Schema.TaggedClass<Starting>()("Starting", {

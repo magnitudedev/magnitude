@@ -57,6 +57,7 @@ export const UpdateRequestFields = Schema.Struct({
   distro_version: Schema.optionalWith(PlatformVersion, { as: "Option", exact: true }),
   owner: Schema.optionalWith(UpdateOwner, { as: "Option", exact: true }),
   reason: Schema.optionalWith(UpdateCheckReason, { as: "Option", exact: true }),
+  pinned: Schema.optionalWith(Schema.Literal("1"), { as: "Option", exact: true }),
   outcome: Schema.optionalWith(UpdateOutcomeKind, { as: "Option", exact: true }),
   outcome_version: Schema.optionalWith(Version, { as: "Option", exact: true }),
   outcome_reason: Schema.optionalWith(UpdateOutcomeReason, { as: "Option", exact: true }),

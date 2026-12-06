@@ -48,7 +48,7 @@ vi.mock("@magnitudedev/release/hosted-update", async importOriginal => {
 })
 
 const store = (outcome: Option.Option<UpdateOutcome>, reported: Ref.Ref<number>): PreparedUpdateStore => ({
-  outcome: Effect.succeed(outcome), markOutcomeReported: Ref.update(reported, n => n + 1), recordOutcome: () => Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
+  outcome: Effect.succeed(outcome), previousVersion: Effect.succeed(Option.none()), markOutcomeReported: Ref.update(reported, n => n + 1), recordOutcome: () => Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
   read: Effect.succeed(Option.none()), prepare: () => Effect.void, verify: () => Effect.die("unused"), recordAttempt: () => Effect.void,
   recordFailure: () => Effect.void, complete: () => Effect.void, discard: Effect.void, removeAbandonedTransfers: Effect.void,
 })
@@ -390,7 +390,7 @@ describe("hosted update inference engine pre-staging", () => {
     try {
       await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         const preparedStore = store(Option.none(), yield* Ref.make(0))
-        const prefs = { read: Effect.succeed(true), write: () => Effect.void }
+        const prefs = { read: Effect.succeed({ autoDownload: true, pinnedVersion: Option.none() }), write: () => Effect.void, writePinnedVersion: () => Effect.void }
 
         // 1. Cancel auto-download mid-icn-base download -> transitions back to Available, then manual download completes to Ready.
         let engineHit = yield* Deferred.make<void>()

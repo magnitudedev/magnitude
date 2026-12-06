@@ -18,7 +18,7 @@ pub use advance::{
 pub use bank::{BankComponent, recurrent_bank_bytes};
 pub use domain::{
     HistoryDomainId, HistoryDomainKind, HistoryDomainLayout, HistoryDomainPlan, HistoryReads,
-    HistorySource, produced_domain, slab_regions, state_bytes,
+    HistorySource, chained_window_state_bytes, produced_domain, slab_regions, state_bytes,
 };
 pub use mesh::{
     MeshAdvanceResolution, MeshCheckpoint, MeshOwnedAdvance, MeshOwnedTailRelocation,

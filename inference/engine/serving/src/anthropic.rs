@@ -28,7 +28,7 @@ use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outco
 use crate::error::{ApiError, ServingError, insert_retry_after};
 use crate::sampling::{SamplingRequest, sampling};
 use crate::source::{GenerationEvent, GenerationStream};
-use crate::{Serving, media};
+use crate::{Serving, media, wire};
 
 const LOCAL_THINKING_SIGNATURE: &str = "magnitude-local-v1";
 
@@ -57,15 +57,15 @@ mod schema {
         #[schema(nullable = false)]
         pub system: Option<SystemPrompt>,
         pub max_tokens: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub stop_sequences: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub stream: bool,
         pub temperature: Option<f32>,
         pub top_p: Option<f32>,
         pub top_k: Option<u32>,
-        pub seed: Option<u32>,
-        #[serde(default)]
+        pub seed: Option<i64>,
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub tools: Vec<Tool>,
         #[schema(nullable = false)]
         pub tool_choice: Option<AnthropicToolChoice>,
@@ -89,7 +89,7 @@ mod schema {
         #[serde(default)]
         #[schema(nullable = false)]
         pub system: Option<SystemPrompt>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::null_as_default")]
         pub tools: Vec<Tool>,
         #[schema(nullable = false)]
         pub tool_choice: Option<AnthropicToolChoice>,
@@ -176,7 +176,7 @@ mod schema {
             tool_use_id: String,
             #[schema(nullable = false)]
             content: Option<ToolResultContent>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             #[serde(rename = "is_error")]
             _is_error: bool,
             #[serde(default)]
@@ -236,16 +236,16 @@ mod schema {
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum AnthropicToolChoice {
         Auto {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             disable_parallel_tool_use: bool,
         },
         Any {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             disable_parallel_tool_use: bool,
         },
         Tool {
             name: String,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "wire::null_as_default")]
             disable_parallel_tool_use: bool,
         },
         None,
@@ -519,23 +519,23 @@ fn context(system: Option<SystemPrompt>, messages: Vec<Message>) -> Result<Conve
                     .map(|SystemBlock::Text { text, .. }| text)
                     .collect(),
             };
-            let had_blocks = !blocks.is_empty();
-            let blocks = project_system(blocks);
-            if had_blocks && blocks.is_empty() {
-                // The entire system content was attribution metadata.
-                None
-            } else {
-                let text = blocks.join("\n");
-                crate::chat::require_non_empty(&text, "system")?;
-                Some(text)
-            }
+            let blocks = project_system(blocks)
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>();
+            (!blocks.is_empty()).then(|| blocks.join("\n"))
         }
     };
     let mut entries = Vec::new();
     let mut messages = messages.into_iter().peekable();
     while let Some(message) = messages.next() {
         match message.role {
-            Role::System => entries.push(Entry::User(system_role_content(message.content)?)),
+            Role::System => {
+                let parts = system_role_content(message.content)?;
+                if !parts.is_empty() {
+                    entries.push(Entry::User(parts));
+                }
+            }
             Role::User => entries.push(Entry::User(user_content(message.content)?)),
             Role::Assistant => {
                 let (reasoning, text, calls) = assistant_content(message.content)?;
@@ -589,18 +589,6 @@ fn context(system: Option<SystemPrompt>, messages: Vec<Message>) -> Result<Conve
     Conversation::new(system, entries).map_err(invalid)
 }
 
-fn nonempty_text(text: String, field: &str) -> Result<String, ApiError> {
-    crate::chat::require_non_empty(&text, field)?;
-    Ok(text)
-}
-
-fn nonempty_parts<T>(values: Vec<T>, field: &str) -> Result<Vec<T>, ApiError> {
-    if values.is_empty() {
-        return Err(ApiError::invalid(format!("{field} must not be empty")));
-    }
-    Ok(values)
-}
-
 // System-role messages are the Anthropic protocol's mid-conversation operator
 // channel; Claude Code uses it to surface text the user typed mid-turn. Local
 // chat templates have no mid-sequence system turn and canonical context
@@ -611,7 +599,9 @@ fn system_role_content(content: Content) -> Result<Vec<UserPart>, ApiError> {
     for block in blocks(content) {
         match block {
             ContentBlock::Text { text, .. } => {
-                values.push(UserPart::Text(nonempty_text(text, "system message text")?))
+                if !text.is_empty() {
+                    values.push(UserPart::Text(text));
+                }
             }
             _ => {
                 return Err(ApiError::invalid(
@@ -620,7 +610,7 @@ fn system_role_content(content: Content) -> Result<Vec<UserPart>, ApiError> {
             }
         }
     }
-    nonempty_parts(values, "system message content")
+    Ok(values)
 }
 
 enum UserContentBlock {
@@ -657,7 +647,9 @@ fn user_content(content: Content) -> Result<Vec<UserPart>, ApiError> {
     for block in blocks(content) {
         match UserContentBlock::parse(block, "invalid content block for a user message")? {
             UserContentBlock::Text(text) => {
-                values.push(UserPart::Text(nonempty_text(text, "user text")?))
+                if !text.is_empty() {
+                    values.push(UserPart::Text(text));
+                }
             }
             UserContentBlock::Image(source) => values.push(UserPart::Image(image(source)?)),
             UserContentBlock::ToolResult { .. } => {
@@ -667,7 +659,7 @@ fn user_content(content: Content) -> Result<Vec<UserPart>, ApiError> {
             }
         }
     }
-    nonempty_parts(values, "user content")
+    Ok(values)
 }
 
 type AssistantContent = (Option<String>, Option<String>, Vec<ToolCall>);
@@ -702,11 +694,7 @@ fn assistant_content(content: Content) -> Result<AssistantContent, ApiError> {
             }
         }
     }
-    Ok((
-        joined(reasoning, "assistant thinking")?,
-        joined(text, "assistant text")?,
-        calls,
-    ))
+    Ok((joined(reasoning), joined(text), calls))
 }
 
 type ToolResults = (BTreeMap<String, Vec<ToolResultPart>>, Vec<UserPart>);
@@ -728,19 +716,28 @@ fn tool_results(content: Content) -> Result<ToolResults, ApiError> {
                 let values = match content {
                     None => Vec::new(),
                     Some(ToolResultContent::Text(text)) => {
-                        vec![ToolResultPart::Text(nonempty_text(text, "tool result")?)]
+                        if text.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![ToolResultPart::Text(text)]
+                        }
                     }
-                    Some(ToolResultContent::Blocks(blocks)) => blocks
-                        .into_iter()
-                        .map(|block| match block {
-                            ToolResultBlock::Text { text, .. } => Ok(ToolResultPart::Text(
-                                nonempty_text(text, "tool result text")?,
-                            )),
-                            ToolResultBlock::Image { source, .. } => {
-                                Ok(ToolResultPart::Image(image(source)?))
+                    Some(ToolResultContent::Blocks(blocks)) => {
+                        let mut parts = Vec::new();
+                        for block in blocks {
+                            match block {
+                                ToolResultBlock::Text { text, .. } => {
+                                    if !text.is_empty() {
+                                        parts.push(ToolResultPart::Text(text));
+                                    }
+                                }
+                                ToolResultBlock::Image { source, .. } => {
+                                    parts.push(ToolResultPart::Image(image(source)?));
+                                }
                             }
-                        })
-                        .collect::<Result<Vec<_>, ApiError>>()?,
+                        }
+                        parts
+                    }
                 };
                 if results.insert(tool_use_id.clone(), values).is_some() {
                     return Err(ApiError::invalid(format!(
@@ -748,10 +745,11 @@ fn tool_results(content: Content) -> Result<ToolResults, ApiError> {
                     )));
                 }
             }
-            UserContentBlock::Text(text) => trailing_content.push(UserPart::Text(nonempty_text(
-                text,
-                "user text after tool results",
-            )?)),
+            UserContentBlock::Text(text) => {
+                if !text.is_empty() {
+                    trailing_content.push(UserPart::Text(text));
+                }
+            }
             UserContentBlock::Image(source) => {
                 trailing_content.push(UserPart::Image(image(source)?))
             }
@@ -770,12 +768,9 @@ fn blocks(content: Content) -> Vec<ContentBlock> {
     }
 }
 
-fn joined(values: Vec<String>, field: &str) -> Result<Option<String>, ApiError> {
-    if values.is_empty() {
-        Ok(None)
-    } else {
-        nonempty_text(values.join(""), field).map(Some)
-    }
+fn joined(values: Vec<String>) -> Option<String> {
+    let text = values.concat();
+    (!text.is_empty()).then_some(text)
 }
 
 fn image(source: ImageSource) -> Result<magnitude_chat::request::ImageInput, ApiError> {

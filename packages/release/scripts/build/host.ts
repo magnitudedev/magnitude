@@ -5,7 +5,8 @@ import { stageCliOnlyPayload } from "./cli-only"
 import { buildLinuxDesktopInstaller } from "./desktop-linux"
 import { linuxPackageFormats } from "../../src/linux-package"
 import { buildWindowsDesktopInstaller } from "./desktop-windows"
-import { signWindowsCode } from "./windows-signing"
+import { verifyWindowsPeBinary } from "./windows-pe"
+import { signWindowsCode, windowsSigning } from "./windows-signing"
 import { BunContext } from "@effect/platform-bun"
 import { buildDesktopDmg, validateDesktopDistribution } from "../apple/desktop"
 import { appleSigning, signAppleCode, appleCommand, verifyNotaryCredentials } from "../apple/signing"
@@ -145,6 +146,40 @@ export const smokeHostArchives = async (
         await run(["/usr/bin/codesign", "--verify", "--strict", "-R", `=${appleRequirement(identifier, signing.team)}`, resolve(cliOnlyRoot, file)])
       }
       if (signing.mode === "developer-id") await runAppleBuild(appleCommand("/usr/bin/xcrun", "stapler", "validate", app))
+    }
+    if (host.id === "windows-x64-msvc") {
+      const requireSigned = (await Effect.runPromise(windowsSigning)).mode === "artifact-signing"
+      await verifyWindowsPeBinary(resolve(cliRoot, "bin/magnitude-cli.exe"), {
+        requireSigned,
+        requireEmbeddedSigned: requireSigned,
+        requireVersionInfo: true,
+        requireManifest: true,
+        expectedOriginalFilename: "magnitude-cli.exe",
+      })
+      await verifyWindowsPeBinary(resolve(acnRoot, acnExecutableRelativePath(host.id)), {
+        requireSigned,
+        requireEmbeddedSigned: requireSigned,
+        requireVersionInfo: true,
+        requireManifest: true,
+        expectedOriginalFilename: `${ACN_EXECUTABLE_NAME}.exe`,
+      })
+      await verifyWindowsPeBinary(resolve(cliOnlyRoot, "magnitude-launcher.exe"), {
+        requireSigned,
+        requireVersionInfo: true,
+        requireManifest: true,
+        expectedOriginalFilename: "magnitude-launcher.exe",
+      })
+      await verifyWindowsPeBinary(resolve(cliOnlyRoot, "desktop-host.node"), {
+        requireSigned,
+        requireVersionInfo: true,
+        expectedOriginalFilename: "desktop-host.node",
+      })
+      await verifyWindowsPeBinary(resolve(icnRoot, inferenceExecutablePath(host)), {
+        requireSigned,
+        requireVersionInfo: true,
+        requireManifest: true,
+        expectedOriginalFilename: "magnitude-inference.exe",
+      })
     }
   } finally {
     await Effect.runPromise(Effect.tryPromise(() => rm(root, { recursive: true, force: true })).pipe(
@@ -401,7 +436,7 @@ export const buildHostArtifacts = async (
 
     if (host.id === "windows-x64-msvc") {
       // NVIDIA's NVRTC and Microsoft's CRT are redistributed unmodified.
-      await Effect.runPromise(Effect.forEach([cli, acn], signWindowsCode, { discard: true }).pipe(Effect.provide(BunContext.layer)))
+      await Effect.runPromise(Effect.forEach([cli, acn], file => signWindowsCode(file), { discard: true }).pipe(Effect.provide(BunContext.layer)))
       const guard = resolve(output, ".desktop-build", "MagnitudeInstallGuard.dll")
       await run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
         resolve(PROJECT_ROOT, "packages/release/scripts/build/windows-installer.ps1"), "-Output", guard])

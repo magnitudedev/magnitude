@@ -22,13 +22,14 @@ use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::ModelInstanceController;
 use magnitude_service_contracts::models::{
     CandidateInspection, CandidateInspectionProgressSink, CandidateInspectionRequest,
-    DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning, ExploreCatalog,
-    ExploreResponse, LocalModelRemoval, LocalModels, LocalModelsConfiguration, LocalModelsResponse,
-    ModelAssessment, ModelAssessments, ModelAssessmentsInvalidation, ModelAssessmentsSnapshot,
-    ModelCandidate, ModelCandidates, ModelDomainInvalidation, ModelDownload, ModelDownloadId,
-    ModelDownloadState, ModelDownloads, ModelDownloadsInvalidation, ModelDownloadsResponse,
-    ModelId, ModelInstance, ModelInstanceId, ModelInstanceLifecycle, ModelInstancesInvalidation,
-    ModelInstancesSnapshot, ModelLoadPlan, StartModelDownloadRequest, StartModelDownloadResponse,
+    ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, DrafterCandidatesRequest,
+    DrafterCandidatesResponse, DrafterPruning, ExploreCatalog, ExploreResponse, LocalModelRemoval,
+    LocalModels, LocalModelsConfiguration, LocalModelsResponse, ModelAssessment, ModelAssessments,
+    ModelAssessmentsInvalidation, ModelAssessmentsSnapshot, ModelCandidate, ModelCandidates,
+    ModelDomainInvalidation, ModelDownload, ModelDownloadId, ModelDownloadState, ModelDownloads,
+    ModelDownloadsInvalidation, ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId,
+    ModelInstanceLifecycle, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadPlan,
+    StartModelDownloadRequest, StartModelDownloadResponse,
 };
 use magnitude_service_contracts::{
     DeviceSelectionMode, HardwareDeviceController, HardwareDeviceSelection, HardwareProvider,
@@ -692,7 +693,52 @@ impl LocalModels for SwappableRuntime {
         configuration: LocalModelsConfiguration,
     ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
         let active = self.active();
-        Box::pin(async move { active.model_services.local.configure(configuration).await })
+        Box::pin(async move {
+            let previous_contexts: std::collections::BTreeMap<ModelId, ContextChoice> = active
+                .model_services
+                .local
+                .configuration()
+                .await
+                .map(|cfg| {
+                    cfg.contexts
+                        .into_iter()
+                        .map(|entry| (entry.model_id, entry.context))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let updated = active.model_services.local.configure(configuration).await?;
+            let next_contexts: std::collections::BTreeMap<ModelId, ContextChoice> = updated
+                .contexts
+                .iter()
+                .map(|entry| (entry.model_id.clone(), entry.context))
+                .collect();
+            let mut changed_models = std::collections::BTreeSet::new();
+            for (model_id, choice) in &previous_contexts {
+                if next_contexts
+                    .get(model_id)
+                    .copied()
+                    .unwrap_or(ContextChoice::Auto)
+                    != *choice
+                {
+                    changed_models.insert(model_id.clone());
+                }
+            }
+            for (model_id, choice) in &next_contexts {
+                if previous_contexts
+                    .get(model_id)
+                    .copied()
+                    .unwrap_or(ContextChoice::Auto)
+                    != *choice
+                {
+                    changed_models.insert(model_id.clone());
+                }
+            }
+            for model_id in changed_models {
+                active.instances.cancel_optimizations_for(&model_id);
+                active.instances.release_idle_model(model_id).await;
+            }
+            Ok(updated)
+        })
     }
 
     fn list_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
@@ -794,6 +840,14 @@ impl ModelCandidates for SwappableRuntime {
     ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>> {
         let active = self.active();
         Box::pin(async move { active.candidates.drafters(request).await })
+    }
+
+    fn contexts(
+        &self,
+        request: ContextCandidatesRequest,
+    ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>> {
+        let active = self.active();
+        Box::pin(async move { active.candidates.contexts(request).await })
     }
 
     fn assess_candidate(

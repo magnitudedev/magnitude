@@ -7,6 +7,7 @@ import {
   drafterReferenceArgument,
   huggingFaceFileOfModelId,
   isLocalPathReference,
+  parseContextArgument,
   parseDrafterArgument,
   parseHuggingFaceReference,
   parsePullReference,
@@ -108,6 +109,21 @@ describe("model references", () => {
     expect(parse("hf:owner/Model-GGUF/mtp.gguf")).toEqual({ _tag: "Lookup", reference: "hf:owner/Model-GGUF/mtp.gguf" })
     expect(drafterReferenceArgument({ _tag: "Embedded" })).toBe("built-in")
     expect(drafterReferenceArgument({ _tag: "Local", path: "/d.gguf" })).toBe("/d.gguf")
+  })
+
+  it("parses context window arguments (auto, k/m suffixes, exact integers >= 4096)", () => {
+    const parse = (input: string) => Effect.runSync(Effect.either(parseContextArgument(input)))
+    expect(parse("auto")).toEqual(Either.right({ _tag: "Auto" }))
+    expect(parse("AUTO")).toEqual(Either.right({ _tag: "Auto" }))
+    expect(parse("24k")).toEqual(Either.right({ _tag: "Fixed", tokens: 24_576 }))
+    expect(parse("64K")).toEqual(Either.right({ _tag: "Fixed", tokens: 65_536 }))
+    expect(parse("1m")).toEqual(Either.right({ _tag: "Fixed", tokens: 1_048_576 }))
+    expect(parse("4096")).toEqual(Either.right({ _tag: "Fixed", tokens: 4_096 }))
+    expect(parse("131072")).toEqual(Either.right({ _tag: "Fixed", tokens: 131_072 }))
+    expect(Either.isLeft(parse("2048"))).toBe(true)
+    expect(Either.isLeft(parse("2k"))).toBe(true)
+    expect(Either.isLeft(parse("0"))).toBe(true)
+    expect(Either.isLeft(parse("abc"))).toBe(true)
   })
 
   it("decodes canonical model IDs and rejects legacy or malformed IDs", () => {

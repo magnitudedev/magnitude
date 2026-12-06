@@ -37,7 +37,7 @@ use magnitude_chat::{
 use magnitude_executor::{
     assessment::{
         assess_execution_fit_with_priced_bank, estimate_execution, lookahead, performance_depths,
-        pool, streamed_layers, stage_timer, AssessmentError, DecodeDemand, PricedBankContext,
+        pool, streamed_layers, stage_timer, AssessmentError, PricedBankContext,
         SizingScope, StructuralCharge, AssessmentRequest,
         ExecutionAssessment, ExecutionFit, ExecutionShortfall,
         ExecutorCosts, ExpertShares, PerformanceEstimate, PreparedDemands, PreparedExecutionAssessment,
@@ -634,21 +634,32 @@ pub enum PreparedModelAssessment {
     },
 }
 
-/// The smallest context a model is served at when its trained limit allows
-/// more: a coding harness's prompt and tools alone fill much of 16K.
+/// The smallest context a model is served at automatically when its trained
+/// limit allows more: a coding harness's prompt and tools alone fill much of 16K.
 pub const SERVED_CONTEXT_FLOOR: u32 = 32_768;
 
-/// The contexts a model trained for `context_limit` tokens may be served at,
-/// largest first: the limit, then every power of two below it down to
-/// [`SERVED_CONTEXT_FLOOR`]. A model trained for less than the floor is
-/// served only at its limit. Tiers rather than the exact largest context
-/// keep the served context stable when a build's footprint shifts slightly.
-pub fn served_contexts(context_limit: u32) -> Vec<u32> {
+/// The smallest user-selectable context rung when a model's trained limit allows
+/// more: matches the service's minimum external serving context.
+pub const MINIMUM_CONTEXT_TOKENS: u32 = 4_096;
+
+/// All selectable context rungs for a model trained for `context_limit` tokens,
+/// largest first: `context_limit`, then every power of two (`2^k`) and half-step
+/// (`3 * 2^(k-1)`, from `12K` upward) strictly below it down to
+/// [`MINIMUM_CONTEXT_TOKENS`]. A model trained for at most
+/// [`MINIMUM_CONTEXT_TOKENS`] has only its limit.
+pub fn context_rungs(context_limit: u32) -> Vec<u32> {
     let mut contexts = vec![context_limit];
-    let mut tier = SERVED_CONTEXT_FLOOR;
+    let mut tier = MINIMUM_CONTEXT_TOKENS;
     let mut below = Vec::new();
     while tier < context_limit {
         below.push(tier);
+        if tier >= 8_192 {
+            if let Some(half) = tier.checked_add(tier / 2) {
+                if half < context_limit {
+                    below.push(half);
+                }
+            }
+        }
         match tier.checked_mul(2) {
             Some(next) => tier = next,
             None => break,
@@ -656,6 +667,30 @@ pub fn served_contexts(context_limit: u32) -> Vec<u32> {
     }
     contexts.extend(below.into_iter().rev());
     contexts
+}
+
+/// The contexts a model trained for `context_limit` tokens may be served at
+/// automatically, largest first: every rung of [`context_rungs`] at or above
+/// [`SERVED_CONTEXT_FLOOR`]. A model trained for less than the floor is served
+/// only at its limit.
+pub fn served_contexts(context_limit: u32) -> Vec<u32> {
+    let mut contexts: Vec<u32> = context_rungs(context_limit)
+        .into_iter()
+        .filter(|&tier| tier >= SERVED_CONTEXT_FLOOR)
+        .collect();
+    if contexts.is_empty() {
+        contexts.push(context_limit);
+    }
+    contexts
+}
+
+/// Assessment outcome for one candidate context rung on a prepared package.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextRungAssessment {
+    pub tokens: u32,
+    pub execution: ModelExecution,
+    pub drafter: DrafterVerdict,
+    pub mesh: Option<MeshAssessmentSummary>,
 }
 
 /// Complete a prepared model against stable capacity at the largest of its
@@ -673,7 +708,21 @@ pub fn finish_model_assessment(
     performance_depths: &[u32],
     sequences: u32,
 ) -> Result<ModelAssessment, ModelAssessmentError> {
-    let (facts, execution, tiers) = match prepared {
+    finish_model_assessment_at_tiers(prepared, setup, None, performance_depths, sequences)
+}
+
+/// Complete a prepared model against stable capacity over an explicit tier list
+/// (`tiers_override`, largest first) without invalidating or re-preparing the
+/// cached [`PreparedModelAssessment`]. When `tiers_override` is `None`, uses
+/// the preparation's default automatic tiers.
+pub fn finish_model_assessment_at_tiers(
+    prepared: &PreparedModelAssessment,
+    setup: &AssessmentSetup,
+    tiers_override: Option<&[u32]>,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<ModelAssessment, ModelAssessmentError> {
+    let (facts, execution, prepared_tiers) = match prepared {
         PreparedModelAssessment::Unsupported {
             unsupported,
             fingerprint,
@@ -683,10 +732,14 @@ pub fn finish_model_assessment(
                 fingerprint: fingerprint.clone(),
             });
         }
-        PreparedModelAssessment::Planned { facts, execution, tiers } => (&**facts, &**execution, tiers),
+        PreparedModelAssessment::Planned {
+            facts,
+            execution,
+            tiers,
+        } => (&**facts, &**execution, tiers),
     };
+    let tiers = tiers_override.unwrap_or(prepared_tiers.as_slice());
     let _scope = SizingScope::enter();
-    let definition = execution.definition();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
     let priced_bank = match &setup.measurements {
@@ -698,6 +751,137 @@ pub fn finish_model_assessment(
             .map_err(ModelAssessmentError::Assessment)?,
         _ => None,
     };
+    let (drafter, mesh, model_execution) = finish_tiers(
+        facts,
+        execution,
+        setup,
+        tiers,
+        performance_depths,
+        sequences,
+        pricing,
+        priced_bank.as_ref(),
+    )?;
+    Ok(ModelAssessment::Assessed {
+        facts: facts.with_drafter(drafter).with_mesh(mesh),
+        execution: model_execution,
+    })
+}
+
+/// Evaluate every selectable context rung in [`context_rungs`] for a prepared
+/// model in one pass, reusing the prepared outlines and [`PricedBankContext`].
+/// Returns `None` if the prepared package is `Unsupported`.
+pub fn assess_context_rungs(
+    prepared: &PreparedModelAssessment,
+    setup: &AssessmentSetup,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<Option<Vec<ContextRungAssessment>>, ModelAssessmentError> {
+    let (facts, execution) = match prepared {
+        PreparedModelAssessment::Unsupported { .. } => return Ok(None),
+        PreparedModelAssessment::Planned {
+            facts, execution, ..
+        } => (&**facts, &**execution),
+    };
+    let _scope = SizingScope::enter();
+    let structure = &setup.structure;
+    let pricing = structure.selected.graph_cost;
+    let priced_bank = match &setup.measurements {
+        Measurements::Measured {
+            costs,
+            streamed: Priced::Measured(figures),
+            ..
+        } => PricedBankContext::new(execution, costs, figures)
+            .map_err(ModelAssessmentError::Assessment)?,
+        _ => None,
+    };
+    let rungs = context_rungs(facts.context_limit);
+    let mut results = Vec::with_capacity(rungs.len());
+    for tokens in rungs {
+        let single = [tokens];
+        let (drafter, mesh, model_execution) = finish_tiers(
+            facts,
+            execution,
+            setup,
+            &single,
+            performance_depths,
+            sequences,
+            pricing,
+            priced_bank.as_ref(),
+        )?;
+        results.push(ContextRungAssessment {
+            tokens,
+            execution: model_execution,
+            drafter,
+            mesh,
+        });
+    }
+    Ok(Some(results))
+}
+
+/// Find the largest context rung strictly below [`SERVED_CONTEXT_FLOOR`] that
+/// fits on `setup`, for hinting rescue options when automatic assessment
+/// returns `DoesNotFit`. Returns `None` if the model is unsupported, has no
+/// rungs below the floor, or does not fit even at the smallest rung.
+pub fn assess_tight_fit_context(
+    prepared: &PreparedModelAssessment,
+    setup: &AssessmentSetup,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Result<Option<ModelExecution>, ModelAssessmentError> {
+    let (facts, execution) = match prepared {
+        PreparedModelAssessment::Unsupported { .. } => return Ok(None),
+        PreparedModelAssessment::Planned {
+            facts, execution, ..
+        } => (&**facts, &**execution),
+    };
+    let below_floor: Vec<u32> = context_rungs(facts.context_limit)
+        .into_iter()
+        .filter(|&tier| tier < SERVED_CONTEXT_FLOOR)
+        .collect();
+    if below_floor.is_empty() {
+        return Ok(None);
+    }
+    let _scope = SizingScope::enter();
+    let structure = &setup.structure;
+    let pricing = structure.selected.graph_cost;
+    let priced_bank = match &setup.measurements {
+        Measurements::Measured {
+            costs,
+            streamed: Priced::Measured(figures),
+            ..
+        } => PricedBankContext::new(execution, costs, figures)
+            .map_err(ModelAssessmentError::Assessment)?,
+        _ => None,
+    };
+    let (_, _, model_execution) = finish_tiers(
+        facts,
+        execution,
+        setup,
+        &below_floor,
+        performance_depths,
+        sequences,
+        pricing,
+        priced_bank.as_ref(),
+    )?;
+    match model_execution {
+        fits @ ModelExecution::Fits { .. } => Ok(Some(fits)),
+        ModelExecution::DoesNotFit(_) => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_tiers(
+    facts: &ModelFacts<PreparedDrafter>,
+    execution: &PreparedExecutionAssessment,
+    setup: &AssessmentSetup,
+    tiers: &[u32],
+    performance_depths: &[u32],
+    sequences: u32,
+    pricing: GraphPricing,
+    priced_bank: Option<&PricedBankContext>,
+) -> Result<(DrafterVerdict, Option<MeshAssessmentSummary>, ModelExecution), ModelAssessmentError> {
+    let definition = execution.definition();
+    let structure = &setup.structure;
     let served = served_tier(tiers.len(), |index| {
         let tier = tiers[index];
         let fit = assess_execution_fit_with_priced_bank(
@@ -706,7 +890,7 @@ pub fn finish_model_assessment(
             pricing,
             &structure.topology,
             &structure.status,
-            priced_bank.as_ref(),
+            priced_bank,
         )
         .map_err(ModelAssessmentError::Assessment)?;
         Ok::<_, ModelAssessmentError>(match fit {
@@ -727,21 +911,18 @@ pub fn finish_model_assessment(
                     sequences,
                 ) {
                     let drafter = facts.drafter.verdict(execution, mesh_fit.fit_context_tokens, pricing)?;
-                    let facts = facts.with_drafter(drafter).with_mesh(Some(mesh_summary));
-                    return Ok(ModelAssessment::Assessed {
-                        facts,
-                        execution: ModelExecution::Fits {
+                    return Ok((
+                        drafter,
+                        Some(mesh_summary),
+                        ModelExecution::Fits {
                             fit: mesh_fit,
                             residency: mesh_residency,
                         },
-                    });
+                    ));
                 }
             }
-            let facts = facts.with_drafter(facts.drafter.verdict(execution, tier, pricing)?);
-            return Ok(ModelAssessment::Assessed {
-                facts,
-                execution: ModelExecution::DoesNotFit(shortfall),
-            });
+            let drafter = facts.drafter.verdict(execution, tier, pricing)?;
+            return Ok((drafter, None, ModelExecution::DoesNotFit(shortfall)));
         }
     };
     let request = AssessmentRequest {
@@ -773,7 +954,7 @@ pub fn finish_model_assessment(
                         };
                         Ok(Some([projected, floor_held.clone()]))
                     },
-                    priced_bank.as_ref(),
+                    priced_bank,
                 )?;
                 ModelResidency::Streamed {
                     performance,
@@ -808,11 +989,7 @@ pub fn finish_model_assessment(
     } else {
         None
     };
-    let facts = facts.with_drafter(drafter).with_mesh(mesh);
-    Ok(ModelAssessment::Assessed {
-        facts,
-        execution: ModelExecution::Fits { fit, residency },
-    })
+    Ok((drafter, mesh, ModelExecution::Fits { fit, residency }))
 }
 
 fn scale_performance_speed(perf: &mut Performance, factor: f64) {
@@ -3110,20 +3287,42 @@ mod tests {
     }
 
     #[test]
-    fn served_contexts_are_the_limit_then_powers_of_two_to_the_floor() {
+    fn context_rungs_and_served_contexts_share_one_half_step_ladder() {
+        assert_eq!(
+            context_rungs(262_144),
+            vec![
+                262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 24_576, 16_384, 12_288,
+                8_192, 4_096,
+            ]
+        );
         assert_eq!(
             served_contexts(262_144),
-            vec![262_144, 131_072, 65_536, 32_768]
+            vec![262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768]
         );
         assert_eq!(
             served_contexts(1_048_576),
-            vec![1_048_576, 524_288, 262_144, 131_072, 65_536, 32_768]
+            vec![
+                1_048_576, 786_432, 524_288, 393_216, 262_144, 196_608, 131_072, 98_304, 65_536,
+                49_152, 32_768,
+            ]
         );
         assert_eq!(served_contexts(40_960), vec![40_960, 32_768]);
-        assert_eq!(served_contexts(131_000), vec![131_000, 65_536, 32_768]);
+        assert_eq!(
+            context_rungs(40_960),
+            vec![40_960, 32_768, 24_576, 16_384, 12_288, 8_192, 4_096]
+        );
+        assert_eq!(
+            served_contexts(131_000),
+            vec![131_000, 98_304, 65_536, 49_152, 32_768]
+        );
         assert_eq!(served_contexts(SERVED_CONTEXT_FLOOR), vec![SERVED_CONTEXT_FLOOR]);
         assert_eq!(served_contexts(8_192), vec![8_192]);
+        assert_eq!(context_rungs(8_192), vec![8_192, 4_096]);
+        assert_eq!(context_rungs(4_096), vec![4_096]);
+        assert_eq!(context_rungs(2_048), vec![2_048]);
         assert_eq!(served_contexts(u32::MAX).last(), Some(&SERVED_CONTEXT_FLOOR));
+        assert_eq!(context_rungs(u32::MAX).last(), Some(&MINIMUM_CONTEXT_TOKENS));
+        assert!(context_rungs(u32::MAX).windows(2).all(|pair| pair[0] > pair[1]));
         assert!(served_contexts(u32::MAX).windows(2).all(|pair| pair[0] > pair[1]));
     }
 

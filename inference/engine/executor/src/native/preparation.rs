@@ -3832,6 +3832,27 @@ impl<'a> Preparation<'a> {
         let combine = self.bank_combine(slot, bank, layers, &bindings)?;
         let site = self.bank_site(slot, bank, &bindings)?;
         let gate_up = self.bank_gate_up(slot, bank, layers, &bindings)?;
+        let stage_host = if bank.tier > 0
+            && <magnitude_kernels::routed_stage_host::Entry as seismic::EntryContract>::contract_node_shape(
+                self.spec.backend(),
+            )
+            .is_ok()
+        {
+            let gate_elem = bank.record.gate.map_or(bank.record.up.resident, |g| g.resident);
+            Some(self.spec.fixed(
+                &bindings,
+                &[("K", bank.selected)],
+                magnitude_kernels::routed_stage_host::native_entry_with(
+                    magnitude_kernels::routed_stage_host::Elements {
+                        UG: gate_elem,
+                        UU: bank.record.up.resident,
+                        UD: bank.record.down.resident,
+                    },
+                ),
+            )?)
+        } else {
+            None
+        };
         /// Every tensor's kernel, or none where one is a count or a listing.
         fn formed<T>(kernels: crate::planning::RecordTensors<Option<T>>) -> Option<crate::planning::RecordTensors<T>> {
             kernels.try_map(|_, kernel| kernel.ok_or(())).ok()
@@ -3867,29 +3888,9 @@ impl<'a> Preparation<'a> {
             Some(None) => return Ok(None),
             gate_up => gate_up.flatten(),
         };
-        let stage_host = if bank.tier > 0
-            && <magnitude_kernels::routed_stage_host::Entry as seismic::EntryContract>::contract_node_shape(
-                self.spec.backend(),
-            )
-            .is_ok()
-        {
-            let gate_elem = bank.record.gate.map_or(bank.record.up.resident, |g| g.resident);
-            let Some(kernel) = self.spec.fixed(
-                &bindings,
-                &[("K", bank.selected)],
-                magnitude_kernels::routed_stage_host::native_entry_with(
-                    magnitude_kernels::routed_stage_host::Elements {
-                        UG: gate_elem,
-                        UU: bank.record.up.resident,
-                        UD: bank.record.down.resident,
-                    },
-                ),
-            )? else {
-                return Ok(None);
-            };
-            Some(kernel)
-        } else {
-            None
+        let stage_host = match stage_host {
+            Some(None) => return Ok(None),
+            stage_host => stage_host.flatten(),
         };
         Ok(Some(super::ExpertBankKernels {
             route,
@@ -5712,5 +5713,55 @@ mod tests {
             prefill_listings_in_demand(&def64, &load64, &prog64, cpu_properties(), false),
             vec![None]
         );
+    }
+
+    /// Regression check for Issue #371: `Preparation::bank` must visit
+    /// `routed_stage_host` before its count/listing early returns so both
+    /// `Mode::List` (`kernel_requests`) and `Mode::CountUntuned` (`Prepare`'s
+    /// census) collect it on discrete linked-tier backends (`Vulkan`, `Cuda`).
+    #[test]
+    fn bank_listing_collects_routed_stage_host_for_linked_tier() {
+        use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
+        use crate::planning::{HostTier, resident_layout};
+
+        let definition = qwen4exp_fixture_definition();
+        let manifest = streamed_experts_manifest(&definition);
+        let selection = ComponentSelection {
+            head: false,
+            vision: false,
+        };
+        for backend in [BackendName::Vulkan, BackendName::Cuda] {
+            let layout = resident_layout(crate::ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                selection,
+                layout,
+                PlannedMethod::Plain,
+                LIMITS,
+            )
+            .unwrap();
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap();
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap();
+            let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
+            let limits = TuningLimits::of(LIMITS, &load, &definition);
+            let requests = kernel_requests(backend, &programs, &definition, &load, limits).unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.entry == "routed_stage_host"),
+                "expected `routed_stage_host` in {backend:?} linked-tier listing"
+            );
+        }
     }
 }

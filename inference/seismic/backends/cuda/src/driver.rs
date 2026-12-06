@@ -261,6 +261,7 @@ driver! {
     host_device_pointer: unsafe extern "system" fn(*mut u64, *mut c_void, c_uint) -> ResultCode => "cuMemHostGetDevicePointer_v2",
     host_register: unsafe extern "system" fn(*mut c_void, usize, c_uint) -> ResultCode => "cuMemHostRegister_v2",
     host_unregister: unsafe extern "system" fn(*mut c_void) -> ResultCode => "cuMemHostUnregister",
+    memcpy_htod: unsafe extern "system" fn(u64, *const c_void, usize) -> ResultCode => "cuMemcpyHtoD_v2",
     module_load: unsafe extern "system" fn(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> ResultCode => "cuModuleLoadDataEx",
     module_unload: unsafe extern "system" fn(Handle) -> ResultCode => "cuModuleUnload",
     module_function: unsafe extern "system" fn(*mut Handle, Handle, *const c_char) -> ResultCode => "cuModuleGetFunction",
@@ -524,6 +525,11 @@ pub(crate) struct ContextInner {
     /// destroyed graph memory until the context is released, so this charge
     /// only grows while the context lives and drops inside `ScopedDrop`.
     graph_charge: std::sync::Mutex<(u64, Option<Charge>)>,
+    /// Live host bytes currently registered with `cuMemHostRegister` on this
+    /// context (`crate::registered::RegisteredBlock`), used alongside DXGI
+    /// `NON_LOCAL` usage to guard against counter lag when sizing WDDM host
+    /// tier headroom.
+    registered_host_bytes: std::sync::atomic::AtomicU64,
 }
 
 /// The retained primary context of one device ordinal.
@@ -572,6 +578,7 @@ impl Context {
             limit_calls: std::sync::atomic::AtomicUsize::new(0),
             stack_charges: std::sync::Mutex::new((0, Vec::new())),
             graph_charge: std::sync::Mutex::new((0, None)),
+            registered_host_bytes: std::sync::atomic::AtomicU64::new(0),
         }));
         context.transfer = {
             let _current = context.enter()?;
@@ -643,6 +650,20 @@ impl Context {
     /// device work is enqueued.
     pub(crate) fn enqueue(&self) -> &crate::enqueue::Enqueue {
         &self.driver.enqueue
+    }
+
+    pub(crate) fn record_registered_host_bytes(&self, bytes: u64) {
+        self.registered_host_bytes
+            .fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn release_registered_host_bytes(&self, bytes: u64) {
+        self.registered_host_bytes
+            .fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn registered_host_bytes(&self) -> u64 {
+        self.registered_host_bytes.load(AtomicOrdering::Relaxed)
     }
 
     /// Raises the per-thread stack the driver reserves for this device in
@@ -1943,13 +1964,35 @@ fn transfer_and_sync(
     )
 }
 
-/// Synchronous host copy into device memory at `pointer`, on the context's
-/// non-blocking transfer stream: it waits for nothing but itself (callers
+/// Upper byte bound for synchronous inline host-to-device uploads via
+/// `cuMemcpyHtoD_v2`. Tiny control-word writes (such as a 12-byte grid header
+/// or 4-byte window index) come from unpinned host slices and fit inside the
+/// driver's inline copy path without allocating async staging or recording a
+/// transfer-stream event on WDDM. Because every stream this backend creates is
+/// `CU_STREAM_NON_BLOCKING`, stream-0 `cuMemcpyHtoD_v2` never synchronizes
+/// against compute, fill, or transfer streams.
+pub(crate) const SMALL_SYNC_UPLOAD_BYTES: usize = 64;
+
+pub(crate) fn use_sync_small_upload(bytes: usize) -> bool {
+    bytes > 0 && bytes <= SMALL_SYNC_UPLOAD_BYTES
+}
+
+/// Synchronous host copy into device memory at `pointer`: tiny host writes
+/// (`<= SMALL_SYNC_UPLOAD_BYTES`) use synchronous `cuMemcpyHtoD_v2` to avoid
+/// unpinned async staging and event overhead on WDDM; larger uploads run on
+/// the context's non-blocking transfer stream (`transfer_and_sync`). Callers
 /// hold the destination's access fence, so no queued launch still reads or
-/// writes it).
+/// writes it.
 pub(crate) fn upload(context: &Context, pointer: u64, bytes: &[u8]) -> Result<(), DriverError> {
     if bytes.is_empty() {
         return Ok(());
+    }
+    if use_sync_small_upload(bytes.len()) {
+        let _current = context.enter()?;
+        return context.driver.check(
+            unsafe { (context.driver.memcpy_htod)(pointer, bytes.as_ptr().cast(), bytes.len()) },
+            "upload",
+        );
     }
     transfer_and_sync(context, "upload", "upload synchronization", || unsafe {
         context

@@ -4,6 +4,7 @@ const loadRuntime = () => import("./inference-runtime")
 
 const JSON_HELP = "Print one machine-readable JSON document"
 const DRAFTER_HELP = "auto (the preselected drafter), none, built-in, a model ID, a Hugging Face reference, or a GGUF path"
+const CONTEXT_HELP = "auto (largest fitting size at least 32K) or a context size such as 24k, 48k, 64k, or 1m"
 
 export const registerInferenceCommands = (program: Command): void => {
   program.command("hardware")
@@ -51,6 +52,7 @@ export const registerInferenceCommands = (program: Command): void => {
     .description("Download or update a model, or add a model from Hugging Face")
     .argument("<model>", "Model ID, Hugging Face link, or owner/repo[:QUANT]")
     .option("--drafter <drafter>", DRAFTER_HELP)
+    .option("--context <context>", CONTEXT_HELP)
     .option("--force", "Download a Hugging Face version that needs more memory than this computer can provide")
     .option("--only <component>", "Download only one missing component of a recommended model: projector (image input) or drafter")
     .option("--json", JSON_HELP)
@@ -83,6 +85,13 @@ export const registerInferenceCommands = (program: Command): void => {
     .option("--json", JSON_HELP)
     .action((modelId, drafter, options) => loadRuntime().then(({ execute, setModelDrafter }) =>
       execute(setModelDrafter(modelId, drafter, options))))
+  models.command("context")
+    .description("Show available context sizes for a model, or set one")
+    .argument("<model-id>", "Canonical model ID from `magnitude models list`")
+    .argument("[context]", CONTEXT_HELP)
+    .option("--json", JSON_HELP)
+    .action((modelId, context, options) => loadRuntime().then(({ execute, manageModelContext }) =>
+      execute(manageModelContext(modelId, context, options))))
   models.command("hide")
     .description("Hide a model found on this computer; its files are untouched")
     .argument("<model-id>", "Canonical model ID from `magnitude models list`")

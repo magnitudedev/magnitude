@@ -49,7 +49,10 @@ export const initializeServeUpdates = (runtime: ApplicationRuntime, profile: App
     const prepared = yield* preparation(runtime, profile, addon, owner)
     const source = yield* prepared.makeSource
     const pending = yield* reconcilePreparedUpdate(CLI_VERSION).pipe(Effect.provideService(PreparedUpdateStore, prepared.store))
-    return yield* makeApplicationUpdate(pending).pipe(Effect.provideService(ApplicationUpdateSource, source),
+    return yield* makeApplicationUpdate(pending, {
+      currentVersion: CLI_VERSION,
+      downgradeMode: runtime.layout === "Desktop" && process.platform === "linux" ? "LinuxTerminal" : "InPlace",
+    }).pipe(Effect.provideService(ApplicationUpdateSource, source),
       Effect.provideService(PreparedUpdateStore, prepared.store), Effect.provideService(UpdatePreferences, prepared.preferences))
   }).pipe(Effect.provide(privateFiles))
 }).pipe(Effect.provide(BunContext.layer), Effect.catchAll(() => Effect.succeed(unavailableApplicationUpdate("SetupFailed", "Application update setup could not be read."))))
@@ -101,9 +104,12 @@ export const makeAvailableNotice = (notify: (line: string) => Effect.Effect<void
     ? `Magnitude ${version} is available. Install it with \`magnitude update install\`.`
     : `Magnitude ${version} is available. Download it with \`magnitude update download\`.`)
 
-/** Gives `notice` each version offered while automatic downloads are off. */
+/** Gives `notice` each version offered while automatic downloads are off (never while pinned). */
 export const announceAvailableUpdates = (updates: ApplicationUpdate, notice: (version: string) => Effect.Effect<void>) => updates.changes.pipe(
-  Stream.filterMap(state => state.transfer._tag === "Available" && state.preference._tag === "Known" && !state.preference.autoDownload
+  Stream.filterMap(state => state.transfer._tag === "Available"
+    && state.preference._tag === "Known"
+    && Option.isNone(state.preference.pinnedVersion)
+    && !state.preference.autoDownload
     ? Option.some(state.transfer.version) : Option.none()),
   Stream.runForEach(notice))
 
@@ -254,7 +260,7 @@ export const idleInstallationSystem = (options: {
     yield* acquireApplicationMaintenance(options.stateDirectory)
     const continuation = yield* makeUnixProcessContinuation(options.addon)
     yield* acquireUpdateInstallationLease(options.stateDirectory)
-    const version = yield* completeLinuxForegroundUpdate(options.profile.dataDirectory, "Server").pipe(Effect.provideServiceEffect(PreparedUpdateStore, store), Effect.provide(nodeTerminalCommand))
+    const version = yield* completeLinuxForegroundUpdate(options.profile.dataDirectory, "Server", CLI_VERSION).pipe(Effect.provideServiceEffect(PreparedUpdateStore, store), Effect.provide(nodeTerminalCommand))
     yield* options.notify(`Installed Magnitude ${version}. Restarting.`)
     return yield* continuation.replace(process.execPath, process.argv.slice(2), process.env)
   }))

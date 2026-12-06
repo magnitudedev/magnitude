@@ -28,7 +28,7 @@ use crate::operators::{
     self, CausalHeadBlock, InputForm, Join, Mixer, SublayerInput, paired_block,
 };
 use crate::{
-    DeviceError, FeedForwardProgramSlot, HeadBinding, HeadLaunchCore,
+    FeedForwardProgramSlot, HeadBinding, HeadLaunchCore,
     InvariantError, ModelLoadPlan, NativeGraphOutputLease, NativeGraphWorkspaceLease, ResidentHead,
     ResidentOutput, ResidentWeight, ResourceLimits, SubmitError, ValidatedHeadLaunch,
     completion::CompletionWaiter,
@@ -100,9 +100,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
         context: "native head program",
         detail: detail.into(),
     })
-}
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 fn i32_bytes(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
     values
@@ -2517,7 +2514,7 @@ impl PreparedHeadGraphs {
             return Err(invalid("head graph family has no classes"));
         }
         let plans = prepared.values().map(|graph| (false, graph.plan.clone()));
-        let family = super::graph::serial_family("head", plans, &resources.graphs).map_err(device)?;
+        let family = super::graph::serial_family("head", plans, &resources.graphs).map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("head", &family, resources.storage);
         Ok(Self {
             selection_top: split.selection.map(|(_, top)| top),
@@ -2577,7 +2574,7 @@ impl PreparedHeadGraphs {
         let mut uploaded = ConstantTensors::new(charges);
         let absent_scale =
             Tensor::zeros(charges, Element::f32(), &[0])
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
         let projection = match &resident.output {
             ResidentOutput::Packed(weight) => vec![(None, weight.tensor())],
             ResidentOutput::Progressive(progressive) => ProgressivePlane::ALL
@@ -2597,7 +2594,7 @@ impl PreparedHeadGraphs {
             let constants = graph
                 .constants
                 .iter()
-                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(device)?)))
+                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(SubmitError::execution)?)))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
             let fixed = graph
                 .weights
@@ -2656,7 +2653,7 @@ impl PreparedHeadGraphs {
                         .collect(),
                 })
                 .collect::<Result<Vec<_>, SubmitError>>()?;
-            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(device)?);
+            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
         Ok(BoundHeadGraphs {
             prepared: self.clone(),
@@ -2855,7 +2852,7 @@ impl NativeHeadProgram {
         bank: Option<Arc<crate::experts::ExpertBank>>,
         unallocating: seismic::Charges,
     ) -> Result<Self, SubmitError> {
-        let waiter = CompletionWaiter::spawn().map_err(device)?;
+        let waiter = CompletionWaiter::spawn().map_err(SubmitError::execution)?;
         Ok(Self {
             geometry,
             graphs,
@@ -2965,7 +2962,7 @@ impl NativeHeadProgram {
                 ));
             }
             for (port, plane) in first.planes.iter().zip(&planes) {
-                bindings.set(&self.unallocating, port, plane).map_err(device)?;
+                bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
             }
         }
         for pass in &graph.passes {
@@ -2979,14 +2976,14 @@ impl NativeHeadProgram {
                         (&ports.planes.window_coordinates, window_coordinates),
                         (&ports.planes.block_keys, block_keys),
                     ] {
-                        bindings.set(&self.unallocating, port, plane).map_err(device)?;
+                        bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
                     }
                 }
                 (None, None) => {}
                 _ => return Err(invalid("a head's indexer planes differ from its graph's")),
             }
         }
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
         match conditioning {
             // Host rows in entry-row order (the launch checked each slot's
             // rows against the activation width), padded with zeros.
@@ -3010,7 +3007,7 @@ impl NativeHeadProgram {
                             .ok_or_else(|| invalid("host conditioning port is absent"))?,
                         &conditioning,
                     )
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             // The target features' leading class rows; rows past the entry
             // rows condition padding rows, which append nowhere.
@@ -3020,15 +3017,22 @@ impl NativeHeadProgram {
             } => {
                 if let (Some(port), Some(previous)) = (&graph.previous, previous) {
                     bindings
-                        .set(&self.unallocating, port, previous.allocation().tensor().map_err(device)?)
-                        .map_err(device)?;
+                        .set(
+                            &self.unallocating,
+                            port,
+                            previous
+                                .allocation()
+                                .tensor()
+                                .map_err(|error| SubmitError::execution(error.to_string()))?,
+                        )
+                        .map_err(SubmitError::from)?;
                 }
                 if let Some(port) = &graph.conditioning {
                     let features = features
                         .tensor()
                         .slice_leading(0, entry_rows as u64)
                         .map_err(|error| invalid(format!("head conditioning features: {error}")))?;
-                    bindings.set(&self.unallocating, port, &features).map_err(device)?;
+                    bindings.set(&self.unallocating, port, &features).map_err(SubmitError::from)?;
                 }
             }
             // The target step's leading class rows: entry row `r` reads its
@@ -3044,20 +3048,27 @@ impl NativeHeadProgram {
                 };
                 match (&reads.features, &graph.conditioning, &graph.previous) {
                     (crate::FrontFeatures::Rows(features), Some(port), None) => {
-                        bindings.set(&self.unallocating, port, &leading(features, "features")?).map_err(device)?;
+                        bindings.set(&self.unallocating, port, &leading(features, "features")?).map_err(SubmitError::from)?;
                     }
                     (crate::FrontFeatures::Boundary(boundary), None, Some(port)) => {
                         bindings
-                            .set(&self.unallocating, port, boundary.allocation().tensor().map_err(device)?)
-                            .map_err(device)?;
+                            .set(
+                                &self.unallocating,
+                                port,
+                                boundary
+                                    .allocation()
+                                    .tensor()
+                                    .map_err(|error| SubmitError::execution(error.to_string()))?,
+                            )
+                            .map_err(SubmitError::from)?;
                     }
                     _ => return Err(invalid("a front launch's conditioning differs from its graph class")),
                 }
                 let SelectedPorts::Chain(chain) = &graph.selected else {
                     return Err(invalid("a front head graph has no chain"));
                 };
-                bindings.set(&self.unallocating, &graph.tokens, &leading(&reads.selected, "selections")?).map_err(device)?;
-                bindings.set(&self.unallocating, &chain.tokens, &leading(&reads.tokens, "token rows")?).map_err(device)?;
+                bindings.set(&self.unallocating, &graph.tokens, &leading(&reads.selected, "selections")?).map_err(SubmitError::from)?;
+                bindings.set(&self.unallocating, &chain.tokens, &leading(&reads.tokens, "token rows")?).map_err(SubmitError::from)?;
             }
         }
         // A chained pass embeds the device's selection, a landed read of a
@@ -3082,12 +3093,12 @@ impl NativeHeadProgram {
                         &graph.tokens,
                         &i32_bytes(rows.iter().flat_map(|row| [*row, 0])),
                     )
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             (SelectedPorts::Chain(chain), Some(continuing)) => {
                 let [chaining, continuing] = front_words(batch, continuing, entry_rows)?;
-                active.write_input(&chain.chaining, &chaining).map_err(device)?;
-                active.write_input(&chain.continuing, &continuing).map_err(device)?;
+                active.write_input(&chain.chaining, &chaining).map_err(SubmitError::from)?;
+                active.write_input(&chain.continuing, &continuing).map_err(SubmitError::from)?;
             }
             _ => return Err(invalid("a head graph's chain differs from its batch's")),
         }
@@ -3099,41 +3110,41 @@ impl NativeHeadProgram {
                         (0..slots).map(|slot| entry.out_rows.get(slot).copied().unwrap_or(0)),
                     ),
                 )
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
         }
         for ((ports, pass), controls) in graph.passes.iter().zip(std::iter::once(&entry).chain(&chain)).zip(&controls) {
             active
                 .write_input(&ports.controls.coordinates, &controls.coordinates)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             if let Some(read) = &ports.controls.read {
                 active
                     .write_input(&read.visible, &controls.tokens.visible)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 active
                     .write_input(&read.fresh, &controls.tokens.fresh)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             active
                 .write_input(&ports.controls.destinations, &controls.tokens.destinations)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             match (&ports.indexer, &controls.indexer) {
                 (Some(ports), Some([window, blocks])) => {
                     let tables = &ports.tables;
-                    active.write_input(&tables.window_visible, &window.visible).map_err(device)?;
-                    active.write_input(&tables.window_destinations, &window.destinations).map_err(device)?;
-                    active.write_input(&tables.block_destinations, &blocks.destinations).map_err(device)?;
+                    active.write_input(&tables.window_visible, &window.visible).map_err(SubmitError::from)?;
+                    active.write_input(&tables.window_destinations, &window.destinations).map_err(SubmitError::from)?;
+                    active.write_input(&tables.block_destinations, &blocks.destinations).map_err(SubmitError::from)?;
                     // A class that scores lists each row's complete units.
                     match (&tables.index, class.scored()) {
                         (Some(index), true) => {
-                            active.write_input(&index.block_visible, &blocks.visible).map_err(device)?;
-                            active.write_input(&index.complete, &i32_bytes(blocks.seen.iter().copied())).map_err(device)?;
+                            active.write_input(&index.block_visible, &blocks.visible).map_err(SubmitError::from)?;
+                            active.write_input(&index.complete, &i32_bytes(blocks.seen.iter().copied())).map_err(SubmitError::from)?;
                             if let Some(units) = &index.units {
                                 active
                                     .write_input(
                                         units,
                                         &i32_bytes(blocks.seen.iter().flat_map(|&complete| [0, complete])),
                                     )
-                                    .map_err(device)?;
+                                    .map_err(SubmitError::from)?;
                             }
                         }
                         (None, false) => {}
@@ -3183,18 +3194,18 @@ impl NativeHeadProgram {
                         .iter()
                         .flat_map(|word| word.to_le_bytes())
                         .collect();
-                    active.write_input(&inputs.sequence, &bytes).map_err(device)?;
+                    active.write_input(&inputs.sequence, &bytes).map_err(SubmitError::from)?;
                 }
                 for (bank_port, port) in graph.banks.iter().filter(|(b, _)| b.part.placed()) {
                     let words = bank
                         .placed(bank_port.scope, bank_port.part, 0)
                         .map_err(invalid)?;
-                    bindings.set(&self.unallocating, port, &words).map_err(device)?;
+                    bindings.set(&self.unallocating, port, &words).map_err(SubmitError::from)?;
                 }
                 for &(_, _, port) in &graph.parks {
                     bindings
                         .set_park(port, bank.parks().timeline())
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 Ok(())
             })();
@@ -3251,7 +3262,7 @@ impl NativeHeadProgram {
                         let _ = step.refuse();
                     }
                 }
-                return Err(device(error));
+                return Err(SubmitError::from(error));
             }
         };
         if let Err(error) = registered {

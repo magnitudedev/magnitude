@@ -445,6 +445,41 @@ export const inspectModelCandidate = HttpApiEndpoint.post("inspectModelCandidate
     { status: 500 },
   )
 
+export const listContextCandidates = HttpApiEndpoint.post("listContextCandidates", "/api/v1/candidates/contexts")
+  .setPayload(
+    S.suspend(
+      (): S.Schema<Schemas.ContextCandidatesRequest, Schemas.ContextCandidatesRequestEncoded> =>
+        Schemas.ContextCandidatesRequest,
+    ),
+  )
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.ContextCandidatesResponse, Schemas.ContextCandidatesResponseEncoded> =>
+        Schemas.ContextCandidatesResponse,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 400 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 404 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 409 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 422 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const listDrafterCandidates = HttpApiEndpoint.post("listDrafterCandidates", "/api/v1/candidates/drafters")
   .setPayload(
     S.suspend(
@@ -771,7 +806,10 @@ export const AnthropicGroup = HttpApiGroup.make("anthropic")
   .add(countAnthropicMessageTokens)
   .add(createAnthropicMessage)
 
-export const CandidatesGroup = HttpApiGroup.make("candidates").add(inspectModelCandidate).add(listDrafterCandidates)
+export const CandidatesGroup = HttpApiGroup.make("candidates")
+  .add(inspectModelCandidate)
+  .add(listContextCandidates)
+  .add(listDrafterCandidates)
 
 export const ChatGroup = HttpApiGroup.make("chat").add(applyChatTemplate)
 

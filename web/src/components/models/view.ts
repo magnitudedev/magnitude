@@ -38,6 +38,10 @@ export interface QuantView {
   readonly phrase: PlacementPhrase | null
   readonly placement: readonly PlacementTier[]
   readonly servedContext: number | null
+  /** User-configured context override: null/undefined means Auto. */
+  readonly customContext?: number | null
+  /** Highest context below 32K where a DoesNotFit-at-32K quant still fits. */
+  readonly tightFitContext?: { readonly tokens: number; readonly speed: number | null } | null
   readonly quality: string | null
   readonly missingDiskBytes: number
   /** Active GPU count when the model spans multiple GPUs (`>= 2`). */

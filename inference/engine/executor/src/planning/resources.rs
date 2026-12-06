@@ -2401,6 +2401,68 @@ impl ResourcePlanner {
         ))
     }
 
+    /// Incremental device pool-block bytes demanded by a single sequence
+    /// running a prompt chain of `places` launches in `Window` history domains
+    /// beyond what `state_bytes` prices for a 1-launch advance.
+    ///
+    /// Uses the same `history_granule_parts`, `seismic::block_bytes`, and
+    /// [`magnitude_state::chained_window_state_bytes`] rules as
+    /// [`Self::plan_state_from_layout`]. Returns `0` for `places <= 1` or
+    /// layouts without `Window` history domains.
+    pub(crate) fn chained_window_state_bytes_from_layout(
+        target_history: &[HistoryDomainLayout],
+        head_history: &[HistoryDomainLayout],
+        context_limit: u64,
+        limits: ResourceLimits,
+        capacity_bytes: ResourceCapacity,
+        places: usize,
+    ) -> Result<u64, String> {
+        if places <= 1 {
+            return Ok(0);
+        }
+        let has_window = target_history
+            .iter()
+            .chain(head_history)
+            .any(|domain| matches!(domain.kind(), HistoryDomainKind::Window { .. }));
+        if !has_window {
+            return Ok(0);
+        }
+        validate_state_inputs(limits, capacity_bytes)?;
+        let context = state_context(context_limit)?;
+        let max_advance = limits.max_launch_rows;
+        let granule = history_granule_parts(target_history, head_history, context, max_advance)?;
+        let target_extra = magnitude_state::chained_window_state_bytes(
+            target_history,
+            context,
+            max_advance,
+            granule,
+            places,
+        )
+        .map_err(|error| error.to_string())?;
+        let head_extra = magnitude_state::chained_window_state_bytes(
+            head_history,
+            context,
+            max_advance,
+            granule,
+            places,
+        )
+        .map_err(|error| error.to_string())?;
+        let extra_slabs = target_extra
+            .checked_add(head_extra)
+            .ok_or_else(|| "chained window state bytes overflow".to_owned())?;
+        if extra_slabs == 0 {
+            return Ok(0);
+        }
+        let block = seismic::block_bytes(seismic::BlockSizing {
+            granule,
+            allocations: capacity_bytes.allocations,
+        })
+        .map_err(|error| format!("the state pool's blocks: {error:?}"))?;
+        block
+            .charge(granule, extra_slabs.div_ceil(granule))
+            .ok_or_else(|| "chained window state block charge overflows".to_owned())
+    }
+
     pub fn plan_with_state(
         state: StateResourcePlan,
         target_graphs: &PreparedTargetGraphs,

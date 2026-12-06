@@ -23,10 +23,10 @@
 // sub-tiles, 128 invocations.
 #define VISION_TILE_M 64u
 #define VISION_TILE_N 64u
-#define PROJECTION_GEMM_TM VISION_TILE_M
-#define PROJECTION_GEMM_TN VISION_TILE_N
-#define PROJECTION_GEMM_WM 32u
-#define PROJECTION_GEMM_WN 32u
+#define PROJECTION_GEMM_TM 64
+#define PROJECTION_GEMM_TN 64
+#define PROJECTION_GEMM_WM 32
+#define PROJECTION_GEMM_WN 32
 #include "../projection/projection.glsl"
 #include "../projection/gemm.glsl"
 #include "../core/rotary.glsl"

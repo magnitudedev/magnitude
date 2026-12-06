@@ -16,7 +16,7 @@
 
 use super::GraphError;
 use crate::{
-    DeviceError, InvariantError, ModelLoadPlan, ResidentOutput, ResidentTarget, ResourceLimits,
+    InvariantError, ModelLoadPlan, ResidentOutput, ResidentTarget, ResourceLimits,
     SubmitError,
     native::{AttestedTarget, ReadoutHeadKernels},
     operators::InputForm,
@@ -2740,9 +2740,6 @@ pub(crate) fn write_selection_rows(
     sources: &[usize],
     row_words: usize,
 ) -> Result<(), SubmitError> {
-    fn device(error: impl std::fmt::Display) -> SubmitError {
-        SubmitError::Device(DeviceError::Execution(error.to_string()))
-    }
     fn invalid(detail: &str) -> SubmitError {
         SubmitError::Invariant(InvariantError {
             context: "selection controls",
@@ -2758,7 +2755,7 @@ pub(crate) fn write_selection_rows(
             .collect::<Vec<_>>();
         active
             .write_input(&shaping.parameters, &parameters)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let history = sources
             .iter()
             .flat_map(|&source| batch.history[source])
@@ -2766,20 +2763,20 @@ pub(crate) fn write_selection_rows(
             .collect::<Vec<_>>();
         active
             .write_input(&shaping.history, &history)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
     }
     let draws = sources
         .iter()
         .flat_map(|&source| batch.draws[source])
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
-    active.write_input(&ports.draws, &draws).map_err(device)?;
+    active.write_input(&ports.draws, &draws).map_err(SubmitError::from)?;
     if let Some(temperature) = &ports.temperature {
         let divisors = sources
             .iter()
             .flat_map(|&source| score_divisor(batch.shaping[source][0]).to_le_bytes())
             .collect::<Vec<_>>();
-        active.write_input(temperature, &divisors).map_err(device)?;
+        active.write_input(temperature, &divisors).map_err(SubmitError::from)?;
     }
     let mask_rows = sources
         .iter()
@@ -2791,7 +2788,7 @@ pub(crate) fn write_selection_rows(
         .collect::<Vec<_>>();
     active
         .write_input(&ports.constrained, &constrained)
-        .map_err(device)?;
+        .map_err(SubmitError::from)?;
     if mask_rows.iter().all(|&mask_row| mask_row < 0) {
         return Ok(());
     }
@@ -2816,7 +2813,7 @@ pub(crate) fn write_selection_rows(
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect::<Vec<_>>();
-    active.write_input(&ports.mask, &bytes).map_err(device)
+    active.write_input(&ports.mask, &bytes).map_err(SubmitError::from)
 }
 
 #[cfg(test)]

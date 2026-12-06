@@ -9,7 +9,7 @@ export const makeLinuxUpdateSource = (options: HostedUpdateSourceOptions & {
 }) => Effect.gen(function* () {
   const store = yield* PreparedUpdateStore
   return {
-    source: yield* hostedUpdateSource(options, (archive, release) => store.prepare(archive, release, options.metadata.version).pipe(
+    source: yield* hostedUpdateSource(options, (archive, release, stageOptions) => store.prepare(archive, release, options.metadata.version, stageOptions).pipe(
       Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })),
     )),
     installer: PreparedUpdateInstaller.of({

@@ -364,6 +364,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.change_state(|this, _| {
             this.requests.remove(&request);
         });
+        if self.requests.is_empty() {
+            let _ = self.close_group();
+        }
         if let Some(bank) = self.family.expert_bank() {
             bank.closed(request);
         }
@@ -405,6 +408,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .residency = RequestResidency::Dormant;
             }
         });
+        if self.resident_requests().next().is_none() {
+            let _ = self.close_group();
+        }
         if let Some(bank) = self.family.expert_bank() {
             for &request in requests {
                 bank.closed(request);

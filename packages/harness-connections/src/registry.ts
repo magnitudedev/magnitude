@@ -40,7 +40,7 @@ export const makeHarnessConnectorRegistry = (
       ...(options.piCompanionSource === undefined ? {} : { packageSource: options.piCompanionSource }),
     }),
     makeOpenCodeConnector(paths, endpoints.openai),
-    makeHermesConnector(paths, endpoints.openai),
+    makeHermesConnector(paths, endpoints.hermes),
     makeOpenClawConnector(paths, endpoints.openai),
     makeCodexConnector(paths, options.readCodexBundledCatalog, endpoints.codex),
     makeClaudeCodeConnector(paths, endpoints.anthropic),

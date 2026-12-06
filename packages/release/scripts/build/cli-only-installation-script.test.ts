@@ -188,4 +188,34 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
     expect(refusedUnknownChannel.status).not.toBe(0)
     expect(refusedUnknownChannel.stderr).toContain("does not accept channel: nightly")
   })
+
+  it("installs and pins an exact version with --version or MAGNITUDE_VERSION, rejecting mismatches and --channel conflicts", async () => {
+    const v1 = await release("0.3.16")
+    const v2 = await release("0.3.17")
+
+    const conflict = run(v1, ["--version", "0.3.16", "--channel", "alpha"])
+    expect(conflict.status).not.toBe(0)
+    expect(conflict.stderr).toContain("does not accept both --version and --channel")
+
+    const badVersion = run(v1, ["--version", "not-a-version"])
+    expect(badVersion.status).not.toBe(0)
+    expect(badVersion.stderr).toContain("does not accept version: not-a-version")
+
+    // Mismatched offer returned by server must be refused even when signed.
+    const mismatch = run(v2, ["--version", "0.3.16"])
+    expect(mismatch.status).not.toBe(0)
+    expect(mismatch.stderr).toContain("does not match requested version 0.3.16")
+
+    const viaFlag = run(v1, ["--version", "0.3.16"])
+    expect(viaFlag.status, viaFlag.stderr).toBe(0)
+    expect(viaFlag.events.filter(line => line.startsWith("download"))[0]).toBe(
+      `download https://magnitude.dev/api/installer?os=${os}&arch=${arch}&package=cli-only&version=0.3.16&offer=1`,
+    )
+    expect(viaFlag.stdout).toContain("Installed and pinned the Magnitude CLI 0.3.16")
+    expect(readlinkSync(join(cli(), "current"))).toBe("0.3.16")
+
+    const viaEnv = run(v2, [], { MAGNITUDE_VERSION: "0.3.17" })
+    expect(viaEnv.status, viaEnv.stderr).toBe(0)
+    expect(readlinkSync(join(cli(), "current"))).toBe("0.3.17")
+  })
 })

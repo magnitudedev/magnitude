@@ -1,14 +1,17 @@
 import { describe, expect, test } from "vitest"
 import {
   LOCAL_CODEX_MODEL_PREFIX,
+  LOCAL_HERMES_MODEL_PREFIX,
   LOCAL_ANTHROPIC_MODEL_PREFIX,
   MAX_CODEX_ROUTING_BODY_BYTES,
   MAX_ANTHROPIC_ROUTING_BODY_BYTES,
   codexWebSocketTarget,
   proxyAnthropicInferenceRequest,
   proxyCodexInferenceRequest,
+  proxyHermesInferenceRequest,
   proxyLocalAnthropicInferenceRequest,
   proxyOpenAiInferenceRequest,
+  type InferenceFetch,
 } from "./inference-gateway"
 
 const icn = {
@@ -970,5 +973,116 @@ describe("forwarded body headers", () => {
     ))
     describesRewrite(sent[0]!.headers)
     for (const header of Object.keys(digests)) expect(sent[0]!.headers.get(header)).toBeNull()
+  })
+
+  test("Codex portableCodexBody converts local compaction items into inline user summaries for OpenAI upstream", async () => {
+    const encoded = `mag_cmp_v1:${Buffer.from("Stage summary: ALPHA_42", "utf8").toString("base64")}`
+    const sent = await captured((fetchTarget) => proxyCodexInferenceRequest(
+      new Request("http://127.0.0.1:10100/inference/v1/proxies/codex/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-upstream",
+        },
+        body: JSON.stringify({
+          model: "gpt-5.6-sol",
+          input: [
+            { type: "compaction", encrypted_content: encoded },
+            { type: "compaction", id: "cmp_icn_2", encrypted_content: "mag_cmp_v1:" },
+            { type: "compaction", encrypted_content: "openai_opaque_blob" },
+            { role: "user", content: "continue" },
+          ],
+        }),
+      }),
+      icn,
+      fetchTarget,
+    ))
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.url).toBe("https://api.openai.com/v1/responses")
+    expect(JSON.parse(sent[0]!.body)).toEqual({
+      model: "gpt-5.6-sol",
+      input: [
+        {
+          type: "message",
+          role: "user",
+          content: "<conversation_summary>\nStage summary: ALPHA_42\n</conversation_summary>",
+        },
+        { type: "compaction", encrypted_content: "openai_opaque_blob" },
+        { role: "user", content: "continue" },
+      ],
+    })
+  })
+
+  test("Hermes proxy prefixes /models IDs and strips magnitude-local/ on chat and responses requests", async () => {
+    const calls: Array<{ url: string; method: string; body: string; auth: string | null }> = []
+    const fetchTarget: InferenceFetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+      const headers = new Headers(init?.headers)
+      const body = init?.body ? new TextDecoder().decode(init.body as ArrayBuffer) : ""
+      calls.push({ url, method: init?.method ?? "GET", body, auth: headers.get("authorization") })
+      if (url.endsWith("/v1/models")) {
+        return Response.json({
+          object: "list",
+          data: [
+            { id: "hf:org/model:Q4_K_M", object: "model", context_length: 65536 },
+            { id: "local:custom-model", object: "model", context_length: 32768 },
+          ],
+        })
+      }
+      return Response.json({ ok: true })
+    }
+
+    const modelsResponse = await proxyHermesInferenceRequest(
+      new Request("http://127.0.0.1:10100/inference/v1/proxies/hermes/models", { method: "GET" }),
+      icn,
+      fetchTarget,
+    )
+    expect(modelsResponse.status).toBe(200)
+    expect(await modelsResponse.json()).toEqual({
+      object: "list",
+      data: [
+        { id: `${LOCAL_HERMES_MODEL_PREFIX}hf:org/model:Q4_K_M`, object: "model", context_length: 65536 },
+        { id: `${LOCAL_HERMES_MODEL_PREFIX}local:custom-model`, object: "model", context_length: 32768 },
+      ],
+    })
+
+    const chatResponse = await proxyHermesInferenceRequest(
+      new Request("http://127.0.0.1:10100/inference/v1/proxies/hermes/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer magnitude-local" },
+        body: JSON.stringify({ model: `${LOCAL_HERMES_MODEL_PREFIX}hf:org/model:Q4_K_M`, messages: [] }),
+      }),
+      icn,
+      fetchTarget,
+    )
+    expect(chatResponse.status).toBe(200)
+    expect(calls[1]!.url).toBe("http://127.0.0.1:9999/v1/chat/completions")
+    expect(calls[1]!.auth).toBe("Bearer private-icn-token")
+    expect(JSON.parse(calls[1]!.body)).toEqual({ model: "hf:org/model:Q4_K_M", messages: [] })
+
+    // Unprefixed legacy model IDs continue to pass through.
+    const legacyResponse = await proxyHermesInferenceRequest(
+      new Request("http://127.0.0.1:10100/inference/v1/proxies/hermes/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "hf:org/model:Q4_K_M", messages: [] }),
+      }),
+      icn,
+      fetchTarget,
+    )
+    expect(legacyResponse.status).toBe(200)
+    expect(JSON.parse(calls[2]!.body)).toEqual({ model: "hf:org/model:Q4_K_M", messages: [] })
+
+    // Empty alias is rejected cleanly.
+    const emptyAlias = await proxyHermesInferenceRequest(
+      new Request("http://127.0.0.1:10100/inference/v1/proxies/hermes/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: LOCAL_HERMES_MODEL_PREFIX, messages: [] }),
+      }),
+      icn,
+      fetchTarget,
+    )
+    expect(emptyAlias.status).toBe(400)
   })
 })

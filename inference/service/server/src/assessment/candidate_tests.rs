@@ -12,7 +12,7 @@ use futures_util::stream::BoxStream;
 use magnitude_artifacts::gguf::Encoding;
 use magnitude_service_contracts::models::{
     CandidateDrafter, CandidateInspectionPhase, CandidateInspectionProgress,
-    CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource,
+    CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource, ContextChoice,
     DrafterCandidatesRequest, DrafterCategory, DrafterLineage, DrafterReference, DrafterVerdict,
     ExploreCatalog, ExploreModel, ExploreQuant, ExploreResponse, FoundSource,
     HuggingFaceArtifactSelector, HuggingFaceRepositoryId, KnownUnsupportedReason, LocalModel,
@@ -1288,6 +1288,7 @@ fn hugging_face_candidate(repository: &str, seed: char, target: &str) -> ModelCa
         target: vec![target.to_owned()],
         projector: None,
         drafter: None,
+        context: ContextChoice::Auto,
     }
 }
 
@@ -1860,6 +1861,7 @@ fn custom_model(model_id: ModelId, size_bytes: u64) -> LocalModel {
         profile: ServingProfile {
             context_length: 8192,
         },
+        context_choice: ContextChoice::Auto,
         update_commit: None,
         state: LocalModelState::Unavailable {
             installation:
@@ -2307,6 +2309,7 @@ async fn drafters_in_a_local_model_folder_precede_the_fingerprint_matched_catalo
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2372,6 +2375,7 @@ async fn a_local_file_without_lineage_matches_its_catalog_parent_by_fingerprint(
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2946,6 +2950,7 @@ async fn a_local_inspection_reads_each_file_at_most_once() {
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3065,6 +3070,7 @@ async fn a_drafter_in_a_sibling_subfolder_is_not_in_this_folder() {
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3106,6 +3112,7 @@ fn local_llama_with_base(base: &str) -> (tempfile::TempDir, ModelCandidate) {
         target: vec!["model.gguf".to_owned()],
         projector: None,
         drafter: None,
+        context: ContextChoice::Auto,
     };
     (folder, candidate)
 }
@@ -3540,6 +3547,7 @@ async fn the_shared_real_header_fixtures_get_their_manifest_verdicts_through_the
                         .collect(),
                     projector: None,
                     drafter: None,
+                    context: ContextChoice::Auto,
                 },
                 other: case
                     .draft
@@ -3648,6 +3656,7 @@ async fn a_fastmtp_file_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3750,6 +3759,7 @@ async fn a_head_file_without_blocks_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3800,6 +3810,7 @@ async fn a_head_file_without_blocks_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -4702,6 +4713,7 @@ async fn found_variant_and_drafters(
             target: vec![name.to_owned()],
             projector: None,
             drafter: None,
+            context: ContextChoice::Auto,
         },
     )
     .await;

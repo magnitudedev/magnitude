@@ -269,6 +269,63 @@ pub(crate) fn window_reservation_rows(
     Ok(Some(rows))
 }
 
+/// Incremental slab bytes demanded by a single sequence running a prompt chain
+/// of `places` launches (each up to `max_advance` rows) in `Window` domains
+/// beyond what [`state_bytes`] already prices for a 1-launch advance
+/// (`window_reservation_rows`).
+///
+/// Chaining `places` launches in one `OwnedChainAdvance` holds up to
+/// `min(places * max_advance, context)` tentative rows simultaneously before
+/// the window slides at chain commit. For `places <= 1` or stores without
+/// `Window` domains, this is `0`.
+pub fn chained_window_state_bytes(
+    domains: &[HistoryDomainLayout],
+    context: usize,
+    max_advance: usize,
+    granule: u64,
+    places: usize,
+) -> Result<u64, Error> {
+    if places <= 1 {
+        return Ok(0);
+    }
+    let overflow = || Error::from(LayoutError::ArithmeticOverflow("chained window state bytes"));
+    let chain_rows = places
+        .checked_mul(max_advance)
+        .unwrap_or(context)
+        .min(context);
+    domains
+        .iter()
+        .filter(|domain| !domain.components().is_empty())
+        .try_fold(0u64, |total, domain| {
+            let kind = domain.kind();
+            let HistoryDomainKind::Window { rows: window } = kind else {
+                return Ok(total);
+            };
+            let page_rows = domain.pages(domains, context, max_advance)?.page_rows;
+            let base_rows =
+                window_reservation_rows(kind, page_rows, context, max_advance)?.unwrap_or(0);
+            let chained_limit = window
+                .checked_add(chain_rows)
+                .ok_or_else(overflow)?
+                .min(context);
+            let chained_rows = crate::layout::window_pages(page_rows, chained_limit)
+                .checked_mul(page_rows)
+                .ok_or_else(overflow)?;
+            let slab_rows = domain
+                .geometry(domains, context, max_advance, granule)?
+                .slab_rows;
+            let base_slabs =
+                u64::try_from(base_rows.div_ceil(slab_rows)).map_err(|_| overflow())?;
+            let chained_slabs =
+                u64::try_from(chained_rows.div_ceil(slab_rows)).map_err(|_| overflow())?;
+            let extra = chained_slabs
+                .saturating_sub(base_slabs)
+                .checked_mul(granule)
+                .ok_or_else(overflow)?;
+            total.checked_add(extra).ok_or_else(overflow)
+        })
+}
+
 /// Whether a domain of `kind` holding `components` holds produced rows:
 /// every Block domain (pooled rows and their indexer keys), and a Window of
 /// produced components (a pooled source's incomplete groups, an indexer's

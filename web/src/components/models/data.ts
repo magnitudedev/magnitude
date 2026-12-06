@@ -33,12 +33,18 @@ const assessmentOf = (model: LocalModel): LocalModelAssessment | null =>
 export const phraseOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>, memory: ServingMemory): PlacementPhrase =>
   fitPlacementPhrase(assessment, memory)
 
-const tiersOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>, memory: ServingMemory): readonly PlacementTier[] => [
-  { kind: memory === "Device" ? "Device" : memory === "Unified" ? "Unified" : "Host", bytes: assessment.placement.deviceBytes },
-  { kind: "Host", bytes: assessment.placement.hostBytes },
-  { kind: "Disk", bytes: assessment.placement.diskBytes },
-  { kind: "Lookup", bytes: assessment.placement.lookupDiskBytes },
+export const placementTiers = (
+  placement: { readonly deviceBytes: number; readonly hostBytes: number; readonly diskBytes: number; readonly lookupDiskBytes: number },
+  memory: ServingMemory,
+): readonly PlacementTier[] => [
+  { kind: memory === "Device" ? "Device" : memory === "Unified" ? "Unified" : "Host", bytes: placement.deviceBytes },
+  { kind: "Host", bytes: placement.hostBytes },
+  { kind: "Disk", bytes: placement.diskBytes },
+  { kind: "Lookup", bytes: placement.lookupDiskBytes },
 ]
+
+const tiersOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>, memory: ServingMemory): readonly PlacementTier[] =>
+  placementTiers(assessment.placement, memory)
 
 /** The estimate at the context the speed figure stands for: the sample nearest min(50K, served). */
 const speedOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): number | null => {
@@ -80,10 +86,24 @@ const activeDevicesLabel = (model: LocalModel): string | null => {
 }
 
 /** One quant as this machine would run it, from its assessment. */
-export const quantView = (quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget }, assessment: LocalModelAssessment | null, memory: ServingMemory, measuring = false): QuantView => {
+export const quantView = (
+  quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget; readonly customContext?: number | null },
+  assessment: LocalModelAssessment | null,
+  memory: ServingMemory,
+  measuring = false,
+): QuantView => {
   const fits = assessment?._tag === "Fits" ? assessment : null
   const mesh = fits?.placement.mesh
   const gpuSplits = fits ? meshSplitsOf(fits) : []
+  const tightFitContext = assessment?._tag === "DoesNotFit"
+    ? Option.match(assessment.tightFitContext, {
+        onNone: () => null,
+        onSome: ({ tokens, estimatedTokensPerSecond }) => ({
+          tokens,
+          speed: Option.getOrNull(estimatedTokensPerSecond),
+        }),
+      })
+    : null
   return {
     key: quant.key,
     bits: Option.getOrElse(quantBitWidth(quant.name), () => 0),
@@ -102,6 +122,8 @@ export const quantView = (quant: { readonly key: string; readonly name: string; 
     ...(mesh && mesh.gpuCount > 1 ? { gpuCount: mesh.gpuCount, gpuSplits } : {}),
     ...(mesh?.singleGpuReason ? { singleGpuReason: mesh.singleGpuReason } : {}),
     servedContext: fits?.served.contextLength ?? null,
+    customContext: quant.customContext ?? null,
+    tightFitContext,
     quality: null,
     missingDiskBytes: 0,
   }
@@ -149,7 +171,8 @@ export const onThisComputer = (model: LocalModel) => {
 /** A model on this computer as a quant this machine runs; while its first download runs, its size is the download's. */
 export const quantOf = (model: LocalModel, memory: ServingMemory): QuantView => {
   const sizeBytes = localModelSizeBytes(model)
-  return quantView({ key: model.modelId, name: quantNameOf(model), repository: repositoryOf(model), sizeBytes, downloadBytes: sizeBytes }, assessmentOf(model), memory, model.servingState._tag === "Assessing")
+  const customContext = model.contextChoice?._tag === "Fixed" ? model.contextChoice.tokens : null
+  return quantView({ key: model.modelId, name: quantNameOf(model), repository: repositoryOf(model), sizeBytes, downloadBytes: sizeBytes, customContext }, assessmentOf(model), memory, model.servingState._tag === "Assessing")
 }
 
 const directoryOf = (path: string) => path.replace(/[\\/][^\\/]*$/, "")
@@ -218,7 +241,7 @@ export const ownedModel = (
     developer: developer?.name ?? null,
     license: Option.getOrNull(model.presentation.license),
     quant,
-    contextLimit: assessment?._tag === "Fits" ? assessment.profile.contextLength : null,
+    contextLimit: assessment?._tag === "Fits" || assessment?._tag === "DoesNotFit" ? assessment.profile.contextLength : null,
     location: locationOf(model),
     found: Option.exists(model.origin, origin => origin._tag === "Found"),
     drafter: drafterOf(model),

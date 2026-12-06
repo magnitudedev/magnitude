@@ -14,7 +14,10 @@ const CheckApplicationUpdate = mutation(Rpcs.checkApplicationUpdate, (client) =>
 const DownloadApplicationUpdate = mutation(Rpcs.downloadApplicationUpdate, (client) => client.application.downloadApplicationUpdate);
 const DiscardApplicationUpdate = mutation(Rpcs.discardApplicationUpdate, (client) => client.application.discardApplicationUpdate);
 const InstallApplicationUpdate = mutation(Rpcs.installApplicationUpdate, (client) => client.application.installApplicationUpdate);
+const InstallApplicationVersion = mutation(Rpcs.installApplicationVersion, (client) => client.application.installApplicationVersion);
 const SetApplicationAutoDownload = mutation(Rpcs.setApplicationAutoDownload, (client) => client.application.setApplicationAutoDownload);
+const SetApplicationUpdatePin = mutation(Rpcs.setApplicationUpdatePin, (client) => client.application.setApplicationUpdatePin);
+const RefreshApplicationUpdateState = mutation(Rpcs.refreshApplicationUpdateState, (client) => client.application.refreshApplicationUpdateState);
 const SetLaunchAtLogin = mutation(Rpcs.setLaunchAtLogin, (client) => client.application.setLaunchAtLogin);
 const RestartApplication = mutation(Rpcs.restartApplication, (client) => client.application.restartApplication);
 const QuitApplication = mutation(Rpcs.quitApplication, (client) => client.application.quitApplication);
@@ -25,7 +28,10 @@ export const Application = Group.make({
   DownloadApplicationUpdate,
   DiscardApplicationUpdate,
   InstallApplicationUpdate,
+  InstallApplicationVersion,
   SetApplicationAutoDownload,
+  SetApplicationUpdatePin,
+  RefreshApplicationUpdateState,
   SetLaunchAtLogin,
   RestartApplication,
   QuitApplication,

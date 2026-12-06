@@ -160,7 +160,7 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
         return seismic_quotient(uint64_t(N) + REPACK_TILE_ROWS - 1u, uint(REPACK_TILE_ROWS)) * uint64_t(NAME##_windows()); \
     } \
     void NAME##_convert(uint64_t record, uint64_t destination, uint64_t item, uint window) { \
-        barrier(); \
+        streaming_barrier(); \
         const uint packet_bytes = NAME##_packet_bytes(); \
         const uint windows = NAME##_windows(), packets = NAME##_packets(), stride = NAME##_stride(); \
         /* An item is 32-bit: `conveyed_items` narrows to uint. */ \
@@ -194,8 +194,7 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
             streaming_window_copy(grid, NAME##_plane_grid_columns() * uint64_t(scale_bytes), scale_at, NAME##_scale_pitch(), \
                 count * scale_bytes, tile_rows == 1u ? rows : 1u); \
         } \
-        memoryBarrierShared(); \
-        barrier(); \
+        streaming_barrier(); \
         const uint row = gl_LocalInvocationIndex % REPACK_TILE_ROWS; \
         const uint tiles = stored * uint(REPACK_GROUP(S)) / NAME##_tile_columns(); \
         if (row < rows) { \
@@ -211,8 +210,7 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
                     placed, first * uint(REPACK_GROUP(S)) + column); \
             } \
         } \
-        memoryBarrierBuffer(); \
-        barrier(); \
+        streaming_device_barrier(); \
     }
 
 #define STREAMING_DENSE(NAME, S, U, SRC, D, N, K) \
@@ -231,7 +229,7 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
     void NAME##_convert(uint64_t record, uint64_t destination, uint64_t item, uint window) { \
         /* Vulkan's running work sees no host write (its parks are submission */ \
         /* boundaries), so the span is read in place: no window. */ \
-        barrier(); \
+        streaming_barrier(); \
         const uint in_span = NAME##_span() / NAME##_element(); \
         const uint first = uint(item) * in_span; \
         const uint count = min(in_span, uint(N) * uint(K) - first); \
@@ -249,6 +247,5 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
                 ++row; \
             } \
         } \
-        memoryBarrierBuffer(); \
-        barrier(); \
+        streaming_device_barrier(); \
     }

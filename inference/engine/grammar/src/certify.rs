@@ -18,12 +18,23 @@ use crate::{
     lexeme::{EdgeKind, LexemeEdge, Plan},
     terminal::{intersects, union, Bytes, TermId, Terms},
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Calling contexts kept apart per rule; beyond this they are merged, which
-/// only over-approximates what is allowed together. Contexts are call
-/// sites, which flattening bounds, so this bound is only a backstop.
+/// only over-approximates what is allowed together.
 const CONTEXTS: usize = 1024;
+/// Maximum pairwise combinations expanded from two context lists before
+/// collapsing both sides to their sound union `union(left) ∪ union(right)`.
+const PAIR_PRODUCT_LIMIT: usize = 64;
+/// Maximum distinct occurrence sets kept apart in `simultaneity()`; beyond
+/// this, additional sets are folded into one sound overflow union set.
+const SIMULTANEITY_SETS: usize = 1024;
+/// Maximum shared call-site pairs kept apart per callee in `analyze()`; beyond
+/// this, all participating sites for that callee collapse to one sound union.
+const SHARED_PAIRS_PER_CALLEE: usize = 64;
+/// Maximum `(p, q)` pairs of call-predicting positions kept apart in `Together`;
+/// beyond this, participating positions collapse to one set (O(P) instead of O(P^2)).
+const TOGETHER_PAIRS: usize = 4096;
 
 struct Occurrence {
     edge: LexemeEdge,
@@ -52,11 +63,25 @@ fn set_union(target: &mut Set, source: &Set) -> bool {
 fn set_or(a: &Set, b: &Set) -> Set {
     a.iter().zip(b).map(|(x, y)| x | y).collect()
 }
+fn union_all(sets: &[Set]) -> Set {
+    let mut merged = sets[0].clone();
+    for set in &sets[1..] {
+        set_union(&mut merged, set);
+    }
+    merged
+}
 fn set_iter(set: &Set) -> impl Iterator<Item = usize> + '_ {
     set.iter().enumerate().flat_map(|(word, &bits)| {
-        (0..64)
-            .filter(move |bit| bits & (1 << bit) != 0)
-            .map(move |bit| word * 64 + bit)
+        let mut remaining = bits;
+        let base = word * 64;
+        std::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let bit = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            Some(base + bit)
+        })
     })
 }
 
@@ -64,24 +89,339 @@ fn subset(a: &Set, b: &Set) -> bool {
     a.iter().zip(b).all(|(x, y)| x & !y == 0)
 }
 
-/// Add `set` to `sets` unless an existing context already allows all of it
-/// (it could add no pair); past the context bound, merge.
-fn add_context(sets: &mut Vec<Set>, set: Set) -> bool {
-    if sets.iter().any(|existing| subset(&set, existing)) {
-        return false;
+fn set_is_empty(set: &Set) -> bool {
+    set.iter().all(|&word| word == 0)
+}
+
+/// Calling contexts for one rule: up to `CONTEXTS` distinct sets (with full
+/// subset subsumption up to `PAIR_PRODUCT_LIMIT` and O(1) hash deduplication
+/// above that), which permanently collapses to a single monotonically growing
+/// union once `CONTEXTS` is exceeded so it never regrows and re-collapses.
+#[derive(Clone, Default)]
+struct Contexts {
+    sets: Vec<Set>,
+    known: HashSet<Set>,
+    collapsed: bool,
+}
+
+impl Contexts {
+    /// Add `set` unless an existing context already covers it; past `CONTEXTS`,
+    /// permanently collapse into one union set.
+    fn add(&mut self, set: Set) -> bool {
+        if self.collapsed {
+            return set_union(&mut self.sets[0], &set);
+        }
+        if self.known.contains(&set) {
+            return false;
+        }
+        if self.sets.len() <= PAIR_PRODUCT_LIMIT {
+            if self.sets.iter().any(|existing| subset(&set, existing)) {
+                return false;
+            }
+            self.sets.retain(|existing| {
+                if subset(existing, &set) {
+                    self.known.remove(existing);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if self.sets.len() < CONTEXTS {
+            self.known.insert(set.clone());
+            self.sets.push(set);
+            return true;
+        }
+        let mut merged = set;
+        for existing in &self.sets {
+            set_union(&mut merged, existing);
+        }
+        self.known.clear();
+        self.sets = vec![merged];
+        self.collapsed = true;
+        true
     }
-    sets.retain(|existing| !subset(existing, &set));
-    if sets.len() < CONTEXTS {
-        sets.push(set);
-        return true;
+
+    /// Add every pairwise union from `left × right`, collapsing both sides into
+    /// a single sound union when already collapsed or when the product exceeds
+    /// `PAIR_PRODUCT_LIMIT`.
+    fn add_product(&mut self, left: &[Set], right: &[Set]) -> bool {
+        if left.is_empty() || right.is_empty() {
+            return false;
+        }
+        if self.collapsed || left.len().saturating_mul(right.len()) > PAIR_PRODUCT_LIMIT {
+            let merged = set_or(&union_all(left), &union_all(right));
+            return self.add(merged);
+        }
+        let mut changed = false;
+        for x in left {
+            for y in right {
+                changed |= self.add(set_or(x, y));
+            }
+        }
+        changed
     }
-    let mut merged = set;
-    for existing in sets.iter() {
-        set_union(&mut merged, existing);
+}
+
+/// Bounded collection of occurrence sets for `simultaneity()`.
+///
+/// Keeps at most `limit` distinct non-subsumed sets plus at most one
+/// monotonically growing overflow union set, guaranteeing bounded memory while
+/// preserving a sound over-approximation of every inserted set.
+struct SetPool {
+    sets: Vec<Set>,
+    known: HashSet<Set>,
+    overflow: Option<usize>,
+    overflow_dirty: bool,
+    limit: usize,
+}
+
+impl SetPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            sets: Vec::new(),
+            known: HashSet::new(),
+            overflow: None,
+            overflow_dirty: false,
+            limit,
+        }
     }
-    let changed = sets.len() != 1 || sets[0] != merged;
-    *sets = vec![merged];
-    changed
+
+    /// Insert an initial set before scanning begins, allowing existing subsets
+    /// to be removed in place while `sets.len() <= PAIR_PRODUCT_LIMIT`.
+    fn seed(&mut self, set: Set) {
+        if let Some(idx) = self.overflow {
+            if !subset(&set, &self.sets[idx])
+                && !self.known.contains(&set)
+                && set_union(&mut self.sets[idx], &set)
+            {
+                self.overflow_dirty = true;
+            }
+            return;
+        }
+        if self.known.contains(&set) {
+            return;
+        }
+        if self.sets.len() <= PAIR_PRODUCT_LIMIT {
+            if self.sets.iter().any(|existing| subset(&set, existing)) {
+                return;
+            }
+            self.sets.retain(|existing| {
+                if subset(existing, &set) {
+                    self.known.remove(existing);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if self.sets.len() < self.limit {
+            self.known.insert(set.clone());
+            self.sets.push(set);
+        } else {
+            let idx = self.sets.len();
+            self.sets.push(set);
+            self.overflow = Some(idx);
+            self.overflow_dirty = true;
+        }
+    }
+
+    /// Insert a set discovered during scanning without shifting existing indices.
+    fn insert(&mut self, set: Set) {
+        if let Some(idx) = self.overflow {
+            if !subset(&set, &self.sets[idx])
+                && !self.known.contains(&set)
+                && set_union(&mut self.sets[idx], &set)
+            {
+                self.overflow_dirty = true;
+            }
+            return;
+        }
+        if self.known.contains(&set) {
+            return;
+        }
+        if self.sets.len() <= PAIR_PRODUCT_LIMIT
+            && self.sets.iter().any(|existing| subset(&set, existing))
+        {
+            return;
+        }
+        if self.sets.len() < self.limit {
+            self.known.insert(set.clone());
+            self.sets.push(set);
+        } else {
+            let idx = self.sets.len();
+            self.sets.push(set);
+            self.overflow = Some(idx);
+            self.overflow_dirty = true;
+        }
+    }
+
+    /// Insert `left × right`, collapsing to `union_left ∪ union_right` whenever
+    /// expanding the product would exceed `PAIR_PRODUCT_LIMIT` or `self.limit`.
+    fn insert_product(
+        &mut self,
+        left: &[Set],
+        right: &[Set],
+        union_left: &Set,
+        union_right: &Set,
+    ) {
+        if left.is_empty() || right.is_empty() {
+            return;
+        }
+        let product = left.len().saturating_mul(right.len());
+        if self.overflow.is_some()
+            || product > PAIR_PRODUCT_LIMIT
+            || self.sets.len().saturating_add(product) > self.limit
+        {
+            self.insert(set_or(union_left, union_right));
+            return;
+        }
+        for l in left {
+            for r in right {
+                self.insert(set_or(l, r));
+            }
+        }
+    }
+
+    /// Indices newly added or expanded since the previous scan.
+    fn take_scan_indices(&mut self, scanned: &mut usize) -> Vec<usize> {
+        let mut batch: Vec<usize> = (*scanned..self.sets.len()).collect();
+        *scanned = self.sets.len();
+        if let Some(idx) = self.overflow {
+            if self.overflow_dirty {
+                self.overflow_dirty = false;
+                if !batch.contains(&idx) {
+                    batch.push(idx);
+                }
+            }
+        }
+        batch
+    }
+
+    fn into_sets(self) -> Vec<Set> {
+        self.sets
+    }
+}
+
+/// Positions that may be active together in one Earley row (restricted to
+/// positions that predict at least one call site, since only those affect
+/// `analyze()`). Collapses to a flat set of positions past `TOGETHER_PAIRS`.
+#[derive(Clone)]
+enum Together {
+    Pairs(BTreeSet<(usize, usize)>),
+    Collapsed(BTreeSet<usize>),
+}
+
+impl Together {
+    fn new() -> Self {
+        Self::Pairs(BTreeSet::new())
+    }
+
+    fn insert_pair(&mut self, p: usize, q: usize) -> bool {
+        if p == q {
+            return false;
+        }
+        let (p, q) = if p < q { (p, q) } else { (q, p) };
+        match self {
+            Self::Pairs(pairs) => {
+                if !pairs.insert((p, q)) {
+                    return false;
+                }
+                if pairs.len() > TOGETHER_PAIRS {
+                    let mut positions = BTreeSet::new();
+                    for &(a, b) in pairs.iter() {
+                        positions.insert(a);
+                        positions.insert(b);
+                    }
+                    *self = Self::Collapsed(positions);
+                }
+                true
+            }
+            Self::Collapsed(positions) => {
+                let a = positions.insert(p);
+                let b = positions.insert(q);
+                a || b
+            }
+        }
+    }
+
+    fn insert_group(&mut self, members: &[usize]) {
+        if members.len() < 2 {
+            return;
+        }
+        if matches!(self, Self::Collapsed(_))
+            || members.len().saturating_mul(members.len() - 1) / 2 > TOGETHER_PAIRS
+        {
+            self.collapse_with(members.iter().copied());
+            return;
+        }
+        for (i, &p) in members.iter().enumerate() {
+            for &q in &members[i + 1..] {
+                self.insert_pair(p, q);
+            }
+        }
+    }
+
+    fn insert_cross(&mut self, left: &[usize], right: &[usize]) {
+        if left.is_empty() || right.is_empty() {
+            return;
+        }
+        if matches!(self, Self::Collapsed(_))
+            || left.len().saturating_mul(right.len()) > TOGETHER_PAIRS
+        {
+            // Only pairs with p != q contribute; if both sides are the exact
+            // same single element, nothing is paired.
+            if left.len() == 1 && right.len() == 1 && left[0] == right[0] {
+                return;
+            }
+            self.collapse_with(left.iter().chain(right.iter()).copied());
+            return;
+        }
+        for &p in left {
+            for &q in right {
+                self.insert_pair(p, q);
+            }
+        }
+    }
+
+    fn collapse_with(&mut self, extra: impl IntoIterator<Item = usize>) {
+        let mut positions = match std::mem::replace(self, Self::Collapsed(BTreeSet::new())) {
+            Self::Pairs(pairs) => {
+                let mut set = BTreeSet::new();
+                for (a, b) in pairs {
+                    set.insert(a);
+                    set.insert(b);
+                }
+                set
+            }
+            Self::Collapsed(set) => set,
+        };
+        positions.extend(extra);
+        *self = Self::Collapsed(positions);
+    }
+
+    fn merge_from(&mut self, other: &Self) -> bool {
+        match other {
+            Self::Pairs(pairs) => {
+                let mut changed = false;
+                for &(p, q) in pairs {
+                    changed |= self.insert_pair(p, q);
+                }
+                changed
+            }
+            Self::Collapsed(other_pos) => match self {
+                Self::Collapsed(self_pos) => {
+                    let before = self_pos.len();
+                    self_pos.extend(other_pos.iter().copied());
+                    self_pos.len() != before
+                }
+                Self::Pairs(_) => {
+                    self.collapse_with(other_pos.iter().copied());
+                    true
+                }
+            },
+        }
+    }
 }
 
 struct Analysis {
@@ -91,6 +431,8 @@ struct Analysis {
     allowed: Vec<Vec<Set>>,
     /// First bytes of everything allowed at each position.
     next: Vec<Bytes>,
+    /// Whether each position predicts at least one call site.
+    has_call: Vec<bool>,
 }
 
 /// Allowed sets, given the positions known to be active together.
@@ -100,7 +442,7 @@ struct Analysis {
 /// sites predicted together — within one prediction closure, or from two
 /// positions active together — therefore contribute their continuations to
 /// one context of the callee.
-fn analyze(plan: &Plan, terms: &Terms, together: &BTreeSet<(usize, usize)>) -> Analysis {
+fn analyze(plan: &Plan, terms: &Terms, together: &Together) -> Analysis {
     let mut offsets = Vec::with_capacity(plan.rules.len());
     let mut positions = 0usize;
     for rule in &plan.rules {
@@ -275,59 +617,265 @@ fn analyze(plan: &Plan, terms: &Terms, together: &BTreeSet<(usize, usize)>) -> A
         }
     }
     // Pairs of sites that may wait on one instance of their callee.
-    let mut shared: BTreeSet<(usize, usize)> = BTreeSet::new();
-    let mut pair_sites = |active: Set| {
-        let members = set_iter(&active).collect::<Vec<_>>();
-        for (index, &a) in members.iter().enumerate() {
-            for &b in &members[index + 1..] {
-                if sites[a].callee == sites[b].callee {
-                    shared.insert((a, b));
+    // Once a callee accumulates more than `SHARED_PAIRS_PER_CALLEE` pairs,
+    // collapse its shared sites into one set so `analyze()` stays linear in
+    // the number of call sites rather than quadratic.
+    enum SharedCallee {
+        Pairs(BTreeSet<(usize, usize)>),
+        Collapsed(BTreeSet<usize>),
+    }
+    impl SharedCallee {
+        fn insert_pair(&mut self, a: usize, b: usize) {
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            match self {
+                Self::Pairs(pairs) => {
+                    pairs.insert((a, b));
+                    if pairs.len() > SHARED_PAIRS_PER_CALLEE {
+                        let mut sites = BTreeSet::new();
+                        for &(x, y) in pairs.iter() {
+                            sites.insert(x);
+                            sites.insert(y);
+                        }
+                        *self = Self::Collapsed(sites);
+                    }
+                }
+                Self::Collapsed(sites) => {
+                    sites.insert(a);
+                    sites.insert(b);
                 }
             }
         }
-    };
-    for set in &predicted {
-        pair_sites(set.clone());
+        fn insert_group(&mut self, members: &[usize]) {
+            if members.len() < 2 {
+                return;
+            }
+            if matches!(self, Self::Collapsed(_))
+                || members.len().saturating_mul(members.len() - 1) / 2 > SHARED_PAIRS_PER_CALLEE
+            {
+                let mut sites = match std::mem::replace(self, Self::Collapsed(BTreeSet::new())) {
+                    Self::Pairs(pairs) => {
+                        let mut s = BTreeSet::new();
+                        for (x, y) in pairs {
+                            s.insert(x);
+                            s.insert(y);
+                        }
+                        s
+                    }
+                    Self::Collapsed(s) => s,
+                };
+                sites.extend(members.iter().copied());
+                *self = Self::Collapsed(sites);
+                return;
+            }
+            for (index, &a) in members.iter().enumerate() {
+                for &b in &members[index + 1..] {
+                    self.insert_pair(a, b);
+                }
+            }
+        }
     }
-    for &(p, q) in together {
-        pair_sites(set_or(&predicted[p], &predicted[q]));
+    let mut shared: Vec<SharedCallee> = (0..plan.rules.len())
+        .map(|_| SharedCallee::Pairs(BTreeSet::new()))
+        .collect();
+    // Group each position's predicted sites by callee once, avoiding O(sites^2)
+    // scanning across unrelated callees.
+    let predicted_by_callee: Vec<BTreeMap<usize, Vec<usize>>> = predicted
+        .iter()
+        .map(|active| {
+            let mut by_callee: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for site in set_iter(active) {
+                by_callee.entry(sites[site].callee).or_default().push(site);
+            }
+            by_callee
+        })
+        .collect();
+    let has_call: Vec<bool> = predicted_by_callee
+        .iter()
+        .map(|by_callee| !by_callee.is_empty())
+        .collect();
+    for by_callee in &predicted_by_callee {
+        for (&callee, members) in by_callee {
+            shared[callee].insert_group(members);
+        }
+    }
+    match together {
+        Together::Pairs(pairs) => {
+            for &(p, q) in pairs {
+                let (left, right) = (&predicted_by_callee[p], &predicted_by_callee[q]);
+                if left.is_empty() || right.is_empty() {
+                    continue;
+                }
+                let (smaller, larger) = if left.len() <= right.len() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                for (&callee, a_sites) in smaller {
+                    let Some(b_sites) = larger.get(&callee) else {
+                        continue;
+                    };
+                    if matches!(shared[callee], SharedCallee::Collapsed(_))
+                        || a_sites.len().saturating_mul(b_sites.len()) > SHARED_PAIRS_PER_CALLEE
+                    {
+                        let mut combined = a_sites.clone();
+                        combined.extend(b_sites.iter().copied());
+                        combined.sort_unstable();
+                        combined.dedup();
+                        shared[callee].insert_group(&combined);
+                    } else {
+                        for &a in a_sites {
+                            for &b in b_sites {
+                                if a != b {
+                                    shared[callee].insert_pair(a, b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Together::Collapsed(active_positions) => {
+            let mut by_callee: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for &p in active_positions {
+                for (&callee, sites_at_p) in &predicted_by_callee[p] {
+                    by_callee
+                        .entry(callee)
+                        .or_default()
+                        .extend(sites_at_p.iter().copied());
+                }
+            }
+            for (callee, mut group) in by_callee {
+                group.sort_unstable();
+                group.dedup();
+                shared[callee].insert_group(&group);
+            }
+        }
     }
 
     // What may follow each rule's completion, one set per calling context.
-    let mut after: Vec<Vec<Set>> = vec![Vec::new(); plan.rules.len()];
-    after[0].push(empty.clone());
-    loop {
-        let continuations = |site: &Site, after: &Vec<Vec<Set>>| {
+    // Track which rules changed on the previous iteration so unchanged callers
+    // are not re-propagated across all sites.
+    let mut after: Vec<Contexts> = vec![Contexts::default(); plan.rules.len()];
+    after[0].add(empty.clone());
+    let mut site_continuations: Vec<Vec<Set>> = vec![Vec::new(); sites.len()];
+    let site_base: Vec<Set> = sites
+        .iter()
+        .map(|site| {
             let mut base = local[site.to].clone();
             if site.max != Some(1) {
                 set_union(&mut base, &local[position(site.callee, 0)]);
             }
-            if exits[site.to] {
-                after[site.caller]
-                    .iter()
-                    .map(|context| set_or(&base, context))
-                    .collect::<Vec<_>>()
-            } else {
-                vec![base]
+            base
+        })
+        .collect();
+    let mut dirty_rule = vec![true; plan.rules.len()];
+    let mut first_pass = true;
+    loop {
+        let mut site_changed = vec![false; sites.len()];
+        for (idx, site) in sites.iter().enumerate() {
+            if !first_pass && (!exits[site.to] || !dirty_rule[site.caller]) {
+                continue;
             }
-        };
+            let base = &site_base[idx];
+            site_continuations[idx] = if exits[site.to] {
+                if set_is_empty(base) {
+                    after[site.caller].sets.clone()
+                } else {
+                    after[site.caller]
+                        .sets
+                        .iter()
+                        .map(|context| set_or(base, context))
+                        .collect::<Vec<_>>()
+                }
+            } else {
+                vec![base.clone()]
+            };
+            site_changed[idx] = true;
+        }
+        let mut next_dirty = vec![false; plan.rules.len()];
         let mut changed = false;
-        for site in &sites {
-            for context in continuations(site, &after) {
-                changed |= add_context(&mut after[site.callee], context);
+        for (idx, site) in sites.iter().enumerate() {
+            if !site_changed[idx] {
+                continue;
+            }
+            let mut rule_changed = false;
+            for context in &site_continuations[idx] {
+                rule_changed |= after[site.callee].add(context.clone());
+            }
+            if rule_changed {
+                next_dirty[site.callee] = true;
+                changed = true;
             }
         }
-        for &(a, b) in &shared {
-            let (left, right) = (
-                continuations(&sites[a], &after),
-                continuations(&sites[b], &after),
-            );
-            for x in &left {
-                for y in &right {
-                    changed |= add_context(&mut after[sites[a].callee], set_or(x, y));
+        for (callee, entry) in shared.iter().enumerate() {
+            let mut rule_changed = false;
+            match entry {
+                SharedCallee::Pairs(pairs) => {
+                    if !pairs.iter().any(|&(a, b)| site_changed[a] || site_changed[b]) {
+                        continue;
+                    }
+                    let total_work = pairs.iter().fold(0usize, |acc, &(a, b)| {
+                        acc.saturating_add(
+                            site_continuations[a]
+                                .len()
+                                .saturating_mul(site_continuations[b].len()),
+                        )
+                    });
+                    if after[callee].collapsed || total_work > PAIR_PRODUCT_LIMIT {
+                        let mut merged = empty.clone();
+                        let mut any = false;
+                        for &(a, b) in pairs {
+                            if site_continuations[a].is_empty() || site_continuations[b].is_empty()
+                            {
+                                continue;
+                            }
+                            for set in &site_continuations[a] {
+                                set_union(&mut merged, set);
+                            }
+                            for set in &site_continuations[b] {
+                                set_union(&mut merged, set);
+                            }
+                            any = true;
+                        }
+                        if any {
+                            rule_changed |= after[callee].add(merged);
+                        }
+                    } else {
+                        for &(a, b) in pairs {
+                            if site_changed[a] || site_changed[b] {
+                                rule_changed |= after[callee]
+                                    .add_product(&site_continuations[a], &site_continuations[b]);
+                            }
+                        }
+                    }
+                }
+                SharedCallee::Collapsed(group) => {
+                    if !group.iter().any(|&site| site_changed[site]) {
+                        continue;
+                    }
+                    let active_sites: Vec<usize> = group
+                        .iter()
+                        .copied()
+                        .filter(|&site| !site_continuations[site].is_empty())
+                        .collect();
+                    if active_sites.len() >= 2 {
+                        let mut merged = empty.clone();
+                        for site in active_sites {
+                            for set in &site_continuations[site] {
+                                set_union(&mut merged, set);
+                            }
+                        }
+                        rule_changed |= after[callee].add(merged);
+                    }
                 }
             }
+            if rule_changed {
+                next_dirty[callee] = true;
+                changed = true;
+            }
         }
+        first_pass = false;
+        dirty_rule = next_dirty;
         if !changed {
             break;
         }
@@ -338,28 +886,54 @@ fn analyze(plan: &Plan, terms: &Terms, together: &BTreeSet<(usize, usize)>) -> A
             if !exits[p] {
                 return vec![local[p].clone()];
             }
-            let contexts = &after[rule_of[p]];
+            let contexts = &after[rule_of[p]].sets;
             if contexts.is_empty() {
                 return vec![local[p].clone()];
             }
-            let mut sets = Vec::new();
-            for context in contexts {
-                let set = set_or(&local[p], context);
-                if !sets.contains(&set) {
-                    sets.push(set);
-                }
+            if set_is_empty(&local[p]) {
+                return contexts.clone();
             }
-            sets
+            if contexts.len() <= PAIR_PRODUCT_LIMIT {
+                let mut merged = Contexts::default();
+                for context in contexts {
+                    merged.add(set_or(&local[p], context));
+                }
+                merged.sets
+            } else {
+                let mut sets = Vec::with_capacity(contexts.len());
+                let mut seen = HashSet::with_capacity(contexts.len());
+                for context in contexts {
+                    let set = set_or(&local[p], context);
+                    if seen.insert(set.clone()) {
+                        sets.push(set);
+                    }
+                }
+                sets
+            }
         })
         .collect::<Vec<Vec<Set>>>();
-    let next = allowed
+    let set_first_bytes = |set: &Set| {
+        let mut bytes = [0; 4];
+        for occurrence in set_iter(set) {
+            union(&mut bytes, terms.first(occurrences[occurrence].lexeme));
+        }
+        bytes
+    };
+    let rule_after_bytes: Vec<Bytes> = after
         .iter()
-        .map(|sets| {
-            let mut bytes = [0; 4];
-            for set in sets {
-                for occurrence in set_iter(set) {
-                    union(&mut bytes, terms.first(occurrences[occurrence].lexeme));
-                }
+        .map(|contexts| {
+            if contexts.sets.is_empty() {
+                [0; 4]
+            } else {
+                set_first_bytes(&union_all(&contexts.sets))
+            }
+        })
+        .collect();
+    let next = (0..positions)
+        .map(|p| {
+            let mut bytes = set_first_bytes(&local[p]);
+            if exits[p] {
+                union(&mut bytes, &rule_after_bytes[rule_of[p]]);
             }
             bytes
         })
@@ -368,6 +942,7 @@ fn analyze(plan: &Plan, terms: &Terms, together: &BTreeSet<(usize, usize)>) -> A
         occurrences,
         allowed,
         next,
+        has_call,
     }
 }
 
@@ -387,94 +962,206 @@ fn simultaneity(
     terms: &Terms,
     regexes: &mut Regexes,
     overlaps: &mut HashMap<(TermId, TermId), bool>,
-) -> (Vec<Set>, BTreeSet<(usize, usize)>) {
+) -> (Vec<Set>, Together) {
+    simultaneity_with_limit(analysis, terms, regexes, overlaps, SIMULTANEITY_SETS)
+}
+
+fn simultaneity_with_limit(
+    analysis: &Analysis,
+    terms: &Terms,
+    regexes: &mut Regexes,
+    overlaps: &mut HashMap<(TermId, TermId), bool>,
+    limit: usize,
+) -> (Vec<Set>, Together) {
     let occurrences = &analysis.occurrences;
     let lexeme = |index: usize| occurrences[index].lexeme;
-    let mut sets: Vec<Set> = Vec::new();
-    let mut known: HashSet<Set> = HashSet::new();
+    let empty = set_new(occurrences.len());
+    let position_unions: Vec<Set> = analysis
+        .allowed
+        .iter()
+        .map(|sets| {
+            if sets.is_empty() {
+                empty.clone()
+            } else {
+                union_all(sets)
+            }
+        })
+        .collect();
+
+    let mut pool = SetPool::new(limit);
     for position_sets in &analysis.allowed {
         for set in position_sets {
-            if known.insert(set.clone()) {
-                sets.push(set.clone());
-            }
+            pool.seed(set.clone());
         }
     }
-    let mut together: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let mut overflow_merged = vec![false; analysis.allowed.len()];
+    let mut together = Together::new();
     let mut scanned = 0;
-    while scanned < sets.len() {
-        let batch = sets[scanned..].to_vec();
-        scanned = sets.len();
+    loop {
+        let batch = pool.take_scan_indices(&mut scanned);
+        if batch.is_empty() {
+            break;
+        }
         // Which lexemes of each set share text with another of the set.
-        let mut pending: Vec<(TermId, Vec<TermId>)> = Vec::new();
-        let mut seen = HashSet::new();
-        for set in &batch {
-            let members = set_iter(set).collect::<Vec<_>>();
-            for &a in &members {
-                let others = members
-                    .iter()
-                    .map(|&b| lexeme(b))
-                    .filter(|&b| {
-                        b != lexeme(a)
-                            && intersects(terms.first(lexeme(a)), terms.first(b))
-                            && !overlaps.contains_key(&ordered(lexeme(a), b))
-                    })
+        // Skip building regex questions once the derivative budget is exhausted.
+        if !regexes.exhausted() {
+            let mut pending: Vec<(TermId, Vec<TermId>)> = Vec::new();
+            let mut seen = HashSet::new();
+            for &idx in &batch {
+                let unique_lexemes: Vec<TermId> = set_iter(&pool.sets[idx])
+                    .map(lexeme)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
-                    .collect::<Vec<_>>();
-                if !others.is_empty() && seen.insert((lexeme(a), others.clone())) {
-                    pending.push((lexeme(a), others));
-                }
-            }
-        }
-        let questions = pending
-            .iter()
-            .map(|(a, others)| regexes.shared(terms, *a, others))
-            .collect::<Vec<_>>();
-        let answers = regexes.nonempty(&questions);
-        // Resolve positive unions pair by pair.
-        let mut pairs = Vec::new();
-        let mut queued = HashSet::new();
-        for ((a, others), positive) in pending.into_iter().zip(answers) {
-            for b in others {
-                let key = ordered(a, b);
-                if positive {
-                    if !overlaps.contains_key(&key) && queued.insert(key) {
-                        pairs.push(key);
+                    .collect();
+                for &a in &unique_lexemes {
+                    let others = unique_lexemes
+                        .iter()
+                        .copied()
+                        .filter(|&b| {
+                            b != a
+                                && intersects(terms.first(a), terms.first(b))
+                                && !overlaps.contains_key(&ordered(a, b))
+                        })
+                        .collect::<Vec<_>>();
+                    if !others.is_empty() && seen.insert((a, others.clone())) {
+                        pending.push((a, others));
                     }
-                } else {
-                    overlaps.insert(key, false);
+                }
+            }
+            if !pending.is_empty() {
+                let questions = pending
+                    .iter()
+                    .map(|(a, others)| regexes.shared(terms, *a, others))
+                    .collect::<Vec<_>>();
+                let answers = regexes.nonempty(&questions);
+                // Resolve positive unions pair by pair while budget remains.
+                let mut pairs = Vec::new();
+                let mut queued = HashSet::new();
+                for ((a, others), positive) in pending.into_iter().zip(answers) {
+                    for b in others {
+                        let key = ordered(a, b);
+                        if positive {
+                            if !regexes.exhausted()
+                                && !overlaps.contains_key(&key)
+                                && queued.insert(key)
+                            {
+                                pairs.push(key);
+                            }
+                        } else {
+                            overlaps.insert(key, false);
+                        }
+                    }
+                }
+                if !pairs.is_empty() && !regexes.exhausted() {
+                    let questions = pairs
+                        .iter()
+                        .map(|&(a, b)| regexes.shared(terms, a, &[b]))
+                        .collect::<Vec<_>>();
+                    for (key, answer) in pairs.into_iter().zip(regexes.nonempty(&questions)) {
+                        overlaps.insert(key, answer);
+                    }
                 }
             }
         }
-        let questions = pairs
-            .iter()
-            .map(|&(a, b)| regexes.shared(terms, a, &[b]))
-            .collect::<Vec<_>>();
-        for (key, answer) in pairs.into_iter().zip(regexes.nonempty(&questions)) {
-            overlaps.insert(key, answer);
-        }
-        for set in &batch {
-            let members = set_iter(set).collect::<Vec<_>>();
-            for (index, &a) in members.iter().enumerate() {
-                for &b in &members[index + 1..] {
-                    let same_text = lexeme(a) == lexeme(b)
-                        || overlaps
-                            .get(&ordered(lexeme(a), lexeme(b)))
-                            .copied()
-                            .unwrap_or(false);
+
+        let exhausted = regexes.exhausted();
+        for idx in batch {
+            let mut ends_by_term: BTreeMap<TermId, Vec<usize>> = BTreeMap::new();
+            for occurrence in set_iter(&pool.sets[idx]) {
+                let ends = ends_by_term.entry(lexeme(occurrence)).or_default();
+                let end = occurrences[occurrence].end;
+                if !ends.contains(&end) {
+                    ends.push(end);
+                }
+            }
+            let terms_in_set: Vec<TermId> = ends_by_term.keys().copied().collect();
+            let merge_into_overflow =
+                |positions: &[usize], overflow_merged: &mut [bool], pool: &mut SetPool| {
+                    for &p in positions {
+                        if !overflow_merged[p] {
+                            overflow_merged[p] = true;
+                            pool.insert(position_unions[p].clone());
+                        }
+                    }
+                };
+            let mut record_pair = |p: usize,
+                                   q: usize,
+                                   overflow_merged: &mut [bool],
+                                   together: &mut Together,
+                                   pool: &mut SetPool| {
+                if p == q {
+                    return;
+                }
+                let pair = if p < q { (p, q) } else { (q, p) };
+                if analysis.has_call[p] && analysis.has_call[q] {
+                    together.insert_pair(p, q);
+                }
+                if pool.overflow.is_some() {
+                    merge_into_overflow(&[p, q], overflow_merged, pool);
+                } else if seen_pairs.insert(pair) {
+                    pool.insert_product(
+                        &analysis.allowed[p],
+                        &analysis.allowed[q],
+                        &position_unions[p],
+                        &position_unions[q],
+                    );
+                }
+            };
+            // Pairs of occurrences sharing the exact same lexeme terminal.
+            for ends in ends_by_term.values() {
+                if ends.len() < 2 {
+                    continue;
+                }
+                if pool.overflow.is_some() {
+                    merge_into_overflow(ends, &mut overflow_merged, &mut pool);
+                    let call_ends: Vec<usize> = ends
+                        .iter()
+                        .copied()
+                        .filter(|&p| analysis.has_call[p])
+                        .collect();
+                    together.insert_group(&call_ends);
+                } else {
+                    for (i, &p) in ends.iter().enumerate() {
+                        for &q in &ends[i + 1..] {
+                            record_pair(p, q, &mut overflow_merged, &mut together, &mut pool);
+                        }
+                    }
+                }
+            }
+            // Pairs of occurrences with distinct overlapping lexemes.
+            for (i, &t1) in terms_in_set.iter().enumerate() {
+                for &t2 in &terms_in_set[i + 1..] {
+                    let same_text = match overlaps.get(&(t1, t2)) {
+                        Some(&answer) => answer,
+                        None => exhausted && intersects(terms.first(t1), terms.first(t2)),
+                    };
                     if !same_text {
                         continue;
                     }
-                    let (p, q) = (occurrences[a].end, occurrences[b].end);
-                    let pair = if p <= q { (p, q) } else { (q, p) };
-                    if p == q || !together.insert(pair) {
-                        continue;
-                    }
-                    for left in &analysis.allowed[p] {
-                        for right in &analysis.allowed[q] {
-                            let combined = set_or(left, right);
-                            if known.insert(combined.clone()) {
-                                sets.push(combined);
+                    let (ends1, ends2) = (&ends_by_term[&t1], &ends_by_term[&t2]);
+                    if pool.overflow.is_some() {
+                        if ends1.len() == 1 && ends2.len() == 1 && ends1[0] == ends2[0] {
+                            continue;
+                        }
+                        merge_into_overflow(ends1, &mut overflow_merged, &mut pool);
+                        merge_into_overflow(ends2, &mut overflow_merged, &mut pool);
+                        let call1: Vec<usize> = ends1
+                            .iter()
+                            .copied()
+                            .filter(|&p| analysis.has_call[p])
+                            .collect();
+                        let call2: Vec<usize> = ends2
+                            .iter()
+                            .copied()
+                            .filter(|&p| analysis.has_call[p])
+                            .collect();
+                        together.insert_cross(&call1, &call2);
+                    } else {
+                        for &p in ends1 {
+                            for &q in ends2 {
+                                record_pair(p, q, &mut overflow_merged, &mut together, &mut pool);
                             }
                         }
                     }
@@ -482,7 +1169,7 @@ fn simultaneity(
             }
         }
     }
-    (sets, together)
+    (pool.into_sets(), together)
 }
 
 /// Lexeme occurrences that must be rendered at character level; empty when
@@ -496,86 +1183,115 @@ fn conflicts(
 ) -> BTreeSet<LexemeEdge> {
     // Positions active together change which call sites share a callee, so
     // analysis and simultaneity are solved together.
-    let mut together: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut together = Together::new();
     let (analysis, sets) = loop {
         let analysis = analyze(plan, terms, &together);
         let (sets, found) = simultaneity(&analysis, terms, regexes, overlaps);
-        if found.is_subset(&together) {
+        if !together.merge_from(&found) {
             break (analysis, sets);
         }
-        together.extend(found);
     };
     let occurrences = &analysis.occurrences;
     let lexeme = |index: usize| occurrences[index].lexeme;
     // Overrun questions: `a` ended, and a lexeme allowed with it continues
-    // over a byte that may follow `a`.
-    let mut pending: Vec<(TermId, Bytes, Vec<TermId>)> = Vec::new();
-    let mut seen = HashSet::new();
-    for set in &sets {
-        let members = set_iter(set).collect::<Vec<_>>();
-        for &a in &members {
-            let follow = analysis.next[occurrences[a].end];
-            if follow == [0; 4] {
+    // over a byte that may follow `a`. Skip building questions once the
+    // derivative budget is exhausted.
+    if !regexes.exhausted() {
+        let mut pending: Vec<(TermId, Bytes, Vec<TermId>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for set in &sets {
+            let mut ended: BTreeSet<(TermId, Bytes)> = BTreeSet::new();
+            let mut continued_all: BTreeSet<TermId> = BTreeSet::new();
+            for occ in set_iter(set) {
+                let follow = analysis.next[occurrences[occ].end];
+                if follow != [0; 4] {
+                    ended.insert((lexeme(occ), follow));
+                }
+                if !occurrences[occ].single {
+                    continued_all.insert(lexeme(occ));
+                }
+            }
+            if ended.is_empty() || continued_all.is_empty() {
                 continue;
             }
-            let continued = members
-                .iter()
-                .filter(|&&b| !occurrences[b].single)
-                .map(|&b| lexeme(b))
-                .filter(|&b| {
-                    intersects(terms.first(lexeme(a)), terms.first(b))
-                        && !overruns.contains_key(&(lexeme(a), b, follow))
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            if !continued.is_empty() && seen.insert((lexeme(a), follow, continued.clone())) {
-                pending.push((lexeme(a), follow, continued));
-            }
-        }
-    }
-    let questions = pending
-        .iter()
-        .map(|(a, follow, continued)| regexes.overrun(terms, *a, follow, continued))
-        .collect::<Vec<_>>();
-    let answers = regexes.nonempty(&questions);
-    let mut pairs = Vec::new();
-    let mut queued = HashSet::new();
-    for ((a, follow, continued), positive) in pending.into_iter().zip(answers) {
-        for b in continued {
-            let key = (a, b, follow);
-            if positive {
-                if !overruns.contains_key(&key) && queued.insert(key) {
-                    pairs.push(key);
+            for (a, follow) in ended {
+                let continued = continued_all
+                    .iter()
+                    .copied()
+                    .filter(|&b| {
+                        intersects(terms.first(a), terms.first(b))
+                            && !overruns.contains_key(&(a, b, follow))
+                    })
+                    .collect::<Vec<_>>();
+                if !continued.is_empty() && seen.insert((a, follow, continued.clone())) {
+                    pending.push((a, follow, continued));
                 }
-            } else {
-                overruns.insert(key, false);
             }
         }
-    }
-    let questions = pairs
-        .iter()
-        .map(|(a, b, follow)| regexes.overrun(terms, *a, follow, &[*b]))
-        .collect::<Vec<_>>();
-    for (key, answer) in pairs.into_iter().zip(regexes.nonempty(&questions)) {
-        overruns.insert(key, answer);
+        if !pending.is_empty() {
+            let questions = pending
+                .iter()
+                .map(|(a, follow, continued)| regexes.overrun(terms, *a, follow, continued))
+                .collect::<Vec<_>>();
+            let answers = regexes.nonempty(&questions);
+            let mut pairs = Vec::new();
+            let mut queued = HashSet::new();
+            for ((a, follow, continued), positive) in pending.into_iter().zip(answers) {
+                for b in continued {
+                    let key = (a, b, follow);
+                    if positive {
+                        if !regexes.exhausted()
+                            && !overruns.contains_key(&key)
+                            && queued.insert(key)
+                        {
+                            pairs.push(key);
+                        }
+                    } else {
+                        overruns.insert(key, false);
+                    }
+                }
+            }
+            if !pairs.is_empty() && !regexes.exhausted() {
+                let questions = pairs
+                    .iter()
+                    .map(|(a, b, follow)| regexes.overrun(terms, *a, follow, &[*b]))
+                    .collect::<Vec<_>>();
+                for (key, answer) in pairs.into_iter().zip(regexes.nonempty(&questions)) {
+                    overruns.insert(key, answer);
+                }
+            }
+        }
     }
 
+    let exhausted = regexes.exhausted();
     let mut marked = BTreeSet::new();
     for set in &sets {
-        let members = set_iter(set).collect::<Vec<_>>();
-        for &a in &members {
-            let follow = analysis.next[occurrences[a].end];
-            for &b in &members {
-                if occurrences[b].single {
-                    continue;
-                }
-                let key = (lexeme(a), lexeme(b), follow);
-                if overruns.get(&key).copied().unwrap_or(false) {
-                    for occurrence in [a, b] {
-                        if !occurrences[occurrence].single {
-                            marked.insert(occurrences[occurrence].edge);
+        let mut by_ended: HashMap<(TermId, Bytes), Vec<usize>> = HashMap::new();
+        let mut by_continued: HashMap<TermId, Vec<usize>> = HashMap::new();
+        for occ in set_iter(set) {
+            let follow = analysis.next[occurrences[occ].end];
+            if follow != [0; 4] {
+                by_ended.entry((lexeme(occ), follow)).or_default().push(occ);
+            }
+            if !occurrences[occ].single {
+                by_continued.entry(lexeme(occ)).or_default().push(occ);
+            }
+        }
+        for (&(a_term, follow), a_occs) in &by_ended {
+            for (&b_term, b_occs) in &by_continued {
+                let key = (a_term, b_term, follow);
+                let has_overrun = match overruns.get(&key) {
+                    Some(&answer) => answer,
+                    None => exhausted && intersects(terms.first(a_term), terms.first(b_term)),
+                };
+                if has_overrun {
+                    for &occ in a_occs {
+                        if !occurrences[occ].single {
+                            marked.insert(occurrences[occ].edge);
                         }
+                    }
+                    for &occ in b_occs {
+                        marked.insert(occurrences[occ].edge);
                     }
                 }
             }
@@ -599,5 +1315,199 @@ pub(crate) fn certify(plan: &mut Plan, terms: &mut Terms, regexes: &mut Regexes)
         for edge in marked {
             plan.characters(edge, terms);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{gbnf, lexeme::Plan, network::Network, terminal};
+
+    /// `simultaneity()` must bound the output set count even when two positions
+    /// active together each carry hundreds of distinct calling contexts, and
+    /// every Cartesian product `left ∪ right` must still be subsumed by some
+    /// returned set (soundness).
+    #[test]
+    fn simultaneity_bounds_large_cartesian_products_soundly() {
+        let mut terms = Terms::new();
+        let a_term = terms.literal("ab");
+        let b_term = terms.literal("ab");
+        let c_term = terms.literal("cd");
+
+        // Build synthetic occurrences: 0 and 1 share text at position 0 and end
+        // at positions 1 and 2; occurrences 2..202 are distinct context markers.
+        let plan_rules = gbnf::parse("root ::= \"ab\" | \"cd\"").unwrap();
+        let network = Network::build(&plan_rules).unwrap();
+        let mut allowance = terminal::Allowance::new(network.symbols);
+        let (classes, _) = terminal::classify(&network, &mut terms, &mut allowance);
+        let plan = Plan::build(
+            &network,
+            &classes,
+            &mut terms,
+            &mut allowance,
+            &mut Regexes::new(),
+        );
+        let dummy_edge = plan.lexemes().next().unwrap().0;
+
+        let total_occs = 202;
+        let mut occurrences = Vec::with_capacity(total_occs);
+        occurrences.push(Occurrence {
+            edge: dummy_edge,
+            lexeme: a_term,
+            end: 1,
+            single: false,
+        });
+        occurrences.push(Occurrence {
+            edge: dummy_edge,
+            lexeme: b_term,
+            end: 2,
+            single: false,
+        });
+        for _ in 2..total_occs {
+            occurrences.push(Occurrence {
+                edge: dummy_edge,
+                lexeme: c_term,
+                end: 0,
+                single: false,
+            });
+        }
+
+        // Position 0 allows {0, 1}; position 1 has 100 distinct contexts;
+        // position 2 has 100 distinct contexts -> Cartesian product = 10,000 sets!
+        let mut pos0 = set_new(total_occs);
+        set_insert(&mut pos0, 0);
+        set_insert(&mut pos0, 1);
+
+        let left_contexts: Vec<Set> = (2..102)
+            .map(|bit| {
+                let mut s = set_new(total_occs);
+                set_insert(&mut s, bit);
+                s
+            })
+            .collect();
+        let right_contexts: Vec<Set> = (102..202)
+            .map(|bit| {
+                let mut s = set_new(total_occs);
+                set_insert(&mut s, bit);
+                s
+            })
+            .collect();
+
+        let analysis = Analysis {
+            occurrences,
+            allowed: vec![vec![pos0], left_contexts.clone(), right_contexts.clone()],
+            next: vec![[0; 4]; 3],
+            has_call: vec![false, true, true],
+        };
+
+        let mut regexes = Regexes::new();
+        let mut overlaps = HashMap::new();
+        let cap = 32;
+        let (sets, together) =
+            simultaneity_with_limit(&analysis, &terms, &mut regexes, &mut overlaps, cap);
+
+        assert!(
+            matches!(&together, Together::Pairs(pairs) if pairs.contains(&(1, 2))),
+            "positions 1 and 2 must be active together"
+        );
+        assert!(
+            sets.len() <= cap + 1,
+            "sets.len()={} must stay within cap+1 ({})",
+            sets.len(),
+            cap + 1
+        );
+
+        // Soundness: every (l, r) in left × right must be a subset of at least
+        // one returned set.
+        for l in &left_contexts {
+            for r in &right_contexts {
+                let pair = set_or(l, r);
+                assert!(
+                    sets.iter().any(|returned| subset(&pair, returned)),
+                    "soundness violation: pair not covered by any returned set"
+                );
+            }
+        }
+    }
+
+    /// `Contexts::add_product` collapses products exceeding `PAIR_PRODUCT_LIMIT`
+    /// into a single sound union instead of expanding O(|left| * |right|).
+    #[test]
+    fn add_context_product_collapses_large_products_soundly() {
+        let total = 200;
+        let left: Vec<Set> = (0..100)
+            .map(|bit| {
+                let mut s = set_new(total);
+                set_insert(&mut s, bit);
+                s
+            })
+            .collect();
+        let right: Vec<Set> = (100..200)
+            .map(|bit| {
+                let mut s = set_new(total);
+                set_insert(&mut s, bit);
+                s
+            })
+            .collect();
+        let mut target = Contexts::default();
+        assert!(target.add_product(&left, &right));
+        assert_eq!(target.sets.len(), 1);
+        for l in &left {
+            for r in &right {
+                assert!(subset(&set_or(l, r), &target.sets[0]));
+            }
+        }
+    }
+
+    /// Once `Contexts` exceeds `CONTEXTS`, it permanently collapses to a single
+    /// monotonically growing union set and never regrows.
+    #[test]
+    fn contexts_permanently_collapse_past_bound() {
+        let total = CONTEXTS + 64;
+        let mut contexts = Contexts::default();
+        for bit in 0..total {
+            let mut s = set_new(total);
+            set_insert(&mut s, bit);
+            assert!(contexts.add(s));
+        }
+        assert!(contexts.collapsed);
+        assert_eq!(contexts.sets.len(), 1);
+        for bit in 0..total {
+            let mut s = set_new(total);
+            set_insert(&mut s, bit);
+            assert!(subset(&s, &contexts.sets[0]));
+            // Re-adding an already covered set returns false and does not regrow.
+            assert!(!contexts.add(s));
+        }
+        assert_eq!(contexts.sets.len(), 1);
+    }
+
+    /// When `Regexes` starts with zero fuel, `certify()` short-circuits without
+    /// interning expressions into `exprset` or cloning it, and still produces a
+    /// sound character-level fallback for overlapping lexemes.
+    #[test]
+    fn zero_fuel_certify_short_circuits_without_growing_exprset() {
+        let gbnf = r#"root ::= [a-z]* nest
+nest ::= "(" nest ")" | "x"
+"#;
+        let rules = gbnf::parse(gbnf).unwrap();
+        let network = Network::build(&rules).unwrap();
+        let mut terms = Terms::new();
+        let mut allowance = terminal::Allowance::new(network.symbols);
+        let (classes, _) = terminal::classify(&network, &mut terms, &mut allowance);
+        let mut regexes = Regexes::with_fuel(0);
+        let cost_before = regexes.exprset_cost();
+        let mut plan = Plan::build(&network, &classes, &mut terms, &mut allowance, &mut regexes);
+        let chars = certify(&mut plan, &mut terms, &mut regexes);
+        assert!(chars > 0, "ambiguous grammar must degrade soundly when fuel == 0");
+        assert_eq!(
+            regexes.exprset_cost(),
+            cost_before,
+            "zero-fuel compilation must never intern new regex expressions"
+        );
+        assert_eq!(
+            regexes.questions, 0,
+            "short-circuiting at fuel == 0 must skip building/evaluating regex questions"
+        );
     }
 }

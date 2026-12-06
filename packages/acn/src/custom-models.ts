@@ -16,6 +16,7 @@ import {
   parseModelId,
   sameModelId,
   type AutomaticModelLocationKind,
+  type ContextChoice,
   type DrafterChoice,
   type HuggingFaceFormModelId,
   type DrafterReference,
@@ -210,6 +211,25 @@ export const withDrafterChoice = (
   }
 }
 
+/** A model's context choice as clients see it: automatic when config.json names none. */
+export const configuredContextChoice = (config: CustomModelsConfig, modelId: ModelId): ContextChoice => {
+  const tokens = Object.entries(config.contexts).find(([id]) => sameModelId(id, modelId))?.[1]
+  return tokens === undefined ? { _tag: "Auto" } : { _tag: "Fixed", tokens }
+}
+
+/** Stores a model's context choice; automatic is stored by leaving it out. */
+export const withContextChoice = (
+  config: CustomModelsConfig,
+  modelId: ModelId,
+  choice: ContextChoice,
+): CustomModelsConfig => {
+  const contexts = Object.fromEntries(Object.entries(config.contexts).filter(([id]) => !sameModelId(id, modelId)))
+  return {
+    ...config,
+    contexts: choice._tag === "Auto" ? contexts : { ...contexts, [modelId]: choice.tokens },
+  }
+}
+
 /** Whether a model is hidden, by its ID with any `local:` label. */
 export const isHidden = (config: CustomModelsConfig, modelId: ModelId): boolean =>
   config.hidden.some((hidden) => sameModelId(hidden, modelId))
@@ -239,7 +259,12 @@ export const withCanonicalReferences = (
     }
     return [[renamed.value, setting] as const]
   })
-  return { ...config, hidden, drafters: Object.fromEntries(drafters) }
+  const contexts = Object.entries(config.contexts).flatMap(([id, tokens]) => {
+    if (tokens === undefined) return []
+    const renamed = canonical(id)
+    return Option.isSome(renamed) ? [[renamed.value, tokens] as const] : []
+  })
+  return { ...config, hidden, drafters: Object.fromEntries(drafters), contexts: Object.fromEntries(contexts) }
 }
 
 const isCanonicalModelId = Schema.is(ModelIdSchema)
@@ -281,4 +306,9 @@ export const localModelsConfiguration = (
       }),
     }]
   }),
+  contexts: Option.some(Object.entries(config.contexts).flatMap(([modelId, tokens]): readonly Native.ContextAttachment[] =>
+    tokens !== undefined && isCanonicalModelId(modelId)
+      ? [{ modelId, context: { _tag: "Fixed", tokens } }]
+      : [],
+  )),
 })

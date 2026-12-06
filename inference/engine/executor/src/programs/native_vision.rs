@@ -28,7 +28,7 @@ use crate::operators::vision::{
     VisionProgram as VisionOps, VisionRows, VisionValue, vision_program,
 };
 use crate::{
-    DeviceError, GraphOutputTensor, InvariantError, ModelLoadPlan, NativeGraphOutputLease,
+    GraphOutputTensor, InvariantError, ModelLoadPlan, NativeGraphOutputLease,
     NativeGraphWorkspaceLease, ResidentVision, SubmitError, ValidatedVisionLaunch,
     VisionLaunchCore, VisionProgramPlan,
 };
@@ -68,10 +68,6 @@ fn vision_activation_code(activation: Option<VisionActivation>) -> i32 {
         Some(VisionActivation::ReluSquared) => 4,
         Some(VisionActivation::Silu) => 5,
     }
-}
-
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 
 /// The class scope of the invocations whose rows are merged cells; the
@@ -2455,7 +2451,7 @@ impl PreparedVisionGraphs {
                 &weights,
             )
             .map_err(graph_error)?;
-            let plan = graph.seal().map_err(device)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
             let class_graphs = seismic::LaunchGraphs::of_serial([seismic::LaunchedGraph {
                 graph: class_storage.recorded,
                 pinned_runs: 0,
@@ -2467,7 +2463,7 @@ impl PreparedVisionGraphs {
                 [(false, plan.clone())],
                 &class_graphs,
             )
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
             super::graph::assert_storage_eq("vision output", &outputs, class_storage);
             variants.push(PreparedVisionGraph {
                 patch_rows: rows,
@@ -2481,7 +2477,7 @@ impl PreparedVisionGraphs {
         }
         let plans = variants.iter().map(|variant| (false, variant.plan.clone()));
         let family = super::graph::serial_family("vision", plans, &composition.resources.graphs)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("vision", &family, composition.resources.storage);
         Ok(Self {
             variants,
@@ -2542,7 +2538,7 @@ impl PreparedVisionGraphs {
                 fixed.push((port, resident.weights.get(*role).map_err(invalid)?.tensor()));
             }
             fixed.extend(constants.iter().map(|(port, tensor)| (*port, tensor)));
-            variants.push(variant.plan.bind_static(charges, &fixed).map_err(device)?);
+            variants.push(variant.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
         Ok(BoundVisionGraphs {
             prepared: self.clone(),
@@ -2566,14 +2562,14 @@ impl PreparedVisionGraphs {
             .ok_or_else(|| invalid("vision graph patch class was not prepared"))?;
         let ports = &variant.ports;
         let bindings = bound.bindings();
-        let mut active = slot.activate(&variant.plan).map_err(device)?;
+        let mut active = slot.activate(&variant.plan).map_err(SubmitError::from)?;
         for (indices, coefficients) in &ports.register_blends {
             active
                 .write_input(indices, uploads.register_indices)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             active
                 .write_input(coefficients, uploads.register_coefficients)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
         }
         for (port, bytes) in [
             (Some(&ports.pixels), uploads.pixels),
@@ -2586,7 +2582,7 @@ impl PreparedVisionGraphs {
             (ports.neighbors.as_ref(), uploads.neighbors),
         ] {
             if let Some(port) = port {
-                active.write_input(port, bytes).map_err(device)?;
+                active.write_input(port, bytes).map_err(SubmitError::from)?;
             }
         }
         let active_output = output
@@ -2594,7 +2590,7 @@ impl PreparedVisionGraphs {
             .map_err(SubmitError::Invariant)?;
         let active_output = active_output
             .run_outputs(|outputs| active.attach(bindings, outputs).and_then(super::run_graph))
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let owner = active_output.publish();
         let features = owner
             .tensor(&ports.features)

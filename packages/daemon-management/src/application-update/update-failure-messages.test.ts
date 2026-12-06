@@ -36,7 +36,7 @@ describe("update failure messages", () => {
     yield* owner.changes.pipe(Stream.filter(state => state.transfer._tag === "Failed"), Stream.take(1), Stream.runDrain)
     expect((yield* owner.state).transfer).toEqual({ _tag: "Failed", message: "The downloaded update's publisher signature didn't verify, so it wasn't installed." })
   }).pipe(
-    Effect.provideService(PreparedUpdateStore, { read: Effect.succeed(Option.none()), prepare: () => Effect.void, verify: () => Effect.die("Unexpected verification"), recordAttempt: () => Effect.void, recordFailure: () => Effect.void, complete: () => Effect.void, discard: Effect.void, removeAbandonedTransfers: Effect.void, outcome: Effect.succeed(Option.none()), recordOutcome: () => Effect.void, markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void }),
-    Effect.provideService(UpdatePreferences, { read: Effect.succeed(false), write: () => Effect.void }),
+    Effect.provideService(PreparedUpdateStore, { read: Effect.succeed(Option.none()), prepare: () => Effect.void, verify: () => Effect.die("Unexpected verification"), recordAttempt: () => Effect.void, recordFailure: () => Effect.void, complete: () => Effect.void, discard: Effect.void, removeAbandonedTransfers: Effect.void, outcome: Effect.succeed(Option.none()), previousVersion: Effect.succeed(Option.none()), recordOutcome: () => Effect.void, markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void }),
+    Effect.provideService(UpdatePreferences, { read: Effect.succeed({ autoDownload: false, pinnedVersion: Option.none() }), write: () => Effect.void, writePinnedVersion: () => Effect.void }),
     Effect.scoped, Effect.timeout("3 seconds"))))
 })

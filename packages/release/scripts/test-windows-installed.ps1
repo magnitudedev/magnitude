@@ -9,16 +9,23 @@ $installation = Join-Path $env:LOCALAPPDATA 'Programs\Magnitude'
 if (Test-Path -LiteralPath $installation) { throw 'Installed acceptance requires a disposable Windows consumer without Magnitude installed.' }
 if ($RequireSignature -and [string]::IsNullOrWhiteSpace($env:MAGNITUDE_WINDOWS_PUBLISHER)) { throw 'Missing expected Windows publisher.' }
 
-function AssertSignature([string]$Path, [switch]$AllowMicrosoftRuntime) {
+function AssertSignature([string]$Path, [switch]$AllowMicrosoftRuntime, [switch]$AllowTrustedVendor) {
   if (!$RequireSignature) { return }
   $publisher = $env:MAGNITUDE_WINDOWS_PUBLISHER
-  if ($AllowMicrosoftRuntime -and [IO.Path]::GetFileName($Path) -match '^(msvcp140|vcruntime140(_1)?)\.dll$') {
-    $publisher = 'Microsoft Windows Software Compatibility Publisher'
-  }
   $signature = Get-AuthenticodeSignature -LiteralPath $Path
-  if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
-      $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne $publisher) {
-    throw "Invalid publisher signature or timestamp: $Path"
+  if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+    throw "Invalid or untimestamped Authenticode signature: $Path (status=$($signature.Status))"
+  }
+  $signer = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+  if ($AllowMicrosoftRuntime -and [IO.Path]::GetFileName($Path) -match '^(msvcp140|vcruntime140(_1)?)\.dll$' -and
+      $signer -ceq 'Microsoft Windows Software Compatibility Publisher') {
+    return
+  }
+  if ($AllowTrustedVendor -and $signer -cmatch '^Microsoft Windows') {
+    return
+  }
+  if ($signer -cne $publisher) {
+    throw "Unexpected publisher '$signer' (expected '$publisher'): $Path"
   }
 }
 
@@ -34,15 +41,38 @@ if ((Get-Item -LiteralPath $installer).Length -ne $record.bytes -or
 AssertSignature $installer
 $process = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
 if ($process.ExitCode -ne 0) { throw "Installer exited $($process.ExitCode)." }
-foreach ($relative in @('Magnitude.exe', 'resources\magnitude.exe', 'resources\magnitude-service.exe', 'resources\desktop-host.node', 'Uninstall Magnitude.exe')) {
+$ownedInstalled = @(
+  'Magnitude.exe',
+  'resources\magnitude.exe',
+  'resources\magnitude-service.exe',
+  'resources\magnitude-launcher.exe',
+  'resources\desktop-host.node',
+  'Uninstall Magnitude.exe'
+)
+foreach ($relative in $ownedInstalled) {
   $file = Join-Path $installation $relative
   if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file: $relative" }
   AssertSignature $file
+}
+# Ensure zero unsigned executables/DLLs/native addons exist anywhere in the installed desktop tree
+# (including Electron's ffmpeg.dll, dxcompiler.dll, libEGL.dll, libGLESv2.dll, vk_swiftshader.dll, vulkan-1.dll).
+$ownedSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($relative in $ownedInstalled) { [void]$ownedSet.Add((Join-Path $installation $relative)) }
+foreach ($binary in Get-ChildItem -LiteralPath $installation -Recurse -File | Where-Object { $_.Extension -match '^\.(exe|dll|node)$' }) {
+  if ($ownedSet.Contains($binary.FullName)) { continue }
+  AssertSignature $binary.FullName -AllowTrustedVendor
 }
 $registered = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MagnitudeDesktop'
 if ($registered.DisplayVersion -cne $Version) { throw 'Installed registration version mismatch.' }
 $cliVersion = & (Join-Path $installation 'resources\magnitude.exe') --version
 if ($LASTEXITCODE -ne 0 -or $cliVersion.Trim() -cne $Version) { throw 'Installed CLI version mismatch.' }
+$doctorOutput = (& (Join-Path $installation 'resources\magnitude-service.exe') doctor) -join "`n"
+if ($LASTEXITCODE -ne 0 -or $doctorOutput -notmatch '(?m)^path:\s*(.+)$') {
+  throw 'Installed service doctor did not report extracted ripgrep path.'
+}
+$extractedRg = $Matches[1].Trim()
+if (!(Test-Path -LiteralPath $extractedRg -PathType Leaf)) { throw "Extracted ripgrep missing: $extractedRg" }
+AssertSignature $extractedRg
 
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('magnitude-installed-consumer-' + [guid]::NewGuid())
 New-Item -ItemType Directory $scratch | Out-Null

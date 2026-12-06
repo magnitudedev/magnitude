@@ -20,16 +20,40 @@ const Transfer = Schema.Union(
     bytes: Schema.Number,
     failed: Schema.optionalWith(Schema.Literal("verify", "install", "authorization", "startup"), { as: "Option", exact: true }),
   }),
-  Schema.TaggedStruct("Downloading", { version: Schema.String, completed: Schema.Number, total: Schema.Number }),
+  Schema.TaggedStruct("Downloading", {
+    version: Schema.String,
+    completed: Schema.Number,
+    total: Schema.Number,
+    explicit: Schema.optional(Schema.Boolean),
+  }),
   Schema.TaggedStruct("Cancelling", {}),
-  Schema.TaggedStruct("Staging", { version: Schema.String }),
-  Schema.TaggedStruct("Ready", { version: Schema.String }),
-  Schema.TaggedStruct("InstallationFailed", { version: Schema.String, message: Schema.String }),
+  Schema.TaggedStruct("Staging", {
+    version: Schema.String,
+    explicit: Schema.optional(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("Ready", {
+    version: Schema.String,
+    explicit: Schema.optional(Schema.Boolean),
+  }),
+  Schema.TaggedStruct("InstallationFailed", {
+    version: Schema.String,
+    message: Schema.String,
+    explicit: Schema.optional(Schema.Boolean),
+  }),
   Schema.TaggedStruct("Failed", { message: Schema.String }),
   Schema.TaggedStruct("Unavailable", { kind: ApplicationUpdateUnavailableKind, message: Schema.String }),
   Schema.TaggedStruct("ImageAvailable", { version: Schema.String, image: Schema.String }),
   Schema.TaggedStruct("Closed", {}),
 )
+export const ApplicationUpdateAvailableVersions = Schema.Union(
+  Schema.TaggedStruct("Idle", {}),
+  Schema.TaggedStruct("Loading", {}),
+  Schema.TaggedStruct("Loaded", { versions: Schema.Array(Schema.String) }),
+  Schema.TaggedStruct("Failed", { message: Schema.String }),
+)
+export type ApplicationUpdateAvailableVersions = typeof ApplicationUpdateAvailableVersions.Type
+export const ApplicationUpdateDowngradeMode = Schema.Literal("InPlace", "LinuxTerminal", "Docker")
+export type ApplicationUpdateDowngradeMode = typeof ApplicationUpdateDowngradeMode.Type
 export const ApplicationUpdateState = Schema.Struct({
   transfer: Transfer,
   check: Schema.Union(
@@ -39,9 +63,15 @@ export const ApplicationUpdateState = Schema.Struct({
     Schema.TaggedStruct("Failed", { message: Schema.String }),
   ),
   preference: Schema.Union(
-    Schema.TaggedStruct("Known", { autoDownload: Schema.Boolean }),
+    Schema.TaggedStruct("Known", {
+      autoDownload: Schema.Boolean,
+      pinnedVersion: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+    }),
     Schema.TaggedStruct("Unavailable", { message: Schema.String }),
   ),
+  previousVersion: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+  availableVersions: Schema.optionalWith(ApplicationUpdateAvailableVersions, { as: "Option", exact: true }),
+  downgradeMode: Schema.optionalWith(ApplicationUpdateDowngradeMode, { as: "Option", exact: true }),
 })
 export type ApplicationUpdateState = typeof ApplicationUpdateState.Type
 
@@ -81,7 +111,10 @@ export const OwnerRequest = Schema.Union(
   Schema.TaggedStruct("DiscardUpdate", {}),
   /** Installs a prepared update and restarts the application. */
   Schema.TaggedStruct("InstallUpdate", {}),
+  Schema.TaggedStruct("InstallVersion", { version: Schema.String }),
   Schema.TaggedStruct("SetAutoDownload", { enabled: Schema.Boolean }),
+  Schema.TaggedStruct("SetUpdatePin", { version: Schema.optionalWith(Schema.String, { as: "Option", exact: true }) }),
+  Schema.TaggedStruct("RefreshUpdateState", {}),
   Schema.TaggedStruct("SetLoginStartup", { enabled: Schema.Boolean }),
   /** Restarts the whole application, which applies settings read at startup. */
   Schema.TaggedStruct("RestartService", {}),

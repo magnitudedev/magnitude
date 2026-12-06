@@ -76,7 +76,7 @@ use crate::{
             PlannedWeights, RowDirectory, WeightOperands, WeightPart, WeightPort, WeightView,
         },
     },
-    DeviceError, DraftProgramPlan, HeadLaunchCore, InvariantError,
+    DraftProgramPlan, HeadLaunchCore, InvariantError,
     ModelLoadPlan, NativeGraphOutputLease, NativeGraphWorkspaceLease, ResidentHead, ResidentOutput,
     ResidentWeight, ResourceLimits, StateStorePlan, SubmitError, ValidatedHeadLaunch,
 };
@@ -107,9 +107,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
         context: "native draft program",
         detail: detail.into(),
     })
-}
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 fn i32_bytes(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
     values
@@ -5016,7 +5013,7 @@ impl PreparedDraftGraphs {
         let plans = prepared
             .iter()
             .map(|(class, graph)| (class.slots > 0, graph.plan.clone()));
-        let family = super::graph::serial_family("drafter", plans, &resources.graphs).map_err(device)?;
+        let family = super::graph::serial_family("drafter", plans, &resources.graphs).map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("drafter", &family, resources.storage);
         Ok(Self {
             classes: prepared,
@@ -5058,7 +5055,7 @@ impl PreparedDraftGraphs {
             let constants = graph
                 .constants
                 .iter()
-                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(device)?)))
+                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(SubmitError::execution)?)))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
             // Readout-vocabulary weights bind their leading rows.
             let leading = graph
@@ -5069,7 +5066,7 @@ impl PreparedDraftGraphs {
                         let tensor = resident_draft_weight(resident, *role)?
                             .tensor()
                             .slice_leading(0, block.readout_vocabulary.fixed())
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                         Ok((port, tensor))
                     })
                 })
@@ -5114,7 +5111,7 @@ impl PreparedDraftGraphs {
                 .chain(constants.iter().map(|(port, tensor)| Ok((*port, tensor))))
                 .chain(leading.iter().map(|(port, tensor)| Ok((*port, tensor))))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
-            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(device)?);
+            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
         let conditioning_scratch = if let Some((element, rows, hidden)) = self.conditioning_scratch {
             let bytes = element
@@ -5124,7 +5121,7 @@ impl PreparedDraftGraphs {
                 .map_err(|_| invalid("draft conditioning scratch exceeds usize"))?;
             let zeros = vec![0u8; bytes_usize];
             let tensor =
-                Tensor::from_host(charges, element, &[rows, hidden], &zeros).map_err(device)?;
+                Tensor::from_host(charges, element, &[rows, hidden], &zeros).map_err(SubmitError::from)?;
             Some(tensor)
         } else {
             None
@@ -5385,7 +5382,7 @@ impl NativeDraftProgram {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let waiter = CompletionWaiter::spawn().map_err(device)?;
+        let waiter = CompletionWaiter::spawn().map_err(SubmitError::execution)?;
         Ok(Self {
             definition,
             windows,
@@ -5524,11 +5521,11 @@ impl NativeDraftProgram {
                     ));
                 }
                 for (port, plane) in ports.planes.iter().zip(&layer_planes) {
-                    bindings.set(&self.unallocating, port, &plane.buffer).map_err(device)?;
+                    bindings.set(&self.unallocating, port, &plane.buffer).map_err(SubmitError::from)?;
                 }
             }
         }
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
         let mut conditioning_copy: Option<(&Tensor, &Tensor, u64)> = None;
         match (&graph.conditioning, conditioning) {
             // Host rows in entry-row order, widened to F32 and padded.
@@ -5544,7 +5541,7 @@ impl NativeDraftProgram {
                     ));
                 }
                 conditioning.resize(entry_rows * row_bytes, 0);
-                active.write_input(port, &conditioning).map_err(device)?;
+                active.write_input(port, &conditioning).map_err(SubmitError::from)?;
             }
             // The target features' leading class rows; rows past the entry
             // rows condition padding rows, whose injection writes nothing.
@@ -5573,13 +5570,13 @@ impl NativeDraftProgram {
                         .map_err(|error| invalid(format!("draft conditioning scratch: {error}")))?;
                     bindings
                         .set(&self.unallocating, port, &pinned_features)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 } else {
                     let features = features
                         .tensor()
                         .slice_leading(0, entry_rows as u64)
                         .map_err(|error| invalid(format!("draft conditioning features: {error}")))?;
-                    bindings.set(&self.unallocating, port, &features).map_err(device)?;
+                    bindings.set(&self.unallocating, port, &features).map_err(SubmitError::from)?;
                 }
             }
             _ => return Err(invalid("draft conditioning differs from its graph class")),
@@ -5611,7 +5608,7 @@ impl NativeDraftProgram {
                     &ports.tokens,
                     &i32_bytes(rows.iter().flat_map(|row| [*row, 0])),
                 )
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let native_block_size = usize::try_from(draft.block_size).ok();
             for (index, ((layer, &domain), &attention)) in ports
                 .layers
@@ -5671,7 +5668,7 @@ impl NativeDraftProgram {
             };
             active
                 .write_input(&ports.head_rows, &i32_bytes(rows))
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let write_anchors = |active: &mut seismic::NativeGraphFamilyActive<'_>,
                                  anchors: &NativePort|
              -> Result<(), SubmitError> {
@@ -5689,7 +5686,7 @@ impl NativeDraftProgram {
                 });
                 active
                     .write_input(anchors, &i32_bytes(anchors_of))
-                    .map_err(device)
+                    .map_err(SubmitError::from)
             };
             let words = ports.readout_vocabulary.fixed().div_ceil(32) as usize;
             match &ports.method {
@@ -5726,7 +5723,7 @@ impl NativeDraftProgram {
                     }
                     active
                         .write_input(anchor_rows, &i32_bytes(last))
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
             }
         }
@@ -5758,18 +5755,18 @@ impl NativeDraftProgram {
                         .iter()
                         .flat_map(|word| word.to_le_bytes())
                         .collect();
-                    active.write_input(&inputs.sequence, &bytes).map_err(device)?;
+                    active.write_input(&inputs.sequence, &bytes).map_err(SubmitError::from)?;
                 }
                 for (bank_port, port) in graph.banks.iter().filter(|(b, _)| b.part.placed()) {
                     let words = bank
                         .placed(bank_port.scope, bank_port.part, 0)
                         .map_err(invalid)?;
-                    bindings.set(&self.unallocating, port, &words).map_err(device)?;
+                    bindings.set(&self.unallocating, port, &words).map_err(SubmitError::from)?;
                 }
                 for &(_, port) in &graph.parks {
                     bindings
                         .set_park(port, bank.parks().timeline())
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 Ok(())
             })();
@@ -5822,7 +5819,7 @@ impl NativeDraftProgram {
                 if let Some((_, step)) = expert_step {
                     let _ = step.refuse();
                 }
-                return Err(device(error));
+                return Err(SubmitError::from(error));
             }
         };
         if let Err(error) = registered {
@@ -5900,18 +5897,18 @@ fn write_controls(
 ) -> Result<(), SubmitError> {
     active
         .write_input(&ports.coordinates, &controls.coordinates)
-        .map_err(device)?;
+        .map_err(SubmitError::from)?;
     if let Some(read) = &ports.read {
         active
             .write_input(&read.visible, &controls.visible)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         active
             .write_input(&read.fresh, &controls.fresh)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
     }
     active
         .write_input(&ports.destinations, &controls.destinations)
-        .map_err(device)
+        .map_err(SubmitError::from)
 }
 
 impl HeadProgram for NativeDraftProgram {

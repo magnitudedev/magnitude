@@ -7,6 +7,7 @@ import {
   LocalModelMutationFailed,
   canonicalLocalModelId,
   projectInferenceLoadPlan,
+  type ContextChoice,
   type LocalInferenceError,
   type LocalModelPart,
   type LocalModelSyncOutcome,
@@ -22,7 +23,10 @@ import { CustomModelCommands } from "./custom-model-commands"
 
 /** Unified model lifecycle commands across all local and Explore models. */
 export interface ModelCommandsApi {
-  readonly sync: (modelId: ModelId) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalInferenceError | ModelVersionNotRunnable>
+  readonly sync: (
+    modelId: ModelId,
+    context?: Option.Option<ContextChoice>,
+  ) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalInferenceError | ModelVersionNotRunnable>
   readonly downloadPart: (modelId: ModelId, part: LocalModelPart) =>
     Effect.Effect<{ readonly started: boolean }, LocalInferenceError>
   readonly cancelSync: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
@@ -173,7 +177,7 @@ export const ModelCommandsLive: Layer.Layer<
   }).pipe(Effect.mapError((cause) => modelCommandFailure("stop", cause)))
 
   return ModelCommands.of({
-    sync: (modelId) => canonical(modelId).pipe(Effect.flatMap(custom.sync)),
+    sync: (modelId, context) => canonical(modelId).pipe(Effect.flatMap((id) => custom.sync(id, context))),
     downloadPart: (modelId, part) => canonical(modelId).pipe(Effect.flatMap((id) => custom.downloadPart(id, part))),
     cancelSync: (modelId) => canonical(modelId).pipe(Effect.flatMap(custom.cancelSync)),
     acknowledgeSyncFailure: (modelId) => canonical(modelId).pipe(Effect.flatMap(custom.acknowledgeSyncFailure)),

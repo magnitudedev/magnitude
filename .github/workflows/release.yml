@@ -308,6 +308,7 @@ jobs:
   install-scripts:
     permissions:
       contents: read
+      id-token: write
     needs: [preflight, publish]
     if: needs.preflight.outputs.action == 'release' && !contains(needs.preflight.outputs.version, '-')
     uses: ./.github/workflows/sync-install-scripts.yml

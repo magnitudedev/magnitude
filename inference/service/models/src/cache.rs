@@ -491,6 +491,7 @@ mod tests {
             deficit_bytes: 1,
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter: magnitude_service_contracts::models::DrafterVerdict::None,
+            tight_fit_context: None,
         };
 
         let initial = ModelCache::new(directory.path()).unwrap();

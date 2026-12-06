@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react"
 import { Skeleton } from "../ui/skeleton"
 import { ActionTooltip } from "../ui/tooltip"
 import { Switch } from "../ui/switch"
-import { ArrowSquareOutIcon, CaretDownIcon, CheckIcon, CircleNotchIcon, CubeIcon, DesktopTowerIcon, DownloadSimpleIcon, GraphicsCardIcon, HardDrivesIcon, InfoIcon, LaptopIcon, MemoryIcon, MonitorIcon } from "@phosphor-icons/react"
+import { ArrowSquareOutIcon, CaretDownIcon, CheckIcon, CircleNotchIcon, CubeIcon, DesktopTowerIcon, DownloadSimpleIcon, GraphicsCardIcon, HardDrivesIcon, InfoIcon, LaptopIcon, MemoryIcon, MonitorIcon, SlidersHorizontalIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatContext, formatMemoryCapacity, formatStorageSize } from "@magnitudedev/client-common"
 import { cn } from "@/lib/utils"
 import { modelLabs, type ModelLab } from "../model-logo"
@@ -52,11 +52,38 @@ export function Speed({ quant }: { quant: QuantView }) {
   return <span title={`Estimated decode speed in a long agent conversation.${quant.phrase ? ` ${quant.phrase}.` : ""}`} className="whitespace-nowrap text-xs tabular-nums text-slate-500">~{formatSpeed(quant.speed)}</span>
 }
 
-/** Context, marked when this machine serves less than the model supports. */
+/** Context, with a quiet icon + ActionTooltip when custom or limited by this machine. */
 export function ContextText({ quant, limit, modelName }: { quant: QuantView; limit: number | null; modelName: string }) {
   if (quant.servedContext === null) return null
+  if (quant.customContext != null) {
+    const tooltip = limit !== null && quant.servedContext < limit
+      ? `Set to ${formatContext(quant.servedContext)} context. Supports up to ${formatContext(limit)}.`
+      : `Set to ${formatContext(quant.servedContext)} context.`
+    return (
+      <ActionTooltip
+        label={tooltip}
+        trigger={
+          <span data-context-tip="custom" className="inline-flex items-center gap-1 whitespace-nowrap">
+            {formatContext(quant.servedContext)} context
+            <SlidersHorizontalIcon aria-hidden="true" className="size-3 text-slate-400 dark:text-slate-500" />
+          </span>
+        }
+      />
+    )
+  }
   if (limit !== null && quant.servedContext < limit) {
-    return <span title={`${modelName} supports ${formatContext(limit)}; ${formatContext(quant.servedContext)} is what fits on your machine.`} className="whitespace-nowrap text-orange-700 dark:text-orange-300">{formatContext(quant.servedContext)} context</span>
+    const tooltip = `${formatContext(quant.servedContext)} is the largest context that fits on this computer. ${modelName} supports up to ${formatContext(limit)}.`
+    return (
+      <ActionTooltip
+        label={tooltip}
+        trigger={
+          <span data-context-tip="hardware-limited" className="inline-flex items-center gap-1 whitespace-nowrap">
+            {formatContext(quant.servedContext)} context
+            <WarningCircleIcon aria-hidden="true" className="size-3 text-orange-600 dark:text-orange-400" />
+          </span>
+        }
+      />
+    )
   }
   return <span className="whitespace-nowrap">{formatContext(quant.servedContext)} context</span>
 }
@@ -205,17 +232,27 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
     {visible.map(quant => {
       const active = selected === quant.key
       const noRoom = quant.missingDiskBytes > 0
+      const tightOnly = !quant.fits && !quant.measuring && quant.tightFitContext != null
+      const selectable = (quant.fits || tightOnly) && !quant.measuring && !noRoom
       const metric = noRoom
         ? `Needs ${formatStorageSize(quant.missingDiskBytes)} more disk`
         : quant.measuring
           ? <span aria-label="Measuring" title="Measuring speed on this computer" className="inline-flex items-center gap-1.5 text-slate-400 dark:text-slate-500"><CircleNotchIcon className="size-3.5 motion-safe:animate-spin" /></span>
-          : quant.fits && quant.speed !== null ? `~${formatSpeed(quant.speed)}` : fitLabel(quant)
-      return <button key={quant.key} type="button" disabled={!quant.fits || quant.measuring || noRoom} onClick={() => onSelect(quant.key)} title={quant.quality ?? undefined}
-        className={cn("flex min-w-0 flex-col items-start rounded-lg border px-3 py-2.5 text-left", ((!quant.fits && !quant.measuring) || noRoom) && "opacity-40", active ? "border-blue-600 bg-blue-50/60 ring-1 ring-blue-600/30 dark:border-blue-400 dark:bg-slate-800" : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-750 dark:bg-slate-850")}>
+          : quant.fits && quant.speed !== null
+            ? `~${formatSpeed(quant.speed)}`
+            : tightOnly && quant.tightFitContext!.speed !== null
+              ? `~${formatSpeed(quant.tightFitContext!.speed)}`
+              : fitLabel(quant)
+      return <button key={quant.key} type="button" disabled={!selectable} onClick={() => onSelect(quant.key)} title={quant.quality ?? undefined}
+        className={cn("flex min-w-0 flex-col items-start rounded-lg border px-3 py-2.5 text-left", (!selectable && !quant.measuring) && "opacity-40", active ? "border-blue-600 bg-blue-50/60 ring-1 ring-blue-600/30 dark:border-blue-400 dark:bg-slate-800" : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-750 dark:bg-slate-850")}>
         <span className="flex w-full items-center justify-between gap-1 whitespace-nowrap text-[13px] font-medium"><span>{bitWidthLabel(quant.bits) ?? quant.name}</span>
           {owned.has(quant.key) ? <Badge>Downloaded</Badge> : recommended === quant.key && <Badge tone="blue">Best</Badge>}</span>
         <span className="w-full truncate text-[11px] text-slate-500">{quantSource(quant)}</span>
-        {quant.fits && quant.servedContext !== null && limit !== null && quant.servedContext < limit && <span className="w-full truncate text-[11px] text-orange-700 dark:text-orange-300">{formatContext(quant.servedContext)} context</span>}
+        {tightOnly ? (
+          <span className="w-full truncate text-[11px] text-slate-500">Fits at {formatContext(quant.tightFitContext!.tokens)}</span>
+        ) : quant.fits && quant.servedContext !== null && limit !== null && quant.servedContext < limit && (
+          <span className="w-full truncate text-[11px] text-slate-500">{formatContext(quant.servedContext)} context</span>
+        )}
         <span className="mt-2.5 flex w-full items-baseline justify-between gap-2 tabular-nums">
           <span className={cn("whitespace-nowrap text-[13px] font-medium", (quant.measuring || noRoom) && "font-normal text-slate-500", noRoom && "truncate text-[11px]")}>{metric}</span>
           <span className="whitespace-nowrap text-xs text-slate-500">{formatStorageSize(quant.sizeBytes)}</span>
@@ -234,14 +271,26 @@ export function QuantList({ quants, selected, recommended, owned, onSelect }: {
       const active = selected === quant.key
       const bits = bitWidthLabel(quant.bits)
       const source = quantSource(quant)
+      const tightOnly = !quant.fits && !quant.measuring && quant.tightFitContext != null
+      const selectable = (quant.fits || tightOnly) && !quant.measuring
       // The whole row chooses the size, from a button laid over it; only the icon beside the name opens Hugging Face.
-      return <div key={quant.key} className={cn("relative grid w-full grid-cols-[52px_minmax(0,1fr)_auto_72px_64px] items-center gap-3 px-3 py-2 text-left text-[13px]", active ? "bg-blue-50/60 dark:bg-slate-800" : "hover:bg-slate-50 dark:hover:bg-slate-800/50", !quant.fits && !quant.measuring && "opacity-40")}>
-        <button type="button" aria-label={bits ? `${bits} ${source}` : source} aria-pressed={active} disabled={!quant.fits || quant.measuring} onClick={() => onSelect(quant.key)}
+      return <div key={quant.key} className={cn("relative grid w-full grid-cols-[52px_minmax(0,1fr)_auto_84px_64px] items-center gap-3 px-3 py-2 text-left text-[13px]", active ? "bg-blue-50/60 dark:bg-slate-800" : "hover:bg-slate-50 dark:hover:bg-slate-800/50", !selectable && !quant.measuring && "opacity-40")}>
+        <button type="button" aria-label={bits ? `${bits} ${source}` : source} aria-pressed={active} disabled={!selectable} onClick={() => onSelect(quant.key)}
           className="absolute inset-0 cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-default" />
         <span className={cn("font-medium", active && "text-blue-700 dark:text-blue-400")}>{bits ?? "—"}</span>
         <span className="flex min-w-0 items-center gap-1 text-xs text-slate-500"><span className="truncate">{source}</span>{quant.repository && <RepositoryIconLink repository={quant.repository} />}</span>
-        <span>{owned.has(quant.key) ? <Badge>Downloaded</Badge> : recommended === quant.key && <Badge tone="blue">Best</Badge>}</span>
-        <span className="text-right text-xs tabular-nums text-slate-700 dark:text-slate-300">{quant.fits && quant.speed !== null ? `~${formatSpeed(quant.speed)}` : fitLabel(quant)}</span>
+        <span>
+          {owned.has(quant.key) ? <Badge>Downloaded</Badge>
+            : recommended === quant.key ? <Badge tone="blue">Best</Badge>
+            : tightOnly && <Badge>{formatContext(quant.tightFitContext!.tokens)} context</Badge>}
+        </span>
+        <span className="text-right text-xs tabular-nums text-slate-700 dark:text-slate-300">
+          {quant.fits && quant.speed !== null
+            ? `~${formatSpeed(quant.speed)}`
+            : tightOnly && quant.tightFitContext!.speed !== null
+              ? `~${formatSpeed(quant.tightFitContext!.speed)}`
+              : fitLabel(quant)}
+        </span>
         <span className="text-right text-xs tabular-nums text-slate-500">{formatStorageSize(quant.sizeBytes)}</span>
       </div>
     })}

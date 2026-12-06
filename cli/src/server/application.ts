@@ -20,13 +20,16 @@ export const {
   readDesktopLoginStartup, updateDesktopApplication,
 } = host
 
-export const updateApplication = (action: import("@magnitudedev/sdk/desktop-host").ApplicationUpdateAction) => Effect.gen(function* () {
+export const updateApplication = (
+  action: import("@magnitudedev/sdk/desktop-host").ApplicationUpdateAction,
+  targetVersion: Option.Option<string> = Option.none(),
+) => Effect.gen(function* () {
   const owner = yield* host.desktopApplication.observe.pipe(Effect.map(Option.some),
     Effect.catchTag("ApplicationControlUnavailable", () => Effect.succeed(Option.none())))
-  if (Option.isSome(owner)) return { owner: owner.value.owner._tag, state: yield* host.updateDesktopApplication(action) }
+  if (Option.isSome(owner)) return { owner: owner.value.owner._tag, state: yield* host.updateDesktopApplication(action, targetVersion) }
   const { runLocalUpdateMaintenance } = yield* Effect.promise(() => import("./update-maintenance"))
   const stateDirectory = yield* applicationStateDirectory({ platform: process.platform, dataDirectory: host.desktopDataDirectory,
     override: Option.fromNullable(process.env.MAGNITUDE_DESKTOP_STATE_DIR) })
-  return { owner: "None" as const, state: yield* runLocalUpdateMaintenance({ action, stateDirectory,
+  return { owner: "None" as const, state: yield* runLocalUpdateMaintenance({ action, targetVersion, stateDirectory,
     dataDirectory: host.desktopDataDirectory, isolated: host.desktopIsolatedProfile }) }
 })

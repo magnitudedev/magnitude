@@ -13,6 +13,7 @@ import { Badge, fitLabel } from "./parts"
 import { ownedModel, transferLabel, unrunnableFile } from "./data"
 import { Hidden, Unrunnable, YourModels, type OwnedModel, type UnrunnableFile } from "./your-models"
 import { DrafterDialog } from "./drafter-picker"
+import { LiveContextDialog } from "./context-picker"
 
 const residencyOf = (model: LocalModel) => "residencyState" in model.acquisitionState ? model.acquisitionState.residencyState : undefined
 
@@ -136,6 +137,7 @@ export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { reado
   const commandStatuses = useLocalModelCommandStatuses()
   const [removed, setRemoved] = useState<ReadonlySet<string>>(new Set())
   const [picking, setPicking] = useState<OwnedModel | null>(null)
+  const [pickingContext, setPickingContext] = useState<OwnedModel | null>(null)
   if (Result.isFailure(models)) return <ErrorNotice title="Couldn’t load your models" description="Model information is unavailable. Check the service in Settings." />
   if (!Result.isSuccess(models) || !Result.isSuccess(hardware)) return <ModelsSkeleton />
   const memory = deriveHardwareRoles(hardware.value).servingMemory
@@ -168,11 +170,19 @@ export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { reado
     setRemoved(current => new Set([...current].filter(modelId => modelId !== view.modelId)))
   }
   const choosing = picking === null ? undefined : byId.get(picking.modelId)
+  const choosingContext = pickingContext === null ? undefined : byId.get(pickingContext.modelId)
   return <div>
     <OwnedModels list={owned.length === 0 ? null : <YourModels models={owned} action={action}
-        onExploreQuants={view => onExplore(quantSearch(view))} onRemove={remove} onDrafter={setPicking} />}
+        onExploreQuants={view => onExplore(quantSearch(view))} onRemove={remove} onDrafter={setPicking}
+        onContext={setPickingContext}
+        onQuickContext={(view, tokens) => {
+          const model = byId.get(view.modelId)
+          if (model) mutations.setContext(model.modelId, { _tag: "Fixed", tokens })
+        }} />}
       empty={empty} hidden={hidden} unrunnable={models.value.unsupported.map(unrunnableFile)} onUnhide={unhide} />
     {picking && choosing && <DrafterDialog model={choosing} bits={picking.quant.bits} onClose={() => setPicking(null)}
       onChoose={choice => mutations.setDrafter(choosing.modelId, choice)} />}
+    {pickingContext && choosingContext && <LiveContextDialog model={choosingContext} bits={pickingContext.quant.bits} memory={memory}
+      onClose={() => setPickingContext(null)} onChoose={choice => mutations.setContext(choosingContext.modelId, choice)} />}
   </div>
 }

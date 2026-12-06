@@ -210,6 +210,19 @@ pub(crate) struct Keyed {
     key: ArtifactKey,
 }
 
+/// Threshold above which a single stored-artifact load, compile, or in-flight
+/// wait emits a diagnostic warning naming the affected entries so program
+/// preparation never goes silently dark on a slow driver call.
+const SLOW_FORMATION: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn entry_symbols(entries: &[ProgramEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| entry.symbol.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// One line naming an entry list: its entries, tab-separated, each with
 /// its group size and constants.
 fn listed(entries: &[ProgramEntry]) -> String {
@@ -476,6 +489,14 @@ impl<T: Toolchain> ProgramFormer<T> {
         }
         // What another former formed is read once it is stored.
         claim.settled();
+        let wait_took = began.elapsed();
+        if wait_took >= SLOW_FORMATION {
+            tracing::warn!(
+                "program formation: waiting for in-flight {namespace} [{}] took {:.2} s",
+                entry_symbols(&missing),
+                wait_took.as_secs_f64(),
+            );
+        }
         self.formed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The missing entries by the stored artifact that holds them, in
@@ -500,7 +521,17 @@ impl<T: Toolchain> ProgramFormer<T> {
                 compiling.extend(entries);
                 continue;
             };
-            match on_compiler_stack(|| self.toolchain.load(&artifact, &entries)) {
+            let load_began = std::time::Instant::now();
+            let loaded = on_compiler_stack(|| self.toolchain.load(&artifact, &entries));
+            let load_took = load_began.elapsed();
+            if load_took >= SLOW_FORMATION {
+                tracing::warn!(
+                    "program formation: loading {namespace} [{}] from stored artifact took {:.2} s",
+                    entry_symbols(&entries),
+                    load_took.as_secs_f64(),
+                );
+            }
+            match loaded {
                 Ok(program) => formed.push(Compile::new(entries, program)),
                 // The toolchain declined the artifact: its entries are
                 // compiled with the rest, and stored again.
@@ -587,13 +618,20 @@ impl<T: Toolchain> ProgramFormer<T> {
         let began = std::time::Instant::now();
         let (pending, program) = on_compiler_stack(|| self.toolchain.compile(&compiling))?;
         let took = began.elapsed();
+        let namespace = self.toolchain.identity().namespace;
+        if took >= SLOW_FORMATION {
+            tracing::warn!(
+                "program formation: compiling {namespace} [{}] took {:.2} s",
+                entry_symbols(entries),
+                took.as_secs_f64(),
+            );
+        }
         self.compiles
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.compiled
             .lock()
             .expect("compile observation lock is never poisoned")
             .observe(entries.len(), took.as_secs_f64());
-        let namespace = self.toolchain.identity().namespace;
         let (key, list) = (key.clone(), listed(entries));
         let entry_keys = entries.iter().map(|entry| Self::entry_key(&key, entry)).collect::<Vec<_>>();
         let (toolchain, store, storing) = (self.toolchain.clone(), self.store.clone(), entry_keys.clone());

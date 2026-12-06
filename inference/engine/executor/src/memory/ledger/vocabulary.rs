@@ -249,6 +249,11 @@ pub struct Entry {
     /// holds it (`seismic::memory::Wiring::Wired`).
     pub wired: u64,
     pub releasing: u64,
+    /// Of `releasing`, what claims took in process (`State::yields` with
+    /// `taken == true`): tracked per-entry so freeing or reconciling one
+    /// entry's `releasing` never disturbs another entry's `taken` vs `shed`
+    /// accounting (`self.taken == sum(entry.releasing_taken)`).
+    pub(super) releasing_taken: u64,
     /// Of what pooled cache yielded, what claims of the process took in
     /// process (`State::yields`): bytes they
     /// allocate only once the holder's granules free them, not yet read by

@@ -60,6 +60,7 @@ import { useReconnectAttempt, useServiceObservation, type ServiceObservation, ty
 import { signOut, useDisconnectWarning, useRemoteAccess, viewerPlatform } from "./remote-access"
 import { useNarrowViewport } from "./lib/viewport"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog"
+import { ConfirmDialog } from "./components/confirm-dialog"
 import { ActionTooltip } from "./components/ui/tooltip"
 import { AppModal, ModalBody } from "./components/app-modal"
 import { SettingsStatus } from "./components/settings-status"
@@ -83,7 +84,7 @@ import { onboardingCompletedHere, recordOnboardingCompleted } from "./components
 import { useRecommendations } from "./components/models/recommendations"
 import { ChatModelSettings } from "./components/chat/model-settings"
 import { ChatTabStatus, SidebarChats, type SidebarServiceState } from "./components/chat/sidebar-list"
-import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, type UpdateTransfer } from "./components/application-update"
+import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
 
 const ALL_INTERFACES = "all"
 const inferenceUrl = (address: string, port: number) => `http://${address}:${port}/inference/v1`
@@ -349,35 +350,56 @@ function AutomaticUpdatesRow() {
   const client = useAgentClient()
   const { owner, supports, observation, snapshot } = useApplicationUpdateObservation()
   const saveAutoDownload = useAtomSet(client.Application.SetApplicationAutoDownload)
+  const saveUpdatePin = useAtomSet(client.Application.SetApplicationUpdatePin)
   const setAutoDownload = (enabled: boolean) => saveAutoDownload({ enabled })
   const saving = useAtomValue(client.Application.SetApplicationAutoDownload)
+  const unpinning = useAtomValue(client.Application.SetApplicationUpdatePin)
   if (Result.isSuccess(owner) && !supports("Updates")) return null
   const status = automaticUpdates(observation)
+  const pinned = status._tag === "Known" ? status.pinnedVersion : Option.none<string>()
   const closed = snapshot?.transfer._tag === "Closed"
   return <SettingsRow label="Automatic updates"
     hint={status._tag === "Reading" ? <SkeletonLine className="h-4 text-xs" width="200px" />
+      : status._tag === "Known" && Option.isSome(pinned) ? `Paused while pinned to ${pinned.value}.`
       : status._tag === "Known" ? "Download updates in the background when they are available."
       : status._tag === "NotInThisBuild" ? `Automatic updates aren’t available in this build. ${status.reason}`
       : undefined}
-    alert={Result.isFailure(saving) && !saving.waiting ? <ErrorNotice title="Update preferences weren’t saved" description="Your previous preference is still in use." /> : status._tag === "ReadFailed" ? <ErrorNotice title="Couldn’t read update preferences" description="Automatic downloads are unavailable until your preference can be read." />
+    alert={(Result.isFailure(saving) && !saving.waiting) || (Result.isFailure(unpinning) && !unpinning.waiting)
+      ? <ErrorNotice title="Update preferences weren’t saved" description="Your previous preference is still in use." />
+      : status._tag === "ReadFailed" ? <ErrorNotice title="Couldn’t read update preferences" description="Automatic downloads are unavailable until your preference can be read." />
       : status._tag === "SetupFailed" ? <ErrorNotice title="Automatic updates couldn’t be set up" description={status.reason} />
       : undefined}
-    control={snapshot && <Switch aria-label="Automatic updates" checked={status._tag === "Known" && status.autoDownload} disabled={status._tag !== "Known" || saving.waiting || closed} onCheckedChange={checked => setAutoDownload(checked)} />} />
+    control={snapshot && <div className="flex items-center gap-2">
+      {Option.isSome(pinned) && <Button size="sm" variant="outline" disabled={unpinning.waiting || closed} onClick={() => saveUpdatePin({ version: Option.none() })}>Unpin</Button>}
+      <Switch aria-label="Automatic updates" checked={status._tag === "Known" && Option.isNone(pinned) && status.autoDownload} disabled={status._tag !== "Known" || Option.isSome(pinned) || saving.waiting || unpinning.waiting || closed} onCheckedChange={checked => setAutoDownload(checked)} />
+    </div>} />
 }
 const failedUpdatePhrase = { verify: "couldn’t be verified", install: "failed to install", authorization: "wasn’t authorized to install", startup: "failed to start" } as const
 
 function AboutRow() {
-  const service = useSession()
   const client = useAgentClient()
   const health = useAtomValue(client.Connection.Health({})).result
-  const version = Result.isSuccess(health) ? `Magnitude ${health.value.version}` : Result.isFailure(health) ? "Magnitude" : <SkeletonLine className="h-5 text-sm" width="120px" />
+  const runningVersion = Result.isSuccess(health) ? String(health.value.version) : undefined
   const { observation, snapshot } = useApplicationUpdateObservation()
   const { check, discard, download, restart, checking, downloading, restarting, discarding, pending, dialog } = useApplicationUpdateActions()
+  const pinned = pinnedVersionOf(snapshot)
+  const version = runningVersion
+    ? Option.match(pinned, {
+      onNone: () => `Magnitude ${runningVersion}`,
+      onSome: value => value === runningVersion ? `Magnitude ${runningVersion} · Pinned` : `Magnitude ${runningVersion} · Pinned to ${value}`,
+    })
+    : Result.isFailure(health) ? "Magnitude" : <SkeletonLine className="h-5 text-sm" width="120px" />
   const current: UpdateTransfer | undefined = snapshot?.transfer
   const message = !current ? Result.isFailure(observation) ? "Update status unavailable." : "Reading update status…"
-    : current._tag === "Idle" ? snapshot?.check._tag === "Succeeded" ? "You’re up to date." : "Checks for updates automatically."
-    : current._tag === "Available" ? `Version ${current.version} is available · ${formatStorageSize(current.bytes)}${Option.match(current.failed, {
-      onNone: () => "", onSome: failed => ` · It ${failedUpdatePhrase[failed]} on this computer, so it isn’t downloaded automatically.` })}`
+    : current._tag === "Idle" ? Option.match(pinned, {
+      onNone: () => snapshot?.check._tag === "Succeeded" ? "You’re up to date." : "Checks for updates automatically.",
+      onSome: () => "Automatic updates are paused.",
+    })
+    : current._tag === "Available" ? Option.match(pinned, {
+      onNone: () => `Version ${current.version} is available · ${formatStorageSize(current.bytes)}${Option.match(current.failed, {
+        onNone: () => "", onSome: failed => ` · It ${failedUpdatePhrase[failed]} on this computer, so it isn’t downloaded automatically.` })}`,
+      onSome: value => `Pinned to ${value} · Version ${current.version} is available.`,
+    })
     : current._tag === "Downloading" ? `Downloading version ${current.version} · ${formatStorageSize(current.completed)} of ${formatStorageSize(current.total)}`
     : current._tag === "Cancelling" ? "Stopping automatic download…"
     : current._tag === "Staging" ? `Preparing version ${current.version}…`
@@ -391,9 +413,10 @@ function AboutRow() {
   const busy = pending || checking.waiting || snapshot?.check._tag === "Checking"
   const actions = <>
     {installable ? <><NoticeAction disabled={busy} onClick={() => restart()}>Retry update</NoticeAction><NoticeAction disabled={busy} onClick={() => discard()}>Discard download</NoticeAction></>
-      : current?._tag === "Available" ? <NoticeAction disabled={busy} onClick={() => download()}>Download update</NoticeAction>
+      : current?._tag === "Available" && Option.isNone(pinned) ? <NoticeAction disabled={busy} onClick={() => download()}>Download update</NoticeAction>
       : current && !["Unavailable", "Closed"].includes(current._tag) ? <NoticeAction disabled={busy} onClick={() => check()}>Check for updates</NoticeAction> : null}
   </>
+  const restartLabel = installable && current.explicit ? `Restart to install ${current.version}` : "Restart to update"
   return <>{dialog}<SettingsRow label={version} hint={Result.isInitial(observation) ? <SkeletonLine className="h-4 text-xs" width="160px" /> : message}
     children={current?._tag === "ImageAvailable" && <div className="mt-2"><CopyCommand command={`docker pull ${current.image}`} label="Copy pull command" /></div>}
     alert={hasFailure && !busy ? <ErrorNotice
@@ -404,11 +427,106 @@ function AboutRow() {
       actions={actions} /> : undefined}
     control={hasFailure ? busy ? <span className="text-xs text-slate-500">Working…</span> : null : <>
       {installable && <Button size="sm" variant="ghost" disabled={pending} onClick={() => discard()}>Discard download</Button>}
-      {installable ? <Button size="sm" disabled={pending} onClick={() => restart()}>Restart to update</Button>
-        : current?._tag === "Available" ? <Button size="sm" disabled={pending} onClick={() => download()}>Download update</Button>
+      {installable ? <Button size="sm" disabled={pending} onClick={() => restart()}>{restartLabel}</Button>
+        : current?._tag === "Available" && Option.isNone(pinned) ? <Button size="sm" disabled={pending} onClick={() => download()}>Download update</Button>
         : current && !["Unavailable", "Closed"].includes(current._tag) ? <Button size="sm" variant="outline" disabled={busy} onClick={() => check()}>{busy ? "Checking…" : "Check for updates"}</Button>
         : null}
     </>} /></>
+}
+
+function VersionRow() {
+  const client = useAgentClient()
+  const health = useAtomValue(client.Connection.Health({})).result
+  const runningVersion = Result.isSuccess(health) ? String(health.value.version) : undefined
+  const { supports, snapshot } = useApplicationUpdateObservation()
+  const { setPin, installVersion, refresh, settingPin, installingVersion, pending } = useApplicationUpdateActions()
+  const [selectedTarget, setSelectedTarget] = useState<string | null>(null)
+  useEffect(() => { refresh() }, [client])
+  if (!snapshot) return null
+  const isDocker = Option.contains(snapshot.downgradeMode ?? Option.none(), "Docker")
+  if (!supports("Updates") && !isDocker) return null
+  if (snapshot.transfer._tag === "Unavailable" && !isDocker) return null
+  const pinned = pinnedVersionOf(snapshot)
+  const previous = snapshot.previousVersion ?? Option.none<string>()
+  const versionsState = Option.getOrElse(snapshot.availableVersions ?? Option.none(), () => ({ _tag: "Idle" as const }))
+  const remoteVersions = versionsState._tag === "Loaded" ? versionsState.versions : []
+  const choices = buildVersionChoices({ remoteVersions, currentVersion: runningVersion, previousVersion: previous, pinnedVersion: pinned })
+  const activeTransfer = snapshot.transfer._tag === "Downloading" || snapshot.transfer._tag === "Staging" || snapshot.transfer._tag === "Cancelling"
+  const closed = snapshot.transfer._tag === "Closed"
+  const disabled = pending || activeTransfer || closed
+  const pinnedDiffers = selectedTarget === null && Option.isSome(pinned) && runningVersion !== undefined && pinned.value !== runningVersion
+  const selectedInstruction = selectedTarget ? versionSwitchInstruction(snapshot.downgradeMode, runningVersion, selectedTarget) : Option.none()
+  const pinnedInstruction = pinnedDiffers && Option.isSome(pinned)
+    ? versionSwitchInstruction(snapshot.downgradeMode, runningVersion, pinned.value)
+    : Option.none()
+  const commandInstruction = Option.isSome(selectedInstruction) ? selectedInstruction : pinnedInstruction
+  const confirmTarget = selectedTarget !== null && Option.isNone(selectedInstruction) ? selectedTarget : null
+  const isRevert = confirmTarget !== null && runningVersion !== undefined && compareSemver(confirmTarget, runningVersion) < 0
+  const currentValue = (selectedTarget !== null && Option.isSome(selectedInstruction) ? selectedTarget : null) ?? Option.getOrElse(pinned, () => "latest")
+  const canQuickRevert = Option.isSome(previous) && runningVersion !== undefined && compareSemver(previous.value, runningVersion) < 0
+    && !activeTransfer && !closed && selectedTarget !== previous.value
+  const error = firstFailure([settingPin, installingVersion])
+  const errorMessage = error
+    ? Option.match(Cause.failureOption(error.cause), {
+      onNone: () => "Check your connection before trying again.",
+      onSome: failure => typeof failure === "object" && failure !== null && "message" in failure && typeof failure.message === "string"
+        ? failure.message
+        : "Check your connection before trying again.",
+    })
+    : undefined
+  const onSelect = (next: string | null) => {
+    if (!next) return
+    if (next === "latest") {
+      setSelectedTarget(null)
+      if (!isDocker && Option.isSome(pinned)) setPin(Option.none())
+      return
+    }
+    if (next === runningVersion) {
+      setSelectedTarget(null)
+      if (!isDocker) setPin(Option.some(next))
+      return
+    }
+    setSelectedTarget(next)
+  }
+  const hint = versionsState._tag === "Loading" ? "Loading releases…"
+    : versionsState._tag === "Failed" ? "Offline · saved in ~/.magnitude/config.json"
+    : isDocker ? "Choose a tag to copy its pull command."
+    : "Saved in ~/.magnitude/config.json"
+  return <>
+    <ConfirmDialog
+      open={confirmTarget !== null}
+      onOpenChange={open => { if (!open) setSelectedTarget(null) }}
+      title={confirmTarget ? (isRevert ? `Revert to Magnitude ${confirmTarget}?` : `Switch to Magnitude ${confirmTarget}?`) : ""}
+      description={confirmTarget ? `Magnitude will download ${confirmTarget}, pin to it, and pause automatic updates.` : undefined}
+      confirmLabel={confirmTarget ? `Install ${confirmTarget}` : "Install"}
+      onConfirm={() => {
+        if (!confirmTarget) return
+        const target = confirmTarget
+        setSelectedTarget(null)
+        installVersion(target)
+      }}
+    />
+    <SettingsRow label="Release" hint={hint}
+      alert={errorMessage && !pending ? <ErrorNotice title="Couldn’t change version" description={errorMessage} /> : undefined}
+      control={<div className="flex items-center gap-2">
+        {canQuickRevert && Option.isSome(previous) && (
+          <Button size="sm" variant="outline" disabled={disabled} onClick={() => setSelectedTarget(previous.value)}>
+            Revert to {previous.value}
+          </Button>
+        )}
+        <Select items={choices} value={currentValue} onValueChange={onSelect} disabled={disabled}>
+          <SelectTrigger aria-label="Magnitude release" className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
+          <SelectContent>{choices.map(choice => <SelectItem key={choice.value} value={choice.value}>{choice.label}</SelectItem>)}</SelectContent>
+        </Select>
+      </div>}>
+      {Option.isSome(commandInstruction) && (
+        <div className="mt-2 space-y-1.5">
+          <p className="text-xs text-slate-500 dark:text-slate-400">{commandInstruction.value.hint}</p>
+          <CopyCommand command={commandInstruction.value.command} label={commandInstruction.value.label} />
+        </div>
+      )}
+    </SettingsRow>
+  </>
 }
 function SignOutRow() {
   const { origin } = useRemoteAccess()
@@ -437,10 +555,13 @@ const settingsTabFor = (page: ApplicationPage): SettingsTab => page === "usage" 
 function SettingsModal({ observation, initial, onClose }: { observation: ServiceObservation; initial: SettingsTab; onClose: () => void }) {
   // A fresh mount observes hand edits; writes refresh in their own Effect actions.
   const client = useAgentClient()
+  const navigate = useNavigate()
   const { remote } = useRemoteAccess()
   const narrow = useNarrowViewport()
   const [tab, setTab] = useState(initial)
   const [locations, setLocations] = useState(false)
+  const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
+  useEffect(() => { refreshUpdateState({}) }, [client])
   useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
   const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
   return <AppModal title="Settings" onClose={onClose}>
@@ -483,11 +604,11 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             actionLabel="Try again"
           >
             {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
-            {tab === "chat" && <ChatModelSettings />}
+            {tab === "chat" && <ChatModelSettings onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}
-            {tab === "about" && <><SettingsGroup><AboutRow /></SettingsGroup>{remote && <SettingsGroup label="This browser"><SignOutRow /></SettingsGroup>}</>}
+            {tab === "about" && <><SettingsGroup><AboutRow /><VersionRow /></SettingsGroup>{remote && <SettingsGroup label="This browser"><SignOutRow /></SettingsGroup>}</>}
           </ErrorBoundary>
         </ModalBody>}
       </div>

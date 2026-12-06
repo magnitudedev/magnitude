@@ -1,5 +1,5 @@
 import { BunContext } from "@effect/platform-bun"
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { generateKeyPairSync } from "node:crypto"
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -35,7 +35,14 @@ describe("installed update preparation", () => {
         expect(yield* preparation.makeSource.pipe(Effect.isFailure)).toBe(true)
         return observed
       }).pipe(Effect.provideService(PrivateFilePermissions, noWrites), Effect.provide(BunContext.layer)))
-      expect(state).toEqual({ transfer: { _tag: "Idle" }, check: { _tag: "Idle" }, preference: { _tag: "Known", autoDownload: true } })
+      expect(state).toEqual({
+        transfer: { _tag: "Idle" },
+        check: { _tag: "Idle" },
+        preference: { _tag: "Known", autoDownload: true, pinnedVersion: Option.none() },
+        previousVersion: Option.none(),
+        availableVersions: Option.some({ _tag: "Idle" }),
+        downgradeMode: Option.some("InPlace"),
+      })
       expect(await readdir(root)).toEqual(["update-configuration.json"])
     } finally { await rm(root, { recursive: true, force: true }) }
   })

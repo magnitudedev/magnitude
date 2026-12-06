@@ -28,7 +28,7 @@ export const harnessCommand = (harness: HarnessId, model: ProviderModelId, platf
     switch (Brand.unbranded(harness)) {
       case "pi": return ["pi", "--provider", "magnitude", "--model", model]
       case "opencode": return isOpenCodeV1(version) ? ["opencode", "--model", `magnitude/${model}`] : undefined
-      case "hermes": return ["hermes", "--provider", "custom:magnitude", "--model", model]
+      case "hermes": return ["hermes", "--provider", "custom:magnitude", "--model", `magnitude-local/${model}`]
       case "codex": return ["codex", "-c", "model_provider=magnitude", "--model", `magnitude-local/${model}`]
       case "claude-code": return ["claude", "--model", `anthropic-local/${model}`]
       case "oh-my-pi": return ["omp", "--model", `magnitude/${model}`]

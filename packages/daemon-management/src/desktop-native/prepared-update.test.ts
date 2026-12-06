@@ -43,8 +43,15 @@ describe("last update outcome", () => {
       expect(Option.isNone(yield* store.outcome)).toBe(true)
       yield* store.recordOutcome(applied)
       expect(yield* store.outcome).toEqual(Option.some(applied))
+      expect(yield* store.previousVersion).toEqual(Option.some("1.0.0"))
     }))
     expect(JSON.parse(await readFile(join(root, "updates/outcome.json"), "utf8"))).toEqual({ outcome: { outcome: "applied", version: "2.0.0", from: "1.0.0" }, reported: false })
+    await run(Effect.gen(function* () {
+      const store = yield* make
+      yield* store.markOutcomeReported
+      expect(Option.isNone(yield* store.outcome)).toBe(true)
+      expect(yield* store.previousVersion).toEqual(Option.some("1.0.0"))
+    }))
     await writeFile(join(root, "updates/outcome.json"), "{not json")
     await run(Effect.gen(function* () {
       const store = yield* make
@@ -148,8 +155,15 @@ describe("one durable prepared update", () => {
       expect((yield* store.prepare(newerArchive, newer, "1.0.0").pipe(Effect.either))._tag).toBe("Left")
       expect((yield* store.prepare(archive, release, "1.0.0").pipe(Effect.either))._tag).toBe("Left")
       expect(Option.getOrThrow(yield* store.read).release).toEqual(newer)
+      yield* store.prepare(archive, release, "2.1.0", { explicit: true })
+      expect(Option.getOrThrow(yield* store.read)).toEqual({
+        release,
+        from: Option.some("2.1.0"),
+        explicit: true,
+        installation: { _tag: "Unattempted" },
+      })
     }))
-    expect(await readFile(join(root, "updates/magnitude.deb"))).toEqual(newerBytes)
+    expect(await readFile(join(root, "updates/magnitude.deb"))).toEqual(bytes)
     expect((await readdir(join(root, "updates"))).sort()).toEqual(["magnitude.deb", "update.json"])
   })
   it("keeps the older preparation when a newer download fails verification", async () => {

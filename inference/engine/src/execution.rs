@@ -3608,9 +3608,6 @@ fn assemble_domain(
     if let Some(reserve) = recorded_graphs_reserve {
         startup.ledgers.changes().change(|_| drop(reserve));
     }
-    domain
-        .begin_host_backing()
-        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     // What the load is doing from its pricing and warm-up until it serves, in
     // the process's report on demand (`magnitude_executor::diagnostics`).
     // Price the load BEFORE `warm_up` so a tiered bank's `TierCopyCosts`
@@ -3631,9 +3628,17 @@ fn assemble_domain(
     let pricing = LoadPricing::new(manifest, resident, planned, (*device).clone(), bank)?;
     domain
         .measure_load(load_measures(&pricing).map_err(internal)?, &mut bindings)
-        .map_err(|error| internal(error.to_string()))?;
+        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     phase.enter("warm-up forward");
     let bindings = warm_up(&mut domain, bindings, primes_drafter)?;
+    // Start background host-tier backing AFTER `measure_load` and `warm_up` so
+    // pricing writes (`tier_grid`) and warm-up graph recording/instantiation
+    // never race against gigabytes of concurrent `cuMemHostRegister` pinning
+    // on WDDM VidMm, and so host-tier clamping observes post-warmup host and
+    // device non-local headroom.
+    domain
+        .begin_host_backing()
+        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     phase.enter("loaded memory report");
     report_loaded_memory(&domain, &device).map_err(internal)?;
     phase.enter("serving");
@@ -7088,5 +7093,58 @@ mod tests {
         )
         .unwrap();
         assert!(links.is_empty(), "ScaledPostNorm must skip multi-device link discovery");
+    }
+
+    #[test]
+    fn domain_refused_maps_device_capacity_error_to_insufficient_memory() {
+        let scope = magnitude_executor::memory::ledger::Ledgers::new();
+        let now = std::time::Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4_096,
+            total: 32 << 30,
+            supply: seismic::Supply {
+                free_beyond_target: 16 << 30,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            cold: seismic::ColdPages { machine: 0, own: None },
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+        };
+        let sample = magnitude_executor::memory::ledger::Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::discrete_in(
+            &scope,
+            Arc::new(magnitude_executor::memory::ledger::LoadShape { stores: Vec::new() }),
+        )
+        .read_granted(
+            &sample,
+            magnitude_executor::memory::ledger::DeviceGrant::Own {
+                capacity: 8 << 30,
+                free: 8 << 30,
+                cache_reserve: 256 << 20,
+                pressure_cache_reserve: true,
+            },
+        );
+        let cap_error = magnitude_executor::DomainError::Capacity(
+            magnitude_executor::CapacityError::new(
+                magnitude_executor::ResourceKind::DeviceMemory,
+                12,
+                0,
+            ),
+        );
+        let load_err = domain_refused(cap_error, &ledgers);
+        assert!(
+            matches!(load_err, LoadError::InsufficientMemory { .. }),
+            "DomainError::Capacity from measure_load/write_blocks must map to LoadError::InsufficientMemory, got {load_err:?}"
+        );
     }
 }

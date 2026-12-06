@@ -475,9 +475,9 @@ pub fn partition_ggufs(files: &[CandidateGguf]) -> PartitionedGgufs {
 /// - Unstemmed files whose header declares `split.no > 0` are later shards, never standalone
 ///   models.
 /// - For each incomplete stem-matched set, every missing slot `k` (`1..=total`) is matched against
-///   the unique unstemmed later shard in the set's directory (or nearest ancestor directory) whose
-///   header declares `split.no == k - 1`, `split.count == total`, and matching
-///   `split.tensors.count` when both declare it.
+///   the unique unstemmed later shard in the set's directory, else nearest ancestor directory,
+///   else descendant directories, whose header declares `split.no == k - 1`, `split.count == total`,
+///   and matching `split.tensors.count` when both declare it.
 /// - Incomplete or ambiguous sets are dropped rather than guessed.
 #[must_use]
 pub fn resolve_split_groups(
@@ -493,38 +493,104 @@ pub fn resolve_split_groups(
         }
     }
     for incomplete in partitioned.incomplete_splits {
-        let expected_tensors = incomplete
-            .present
-            .values()
-            .find_map(|file| headers.get(&file.path).copied().flatten()?.tensors_count);
-        let mut resolved = Vec::with_capacity(incomplete.total as usize);
-        let mut complete = true;
-        for slot in 1..=incomplete.total {
-            if let Some(file) = incomplete.present.get(&slot) {
-                resolved.push(file.clone());
-                continue;
-            }
-            let matched = match_stray_shard(
-                &incomplete.parent,
-                slot,
-                incomplete.total,
-                expected_tensors,
-                &stray_later_shards,
-            );
-            match matched {
-                Some(file) => resolved.push(file.clone()),
-                None => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        if complete {
-            groups.push(GgufGroup { files: resolved });
+        if let Ok(group) =
+            complete_split_with_declared(&incomplete, &[], &stray_later_shards, headers)
+        {
+            groups.push(group);
         }
     }
     groups.sort_by(|left, right| left.primary().path.cmp(&right.primary().path));
     groups
+}
+
+/// Complete an incomplete split set using explicitly declared shared later shards (for example
+/// an n-gram table when a repository publishes multiple precision variants of the same slot),
+/// falling back to unique stray shards for any slot not covered by `declared`.
+///
+/// Every file in `declared` must carry valid split header metadata (`split.no > 0`, matching
+/// `split.count` and `split.tensors.count`) and fill a distinct missing slot of `incomplete`.
+pub fn complete_split_with_declared(
+    incomplete: &IncompleteShardSet,
+    declared: &[CandidateGguf],
+    stray: &[(CandidateGguf, SplitMetadata)],
+    headers: &BTreeMap<PathBuf, Option<SplitMetadata>>,
+) -> Result<GgufGroup, String> {
+    let expected_tensors = incomplete
+        .present
+        .values()
+        .find_map(|file| headers.get(&file.path).copied().flatten()?.tensors_count);
+    let mut declared_slots = BTreeMap::<u32, CandidateGguf>::new();
+    for file in declared {
+        let Some(meta) = headers.get(&file.path).copied().flatten() else {
+            return Err(format!(
+                "declared shared shard {} has no GGUF split metadata",
+                file.path.display()
+            ));
+        };
+        if meta.index == 0 {
+            return Err(format!(
+                "declared shared shard {} is a first shard (split.no == 0)",
+                file.path.display()
+            ));
+        }
+        let slot = meta.index + 1;
+        if slot > incomplete.total
+            || !matches_split_slot(&meta, slot, incomplete.total, expected_tensors)
+        {
+            return Err(format!(
+                "declared shared shard {} does not match split metadata of {}-shard set",
+                file.path.display(),
+                incomplete.total
+            ));
+        }
+        if incomplete.present.contains_key(&slot) {
+            return Err(format!(
+                "declared shared shard {} duplicates already-present shard slot {slot}",
+                file.path.display()
+            ));
+        }
+        if declared_slots.insert(slot, file.clone()).is_some() {
+            return Err(format!(
+                "multiple declared shared shards claim shard slot {slot}"
+            ));
+        }
+    }
+    let mut resolved = Vec::with_capacity(incomplete.total as usize);
+    for slot in 1..=incomplete.total {
+        if let Some(file) = incomplete.present.get(&slot) {
+            resolved.push(file.clone());
+        } else if let Some(file) = declared_slots.get(&slot) {
+            resolved.push(file.clone());
+        } else if let Some(file) = match_stray_shard(
+            &incomplete.parent,
+            slot,
+            incomplete.total,
+            expected_tensors,
+            stray,
+        ) {
+            resolved.push(file.clone());
+        } else {
+            return Err(format!(
+                "missing or ambiguous shard slot {slot} of {}",
+                incomplete.total
+            ));
+        }
+    }
+    Ok(GgufGroup { files: resolved })
+}
+
+fn matches_split_slot(
+    meta: &SplitMetadata,
+    slot: u32,
+    total: u32,
+    expected_tensors: Option<u64>,
+) -> bool {
+    meta.index + 1 == slot
+        && meta.count == total
+        && match (expected_tensors, meta.tensors_count) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => true,
+        }
 }
 
 fn match_stray_shard<'a>(
@@ -534,20 +600,13 @@ fn match_stray_shard<'a>(
     expected_tensors: Option<u64>,
     stray: &'a [(CandidateGguf, SplitMetadata)],
 ) -> Option<&'a CandidateGguf> {
-    let matches_meta = |meta: &SplitMetadata| {
-        meta.index + 1 == slot
-            && meta.count == total
-            && match (expected_tensors, meta.tensors_count) {
-                (Some(expected), Some(actual)) => expected == actual,
-                _ => true,
-            }
-    };
     let mut scope: Option<&Path> = Some(parent);
     while let Some(dir) = scope {
         let candidates = stray
             .iter()
             .filter(|(file, meta)| {
-                file.path.parent().unwrap_or_else(|| Path::new("")) == dir && matches_meta(meta)
+                file.path.parent().unwrap_or_else(|| Path::new("")) == dir
+                    && matches_split_slot(meta, slot, total, expected_tensors)
             })
             .map(|(file, _)| file)
             .collect::<Vec<_>>();
@@ -556,7 +615,17 @@ fn match_stray_shard<'a>(
         }
         scope = dir.parent();
     }
-    None
+    let descendants = stray
+        .iter()
+        .filter(|(file, meta)| {
+            file.path
+                .parent()
+                .is_some_and(|dir| dir != parent && dir.starts_with(parent))
+                && matches_split_slot(meta, slot, total, expected_tensors)
+        })
+        .map(|(file, _)| file)
+        .collect::<Vec<_>>();
+    (descendants.len() == 1).then(|| descendants[0])
 }
 
 /// Group GGUFs into complete files by filename stem alone (used only where headers have not been
@@ -1608,6 +1677,69 @@ mod tests {
             resolve_split_groups(partition_ggufs(&ambiguous_files), &ambiguous_headers);
         assert_eq!(ambiguous.len(), 1); // only mmproj survives
         assert_eq!(ambiguous[0].primary().path, PathBuf::from("mmproj-BF16.gguf"));
+    }
+
+    #[test]
+    fn header_resolver_matches_unique_descendant_shard_and_declared_shard_breaks_ambiguity() {
+        let primary = gguf("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13);
+        let ngram_q8 = gguf("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", 21);
+        let ngram_bf16 = gguf("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 40);
+        let mmproj = gguf("mmproj-Qwen4-35B-A3B-BF16.gguf", 1);
+
+        let shard0 = SplitMetadata {
+            index: 0,
+            count: 2,
+            tensors_count: Some(912),
+        };
+        let shard1 = SplitMetadata {
+            index: 1,
+            count: 2,
+            tensors_count: Some(912),
+        };
+
+        // 1. Unique descendant shard (e.g. managed cache after downloading Q8_0 only) resolves.
+        let single_files = vec![primary.clone(), ngram_q8.clone(), mmproj.clone()];
+        let mut headers = BTreeMap::new();
+        headers.insert(primary.path.clone(), Some(shard0));
+        headers.insert(ngram_q8.path.clone(), Some(shard1));
+        headers.insert(mmproj.path.clone(), None);
+        let resolved = resolve_split_groups(partition_ggufs(&single_files), &headers);
+        assert_eq!(resolved.len(), 2);
+        let model = resolved
+            .iter()
+            .find(|group| group.primary().path == primary.path)
+            .expect("unique descendant ngram shard completes model");
+        assert_eq!(model.files.len(), 2);
+        assert_eq!(model.files[1].path, ngram_q8.path);
+
+        // 2. Two descendant shards for the same slot are ambiguous without declaration.
+        let both_files = vec![
+            primary.clone(),
+            ngram_q8.clone(),
+            ngram_bf16.clone(),
+            mmproj.clone(),
+        ];
+        headers.insert(ngram_bf16.path.clone(), Some(shard1));
+        let ambiguous = resolve_split_groups(partition_ggufs(&both_files), &headers);
+        assert_eq!(ambiguous.len(), 1);
+        assert_eq!(ambiguous[0].primary().path, mmproj.path);
+
+        // 3. Explicit declaration picks Q8_0 unambiguously and rejects mismatched/wrong metadata.
+        let partitioned = partition_ggufs(&both_files);
+        let incomplete = &partitioned.incomplete_splits[0];
+        let completed =
+            complete_split_with_declared(incomplete, std::slice::from_ref(&ngram_q8), &[], &headers)
+                .expect("declared shared shard resolves slot 2");
+        assert_eq!(completed.files.len(), 2);
+        assert_eq!(completed.files[0].path, primary.path);
+        assert_eq!(completed.files[1].path, ngram_q8.path);
+
+        // Rejects non-split file (mmproj) and duplicate slot claims.
+        assert!(complete_split_with_declared(incomplete, &[mmproj], &[], &headers).is_err());
+        assert!(
+            complete_split_with_declared(incomplete, &[ngram_q8, ngram_bf16], &[], &headers)
+                .is_err()
+        );
     }
 
     #[test]

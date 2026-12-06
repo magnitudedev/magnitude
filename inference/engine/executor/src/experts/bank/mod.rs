@@ -53,9 +53,12 @@ pub(crate) struct HeldTable {
 
 /// Write `blocks` as the first word of a list copy's `grid`, which is its
 /// blocks: its row's threadgroups.
-fn write_blocks(grid: &seismic::Tensor, blocks: u32) -> Result<(), String> {
-    let words = [blocks as i32, 0, 1].iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
-    grid.clone().write_from_host(&words).map_err(|error| format!("a list grid's blocks: {error}"))
+fn write_blocks(grid: &seismic::Tensor, blocks: u32) -> Result<(), seismic::TensorError> {
+    let mut words = [0u8; 12];
+    words[0..4].copy_from_slice(&(blocks as i32).to_le_bytes());
+    words[4..8].copy_from_slice(&0i32.to_le_bytes());
+    words[8..12].copy_from_slice(&1i32.to_le_bytes());
+    grid.clone().write_from_host(&words)
 }
 
 /// How a chain [`ExpertBank::begin`] began is served, by each streamed layer's
@@ -275,7 +278,7 @@ impl ExpertBank {
 
     /// A tier copy takes `blocks` from now on (`assessment::TierCopyCosts`,
     /// which the job measured).
-    pub fn tier_copy_blocks(&self, blocks: u32) -> Result<(), String> {
+    pub fn tier_copy_blocks(&self, blocks: u32) -> Result<(), seismic::TensorError> {
         write_blocks(&self.layout.load.tier_grid, blocks)
     }
 

@@ -1,7 +1,7 @@
 import { FileSystem } from "@effect/platform"
 import { Data, Effect } from "effect"
 import { execFileSync } from "node:child_process"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { valid as validSemver } from "semver"
@@ -21,10 +21,26 @@ export interface SyncInstallationScriptsOptions {
   readonly appleTeam: string
   readonly windowsPublisher: string
   readonly publicKey: string
+  readonly signWindowsScript?: (scriptPath: string) => Effect.Effect<void, SyncInstallationScriptsError>
   readonly push?: boolean
   readonly authorName?: string
   readonly authorEmail?: string
 }
+
+const POWERSHELL_SIGNATURE_MARKER = "# SIG # Begin signature block"
+
+/** Strip BOM, normalize line endings, and remove any trailing Authenticode signature block. */
+export const stripPowershellSignature = (content: string): string => {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n")
+  const markerIndex = normalized.indexOf(`\n${POWERSHELL_SIGNATURE_MARKER}`)
+  const body = markerIndex === -1
+    ? (normalized.startsWith(POWERSHELL_SIGNATURE_MARKER) ? "" : normalized)
+    : normalized.slice(0, markerIndex)
+  return body.replace(/\n+$/, "\n")
+}
+
+export const hasPowershellSignature = (content: string): boolean =>
+  content.includes(POWERSHELL_SIGNATURE_MARKER) && content.includes("# SIG # End signature block")
 
 export type SyncInstallationScriptsResult =
   | { readonly status: "skipped-prerelease"; readonly changed: readonly [] }
@@ -46,6 +62,14 @@ const runCommand = (command: string, args: readonly string[], cwd?: string) =>
     },
   })
 
+const resolvePosixShell = (): string => {
+  if (process.platform !== "win32") return "sh"
+  for (const candidate of ["C:\\Program Files\\Git\\bin\\sh.exe", "C:\\Program Files\\Git\\usr\\bin\\sh.exe"]) {
+    if (existsSync(candidate)) return candidate
+  }
+  return "sh"
+}
+
 const validateUnixShellSyntax = (shell: string) =>
   Effect.try({
     try: () => {
@@ -53,7 +77,7 @@ const validateUnixShellSyntax = (shell: string) =>
       try {
         const script = join(dir, "install.sh")
         writeFileSync(script, shell, { mode: 0o755 })
-        execFileSync("sh", ["-n", script], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
+        execFileSync(resolvePosixShell(), ["-n", script], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
       } finally {
         rmSync(dir, { recursive: true, force: true })
       }
@@ -121,8 +145,28 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
       yield* Effect.sync(() => chmodSync(shellPath, 0o755))
       changed.push("install.sh")
     }
-    if (currentPowershell !== powershell) {
-      yield* fs.writeFileString(powershellPath, powershell, { mode: 0o644 })
+    const desiredPs1Body = stripPowershellSignature(powershell)
+    const currentPs1Body = currentPowershell === undefined ? undefined : stripPowershellSignature(currentPowershell)
+    const needsPs1SignUpgrade = options.signWindowsScript !== undefined &&
+      (currentPowershell === undefined || !hasPowershellSignature(currentPowershell))
+    const ps1Changed = options.signWindowsScript !== undefined
+      ? currentPs1Body !== desiredPs1Body || needsPs1SignUpgrade
+      : currentPowershell !== powershell
+
+    if (ps1Changed) {
+      if (options.signWindowsScript !== undefined) {
+        // UTF-8 with BOM + CRLF ensures Windows PowerShell 5.1's Authenticode SIP hashes
+        // the exact bytes consistently and preserves signature validity across checkouts.
+        const signable = `\uFEFF${powershell.replace(/\r?\n/g, "\r\n")}`
+        yield* fs.writeFileString(powershellPath, signable, { mode: 0o644 })
+        yield* options.signWindowsScript(powershellPath)
+        const signedContent = yield* fs.readFileString(powershellPath)
+        if (!hasPowershellSignature(signedContent)) {
+          return yield* fail("Signed install.ps1 is missing its Authenticode signature block")
+        }
+      } else {
+        yield* fs.writeFileString(powershellPath, powershell, { mode: 0o644 })
+      }
       changed.push("install.ps1")
     }
 
@@ -131,6 +175,7 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
     }
 
     yield* runCommand("git", ["add", "--", "public/install.sh", "public/install.ps1"], options.landingRepo)
+    yield* runCommand("git", ["update-index", "--chmod=+x", "public/install.sh"], options.landingRepo)
     const stagedDiff = yield* runCommand(
       "git",
       ["diff", "--cached", "--name-only", "--", "public/install.sh", "public/install.ps1"],

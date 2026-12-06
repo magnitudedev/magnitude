@@ -74,12 +74,18 @@ start one. `magnitude status` reports service and model status without starting 
 foreground server with Ctrl+C. Desktop launch-at-login and Quit are available in the desktop app.
 
 `update check` checks for a release; `download` waits until it is prepared; `status` reports the
-current update state; `discard` removes a prepared update. None of these commands opens Desktop.
-`update install` restarts a running Desktop to install. On macOS and Linux, and with the CLI only on Windows, Magnitude updates itself while
+current update and pin state; `discard` removes a prepared update; `pin` freezes the current
+version; `unpin` resumes normal channel updates. None of these commands opens Desktop.
+`update install [version]` installs the latest release or switches to and pins a specific signed
+version (upgrade or downgrade). On macOS and Linux, and with the CLI only on Windows, Magnitude updates itself while
 `serve` runs: it downloads updates, waits until no inference request is running, then installs and
 restarts in place. With `autoDownloadUpdates` set to `false`, `serve` only prints that an update is
-available; run `update install` to install it. Failed installation attempts require explicit retry.
-Desktop updates on Linux may require system authorization.
+available; run `update install` to install it. With `pinnedVersion` set in `~/.magnitude/config.json`
+(by `update pin`, `update install <version>`, `--version` in the installer, or editing the file
+directly), automatic downloads, idle installs, and update notices are paused while update checks
+continue in the background. Failed installation attempts require explicit retry.
+Desktop updates on Linux may require system authorization (and Linux desktop downgrades require a
+terminal with `sudo`).
 
 Each command prints only the product information relevant to that operation. Collection commands
 use borderless tables when the rows are directly comparable; detail commands use labeled fields.

@@ -17,11 +17,15 @@ import {
   checkHostedUpdate,
   resolveHostedDownload,
   downloadUpdateArtifact,
+  fetchAvailableVersions,
+  fetchInstallationOffer,
   isGithubReleaseAssetUrl,
   updateInstallerFilename,
   releaseTargetOf,
   type HostedUpdateConnection,
+  type InstallationOffer,
 } from "@magnitudedev/release/hosted-update"
+import { releaseChannelOf } from "@magnitudedev/release"
 import { Effect, Option } from "effect"
 import type { KeyObject } from "node:crypto"
 import { join } from "node:path"
@@ -107,43 +111,90 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
   const path = yield* Path.Path
   const store = yield* PreparedUpdateStore
   const hardwareSource = yield* UpdateHardwareSource
+  const downloadFromUrl = (
+    url: string,
+    release: InstallationOffer["release"],
+    progress: (completed: number, total?: number) => Effect.Effect<void>,
+  ) => Effect.gen(function* () {
+    const engineBaseUrl = resolveEngineBaseUrl(url, options.releaseBaseUrl)
+    const pendingEngine = Option.isSome(engineBaseUrl)
+      ? yield* planInferencePrestage(engineBaseUrl.value, release.version, options.dataDirectory)
+      : Option.none<PendingInferenceArtifact>()
+    const totalBytes = release.bytes + Option.match(pendingEngine, { onNone: () => 0, onSome: engine => engine.artifact.bytes })
+    if (Option.isSome(pendingEngine)) yield* progress(0, totalBytes)
+    const transfers = join(options.dataDirectory, "update-downloads")
+    yield* fs.makeDirectory(transfers, { recursive: true, mode: 0o700 })
+    const directory = yield* fs.makeTempDirectoryScoped({ directory: transfers, prefix: "desktop-update-" })
+    const downloaded = yield* downloadUpdateArtifact({
+      url,
+      destination: join(directory, updateInstallerFilename(yield* releaseTargetOf(options.metadata))),
+      release,
+      onProgress: Option.some(value => progress(value.acceptedBytes, totalBytes)),
+    })
+    if (Option.isSome(pendingEngine)) {
+      yield* prestageInferenceArtifact(
+        release.version,
+        pendingEngine.value,
+        completedBytes => progress(release.bytes + completedBytes, totalBytes),
+      )
+    }
+    return downloaded.destination
+  }).pipe(
+    Effect.mapError(error => new ApplicationUpdateFailed({
+      message: error._tag === "ArtifactDownloadError" && error.phase === "integrity"
+        ? `The download of Magnitude ${release.version} did not match its signed size and checksum, so it was not installed.`
+        : `Could not download Magnitude ${release.version}.`,
+    })),
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+    Effect.provide(FetchHttpClient.layer),
+  )
+
   return ApplicationUpdateSource.of({
-    check: reason => Effect.gen(function* () {
+    check: (reason, checkOptions) => Effect.gen(function* () {
       const outcome = yield* store.outcome.pipe(Effect.orElseSucceed(() => Option.none()))
       const hardware = yield* hardwareSource.current
-      const candidate = yield* checkHostedUpdate(options, { reason, outcome, hardware })
+      const candidate = yield* checkHostedUpdate(options, {
+        reason,
+        ...(checkOptions?.pinned ? { pinned: true } : {}),
+        outcome,
+        hardware,
+      })
       if (Option.isSome(outcome)) yield* store.markOutcomeReported.pipe(Effect.ignore)
       return candidate
     }).pipe(
       Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not check for updates." })), Effect.provide(FetchHttpClient.layer),
     ),
-    download: (candidate, progress) => Effect.gen(function* () {
-      const url = yield* resolveHostedDownload({ ...options, release: candidate })
-      const engineBaseUrl = resolveEngineBaseUrl(String(url), options.releaseBaseUrl)
-      const pendingEngine = Option.isSome(engineBaseUrl)
-        ? yield* planInferencePrestage(engineBaseUrl.value, candidate.version, options.dataDirectory)
-        : Option.none<PendingInferenceArtifact>()
-      const totalBytes = candidate.bytes + Option.match(pendingEngine, { onNone: () => 0, onSome: engine => engine.artifact.bytes })
-      if (Option.isSome(pendingEngine)) yield* progress(0, totalBytes)
-      const transfers = join(options.dataDirectory, "update-downloads")
-      yield* fs.makeDirectory(transfers, { recursive: true, mode: 0o700 })
-      const directory = yield* fs.makeTempDirectoryScoped({ directory: transfers, prefix: "desktop-update-" })
-      const downloaded = yield* downloadUpdateArtifact({
-        url, destination: join(directory, updateInstallerFilename(yield* releaseTargetOf(options.metadata))),
-        release: candidate,
-        onProgress: Option.some(value => progress(value.acceptedBytes, totalBytes)),
-      })
-      if (Option.isSome(pendingEngine)) {
-        yield* prestageInferenceArtifact(
-          candidate.version,
-          pendingEngine.value,
-          completedBytes => progress(candidate.bytes + completedBytes, totalBytes),
-        )
-      }
-      return downloaded.destination
-    }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error._tag === "ArtifactDownloadError" && error.phase === "integrity"
-      ? `The download of Magnitude ${candidate.version} did not match its signed size and checksum, so it was not installed.`
-      : `Could not download Magnitude ${candidate.version}.` })), Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path), Effect.provide(FetchHttpClient.layer)),
+    download: (candidate, progress) => resolveHostedDownload({ ...options, release: candidate }).pipe(
+      Effect.provide(FetchHttpClient.layer),
+      Effect.mapError(() => new ApplicationUpdateFailed({ message: `Could not download Magnitude ${candidate.version}.` })),
+      Effect.flatMap(url => downloadFromUrl(String(url), candidate, progress)),
+    ),
+    resolveVersion: version => Effect.gen(function* () {
+      const target = yield* releaseTargetOf(options.metadata).pipe(
+        Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not determine the installation target." })),
+      )
+      return yield* fetchInstallationOffer({
+        origin: options.origin,
+        target,
+        selector: { _tag: "Version", version },
+        trustedPublishers: options.trustedPublishers,
+        userAgent: options.userAgent,
+      }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))
+    }).pipe(Effect.provide(FetchHttpClient.layer)),
+    downloadOffer: (offer, progress) => downloadFromUrl(offer.download, offer.release, progress),
+    listVersions: Effect.gen(function* () {
+      const target = yield* releaseTargetOf(options.metadata).pipe(
+        Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not determine the installation target." })),
+      )
+      const channel = releaseChannelOf(options.metadata.version)
+      return yield* fetchAvailableVersions({
+        origin: options.origin,
+        target,
+        channel: channel === "unknown" ? "stable" : channel,
+        userAgent: options.userAgent,
+      }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))
+    }).pipe(Effect.provide(FetchHttpClient.layer)),
     stage,
   })
 })

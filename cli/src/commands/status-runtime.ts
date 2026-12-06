@@ -21,6 +21,7 @@ interface ServiceStatusPresentation {
   readonly status: "Stopped" | "Starting" | "Ready" | "Stopping" | "Failed" | "CleanupFailed"
   readonly address: string
   readonly version: Option.Option<string>
+  readonly pinnedVersion?: Option.Option<string>
   readonly startsAutomaticallyOnLogin: Option.Option<boolean>
   readonly activeModel: { readonly _tag: "Unavailable" } | { readonly _tag: "Observed"; readonly model: Option.Option<ActiveModel> }
   readonly owner: Option.Option<ApplicationOwner>
@@ -119,17 +120,23 @@ const ownStatus = desktopApplication.observe.pipe(
     const reach = state?._tag === "Ready" ? applicationDataDirectory.pipe(
       Effect.flatMap(dataDirectory => readServerReach({ endpoint: desktopServiceOrigin, dataDirectory, service: false })), Effect.option)
       : Effect.succeed(Option.none<ServerReach>())
-    // A container announces a newer image instead of installing it; nothing else reports it.
-    const imageNotice = Option.isSome(snapshot) ? updateDesktopApplication("status").pipe(
-      Effect.map(state => state.transfer._tag === "ImageAvailable" ? Option.some(containerUpdateNotice(state.transfer.version, state.transfer.image)) : Option.none<string>()),
-      Effect.timeout("2 seconds"), Effect.orElseSucceed(() => Option.none<string>())) : Effect.succeed(Option.none<string>())
-    return Effect.all({ model: activeModel, reach, imageNotice, now: Clock.currentTimeMillis, login: Option.isSome(snapshot) && snapshot.value.owner._tag === "Desktop" ? readDesktopLoginStartup.pipe(Effect.map(state => state._tag === "Enabled" ? Option.some(true) : state._tag === "Disabled" ? Option.some(false) : Option.none<boolean>()), Effect.orElseSucceed(() => Option.none<boolean>())) : Effect.succeed(Option.none<boolean>()) }, { concurrency: "unbounded" }).pipe(Effect.map(({ model, login, reach, imageNotice, now }): ServiceStatusPresentation => ({
-      status: state?._tag ?? "Stopped", address: serviceAddress,
-      version: state?._tag === "Ready" ? Option.some(String(state.health.version)) : Option.none(),
-      startsAutomaticallyOnLogin: login, activeModel: model,
-      owner: Option.map(snapshot, value => value.owner), reach, elsewhere: Option.none(), imageNotice,
-      retrying: state?._tag === "Starting" ? Option.flatMap(state.health, health => startupRetry(health, now)) : Option.none(),
-    })))
+    const updateStatus = Option.isSome(snapshot) ? updateDesktopApplication("status").pipe(
+      Effect.map(Option.some),
+      Effect.timeout("2 seconds"), Effect.orElseSucceed(() => Option.none())) : Effect.succeed(Option.none())
+    return Effect.all({ model: activeModel, reach, updateStatus, now: Clock.currentTimeMillis, login: Option.isSome(snapshot) && snapshot.value.owner._tag === "Desktop" ? readDesktopLoginStartup.pipe(Effect.map(state => state._tag === "Enabled" ? Option.some(true) : state._tag === "Disabled" ? Option.some(false) : Option.none<boolean>()), Effect.orElseSucceed(() => Option.none<boolean>())) : Effect.succeed(Option.none<boolean>()) }, { concurrency: "unbounded" }).pipe(Effect.map(({ model, login, reach, updateStatus, now }): ServiceStatusPresentation => {
+      const imageNotice = Option.flatMap(updateStatus, state =>
+        state.transfer._tag === "ImageAvailable" ? Option.some(containerUpdateNotice(state.transfer.version, state.transfer.image)) : Option.none<string>())
+      const pinnedVersion = Option.flatMap(updateStatus, state =>
+        state.preference._tag === "Known" ? state.preference.pinnedVersion : Option.none<string>())
+      return {
+        status: state?._tag ?? "Stopped", address: serviceAddress,
+        version: state?._tag === "Ready" ? Option.some(String(state.health.version)) : Option.none(),
+        pinnedVersion,
+        startsAutomaticallyOnLogin: login, activeModel: model,
+        owner: Option.map(snapshot, value => value.owner), reach, elsewhere: Option.none(), imageNotice,
+        retrying: state?._tag === "Starting" ? Option.flatMap(state.health, health => startupRetry(health, now)) : Option.none(),
+      }
+    }))
   }),
 )
 
@@ -165,10 +172,16 @@ export const renderStatus = (status: ServiceStatusPresentation): string => [
     `  Tray            ${status.owner.value.tray._tag === "Unavailable" ? `Unavailable · ${status.owner.value.tray.message}` : status.owner.value.tray._tag}`,
     `  Starts at login ${Option.match(status.startsAutomaticallyOnLogin, { onNone: () => "Unavailable", onSome: value => value ? "Yes" : "No" })}`,
   ] : []),
-  ...(Option.isSome(status.version) ? [
-    `  Version         ${status.version.value}`,
-    `  Address         ${listeningAddress(status)}`,
-  ] : []),
+  ...(Option.isSome(status.version) ? (() => {
+    const runningVersion = status.version.value
+    return [
+      `  Version         ${Option.match(status.pinnedVersion ?? Option.none(), {
+        onNone: () => runningVersion,
+        onSome: pinned => pinned === runningVersion ? `${runningVersion} (pinned)` : `${runningVersion} (pinned to ${pinned})`,
+      })}`,
+      `  Address         ${listeningAddress(status)}`,
+    ]
+  })() : []),
   ...(status.status === "Ready" ? [`  Active model    ${status.activeModel._tag === "Unavailable" ? "Unavailable" : Option.match(status.activeModel.model, {
     onNone: () => "None",
     onSome: (model) => model.status === "Ready"

@@ -1,32 +1,18 @@
 //! The OS's display adapters on Windows (DXGI): the memory WDDM reports as
 //! dedicated to each adapter (`DedicatedVideoMemory` and
-//! `DedicatedSystemMemory`) and its per-process local video memory budget
-//! (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`),
-//! by the adapter's LUID, which Vulkan reports as
+//! `DedicatedSystemMemory`) and its per-process local and non-local (shared
+//! system) video memory budgets (`IDXGIAdapter3::QueryVideoMemoryInfo`), by
+//! the adapter's LUID, which Vulkan reports as
 //! `VkPhysicalDeviceIDProperties::deviceLUID` and CUDA as `cuDeviceGetLuid`.
 
+use crate::DxgiVideoMemory;
 use seismic_topology::AdapterReport;
 use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1, DXGI_ERROR_NOT_FOUND,
-    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
-
-/// WDDM's local video memory budget and this process's current usage for one
-/// adapter (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalVideoMemory {
-    pub(crate) budget: u64,
-    pub(crate) current_usage: u64,
-}
-
-impl LocalVideoMemory {
-    /// Local VRAM headroom remaining under WDDM's budget before demotion to
-    /// system memory.
-    pub(crate) fn headroom(self) -> u64 {
-        self.budget.saturating_sub(self.current_usage)
-    }
-}
 
 fn luid_bytes(luid: windows::Win32::Foundation::LUID) -> [u8; 8] {
     let mut bytes = [0u8; 8];
@@ -35,11 +21,14 @@ fn luid_bytes(luid: windows::Win32::Foundation::LUID) -> [u8; 8] {
     bytes
 }
 
-fn query_adapter_local_memory(adapter: &IDXGIAdapter1) -> Option<LocalVideoMemory> {
+fn query_adapter_video_memory(
+    adapter: &IDXGIAdapter1,
+    group: DXGI_MEMORY_SEGMENT_GROUP,
+) -> Option<DxgiVideoMemory> {
     let adapter3: IDXGIAdapter3 = adapter.cast().ok()?;
     let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-    unsafe { adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
-    Some(LocalVideoMemory {
+    unsafe { adapter3.QueryVideoMemoryInfo(0, group, &mut info) }.ok()?;
+    Some(DxgiVideoMemory {
         budget: info.Budget,
         current_usage: info.CurrentUsage,
     })
@@ -59,7 +48,7 @@ pub(crate) fn adapters() -> Result<Vec<AdapterReport>, String> {
         };
         let description = unsafe { adapter.GetDesc1() }
             .map_err(|error| format!("IDXGIAdapter1::GetDesc1 of adapter {index}: {error}"))?;
-        let local_budget = query_adapter_local_memory(&adapter)
+        let local_budget = query_adapter_video_memory(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
             .map(|info| info.budget)
             .filter(|budget| *budget > 0);
         // Both figures are memory the OS does not manage: video memory on
@@ -74,9 +63,11 @@ pub(crate) fn adapters() -> Result<Vec<AdapterReport>, String> {
     }
 }
 
-/// Query live WDDM local video memory budget and current usage for the DXGI
-/// adapter matching `luid`.
-pub(crate) fn local_video_memory(luid: [u8; 8]) -> Result<LocalVideoMemory, String> {
+fn video_memory_for_luid(
+    luid: [u8; 8],
+    group: DXGI_MEMORY_SEGMENT_GROUP,
+    group_name: &str,
+) -> Result<DxgiVideoMemory, String> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|error| format!("CreateDXGIFactory1: {error}"))?;
     let mut index = 0;
@@ -91,10 +82,31 @@ pub(crate) fn local_video_memory(luid: [u8; 8]) -> Result<LocalVideoMemory, Stri
         let description = unsafe { adapter.GetDesc1() }
             .map_err(|error| format!("IDXGIAdapter1::GetDesc1 of adapter {index}: {error}"))?;
         if luid_bytes(description.AdapterLuid) == luid {
-            return query_adapter_local_memory(&adapter).ok_or_else(|| {
-                "IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_LOCAL) failed".into()
+            return query_adapter_video_memory(&adapter, group).ok_or_else(|| {
+                format!("IDXGIAdapter3::QueryVideoMemoryInfo({group_name}) failed")
             });
         }
         index += 1;
     }
+}
+
+/// Query live WDDM local video memory budget and current usage for the DXGI
+/// adapter matching `luid` (`DXGI_MEMORY_SEGMENT_GROUP_LOCAL`).
+pub(crate) fn local_video_memory(luid: [u8; 8]) -> Result<DxgiVideoMemory, String> {
+    video_memory_for_luid(
+        luid,
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        "DXGI_MEMORY_SEGMENT_GROUP_LOCAL",
+    )
+}
+
+/// Query live WDDM non-local (shared GPU / system) video memory budget and
+/// current usage for the DXGI adapter matching `luid`
+/// (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`).
+pub(crate) fn non_local_video_memory(luid: [u8; 8]) -> Result<DxgiVideoMemory, String> {
+    video_memory_for_luid(
+        luid,
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+        "DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL",
+    )
 }

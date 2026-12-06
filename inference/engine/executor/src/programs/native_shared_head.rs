@@ -29,7 +29,7 @@ use crate::operators::routed::streamed::LayerBank;
 use crate::operators::streams::ResidualCarry;
 use crate::operators::{InputForm, SharedHead, paired_block};
 use crate::{
-    DeviceError, HeadLaunchCore, InvariantError, ModelLoadPlan,
+    HeadLaunchCore, InvariantError, ModelLoadPlan,
     NativeGraphOutputLease, NativeGraphWorkspaceLease, ResidentHead, ResidentWeight,
     ResourceLimits, SharedHeadProgramPlan, StateResourcePlan, SubmitError, ValidatedHeadLaunch,
     completion::CompletionWaiter,
@@ -72,9 +72,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
         context: "native shared head program",
         detail: detail.into(),
     })
-}
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 fn i32_bytes(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
     values
@@ -1269,7 +1266,7 @@ impl PreparedSharedHeadGraphs {
             return Err(invalid("shared head graph family has no classes"));
         }
         let plans = prepared.values().map(|graph| (false, graph.plan.clone()));
-        let family = super::graph::serial_family("shared head", plans, &planned.graphs).map_err(device)?;
+        let family = super::graph::serial_family("shared head", plans, &planned.graphs).map_err(SubmitError::from)?;
         super::graph::assert_storage_eq("shared head", &family, planned.storage);
         Ok(Self {
             classes: prepared,
@@ -1297,7 +1294,7 @@ impl PreparedSharedHeadGraphs {
             let constants = graph
                 .constants
                 .iter()
-                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(device)?)))
+                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(SubmitError::execution)?)))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
             let fixed = graph
                 .weights
@@ -1308,7 +1305,7 @@ impl PreparedSharedHeadGraphs {
                 })
                 .chain(constants.iter().map(|(port, tensor)| Ok((*port, tensor))))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
-            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(device)?);
+            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
         Ok(BoundSharedHeadGraphs {
             prepared: self.clone(),
@@ -1443,7 +1440,7 @@ impl NativeSharedHeadProgram {
         graphs: BoundSharedHeadGraphs,
         unallocating: seismic::Charges,
     ) -> Result<Self, SubmitError> {
-        let waiter = CompletionWaiter::spawn().map_err(device)?;
+        let waiter = CompletionWaiter::spawn().map_err(SubmitError::execution)?;
         Ok(Self {
             geometry,
             graphs,
@@ -1498,7 +1495,7 @@ impl NativeSharedHeadProgram {
                     ));
                 }
                 for (port, plane) in block.planes.iter().zip(&read.planes) {
-                    bindings.set(&self.unallocating, port, plane).map_err(device)?;
+                    bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
                 }
             }
         }
@@ -1512,10 +1509,10 @@ impl NativeSharedHeadProgram {
             return Err(invalid("head conditioning bytes differ from its slots"));
         }
         conditioning.resize(slots * row_bytes, 0);
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
         active
             .write_input(&graph.conditioning, &conditioning)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         // The first pass's tokens gather by table row: of a streamed table,
         // by the slots their rows are brought to. A chained pass gathers
         // the device's selections through the table's directory.
@@ -1544,7 +1541,7 @@ impl NativeSharedHeadProgram {
                 &graph.tokens,
                 &i32_bytes(rows.iter().flat_map(|row| [*row, 0])),
             )
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let words = self.geometry.vocabulary.div_ceil(32) as usize;
         for (ports, pass) in graph
             .passes
@@ -1555,16 +1552,16 @@ impl NativeSharedHeadProgram {
                 let controls = PassControls::new(pass, read.domain, slots, segments)?;
                 active
                     .write_input(&block.coordinates, &controls.coordinates)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 active
                     .write_input(&block.visible, &controls.visible)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 active
                     .write_input(&block.fresh, &controls.fresh)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 active
                     .write_input(&block.destinations, &controls.destinations)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             readout::write_selection(pass, &mut active, &ports.selection, slots, words)?;
         }
@@ -1573,7 +1570,7 @@ impl NativeSharedHeadProgram {
             .map_err(SubmitError::Invariant)?;
         let (active_output, completion) = active_output
             .run(|outputs| active.attach(bindings, outputs).and_then(|ready| ready.submit()))
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let landed_reads = landed.into_iter().map(SelectedRead::submitted).collect();
         let owner = active_output.publish();
         let selections = HeadSelections {

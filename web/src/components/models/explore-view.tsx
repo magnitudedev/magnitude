@@ -93,9 +93,11 @@ const HOVER_PREFETCH_MS = 120
  * `prefetched` model is opened before it is shown open. Hovering or focusing a collapsed Hugging Face card warms its
  * quant list ahead of a click.
  */
-function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafters, useOpened, ...rest }: Omit<Parameters<typeof ExpandingModel>[0], "footer" | "drafter"> & {
+function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafters, contexts, notices, useOpened, ...rest }: Omit<Parameters<typeof ExpandingModel>[0], "footer" | "drafter" | "context" | "notice"> & {
   prefetched: boolean; onPrefetch?: ((key: string) => void) | undefined; download: (model: OfferedModel, quant: QuantView) => ReactNode; useOpened: (model: OfferedModel, open: boolean) => OfferedModel
   drafters: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  contexts: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
+  notices: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
   const opened = useOpened(model, expanded || prefetched)
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -120,7 +122,11 @@ function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafte
     onPrefetch(model.key)
   }
   return <div onPointerEnter={warm} onPointerLeave={cancelHover} onFocus={warmNow}>
-    <ExpandingModel {...rest} model={opened} expanded={expanded} drafter={drafters && (quant => drafters(opened, quant))} footer={quant => download(opened, quant)} />
+    <ExpandingModel {...rest} model={opened} expanded={expanded}
+      notice={notices && (quant => notices(opened, quant))}
+      drafter={drafters && (quant => drafters(opened, quant))}
+      context={contexts && (quant => contexts(opened, quant))}
+      footer={quant => download(opened, quant)} />
   </div>
 }
 
@@ -211,10 +217,12 @@ export function ExploreIdle({ withPicks = false }: { withPicks?: boolean }) {
 }
 
 /** Explore models, a view of the Models page: curated Magnitude Picks in idle & matching search, plus Hugging Face search. */
-export function ExploreView({ query, setQuery, results, families, owned, download, drafters, useOpened, huggingFace, onExpand, onPrefetch }: {
+export function ExploreView({ query, setQuery, results, families, owned, download, drafters, contexts, notices, useOpened, huggingFace, onExpand, onPrefetch }: {
   query: string; setQuery: (value: string) => void
   results: ExploreResults; families: readonly RunnableFamily[]; owned: ReadonlySet<string>; download: (model: OfferedModel, quant: QuantView) => ReactNode
   drafters?: (model: OfferedModel, quant: QuantView) => ReactNode
+  contexts?: (model: OfferedModel, quant: QuantView) => ReactNode
+  notices?: (model: OfferedModel, quant: QuantView) => ReactNode
   useOpened: (model: OfferedModel, open: boolean) => OfferedModel
   huggingFace?: ExploreHuggingFaceAccess | undefined
   onExpand?: (key: string | null) => void
@@ -231,7 +239,7 @@ export function ExploreView({ query, setQuery, results, families, owned, downloa
   }
   const card = (model: OfferedModel, note?: string, prefetched = false, featured = false) => <OfferedCard key={model.key} model={model} note={note} featured={featured} expanded={expanded === model.key} owned={owned}
     prefetched={prefetched} onPrefetch={onPrefetch} onToggle={() => toggleExpanded(model)} quantChoice={quantChoices[model.key] ?? null}
-    onQuantChoice={key => setQuantChoices(choices => ({ ...choices, [model.key]: key }))} download={download} drafters={drafters} useOpened={useOpened} />
+    onQuantChoice={key => setQuantChoices(choices => ({ ...choices, [model.key]: key }))} download={download} drafters={drafters} contexts={contexts} notices={notices} useOpened={useOpened} />
   const picks = results.picks ?? []
   const pickCards = picks.length > 0
     ? <div className="space-y-2">{picks.map(({ model, note }) => card(model, note, false, true))}</div>

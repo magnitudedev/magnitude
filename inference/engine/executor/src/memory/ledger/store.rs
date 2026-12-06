@@ -1431,13 +1431,8 @@ pub(crate) fn device_grant(
                 let capacity = granted_capacity(store_id, &grant);
                 let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
                 let used = capacity.saturating_sub(free);
-                let (cache_reserve, pressure_cache_reserve) = match executor.backend() {
-                    seismic::BackendName::Cuda => (record_cuda_unopened_free(store_id, free), false),
-                    seismic::BackendName::Vulkan => {
-                        (crate::memory::supply::discrete_device_cache_reserve(capacity, used), true)
-                    }
-                    _ => (0, false),
-                };
+                let (cache_reserve, pressure_cache_reserve) =
+                    discrete_own_cache_reserve(executor, store_id, capacity, free, used, false);
                 DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
             }
             seismic::GrantKind::DeviceOpened => {
@@ -1445,16 +1440,70 @@ pub(crate) fn device_grant(
                 let capacity = granted_capacity(store_id, &grant);
                 let free = grant_from_status().min(capacity);
                 let used = capacity.saturating_sub(free);
-                let (cache_reserve, pressure_cache_reserve) = match executor.backend() {
-                    seismic::BackendName::Cuda => (measure_cuda_opened_reserve(store_id, free, capacity), false),
-                    seismic::BackendName::Vulkan => {
-                        (crate::memory::supply::discrete_device_cache_reserve(capacity, used), true)
-                    }
-                    _ => (0, false),
-                };
+                let (cache_reserve, pressure_cache_reserve) =
+                    discrete_own_cache_reserve(executor, store_id, capacity, free, used, true);
                 DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
             }
         },
+    }
+}
+
+/// Single-owner elastic cache reserve policy for discrete device stores
+/// (`DeviceGrant::Own`).
+///
+/// - Discrete Vulkan (AMDGPU/RADV TTM) and Windows WDDM discrete CUDA
+///   (`executor.is_wddm()`, VidMm commit/residency/page-table/submission cliff)
+///   enable the smooth projected-occupancy reserve
+///   (`discrete_device_cache_reserve` / `discrete_device_safe_occupancy`) so
+///   post-startup settle and elastic bank growth never fill VRAM right up to
+///   the eviction/OOM cliff.
+/// - Non-WDDM discrete CUDA (Linux / Windows TCC) retains full VRAM
+///   utilization, reserving only the measured CUDA primary-context overhead
+///   (`cuda_primary_ctx_reserve`).
+fn discrete_own_cache_reserve(
+    executor: &seismic::Executor,
+    store_id: seismic::StoreId,
+    capacity: u64,
+    free: u64,
+    used: u64,
+    opened: bool,
+) -> (u64, bool) {
+    match executor.backend() {
+        seismic::BackendName::Vulkan => (
+            crate::memory::supply::discrete_device_cache_reserve(capacity, used),
+            true,
+        ),
+        seismic::BackendName::Cuda if executor.is_wddm() => (
+            crate::memory::supply::discrete_device_cache_reserve(capacity, used),
+            true,
+        ),
+        seismic::BackendName::Cuda => {
+            let reserve = if opened {
+                measure_cuda_opened_reserve(store_id, free, capacity)
+            } else {
+                record_cuda_unopened_free(store_id, free)
+            };
+            (reserve, false)
+        }
+        _ => (0, false),
+    }
+}
+
+#[cfg(test)]
+fn discrete_own_cache_reserve_for_test(
+    executor: &seismic::Executor,
+    store_id: seismic::StoreId,
+    capacity: u64,
+    free: u64,
+) -> DeviceGrant {
+    let used = capacity.saturating_sub(free);
+    let (cache_reserve, pressure_cache_reserve) =
+        discrete_own_cache_reserve(executor, store_id, capacity, free, used, true);
+    DeviceGrant::Own {
+        capacity,
+        free,
+        cache_reserve,
+        pressure_cache_reserve,
     }
 }
 
@@ -1729,6 +1778,140 @@ mod tests {
         assert_eq!(
             cache_reserve,
             crate::memory::supply::discrete_device_cache_reserve(capacity, capacity - low_free),
+        );
+    }
+
+    /// Issues #375 & #377: Windows WDDM discrete CUDA (e.g. 8 GiB RTX 4070 /
+    /// 5070 Laptop GPU with ~7.2 GiB DXGI local budget) must apply the
+    /// projected-occupancy discrete elastic-cache reserve
+    /// (`discrete_device_cache_reserve` / `discrete_device_safe_occupancy`) so
+    /// `settle_bank_after_startup` and elastic bank growth leave safe VidMm
+    /// residency, page-table, and submission headroom without shrinking
+    /// resident admission (`budget()` / `room()`). Non-WDDM Linux CUDA retains
+    /// full VRAM utilization (`pressure_cache_reserve = false`).
+    #[test]
+    fn windows_wddm_discrete_cuda_applies_elastic_cache_reserve_while_linux_cuda_does_not() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let luid = [0x40, 0x70, 0x50, 0x70, 0, 0, 0, 0];
+        // Tighter than `A10_8Q_CUDA_USABLE` (~6.15 GiB) so topology attaches
+        // `ReportedBy::DxgiLocalBudget`, matching an 8 GiB WDDM laptop GPU
+        // where DXGI local budget sits below `cuMemGetInfo` usable VRAM.
+        let dxgi_budget = 6_000 * MIB;
+
+        // Build an 8 GiB Windows WDDM discrete CUDA topology (like an RTX 4070/5070 Laptop).
+        let mut reports = seismic::fixtures::a10_8q();
+        reports.cuda[0].luid = Some(luid);
+        reports.cuda[0].total = 8 * GIB;
+        reports.cuda[0].max_allocation = 8 * GIB;
+        let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
+        adapter.luid = luid;
+        adapter.dedicated = 8 * GIB;
+        adapter.local_budget = Some(dxgi_budget);
+        reports.adapters.push(adapter);
+        let wddm_topology = seismic::fixtures::topology(&reports);
+        let wddm_cuda = wddm_topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Cuda && !executor_shares_host(&wddm_topology, exec))
+            .expect("Windows WDDM discrete CUDA executor");
+        assert!(wddm_cuda.is_wddm(), "CUDA device with adapter LUID must report is_wddm()");
+
+        let wddm_path = wddm_topology.access_path(wddm_cuda.paths(Contract::DeviceOnly)[0]).unwrap();
+        let wddm_store_cap = wddm_topology.store(wddm_path.store()).unwrap().capacity().value;
+        let wddm_cap = match wddm_path.grant().unwrap().bytes {
+            seismic::Reported { value, by: seismic::ReportedBy::DxgiLocalBudget | seismic::ReportedBy::VulkanHeapBudget } => {
+                wddm_store_cap.min(value)
+            }
+            _ => wddm_store_cap,
+        };
+        assert_eq!(wddm_cap, dxgi_budget);
+
+        // Verify `device_grant` enables `pressure_cache_reserve` and healthy
+        // non-zero `cache_reserve` on WDDM discrete CUDA even when `free == capacity`.
+        let scope = Ledgers::new();
+        let host = windows_host_sample(32 * GIB, 16 * GIB);
+        let mut sample = Sample::scripted(scope.changes(), host);
+        sample.grant = Some(seismic::memory::Grant { left: wddm_cap });
+        let DeviceGrant::Own {
+            capacity,
+            free,
+            cache_reserve,
+            pressure_cache_reserve,
+        } = super::discrete_own_cache_reserve_for_test(wddm_cuda, wddm_path.store(), wddm_cap, wddm_cap)
+        else {
+            panic!("expected Own grant");
+        };
+        assert!(
+            pressure_cache_reserve,
+            "Windows WDDM discrete CUDA must enable projected-occupancy cache reserve"
+        );
+        assert_eq!(
+            cache_reserve,
+            crate::memory::supply::discrete_device_cache_reserve(capacity, 0),
+        );
+        assert!(
+            cache_reserve >= 180 * MIB,
+            "8 GiB WDDM laptop GPU must have a healthy baseline elastic reserve (got {cache_reserve})"
+        );
+
+        // Feed the WDDM grant into a real `DeviceLedgers` and verify resident
+        // admission (`budget`, `room`) is untouched while elastic bank sizing
+        // (`import_room`, `hold_room`) stops at `discrete_device_safe_occupancy`,
+        // keeping >= 1 GiB headroom below WDDM's budget so `settle_bank_after_startup`
+        // cannot push VRAM to WDDM's VidMm commit cliff.
+        let (ledgers, reading) = DeviceLedgers::discrete_in(
+            &scope,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        )
+        .read_granted(
+            &sample,
+            DeviceGrant::Own {
+                capacity,
+                free,
+                cache_reserve,
+                pressure_cache_reserve,
+            },
+        );
+        assert_eq!(reading.device.budget(), capacity, "resident budget must remain full DXGI budget");
+        let committed = 2 * GIB;
+        let _claim = ledgers
+            .device()
+            .change(|keeping| ledgers.device().claim_at(&keeping.claims(), None, super::CommittedKind::Load, committed))
+            .expect("resident load fits");
+        let est = ledgers.device().estimate();
+        assert_eq!(est.budget(), capacity, "resident admission budget unaffected");
+        assert_eq!(est.room(), capacity - committed, "resident admission room unaffected");
+        let safe_ceiling = crate::memory::supply::discrete_device_safe_occupancy(capacity, 0, capacity);
+        assert_eq!(est.import_room(), safe_ceiling - committed);
+        assert_eq!(est.hold_room(), safe_ceiling - committed);
+        assert!(
+            capacity - safe_ceiling >= GIB,
+            "8 GiB WDDM CUDA elastic ceiling ({safe_ceiling}) must leave >= 1 GiB VidMm headroom below {capacity}"
+        );
+
+        // Contrast with Linux discrete CUDA (RTX 3090, `!is_wddm()`): retains
+        // full VRAM utilization with `pressure_cache_reserve == false` and only
+        // primary-context reserve.
+        let linux_topology = recorded::rtx3090();
+        let linux_cuda = linux_topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Cuda && !executor_shares_host(&linux_topology, exec))
+            .expect("Linux RTX 3090 discrete CUDA executor");
+        assert!(!linux_cuda.is_wddm(), "Linux CUDA must not report is_wddm()");
+        let linux_path = linux_topology.access_path(linux_cuda.paths(Contract::DeviceOnly)[0]).unwrap();
+        let linux_cap = linux_topology.store(linux_path.store()).unwrap().capacity().value;
+        let DeviceGrant::Own {
+            pressure_cache_reserve: linux_pressure,
+            ..
+        } = super::discrete_own_cache_reserve_for_test(linux_cuda, linux_path.store(), linux_cap, linux_cap)
+        else {
+            panic!("expected Own grant");
+        };
+        assert!(
+            !linux_pressure,
+            "Linux discrete CUDA must keep pressure_cache_reserve = false for full VRAM utilization"
         );
     }
 }

@@ -253,6 +253,24 @@ const harness = (options: {
       return options.draftersFor?.(request as { readonly other: Option.Option<string> })
         ?? Effect.succeed(listed(options.drafters ?? [nativeCandidate()]))
     }) as never,
+    contexts: () => Effect.succeed({
+      nativeLimit: 131_072,
+      autoRung: Option.some(131_072),
+      autoShortfallBytes: Option.none(),
+      rungs: [{
+        tokens: 131_072,
+        isNative: true,
+        fits: true,
+        shortfallBytes: Option.none(),
+        memoryBytes: 8 * 1024 ** 3,
+        placement: Option.some({ deviceBytes: 8 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 }),
+        residency: Option.some({
+          _tag: "Resident",
+          performance: [{ contextTokens: 131_072, estimatedTokensPerSecond: 40 }],
+        }),
+        drafterEffect: Option.none(),
+      }],
+    }) as never,
     assess: () => Effect.die("unused"),
   }
   const layer = Effect.gen(function* () {
@@ -889,7 +907,7 @@ describe("syncing Explore models and downloading parts", () => {
         presentation: { variantLabel: "Q4" },
         drafter: Option.none(),
         acquisitionState: { _tag: "NotInstalled" },
-        servingState: { _tag: "Assessed", assessment: { _tag: "DoesNotFit", deficitBytes: 5_600_000_000 } },
+        servingState: { _tag: "Assessed", assessment: { _tag: "DoesNotFit", deficitBytes: 5_600_000_000, tightFitContext: Option.none() } },
       } as unknown as LocalModelsState["models"][number]],
     })
     const refused = await run((commands) => commands.sync(exploreId).pipe(Effect.flip))

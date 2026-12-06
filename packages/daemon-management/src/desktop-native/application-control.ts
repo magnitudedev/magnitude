@@ -33,7 +33,7 @@ export interface ApplicationControlOptions {
   readonly snapshot: Effect.Effect<ApplicationSnapshot>
   readonly dispatch: (intent: ApplicationIntent) => Effect.Effect<void>
   readonly login: (action: LoginStartupAction) => Effect.Effect<LoginStartupState, LoginStartupFailed>
-  readonly update: (action: ApplicationUpdateAction) => Effect.Effect<{ readonly state: ApplicationUpdateState; readonly afterReply: Effect.Effect<void> }, ApplicationUpdateControlFailed>
+  readonly update: (action: ApplicationUpdateAction, targetVersion?: Option.Option<string>) => Effect.Effect<{ readonly state: ApplicationUpdateState; readonly afterReply: Effect.Effect<void> }, ApplicationUpdateControlFailed>
 }
 
 /** The server profile admits every local account to its control socket, as loopback HTTP already does. */
@@ -82,7 +82,7 @@ export const serveApplicationRequests = <E, R>(connections: Stream.Stream<Duplex
     const request = yield* receiveJsonLines(socket, Schema.Union(ApplicationRequest, ApplicationLoginRequest, ApplicationUpdateRequest)).pipe(Stream.take(1), Stream.runHead)
     if (Option.isNone(request)) return
     if ("update" in request.value) {
-      const result = yield* options.update(request.value.update).pipe(Effect.either)
+      const result = yield* options.update(request.value.update, request.value.targetVersion).pipe(Effect.either)
       yield* sendJsonLine(socket, ApplicationUpdateReply, result._tag === "Left" ? result.left : { _tag: "Update", state: result.right.state })
       if (result._tag === "Right") yield* result.right.afterReply
       return
@@ -127,6 +127,10 @@ export const requestApplication = (path: string, intent: ApplicationIntent) => e
 export const requestLoginStartup = (path: string, login: LoginStartupAction) => exchange(path, ApplicationLoginRequest, { version: 1 as const, login }, ApplicationLoginReply).pipe(
   Effect.flatMap(reply => reply._tag === "LoginStartupFailed" ? Effect.fail(reply) : Effect.succeed(reply.state)),
 )
-export const requestApplicationUpdate = (path: string, update: ApplicationUpdateAction) => exchange(path, ApplicationUpdateRequest, { version: 1 as const, update }, ApplicationUpdateReply, 20000).pipe(
+export const requestApplicationUpdate = (
+  path: string,
+  update: ApplicationUpdateAction,
+  targetVersion: Option.Option<string> = Option.none(),
+) => exchange(path, ApplicationUpdateRequest, { version: 1 as const, update, targetVersion }, ApplicationUpdateReply, 20000).pipe(
   Effect.flatMap(reply => reply._tag === "ApplicationUpdateControlFailed" ? Effect.fail(reply) : Effect.succeed(reply.state)),
 )

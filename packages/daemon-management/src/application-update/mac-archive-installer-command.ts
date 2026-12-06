@@ -1,5 +1,5 @@
 import { FileSystem } from "@effect/platform"
-import { InstallationOffer, InstallationChannel, verifyInstallationOffer } from "@magnitudedev/release/hosted-update"
+import { InstallationOffer, InstallationChannel, Version, verifyInstallationOffer } from "@magnitudedev/release/hosted-update"
 import { Effect, Option, Schema } from "effect"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
@@ -18,8 +18,12 @@ import { macCliRegistrationWarning, makeMacCliRegistration } from "../desktop-na
 
 const Path = Schema.NonEmptyString.pipe(Schema.maxLength(4096), Schema.filter(path => isAbsolute(path) && resolve(path) === path && !path.includes("\0")))
 export const MacArchiveInstallerRequest = Schema.Struct({
-  bundle: Path.pipe(Schema.endsWith(".app")), archive: Path, offer: InstallationOffer, channel: InstallationChannel,
-})
+  bundle: Path.pipe(Schema.endsWith(".app")),
+  archive: Path,
+  offer: InstallationOffer,
+  channel: Schema.optional(InstallationChannel),
+  version: Schema.optional(Version),
+}).pipe(Schema.filter(request => (request.channel !== undefined) !== (request.version !== undefined)))
 export const decodeMacArchiveInstallerRequest = (payload: string) => Effect.gen(function* () {
   if (Buffer.byteLength(payload) > 16384) return yield* new ApplicationUpdateFailed({ message: "The application installation request is too large." })
   return yield* Schema.decodeUnknown(Schema.parseJson(MacArchiveInstallerRequest))(payload, { onExcessProperty: "error" })
@@ -50,8 +54,11 @@ export const runMacArchiveInstallerCommand = (payload: string, stateDirectory: s
     const verifier = yield* MacBundleVerifier
     yield* verifier.verify(source, { version, architecture })
     const configuration = yield* readInstalledUpdateConfiguration(resources)
+    const selector = request.version !== undefined
+      ? { _tag: "Version" as const, version: request.version }
+      : { _tag: "Channel" as const, channel: request.channel! }
     const offer = yield* verifyInstallationOffer(request.offer, { os: "darwin", arch: architecture, package: "mac-zip" },
-      request.channel, configuration.trustedPublishers)
+      selector, configuration.trustedPublishers)
     yield* acquireDesktopInstallation(stateDirectory)
     const stager = yield* makeMacUpdateArchiveStager({ helper: join(resources, "magnitude-extract"), architecture,
       trustedPublishers: configuration.trustedPublishers })
