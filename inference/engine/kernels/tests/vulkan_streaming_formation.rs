@@ -219,7 +219,18 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
         !control.contains("gl_StorageSemanticsNone, gl_SemanticsRelaxed"),
         "vulkan/lib/streaming/control.glsl must not use relaxed StorageSemanticsNone atomics"
     );
+    let window = include_str!("../kernels/vulkan/lib/streaming/window.glsl");
     let routed_output = include_str!("../kernels/vulkan/routed_output.comp");
+    for (file, source) in [
+        ("vulkan/lib/streaming/control.glsl", control),
+        ("vulkan/lib/streaming/window.glsl", window),
+        ("vulkan/routed_output.comp", routed_output),
+    ] {
+        assert!(
+            !source.contains("memoryBarrierShared(") && !source.contains("memoryBarrierBuffer("),
+            "{file} must use explicit VMM controlBarrier/memoryBarrier with MakeAvailable|MakeVisible instead of legacy memoryBarrierShared/memoryBarrierBuffer"
+        );
+    }
     assert!(
         routed_output.contains("gl_SemanticsRelease | gl_SemanticsMakeAvailable")
             && routed_output.contains("gl_SemanticsAcquire | gl_SemanticsMakeVisible"),
@@ -294,7 +305,20 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 ("MESA_RADV", mesa_radv),
             ] {
                 const OP_MEMORY_MODEL: u32 = 14;
+                const OP_TYPE_INT: u32 = 21;
+                const OP_CONSTANT: u32 = 43;
+                const OP_CONTROL_BARRIER: u32 = 224;
+                const OP_MEMORY_BARRIER: u32 = 225;
                 const MEMORY_MODEL_VULKAN: u32 = 3;
+                const SCOPE_WORKGROUP: u32 = 2;
+                const SCOPE_QUEUE_FAMILY: u32 = 5;
+                const SEM_ACQUIRE_RELEASE: u32 = 0x8;
+                const SEM_UNIFORM_MEMORY: u32 = 0x40;
+                const SEM_WORKGROUP_MEMORY: u32 = 0x100;
+                const SEM_MAKE_AVAILABLE: u32 = 0x2000;
+                const SEM_MAKE_VISIBLE: u32 = 0x4000;
+                const SHARED_VMM_SEMANTICS: u32 =
+                    SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY | SEM_MAKE_AVAILABLE | SEM_MAKE_VISIBLE;
                 for entry in &formation.program.entries {
                     let module = match seismic_vulkan::formation::form(
                         &formation.program.text,
@@ -312,20 +336,73 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             entry.symbol
                         ));
                     }
+                    let mut int32_types = std::collections::HashSet::new();
+                    let mut u32_constants = std::collections::HashMap::new();
                     let mut at = 5;
                     let mut saw_vmm = false;
+                    let mut control_barriers = 0usize;
                     while at < module.len() {
                         let words = (module[at] >> 16) as usize;
                         let opcode = module[at] & 0xffff;
-                        if opcode == OP_MEMORY_MODEL && words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN {
-                            saw_vmm = true;
-                            break;
+                        match opcode {
+                            OP_MEMORY_MODEL if words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN => {
+                                saw_vmm = true;
+                            }
+                            OP_TYPE_INT if words >= 4 && module[at + 2] == 32 => {
+                                int32_types.insert(module[at + 1]);
+                            }
+                            OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
+                                u32_constants.insert(module[at + 2], module[at + 3]);
+                            }
+                            OP_MEMORY_BARRIER if words >= 3 => {
+                                let scope = u32_constants.get(&module[at + 1]).copied();
+                                let sem = u32_constants.get(&module[at + 2]).copied();
+                                if scope == Some(SCOPE_QUEUE_FAMILY)
+                                    && sem.is_some_and(|s| (s & SEM_WORKGROUP_MEMORY) != 0)
+                                {
+                                    return Verdict::Failed(format!(
+                                        "[{label}] {} emits legacy OpMemoryBarrier QueueFamily WorkgroupMemory (sem={sem:?})",
+                                        entry.symbol
+                                    ));
+                                }
+                                if sem.is_some_and(|s| {
+                                    (s & SEM_UNIFORM_MEMORY) != 0
+                                        && (s & (SEM_MAKE_AVAILABLE | SEM_MAKE_VISIBLE)) == 0
+                                }) {
+                                    return Verdict::Failed(format!(
+                                        "[{label}] {} emits OpMemoryBarrier UniformMemory without MakeAvailable/MakeVisible (sem={sem:?})",
+                                        entry.symbol
+                                    ));
+                                }
+                            }
+                            OP_CONTROL_BARRIER if words >= 4 && is_landing => {
+                                control_barriers += 1;
+                                let exec_scope = u32_constants.get(&module[at + 1]).copied();
+                                let mem_scope = u32_constants.get(&module[at + 2]).copied();
+                                let sem = u32_constants.get(&module[at + 3]).copied();
+                                if exec_scope != Some(SCOPE_WORKGROUP)
+                                    || mem_scope != Some(SCOPE_WORKGROUP)
+                                    || sem.is_none_or(|s| (s & SHARED_VMM_SEMANTICS) != SHARED_VMM_SEMANTICS)
+                                {
+                                    return Verdict::Failed(format!(
+                                        "[{label}] {} OpControlBarrier missing explicit Workgroup VMM MakeAvailable|MakeVisible semantics (exec={exec_scope:?}, mem={mem_scope:?}, sem={sem:?})",
+                                        entry.symbol
+                                    ));
+                                }
+                            }
+                            _ => {}
                         }
                         at += words;
                     }
                     if !saw_vmm {
                         return Verdict::Failed(format!(
                             "[{label}] {} missing OpMemoryModel ... Vulkan",
+                            entry.symbol
+                        ));
+                    }
+                    if is_landing && control_barriers == 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} expected at least one Workgroup OpControlBarrier",
                             entry.symbol
                         ));
                     }
@@ -339,6 +416,10 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
     let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
     let g = Element::named("gguf_q4_k").unwrap();
     let w = Element::named("q4k@rows16").unwrap();
+    let q2_s = Element::named("gguf_q2_0").unwrap();
+    let q2_u = Element::named("q2g64@rows16").unwrap();
+    let nv_s = Element::named("gguf_nvfp4").unwrap();
+    let nv_u = Element::named("nvfp4g16a4@rows16").unwrap();
     let b = Element::bf16();
     let requests = vec![
         request(
@@ -349,6 +430,16 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
         request(
             "routed_round",
             &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", q2_s), ("SU", q2_s), ("SD", q2_s), ("UG", q2_u), ("UU", q2_u), ("UD", q2_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", nv_s), ("SU", nv_s), ("SD", nv_s), ("UG", nv_u), ("UU", nv_u), ("UD", nv_u)],
             &[],
         ),
         request(
