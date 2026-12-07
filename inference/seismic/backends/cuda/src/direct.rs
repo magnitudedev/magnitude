@@ -3697,4 +3697,107 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             assert_eq!(got, (slot + 1) as u32, "slot {slot} mismatch");
         }
     }
+
+    /// Small synchronous uploads (`<= 64` bytes, such as an 8-byte record table
+    /// for `repack_weight` or a slab table for `stored_rows`) MUST be visible
+    /// in device memory before `driver::upload` returns, so an immediate kernel
+    /// launch on `NativeStream::Compute` (`CU_STREAM_NON_BLOCKING`) never reads
+    /// zero/stale pointer bytes and faults with `CUDA_ERROR_ILLEGAL_ADDRESS`
+    /// (BUG-062 regression).
+    #[test]
+    fn small_upload_record_table_is_immediately_visible_to_non_blocking_compute_stream() {
+        use seismic_compiler::executable::DeviceService;
+
+        let Some((
+            _exclusive,
+            crate::OpenedCuda {
+                service: device,
+                device: description,
+            },
+        )) = crate::test_device()
+        else {
+            return;
+        };
+        const DEREF_SOURCE: &str = r#"
+struct Words { unsigned long long tag; };
+extern "C" __global__ void write_through_table(
+    const unsigned int* table,
+    Words words,
+    unsigned int* scalars
+) {
+    unsigned long long addr = (unsigned long long)table[0] | ((unsigned long long)table[1] << 32);
+    unsigned int* dst = reinterpret_cast<unsigned int*>(addr);
+    dst[0] = (unsigned int)words.tag;
+}
+"#;
+        let capability = description.device_info().compute_capability;
+        let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+        let cubin = crate::nvrtc::compile_cubin_named(
+            DEREF_SOURCE,
+            "record_table_visibility.cu",
+            architecture,
+            &["write_through_table"],
+        )
+        .unwrap();
+        let module =
+            DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
+        let entry = crate::test_entry();
+
+        let target_a = device.allocate_device(256, 256, &entry).unwrap();
+        let target_b = device.allocate_device(256, 256, &entry).unwrap();
+        let scalars = device.allocate_mapped(4, &entry).unwrap();
+
+        // Allocate fresh 8-byte record tables (carved from Blocks and populated
+        // via 8-byte `device.write`) and immediately dereference each in a
+        // kernel on the non-blocking compute stream — identical to
+        // `record_table()` + `repack_weight` during qualification and resident
+        // weight import.
+        const ITERS: u64 = 512;
+        for iter in 0..ITERS {
+            let target = if iter % 2 == 0 { &target_a } else { &target_b };
+            let tag = iter + 1;
+            let table = device.allocate_device(8, 8, &entry).unwrap();
+            // Poison with zero before writing the valid 8-byte address so any
+            // race against the 8-byte upload deterministically dereferences
+            // NULL (or stale value) and faults with CUDA_ERROR_ILLEGAL_ADDRESS.
+            device.write(&table, 0, &0u64.to_le_bytes()).unwrap();
+            device
+                .write(&table, 0, &target.pointer().to_le_bytes())
+                .unwrap();
+
+            let bufs = [(&table, 0u64)];
+            let word_bytes = tag.to_le_bytes();
+            let launch = DirectLaunch {
+                module: &module,
+                function: 0,
+                buffers: &bufs,
+                words: &word_bytes,
+                scalar_results: Some((&scalars, 0)),
+                grid: [1, 1, 1],
+                block: [1, 1, 1],
+                shared_bytes: 0,
+            };
+            let mut batch =
+                DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+            batch.launch(&launch).unwrap();
+            batch
+                .commit()
+                .unwrap()
+                .finish()
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "iter {iter}: compute stream faulted reading 8-byte uploaded record table: {e}"
+                    )
+                });
+
+            let mut readback = [0u8; 4];
+            device.read(target, 0, &mut readback).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(readback),
+                tag as u32,
+                "iter {iter}: target value mismatch after 8-byte table upload"
+            );
+            drop(table);
+        }
+    }
 }

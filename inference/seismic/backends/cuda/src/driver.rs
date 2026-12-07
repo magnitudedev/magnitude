@@ -261,7 +261,6 @@ driver! {
     host_device_pointer: unsafe extern "system" fn(*mut u64, *mut c_void, c_uint) -> ResultCode => "cuMemHostGetDevicePointer_v2",
     host_register: unsafe extern "system" fn(*mut c_void, usize, c_uint) -> ResultCode => "cuMemHostRegister_v2",
     host_unregister: unsafe extern "system" fn(*mut c_void) -> ResultCode => "cuMemHostUnregister",
-    memcpy_htod: unsafe extern "system" fn(u64, *const c_void, usize) -> ResultCode => "cuMemcpyHtoD_v2",
     module_load: unsafe extern "system" fn(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> ResultCode => "cuModuleLoadDataEx",
     module_unload: unsafe extern "system" fn(Handle) -> ResultCode => "cuModuleUnload",
     module_function: unsafe extern "system" fn(*mut Handle, Handle, *const c_char) -> ResultCode => "cuModuleGetFunction",
@@ -479,6 +478,21 @@ impl fmt::Display for DriverError {
 
 impl std::error::Error for DriverError {}
 
+/// Pre-allocated pinned host bounce page owned by a [`Context`] for small
+/// synchronous uploads and downloads on `context.transfer`, avoiding per-call
+/// driver unpinned-staging allocations (especially under Windows WDDM shared-
+/// memory pressure) while keeping every transfer strictly on `context.transfer`
+/// and synchronized to device completion via `cuEventSynchronize`.
+struct SmallTransferStaging {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Access is serialized by `ContextInner::small_transfer_staging`'s
+// `Mutex`, and the underlying `cuMemAllocHost_v2` buffer remains valid until
+// freed in `ContextInner::before_drop` after `context.transfer` is destroyed.
+unsafe impl Send for SmallTransferStaging {}
+
 pub(crate) struct ContextInner {
     pub driver: Arc<Driver>,
     raw: Handle,
@@ -488,12 +502,15 @@ pub(crate) struct ContextInner {
     /// default stream it would also wait for every later queued launch of
     /// the blocking execution streams (a pipelined next step).
     transfer: Handle,
-    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC` events reused by
-    /// [`Context::synchronize`] and [`transfer_and_sync`] so uploads, downloads,
-    /// and stream waits never call `cuEventCreate` or `cuEventDestroy_v2`
-    /// while a host-gated compute flight is active (avoiding driver context
-    /// lock deadlocks on Windows WDDM).
+    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING` events
+    /// reused by [`Context::synchronize`] and [`transfer_and_sync`] so uploads,
+    /// downloads, and stream waits never call `cuEventCreate` or
+    /// `cuEventDestroy_v2` while a host-gated compute flight is active
+    /// (avoiding driver context lock deadlocks on Windows WDDM).
     blocking_events: std::sync::Mutex<Vec<Handle>>,
+    /// Pre-allocated pinned host bounce page (`SMALL_TRANSFER_STAGING_BYTES`)
+    /// for small synchronous uploads/downloads on `context.transfer`.
+    small_transfer_staging: std::sync::Mutex<Option<SmallTransferStaging>>,
     /// Where the device's memory is the host's, what the driver holds for
     /// the process outside its resident set: each allocation below adds
     /// itself as it is made and takes itself off as it is freed (device
@@ -570,6 +587,7 @@ impl Context {
             ordinal,
             transfer: std::ptr::null_mut(),
             blocking_events: std::sync::Mutex::new(Vec::new()),
+            small_transfer_staging: std::sync::Mutex::new(None),
             driver_memory: OnceLock::new(),
             own_entry: OnceLock::new(),
             stack: stack_growth(ordinal),
@@ -584,13 +602,18 @@ impl Context {
             let _current = context.enter()?;
             let mut stream = std::ptr::null_mut();
             unsafe { context.driver.check((context.driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING), "transfer stream creation")? };
-            // Pre-warm blocking sync events while the context is idle so
-            // runtime uploads/downloads/waits never call `cuEventCreate` or
-            // `cuEventDestroy_v2` during host-gated flights.
+            // Pre-warm blocking sync events and one pinned staging page while
+            // the context is idle so runtime uploads/downloads/waits never call
+            // `cuEventCreate` / `cuEventDestroy_v2` or allocate transient
+            // unpinned staging during active flights.
             let mut events = Vec::with_capacity(2);
             for _ in 0..2 {
                 let mut event = std::ptr::null_mut();
-                if unsafe { (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC) } == 0 && !event.is_null() {
+                if unsafe {
+                    (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC | EVENT_DISABLE_TIMING)
+                } == 0
+                    && !event.is_null()
+                {
                     events.push(event);
                 }
             }
@@ -598,15 +621,33 @@ impl Context {
                 .blocking_events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
+            let mut staging_ptr = std::ptr::null_mut();
+            let staging = if unsafe {
+                (context.driver.allocate_host)(&mut staging_ptr, SMALL_TRANSFER_STAGING_BYTES)
+            } == 0
+                && !staging_ptr.is_null()
+            {
+                Some(SmallTransferStaging {
+                    ptr: staging_ptr.cast::<u8>(),
+                    len: SMALL_TRANSFER_STAGING_BYTES,
+                })
+            } else {
+                None
+            };
+            *context
+                .small_transfer_staging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = staging;
             stream
         };
         context.raise_stack(RESERVED_STACK_BYTES)?;
         Ok(Arc::new(context))
     }
 
-    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC` handle for this context,
-    /// creating one only on pool miss. Caller must have already entered this
-    /// context and must return the handle via [`Self::release_blocking_event`].
+    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING`
+    /// handle for this context, creating one only on pool miss. Caller must
+    /// have already entered this context and must return the handle via
+    /// [`Self::release_blocking_event`].
     fn acquire_blocking_event(&self, what: &'static str) -> Result<Handle, DriverError> {
         if let Some(event) = self
             .blocking_events
@@ -617,7 +658,12 @@ impl Context {
             return Ok(event);
         }
         let mut event = std::ptr::null_mut();
-        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        unsafe {
+            self.driver.check(
+                (self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC | EVENT_DISABLE_TIMING),
+                what,
+            )?
+        };
         Ok(event)
     }
 
@@ -945,7 +991,12 @@ impl DropInChange for ContextInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        if !self.transfer.is_null() || !blocking_events.is_empty() {
+        let small_transfer_staging = self
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if !self.transfer.is_null() || !blocking_events.is_empty() || small_transfer_staging.is_some() {
             if let Ok(_current) = self.enter() {
                 for event in blocking_events {
                     if !event.is_null() {
@@ -957,6 +1008,11 @@ impl DropInChange for ContextInner {
                 if !self.transfer.is_null() {
                     unsafe {
                         (self.driver.stream_destroy)(self.transfer);
+                    }
+                }
+                if let Some(staging) = small_transfer_staging {
+                    unsafe {
+                        (self.driver.free_host)(staging.ptr.cast());
                     }
                 }
             }
@@ -1964,35 +2020,60 @@ fn transfer_and_sync(
     )
 }
 
-/// Upper byte bound for synchronous inline host-to-device uploads via
-/// `cuMemcpyHtoD_v2`. Tiny control-word writes (such as a 12-byte grid header
-/// or 4-byte window index) come from unpinned host slices and fit inside the
-/// driver's inline copy path without allocating async staging or recording a
-/// transfer-stream event on WDDM. Because every stream this backend creates is
-/// `CU_STREAM_NON_BLOCKING`, stream-0 `cuMemcpyHtoD_v2` never synchronizes
-/// against compute, fill, or transfer streams.
-pub(crate) const SMALL_SYNC_UPLOAD_BYTES: usize = 64;
+/// Upper byte bound for small synchronous host/device transfers that bounce
+/// through [`ContextInner::small_transfer_staging`] on `context.transfer`.
+///
+/// Covers record tables (8..=64+ bytes), slab address tables, grid headers
+/// (12 bytes), window indices (4 bytes), and small parameter uploads/downloads
+/// without per-call driver unpinned-staging allocations on WDDM.
+///
+/// Crucially, `upload` NEVER uses legacy stream-0 `cuMemcpyHtoD_v2`: per the
+/// CUDA Driver API synchronization rules, `cuMemcpyHtoD_v2` from pageable host
+/// memory (`<= 64 KB`) returns as soon as the host slice is copied into the
+/// driver's staging buffer—BEFORE the DMA lands in device memory. Because every
+/// stream in this backend is `CU_STREAM_NON_BLOCKING` (never ordered with
+/// stream 0), a subsequent kernel on `device.stream` can read uninitialized or
+/// stale bytes (such as an 8-byte record table pointer) and fault with
+/// `CUDA_ERROR_ILLEGAL_ADDRESS (700)`. Routing every upload through
+/// `cuMemcpyHtoDAsync_v2` on `context.transfer` followed by `cuEventRecord` +
+/// `cuEventSynchronize` guarantees device-memory visibility to every stream
+/// before `upload` returns.
+pub(crate) const SMALL_TRANSFER_STAGING_BYTES: usize = 4096;
 
-pub(crate) fn use_sync_small_upload(bytes: usize) -> bool {
-    bytes > 0 && bytes <= SMALL_SYNC_UPLOAD_BYTES
+pub(crate) fn use_pinned_transfer_staging(bytes: usize) -> bool {
+    bytes > 0 && bytes <= SMALL_TRANSFER_STAGING_BYTES
 }
 
-/// Synchronous host copy into device memory at `pointer`: tiny host writes
-/// (`<= SMALL_SYNC_UPLOAD_BYTES`) use synchronous `cuMemcpyHtoD_v2` to avoid
-/// unpinned async staging and event overhead on WDDM; larger uploads run on
-/// the context's non-blocking transfer stream (`transfer_and_sync`). Callers
-/// hold the destination's access fence, so no queued launch still reads or
-/// writes it.
+/// Synchronous host copy into device memory at `pointer`, on the context's
+/// non-blocking transfer stream (`transfer_and_sync`): small uploads
+/// (`<= SMALL_TRANSFER_STAGING_BYTES`) bounce through the context's
+/// pre-allocated pinned staging page to avoid per-call unpinned staging
+/// allocations on WDDM while guaranteeing device completion before returning.
+/// Callers hold the destination's access fence, so no queued launch still reads
+/// or writes it.
 pub(crate) fn upload(context: &Context, pointer: u64, bytes: &[u8]) -> Result<(), DriverError> {
     if bytes.is_empty() {
         return Ok(());
     }
-    if use_sync_small_upload(bytes.len()) {
-        let _current = context.enter()?;
-        return context.driver.check(
-            unsafe { (context.driver.memcpy_htod)(pointer, bytes.as_ptr().cast(), bytes.len()) },
-            "upload",
-        );
+    if use_pinned_transfer_staging(bytes.len()) {
+        let staging_guard = context
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(staging) = staging_guard.as_ref() {
+            debug_assert!(bytes.len() <= staging.len);
+            // SAFETY: `staging_guard` serializes access to `staging.ptr` across
+            // both the copy and `transfer_and_sync` (which synchronizes
+            // `context.transfer` before returning), and `bytes.len() <= staging.len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len());
+            }
+            return transfer_and_sync(context, "upload", "upload synchronization", || unsafe {
+                context
+                    .enqueue()
+                    .upload_async(pointer, staging.ptr.cast(), bytes.len(), context.transfer)
+            });
+        }
     }
     transfer_and_sync(context, "upload", "upload synchronization", || unsafe {
         context
@@ -2017,7 +2098,10 @@ pub(crate) fn zero(context: &Context, pointer: u64, bytes: usize) -> Result<(), 
 
 /// Synchronous device-to-host copy from `pointer`, on the context's
 /// non-blocking transfer stream: it waits for nothing but itself (callers
-/// hold the producer's access fence).
+/// hold the producer's access fence). Small downloads
+/// (`<= SMALL_TRANSFER_STAGING_BYTES`) bounce through the context's
+/// pre-allocated pinned staging page to avoid per-call unpinned staging
+/// allocations on WDDM.
 pub(crate) fn download(
     context: &Context,
     pointer: u64,
@@ -2025,6 +2109,27 @@ pub(crate) fn download(
 ) -> Result<(), DriverError> {
     if bytes.is_empty() {
         return Ok(());
+    }
+    if use_pinned_transfer_staging(bytes.len()) {
+        let staging_guard = context
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(staging) = staging_guard.as_ref() {
+            debug_assert!(bytes.len() <= staging.len);
+            transfer_and_sync(context, "download", "download synchronization", || unsafe {
+                context
+                    .enqueue()
+                    .download_async(staging.ptr.cast(), pointer, bytes.len(), context.transfer)
+            })?;
+            // SAFETY: `transfer_and_sync` waited for `download_async` to
+            // complete into `staging.ptr`, `staging_guard` serializes access,
+            // and `bytes.len() <= staging.len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(staging.ptr, bytes.as_mut_ptr(), bytes.len());
+            }
+            return Ok(());
+        }
     }
     transfer_and_sync(context, "download", "download synchronization", || unsafe {
         context

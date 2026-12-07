@@ -1595,12 +1595,14 @@ mod tests {
     }
 
     #[test]
-    fn small_sync_upload_threshold_covers_grid_and_window_writes() {
-        use crate::driver::{use_sync_small_upload, SMALL_SYNC_UPLOAD_BYTES};
-        assert!(!use_sync_small_upload(0));
-        assert!(use_sync_small_upload(4)); // window index
-        assert!(use_sync_small_upload(12)); // write_blocks [blocks, 0, 1]
-        assert!(use_sync_small_upload(SMALL_SYNC_UPLOAD_BYTES));
-        assert!(!use_sync_small_upload(SMALL_SYNC_UPLOAD_BYTES + 1));
+    fn small_transfer_staging_threshold_covers_record_tables_and_control_writes() {
+        use crate::driver::{use_pinned_transfer_staging, SMALL_TRANSFER_STAGING_BYTES};
+        assert!(!use_pinned_transfer_staging(0));
+        assert!(use_pinned_transfer_staging(4)); // window index
+        assert!(use_pinned_transfer_staging(8)); // single-matrix record table
+        assert!(use_pinned_transfer_staging(12)); // write_blocks [blocks, 0, 1]
+        assert!(use_pinned_transfer_staging(64)); // 8-matrix record table
+        assert!(use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES));
+        assert!(!use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES + 1));
     }
 }
