@@ -1651,7 +1651,7 @@ impl Prefetch {
     /// residency serves it, one waiting for tier records, or one discarded.
     /// Each record's freeing is an event of the load.
     pub(super) fn outstanding(&self) -> bool {
-        self.in_flight() > 0
+        self.in_flight() > 0 || !self.inbound.is_empty()
     }
 
     /// The device is at `progress`: the landings it converted before it have
