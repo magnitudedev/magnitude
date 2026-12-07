@@ -3966,9 +3966,11 @@ fn cpu_projection_default_form_follows_the_tier_integer_dots() {
         assert_eq!(int8(case), u64::from(vector), "{}", case.down.name());
     }
     let dense = case(Element::bf16());
-    // `dense.seismic` derives CPU `INT8` via `default greatest ... reference 0`,
-    // keeping F32 (`INT8 == 0`) as the reference oracle while letting
-    // `device_defaults` pin packed weights to `INT8 == 1` on vector-dot CPUs.
+    assert_eq!(int8(&dense), 0, "dense BF16 weights must default to INT8=0 on CPU");
+    // `dense.seismic` derives CPU `INT8` via `default greatest ... and dense_bytes(W) == 0 reference 0`,
+    // keeping F32 (`INT8 == 0`) as the default for dense weights and as the
+    // reference oracle, while `device_defaults` pins packed weights to `INT8 == 1`
+    // on vector-dot CPUs.
     assert_eq!(
         implementation
             .reference_specialization(&statics)

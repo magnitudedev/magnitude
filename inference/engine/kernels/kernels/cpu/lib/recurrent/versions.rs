@@ -60,8 +60,8 @@ impl Slots<'_> {
         }
     }
 
-    /// The slot holding `row`, if any: the slots partition a prefix of the
-    /// rows in ascending order.
+    /// The slot holding `row`, if any: the slots are disjoint and in
+    /// ascending order, with optional leading, interior, or trailing gaps.
     #[inline(always)]
     pub fn slot_of_row(&self, row: usize) -> Option<Slot> {
         let (mut low, mut high) = (0, self.count);
@@ -73,7 +73,9 @@ impl Slots<'_> {
                 high = middle;
             }
         }
-        (low < self.count).then(|| self.slot(low))
+        (low < self.count)
+            .then(|| self.slot(low))
+            .filter(|slot| row >= slot.lo)
     }
 
     /// The end of the rows the slots cover.

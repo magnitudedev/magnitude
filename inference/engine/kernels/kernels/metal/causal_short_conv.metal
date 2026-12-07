@@ -66,6 +66,11 @@ kernel void causal_short_conv(
         return;
     }
     const versions::Slot slot = versions::slot_of(slots, slot_index, seismic_words);
+    if (row < slot.lo) {
+        if (!accumulate)
+            result.put(out, 0.0f);
+        return;
+    }
     device const float *source = versions::bank_view(window, slot.source, SEISMIC_WINDOW_STRIDE_0, seismic_words);
     const long local = row - slot.lo;
     const ulong head = hd > 0 ? channel / (channels / hd) : 0;
