@@ -4574,11 +4574,15 @@ impl<'a> Preparation<'a> {
                 }
                 self.tuning.set_invocations(calls, false);
             }
-            let form = b
-                .streams
-                .map_or((1, self.hidden), |streams| (streams.geometry.streams, 0));
-            let features =
-                self.features_at(&bindings, b.output_norm, b.activation, self.hidden, form)?;
+            let [(_, parts), (_, norm)] =
+                crate::operators::InputForm::read(b.streams.is_some()).dimensions(self.hidden);
+            let features = self.features_at(
+                &bindings,
+                b.output_norm,
+                b.activation,
+                self.hidden,
+                (parts, norm),
+            )?;
             let shortlist_columns = b.shortlist.map(|_| crate::shortlist::SHORTLIST_K);
             let logits = self.with_served_rows(head_readout_served.clone(), |this| {
                 match b.projection {
@@ -5964,5 +5968,58 @@ mod tests {
                 "expected `routed_stage_host` in {backend:?} linked-tier listing"
             );
         }
+    }
+
+    #[test]
+    fn hyper_connection_mtp_head_prepares_collapsed_stream_features() {
+        let mut definition = crate::planning::fixtures::with_mtp_head(
+            crate::planning::fixtures::qwen4exp_fixture_definition(),
+        );
+        let residual = definition.decoder.residual.clone();
+        let exit_norm = definition.decoder.exit.norm.clone();
+        let attn_block = definition.decoder.blocks[1].clone();
+        let head_block = &mut definition.head.as_mut().unwrap().blocks[0];
+        head_block.residual = residual;
+        head_block.output_norm = exit_norm;
+        head_block.blocks = vec![attn_block];
+        let manifest = crate::planning::fixtures::streamed_experts_manifest(&definition);
+        let method = PlannedMethod::Mtp {
+            greedy_proposals: 2,
+            sampled_proposals: 2,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection {
+                head: true,
+                vision: false,
+            },
+            Layout::Rows16,
+            method,
+            LIMITS,
+        )
+        .unwrap();
+        let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        assert!(
+            programs.head().unwrap().blocks()[0].streams.is_some(),
+            "test fixture head block must use hyper-connection streams"
+        );
+        let limits = TuningLimits::of(LIMITS, &load, &definition);
+        let requests =
+            kernel_requests(BackendName::Vulkan, &programs, &definition, &load, limits).unwrap();
+        let feature_forms: Vec<(Option<u64>, Option<u64>)> = requests
+            .iter()
+            .filter(|request| request.entry == "readout_features_rows")
+            .map(|request| (request.statics.get("PT").copied(), request.statics.get("NM").copied()))
+            .collect();
+        assert!(
+            !feature_forms.is_empty(),
+            "expected readout_features_rows requests for hyper-connection MTP head"
+        );
+        assert!(
+            feature_forms.iter().all(|&(pt, nm)| pt == Some(1) && nm == Some(0)),
+            "hyper-connection MTP head must prepare collapsed PT=1, NM=0 features, got {feature_forms:?}"
+        );
     }
 }
