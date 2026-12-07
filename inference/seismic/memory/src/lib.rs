@@ -404,7 +404,7 @@ impl Drop for CodePages {
 
 /// Round `bytes` up to a positive multiple of `page`, returning `None` if
 /// `bytes == 0`, `page == 0`, or the product overflows `usize`.
-#[cfg(any(test, all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 fn align_to_page(bytes: usize, page: usize) -> Option<usize> {
     if bytes == 0 || page == 0 {
         return None;
@@ -457,7 +457,7 @@ impl NumaAnonymousMapping {
         self.len
     }
 
-    /// Permanently retain the mapping without unmapping it.
+/// Permanently retain the mapping without unmapping it.
     pub fn quarantine(self) {
         std::mem::forget(self);
     }
@@ -468,6 +468,97 @@ impl Drop for NumaAnonymousMapping {
         // SAFETY: `self.ptr` and `self.len` come from `host::map_numa_bound`
         // and have not been unmapped or quarantined.
         unsafe { host::unmap(self.ptr, self.len) };
+    }
+}
+
+/// One virtual address view of a [`SharedHostMapping`].
+///
+/// Multiple views of the same [`SharedHostMapping`] have distinct host virtual
+/// addresses backed by the same physical RAM pages, allowing each GPU context
+/// to register its own local device-mapped host range while sharing physical
+/// storage across contexts.
+pub struct SharedHostView {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+unsafe impl Send for SharedHostView {}
+unsafe impl Sync for SharedHostView {}
+
+impl SharedHostView {
+    /// Host pointer to the start of this virtual mapping.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Page-aligned byte length of this virtual mapping.
+    pub fn mapped_len(&self) -> usize {
+        self.len
+    }
+
+    /// Permanently retain the mapping without unmapping it (used if an
+    /// external DMA/pinning API fails to unregister the range).
+    pub fn quarantine(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for SharedHostView {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` come from `host::map_shared_view`
+        // and have not been unmapped or quarantined.
+        unsafe { host::unmap_shared_view(self.ptr, self.len) };
+    }
+}
+
+/// Page-aligned host memory backed by an OS shared memory object (`memfd` on
+/// Linux, pagefile section on Windows) that supports creating distinct virtual
+/// address aliases ([`Self::map_alias`]) over the same physical RAM pages.
+pub struct SharedHostMapping {
+    backing: host::SharedBacking,
+    primary: SharedHostView,
+}
+
+unsafe impl Send for SharedHostMapping {}
+unsafe impl Sync for SharedHostMapping {}
+
+impl SharedHostMapping {
+    /// Allocate at least `bytes` rounded up to the OS page size, bind to
+    /// `numa_node` on a best-effort basis where supported, and zero-fault
+    /// every physical page. Returns `None` if the OS refuses shared mappings.
+    pub fn allocate(bytes: usize, numa_node: Option<u32>) -> Option<Self> {
+        let (backing, ptr, len) = host::allocate_shared(bytes, numa_node)?;
+        Some(Self {
+            backing,
+            primary: SharedHostView { ptr, len },
+        })
+    }
+
+    /// Host pointer to the start of the primary mapping.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.primary.as_ptr()
+    }
+
+    /// Page-aligned byte length of the mapping.
+    pub fn mapped_len(&self) -> usize {
+        self.primary.mapped_len()
+    }
+
+    /// Map a distinct virtual address alias backed by the exact same physical
+    /// RAM pages as this allocation.
+    pub fn map_alias(&self) -> Option<SharedHostView> {
+        let ptr = host::map_shared_alias(&self.backing, self.primary.len)?;
+        Some(SharedHostView {
+            ptr,
+            len: self.primary.len,
+        })
+    }
+
+    /// Permanently retain the primary virtual mapping without unmapping it.
+    pub fn quarantine(self) {
+        let Self { backing, primary } = self;
+        drop(backing);
+        primary.quarantine();
     }
 }
 
@@ -780,6 +871,130 @@ mod host {
         unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) struct SharedBacking(std::os::fd::OwnedFd);
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) struct SharedBacking(std::convert::Infallible);
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn allocate_shared(
+        bytes: usize,
+        numa_node: Option<u32>,
+    ) -> Option<(SharedBacking, NonNull<u8>, usize)> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        const MFD_CLOEXEC: libc::c_uint = 1;
+        let page = page().ok()?;
+        let map_len = super::align_to_page(bytes, page)?;
+        let len_off = libc::off_t::try_from(map_len).ok()?;
+        let raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"seismic-host".as_ptr(),
+                MFD_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return None;
+        }
+        // SAFETY: `SYS_memfd_create` returned a fresh valid file descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len_off) } != 0 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let Some(non_null) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, map_len);
+            }
+            return None;
+        };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(node) = numa_node {
+            if node < libc::c_ulong::BITS {
+                const MPOL_BIND: libc::c_int = 2;
+                const MPOL_MF_STRICT_MOVE: libc::c_uint = 1 | 2;
+                let mask: libc::c_ulong = 1 << node;
+                let maxnode: libc::c_ulong = (libc::c_ulong::BITS as libc::c_ulong) + 1;
+                // Best-effort NUMA policy: containers without `CAP_SYS_NICE`
+                // return `EPERM`, which must not disable shared alias mappings.
+                let _ = unsafe {
+                    libc::syscall(
+                        libc::SYS_mbind,
+                        ptr,
+                        map_len,
+                        MPOL_BIND,
+                        &mask as *const libc::c_ulong,
+                        maxnode,
+                        MPOL_MF_STRICT_MOVE,
+                    )
+                };
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = numa_node;
+        // Fault every physical page before callers pin or alias it.
+        unsafe {
+            std::ptr::write_bytes(non_null.as_ptr(), 0, map_len);
+        }
+        Some((SharedBacking(fd), non_null, map_len))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn allocate_shared(
+        _bytes: usize,
+        _numa_node: Option<u32>,
+    ) -> Option<(SharedBacking, NonNull<u8>, usize)> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn map_shared_alias(backing: &SharedBacking, len: usize) -> Option<NonNull<u8>> {
+        use std::os::fd::AsRawFd;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                backing.0.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let Some(non_null) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            return None;
+        };
+        Some(non_null)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn map_shared_alias(backing: &SharedBacking, _len: usize) -> Option<NonNull<u8>> {
+        match backing.0 {}
+    }
+
+    pub(super) unsafe fn unmap_shared_view(base: NonNull<u8>, bytes: usize) {
+        unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
+    }
+
     /// Map at least `bytes` (rounded up to the OS page size via
     /// `sysconf(_SC_PAGESIZE)`), bind to `numa_node` with `SYS_mbind(MPOL_BIND)`,
     /// and zero-fault every physical page on that node.
@@ -890,6 +1105,71 @@ mod host {
     /// Release a whole block, returning its pages at once.
     pub(super) unsafe fn unmap(base: NonNull<u8>, _bytes: usize) {
         unsafe { VirtualFree(base.as_ptr().cast(), 0, MEM_RELEASE) };
+    }
+
+    pub(super) struct SharedBacking(windows_sys::Win32::Foundation::HANDLE);
+
+    impl Drop for SharedBacking {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub(super) fn allocate_shared(
+        bytes: usize,
+        _numa_node: Option<u32>,
+    ) -> Option<(SharedBacking, NonNull<u8>, usize)> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+        };
+
+        let page = page().ok()?;
+        let map_len = super::align_to_page(bytes, page)?;
+        let len_u64 = u64::try_from(map_len).ok()?;
+        let hi = (len_u64 >> 32) as u32;
+        let lo = (len_u64 & 0xffff_ffff) as u32;
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                hi,
+                lo,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let backing = SharedBacking(handle);
+        let view: MEMORY_MAPPED_VIEW_ADDRESS =
+            unsafe { MapViewOfFile(backing.0, FILE_MAP_ALL_ACCESS, 0, 0, map_len) };
+        let non_null = NonNull::new(view.Value.cast::<u8>())?;
+        unsafe {
+            std::ptr::write_bytes(non_null.as_ptr(), 0, map_len);
+        }
+        Some((backing, non_null, map_len))
+    }
+
+    pub(super) fn map_shared_alias(backing: &SharedBacking, len: usize) -> Option<NonNull<u8>> {
+        use windows_sys::Win32::System::Memory::{
+            FILE_MAP_ALL_ACCESS, MapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+        };
+        let view: MEMORY_MAPPED_VIEW_ADDRESS =
+            unsafe { MapViewOfFile(backing.0, FILE_MAP_ALL_ACCESS, 0, 0, len) };
+        NonNull::new(view.Value.cast::<u8>())
+    }
+
+    pub(super) unsafe fn unmap_shared_view(base: NonNull<u8>, _bytes: usize) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: base.as_ptr().cast(),
+            });
+        }
     }
 }
 
@@ -1170,5 +1450,28 @@ mod thp_policy_tests {
         assert_eq!(align_to_page(usize::MAX, 4096), None);
         assert_eq!(NumaAnonymousMapping::allocate_on_node(0, 0).map(|_| ()), None);
         assert_eq!(NumaAnonymousMapping::allocate_on_node(4096, 64).map(|_| ()), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn shared_host_mapping_aliases_share_physical_pages() {
+        use super::SharedHostMapping;
+
+        assert!(SharedHostMapping::allocate(0, None).is_none());
+        let shared = SharedHostMapping::allocate(512, None).expect("shared host mapping");
+        assert!(shared.mapped_len() >= 4096);
+        let alias = shared.map_alias().expect("shared alias");
+        assert_ne!(shared.as_ptr(), alias.as_ptr(), "alias must have a distinct virtual address");
+        assert_eq!(shared.mapped_len(), alias.mapped_len());
+
+        // Writes through primary are immediately visible through alias and vice versa.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile(shared.as_ptr().cast::<u32>()), 0);
+            assert_eq!(std::ptr::read_volatile(alias.as_ptr().cast::<u32>()), 0);
+            std::ptr::write_volatile(shared.as_ptr().cast::<u32>(), 0xDEAD_BEEF);
+            assert_eq!(std::ptr::read_volatile(alias.as_ptr().cast::<u32>()), 0xDEAD_BEEF);
+            std::ptr::write_volatile(alias.as_ptr().add(64).cast::<u32>(), 0xCAFE_BABE);
+            assert_eq!(std::ptr::read_volatile(shared.as_ptr().add(64).cast::<u32>()), 0xCAFE_BABE);
+        }
     }
 }

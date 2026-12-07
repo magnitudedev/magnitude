@@ -11,7 +11,7 @@ use crate::driver::{
     WordOperation,
 };
 use std::ffi::{c_int, c_uint, c_void, CString};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// `CU_STREAM_NON_BLOCKING`.
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
@@ -28,6 +28,10 @@ const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
 
 /// `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`.
 const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
+/// `CU_MEMHOSTREGISTER_DEVICEMAP` (context-local device-mapped host memory;
+/// intentionally omits `PORTABLE` so peer contexts never attach cross-context
+/// tracking references to another context's primary registration).
+const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 2;
 /// `CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP`.
 const CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP: c_uint = 1 | 2;
 
@@ -35,11 +39,64 @@ const CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP: c_uint = 1 | 2;
 enum PortableMappedBacking {
     /// Allocated via `cuMemHostAlloc` and freed via `cuMemFreeHost`.
     CudaHostAlloc,
-    /// Allocated via `seismic-memory` anonymous NUMA-bound mapping and pinned
-    /// via `cuMemHostRegister_v2(PORTABLE | DEVICEMAP)`.
-    MmapRegistered(seismic_memory::NumaAnonymousMapping),
+    /// Backed by an OS shared memory object (`memfd` / Windows pagefile
+    /// section) whose primary virtual range is registered on the owning
+    /// context with `PORTABLE | DEVICEMAP` and whose peer contexts each map
+    /// and register their own local alias (`DEVICEMAP` without `PORTABLE`)
+    /// over the same physical RAM pages.
+    SharedRegistered(seismic_memory::SharedHostMapping),
     /// Virtual mapping permanently retained because `cuMemHostUnregister` failed.
     Quarantined,
+}
+
+/// Peer-context-local `CU_MEMHOSTREGISTER_DEVICEMAP` view of a
+/// [`PortableMapped`] shared backing.
+///
+/// NVIDIA driver `595.x` hits a use-after-free SIGSEGV during
+/// `cuDevicePrimaryCtxRelease_v2` if context B executes `cuStreamBatchMemOp_v2`,
+/// `cuStreamWriteValue32_v2`, `cuStreamWaitValue32_v2`, or
+/// `cuGraphAddBatchMemOpNode` against a portable host allocation registered on
+/// a different context A. Giving each peer context its own local alias
+/// registration over the same physical pages keeps every stream/graph memory
+/// operation context-local by construction.
+struct PeerMappedView {
+    raw_ctx: usize,
+    dev_ptr: u64,
+    view: Option<seismic_memory::SharedHostView>,
+    context: Arc<Context>,
+}
+
+impl Drop for PeerMappedView {
+    fn drop(&mut self) {
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        let host = view.as_ptr();
+        let driver = &self.context.driver;
+        let context = &self.context;
+        let mut view = Some(view);
+        let unmapped = teardown_mmap_registered(
+            || {
+                let Ok(_current) = context.enter() else {
+                    return false;
+                };
+                let _changing = context.changing_memory();
+                unsafe {
+                    driver
+                        .check((driver.host_unregister)(host.cast()), "peer host unregister")
+                        .is_ok()
+                }
+            },
+            || {
+                drop(view.take());
+            },
+        );
+        if !unmapped {
+            if let Some(retained) = view.take() {
+                retained.quarantine();
+            }
+        }
+    }
 }
 
 /// `CUDA_ERROR_INVALID_VALUE`, `CUDA_ERROR_OPERATING_SYSTEM`, `CUDA_ERROR_NOT_SUPPORTED`:
@@ -313,38 +370,37 @@ impl PeerContext {
         let _changing = self.context.changing_memory();
         let alloc_bytes = bytes.max(1);
         if flags == CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP {
-            if let Some(numa_node) = self.host_numa_node() {
-                if let Some(mapping) =
-                    seismic_memory::NumaAnonymousMapping::allocate_on_node(alloc_bytes, numa_node)
-                {
-                    let ptr = mapping.as_ptr();
-                    let map_len = mapping.mapped_len();
-                    let reg = unsafe {
-                        self.context.driver.check(
-                            (self.context.driver.host_register)(
-                                ptr.cast(),
-                                map_len,
-                                CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP,
-                            ),
-                            "portable mapped host register",
-                        )
-                    };
-                    match reg {
-                        Ok(()) => {
-                            return Ok(PortableMapped {
-                                host: ptr,
-                                bytes: alloc_bytes,
-                                backing: PortableMappedBacking::MmapRegistered(mapping),
-                                context: self.context.clone(),
-                            });
-                        }
-                        Err(err) if is_non_terminal_host_register_error(err.code) => {
-                            drop(mapping);
-                        }
-                        Err(err) => {
-                            drop(mapping);
-                            return Err(err);
-                        }
+            if let Some(mapping) =
+                seismic_memory::SharedHostMapping::allocate(alloc_bytes, self.host_numa_node())
+            {
+                let ptr = mapping.as_ptr();
+                let map_len = mapping.mapped_len();
+                let reg = unsafe {
+                    self.context.driver.check(
+                        (self.context.driver.host_register)(
+                            ptr.cast(),
+                            map_len,
+                            CU_MEMHOSTREGISTER_PORTABLE_DEVICEMAP,
+                        ),
+                        "portable mapped host register",
+                    )
+                };
+                match reg {
+                    Ok(()) => {
+                        return Ok(PortableMapped {
+                            host: ptr,
+                            bytes: alloc_bytes,
+                            peer_views: Mutex::new(Vec::new()),
+                            backing: PortableMappedBacking::SharedRegistered(mapping),
+                            context: self.context.clone(),
+                        });
+                    }
+                    Err(err) if is_non_terminal_host_register_error(err.code) => {
+                        drop(mapping);
+                    }
+                    Err(err) => {
+                        drop(mapping);
+                        return Err(err);
                     }
                 }
             }
@@ -360,6 +416,7 @@ impl PeerContext {
         Ok(PortableMapped {
             host: host.cast(),
             bytes: alloc_bytes,
+            peer_views: Mutex::new(Vec::new()),
             backing: PortableMappedBacking::CudaHostAlloc,
             context: self.context.clone(),
         })
@@ -754,6 +811,7 @@ impl Drop for PeerDeviceBuffer {
 pub struct PortableMapped {
     host: *mut u8,
     bytes: usize,
+    peer_views: Mutex<Vec<PeerMappedView>>,
     backing: PortableMappedBacking,
     context: Arc<Context>,
 }
@@ -772,8 +830,91 @@ impl PortableMapped {
         self.bytes
     }
 
+    /// Whether [`Self::device_pointer_for`] backs peer contexts with
+    /// context-local `CU_MEMHOSTREGISTER_DEVICEMAP` aliases over shared
+    /// physical host memory (required for safe multi-context `BatchMemOp` on
+    /// CUDA drivers where cross-context stream memory ops corrupt primary
+    /// context teardown).
+    pub fn has_local_peer_mapping(&self) -> bool {
+        matches!(self.backing, PortableMappedBacking::SharedRegistered(_))
+    }
+
     /// Resolve the device pointer valid in `ctx` (`cuMemHostGetDevicePointer_v2`).
+    ///
+    /// When backed by [`PortableMappedBacking::SharedRegistered`] and `ctx` is
+    /// not the owning context, lazily maps a distinct virtual alias of the
+    /// same physical RAM pages and registers it locally on `ctx` with
+    /// `CU_MEMHOSTREGISTER_DEVICEMAP` (without `PORTABLE`).
     pub fn device_pointer_for(&self, ctx: &PeerContext) -> Result<u64, DriverError> {
+        if ctx.context.raw() != self.context.raw() {
+            if let PortableMappedBacking::SharedRegistered(ref mapping) = self.backing {
+                let target_raw = ctx.context.raw() as usize;
+                let mut views = self
+                    .peer_views
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = views.iter().find(|v| v.raw_ctx == target_raw) {
+                    return Ok(existing.dev_ptr);
+                }
+                let view = mapping.map_alias().ok_or_else(|| DriverError {
+                    operation: "peer shared host alias",
+                    code: 0,
+                    description: "failed to map shared host memory alias for peer CUDA context"
+                        .into(),
+                })?;
+                let _current = ctx.context.enter()?;
+                let _changing = ctx.context.changing_memory();
+                let view_ptr = view.as_ptr();
+                let view_len = view.mapped_len();
+                unsafe {
+                    ctx.context.driver.check(
+                        (ctx.context.driver.host_register)(
+                            view_ptr.cast(),
+                            view_len,
+                            CU_MEMHOSTREGISTER_DEVICEMAP,
+                        ),
+                        "peer local mapped host register",
+                    )?;
+                }
+                let mut dev_ptr = 0u64;
+                let dev_res = unsafe {
+                    ctx.context.driver.check(
+                        (ctx.context.driver.host_device_pointer)(&mut dev_ptr, view_ptr.cast(), 0),
+                        "peer local mapped device pointer",
+                    )
+                };
+                if let Err(err) = dev_res {
+                    let mut view = Some(view);
+                    let unmapped = teardown_mmap_registered(
+                        || unsafe {
+                            ctx.context
+                                .driver
+                                .check(
+                                    (ctx.context.driver.host_unregister)(view_ptr.cast()),
+                                    "peer host unregister rollback",
+                                )
+                                .is_ok()
+                        },
+                        || {
+                            drop(view.take());
+                        },
+                    );
+                    if !unmapped {
+                        if let Some(retained) = view.take() {
+                            retained.quarantine();
+                        }
+                    }
+                    return Err(err);
+                }
+                views.push(PeerMappedView {
+                    raw_ctx: target_raw,
+                    dev_ptr,
+                    view: Some(view),
+                    context: ctx.context.clone(),
+                });
+                return Ok(dev_ptr);
+            }
+        }
         let _current = ctx.context.enter()?;
         let mut dev_ptr = 0u64;
         unsafe {
@@ -788,6 +929,12 @@ impl PortableMapped {
 
 impl Drop for PortableMapped {
     fn drop(&mut self) {
+        // Unregister all peer-local alias views before unregistering the
+        // primary mapping.
+        self.peer_views
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         match std::mem::replace(&mut self.backing, PortableMappedBacking::Quarantined) {
             PortableMappedBacking::CudaHostAlloc => {
                 if let Ok(_current) = self.context.enter() {
@@ -797,7 +944,7 @@ impl Drop for PortableMapped {
                     }
                 }
             }
-            PortableMappedBacking::MmapRegistered(mapping) => {
+            PortableMappedBacking::SharedRegistered(mapping) => {
                 let host = self.host;
                 let driver = &self.context.driver;
                 let context = &self.context;
