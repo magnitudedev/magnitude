@@ -19443,3 +19443,242 @@ fn routed_up_and_part_iq2xxs_match_reference() {
         );
     }
 }
+
+/// Regression test for CUDA `form_packed_row` single-pass register path
+/// (`lib/projection/stage.cuh`): at `blockDim.x = 128` (`routed::DECODE_THREADS`),
+/// 4 register passes cover `4 * 128 * 4 = 2048` elements, not `4096`.
+/// Previously, `if (K <= 4096ull)` admitted `2048 < K <= 4096` (e.g.
+/// `qwen3.8-flash-next:gguf:nvfp4` with `H = 2560`) into the 4-pass loop,
+/// dropping `k >= 2048` and leaving packed nibbles and UE4M3 scales in shared
+/// memory uninitialized (producing `NaN` logits on `sm_120`).
+///
+/// Exercises both `routed_gate_up` (`H = 2560`) and `routed_down` (`F = 2560`)
+/// at `M = 1` for both `nvfp4g16a4` (recipe 1) and `nvfp4g16a4f` (recipe 2)
+/// with signal and the row peak placed in the `k >= 2048` tail.
+#[test]
+fn routed_nvfp4_wide_k_128_threads_parity() {
+    let round_bf16 = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return v;
+        }
+        let bits = v.to_bits();
+        let rounded = bits.wrapping_add(0x7fffu32 + ((bits >> 16) & 1)) & 0xffff_0000;
+        f32::from_bits(rounded)
+    };
+
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() == seismic::BackendName::Vulkan {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        let bf16 = seismic::Element::bf16();
+        let glu_limit = no_limit(device);
+
+        for (repr, recipe) in [
+            ("nvfp4g16a4", registry::OperandRecipe::Nvfp4Rows),
+            ("nvfp4g16a4f", registry::OperandRecipe::Nvfp4FourOverSixMae),
+        ] {
+            // --- 1. `routed_gate_up` at M=1, H=2560 (> 4 * 128 * 4 = 2048), F=128 ---
+            {
+                let (e, h, f, k_dec) = (2usize, 2560usize, 128usize, 2usize);
+                let (gate_el, gate_bytes, gate_vals) =
+                    packed_planes(device, repr, &[e as u64, f as u64, h as u64], 9101);
+                let (up_el, up_bytes, up_vals) =
+                    packed_planes(device, repr, &[e as u64, f as u64, h as u64], 9103);
+                let gate = seismic::Tensor::from_host(&charges, gate_el, &[e as u64, f as u64, h as u64], &gate_bytes).unwrap();
+                let up = seismic::Tensor::from_host(&charges, up_el, &[e as u64, f as u64, h as u64], &up_bytes).unwrap();
+
+                let mut x_host = pattern(h, 9107, 0.5);
+                // Place dominant signal + row peak in the k >= 2048 tail so dropping pass 4 is guaranteed to fail.
+                for (k, val) in x_host.iter_mut().enumerate().skip(2048) {
+                    *val = if k % 16 == 0 { 6.0 } else { ((k % 7) as f32 - 3.0) * 0.75 };
+                }
+                for v in &mut x_host {
+                    *v = round_bf16(*v);
+                }
+
+                let gate_scales = vec![0.85f32, 1.15f32];
+                let up_scales = vec![1.1f32, 0.9f32];
+                let gate_scale = f32_tensor(device, &[e as u64], &gate_scales);
+                let up_scale = f32_tensor(device, &[e as u64], &up_scales);
+                let x_t = bf16_tensor(device, &[1, h as u64], &x_host);
+                let routes_t = i32_tensor(device, &[1, k_dec as u64], &[0, 1]);
+
+                let gu_entry = routed_gate_up::native_entry_with(routed_gate_up::Elements {
+                    A: bf16,
+                    EGW: gate.element(),
+                    EUW: up.element(),
+                });
+                let gu_statics = vec![
+                    ("H", h as u64),
+                    ("K", k_dec as u64),
+                    ("F", f as u64),
+                    ("GS", e as u64),
+                    ("US", e as u64),
+                ];
+                let gu_kernel = declared::prepared(
+                    device,
+                    &gu_entry,
+                    &decode_specialization::<routed_gate_up::Entry>(device, &gu_statics, &[]),
+                )
+                .unwrap();
+
+                let prod_t = gu_kernel
+                    .call(
+                        &charges,
+                        routed_gate_up::Args {
+                            normalized: &x_t,
+                            routes: &routes_t,
+                            sources: &no_sources(device, 1, k_dec as u64),
+                            expert_gate: &gate,
+                            expert_up: &up,
+                            tier_gate: &no_tier(&gate),
+                            tier_up: &no_tier(&up),
+                            activation: 0,
+                            glu_limit: &glu_limit,
+                            gate_scale: &gate_scale,
+                            up_scale: &up_scale,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                let got = read_bf16(&prod_t);
+
+                let mut x_q = x_host.clone();
+                seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut x_q);
+                let mut sq_err = 0.0f64;
+                let mut sq_ref = 0.0f64;
+                let mut nf = 0usize;
+                for ex in 0..k_dec {
+                    for c in 0..f {
+                        let g_row = &gate_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        let u_row = &up_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        let mut g_acc = 0.0f32;
+                        let mut u_acc = 0.0f32;
+                        for k in 0..h {
+                            g_acc += x_q[k] * g_row[k];
+                            u_acc += x_q[k] * u_row[k];
+                        }
+                        let g_s = round_bf16(g_acc * gate_scales[ex]);
+                        let u_s = round_bf16(u_acc * up_scales[ex]);
+                        let silu = round_bf16(g_s / (1.0 + (-g_s).exp()));
+                        let expected = round_bf16(silu * u_s);
+                        let actual = got[ex * f + c];
+                        if !actual.is_finite() {
+                            nf += 1;
+                            continue;
+                        }
+                        let diff = f64::from(actual) - f64::from(expected);
+                        sq_err += diff * diff;
+                        sq_ref += f64::from(expected) * f64::from(expected);
+                    }
+                }
+                let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+                eprintln!(
+                    "[routed-wide-k-128] {:?} routed_gate_up {repr} H={h}: nf={nf} rel_l2={rel_l2:.6}",
+                    device.backend()
+                );
+                assert_eq!(nf, 0, "{:?} routed_gate_up {repr} H={h}: non_finite={nf}", device.backend());
+                assert!(
+                    rel_l2 < 1.5e-2,
+                    "{:?} routed_gate_up {repr} H={h}: rel_l2={rel_l2:.6} (expected < 0.015)",
+                    device.backend()
+                );
+            }
+
+            // --- 2. `routed_down` at M=1, F=2560 (> 4 * 128 * 4 = 2048), H=128 ---
+            {
+                let (e, h, f, k_dec) = (2usize, 128usize, 2560usize, 2usize);
+                let (down_el, down_bytes, down_vals) =
+                    packed_planes(device, repr, &[e as u64, h as u64, f as u64], 9201);
+                let down = seismic::Tensor::from_host(&charges, down_el, &[e as u64, h as u64, f as u64], &down_bytes).unwrap();
+
+                let mut prod_host = pattern(k_dec * f, 9207, 0.5);
+                for slot in 0..k_dec {
+                    for k in 2048..f {
+                        prod_host[slot * f + k] =
+                            if k % 16 == 0 { 6.0 } else { (((k + slot) % 7) as f32 - 3.0) * 0.75 };
+                    }
+                }
+                for v in &mut prod_host {
+                    *v = round_bf16(*v);
+                }
+
+                let prod_t = bf16_tensor(device, &[1, k_dec as u64, f as u64], &prod_host);
+                let routes_t = i32_tensor(device, &[1, k_dec as u64], &[0, 1]);
+                let weights = [0.6f32, 0.4f32];
+                let weights_t = f32_tensor(device, &[1, k_dec as u64], &weights);
+                let base_t = f32_tensor(device, &[1, h as u64], &vec![0.0f32; h]);
+                let policy_t = i32_tensor(device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+
+                let dn_entry = routed_down::native_entry_with(routed_down::Elements {
+                    A: bf16,
+                    R: seismic::Element::f32(),
+                    EDW: down.element(),
+                });
+                let dn_statics = vec![("H", h as u64), ("K", k_dec as u64), ("F", f as u64)];
+                let dn_kernel = declared::prepared(
+                    device,
+                    &dn_entry,
+                    &decode_specialization::<routed_down::Entry>(device, &dn_statics, &[]),
+                )
+                .unwrap();
+
+                let out_t = dn_kernel
+                    .call(
+                        &charges,
+                        routed_down::Args {
+                            base: &base_t,
+                            product: &prod_t,
+                            routes: &routes_t,
+                            sources: &no_sources(device, 1, k_dec as u64),
+                            weights: &weights_t,
+                            expert_down: &down,
+                            tier_down: &no_tier(&down),
+                            policy: &policy_t,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                let got = read_f32(&out_t);
+
+                let mut ref_out = vec![0.0f32; h];
+                for (ex, &wt) in weights.iter().enumerate() {
+                    let mut p_q = prod_host[ex * f..(ex + 1) * f].to_vec();
+                    seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut p_q);
+                    for c in 0..h {
+                        let d_row = &down_vals[(ex * h + c) * f..(ex * h + c + 1) * f];
+                        let mut acc = 0.0f32;
+                        for k in 0..f {
+                            acc += p_q[k] * d_row[k];
+                        }
+                        ref_out[c] += wt * round_bf16(acc);
+                    }
+                }
+                let mut sq_err = 0.0f64;
+                let mut sq_ref = 0.0f64;
+                let mut nf = 0usize;
+                for (&actual, &expected) in got.iter().zip(&ref_out) {
+                    if !actual.is_finite() {
+                        nf += 1;
+                        continue;
+                    }
+                    let diff = f64::from(actual) - f64::from(expected);
+                    sq_err += diff * diff;
+                    sq_ref += f64::from(expected) * f64::from(expected);
+                }
+                let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+                eprintln!(
+                    "[routed-wide-k-128] {:?} routed_down {repr} F={f}: nf={nf} rel_l2={rel_l2:.6}",
+                    device.backend()
+                );
+                assert_eq!(nf, 0, "{:?} routed_down {repr} F={f}: non_finite={nf}", device.backend());
+                assert!(
+                    rel_l2 < 1.5e-2,
+                    "{:?} routed_down {repr} F={f}: rel_l2={rel_l2:.6} (expected < 0.015)",
+                    device.backend()
+                );
+            }
+        }
+    }
+}
