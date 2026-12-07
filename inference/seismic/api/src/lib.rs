@@ -789,6 +789,12 @@ impl Device {
     pub fn graph_cost(&self) -> GraphCost {
         self.inner.graph_cost()
     }
+    /// Device bytes currently charged to the driver's retained graph pool
+    /// (non-zero on CUDA after graphs are instantiated; `0` on backends
+    /// whose recorded-graph memory is not pre-charged through a context pool).
+    pub fn recorded_graph_bytes(&self) -> u64 {
+        self.inner.recorded_graph_bytes()
+    }
     /// Complete capability summary acquired from this opened device.
     pub fn capabilities(&self) -> &[String] {
         self.inner.capabilities()

@@ -1479,7 +1479,7 @@ impl DirectGraphBuilder {
         // (`cuda::record_run`) still observe an idle device.
         self.device.stream().synchronize().map_err(refused)?;
         let launched = Event::new(self.device.context()).map_err(refused)?;
-        self.device.graphs().instantiated(&change, &self.device, census)?;
+        self.device.graphs().instantiated(&change, census)?;
         let exec = Arc::new(GraphExecOwner {
             exec: Some(exec),
             census,

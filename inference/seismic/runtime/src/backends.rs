@@ -344,8 +344,13 @@ pub(crate) fn open(
             let cuda = DeviceFormer::new(seismic_cuda::toolchain::CudaToolchain::new(service.clone(), architecture), &store);
             let cuda_ptx =
                 DeviceFormer::new(seismic_cuda::toolchain::CudaPtxToolchain::new(service.clone(), architecture), &store);
-            graph_cost = given
-                .map_or_else(|| seismic_cuda::graph_cost(&service, cuda_ptx.programs()).map_err(open_error), Ok)?;
+            graph_cost = match given {
+                Some(cost) => {
+                    service.set_graph_cost(cost);
+                    cost
+                }
+                None => seismic_cuda::graph_cost(&service, cuda_ptx.programs()).map_err(open_error)?,
+            };
             let executor = seismic_cuda::Executor::new(service.clone());
             let analytical = cuda_ptx.programs().clone();
             let kind = OpenedKind::Cuda(Arc::new(Opened::new(
