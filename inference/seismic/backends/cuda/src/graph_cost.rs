@@ -79,15 +79,31 @@ pub fn graph_cost(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCo
             cost
         }
     };
-    device.graphs().set_cost(cost);
+    device.set_graph_cost(cost);
     Ok(cost)
 }
 
-/// The driver memory graphs of `census` take on `device`, at its graph pool's
-/// cost (`GraphPool::set_cost` or measured via [`graph_cost`]), else at
-/// [`UNMEASURED`]'s bound. Measures nothing.
+/// Pure graph-cost resolution used by [`census_bytes`] and [`GraphPool`]:
+/// prefers the opened device's resolved cost (`Some(cost)` supplied on opening
+/// or freshly measured), then the process-wide `COSTS` table for `ordinal`,
+/// and only falls back to [`UNMEASURED`] when neither is present.
+fn resolve_census_bytes(
+    device_cost: Option<GraphCost>,
+    ordinal: u32,
+    census: seismic_compiler::graph_cost::GraphCensus,
+) -> u64 {
+    let cost = device_cost.unwrap_or_else(|| {
+        let costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        costs.get(&ordinal).copied().unwrap_or(UNMEASURED)
+    });
+    cost.bytes(census).map_or(u64::MAX, |bytes| bytes.device)
+}
+
+/// The driver memory graphs of `census` take on `device`, at its resolved cost
+/// (supplied on opening or measured in this process), else at [`UNMEASURED`]'s
+/// bound. Measures nothing.
 pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost::GraphCensus) -> u64 {
-    device.graphs().census_bytes(census)
+    resolve_census_bytes(device.resolved_graph_cost(), device.ordinal(), census)
 }
 
 /// The driver memory a device's instantiated graphs hold: the graphs and
@@ -102,6 +118,7 @@ pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost
 /// reuse the pool without double-charging, and the retained peak is released
 /// in [`driver::Context::drop`].
 pub(crate) struct GraphPool {
+    ordinal: u32,
     own: std::sync::Arc<dyn seismic_memory::entry::Entry>,
     context: std::sync::Arc<driver::Context>,
     state: Mutex<GraphPoolState>,
@@ -111,28 +128,36 @@ pub(crate) struct GraphPool {
 /// graph cost, live graph census, and the monotonic context-lifetime peak
 /// bytes already charged.
 struct GraphPoolState {
-    cost: GraphCost,
+    cost: Option<GraphCost>,
     live: GraphCensus,
     peak_bytes: u64,
 }
 
 impl Default for GraphPoolState {
     fn default() -> Self {
-        Self::new(UNMEASURED)
+        Self {
+            cost: None,
+            live: GraphCensus::default(),
+            peak_bytes: 0,
+        }
     }
 }
 
 impl GraphPoolState {
     fn new(cost: GraphCost) -> Self {
         Self {
-            cost,
+            cost: Some(cost),
             live: GraphCensus::default(),
             peak_bytes: 0,
         }
     }
 
+    #[cfg(test)]
     fn price_of(&self, census: GraphCensus) -> u64 {
-        self.cost.bytes(census).map_or(u64::MAX, |bytes| bytes.device)
+        self.cost
+            .unwrap_or(UNMEASURED)
+            .bytes(census)
+            .map_or(u64::MAX, |bytes| bytes.device)
     }
 
     fn instantiated(
@@ -180,9 +205,12 @@ impl GraphPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&ordinal)
-            .copied()
-            .unwrap_or(UNMEASURED);
-        Self { own, context, state: Mutex::new(GraphPoolState::new(cost)) }
+            .copied();
+        let state = match cost {
+            Some(cost) => GraphPoolState::new(cost),
+            None => GraphPoolState::default(),
+        };
+        Self { ordinal, own, context, state: Mutex::new(state) }
     }
 
     /// Install the device's resolved [`GraphCost`] (either freshly measured by
@@ -191,13 +219,13 @@ impl GraphPool {
     /// cost as planning and `Device::graph_cost()`.
     pub(crate) fn set_cost(&self, cost: GraphCost) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.cost = cost;
+        state.cost = Some(cost);
     }
 
-    /// Driver memory bytes `census` takes under this pool's installed cost.
-    pub(crate) fn census_bytes(&self, census: GraphCensus) -> u64 {
+    /// The resolved [`GraphCost`] recorded on this graph pool, if any.
+    pub(crate) fn resolved_cost(&self) -> Option<GraphCost> {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.price_of(census)
+        state.cost
     }
 
     /// Context-lifetime high-water mark bytes currently charged to `self.own`
@@ -221,8 +249,9 @@ impl GraphPool {
     ) -> Result<(), ExecutionError> {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let cost = state.cost;
+        let ordinal = self.ordinal;
         if let Some(new_peak) =
-            state.instantiated(census, |live| cost.bytes(live).map_or(u64::MAX, |bytes| bytes.device))?
+            state.instantiated(census, |live| resolve_census_bytes(cost, ordinal, live))?
         {
             self.context.grow_graph_charge(change, &self.own, new_peak);
         }
@@ -905,7 +934,7 @@ mod tests {
             unmeasured_bytes > measured_bytes * 2,
             "UNMEASURED ({unmeasured_bytes}) should exceed 2x measured ({measured_bytes})"
         );
-        let cost = seeded.cost;
+        let cost = seeded.cost.expect("seeded graph cost");
         assert_eq!(
             seeded
                 .instantiated(census, |live| cost.bytes(live).unwrap().device)
@@ -913,5 +942,34 @@ mod tests {
             Some(measured_bytes)
         );
         assert_eq!(seeded.peak_bytes, measured_bytes);
+    }
+
+    /// Worker processes receive a cached measured `GraphCost` via
+    /// `OpenOptions::graph_cost` without calling `measure()` in-process (leaving
+    /// `COSTS` empty for that ordinal). `resolve_census_bytes` must charge using
+    /// the device's supplied measured cost rather than falling back to
+    /// `UNMEASURED` (~2x inflation).
+    #[test]
+    fn supplied_device_graph_cost_avoids_unmeasured_fallback() {
+        let measured = GraphCost::Pooled {
+            graph: 96_551,
+            launch: 10_487,
+            granule: 2 << 20,
+        };
+        let census = GraphCensus {
+            graphs: 1_000,
+            launches: 17_000,
+            ..GraphCensus::default()
+        };
+        // Use an unmeasured synthetic ordinal so `COSTS` has no entry for it.
+        let synthetic_ordinal = u32::MAX - 17;
+        let with_measured = resolve_census_bytes(Some(measured), synthetic_ordinal, census);
+        let with_fallback = resolve_census_bytes(None, synthetic_ordinal, census);
+        assert_eq!(with_measured, measured.bytes(census).unwrap().device);
+        assert_eq!(with_fallback, UNMEASURED.bytes(census).unwrap().device);
+        assert!(
+            with_measured * 3 < with_fallback * 2,
+            "measured cost ({with_measured}) must stay far below UNMEASURED fallback ({with_fallback})"
+        );
     }
 }

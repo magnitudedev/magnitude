@@ -6069,7 +6069,7 @@ mod tests {
             let charge = candidate.memory_charge(&definition).unwrap();
             assert_eq!(charge.held_pass.get(), places as usize, "resident charge must honor places={places}");
             charge
-                .resident_store_demands(&topology, executor, places > 1)
+                .resident_store_demands(&topology, executor, true)
                 .unwrap()
                 .allocation_bytes()
         };

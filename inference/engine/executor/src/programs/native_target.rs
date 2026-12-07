@@ -3643,14 +3643,14 @@ impl NativeTargetProgram {
     }
 
     /// Activate `plan` on `slot`, routing prefill plans whose workspace exceeds
-    /// the decode-only startup floor arena to the unified elastic prefill arena
-    /// held by `BoundTargetGraphs::prefill_arena`.
+    /// the slot's shared startup arena (`covered_workspace_bytes`) to the
+    /// unified elastic prefill arena held by `BoundTargetGraphs::prefill_arena`.
     fn activate_target<'a>(
         &self,
         slot: &'a mut seismic::NativeGraphFamilySlot,
         plan: &seismic::NativeGraphPlan,
     ) -> Result<seismic::NativeGraphFamilyActive<'a>, SubmitError> {
-        if plan.workspace_bytes() > self.graphs.workspace_bytes() {
+        if plan.workspace_bytes() > self.graphs.covered_workspace_bytes() {
             if let Some(arena) = self.graphs.prefill_arena() {
                 return slot.activate_in(plan, &arena).map_err(SubmitError::from);
             }

@@ -484,6 +484,12 @@ impl Device {
         self.graphs.set_cost(cost);
     }
 
+    /// The resolved [`seismic_compiler::graph_cost::GraphCost`] recorded on this
+    /// opened device's graph pool, if any.
+    pub(crate) fn resolved_graph_cost(&self) -> Option<seismic_compiler::graph_cost::GraphCost> {
+        self.graphs.resolved_cost()
+    }
+
     /// Device bytes currently charged to the driver's retained graph pool.
     pub fn recorded_graph_bytes(&self) -> u64 {
         self.graphs.peak_bytes()

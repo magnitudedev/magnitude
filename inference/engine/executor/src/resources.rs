@@ -249,6 +249,12 @@ impl AllocatedResources {
         &self.domain
     }
 
+    /// Byte capacity of the shared startup execution workspace arena bound by
+    /// every startup graph pool's slots.
+    pub fn arena_bytes(&self) -> u64 {
+        self.arena.bytes()
+    }
+
     pub fn target_graph(&self) -> &NativeGraphPool {
         &self.target_graph
     }
@@ -507,11 +513,23 @@ impl AllocatedResources {
 
     /// Enable `decode_copies = 2` on pools after all mandatory startup capacity
     /// (weights, KV floor, expert bank, drafter) is allocated and claimed on
-    /// `self.ledgers`, only when remaining ledger room covers the extra pinned
-    /// decode graphs without displacing resident capacity.
-    pub fn enable_decode_copies_if_headroom(&self, device: &seismic::Device) {
+    /// `self.ledgers`, only when remaining ledger room BEYOND
+    /// `reserved_device_bytes` (full-context elastic KV growth, any 1-place
+    /// elastic prefill arena beyond the shared startup arena, and lazy vision
+    /// serving headroom) covers the extra permanently-pinned decode graphs
+    /// without displacing serving capacity.
+    pub fn enable_decode_copies_if_headroom(
+        &self,
+        device: &seismic::Device,
+        reserved_device_bytes: u64,
+    ) {
         let unified = self.ledgers.host().store() == self.ledgers.device().store();
-        let mut device_free = self.ledgers.device().estimate().free();
+        let mut device_free = self
+            .ledgers
+            .device()
+            .estimate()
+            .free()
+            .saturating_sub(reserved_device_bytes);
         let mut upload_free = self.ledgers.host().estimate().free();
         for pool in [
             Some(&self.target_graph),

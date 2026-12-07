@@ -1355,6 +1355,18 @@ impl AssessmentGraphResourceBounds {
             .ok_or_else(|| "idle class graph census overflows".to_owned())
     }
 
+    /// Workspace capacity covered by the shared startup arena for the target
+    /// family (`max(arena_bytes, target.charge.workspace_bytes)` when the
+    /// target family has non-zero workspace, matching
+    /// `PreparedTargetGraphs::covered_workspace_bytes`).
+    pub(crate) fn covered_workspace_bytes(&self) -> u64 {
+        if self.target.charge.workspace_bytes > 0 {
+            self.arena_bytes().max(self.target.charge.workspace_bytes)
+        } else {
+            0
+        }
+    }
+
     /// Additional per-contract storage demand held warm in `IdleClass`
     /// (`CacheKind::GraphSlots`) when a prompt group of `pass` places opens:
     /// the extra activations and output slots beyond the 1-place floor across
@@ -1373,6 +1385,29 @@ impl AssessmentGraphResourceBounds {
         load: &super::ModelLoadPlan,
         mirrors_upload: bool,
         graph_cost: seismic::GraphCost,
+    ) -> Result<ClaimDemand, String> {
+        self.idle_class_demand_with_prefill_arena(
+            pass,
+            limits,
+            load,
+            mirrors_upload,
+            graph_cost,
+            None,
+        )
+    }
+
+    /// Same as [`Self::idle_class_demand`], optionally substituting a
+    /// context-specific target `prefill_arena` (for assessing a served context
+    /// smaller than the native context these graph bounds were certified at).
+    #[allow(clippy::too_many_arguments)]
+    pub fn idle_class_demand_with_prefill_arena(
+        &self,
+        pass: super::PassLaunches,
+        limits: super::ResourceLimits,
+        load: &super::ModelLoadPlan,
+        mirrors_upload: bool,
+        graph_cost: seismic::GraphCost,
+        prefill_arena_override: Option<u64>,
     ) -> Result<ClaimDemand, String> {
         let places = pass.get();
         let fronts = load.chains_front();
@@ -1423,7 +1458,22 @@ impl AssessmentGraphResourceBounds {
             self.recorded_graphs,
             self.idle_class_graphs(pass, limits, fronts)?,
         )?;
-        let group = *self.target.group_demand.at(pass);
+        let mut group = *self.target.group_demand.at(pass);
+        let base_prefill_arena = *self.target.prefill_arena.at(pass);
+        let prefill_arena = prefill_arena_override.unwrap_or(base_prefill_arena);
+        let covered_workspace = self.covered_workspace_bytes();
+        let effective_prefill_arena = if prefill_arena > covered_workspace {
+            prefill_arena
+        } else {
+            0
+        };
+        if effective_prefill_arena != base_prefill_arena {
+            group.device = group
+                .device
+                .checked_sub(base_prefill_arena)
+                .and_then(|bytes| bytes.checked_add(effective_prefill_arena))
+                .ok_or_else(|| "target prefill arena exceeds group demand".to_owned())?;
+        }
         let placed = match load.expert_bank() {
             Some(bank) => {
                 let places = NonZeroU64::new(u64::try_from(places).map_err(|_| "pass places exceed u64")?)

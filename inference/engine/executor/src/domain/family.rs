@@ -696,6 +696,7 @@ impl NativeFamily {
         programs: Rc<AttestedPrograms>,
         resident: ResidentTarget,
         geometry: Decoder,
+        shared_arena_bytes: u64,
         ledgers: &crate::memory::ledger::DeviceLedgers,
         recorded: &mut crate::memory::ledger::Recorded,
     ) -> Result<Self, super::DomainError> {
@@ -706,7 +707,7 @@ impl NativeFamily {
             .binding_constant_bytes()
             .map_err(invariant)?;
         let target = programs
-            .bind_target(charges, resident.clone(), geometry)
+            .bind_target(charges, resident.clone(), geometry, shared_arena_bytes)
             .map_err(|error| invariant(error.to_string()))?;
         assert_eq!(
             target.constant_bytes().map_err(|error| invariant(error.into()))?,

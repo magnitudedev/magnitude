@@ -2077,7 +2077,15 @@ impl ExecutorDomain<NativeFamily> {
             .ensure_command_buffer_capacity(execution.command_buffer_capacity())
             .map_err(|error| DomainError::Device(crate::DeviceError::Execution(error.to_string())))?;
         let family = constants.allocate(&device, |charges| {
-            NativeFamily::new(charges, programs, resident, definition.decoder.clone(), resources.ledgers(), &mut recorded)
+            NativeFamily::new(
+                charges,
+                programs,
+                resident,
+                definition.decoder.clone(),
+                resources.arena_bytes(),
+                resources.ledgers(),
+                &mut recorded,
+            )
         })?;
         let runtime_scratch = family
             .target_runtime_scratch_bytes()

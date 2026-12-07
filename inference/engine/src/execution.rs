@@ -3599,9 +3599,52 @@ fn assemble_domain(
         .transpose()
         .map_err(|error| internal(error.to_string()))?;
     // All mandatory startup allocations (weights, KV floor, expert bank,
-    // drafter, vision) are now claimed on `startup.ledgers`; opportunistically
-    // pin a second decode-class graph copy only where remaining room covers it.
-    resources.enable_decode_copies_if_headroom(&device);
+    // drafter) are now claimed on `startup.ledgers`. Opportunistically pin a
+    // second decode-class graph copy ONLY from true surplus beyond the elastic
+    // serving headroom not yet allocated at startup (full-context KV growth,
+    // any 1-place elastic prefill arena beyond the shared startup arena, and
+    // lazy vision serving headroom), because CUDA's graph pool retains
+    // instantiated graph memory monotonically for the worker's lifetime.
+    let reserved_serving_device_bytes = {
+        let res = execution_plan.resources();
+        let bytes = res.bytes();
+        let startup_state = bytes.history.saturating_add(bytes.recurrent_banks);
+        let elastic_kv = res
+            .capacity()
+            .workload_state_bytes
+            .saturating_sub(startup_state);
+        let prefill_floor_elastic = programs
+            .target_graphs()
+            .and_then(|tg| {
+                let covered = tg.covered_workspace_bytes(resources.arena_bytes());
+                tg.group_demand_beyond(1, covered).ok()
+            })
+            .map_or(0, |d| d.device);
+        let vision_headroom = if vision_loader.is_some() {
+            let vision_upload = execution_plan.load().vision_upload_peak_bytes();
+            let vision_consts = programs
+                .vision_graphs()
+                .and_then(|vg| vg.binding_constant_bytes().ok())
+                .unwrap_or(0);
+            let vision_need = bytes
+                .vision_weights
+                .saturating_add(vision_consts)
+                .saturating_add(vision_upload);
+            let unified = startup.ledgers.host().store() == startup.ledgers.device().store();
+            if !unified && head_enabled {
+                // Discrete GPU: drafter head parks to host RAM during vision encode.
+                vision_need.saturating_sub(bytes.head_weights)
+            } else {
+                vision_need
+            }
+        } else {
+            0
+        };
+        elastic_kv
+            .saturating_add(prefill_floor_elastic)
+            .saturating_add(vision_headroom)
+    };
+    resources.enable_decode_copies_if_headroom(&device, reserved_serving_device_bytes);
     let (mut domain, mut bindings) = ExecutorDomain::new(
         Rc::new(execution_plan),
         definition,
