@@ -856,18 +856,11 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
             let policy_dirty = (0..policy_host.len())
                 .map(|_| std::sync::atomic::AtomicBool::new(true))
                 .collect();
-            let tier_none: Vec<Option<seismic::Tensor>> = vec![None; policy_host.len()];
-            let tier_dirty = (0..policy_host.len())
-                .map(|_| std::sync::atomic::AtomicBool::new(false))
-                .collect();
             crate::experts::mirror::DeviceTableMirror::from_parts(
                 &charges,
                 policy_host,
                 policy_dev,
                 policy_dirty,
-                tier_none.clone(),
-                tier_none,
-                tier_dirty,
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),

@@ -927,9 +927,9 @@ impl ExpertBank {
             BankPart::Map => self.mirror.as_ref().map_or(&group.map, |mirror| mirror.map_dev(group_index)),
             BankPart::TierMap => {
                 let rep = self.plan.stack_representative(self.plan.stack_of(index));
-                self.mirror
+                self.layout.layers[rep]
+                    .tier
                     .as_ref()
-                    .map_or(self.layout.layers[rep].tier.as_ref(), |mirror| mirror.tier_dev(rep))
                     .ok_or_else(|| format!("bank part {part:?} of a bank without a host tier"))?
             }
             BankPart::Tier { kind } => self

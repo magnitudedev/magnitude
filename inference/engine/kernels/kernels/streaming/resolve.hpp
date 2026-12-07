@@ -424,12 +424,14 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
     // Each expert's source, read once, on its first choice: the host maps
     // and unmaps while a step runs, so two reads of an expert's words may
     // differ, and every choice of an expert takes its expert's one source.
-    // Batch all relaxed system loads (MAP_UNTIL, MAP_STAGE, tier[expert])
-    // across every unique expert owned by this thread, execute one system
-    // acquire fence, then issue the dependent MAP_FROM and MAP_RECORD loads
-    // for potential VRAM hits (q < until). STREAMING_RESOLVE_ROWS and
-    // STREAMING_RESOLVE_SITE are unused until the broadcast pass below and
-    // temporarily hold each choice's first index and (q < until) flag.
+    // Pass 1: batch relaxed loads of `MAP_UNTIL` and `MAP_STAGE` from `map`
+    // (device VRAM on discrete CUDA, zero PCIe traffic on VRAM hits).
+    // Pass 2: after an acquire fence when needed (`tiered == 0` or a matching
+    // `MAP_STAGE` hit), resolve permanent VRAM hits (`MAP_FROM`, `MAP_RECORD`).
+    // Pass 3 (`tiered != 0`): ONLY for experts that missed both the permanent
+    // bank and `MAP_STAGE`, read the live host-shared `tier[expert]` word
+    // (coherent with mid-step `HostRecords` park reclamation) and execute one
+    // acquire fence if any host-tier hit was observed.
     bool loaded = false;
     bool any_staged = false;
     for (u32 c = tid; c < active_choices; c += threads) {
@@ -446,25 +448,24 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
         STREAMING_SYSTEM_READ map_row = STREAMING_AT(map, u64(home + expert) * map0);
         const u64 until = streaming_load_u64(STREAMING_AT(map_row, SEISMIC_CONST_MAP_UNTIL * map1));
         const u32 staged = u32(streaming_load(STREAMING_AT(map_row, SEISMIC_CONST_MAP_STAGE * map1)));
-        const int tier_held = tiered != 0 ? streaming_load(STREAMING_AT(tier, u64(expert) * tier0)) : -1;
         loaded = true;
         int fallback = -1;
         const u32 slot = staged & 0xFFFFu;
         if (slot != 0u && (staged >> 16) == u32(q & 0xFFFFu)) {
             fallback = int(slot - 1u);
             any_staged = true;
-        } else if (tiered != 0 && tier_held >= 0)
-            fallback = -2 - tier_held;
+        }
         STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) = fallback;
         STREAMING_GROUP(STREAMING_RESOLVE_SITE(active_choices, c)) = q < until ? 1 : 0;
     }
 #if defined(__CUDA_ARCH__)
-    // On discrete CUDA (`tiered != 0`), `DeviceTableMirror` holds `policy`,
-    // `tier`, and `map` words `0..5` in device VRAM synced before step launch.
-    // The only concurrent writer during a step is `LinkMover`'s Copy-Engine
-    // `MAP_STAGE` signal (word 5), so a system-scope acquire fence is needed
-    // only when a matching `MAP_STAGE` hit was observed (or on unified memory
-    // `tiered == 0`, where the host mutates `map` concurrently).
+    // On discrete CUDA (`tiered != 0`), `DeviceTableMirror` holds `policy`
+    // and `map` words `0..5` in device VRAM synced before step launch.
+    // The only concurrent writer to `map` during a step is `LinkMover`'s
+    // Copy-Engine `MAP_STAGE` signal (word 5), so a system-scope acquire
+    // fence is needed here only when a matching `MAP_STAGE` hit was observed
+    // (or on unified memory `tiered == 0`, where the host mutates `map`
+    // concurrently).
     if (loaded && (tiered == 0 || any_staged))
         streaming_acquire_fence();
 #else
@@ -482,6 +483,25 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
         const int rec = streaming_load(STREAMING_AT(map_row, SEISMIC_CONST_MAP_RECORD * map1));
         if (q >= from && rec >= 0)
             STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) = rec;
+    }
+    if (tiered != 0) {
+        bool any_tier = false;
+        for (u32 c = tid; c < active_choices; c += threads) {
+            if (u32(STREAMING_GROUP(STREAMING_RESOLVE_ROWS(active_choices, c))) != c)
+                continue;
+            if (STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) != -1)
+                continue;
+            const int expert = STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(c));
+            if (!streaming_owned_expert(expert, own_masked, own_start, own_end))
+                continue;
+            const int tier_held = streaming_load(STREAMING_AT(tier, u64(expert) * tier0));
+            if (tier_held >= 0) {
+                STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) = -2 - tier_held;
+                any_tier = true;
+            }
+        }
+        if (any_tier)
+            streaming_acquire_fence();
     }
     streaming_barrier();
     const bool assigns = tiered != 0 && sited != 0 && priced;

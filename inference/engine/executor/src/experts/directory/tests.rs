@@ -5044,3 +5044,157 @@ fn transient_prefill_landing_does_not_evict_hot_host_residents_and_recycles_on_u
     }
     assert!(!directory.refill_short(), "recycled Ready slot keeps reserve satisfied");
 }
+
+/// Regression test for BUG-040: when `StampedMap` is backed by a discrete-GPU
+/// `DeviceTableMirror` (`map_dev` is only synced at step boundaries),
+/// `reclaim_served_demand_landings` MUST NOT reclaim held slots belonging to
+/// current or later layers (`v_last_visit >= progress.layer`), because `map_dev`
+/// still carries `until = MAX` for the remainder of the in-flight step. Earlier
+/// layers (`v_last_visit < progress.layer`) that every begun step has already
+/// passed remain reclaimable with `until = at.next()`.
+#[test]
+fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirrored() {
+    use std::sync::atomic::AtomicBool;
+    use crate::experts::Words;
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::mirror::{DeviceTableMirror, MapMirror};
+    use magnitude_kernels::constants::{MAP_WORDS, POLICY_WORDS};
+    use seismic::{Charges, Element, Tensor};
+
+    let layers = 3usize;
+    let experts = 16usize;
+    let present = 9usize; // 3 held per layer, 0 free once filled
+
+    let device = crate::test_support::open_backend(
+        &seismic::Devices::discover(&[]).unwrap(),
+        seismic::BackendName::Cpu,
+    )
+    .unwrap();
+    let charges = Charges::tally(&device);
+    let mut policy_host = Vec::with_capacity(layers);
+    let mut policy_dev = Vec::with_capacity(layers);
+    let mut policy_dirty = Vec::with_capacity(layers);
+    let mut map_host = Vec::with_capacity(layers);
+    let mut map_dev = Vec::with_capacity(layers);
+    let mut slot_map_dev = Vec::with_capacity(layers);
+    let mut map_words_vec = Vec::with_capacity(layers);
+    for _ in 0..layers {
+        let ph = Words::aligned_cpu_tensor(&device, POLICY_WORDS);
+        let pd = Tensor::mirrored(&charges, &ph).unwrap();
+        let mh = Words::aligned_cpu_tensor(&device, experts as u64 * MAP_WORDS)
+            .reshape(&[experts as u64, MAP_WORDS])
+            .unwrap();
+        let md = Tensor::zeros(&charges, Element::i32(), &[experts as u64, MAP_WORDS]).unwrap();
+        let smd = md.slice_leading(0, experts as u64).unwrap();
+        let mw = Words::new(mh.clone(), experts as u64 * MAP_WORDS, 0).unwrap();
+        policy_host.push(ph);
+        policy_dev.push(pd);
+        policy_dirty.push(AtomicBool::new(false));
+        map_host.push(mh);
+        map_dev.push(md);
+        slot_map_dev.push(smd);
+        map_words_vec.push(mw);
+    }
+    let mirror = DeviceTableMirror::from_parts(
+        &charges,
+        policy_host,
+        policy_dev,
+        policy_dirty,
+        map_host,
+        map_dev,
+        slot_map_dev,
+    )
+    .unwrap();
+    let bank_maps = map_words_vec
+        .into_iter()
+        .enumerate()
+        .map(|(layer, w)| StampedMap::new_mirrored(w, MapMirror::new(mirror.clone(), layer, 0), layer))
+        .collect::<Vec<_>>();
+    let tier_maps = (0..layers)
+        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .collect::<Vec<_>>();
+    let host = HostTier {
+        records: vec![(layers * experts) as u32],
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
+    };
+    let mut directory = Directory::new(&[present], &[0, 0, 0], &[experts, experts, experts], host);
+    for layer in 0..layers {
+        directory.price_copies(layer, Some(0.0));
+        directory.price_write_backs(layer, None);
+        for expert in 0..experts {
+            let Claim::Taken(grant) = directory.claim_landing(layer, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+                panic!("host tier has room");
+            };
+            directory.landed(layer, HostRecord(grant.record()), expert, Some(1));
+        }
+    }
+
+    let steps = steps();
+    let step0 = steps.begin_group(1, None);
+    for layer in 0..layers {
+        log(&directory, step0, layer, &[0, 1, 2]);
+    }
+    assert!(directory.settle_changes());
+    let wants = steps.unbegun(|at| directory.promotions(at, present));
+    assert_eq!(wants.promotions.len(), present);
+    for p in &wants.promotions {
+        let tier = directory.hold_tier(p.layer, p.expert).expect("promoted expert is in host tier");
+        directory.copy(p.group, p.record, tier, 0);
+    }
+    let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
+    directory.promoted(completed, at(step0, 0), &steps);
+    steps.end_played(step0);
+    assert_eq!(directory.bank_free_count(0), 0);
+
+    // Step 1 begins and syncs `map_dev`: all 9 experts across layers 0, 1, 2
+    // are mapped with `until = MAX` in `map_dev` for the duration of step 1.
+    let step1 = steps.begin_group(1, None);
+    mirror.sync_initial().unwrap();
+
+    // At layer 0 (`progress = at(step1, 0)`): NO layer has finished step 1 yet,
+    // so reclaiming any held slot (even layers 1 & 2) would overwrite a VRAM
+    // slot that `map_dev` still exposes to step 1!
+    let progress0 = at(step1, 0);
+    let overflows: Vec<(usize, Option<(usize, usize)>)> = (0..6).map(|i| (i, Some((0, 10 + i)))).collect();
+    let reclaimed0 = steps.unbegun_with_served(progress0, directory.layers(), |at, park, is_served| {
+        directory.reclaim_served_demand_landings(0, &overflows, at, park, progress0, is_served, |_| true)
+    });
+    assert!(
+        reclaimed0.is_empty(),
+        "mirrored map_dev must forbid reclaiming current or later layers mid-step, got {reclaimed0:?}"
+    );
+    for layer in 0..layers {
+        for e in 0..3 {
+            assert!(directory.held(layer, e).is_some(), "layer {layer} expert {e} must remain held");
+            assert!(directory.resolve(layer, e, step1).is_some(), "layer {layer} expert {e} must remain mapped for step1");
+        }
+    }
+
+    // At layer 1 (`progress = at(step1, 1)`): layer 0 IS already served by
+    // every begun step (step 1 has passed layer 0), while layers 1 and 2 have
+    // not. Exactly layer 0's 3 slots must be reclaimed, unmapped at `step1 + 1`
+    // (next mirror sync), leaving layers 1 and 2 completely intact for step 1.
+    let layer0_slots: Vec<usize> = (0..3).filter_map(|e| directory.held(0, e)).collect();
+    let progress1 = at(step1, 1);
+    let overflows1: Vec<(usize, Option<(usize, usize)>)> = (0..6).map(|i| (i, Some((1, 10 + i)))).collect();
+    let reclaimed1 = steps.unbegun_with_served(progress1, directory.layers(), |at, park, is_served| {
+        directory.reclaim_served_demand_landings(0, &overflows1, at, park, progress1, is_served, |_| true)
+    });
+    assert_eq!(reclaimed1.len(), 3, "only already-served layer 0's 3 slots may be reclaimed");
+    for &(_, _, slot) in &reclaimed1 {
+        assert!(layer0_slots.contains(&slot), "reclaimed slot {slot} must come from already-served layer 0");
+    }
+    for e in 0..3 {
+        assert!(directory.held(0, e).is_none(), "layer 0 expert {e} was reclaimed");
+        assert!(directory.resolve(0, e, step1).is_some(), "layer 0 expert {e} unmap_until is at.next() (step1 + 1)");
+        assert!(directory.resolve(0, e, step1 + 1).is_none(), "layer 0 expert {e} must be unmapped before step1 + 1");
+    }
+    for layer in 1..layers {
+        for e in 0..3 {
+            assert!(directory.held(layer, e).is_some(), "later/current layer {layer} expert {e} must remain held");
+            assert!(directory.resolve(layer, e, step1).is_some(), "later/current layer {layer} expert {e} must remain mapped for step1");
+        }
+    }
+}

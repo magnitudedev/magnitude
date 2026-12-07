@@ -711,10 +711,11 @@ fn watch(
             Placer::Tier => {
                 bank_maps.push(map);
                 let tier = layout.layers[rep].tier.as_ref().ok_or("a layer beside a host tier has no tier map")?;
-                match &mirror {
-                    Some(m) => LandingMap::tier_mirrored(words(tier, -1)?, m.clone(), rep),
-                    None => LandingMap::Tier(words(tier, -1)?),
-                }
+                // `tier` is mutated mid-step by `HostRecords` park reclamation
+                // (`take_victim` / `release`), so GPU resolves read the live
+                // host-shared table directly on VRAM misses (zero PCIe traffic
+                // on VRAM hits, zero stale-mirror corruption).
+                LandingMap::Tier(words(tier, -1)?)
             }
             Placer::Bank => LandingMap::Bank { map: Arc::new(map), steps: steps.clone() },
         };
