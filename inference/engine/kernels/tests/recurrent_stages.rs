@@ -3692,3 +3692,128 @@ fn chunk_wy_boundary_parity_around_16_and_32_rows() {
         }
     }
 }
+
+/// Regression test for reusable per-worker WY scratch (`WyWorkspace` in
+/// `gated_delta_chunk_scan`'s `shared_bytes`):
+/// 1. Poisoning every worker's persistent `shared` scratch with a NaN/Inf
+///    chunk call must never contaminate a subsequent clean multi-chunk WY
+///    prefill (including ragged `W = 40` tails) on the same CPU device.
+/// 2. The maximum WY geometry (`W = 256, ROWS = 128`) runs cleanly within
+///    worker thread stack bounds and matches host/step within contract bounds.
+/// 3. `gated_delta_step` stays strictly row-sequential (`ROWS`-invariant) even
+///    on ragged `W = 40` long slots (`> 16` rows).
+#[test]
+fn cpu_wy_shared_workspace_reuse_max_width_and_step_rows_invariance() {
+    let cpu = devices()
+        .into_iter()
+        .find(|d| d.backend() == BackendName::Cpu)
+        .expect("CPU device available");
+
+    // 1. Stale/NaN worker scratch reuse across ragged multi-chunk WY prefill.
+    let ragged = Geometry {
+        key_heads: 2,
+        value_heads: 4,
+        width: 40,
+        decay_width: 1,
+        convolution: 4,
+        banks: 8,
+        tape: 4,
+    };
+    let clean_case = Case::new(ragged, 67, vec![slot(67, 65, 1, 2)], false, 191);
+    let mut poison_case = Case::new(ragged, 67, vec![slot(67, 65, 1, 2)], false, 191);
+    poison_case.projection.fill(f32::NAN);
+    poison_case.delta.fill(f32::INFINITY);
+
+    let baseline = clean_case.native(&cpu, Element::f32(), Some(32));
+    // Run poisoned call to dirty persistent worker `shared` scratch buffers.
+    let _ = poison_case.native(&cpu, Element::f32(), Some(32));
+    let after_poison = clean_case.native(&cpu, Element::f32(), Some(32));
+    assert!(
+        baseline
+            .gated
+            .iter()
+            .zip(&after_poison.gated)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+            && baseline
+                .delta
+                .iter()
+                .zip(&after_poison.delta)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && baseline
+                .tape
+                .iter()
+                .zip(&after_poison.tape)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "stale NaN/Inf in worker WY shared scratch contaminated subsequent clean call"
+    );
+
+    // 2. Max WY geometry (`W = 256, ROWS = 128`) fits worker stack & matches host/step.
+    let max_wy = Geometry {
+        key_heads: 2,
+        value_heads: 4,
+        width: 256,
+        decay_width: 1,
+        convolution: 4,
+        banks: 4,
+        tape: 2,
+    };
+    let max_case = Case::new(max_wy, 37, vec![slot(37, 35, 1, 2)], false, 193);
+    let max_host = max_case.host();
+    let max_step = max_case.native(&cpu, Element::f32(), None);
+    let max_chunk = max_case.native(&cpu, Element::f32(), Some(128));
+    check(
+        "cpu max WY W=256 ROWS=128 vs host",
+        &max_case,
+        &max_chunk,
+        &max_host,
+        against_host(chunk_of(&cpu)),
+    );
+    check(
+        "cpu max WY W=256 ROWS=128 vs step",
+        &max_case,
+        &max_chunk,
+        &max_step,
+        between(chunk_of(&cpu), step_of(&cpu)),
+    );
+
+    // 3. `gated_delta_step` stays strictly row-sequential and ROWS-invariant on ragged long slots.
+    let mut step_ref: Option<Outcome> = None;
+    for step_rows in [16u64, 32, 64] {
+        let mut tensors = clean_case.tensors_with_reused_slab(&cpu, Element::f32(), false);
+        let gated = tensors.run(
+            &cpu,
+            &clean_case,
+            Element::f32(),
+            false,
+            &clean_case.specialization(&cpu, step_rows, false),
+        );
+        let outcome = Outcome {
+            gated: read(&gated),
+            window: read(&tensors.window),
+            delta: read(&tensors.delta),
+            tape: read(&tensors.tape),
+        };
+        if let Some(reference) = &step_ref {
+            assert!(
+                reference
+                    .gated
+                    .iter()
+                    .zip(&outcome.gated)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                    && reference
+                        .delta
+                        .iter()
+                        .zip(&outcome.delta)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                    && reference
+                        .tape
+                        .iter()
+                        .zip(&outcome.tape)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "cpu gated_delta_step ROWS={step_rows} diverged on ragged W=40 long slot"
+            );
+        } else {
+            step_ref = Some(outcome);
+        }
+    }
+}
