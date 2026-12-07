@@ -37,6 +37,7 @@ import {
 } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { containerNetworkConfig, type ContainerInstallation } from "./container"
+import { LocalInferenceHardware } from "./local-inference-hardware"
 
 /** Facts about this ACN process fixed at startup: where it keeps data, what it serves, and whether a container runs it. */
 export interface AcnHostApi {
@@ -93,6 +94,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
   const host = yield* AcnHost
   const changes = yield* AcnChanges
   const icnClient = yield* Effect.serviceOption(IcnClient)
+  const localHardware = yield* Effect.serviceOption(LocalInferenceHardware)
   const storage = makeGlobalStorage({ root: host.dataDir })
   const config = yield* makeConfigStorage().pipe(Effect.provideService(GlobalStorage, storage))
   const writes = yield* Effect.makeSemaphore(1)
@@ -173,9 +175,15 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
         )
         if (Option.isSome(icnClient)) {
           yield* Ref.set(active, target.path)
+          if (Option.isSome(localHardware)) {
+            yield* localHardware.value.refresh
+          }
         }
       }))
       yield* poke(Configuration.getModelStorage._tag)
+      if (Option.isSome(icnClient)) {
+        yield* poke(Models.getLocalEnvironment._tag)
+      }
     }),
     gpuDevices: Effect.gen(function* () {
       if (Option.isSome(icnClient)) {
@@ -226,6 +234,9 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
             message: "GPU selection could not be saved. Check access to the Magnitude configuration and try again.",
           })),
         )
+        if (Option.isSome(icnClient) && Option.isSome(localHardware)) {
+          yield* localHardware.value.refresh
+        }
         return result
       }))
       yield* poke(Configuration.getGpuDevices._tag)

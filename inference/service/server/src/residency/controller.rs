@@ -157,6 +157,12 @@ pub struct ModelInstances {
 impl ModelInstances {
     /// Start the residency actor and the resident-worker supervisor.
     pub fn start(environment: ResidencyEnvironment) -> Self {
+        Self::start_with_revision(environment, 0)
+    }
+
+    /// Start the residency actor with an initial snapshot revision so live runtime swaps keep
+    /// snapshot revisions strictly monotonic for downstream observers.
+    pub fn start_with_revision(environment: ResidencyEnvironment, initial_revision: u64) -> Self {
         let environment = Arc::new(environment);
         let (client, inbox) = ResidencyClient::channel();
         let supervisor = MemorySupervisor::new(client.notifier());
@@ -174,7 +180,10 @@ impl ModelInstances {
             demand: Arc::default(),
             last_release: Arc::default(),
         };
-        let task = magnitude_service_utils::owner::spawn("model residency", ModelResidency::new(driver).run(inbox));
+        let task = magnitude_service_utils::owner::spawn(
+            "model residency",
+            ModelResidency::new_with_revision(driver, initial_revision).run(inbox),
+        );
         Self {
             environment,
             residency: client,

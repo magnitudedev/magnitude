@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest"
 import { IcnClient, type IcnClientService } from "@magnitudedev/icn"
 import { LOOPBACK_ONLY, resolveNetworkAccess } from "@magnitudedev/storage"
 import { AcnChanges, AcnChangesLive } from "./changes"
+import { LocalInferenceHardware, type LocalInferenceHardwareApi } from "./local-inference-hardware"
 import { AcnHost, ServerSettings, ServerSettingsLive, servedAddresses } from "./server-settings"
 import type { ContainerInstallation } from "./container"
 
@@ -249,7 +250,54 @@ describe("onboarding", () => {
     }))
     expect(settings).toEqual({ onboarding: "Completed" })
     expect(pokes).toEqual([{ operation: "GetOnboarding" }])
-    const reopened = await run(dataDir, Effect.flatMap(ServerSettings, service => service.onboarding))
-    expect(reopened).toEqual({ onboarding: "Completed" })
+    const opened = await run(dataDir, Effect.flatMap(ServerSettings, service => service.onboarding))
+    expect(opened).toEqual({ onboarding: "Completed" })
+  })
+})
+
+describe("gpu devices", () => {
+  it("refreshes LocalInferenceHardware before setGpuDevices resolves so immediate reads see the new mode", async () => {
+    const dataDir = fresh()
+    const order: string[] = []
+    let mode: "automatic" | "custom" = "automatic"
+    let deviceIds: readonly string[] = ["cuda:0", "cuda:1"]
+    let cachedMode: "automatic" | "custom" = "automatic"
+
+    const stubIcn = {
+      system: {
+        setHardwareDevices: ({ payload }: { payload: { mode: "automatic" | "custom"; deviceIds: Option.Option<readonly string[]> } }) => {
+          order.push("icn.setHardwareDevices")
+          mode = payload.mode
+          deviceIds = Option.getOrElse(payload.deviceIds, () => [])
+          return Effect.succeed({ mode, deviceIds })
+        },
+      },
+    } as unknown as IcnClientService
+
+    const stubHardware: LocalInferenceHardwareApi = {
+      state: Effect.die("unused"),
+      changes: Stream.empty,
+      refresh: Effect.sync(() => {
+        order.push("localHardware.refresh")
+        cachedMode = mode
+      }),
+    }
+
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, stubIcn)),
+      Layer.provide(Layer.succeed(LocalInferenceHardware, stubHardware)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+
+    const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      return yield* service.setGpuDevices({ mode: "custom", deviceIds: ["cuda:0"] })
+    }).pipe(Effect.provide(layer))))
+
+    expect(result).toEqual({ mode: "custom", deviceIds: ["cuda:0"] })
+    expect(order).toEqual(["icn.setHardwareDevices", "localHardware.refresh"])
+    expect(cachedMode).toBe("custom")
   })
 })

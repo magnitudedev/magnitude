@@ -5,6 +5,7 @@ import { Switch } from "../ui/switch"
 import { ArrowSquareOutIcon, CaretDownIcon, CheckIcon, CircleNotchIcon, CubeIcon, DesktopTowerIcon, DownloadSimpleIcon, GraphicsCardIcon, HardDrivesIcon, InfoIcon, LaptopIcon, MemoryIcon, MonitorIcon, SlidersHorizontalIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatContext, formatMemoryCapacity, formatStorageSize } from "@magnitudedev/client-common"
 import { cn } from "@/lib/utils"
+import { ErrorNotice } from "../error-notice"
 import { modelLabs, type ModelLab } from "../model-logo"
 import type { GpuInterconnect, MachineGpu, MachineView, PlacementTier, QuantView } from "./view"
 
@@ -370,6 +371,8 @@ export interface MachineGpuPickerProps {
   readonly mode: "automatic" | "custom"
   readonly onModeChange: (mode: "automatic" | "custom") => void
   readonly onToggleGpu: (gpuId: string, enabled: boolean) => void
+  readonly pending?: boolean
+  readonly error?: string | null
   readonly defaultExpanded?: boolean
 }
 
@@ -439,6 +442,8 @@ export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuP
 
   const singleGpuLine = !several && active.length === 1 ? active[0]!.name : null
   const gpuLine = several ? formatMultiGpuLine(machine, active) : singleGpuLine
+  const pending = Boolean(gpuPicker?.pending)
+  const pickerError = gpuPicker?.error ?? null
 
   return <div className={cn(cardClass, "overflow-hidden")}>
     <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-5 py-4">
@@ -465,6 +470,12 @@ export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuP
                     <span>Manage</span>
                     <CaretDownIcon aria-hidden="true" className={cn("size-3 transition-transform", drawerOpen && "rotate-180")} />
                   </button>
+                  {pending && (
+                    <span role="status" aria-live="polite" className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-blue-600 dark:text-blue-400">
+                      <CircleNotchIcon aria-hidden="true" className="size-3 shrink-0 motion-safe:animate-spin" />
+                      <span>Updating…</span>
+                    </span>
+                  )}
                 </>
               )}
             </p>
@@ -478,8 +489,14 @@ export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuP
         </div>)}
       </div>
     </div>
+    {several && gpuPicker && !drawerOpen && pickerError && (
+      <div className="border-t border-slate-200 px-5 py-3 dark:border-slate-750">
+        <ErrorNotice title="GPU selection couldn’t be updated" description={pickerError} />
+      </div>
+    )}
     {several && gpuPicker && drawerOpen && (
       <div className="space-y-3 border-t border-slate-200 bg-slate-50/40 px-5 py-3.5 dark:border-slate-750 dark:bg-slate-900/25">
+        {pickerError && <ErrorNotice title="GPU selection couldn’t be updated" description={pickerError} />}
         <div className="flex items-center justify-between gap-4">
           <div>
             <p className="text-[13px] font-medium text-slate-800 dark:text-slate-200">Automatic</p>
@@ -488,13 +505,19 @@ export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuP
           <Switch
             aria-label="Automatic GPU selection"
             checked={gpuPicker.mode === "automatic"}
+            disabled={pending}
             onCheckedChange={checked => gpuPicker.onModeChange(checked ? "automatic" : "custom")}
           />
         </div>
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-slate-500">
             <span className="font-medium uppercase tracking-wide">Detected GPUs</span>
-            {link && active.length > 1 && <span>Connected via {link}</span>}
+            {pending
+              ? <span role="status" aria-live="polite" className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400">
+                  <CircleNotchIcon aria-hidden="true" className="size-3 shrink-0 motion-safe:animate-spin" />
+                  <span>Updating GPU selection…</span>
+                </span>
+              : link && active.length > 1 && <span>Connected via {link}</span>}
           </div>
           <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white dark:divide-slate-750 dark:border-slate-750 dark:bg-slate-850">
             {machine.gpus.map((gpu, index) => {
@@ -521,7 +544,7 @@ export function MachineCard({ machine, gpuPicker }: { machine: MachineView; gpuP
                   : <Switch
                       aria-label={`Use GPU ${index + 1} (${gpu.name})`}
                       checked={checked}
-                      disabled={unavailable || lastActive}
+                      disabled={pending || unavailable || lastActive}
                       onCheckedChange={next => gpuPicker.onToggleGpu(id, next)}
                     />}
               </div>
