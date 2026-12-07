@@ -1616,14 +1616,17 @@ fn situ_activation_in_dense_expand_parity() {
         if device.backend() != BackendName::Cpu {
             for (name, val) in [
                 ("H", h as u64),
+                ("PT", 1),
+                ("NM", h as u64),
                 ("F", f as u64),
                 ("GS", 0),
                 ("US", 0),
-                ("GB", 0),
-                ("UB", 0),
                 ("LB", lb),
             ] {
                 spec = spec.with_static(name, val);
+            }
+            if device.backend() == BackendName::Metal {
+                spec = spec.with_static("GB", 0).with_static("UB", 0);
             }
         } else {
             spec = spec.with_static("GS", 0).with_static("US", 0);

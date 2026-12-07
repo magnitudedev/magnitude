@@ -325,6 +325,13 @@ avoid, and formation refuses that shape where it can be recognised.
   loop, and a constant-count loop of 32-bit selects. The prelude writes the steps
   straight-line. Formation does not recognise the shape: no class is established beyond this
   loop, so the oracle test on GB10 guards it.
+- **Mesa 23.2.1 RADV (GFX1101), signed `int(gl_SubgroupInvocationID) > -1`.** In
+  `vulkan/lib/routed/ranked.glsl`, comparing a non-negative `uint` derived from
+  `gl_SubgroupInvocationID` cast to `int` against `-1` evaluated to false on every lane when
+  probabilities tied at `-inf` (poisoned NaN rows), returning `-1` instead of the highest
+  expert. `selection_precedes` and its callers (`ranked.glsl`, `select.glsl`) compare 1-based
+  unsigned candidate indices (`0u` for none, `expert + 1u` for a live expert) so tie-breaks use
+  pure unsigned arithmetic (`candidate > best_candidate`).
 
 ### Optional tiers
 
