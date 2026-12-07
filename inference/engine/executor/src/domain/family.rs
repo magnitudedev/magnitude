@@ -313,6 +313,10 @@ pub struct HostResidency {
     pub slots: u64,
     pub ceiling: u64,
     pub bytes: u64,
+    /// Whether initial background backing (`ExpertBank::begin_host_backing`)
+    /// is still running on the host tier's resize thread.
+    #[serde(default)]
+    pub backing: bool,
     /// The host slots' last finished resize; none before one.
     pub last_resize: Option<BankResize>,
 }

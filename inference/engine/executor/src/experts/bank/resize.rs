@@ -434,6 +434,15 @@ impl Commitment {
     fn resizing(&self) -> bool {
         self.reclaiming || !matches!(self.resize, Resize::Idle | Resize::Broken(_))
     }
+
+    /// Whether initial background backing is still running on the resize
+    /// thread (has not yet posted its outcome to [`Growing::done`]).
+    pub(super) fn backing_running(&self) -> bool {
+        matches!(
+            &self.resize,
+            Resize::Growing { growing, backing: true } if !growing.is_done()
+        )
+    }
 }
 
 /// A linked host tier: its records' stores, its host slots committed as
@@ -716,6 +725,12 @@ fn grow_by_slots_gated<S>(
 }
 
 impl Growing {
+    /// Whether the resize thread has finished this growth and posted its
+    /// outcome for [`Self::ended`].
+    pub(super) fn is_done(&self) -> bool {
+        self.done.lock().expect("bank growth outcome").is_some()
+    }
+
     /// Its end, once the resize thread finished it: what it came to for
     /// `holding`, its records' charge read by `charged` after the outcome is
     /// acquired, and where its time went; or why the store is broken (a

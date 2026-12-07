@@ -636,7 +636,13 @@ impl ExpertBank {
                 .map(|tier| {
                     let tier = tier.lock().expect("host tier");
                     let slots = tier.commitment.slots.load(Ordering::Acquire);
-                    HostResidency { slots, ceiling: tier.ceiling, bytes: tier.stores.charged(), last_resize: tier.last_resize }
+                    HostResidency {
+                        slots,
+                        ceiling: tier.ceiling,
+                        bytes: tier.stores.charged(),
+                        backing: tier.commitment.backing_running(),
+                        last_resize: tier.last_resize,
+                    }
                 }),
             cover: self.watcher.shared().cover(),
             // The tables are the served bank's (`ServedBank::residency`).

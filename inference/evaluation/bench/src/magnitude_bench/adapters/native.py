@@ -11,6 +11,7 @@ machine's measurement before the engine starts), so later launches of the run re
 tuning unless the run tunes afresh.
 """
 
+import asyncio
 import json
 import os
 
@@ -21,6 +22,8 @@ from ..record import DRAFT_WIDTH_TRACE, TUNING_TRACE
 from .base import Adapter
 
 OUTPUT_CAPACITY = 256
+HOST_BACKING_TIMEOUT_SECONDS = 120.0
+HOST_BACKING_POLL_SECONDS = 0.25
 
 
 class Native(Adapter):
@@ -75,6 +78,33 @@ class Native(Adapter):
     def expert_bank(self, observation):
         """The engine's census of its bank (`census.serving.experts`); None for a load without one."""
         return observation["census"]["serving"]["experts"]
+
+    async def wait_ready(self, engine):
+        """Wait for initial background host-tier backing to settle before warmup/timed requests.
+
+        Normal users get instant load because host-tier backing runs asynchronously and yields to
+        incoming requests. The benchmark harness fires warmup immediately after `/health`, which
+        would otherwise preempt backing at 0 host slots and measure unbacked disk streaming.
+        """
+        async with asyncio.timeout(HOST_BACKING_TIMEOUT_SECONDS):
+            while True:
+                if engine.process.returncode is not None:
+                    raise RuntimeError(
+                        f"engine exited while awaiting host backing; see {engine.log}"
+                    )
+                try:
+                    observation = await self.memory_observation(engine)
+                except httpx.HTTPError:
+                    if engine.process.returncode is not None:
+                        raise RuntimeError(
+                            f"engine exited while awaiting host backing; see {engine.log}"
+                        ) from None
+                    raise
+                experts = self.expert_bank(observation)
+                host = experts.get("host") if isinstance(experts, dict) else None
+                if not (isinstance(host, dict) and host.get("backing") is True):
+                    return
+                await asyncio.sleep(HOST_BACKING_POLL_SECONDS)
 
     def generation(self) -> list[str]:
         """The catalog drafter, or plain decoding when drafting is off or none is declared."""
