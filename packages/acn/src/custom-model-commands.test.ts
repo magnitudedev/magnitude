@@ -15,6 +15,7 @@ import {
 import {
   CandidateInspection,
   CandidateInspectionProgress,
+  ContextCandidatesResponse as NativeContextCandidatesResponse,
   DrafterCandidate as NativeDrafterCandidate,
   ModelAssessment as NativeModelAssessment,
   ModelDownload as NativeModelDownload,
@@ -158,6 +159,7 @@ const harness = (options: {
   readonly progressFailure?: unknown
   readonly drafters?: readonly NativeDrafterCandidate[]
   readonly draftersFor?: (request: { readonly other: Option.Option<string> }) => Effect.Effect<DrafterList, unknown>
+  readonly contexts?: NativeContextCandidatesResponse
   readonly downloads?: readonly ModelDownload[]
   readonly customModels?: ReturnType<typeof nativeCustomModel>[]
   readonly explore?: readonly ExploreModelSource[]
@@ -253,24 +255,21 @@ const harness = (options: {
       return options.draftersFor?.(request as { readonly other: Option.Option<string> })
         ?? Effect.succeed(listed(options.drafters ?? [nativeCandidate()]))
     }) as never,
-    contexts: () => Effect.succeed({
+    contexts: () => Effect.succeed(options.contexts ?? Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
       nativeLimit: 131_072,
-      autoRung: Option.some(131_072),
-      autoShortfallBytes: Option.none(),
+      autoRung: 131_072,
       rungs: [{
         tokens: 131_072,
         isNative: true,
         fits: true,
-        shortfallBytes: Option.none(),
         memoryBytes: 8 * 1024 ** 3,
-        placement: Option.some({ deviceBytes: 8 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 }),
-        residency: Option.some({
+        placement: { deviceBytes: 8 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+        residency: {
           _tag: "Resident",
-          performance: [{ contextTokens: 131_072, estimatedTokensPerSecond: 40 }],
-        }),
-        drafterEffect: Option.none(),
+          performance: { _tag: "Estimated", samples: [{ contextTokens: 131_072, estimatedTokensPerSecond: 40 }] },
+        },
       }],
-    }) as never,
+    })),
     assess: () => Effect.die("unused"),
   }
   const layer = Effect.gen(function* () {
@@ -1761,6 +1760,154 @@ describe("model locations", () => {
       }
     }))
     for (const outcome of Object.values(result)) expect(outcome).toEqual(Either.left(refused))
+  })
+})
+
+describe("context candidates", () => {
+  const nativeContexts = (raw: unknown) => Schema.decodeUnknownSync(NativeContextCandidatesResponse)(raw)
+
+  it("projects real decoded native placements with mesh None, multi-GPU mesh, and singleGpuReason", async () => {
+    const response = nativeContexts({
+      nativeLimit: 262_144,
+      autoRung: 65_536,
+      rungs: [
+        {
+          tokens: 262_144,
+          isNative: true,
+          fits: false,
+          shortfallBytes: 2 * 1024 ** 3,
+          memoryBytes: 18 * 1024 ** 3,
+        },
+        {
+          tokens: 131_072,
+          isNative: false,
+          fits: true,
+          memoryBytes: 14 * 1024 ** 3,
+          placement: {
+            deviceBytes: 12 * 1024 ** 3,
+            hostBytes: 0,
+            diskBytes: 0,
+            lookupDiskBytes: 0,
+            mesh: {
+              gpuCount: 2,
+              devices: ["cuda:0", "cuda:1"],
+              splitPercents: [55, 45],
+              gpuSplitBytes: [6_600_000_000, 5_400_000_000],
+              interconnect: "nv_link",
+            },
+          },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 131_072, estimatedTokensPerSecond: 52 }] },
+          },
+        },
+        {
+          tokens: 65_536,
+          isNative: false,
+          fits: true,
+          memoryBytes: 6 * 1024 ** 3,
+          placement: {
+            deviceBytes: 4 * 1024 ** 3,
+            hostBytes: 0,
+            diskBytes: 0,
+            lookupDiskBytes: 0,
+            mesh: {
+              gpuCount: 1,
+              devices: ["cuda:0"],
+              splitPercents: [100],
+              gpuSplitBytes: [4 * 1024 ** 3],
+              singleGpuReason: "Fits on one GPU",
+            },
+          },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 65_536, estimatedTokensPerSecond: 78 }] },
+          },
+        },
+        {
+          tokens: 32_768,
+          isNative: false,
+          fits: true,
+          memoryBytes: 5 * 1024 ** 3,
+          placement: {
+            deviceBytes: 4 * 1024 ** 3,
+            hostBytes: 0,
+            diskBytes: 0,
+            lookupDiskBytes: 0,
+          },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: 84 }] },
+          },
+        },
+      ],
+    })
+    // Confirm the native fixture really carries Option wrappers on mesh and nested mesh fields.
+    expect(Option.isNone(Option.getOrThrow(response.rungs[3]!.placement).mesh)).toBe(true)
+    expect(Option.isSome(Option.getOrThrow(Option.getOrThrow(response.rungs[1]!.placement).mesh).interconnect)).toBe(true)
+    expect(Option.isNone(Option.getOrThrow(Option.getOrThrow(response.rungs[1]!.placement).mesh).singleGpuReason)).toBe(true)
+    expect(Option.isSome(Option.getOrThrow(Option.getOrThrow(response.rungs[2]!.placement).mesh).singleGpuReason)).toBe(true)
+
+    const { run } = harness({ contexts: response })
+    const result = await run((commands) => commands.listContextRungs({ _tag: "Model", modelId: foundId }))
+
+    expect(result.nativeLimit).toBe(262_144)
+    expect(result.autoRung).toEqual(Option.some(65_536))
+    expect(result.rungs).toHaveLength(4)
+    expect(result.rungs[0]?.placement).toEqual(Option.none())
+    expect(result.rungs[1]?.placement).toEqual(Option.some({
+      deviceBytes: 12 * 1024 ** 3,
+      hostBytes: 0,
+      diskBytes: 0,
+      lookupDiskBytes: 0,
+      mesh: {
+        gpuCount: 2,
+        devices: ["cuda:0", "cuda:1"],
+        splitPercents: [55, 45],
+        gpuSplitBytes: [6_600_000_000, 5_400_000_000],
+        interconnect: "nvlink",
+      },
+    }))
+    expect(result.rungs[2]?.placement).toEqual(Option.some({
+      deviceBytes: 4 * 1024 ** 3,
+      hostBytes: 0,
+      diskBytes: 0,
+      lookupDiskBytes: 0,
+      mesh: {
+        gpuCount: 1,
+        devices: ["cuda:0"],
+        splitPercents: [100],
+        gpuSplitBytes: [4 * 1024 ** 3],
+        singleGpuReason: "Fits on one GPU",
+      },
+    }))
+    expect(result.rungs[3]?.placement).toEqual(Option.some({
+      deviceBytes: 4 * 1024 ** 3,
+      hostBytes: 0,
+      diskBytes: 0,
+      lookupDiskBytes: 0,
+    }))
+  })
+
+  it("sets a fixed context rung when native placements decode with Option mesh fields", async () => {
+    const response = nativeContexts({
+      nativeLimit: 131_072,
+      autoRung: 65_536,
+      rungs: [{
+        tokens: 65_536,
+        isNative: false,
+        fits: true,
+        memoryBytes: 6 * 1024 ** 3,
+        placement: { deviceBytes: 4 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+        residency: {
+          _tag: "Resident",
+          performance: { _tag: "Estimated", samples: [{ contextTokens: 65_536, estimatedTokensPerSecond: 60 }] },
+        },
+      }],
+    })
+    const { run } = harness({ contexts: response })
+    const result = await run((commands) => commands.setModelContext(foundId, { _tag: "Fixed", tokens: 65_536 }))
+    expect(result).toEqual({ context: { _tag: "Fixed", tokens: 65_536 } })
   })
 })
 

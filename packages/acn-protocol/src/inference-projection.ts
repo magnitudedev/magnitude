@@ -1,16 +1,15 @@
 import { Option } from "effect"
 import type * as InferenceSchema from "@magnitudedev/icn-protocol/schemas"
-import type {
-  ModelInstanceAllocation,
-  ModelLoadDevice,
-  ModelLoadPlan,
-  ModelResidency,
-} from "@magnitudedev/acn-protocol"
 import {
   LocalInferenceDeviceIdSchema,
   LocalInferenceMemoryDomainIdSchema,
   type GpuInterconnect,
+  type LocalModelPlacement,
+  type ModelInstanceAllocation,
+  type ModelLoadDevice,
+  type ModelLoadPlan,
   type ModelMeshPlacement,
+  type ModelResidency,
   type ModelStreamingStatus,
   type StreamingResize,
 } from "./schemas/model-state"
@@ -31,6 +30,19 @@ export const projectInferenceMeshPlacement = (
     gpuSplitBytes: Option.getOrElse(mesh.gpuSplitBytes ?? Option.none(), () => []),
     ...(Option.isSome(interconnect) ? { interconnect: interconnect.value } : {}),
     ...(Option.isSome(singleGpuReason) ? { singleGpuReason: singleGpuReason.value } : {}),
+  }
+}
+
+export const projectInferencePlacement = (
+  placement: InferenceSchema.ModelPlacement,
+): LocalModelPlacement => {
+  const mesh = Option.map(placement.mesh ?? Option.none(), projectInferenceMeshPlacement)
+  return {
+    deviceBytes: placement.deviceBytes,
+    hostBytes: placement.hostBytes,
+    diskBytes: placement.diskBytes,
+    lookupDiskBytes: placement.lookupDiskBytes,
+    ...(Option.isSome(mesh) ? { mesh: mesh.value } : {}),
   }
 }
 
