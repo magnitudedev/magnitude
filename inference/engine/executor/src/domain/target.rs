@@ -209,6 +209,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .publishing = publishes;
     }
 
+    /// Clear per-request speculative drafting flags (`verifying` and
+    /// `publishing`) when a request gracefully degrades to target-only
+    /// (`Plain`) decoding.
+    pub fn clear_drafting_flags(&mut self, request: RequestId) {
+        if let Some(resident) = self.resident_mut(request) {
+            resident.verifying = false;
+            resident.publishing = false;
+        }
+    }
+
     /// Launch the group's target step as the first of a chain: alone, or with
     /// the rest of the chain it opens (`behind`), queued behind it. Then each
     /// primed chunk's drafter entry behind its own step; the front head

@@ -343,12 +343,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         self.bind_component(lane)?;
         // A primed chunk's drafter entry and a chained forward's front head launch both run on the head.
-        if operations.iter().any(|operation| {
-            matches!(
-                operation,
-                Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty()
-            ) || matches!(operation, Operation::Forward { chain: Some(_), .. })
-        }) {
+        if lane != ReservationLane::Head && super::operations_require_head(operations) {
             self.bind_component(ReservationLane::Head)?;
         }
         self.open_group(bindings, operations)?;
@@ -1279,12 +1274,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if ledgers.host().store() == ledgers.device().store() {
             return false;
         }
-        !operations.iter().any(|op| match op {
-            Operation::Head { .. } => true,
-            Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty() => true,
-            Operation::Forward { chain: Some(_), .. } => true,
-            _ => false,
-        })
+        !super::operations_require_head(operations)
     }
 
     /// Park the drafter head's own `ResidentTable::Whole` weights into host RAM

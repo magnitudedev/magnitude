@@ -508,6 +508,13 @@ impl<T: Clone> OptionalSlot<T> {
         matches!(self, Self::Parked { .. })
     }
 
+    pub(super) fn parked_bytes(&self) -> u64 {
+        match self {
+            Self::Parked { parked, .. } => parked.total_bytes(),
+            _ => 0,
+        }
+    }
+
     pub(super) fn is_bound_or_idle(&self) -> bool {
         matches!(self, Self::Bound { .. } | Self::Idle { .. })
     }
@@ -989,7 +996,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 };
                 let est = device_ledger.estimate();
                 let prefill_reserve = plan.prefill_idle_class_bytes;
-                let base_room = est.bank_growth_room(0, false, prefill_reserve);
+                let parked_drafter_bytes = self.head_component.parked_bytes();
+                let base_room = est
+                    .bank_growth_room(0, false, prefill_reserve)
+                    .saturating_sub(parked_drafter_bytes);
                 let current = bank.slots().max(plan.floor());
                 let free_base = crate::experts::derived::slots_within(
                     base_room,
@@ -1021,8 +1031,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         if victim_bytes == 0 {
                             return Value::NONE;
                         }
-                        let with_victim_room =
-                            est.bank_growth_room(victim_bytes, evicts_graph_slots, prefill_reserve);
+                        let with_victim_room = est
+                            .bank_growth_room(victim_bytes, evicts_graph_slots, prefill_reserve)
+                            .saturating_sub(parked_drafter_bytes);
                         let with_victim = crate::experts::derived::slots_within(
                             with_victim_room,
                             (current, plan.ceiling),

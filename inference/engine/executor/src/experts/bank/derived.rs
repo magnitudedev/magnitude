@@ -384,6 +384,18 @@ pub struct HoldingTarget<'a> {
 /// order ([`shared_targets`]). The one derivation that following the
 /// targets and reporting them read.
 pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> Vec<(&'t HoldingTarget<'t>, u64)> {
+    derive_with_device_reserve(ledgers, targets, 0)
+}
+
+/// Like [`derive`], reserving `device_growth_reserve` bytes of device-store
+/// growth headroom (e.g. a drafter head temporarily parked in host RAM so the
+/// elastic bank does not blindly expand into the parked drafter's VRAM
+/// footprint while leaving `hold_room` untouched).
+pub fn derive_with_device_reserve<'t>(
+    ledgers: &DeviceLedgers,
+    targets: &'t [HoldingTarget<'t>],
+    device_growth_reserve: u64,
+) -> Vec<(&'t HoldingTarget<'t>, u64)> {
     let mut stores: Vec<seismic::StoreIdentity> = Vec::new();
     for target in targets {
         let store = ledgers.of(target.tier).store();
@@ -411,7 +423,8 @@ pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> 
                     estimate.unwired_uma_grow_room(planned, 0)
                 } else {
                     estimate.grow_room()
-                };
+                }
+                .saturating_sub(device_growth_reserve);
                 (estimate.hold_room(), grow_room, limit)
             };
             let external_over = estimate.held_non_yielding().saturating_sub(limit);

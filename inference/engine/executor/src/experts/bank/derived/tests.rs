@@ -2441,3 +2441,113 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
     drop(bank_entry);
     drop(committed);
 }
+
+/// BUG-056 regression test: when a drafter head is temporarily parked in host
+/// RAM, `derive_with_device_reserve` subtracts the parked drafter's device
+/// footprint from device `grow_room` (leaving `hold_room` untouched) so the
+/// elastic `Experts` bank does not blindly expand into the parked drafter's
+/// VRAM, while still growing into any genuine surplus above the reserve and
+/// never spuriously shrinking already-held slots.
+#[test]
+fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held_slots() {
+    use crate::memory::ledger::{CacheKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample};
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1024 * 1024;
+    const TOTAL: u64 = 32_768 * MIB;
+    const SLOT_BYTES: u64 = 1024 * MIB;
+    const PARKED_DRAFTER: u64 = 3072 * MIB;
+    const FLOOR_SLOTS: u64 = 2;
+    const CEILING_SLOTS: u64 = 16;
+
+    let lag = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
+    let scope = Ledgers::new();
+    let start = Instant::now();
+    let host_sample = |at: Instant| seismic::HostSample {
+        at,
+        page_bytes: 4096,
+        total: TOTAL,
+        supply: seismic::Supply { free_beyond_target: (16_384 * MIB) as i64, clean_cache: 0, cold_reclaimable: 0 },
+        reclaim_band: 128 * MIB,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: Some(0) },
+        evicted_anon: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: None,
+        lag,
+    };
+    let own_grant = |free: u64| DeviceGrant::Own {
+        capacity: TOTAL,
+        free,
+        cache_reserve: 0,
+        pressure_cache_reserve: false,
+    };
+
+    let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
+    let s0 = Sample::scripted(scope.changes(), host_sample(start));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape).read_granted(&s0, own_grant(3300 * MIB));
+    let _pool = ledgers
+        .device()
+        .pool_block(PoolClass::Records, NonZeroU64::new(SLOT_BYTES).unwrap());
+    let bank_shape = BankShape::new(SLOT_BYTES, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
+    let charge = |slots: u64| slots * SLOT_BYTES;
+
+    // 1. `free = 3300 MiB` (just enough to cover `PARKED_DRAFTER = 3072 MiB`
+    //    plus 228 MiB slack): unreserved `derive` would expand `2 -> 5`,
+    //    whereas `derive_with_device_reserve(..., PARKED_DRAFTER)` holds at 2.
+    let at1 = start + Duration::from_secs(1);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at1)), own_grant(3300 * MIB));
+    let targets_at_floor = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: FLOOR_SLOTS,
+        owed: 0,
+        prefill_reserve: 0,
+        shape: bank_shape,
+        charge: Box::new(charge),
+    }];
+    assert!(
+        derive(&ledgers, &targets_at_floor)[0].1 > FLOOR_SLOTS,
+        "sanity: without parked-drafter reserve, free VRAM would grow the bank"
+    );
+    assert_eq!(
+        derive_with_device_reserve(&ledgers, &targets_at_floor, PARKED_DRAFTER)[0].1,
+        FLOOR_SLOTS,
+        "with parked-drafter reserve, bank must not blindly expand into parked drafter VRAM"
+    );
+
+    // 2. Genuine surplus beyond `PARKED_DRAFTER` (`free = 5200 MiB` ->
+    //    `5200 - 3072 = 2128 MiB` -> 2 extra slots): bank still grows `2 -> 4`.
+    let at2 = start + Duration::from_secs(2);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at2)), own_grant(5200 * MIB));
+    assert_eq!(
+        derive_with_device_reserve(&ledgers, &targets_at_floor, PARKED_DRAFTER)[0].1,
+        FLOOR_SLOTS + 2,
+        "genuine surplus above parked-drafter reserve must still allow bank growth"
+    );
+
+    // 3. Existing slots above floor (`at = 4`, holding 2048 MiB of `CacheKind::Bank`)
+    //    with `free = 500 MiB` must NOT spuriously shrink when reserve is set
+    //    because `hold_room` is unaffected.
+    let bank_cache = ledgers.device().cached(CacheKind::Bank, 2 * SLOT_BYTES).expect("bank cache fits");
+    let at3 = start + Duration::from_secs(3);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at3)), own_grant(500 * MIB));
+    let targets_above_floor = [HoldingTarget {
+        holding: BankHolding::Experts,
+        tier: BankTier::Bank,
+        at: FLOOR_SLOTS + 2,
+        owed: 0,
+        prefill_reserve: 0,
+        shape: bank_shape,
+        charge: Box::new(charge),
+    }];
+    assert_eq!(
+        derive_with_device_reserve(&ledgers, &targets_above_floor, PARKED_DRAFTER)[0].1,
+        FLOOR_SLOTS + 2,
+        "parked-drafter growth reserve must leave hold_room untouched and never spuriously shrink held slots"
+    );
+    drop(bank_cache);
+}

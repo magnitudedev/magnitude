@@ -1202,16 +1202,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// `read` of each of `bank`'s holdings beside its derived target, at
-    /// the ledgers' room now (`experts::derived::derive`): the one derivation
-    /// the bank follows (`Self::next_bank_move`) and the domain reports
-    /// ([`Self::derived_targets`]).
+    /// the ledgers' room now (`experts::derived::derive_with_device_reserve`):
+    /// the one derivation the bank follows (`Self::next_bank_move`) and the
+    /// domain reports ([`Self::derived_targets`]). Reserves any parked
+    /// drafter's device bytes out of `grow_room` so the elastic bank does not
+    /// blindly expand into a temporarily parked drafter's VRAM footprint.
     fn derive_bank<R>(
         &self,
         bank: &dyn ElasticBank,
         read: impl FnOnce(&[(&crate::experts::derived::HoldingTarget<'_>, u64)]) -> R,
     ) -> Result<R, DomainError> {
         let holdings = bank.targets()?;
-        Ok(read(&crate::experts::derived::derive(self.resources.ledgers(), &holdings)))
+        let reserve = self.head_component.parked_bytes();
+        Ok(read(&crate::experts::derived::derive_with_device_reserve(
+            self.resources.ledgers(),
+            &holdings,
+            reserve,
+        )))
     }
 
     /// Each of `bank`'s holdings beside its derived target, as the bank
@@ -1220,7 +1227,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         bank: &dyn ElasticBank,
     ) -> Result<Vec<crate::experts::derived::DerivedTarget>, DomainError> {
-        derived_targets_for(self.resources.ledgers(), bank)
+        derived_targets_for(
+            self.resources.ledgers(),
+            bank,
+            self.head_component.parked_bytes(),
+        )
     }
 
     /// The device's graph budget (`seismic::Device::graph_budget`) and what
@@ -1530,13 +1541,14 @@ struct StoreAnswer<'d> {
 }
 
 /// Each of `bank`'s holdings beside its derived target, as the bank follows
-/// it (`experts::derived::derive`).
+/// it (`experts::derived::derive_with_device_reserve`).
 fn derived_targets_for(
     ledgers: &crate::memory::ledger::DeviceLedgers,
     bank: &dyn ElasticBank,
+    device_growth_reserve: u64,
 ) -> Result<Vec<crate::experts::derived::DerivedTarget>, DomainError> {
     let holdings = bank.targets()?;
-    Ok(crate::experts::derived::derive(ledgers, &holdings)
+    Ok(crate::experts::derived::derive_with_device_reserve(ledgers, &holdings, device_growth_reserve)
         .iter()
         .map(|(target, slots)| crate::experts::derived::DerivedTarget {
             holding: target.holding,
@@ -1546,6 +1558,18 @@ fn derived_targets_for(
             block: target.shape.block_bytes(),
         })
         .collect())
+}
+
+/// Whether `operations` require the optional drafter head to be bound on the
+/// device (either a `Head` lane launch or a `Target` forward that primes or
+/// chains into the head on-device).
+pub fn operations_require_head(operations: &[Operation]) -> bool {
+    operations.iter().any(|operation| match operation {
+        Operation::Head { .. } => true,
+        Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty() => true,
+        Operation::Forward { chain: Some(_), .. } => true,
+        _ => false,
+    })
 }
 
 impl<'d> MemoryProbe<'d> {
@@ -1722,7 +1746,7 @@ impl<'d> MemoryProbe<'d> {
         drop(self.answer(
             &std::collections::BTreeSet::new(),
             crate::memory::ledger::ReliefBoundary::InFlight,
-            || derived_targets_for(self.ledgers, bank).unwrap_or_default(),
+            || derived_targets_for(self.ledgers, bank, 0).unwrap_or_default(),
         ));
         match before - bank_cache() {
             0 => None,
@@ -2151,6 +2175,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// fit in device VRAM.
     pub fn parks_drafter_for_prefill(&self) -> bool {
         self.execution.load().parks_drafter_for_prefill()
+    }
+
+    /// Whether the optional drafter head is currently bound on the device.
+    pub fn head_is_bound(&self) -> bool {
+        self.family.head_is_bound()
+    }
+
+    /// Whether the optional drafter head's weights are currently parked in
+    /// host RAM (ready for fast restore without disk re-import).
+    pub fn head_is_parked(&self) -> bool {
+        self.head_component.is_parked()
+    }
+
+    /// Device VRAM bytes reserved for a currently parked drafter head (`0`
+    /// when not parked).
+    pub fn parked_drafter_bytes(&self) -> u64 {
+        self.head_component.parked_bytes()
     }
 
     /// Whether the loaded target graph carries host-supplied front-row guesses
@@ -3198,8 +3239,43 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let resident = match loader.restore_from_parked(weights, parked) {
                         Ok(resident) => resident,
                         Err((error, parked)) => {
-                            self.head_component.put_parked(parked);
-                            return Err(self.import_error(&error));
+                            let domain_error = self.import_error(&error);
+                            let retried = if matches!(
+                                &domain_error,
+                                DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory
+                            ) && self.resources.ledgers().device().reclaim_backed(
+                                bytes,
+                                crate::memory::ledger::ReliefBoundary::Idle,
+                            ) > 0
+                            {
+                                match self.claim_growth(
+                                    claiming,
+                                    crate::memory::ledger::CommittedKind::Component,
+                                    crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+                                ) {
+                                    Ok(weights) => {
+                                        let loader = self
+                                            .head_component
+                                            .loader()
+                                            .expect("parked head component holds a loader");
+                                        match loader.restore_from_parked(weights, parked) {
+                                            Ok(resident) => Ok(resident),
+                                            Err((retry_err, parked)) => {
+                                                self.head_component.put_parked(parked);
+                                                Err(self.import_error(&retry_err))
+                                            }
+                                        }
+                                    }
+                                    Err(claim_err) => {
+                                        self.head_component.put_parked(parked);
+                                        Err(claim_err)
+                                    }
+                                }
+                            } else {
+                                self.head_component.put_parked(parked);
+                                Err(domain_error)
+                            };
+                            retried?
                         }
                     };
                     let bound = (|| -> Result<(), DomainError> {
@@ -3332,8 +3408,43 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let resident = match loader.restore_from_parked(weights, parked) {
                         Ok(resident) => resident,
                         Err((error, parked)) => {
-                            self.vision_component.put_parked(parked);
-                            return Err(self.import_error(&error));
+                            let domain_error = self.import_error(&error);
+                            let retried = if matches!(
+                                &domain_error,
+                                DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory
+                            ) && self.resources.ledgers().device().reclaim_backed(
+                                bytes,
+                                crate::memory::ledger::ReliefBoundary::Idle,
+                            ) > 0
+                            {
+                                match self.claim_growth(
+                                    claiming,
+                                    crate::memory::ledger::CommittedKind::Component,
+                                    crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+                                ) {
+                                    Ok(weights) => {
+                                        let loader = self
+                                            .vision_component
+                                            .loader()
+                                            .expect("parked vision component holds a loader");
+                                        match loader.restore_from_parked(weights, parked) {
+                                            Ok(resident) => Ok(resident),
+                                            Err((retry_err, parked)) => {
+                                                self.vision_component.put_parked(parked);
+                                                Err(self.import_error(&retry_err))
+                                            }
+                                        }
+                                    }
+                                    Err(claim_err) => {
+                                        self.vision_component.put_parked(parked);
+                                        Err(claim_err)
+                                    }
+                                }
+                            } else {
+                                self.vision_component.put_parked(parked);
+                                Err(domain_error)
+                            };
+                            retried?
                         }
                     };
                     let bound = (|| -> Result<(), DomainError> {

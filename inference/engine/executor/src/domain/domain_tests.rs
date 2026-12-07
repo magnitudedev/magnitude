@@ -4610,3 +4610,206 @@ fn window_domain_long_prompt_steps_down_chain_places_when_tentative_slabs_exceed
     drop(_pin);
     domain.close(request).unwrap();
 }
+
+/// BUG-056 regression test (`domain_tests`):
+/// 1. When a drafter head is parked to host RAM via `serving_heap` eviction on
+///    a discrete GPU and VRAM holds elastic `CacheKind::Bank` above floor such
+///    that `free + Bank >= drafter_bytes`, restoring the parked drafter
+///    synchronously reclaims `CacheKind::Bank` and rebinds cleanly.
+/// 2. When VRAM shrinks below `drafter_bytes` even with `CacheKind::Bank`
+///    included (e.g. a long prompt's KV cache), `provision()` for `Operation::Head`
+///    returns `DomainError::Capacity(DeviceMemory)` WITHOUT thrashing
+///    `CacheKind::Bank` and leaves the drafter safely parked in host RAM
+///    (`head_is_parked() == true`), while plain target-only `Operation::Forward`
+///    provisions, runs, and reconciles cleanly with zero error.
+/// 3. Once VRAM frees up (long request closes), `bind_component(Head)` restores
+///    the parked drafter cleanly from host RAM and drops the host park claim.
+#[test]
+fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_decode() {
+    use crate::memory::ledger::{CacheKind, CommittedKind, Frees, Relief};
+
+    let (directory, _definition, mut domain, mut bindings) =
+        super::fixtures::loaded::drafted("bug056-parked-drafter-restore");
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let device_ledger = unified_ledgers.device().clone();
+    let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+
+    let wake = || crate::CompletionWake::new(|| {});
+    let greedy = |position| crate::SelectSpec {
+        sampling: crate::Sampling::Greedy,
+        seed: 1,
+        position,
+        domain: 0,
+        mask: None,
+        shaping: crate::Shaping::default(),
+        history: None,
+    };
+
+    let park_via_serving_heap = |domain: &mut ExecutorDomain<NativeFamily>, bindings: &mut StateBindings| {
+        domain.idle_optional();
+        let cached = device_ledger.estimate().cache_of(CacheKind::Drafter);
+        assert!(cached > 0, "idle drafter must hold CacheKind::Drafter before eviction");
+        let plan = device_ledger
+            .plan_relief(cached, Relief::CacheOnly, Frees::Room)
+            .expect("relief plan takes idle drafter");
+        let relieved = device_ledger.change(|keeping| {
+            device_ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::Idle)
+        });
+        assert!(relieved.yielded > 0);
+        assert!(matches!(
+            domain.release_yielded(bindings, wake()).unwrap(),
+            super::Yielded::Released { .. }
+        ));
+        assert!(domain.head_is_parked(), "evicted drafter must park to host RAM");
+        assert!(!domain.head_is_bound(), "parked drafter must be unbound on device");
+    };
+
+    // Start bound and measure the drafter's resident device footprint.
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound());
+    let own_bytes = domain.head_component.own_bytes().unwrap();
+    assert!(own_bytes > 0);
+
+    // 1. Park drafter via `serving_heap` eviction, hold `CacheKind::Bank` above
+    //    floor, and leave `free < own_bytes` while `free + Bank >= own_bytes + headroom`.
+    //    Restoring the parked drafter must synchronously reclaim `CacheKind::Bank`
+    //    and rebind cleanly.
+    let _records_pool = device_ledger.pool_block(
+        crate::memory::ledger::PoolClass::Records,
+        std::num::NonZeroU64::new(own_bytes).unwrap(),
+    );
+    domain.resources.set_test_ledgers(split_ledgers.clone());
+    park_via_serving_heap(&mut domain, &mut bindings);
+    assert_eq!(domain.parked_drafter_bytes(), own_bytes);
+
+    domain.resources.set_test_ledgers(unified_ledgers.clone());
+    let bank_bytes = own_bytes * 2;
+    let bank_piece = device_ledger
+        .cached(CacheKind::Bank, bank_bytes)
+        .expect("backed bank cache fits");
+    bank_piece.value(crate::memory::ledger::Value::NONE);
+
+    // Pin VRAM so `free` alone is strictly below `own_bytes`, forcing reclaim of `CacheKind::Bank`.
+    let free_before_pin = device_ledger.estimate().free();
+    let keep_free = own_bytes / 2;
+    assert!(free_before_pin > keep_free);
+    let pin_reclaimable = device_ledger.change(|keeping| {
+        device_ledger
+            .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_before_pin - keep_free)
+            .expect("pin memory to force bank reclaim on restore")
+    });
+    assert!(device_ledger.estimate().free() < own_bytes);
+
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound(), "parked drafter must restore by reclaiming CacheKind::Bank");
+    assert!(!domain.head_is_parked(), "restored drafter leaves parked state");
+    assert_eq!(domain.parked_drafter_bytes(), 0);
+    assert!(
+        device_ledger.estimate().cache_of(CacheKind::Bank) < bank_bytes,
+        "restore must reclaim CacheKind::Bank when free < drafter_bytes"
+    );
+    assert_eq!(host_ledger.estimate().committed(), 0, "restore drops host park claim");
+    drop(pin_reclaimable);
+    drop(bank_piece);
+
+    // 2. Re-park the drafter, then constrain VRAM so `free + Bank < own_bytes`
+    //    (simulating an active long-context prompt whose KV leaves VRAM short
+    //    of `drafter_bytes` even at bank floor).
+    domain.resources.set_test_ledgers(split_ledgers.clone());
+    park_via_serving_heap(&mut domain, &mut bindings);
+
+    domain.resources.set_test_ledgers(unified_ledgers.clone());
+    let request = RequestId(956);
+    domain
+        .install_input(request, PreparedModelInput::continuation_only())
+        .unwrap();
+    assert!(domain.open_served(&mut bindings, request, None).unwrap().is_empty());
+
+    let small_bank = own_bytes / 4;
+    let bank_piece_short = device_ledger
+        .cached(CacheKind::Bank, small_bank)
+        .expect("small bank cache fits");
+    bank_piece_short.value(crate::memory::ledger::Value::NONE);
+
+    let free_now = device_ledger.estimate().free();
+    let keep_short = own_bytes / 2; // `keep_short + small_bank = 0.75 * own_bytes < own_bytes`
+    let pin_short = device_ledger.change(|keeping| {
+        device_ledger
+            .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now - keep_short)
+            .expect("pin memory below drafter_bytes")
+    });
+    let bank_before_provision = device_ledger.estimate().cache_of(CacheKind::Bank);
+    assert!(bank_before_provision > 0, "bank cache must remain non-empty before provision");
+
+    // Attempting to provision an optional `Operation::Head` (or primed target
+    // forward) must fail with `DeviceMemory` capacity WITHOUT thrashing
+    // `CacheKind::Bank`, and must keep the drafter parked in host RAM.
+    let primed_forward = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1), TokenId(2)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::FEATURES | crate::batching::Demand::SELECT,
+        select: vec![greedy(1)],
+        committed: 2,
+        prime: Some(crate::Priming {
+            tokens: vec![TokenId(2)],
+            boundary: true,
+            position: 0,
+            draft_from: 2,
+        }),
+        front: Vec::new(),
+        chain: None,
+    };
+    let head_err = domain
+        .provision(&mut bindings, std::slice::from_ref(&primed_forward), None)
+        .expect_err("primed forward must refuse DeviceMemory when free + Bank < drafter_bytes");
+    assert!(
+        matches!(head_err, DomainError::Capacity(ref c) if c.resource == ResourceKind::DeviceMemory),
+        "expected DeviceMemory capacity error, got {head_err:?}"
+    );
+    assert!(domain.head_is_parked(), "refused restore must keep drafter safely parked in host RAM");
+    assert!(!domain.head_is_bound(), "drafter must remain unbound after refused restore");
+    assert_eq!(
+        device_ledger.estimate().cache_of(CacheKind::Bank),
+        bank_before_provision,
+        "fast-fail admission must not thrash CacheKind::Bank when free + Bank < drafter_bytes"
+    );
+
+    // Target-only plain `Operation::Forward` (graceful fallback) must provision,
+    // execute, and reconcile cleanly while the drafter stays parked!
+    let plain_forward = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1), TokenId(2)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::SELECT,
+        select: vec![greedy(1)],
+        committed: 2,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.provision(&mut bindings, std::slice::from_ref(&plain_forward), None).unwrap();
+    let flight = submit_reserved_target(&mut domain, bindings, vec![plain_forward]);
+    let (pending, returned) = finish_one(&mut domain, flight);
+    bindings = returned;
+    domain.reconcile(pending, PhysicalDecision::rows(2)).unwrap();
+    assert_eq!(domain.target_state(request).unwrap().position(), 2);
+    assert!(domain.head_is_parked(), "drafter stays parked through target-only step");
+
+    // 3. Request closes and VRAM frees up: parked drafter restores cleanly from host RAM.
+    domain.close(request).unwrap();
+    drop(pin_short);
+    drop(bank_piece_short);
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound(), "drafter must restore cleanly once VRAM frees up");
+    assert!(!domain.head_is_parked());
+    assert_eq!(host_ledger.estimate().committed(), 0);
+
+    drop(bindings);
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}
