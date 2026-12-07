@@ -672,7 +672,6 @@ mod host {
         mut reader: impl std::io::BufRead,
         ranges: &[(usize, usize, usize)],
     ) -> super::LargePageBacking {
-        use std::io::BufRead;
         if ranges.is_empty() {
             return super::LargePageBacking::default();
         }
@@ -898,9 +897,8 @@ mod host {
 mod tests {
     use super::*;
 
-    /// The address-space mapping `[start, end)` of `/proc/self/maps` that
-    /// holds `address`.
-    fn mapping(address: usize) -> (usize, usize) {
+    /// Every mapped `[start, end)` range of `/proc/self/maps`, in address order.
+    fn mappings() -> Vec<(usize, usize)> {
         std::fs::read_to_string("/proc/self/maps")
             .unwrap()
             .lines()
@@ -908,8 +906,42 @@ mod tests {
                 let (start, end) = line.split_whitespace().next()?.split_once('-')?;
                 Some((usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?))
             })
-            .find(|&(start, end)| start <= address && address < end)
-            .expect("a block's address is mapped")
+            .collect()
+    }
+
+    /// Whether every address in `[lo, hi)` is covered by `maps` (sorted by start).
+    fn covered(lo: usize, hi: usize, maps: &[(usize, usize)]) -> bool {
+        let mut cursor = lo;
+        for &(start, end) in maps {
+            if end <= cursor {
+                continue;
+            }
+            if start > cursor {
+                return false;
+            }
+            cursor = end;
+            if cursor >= hi {
+                return true;
+            }
+        }
+        cursor >= hi
+    }
+
+    /// Whether every address in `[lo, hi)` that is mapped in `after` was already
+    /// mapped in `before`. Unlike asserting exact VMA bounds on `/proc/self/maps`,
+    /// this remains valid when the kernel merges `[base, end)` with an adjacent
+    /// pre-existing anonymous VMA (e.g. a glibc arena when `defrag = madvise`
+    /// leaves `VM_HUGEPAGE` unset) and also catches untrimmed excess even when
+    /// `madvise` splits the block into its own VMA.
+    fn no_new_mapping_in(lo: usize, hi: usize, before: &[(usize, usize)], after: &[(usize, usize)]) -> bool {
+        for &(start, end) in after {
+            let s = start.max(lo);
+            let e = end.min(hi);
+            if s < e && !covered(s, e, before) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Held by each test that reads the process's [`large_page_backing`],
@@ -920,8 +952,8 @@ mod tests {
     }
 
     /// A block of whole large pages lies at a large page, its excess
-    /// returned on both sides (the mapping is exactly its pages), and each
-    /// of its large pages is counted large or small, uncounted as it drops.
+    /// returned on both sides, and each of its large pages is counted large or
+    /// small, uncounted as it drops.
     #[test]
     fn large_page_blocks_are_aligned_trimmed_and_counted() {
         let _counting = counting();
@@ -929,15 +961,36 @@ mod tests {
             eprintln!("no large pages on this host");
             return;
         };
+        let page = host::page().unwrap();
         let pages = 3;
+        let bytes = pages * large;
+        let excess = large - page;
+
+        // Verify `host::map` itself trims the alignment excess on both sides
+        // without spawning `fault_in` worker threads, and tolerates kernel VMA
+        // merging with any pre-existing adjacent anonymous mapping.
+        let before_map = mappings();
+        let raw = host::map(bytes, large).unwrap();
+        let raw_base = raw.as_ptr() as usize;
+        let raw_end = raw_base + bytes;
+        let during_map = mappings();
+        unsafe { host::unmap(raw, bytes) };
+        assert_eq!(raw_base % large, 0, "aligned to a large page");
+        assert!(covered(raw_base, raw_end, &during_map), "the whole mapping is present");
+        assert!(
+            no_new_mapping_in(raw_base.saturating_sub(excess), raw_base, &before_map, &during_map)
+                && no_new_mapping_in(raw_end, raw_end.saturating_add(excess), &before_map, &during_map),
+            "the excess is returned on both sides"
+        );
+
         let before = large_page_backing();
-        let block = HostBlock::allocate((pages * large) as u64, PageSize::Large).unwrap();
+        let block = HostBlock::allocate(bytes as u64, PageSize::Large).unwrap();
         let base = block.base().as_ptr() as usize;
         assert_eq!(base % large, 0, "aligned to a large page");
-        assert_eq!(mapping(base), (base, base + pages * large), "the excess is returned on both sides");
+        assert!(covered(base, base + bytes, &mappings()), "the whole block is mapped");
         let after = large_page_backing();
         let counted = (after.large_bytes - before.large_bytes) + (after.small_bytes - before.small_bytes);
-        assert_eq!(counted, (pages * large) as u64, "every large page is counted once");
+        assert_eq!(counted, bytes as u64, "every large page is counted once");
         assert_eq!(block.large_pages().unwrap() as u64 * large as u64, after.large_bytes - before.large_bytes);
         // The pages read zero and take writes.
         unsafe {
@@ -946,6 +999,32 @@ mod tests {
         }
         drop(block);
         assert_eq!(large_page_backing(), before, "a dropped block is uncounted");
+    }
+
+    #[test]
+    fn no_new_mapping_in_tolerates_merged_vmas_and_catches_untrimmed_excess() {
+        let base = 0x1000_0000usize;
+        let bytes = 6usize << 20;
+        let end = base + bytes;
+        let excess = (2usize << 20) - 4096;
+        let pre_right = (end, end + 0x21000);
+        let pre_left = (base - 0x10000, base);
+
+        // Pre-existing right VMA merged with `[base, end)`: no new mapping outside `[base, end)`.
+        assert!(no_new_mapping_in(base - excess, base, &[pre_right], &[(base, pre_right.1)]));
+        assert!(no_new_mapping_in(end, end + excess, &[pre_right], &[(base, pre_right.1)]));
+
+        // Pre-existing left and right VMAs both merged with `[base, end)`.
+        let both_before = [pre_left, pre_right];
+        let both_after = [(pre_left.0, pre_right.1)];
+        assert!(no_new_mapping_in(base - excess, base, &both_before, &both_after));
+        assert!(no_new_mapping_in(end, end + excess, &both_before, &both_after));
+
+        // Untrimmed left excess (merged into block VMA): rejected.
+        assert!(!no_new_mapping_in(base - excess, base, &[], &[(base - 0x4000, end)]));
+
+        // Untrimmed right excess (split into its own VMA by `madvise`): rejected.
+        assert!(!no_new_mapping_in(end, end + excess, &[], &[(base, end), (end, end + 0x4000)]));
     }
 
     /// The transparent huge page size is `hpage_pmd_size`'s; where it is
