@@ -918,6 +918,35 @@ impl RawH2dHold {
         })
     }
 
+    /// Detach any unused fallback [`LandingTensor`]s (for off-thread drop so
+    /// the caller never runs synchronous backend `Allocation::drop`) and
+    /// immediately drop the unused `HostTier` [`Grant`] + mark `ended`
+    /// unlanded (`false`) so `Prefetch::settle` recycles `StagingPool` and
+    /// `HostTier` without waiting for `DecodeBack` retirement.
+    ///
+    /// Idempotent: returns empty if fallback was already taken by
+    /// [`Self::take_d2h_ticket`], `run_fallback`, or a prior call.
+    pub fn finish_unlanded_tensors(&self) -> Vec<LandingTensor> {
+        let RawH2dHoldInner::Direct(state) = &self.inner else {
+            return Vec::new();
+        };
+        let Some(fb) = state.fallback.lock().expect("raw direct fallback").take() else {
+            return Vec::new();
+        };
+        let RawHostFallback {
+            grant,
+            tensors,
+            account: _,
+            compute: _,
+            then: _,
+        } = fb;
+        drop(grant);
+        if state.ended.get().is_none() {
+            state.ended.set(false);
+        }
+        tensors
+    }
+
     /// Create a direct zero-CPU-repack hold whose `StagingPool` record is
     /// released immediately when GPU H2D retires (dropping `grant` unmapped so
     /// `Directory::unlanded` frees the `HostTier` slot cleanly), while retaining

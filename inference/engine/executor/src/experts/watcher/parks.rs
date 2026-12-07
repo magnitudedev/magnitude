@@ -326,6 +326,10 @@ pub(crate) struct Parks {
     /// completed on the device under `tier_copy_dma` prefill (where
     /// `OnceStage::Fill` is skipped and registers no park).
     prefill_front_visible: Vec<AtomicU64>,
+    /// Per streamed layer, the highest step whose `DecodeFront` submission has
+    /// completed on the device under unified decode DMA (`DecodeReactor`,
+    /// where `routed_land` is not encoded and registers no `ParkKind::Land`).
+    decode_front_visible: Vec<AtomicU64>,
     /// The load's events: the device's words in place for the request
     /// service ([`Self::settled`]) is one.
     events: Arc<Events>,
@@ -360,6 +364,7 @@ impl Parks {
                 })
                 .collect(),
             prefill_front_visible: (0..layers.len()).map(|_| AtomicU64::new(0)).collect(),
+            decode_front_visible: (0..layers.len()).map(|_| AtomicU64::new(0)).collect(),
             layers,
             state: Mutex::new(State { pending: VecDeque::new(), announced: 0, stopped: false }),
             changed: Condvar::new(),
@@ -428,6 +433,38 @@ impl Parks {
     pub(crate) fn mark_prefill_front_visible(&self, layer: usize, through: Step) {
         self.prefill_front_visible[layer].fetch_max(through, Ordering::Release);
         self.events.notify();
+    }
+
+    /// The highest step whose unified `DecodeFront` submission has completed
+    /// on the device for `layer` (`0` if none yet).
+    pub(crate) fn decode_front_visible(&self, layer: usize) -> Step {
+        self.decode_front_visible[layer].load(Ordering::Acquire)
+    }
+
+    /// Record that unified `DecodeFront` for `layer` has completed on the
+    /// device through step `through` (for boundary-parked backends such as
+    /// Vulkan where unified decode gates on `DecodeReactor`'s timeline rather
+    /// than `ParkKind::Land`), and wake the request service so `Look::look`
+    /// can read its file request.
+    pub(crate) fn mark_decode_front_visible(&self, layer: usize, through: Step) {
+        if let Some(slot) = self.decode_front_visible.get(layer) {
+            slot.fetch_max(through, Ordering::Release);
+        }
+        self.events.notify();
+    }
+
+    /// Exclusive upper bound of steps whose decode file requests at `layer`
+    /// are host-visible for `Look::request`: unbounded (`live_end`) where
+    /// kernels wait in place (`!self.kept`) or while parked at a `Park`
+    /// (`parked == true`), and up through the last completed unified
+    /// `DecodeFront` (`Self::mark_decode_front_visible`) otherwise.
+    pub(super) fn decode_visible_end(&self, layer: usize, parked: bool, live_end: Step) -> Step {
+        if !self.kept || parked {
+            live_end
+        } else {
+            let visible = self.decode_front_visible(layer);
+            if visible == 0 { 0 } else { visible.saturating_add(1).min(live_end) }
+        }
     }
 
     /// Exclusive upper bound of steps whose scratch requests at `layer` are
@@ -1259,5 +1296,50 @@ mod tests {
             "without a registered Publish, CPU site pool never sees the request"
         );
         assert!(!parks.settle(), "unanswered site request leaves ParkKind::Site parked");
+    }
+
+    /// Under `parks.kept == true` (boundary-parked backends such as Vulkan) and
+    /// unified decode DMA (`DecodeReactor`), `routed_land` is not encoded so
+    /// `pending` stays empty and `parked()` is false. `decode_visible_end` must
+    /// withhold every layer's file requests until `mark_decode_front_visible`
+    /// marks that layer's completed `DecodeFront` submission and wakes `events`,
+    /// without exposing another layer's still-in-flight `DecodeFront`.
+    #[test]
+    fn unified_decode_front_visible_exposes_file_requests_without_land_park() {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let make_layer = || ParkLayer {
+            file: slots(&device, SlotTable::file(4, 4)),
+            scratch: slots(&device, SlotTable::scratch(4, 2)),
+            site: Some(slots(&device, SlotTable::site(2, 4))),
+        };
+        let mut parks = Parks::new(
+            seismic::Timeline::new(&device).unwrap(),
+            vec![make_layer(), make_layer()],
+            Arc::default(),
+        );
+        parks.kept = true;
+        assert!(parks.state().pending.is_empty());
+        assert!(!parks.parked(), "kept parks with empty pending queue must report not parked");
+
+        // Before DecodeFront completes: neither layer is host-visible when unparked.
+        assert_eq!(parks.decode_visible_end(0, false, 10), 0);
+        assert_eq!(parks.decode_visible_end(1, false, 10), 0);
+
+        // DecodeFront(0) completes for step 1: wakes Requests::serve and exposes step 1 on layer 0 only.
+        let seen = parks.events.seen();
+        parks.mark_decode_front_visible(0, 1);
+        assert_ne!(parks.events.seen(), seen, "marking decode front visible must wake Requests::serve");
+        assert_eq!(parks.decode_visible_end(0, false, 10), 2);
+        assert_eq!(parks.decode_visible_end(1, false, 10), 0, "in-flight DecodeFront(1) must stay hidden");
+
+        // Monotonicity and clamping to live_end.
+        parks.mark_decode_front_visible(0, 1);
+        assert_eq!(parks.decode_visible_end(0, false, 10), 2);
+        assert_eq!(parks.decode_visible_end(0, false, 1), 1);
+
+        // Parked at a non-unified ParkKind::Land, or in-kernel parking (!kept): always unbounded.
+        assert_eq!(parks.decode_visible_end(1, true, 10), 10);
+        parks.kept = false;
+        assert_eq!(parks.decode_visible_end(1, false, 10), 10);
     }
 }

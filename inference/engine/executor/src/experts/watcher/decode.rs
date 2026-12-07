@@ -139,30 +139,35 @@ impl Look {
     }
 
     /// Layer `layer`'s earliest file request not yet taken, taken now, by
-    /// its step: none while every slot's request is taken, or of a step
-    /// ended (read now: steps end beside the request service; one a device
-    /// error ended, which no launch waits for). A layer's requests come in
-    /// step order, the device's.
-    fn request(&mut self, shared: &Shared, layer: usize) -> Option<Step> {
+    /// its step: none while every slot's request is taken, not yet
+    /// host-visible (`Parks::decode_visible_end`), or of a step ended (read
+    /// now: steps end beside the request service; one a device error ended,
+    /// which no launch waits for). A layer's requests come in step order,
+    /// the device's.
+    fn request(&mut self, shared: &Shared, layer: usize, parked: bool) -> Option<Step> {
         let file = &self.layers[layer].file;
         let live = shared.steps.live();
-        let unserved = live.start.max(self.served[layer] + 1)..live.end;
+        let visible_end = shared.parks.decode_visible_end(layer, parked, live.end);
+        let unserved = live.start.max(self.served[layer] + 1)..visible_end;
+        if unserved.is_empty() {
+            return None;
+        }
         let sequence = file.earliest_requested(unserved, 0, |step| !shared.steps.ended(step))?;
         self.served[layer] = sequence;
         Some(sequence)
     }
 
     /// Take each layer's next request where the device's requests are the
-    /// host's to read (`Parks::parked`), each read posted at once
-    /// ([`Self::post`]): a request's reads are the step's critical path,
-    /// and nothing of residency's stands before them.
+    /// host's to read (`Parks::decode_visible_end`: parked at a `Park`,
+    /// waiting in kernels, or unified `DecodeFront` completed on a
+    /// boundary-parked backend), each read posted at once ([`Self::post`]):
+    /// a request's reads are the step's critical path, and nothing of
+    /// residency's stands before them.
     pub(super) fn look(&mut self, shared: &Shared, began: Began) -> Vec<Posted> {
-        if !shared.parks.parked() {
-            return Vec::new();
-        }
+        let parked = shared.parks.parked();
         (0..self.layers.len())
             .filter_map(|layer| {
-                let sequence = self.request(shared, layer)?;
+                let sequence = self.request(shared, layer, parked)?;
                 let posted = self.post(sequence, layer, began);
                 shared.telemetry.engagement().on_layer_request(posted.noticed);
                 Some(posted)

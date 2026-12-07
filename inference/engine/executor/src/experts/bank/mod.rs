@@ -1108,6 +1108,14 @@ pub(super) fn land_decode_misses_unified_with(
     signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
 ) -> Result<super::transport::DecodeLanding, String> {
     let shared = watcher.shared();
+    if shared.parks.kept() {
+        // On boundary-parked backends (Vulkan), unified decode gates on
+        // `DecodeReactor`'s timeline rather than `ParkKind::Land`. Reaching
+        // `land_decode_misses_unified_with` proves `DecodeFront` for
+        // `(layer, sequence)` has completed on the GPU and its `file` table
+        // writes are host-visible: expose them to `Look::look` immediately.
+        shared.parks.mark_decode_front_visible(layer, sequence);
+    }
     let park_guard = transport.io_plane().enter_demand_claim(copies::LINK_H2D);
     let pending_prev = std::cell::RefCell::new(Some(prev_landings));
     let retire_prev = || {
