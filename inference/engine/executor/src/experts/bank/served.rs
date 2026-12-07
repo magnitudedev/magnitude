@@ -243,6 +243,17 @@ impl ServedBank {
         Ok(self.holding_charge(holding, at)?.saturating_sub(self.holding_charge(holding, self.floor(holding))?))
     }
 
+    /// Whether `self.finished` holds an unreported table resize in `tier` storage.
+    fn finished_in(&self, tier: BankTier) -> Result<bool, DomainError> {
+        let finished = self.finished.lock().expect("table resize outcome");
+        for resized in finished.iter() {
+            if self.storage(resized.holding())? == tier {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a resize of the holdings in `tier` storage runs: of the
     /// bank's store, the experts' (until its advance finishes it) or a
     /// table's (until an advance reports it); of host RAM, the host tier's
@@ -250,27 +261,24 @@ impl ServedBank {
     /// or its shrink until an advance reports it. Each store resizes on its
     /// own.
     fn running_in(&self, tier: BankTier) -> Result<bool, DomainError> {
-        let finished = self
-            .finished
-            .lock()
-            .expect("table resize outcome")
-            .iter()
-            .map(|resized| self.storage(resized.holding()))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(finished.contains(&tier)
+        Ok(self.finished_in(tier)?
             || match tier {
                 BankTier::Bank => self.bank.resizing(),
                 BankTier::Host => self.bank.host_growing() || self.bank.host_backing(),
             })
     }
 
-    /// Whether a growth may begin: no resize the owner began runs in any
-    /// store. The host tier's backing is the open's, which a growth runs
-    /// beside (the tier's target holds still while it runs, `ServedBank::targets`).
-    fn growth_waits(&self) -> Result<bool, DomainError> {
-        Ok(self.bank.resizing()
-            || self.bank.host_growing()
-            || !self.finished.lock().expect("table resize outcome").is_empty())
+    /// Whether a growth in `tier` storage must wait: a resize the owner began
+    /// runs in that same store. Each store resizes on its own, so a host-tier
+    /// growth never blocks device-bank (`BankTier::Bank`) growth and vice versa.
+    /// The host tier's backing is the open's, which a growth runs beside (the
+    /// tier's target holds still while it runs, `ServedBank::targets`).
+    pub(crate) fn growth_waits(&self, tier: BankTier) -> Result<bool, DomainError> {
+        Ok(self.finished_in(tier)?
+            || match tier {
+                BankTier::Bank => self.bank.resizing(),
+                BankTier::Host => self.bank.host_growing(),
+            })
     }
 
     /// Resize table `index` to `records` records, now: the resize the next
@@ -424,6 +432,10 @@ impl ElasticBank for ServedBank {
     fn stop_growths(&self) {
         // Both stores: a claim's hold would leave either one's slots waiting.
         self.bank.stop_growth(BankTier::Bank);
+        self.bank.stop_growth(BankTier::Host);
+    }
+
+    fn stop_host_growth(&self) {
         self.bank.stop_growth(BankTier::Host);
     }
 
@@ -644,10 +656,10 @@ impl ElasticBank for ServedBank {
     }
 
     fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, wake: CompletionWake) -> Result<BankStep, DomainError> {
-        if self.growth_waits()? {
+        let tier = self.storage(holding)?;
+        if self.growth_waits(tier)? {
             return Ok(BankStep::Running);
         }
-        let tier = self.storage(holding)?;
         if let Some(pool) = self.bank.pool_releasing(tier) {
             pool.wake_on_release(move || wake.complete());
             return Ok(BankStep::Running);

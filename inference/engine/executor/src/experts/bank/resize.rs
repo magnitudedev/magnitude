@@ -555,8 +555,12 @@ impl std::fmt::Display for Spent {
 
 /// What ended a growth short of its target.
 pub(super) enum Cut {
-    /// Nothing: it reached its target, or was stopped (`Growing::stop`).
+    /// Nothing: it reached its target.
     None,
+    /// Stopped explicitly by caller preemption (`Growing::stop`).
+    Preempted,
+    /// Stopped by live headroom check (`can_allocate` returned `false`).
+    Headroom,
     /// The pool refused its next slot's storage (its ledger entry admitted
     /// no block), which joined nothing: what its groups claimed of it was
     /// freed at once.
@@ -632,11 +636,11 @@ fn grow_by_slots_gated<S>(
     };
     for at in from + 1..=to {
         let Some(_slot) = begin().filter(|_| !stop.load(Ordering::Acquire)) else {
-            break;
+            return Grown { at: reached, joined, cut: Cut::Preempted, spent };
         };
         if let Some(check) = can_allocate {
             if !check(at) {
-                break;
+                return Grown { at: reached, joined, cut: Cut::Headroom, spent };
             }
         }
         spent.slots += 1;
@@ -722,16 +726,17 @@ impl Growing {
     }
 
     pub(super) fn finish(&self, holding: BankHolding, (Grown { at, joined, cut, spent }, released): (Grown, Instant), charged: impl FnOnce() -> u64) -> Result<(BankResized, Spent), String> {
-        let refused = match cut {
-            Cut::None => None,
-            Cut::Refused(refusal) => Some(refusal),
+        let (refused, preempted) = match cut {
+            Cut::None | Cut::Headroom => (None, false),
+            Cut::Preempted => (None, true),
+            Cut::Refused(refusal) => (Some(refusal), false),
             Cut::Unjoined(reason) => return Err(reason),
         };
         // No slot joined: refused at its first, or stopped before it.
         let Some((first, last)) = joined else {
             return Ok(match refused {
                 Some(refusal) => (BankResized::GrowthRefused { holding, at, refusal }, spent),
-                None => (BankResized::Stopped { holding, at }, spent),
+                None => (BankResized::Stopped { holding, at, preempted }, spent),
             });
         };
         let Some(grown) = charged().checked_sub(self.charged) else {
@@ -963,7 +968,6 @@ impl ExpertBank {
             Some(host_ledger),
             &tier.thread,
             wake,
-            backing,
         );
         tier.commitment.resize = Resize::Growing { growing, backing };
         Ok(true)
@@ -973,7 +977,9 @@ impl ExpertBank {
     /// the store's resize `thread` ([`grow_by_slots`]), each slot joining
     /// the watcher as `joining` says as soon as every group holds it, its
     /// granules held by the growth's claim (`BankCache::grow`); `wake`
-    /// completed once it ends.
+    /// completed once it ends. Every `BankTier::Host` growth (both initial
+    /// backing and runtime regrowth) yields to active steps so pinned host
+    /// registrations (`Context::changing_memory`) never stall decode.
     #[allow(clippy::too_many_arguments)]
     fn growing(
         &self,
@@ -984,8 +990,8 @@ impl ExpertBank {
         tier_ledger: Option<Ledger>,
         thread: &StorageThread,
         wake: CompletionWake,
-        yield_active_steps: bool,
     ) -> Growing {
+        let yield_active_steps = matches!(tier, BankTier::Host);
         let (decided, from, charged) = (Instant::now(), slots.load(Ordering::Acquire), stores.charged());
         let (shared, slots, stop) = (self.watcher.shared().clone(), slots.clone(), Arc::new(AtomicBool::new(false)));
         let (stopping, rises, rise_gate, stores, records) =
@@ -1307,7 +1313,7 @@ impl ExpertBank {
             Placer::Tier => Joining::Bank,
             Placer::Bank => Joining::Landed,
         };
-        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake, false);
+        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake);
         commitment.resize = Resize::Growing { growing, backing: false };
         Ok(BankStep::Begun(BankTier::Bank))
     }

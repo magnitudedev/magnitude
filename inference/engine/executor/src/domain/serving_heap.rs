@@ -730,6 +730,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// and growth from the ledger's valuation alone with zero cooldown
     /// hysteresis.
     fn next_bank_move(&self, bank: &dyn super::ElasticBank) -> Result<Option<(BankHolding, BankMove)>, DomainError> {
+        let serving = !self.requests.is_empty();
         self.derive_bank(bank, |derived| {
             select_bank_move(
                 derived,
@@ -737,6 +738,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 &self.growth_refused,
                 &self.last_grow_seconds,
                 self.idle_class.bytes(),
+                serving,
             )
         })
     }
@@ -751,6 +753,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         slot_wake: crate::CompletionWake,
     ) -> Result<BankStep, DomainError> {
         let started = Instant::now();
+        // Runtime `BankTier::Host` growth yields to active decode steps with a
+        // 500 ms idle debounce (`Shared::backing_slot`), so starting one while
+        // requests are active leaves a sleeping resize that holds
+        // `resize_held.runs() == true` and poisons `launch_epoch()` for the
+        // entire request. Defer host-tier growth until no requests are active.
+        if holding == BankHolding::Host && !self.requests.is_empty() {
+            return Ok(BankStep::Deferred);
+        }
         // On Linux CUDA unified memory (`Placer::Bank` + `BackendName::Cuda`),
         // growing the expert bank allocates large device slabs from the shared
         // OS page pool, which near memory capacity triggers multi-second Linux
@@ -1817,6 +1827,7 @@ fn select_bank_move<'a>(
     growth_refused: &[Option<super::GrowthRefusal>; crate::planning::BankTier::COUNT],
     last_grow_seconds: &[f64; crate::planning::BankTier::COUNT],
     idle_class_bytes: u64,
+    serving: bool,
 ) -> Option<(BankHolding, BankMove)> {
     let mut first_grow = None;
     for &(target, slots) in derived {
@@ -1832,6 +1843,7 @@ fn select_bank_move<'a>(
                         growth_refused[target.tier.index()].as_ref(),
                         last_grow_seconds[target.tier.index()],
                         idle_class_bytes,
+                        serving,
                     )
                 {
                     first_grow = Some((target.holding, mv));
@@ -1843,6 +1855,9 @@ fn select_bank_move<'a>(
 }
 
 /// Whether a derived growth of `target` to `to` is worth taking:
+/// - Defers `BankHolding::Host` growth while requests are active (`serving`),
+///   so a yielding host-tier growth never sleeps across active decode or
+///   starves `BankHolding::Experts` growth.
 /// - Requires at least one pool block (`gained >= block_bytes`).
 /// - For partial growth (`to < sat`), when both a live ledger `CacheKind::Bank`
 ///   valuation (`saved_seconds_per_byte > 0`) and an observed one-time resize
@@ -1858,7 +1873,11 @@ fn allow_bank_grow(
     growth_refused: Option<&super::GrowthRefusal>,
     grow_pause_seconds: f64,
     idle_class_bytes: u64,
+    serving: bool,
 ) -> bool {
+    if serving && target.holding == BankHolding::Host {
+        return false;
+    }
     let sat = target.shape.saturation_slots();
     let gained = (target.charge)(to).saturating_sub((target.charge)(target.at));
     if gained < target.shape.block_bytes() {

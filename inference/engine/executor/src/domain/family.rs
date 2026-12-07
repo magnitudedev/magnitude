@@ -99,6 +99,12 @@ pub trait ElasticBank {
     /// stops them, as its hold would leave their slots waiting on the
     /// resize thread, and every shrink the claim asks behind them.
     fn stop_growths(&self);
+    /// End any running host-tier growth at its next slot (or immediately if
+    /// sleeping in the idle debounce), leaving device-bank growths untouched:
+    /// called when a request arrives so a host-tier regrowth started during an
+    /// idle gap does not sleep across active serving and hold
+    /// `resize_held.runs()`.
+    fn stop_host_growth(&self);
     /// Hold the bank's own traffic (its promotions' copies, its reads
     /// ahead and their landings) until the returned hold drops: what a
     /// measurement beside the load holds.
@@ -392,9 +398,11 @@ pub enum BankResized {
     /// reached (`refused` the storage's refusal of the next slot, where one
     /// cut it short of its target).
     Grown { holding: BankHolding, from: u64, to: u64, grown: u64, refused: Option<seismic::TensorError>, times: ResizeTimes },
-    /// A growth stopped before its first slot joined (a shrink wanted its
-    /// memory, or the bank dropped): the holding serves `at`, as before it.
-    Stopped { holding: BankHolding, at: u64 },
+    /// A growth stopped before its first slot joined: `preempted` is `true`
+    /// when stopped explicitly via `Growing::stop` (shrink, reclaim, drop, or
+    /// request arrival preemption) and `false` when stopped by a live headroom
+    /// refusal (`can_allocate`). The holding serves `at`, as before it.
+    Stopped { holding: BankHolding, at: u64, preempted: bool },
     /// Seismic refused a growth's storage before its first slot (the
     /// device's memory): the holding keeps its storage and serves `at`. Only
     /// a growth is refused: a shrink needs no memory, and its storage's

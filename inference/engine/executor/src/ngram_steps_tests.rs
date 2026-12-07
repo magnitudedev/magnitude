@@ -3561,13 +3561,73 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
         let sub_tier = tier_up.slice_leading(0, 2).unwrap();
         assert_eq!(sub_tier.extents()[0], 2);
         assert_eq!(bank.host_tier(), Some((bank.host_slots(), 8)));
-        let _served = crate::experts::ServedBank::new(
+        let served = crate::experts::ServedBank::new(
             bank.clone(),
             Vec::new(),
             &tier_ledgers,
             &mut tier_recorded,
         )
         .expect("tier-placed bank carves its Bank and Host record holdings cleanly");
+        if host_slots == 0 {
+            use crate::domain::ElasticBank as _;
+            use crate::planning::BankTier;
+            let wake = || crate::CompletionWake::new(|| {});
+            // Hold traffic so both growths stay in flight while we assert
+            // per-store isolation of `growth_waits(tier)` and `stop_host_growth()`.
+            let hold = served.hold_traffic();
+            assert!(!served.growth_waits(BankTier::Bank).unwrap());
+            assert!(!served.growth_waits(BankTier::Host).unwrap());
+            // Start a Host growth: Host waits, but Bank does NOT wait and can
+            // begin an Experts VRAM growth concurrently.
+            assert_eq!(
+                served.grow(&tier_ledgers, crate::BankHolding::Host, 2, wake()).unwrap(),
+                crate::domain::BankStep::Begun(BankTier::Host),
+            );
+            assert!(served.growth_waits(BankTier::Host).unwrap());
+            assert!(
+                !served.growth_waits(BankTier::Bank).unwrap(),
+                "Host growth must never block BankTier::Bank growth"
+            );
+            let target_slots = bank.slots() + 2;
+            assert_eq!(
+                served.grow(&tier_ledgers, crate::BankHolding::Experts, target_slots, wake()).unwrap(),
+                crate::domain::BankStep::Begun(BankTier::Bank),
+                "Experts VRAM growth must begin while Host growth is running"
+            );
+            assert!(served.growth_waits(BankTier::Bank).unwrap());
+            assert!(served.growth_waits(BankTier::Host).unwrap());
+            // Stopping only Host growth settles Host while Bank keeps running:
+            // now Bank waits, while Host does NOT wait.
+            served.stop_host_growth();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(resized) = served.advance(wake()).unwrap() {
+                    assert_eq!(resized.holding(), crate::BankHolding::Host);
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "stopped Host growth should settle promptly");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                !served.growth_waits(BankTier::Host).unwrap(),
+                "BankTier::Bank resize must never block BankTier::Host growth"
+            );
+            assert!(served.growth_waits(BankTier::Bank).unwrap());
+            // Stop and drain the remaining Bank growth cleanly.
+            drop(hold);
+            served.stop_growths();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(resized) = served.advance(wake()).unwrap() {
+                    assert_eq!(resized.holding(), crate::BankHolding::Experts);
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "Bank growth should settle promptly");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!served.growth_waits(BankTier::Bank).unwrap());
+            assert!(!served.growth_waits(BankTier::Host).unwrap());
+        }
     }
 
     std::fs::remove_dir_all(&directory).ok();

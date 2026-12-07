@@ -2783,7 +2783,7 @@ trait MemoryStep: MemoryHost + Sized {
                 )
             }
             // Nothing changed: no resize of the holding is recorded.
-            BankResized::Stopped { holding, at } => {
+            BankResized::Stopped { holding, at, .. } => {
                 tracing::info!(?holding, at, store = ?store, reading, term, read_before, figures = ?figures, moved = ?moved, "the expert bank's growth stopped before its first slot")
             }
             // Only a growth needs memory: a shrink's refusal broke the bank,

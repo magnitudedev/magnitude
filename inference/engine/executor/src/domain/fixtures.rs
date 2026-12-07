@@ -1323,6 +1323,7 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                             cache.settle(&BankResized::Stopped {
                                 holding: crate::BankHolding::Experts,
                                 at: from,
+                                preempted: true,
                             });
                         }
                     }
@@ -1602,6 +1603,21 @@ impl ElasticBank for FakeBank {
         };
     }
 
+    /// If a host-tier growth has begun and not yet settled via `advance()`,
+    /// turn it into `BankResized::Stopped` at its starting slot, mirroring
+    /// `ExpertBank::stop_growth(BankTier::Host)` stopping before slot 1.
+    fn stop_host_growth(&self) {
+        let mut host_grown = self.host_grown.lock().unwrap();
+        if let Some(BankResized::Grown { holding: crate::BankHolding::Host, from, .. }) = *host_grown {
+            self.host.store(from, std::sync::atomic::Ordering::Release);
+            *host_grown = Some(BankResized::Stopped {
+                holding: crate::BankHolding::Host,
+                at: from,
+                preempted: true,
+            });
+        }
+    }
+
     /// A fake bank moves nothing of its own.
     fn hold_traffic(&self) -> super::TrafficHold {
         super::TrafficHold::new(|| ())
@@ -1861,7 +1877,7 @@ impl ElasticBank for FakeBank {
                 (FakeResize::Idle, Some(finished))
             }
             FakeResize::Stopped(at) => {
-                let stopped = BankResized::Stopped { holding: crate::BankHolding::Experts, at };
+                let stopped = BankResized::Stopped { holding: crate::BankHolding::Experts, at, preempted: true };
                 (FakeResize::Idle, Some(stopped))
             }
             FakeResize::Refused(refusal) => {
