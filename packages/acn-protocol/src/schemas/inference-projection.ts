@@ -9,6 +9,7 @@ import {
   type MachineIdentityObservation,
 } from "./model-state"
 import type { AcnHardwareSummary } from "./acn-health"
+import { projectInferenceInterconnect } from "../inference-projection"
 
 export class InferenceHardwareProjectionError extends Data.TaggedError(
   "InferenceHardwareProjectionError",
@@ -146,7 +147,7 @@ export const projectInferenceHardware = (
       : [active.executor.id]
   ).map((id) => LocalInferenceDeviceIdSchema.make(id))
   const deviceSelectionMode = Option.getOrElse(hardware.device_selection_mode ?? Option.none(), () => "automatic" as const)
-  const interconnect = Option.map(hardware.interconnect ?? Option.none(), (kind) => kind === "nv_link" ? "nvlink" as const : kind)
+  const interconnect = Option.map(hardware.interconnect ?? Option.none(), projectInferenceInterconnect)
   return {
     platform,
     architecture,
