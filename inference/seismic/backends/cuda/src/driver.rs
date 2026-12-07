@@ -2238,21 +2238,46 @@ impl WordOperation {
 /// DAG frontier state for [`Graph`]: tracks every current sink node (no
 /// outgoing edges yet), the most recent non-kernel barrier (so every root
 /// kernel after it still waits for it), the barrier added since the last
-/// kernel node, and whether that barrier included a wait.
+/// kernel node, the single direct kernel root of the current open segment,
+/// whether the latest barrier included a wait, and whether the entire graph
+/// is linearized onto a single chain (`linear`, for host-gated graphs).
 struct GraphFrontier {
     frontier: Vec<Handle>,
     barrier: Option<Handle>,
     since: Option<Handle>,
+    /// First kernel node placed at graph entry (`barrier == None`) or directly
+    /// after `barrier` (prevents direct multi-kernel fan-out off non-kernel
+    /// barriers in non-linear graphs).
+    segment_root: Option<Handle>,
     gated: bool,
+    /// When `true` (host-gated graphs containing `WAIT_VALUE_32` or an
+    /// in-kernel spinning `Park`), every node chains linearly onto the single
+    /// current sink (`frontier.len() <= 1`) while preserving
+    /// `Edge::Programmatic` overlap between consecutive kernels.
+    ///
+    /// CUDA's Graph Engine allocates internal auxiliary hardware compute queues
+    /// from the context's finite `CUDA_DEVICE_MAX_CONNECTIONS` pool (default 8)
+    /// for any concurrent DAG fork inside a `CUgraphExec`. When multiple
+    /// distinct host-gated layer graphs (e.g. 63 streamed MoE layers) are
+    /// queued back-to-back onto the compute stream while Layer 0 is parked at
+    /// `WAIT_VALUE_32`, forked branches across queued graphs saturate every
+    /// hardware compute queue on the GPU and circularly deadlock work on the
+    /// decode DMA stream (`repack_weight` or `cuStreamWriteValue32` that opens
+    /// the gate). Linearizing host-gated graphs keeps every queued graph on the
+    /// compute stream's single hardware queue (0 auxiliary queues), eliminating
+    /// the deadlock by construction even at `CUDA_DEVICE_MAX_CONNECTIONS = 2`.
+    linear: bool,
 }
 
 impl GraphFrontier {
-    fn new() -> Self {
+    fn new(linear: bool) -> Self {
         Self {
             frontier: Vec::new(),
             barrier: None,
             since: None,
+            segment_root: None,
             gated: false,
+            linear,
         }
     }
 
@@ -2265,16 +2290,30 @@ impl GraphFrontier {
         self.frontier.push(raw);
         self.barrier = Some(raw);
         self.since = Some(raw);
+        self.segment_root = None;
         self.gated |= is_wait;
     }
 
     /// Compute `(programmatic, predecessors)` for a kernel node without
     /// mutating state so driver failures leave the DAG unchanged.
     fn kernel_plan(&self, edge: Edge, after: &[Handle]) -> (bool, Vec<Handle>) {
-        let mut predecessors = Vec::with_capacity(after.len() + usize::from(self.since.is_some() || self.barrier.is_some()));
+        if self.linear {
+            let predecessors = self.frontier.clone();
+            let programmatic =
+                edge == Edge::Programmatic && predecessors.len() == 1 && !self.gated && self.since.is_none();
+            return (programmatic, predecessors);
+        }
+        let mut predecessors = Vec::with_capacity(
+            after.len() + usize::from(self.since.is_some() || self.barrier.is_some() || self.segment_root.is_some()),
+        );
         for &handle in after {
             if !predecessors.contains(&handle) {
                 predecessors.push(handle);
+            }
+        }
+        if predecessors.is_empty() {
+            if let Some(root) = self.segment_root {
+                predecessors.push(root);
             }
         }
         // Programmatic dependent launch is only safe on a single direct kernel
@@ -2298,6 +2337,11 @@ impl GraphFrontier {
     fn commit_kernel(&mut self, raw: Handle, predecessors: &[Handle]) {
         self.gated = false;
         self.since = None;
+        if self.segment_root.is_none()
+            && self.barrier.is_none_or(|barrier| predecessors.contains(&barrier))
+        {
+            self.segment_root = Some(raw);
+        }
         self.frontier.retain(|handle| !predecessors.contains(handle));
         self.frontier.push(raw);
     }
@@ -2333,6 +2377,17 @@ pub(crate) struct Graph {
 
 impl Graph {
     pub fn new(context: &Arc<Context>) -> Result<Self, DriverError> {
+        Self::with_linear(context, false)
+    }
+
+    /// Create a graph whose DAG frontier linearizes every node onto a single
+    /// chain (`frontier.len() <= 1`), eliminating internal CUDA hardware
+    /// compute-queue fan-out for host-gated graphs.
+    pub fn new_linear(context: &Arc<Context>) -> Result<Self, DriverError> {
+        Self::with_linear(context, true)
+    }
+
+    fn with_linear(context: &Arc<Context>, linear: bool) -> Result<Self, DriverError> {
         let create = graph_symbol(context.driver.graph_create)?;
         let _current = context.enter()?;
         let mut raw = std::ptr::null_mut();
@@ -2349,7 +2404,7 @@ impl Graph {
             operations: Vec::new(),
             external_ops: Vec::new(),
             dag_nodes: Vec::new(),
-            dag: GraphFrontier::new(),
+            dag: GraphFrontier::new(linear),
             context: context.clone(),
         })
     }
@@ -2728,7 +2783,7 @@ impl Graph {
         let word = operation.of(address, value);
         let (raw, _id) = self.add_batch_mem_op_node_raw(&[word], &dependencies)?;
         self.operations.push(raw);
-        self.dag.commit_barrier(raw, operation == WordOperation::Wait);
+        self.dag.commit_barrier(raw, matches!(operation, WordOperation::Wait | WordOperation::WaitEq));
         Ok(())
     }
 
@@ -2767,11 +2822,11 @@ impl Graph {
 
     /// Add an external kernel node (`cuGraphAddKernelNode_v2`) as a DAG barrier
     /// after every current sink.
-    pub fn push_raw_kernel(&mut self, node: &KernelNodeParams) -> Result<Handle, DriverError> {
+    pub fn push_raw_kernel(&mut self, node: &KernelNodeParams, host_gated: bool) -> Result<Handle, DriverError> {
         let dependencies = self.dag.barrier_dependencies().to_vec();
         let (raw, _id) = self.add_kernel_node_raw(node, &dependencies, None)?;
         self.external_ops.push(raw);
-        self.dag.commit_barrier(raw, false);
+        self.dag.commit_barrier(raw, host_gated);
         Ok(raw)
     }
 
@@ -3731,15 +3786,21 @@ mod tests {
             handle(7),
         );
 
-        let mut dag = GraphFrontier::new();
-        // Two independent parallel kernel branches.
+        let mut dag = GraphFrontier::new(false);
+        // First root kernel at graph entry anchors `segment_root`; subsequent
+        // independent roots (`after = &[]`) chain off `k1` (keeping a single
+        // entry kernel root while allowing parallel branches off `k1`).
         let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
         assert!(!prog && preds.is_empty());
         dag.commit_kernel(k1, &preds);
         let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
-        assert!(!prog && preds.is_empty());
+        assert!(!prog && preds == vec![k1]);
         dag.commit_kernel(k2, &preds);
-        assert_eq!(dag.barrier_dependencies(), &[k1, k2]);
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog && preds == vec![k1]);
+        let k2b = handle(14);
+        dag.commit_kernel(k2b, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k2, k2b]);
 
         // An event barrier waits on ALL current sinks, then becomes the sole sink.
         dag.commit_barrier(e1, false);
@@ -3755,14 +3816,29 @@ mod tests {
         assert_eq!(dag.since, Some(e1));
 
         // Programmatic kernel after k2 with non-wait `since = Some(e1)` does NOT
-        // wait on `e1`, so `e1` stays in the frontier beside `k3`.
+        // wait on `e1`, so `e1` stays in the frontier beside `k3` and does NOT
+        // claim `segment_root` (subsequent barrier-root kernels still wait on `e1`).
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k2]);
         assert!(prog);
         assert_eq!(preds, vec![k2]);
         dag.commit_kernel(k3, &preds);
         assert_eq!(dag.barrier_dependencies(), &[e1, k3]);
+        assert_eq!(dag.segment_root, None);
 
-        // A wait barrier consumes both sinks and sets `gated`, forcing even a
+        // First barrier-root kernel after `e1` still waits on `e1` (NOT `k3`)
+        // and becomes `segment_root`; a second barrier-root kernel chains off it.
+        let (k3a, k3b) = (handle(15), handle(16));
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(!prog);
+        assert_eq!(preds, vec![e1]);
+        dag.commit_kernel(k3a, &preds);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(prog);
+        assert_eq!(preds, vec![k3a]);
+        dag.commit_kernel(k3b, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k3, k3b]);
+
+        // A wait barrier consumes all sinks and sets `gated`, forcing even a
         // programmatic kernel to wait on `after` union `w1`.
         dag.commit_barrier(w1, true);
         assert_eq!(dag.barrier_dependencies(), &[w1]);
@@ -3775,24 +3851,89 @@ mod tests {
         dag.commit_barrier(e2, false);
         assert_eq!(dag.barrier_dependencies(), &[e2]);
 
-        // Multiple independent root kernels after a barrier MUST all follow the barrier.
-        let (k5, k6, k7) = (handle(8), handle(9), handle(10));
+        // Multiple independent root kernels after a barrier MUST have a single
+        // direct kernel successor (`k5`) of `e2`, with `k6` and `k7` fanning
+        // out off kernel `k5` (preserving concurrency while avoiding direct
+        // non-kernel barrier fan-out).
+        let (k5, k6, k7, k8) = (handle(8), handle(9), handle(10), handle(11));
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
         assert!(!prog);
         assert_eq!(preds, vec![e2]);
         dag.commit_kernel(k5, &preds);
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
-        assert!(!prog);
-        assert_eq!(preds, vec![e2]);
+        assert!(prog);
+        assert_eq!(preds, vec![k5]);
         dag.commit_kernel(k6, &preds);
-        assert_eq!(dag.barrier_dependencies(), &[k5, k6]);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(prog);
+        assert_eq!(preds, vec![k5]);
+        dag.commit_kernel(k7, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k6, k7]);
 
         // A multi-predecessor fan-in join never uses programmatic edges.
-        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k5, k6]);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k6, k7]);
         assert!(!prog);
-        assert_eq!(preds, vec![k5, k6]);
-        dag.commit_kernel(k7, &preds);
-        assert_eq!(dag.barrier_dependencies(), &[k7]);
+        assert_eq!(preds, vec![k6, k7]);
+        dag.commit_kernel(k8, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k8]);
+    }
+
+    #[test]
+    fn graph_frontier_linear_chains_all_kernels_and_preserves_programmatic_edges() {
+        let handle = |n: usize| n as Handle;
+        let (up, k1, k2, k3, w1, k4, k5, wr, k6) = (
+            handle(1),
+            handle(2),
+            handle(3),
+            handle(4),
+            handle(5),
+            handle(6),
+            handle(7),
+            handle(8),
+            handle(9),
+        );
+
+        let mut dag = GraphFrontier::new(true);
+        dag.commit_barrier(up, false);
+        assert_eq!(dag.barrier_dependencies(), &[up]);
+
+        // First kernel after upload waits on upload (non-programmatic).
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(!prog && preds == vec![up]);
+        dag.commit_kernel(k1, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k1]);
+
+        // Two kernels that pass `after = &[k1]` (would fork in DAG mode) chain
+        // linearly `k1 -> k2 -> k3` while preserving `Edge::Programmatic`.
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k1]);
+        assert!(prog && preds == vec![k1]);
+        dag.commit_kernel(k2, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k2]);
+
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k1]);
+        assert!(prog && preds == vec![k2]);
+        dag.commit_kernel(k3, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k3]);
+
+        // Wait barrier consumes single sink; next kernel waits to completion.
+        dag.commit_barrier(w1, true);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(!prog && preds == vec![w1]);
+        dag.commit_kernel(k4, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k4]);
+
+        // Consecutive post-wait kernel keeps `Edge::Programmatic`.
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(prog && preds == vec![k4]);
+        dag.commit_kernel(k5, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k5]);
+
+        // Write barrier is never forked past by a subsequent programmatic kernel.
+        dag.commit_barrier(wr, false);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k5]);
+        assert!(!prog && preds == vec![wr]);
+        dag.commit_kernel(k6, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k6]);
     }
 
     #[test]

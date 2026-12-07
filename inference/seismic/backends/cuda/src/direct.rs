@@ -1062,17 +1062,37 @@ impl WordKind {
 
 impl DirectGraphBuilder {
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
+        Self::with_host_gated(device, false)
+    }
+
+    /// Create a builder for a host-gated graph (one containing `wait_word`,
+    /// an in-kernel spinning `Park`, or a host-gated external op). Linearizes
+    /// the graph onto a single chain (`frontier.len() <= 1`, preserving
+    /// `Edge::Programmatic` between consecutive kernels) so queued host-gated
+    /// graphs never allocate auxiliary CUDA hardware compute queues or
+    /// deadlock separate transfer streams.
+    pub fn new_host_gated(device: &Device) -> Result<Self, ExecutionError> {
+        Self::with_host_gated(device, true)
+    }
+
+    fn with_host_gated(device: &Device, host_gated: bool) -> Result<Self, ExecutionError> {
+        let graph = if host_gated {
+            driver::Graph::new_linear(device.context())
+        } else {
+            driver::Graph::new(device.context())
+        }
+        .map_err(submission)?;
         Ok(Self {
             builder_id: NEXT_DAG_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
             device: device.clone(),
-            graph: driver::Graph::new(device.context()).map_err(submission)?,
+            graph,
             uploads: Vec::new(),
             nodes: Vec::new(),
             rest: None,
             words: Vec::new(),
             external_ops: Vec::new(),
             retained_owners: Vec::new(),
-            host_gated: false,
+            host_gated,
             launches: GraphCensus::default(),
         })
     }
@@ -1291,7 +1311,7 @@ impl DirectGraphBuilder {
                     *shared_bytes,
                     param_bytes,
                     param_offsets,
-                    |node_params| self.graph.push_raw_kernel(node_params).map(|_| ()),
+                    |node_params| self.graph.push_raw_kernel(node_params, *host_gated).map(|_| ()),
                 )?
                 .map_err(|error| self.driver_error(0, error))?;
                 self.retain_owner(_owner);
@@ -3554,5 +3574,127 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
         batch.replay(&graph).unwrap();
         batch.commit().unwrap().finish().unwrap();
         assert_eq!(unsafe { [out_b1_ptr.read_volatile(), out_b1_ptr.add(1).read_volatile()] }, [130, 240]);
+    }
+
+    /// Queuing many distinct host-gated `DirectGraph`s (exceeding CUDA's
+    /// default 8 hardware work queues) with pre-wait forks, two-stage
+    /// `land_gate` / `host_done` / `file_gate` barriers, and independent
+    /// post-wait launches must NOT exhaust hardware compute queues or deadlock
+    /// a kernel + gate signal issued on a separate `TransferQueue` stream
+    /// (BUG-047 regression: Amazon Ergo 63-layer `SplitWave` decode + GPU
+    /// `repack_weight` on `dma.transfer`).
+    #[test]
+    fn queued_host_gated_graphs_with_independent_post_wait_launches_do_not_deadlock_transfer_kernel() {
+        let Some((
+            _exclusive,
+            crate::OpenedCuda {
+                service: device,
+                device: description,
+            },
+        )) = crate::test_device()
+        else {
+            return;
+        };
+        const NOOP_SOURCE: &str = r#"
+struct Words { unsigned long long tag; };
+extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* scalars) {
+    out[words.tag] = (unsigned int)(words.tag + 1);
+}
+"#;
+        let capability = description.device_info().compute_capability;
+        let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+        let cubin =
+            crate::nvrtc::compile_cubin_named(NOOP_SOURCE, "post_wait_dag.cu", architecture, &["touch"])
+                .unwrap();
+        let module =
+            DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
+        let entry = crate::test_entry();
+        const GRAPHS: usize = 16;
+        const SLOTS_PER_GRAPH: usize = 9;
+        let total_slots = GRAPHS * SLOTS_PER_GRAPH + GRAPHS;
+        let out = device.allocate_mapped(total_slots as u64 * 4, &entry).unwrap();
+        let scalars = device.allocate_mapped(4, &entry).unwrap();
+        let upload_dst = device.allocate_device(64, 4, &entry).unwrap();
+        let out_ptr = out.host_address().unwrap().cast::<u32>().as_ptr();
+        // SAFETY: `out` is unused until graphs launch.
+        unsafe { out_ptr.write_bytes(0, total_slots) };
+        let land_gate = HostWord::new(&device).unwrap();
+        let host_done = HostWord::new(&device).unwrap();
+        let file_gate = HostWord::new(&device).unwrap();
+        let bufs = [(&out, 0u64)];
+        let word_table: Vec<[u8; 8]> = (0..total_slots)
+            .map(|slot| (slot as u64).to_le_bytes())
+            .collect();
+        let make_launch = |slot: usize| DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &bufs,
+            words: &word_table[slot],
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+
+        let mut graphs = Vec::with_capacity(GRAPHS);
+        for gi in 0..GRAPHS {
+            let base = gi * SLOTS_PER_GRAPH;
+            let mut builder = DirectGraphBuilder::new_host_gated(&device).unwrap();
+            builder.upload(upload_dst.pointer(), land_gate.host_pointer(), 4).unwrap();
+            // Root kernel followed by a 4-way pre-wait fan-out + join (mirrors
+            // Ergo's routed_select -> [site_req, stage_host, shared, hits] -> join).
+            builder.launch(&make_launch(base), &[], true).unwrap();
+            builder.launch(&make_launch(base + 1), &[0], true).unwrap();
+            builder.launch(&make_launch(base + 2), &[0], true).unwrap();
+            builder.launch(&make_launch(base + 3), &[0], true).unwrap();
+            builder.launch(&make_launch(base + 4), &[0], true).unwrap();
+            builder.launch(&make_launch(base + 5), &[1, 2, 3, 4], true).unwrap();
+            // Stage 1: WAIT(land_gate) -> DecodeBack_Host -> WRITE(host_done).
+            builder.wait_word(&land_gate, (gi + 1) as u32).unwrap();
+            builder.launch(&make_launch(base + 6), &[], true).unwrap();
+            builder.write_word(&host_done, (gi + 1) as u32).unwrap();
+            // Stage 2: WAIT(file_gate) -> independent post-wait launches.
+            builder.wait_word(&file_gate, (gi + 1) as u32).unwrap();
+            builder.launch(&make_launch(base + 7), &[], true).unwrap();
+            builder.launch(&make_launch(base + 8), &[], true).unwrap();
+            graphs.push(builder.instantiate().unwrap());
+        }
+
+        let transfer = crate::transfer::TransferQueue::new_high_priority(&device).unwrap();
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        for g in &graphs {
+            batch.replay(g).unwrap();
+        }
+        let submission = batch.commit().unwrap();
+
+        // Step every layer exactly like DecodeReactor: open land_gate, wait for
+        // host_done, launch a kernel (repack_weight) on the high-priority
+        // transfer stream, then write file_gate.
+        for gi in 0..GRAPHS {
+            let gen = (gi + 1) as u32;
+            transfer.write_word(land_gate.device_address(), gen).unwrap();
+            if !host_done.wait(|v| v >= gen, std::time::Duration::from_secs(5)) {
+                land_gate.store(GRAPHS as u32);
+                file_gate.store(GRAPHS as u32);
+                let _ = submission.finish();
+                panic!("compute stream stalled before host_done={gen}");
+            }
+            let xfer_slot = GRAPHS * SLOTS_PER_GRAPH + gi;
+            transfer
+                .with_direct_batch_signaled(gen, &[], false, |tb| tb.launch(&make_launch(xfer_slot)))
+                .unwrap();
+            transfer.write_word(file_gate.device_address(), gen).unwrap();
+            if !transfer.wait(gen, std::time::Duration::from_secs(5)).unwrap() {
+                land_gate.store(GRAPHS as u32);
+                file_gate.store(GRAPHS as u32);
+                let _ = submission.finish();
+                panic!("transfer kernel deadlocked behind queued host-gated graphs at gen={gen}");
+            }
+        }
+        submission.finish().unwrap();
+        for slot in 0..total_slots {
+            let got = unsafe { out_ptr.add(slot).read_volatile() };
+            assert_eq!(got, (slot + 1) as u32, "slot {slot} mismatch");
+        }
     }
 }
