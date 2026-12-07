@@ -262,7 +262,7 @@ fn group_negative_routes_and_empty_rank() {
 
 #[test]
 fn scatter_and_combine_negative_inverse() {
-    let (m, h, k, b, t, s) = (3usize, 64usize, 4usize, 2usize, 32usize, 32usize);
+    let (m, h, k, b, t, s) = (3usize, 64usize, 4usize, 2usize, 32usize, 64usize);
     let expert_output: Vec<f32> = (0..b * t * h)
         .map(|i| (((i % 17) as f32) - 8.0) * 0.125)
         .collect();
@@ -362,6 +362,111 @@ fn scatter_and_combine_negative_inverse() {
             assert!(
                 (a - e).abs() <= 1e-3,
                 "{:?} combine[{i}]: actual={a}, expected={e}",
+                device.backend()
+            );
+        }
+    }
+}
+
+/// Regression test for CUDA `CombineEpi::drain_coalesced` (used by
+/// `routed_combine_down` whenever `gemm_publish_row_coalesced` is selected,
+/// e.g. prefill `M = 64` under `ExpertOwned` where unowned choices carry
+/// `inverse[m, k] == -1`). Exercises full and partial N-tiles (`H = 192`),
+/// mixed valid/`-1` rows, all-`-1` rows, and all-valid rows.
+#[test]
+fn combine_negative_inverse_coalesced_drain() {
+    let (m, h, k, b, t, s) = (64usize, 192usize, 8usize, 4usize, 32usize, 256usize);
+    let expert_output: Vec<f32> = (0..b * t * h)
+        .map(|i| (((i % 23) as f32) - 11.0) * 0.0625)
+        .collect();
+    let residual: Vec<f32> = (0..m * h).map(|i| ((i % 13) as f32) * 0.125).collect();
+    let scores: Vec<f32> = (0..m * k).map(|i| 0.05 + ((i % 9) as f32) * 0.03).collect();
+    let total_slots = (b * t) as i32;
+    let mut inverse = vec![-1i32; m * k];
+    for row in 0..m {
+        match row % 4 {
+            // All unowned (-1)
+            0 => {}
+            // Mixed valid and -1 (alternating + sparse)
+            1 => {
+                for choice in 0..k {
+                    if (row + choice) % 2 == 0 {
+                        inverse[row * k + choice] = ((row * k + choice) as i32) % total_slots;
+                    }
+                }
+            }
+            // Only last choice owned
+            2 => {
+                inverse[row * k + (k - 1)] = (row as i32 * 7) % total_slots;
+            }
+            // All valid
+            _ => {
+                for choice in 0..k {
+                    inverse[row * k + choice] = ((row * 3 + choice * 5) as i32) % total_slots;
+                }
+            }
+        }
+    }
+
+    let mut expected = vec![0.0f32; m * h];
+    for row in 0..m {
+        for col in 0..h {
+            let mut acc = 0.0f32;
+            for choice in 0..k {
+                let pos = inverse[row * k + choice];
+                if pos >= 0 {
+                    acc = scores[row * k + choice]
+                        .mul_add(expert_output[pos as usize * h + col], acc);
+                }
+            }
+            expected[row * h + col] = residual[row * h + col] + acc;
+        }
+    }
+
+    let zeros_sh = vec![0.0f32; s * h];
+    let zeros_hs = vec![0.0f32; h * s];
+    let norm = vec![0.0f32; m * h];
+    let coeff = vec![1.0f32; m];
+
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        let combine_spec = spec_for(
+            &device,
+            &[("H", h as u64), ("SN", 1), ("IN", 0), ("K", k as u64), ("S", s as u64)],
+        );
+        let combine_out = declared::prepared(
+            &device,
+            &routed_combine::native_entry_with(routed_combine::Elements {
+                A: Element::bf16(),
+                SGW: Element::bf16(),
+                SUW: Element::bf16(),
+                SDW: Element::bf16(),
+            }),
+            &combine_spec,
+        )
+        .unwrap()
+        .call(
+            &charges,
+            routed_combine::Args {
+                residual: &f32_tensor(&device, &[m, h], &residual),
+                inject: &f32_tensor(&device, &[m, 0], &[]),
+                expert_output: &bf16_tensor(&device, &[b, t, h], &expert_output),
+                inverse: &i32_tensor(&device, &[m, k], &inverse),
+                scores: &f32_tensor(&device, &[m, k], &scores),
+                normalized: &bf16_tensor(&device, &[m, h], &norm),
+                coefficient: &f32_tensor(&device, &[m], &coeff),
+                shared_gate: &bf16_tensor(&device, &[s, h], &zeros_sh),
+                shared_up: &bf16_tensor(&device, &[s, h], &zeros_sh),
+                shared_down: &bf16_tensor(&device, &[h, s], &zeros_hs),
+            },
+        )
+        .unwrap()
+        .value;
+        let actual = read_f32(&combine_out);
+        for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-2,
+                "{:?} coalesced combine[{i}]: actual={a}, expected={e}",
                 device.backend()
             );
         }
