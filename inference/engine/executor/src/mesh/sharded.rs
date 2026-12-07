@@ -19300,15 +19300,27 @@ mod tests {
         );
         let hidden = base_def.decoder.hidden;
         for full_model_overlap_funded in [false, true] {
-            let mut shard_plan = test_mesh_shard_plan(
-                2,
-                full_vocab,
-                vec![
-                    IndexRange::new(0, shard_vocab),
-                    IndexRange::new(shard_vocab, full_vocab),
-                ],
+            let mut placement = test_placement_for_definition(
+                &base_def,
+                magnitude_cost_model::ExpertPlacement::Replicated,
                 full_model_overlap_funded,
             );
+            placement.sublayers.attention.q_head_ranges = vec![
+                IndexRange::new(0, 1),
+                IndexRange::new(1, 2),
+            ];
+            placement.sublayers.attention.kv_head_ranges = vec![
+                IndexRange::new(0, 1),
+                IndexRange::new(0, 1),
+            ];
+            placement.sublayers.attention.kv_replicated = true;
+            placement.sublayers.vocab.ranges = vec![
+                IndexRange::new(0, shard_vocab),
+                IndexRange::new(shard_vocab, full_vocab),
+            ];
+            placement.sublayers.vocab.alignment = 32;
+            let mut shard_plan = MeshShardPlan::from_definition(&base_def, &placement)
+                .expect("MeshShardPlan from fixture_definition");
             let wp0 = test_output_weight_plan(full_vocab, hidden, crate::mesh::AxisSlice::Full);
             let wp1 = test_output_weight_plan(full_vocab, hidden, crate::mesh::AxisSlice::Full);
             let (resolved_v, readout_vocabs) =
@@ -19512,15 +19524,27 @@ mod tests {
         {
             let physical_vocab = shard_vocab + 32; // e.g. 96 < 128 (or full_vocab/2 + 32)
             assert!(physical_vocab < full_vocab);
-            let mut plan = test_mesh_shard_plan(
-                2,
-                full_vocab,
-                vec![
-                    IndexRange::new(0, shard_vocab),
-                    IndexRange::new(shard_vocab, full_vocab),
-                ],
+            let mut placement = test_placement_for_definition(
+                &base_def,
+                magnitude_cost_model::ExpertPlacement::Replicated,
                 false,
             );
+            placement.sublayers.attention.q_head_ranges = vec![
+                IndexRange::new(0, 1),
+                IndexRange::new(1, 2),
+            ];
+            placement.sublayers.attention.kv_head_ranges = vec![
+                IndexRange::new(0, 1),
+                IndexRange::new(0, 1),
+            ];
+            placement.sublayers.attention.kv_replicated = true;
+            placement.sublayers.vocab.ranges = vec![
+                IndexRange::new(0, shard_vocab),
+                IndexRange::new(shard_vocab, full_vocab),
+            ];
+            placement.sublayers.vocab.alignment = 32;
+            let mut plan = MeshShardPlan::from_definition(&base_def, &placement)
+                .expect("MeshShardPlan from fixture_definition");
             let wp = test_output_weight_plan(physical_vocab, hidden, crate::mesh::AxisSlice::Full);
             let (resolved_v, vocabs) =
                 resolve_readout_vocab(&mut plan, &[&wp, &wp], |_, s, e| {

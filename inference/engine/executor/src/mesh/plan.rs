@@ -1954,7 +1954,7 @@ mod tests {
             vision: None,
         };
 
-        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 14.56e9, 15e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
         let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
         let geom = ModelGeometry::dense(hidden, 8192, kv_heads, q_heads, 40, vocab, 0.5, 256);
         let mut placement = solve_placement(&PlacementInput::two_device(
@@ -1965,6 +1965,7 @@ mod tests {
             WorkloadPrior::default(),
         ))
         .expect("2x 5090 placement");
+        assert_eq!(placement.active_devices.len(), 2);
         placement.full_model_overlap_funded = false;
         placement.expert_placement = ExpertPlacement::Replicated;
 

@@ -437,7 +437,7 @@ fn moe_shard_plan_aligned_asymmetric_and_unaligned_fallback() {
     use magnitude_cost_model::IndexRange;
     use magnitude_family_contracts::SublayerIndex;
 
-    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 14.56e9, 15e-6);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 30 << 30, 12e-6);
     let geom = ModelGeometry::dense(2048, 8192, 2, 16, 40, 32768, 0.5, 256);
     let mut sym_placement = solve_placement(&PlacementInput::two_device(
@@ -1234,7 +1234,7 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
         4.0,
         head_dim,
     );
-    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let mut placement = solve_placement(&PlacementInput::two_device(
         [dev_cap.clone(), dev_cap],
         link,
@@ -1638,7 +1638,7 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
     let layers = definition.decoder.blocks.len() as u64;
     let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
     let geom = ModelGeometry::dense(hidden, 128, 1, 2, layers, vocab, 4.0, 64);
-    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let mut group_links = BTreeMap::new();
     group_links.insert(vec![0, 1, 2], link);
     let mut placement = solve_placement(&PlacementInput {
@@ -2251,7 +2251,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
     let layers = definition.decoder.blocks.len() as u64;
     let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
     let geom = ModelGeometry::dense(hidden, 128, 1, 2, layers, vocab, 4.0, 64);
-    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let mut placement = solve_placement(&PlacementInput::two_device(
         [dev_cap.clone(), dev_cap],
         link,
@@ -2992,7 +2992,7 @@ fn cpu_p2_speculative_verify_and_partial_rollback_matches_p1_reference() {
     let layers = definition.decoder.blocks.len() as u64;
     let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
     let geom = ModelGeometry::dense(hidden, 128, 1, 2, layers, vocab, 4.0, 64);
-    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let mut placement = solve_placement(&PlacementInput::two_device(
         [dev_cap.clone(), dev_cap],
         link,
@@ -3273,7 +3273,7 @@ fn cpu_p2_ngram_step_verify_commit_prefix_and_abort_history_matches_p1_reference
     let layers = definition.decoder.blocks.len() as u64;
     let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
     let geom = ModelGeometry::dense(hidden, 64, 1, 2, layers, vocab, 4.0, 64);
-    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let mut placement = solve_placement(&PlacementInput::two_device(
         [dev_cap.clone(), dev_cap],
         link,
@@ -3679,7 +3679,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
 
     let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
     let geom = ModelGeometry::dense(hidden, 128, 1, 4, 1, vocab, 4.0, width);
-    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
     let mut group_links = std::collections::BTreeMap::new();
     group_links.insert((0..P).collect::<Vec<_>>(), link);
     let mut placement = solve_placement(&PlacementInput {
@@ -4097,7 +4097,7 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
         let hidden = def.decoder.hidden;
         let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
         let geom = ModelGeometry::dense(hidden, 128, 1, 2, 1, vocab, 4.0, 64);
-        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
         let mut placement = solve_placement(&PlacementInput::two_device(
             [dev_cap.clone(), dev_cap],
             link,
