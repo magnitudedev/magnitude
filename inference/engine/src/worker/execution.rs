@@ -3783,7 +3783,7 @@ mod tests {
                 4.0,
                 context_len.min(64) as u64,
             );
-            let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+            let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
             let mut placement = solve_placement(&PlacementInput::two_device(
                 [dev_cap.clone(), dev_cap],
                 link,
@@ -3792,6 +3792,7 @@ mod tests {
                 WorkloadPrior::default(),
             ))
             .unwrap();
+            assert_eq!(placement.active_devices.len(), 2);
             placement.sublayers.attention.q_head_ranges = vec![
                 magnitude_cost_model::IndexRange::new(0, 1),
                 magnitude_cost_model::IndexRange::new(1, 2),

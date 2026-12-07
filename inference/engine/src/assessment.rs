@@ -4147,8 +4147,10 @@ mod tests {
             );
         }
 
-        // 2. Small model where FullModelOverlap genuinely fits WITH overhead reserved:
-        //    device_overlap_bytes > 0 must appear in both domains and breakdown.weights_bytes.
+        // 2. Small model where FullModelOverlap genuinely fits WITH overhead reserved
+        //    (rank 0 holds full weights + full 2 GB KV for single-GPU decode alongside
+        //    multi-GPU prefill): device_overlap_bytes > 0 must appear in both domains
+        //    and breakdown.weights_bytes.
         {
             let model = magnitude_cost_model::ModelGeometry::dense(
                 4096,
@@ -4159,7 +4161,7 @@ mod tests {
                 32_000,
                 1.0,
                 256,
-            ); // ~6.7 GB weights + 20 GB KV -> doesn't fit 1 GPU (26.7 > 24), FullModelOverlap fits 4 GPUs!
+            ); // ~6.7 GB weights + 2 GB KV + 1 GB overhead <= 25 GB on rank 0
             let raw_caps = vec![rtx3090_cap(CAP); 4];
             let mut group_links = std::collections::BTreeMap::new();
             group_links.insert(vec![0, 1, 2, 3], link);
@@ -4167,14 +4169,19 @@ mod tests {
                 devices: deduct_per_rank_overhead(&raw_caps, ODD_OVERHEAD),
                 group_links,
                 model,
-                target_kv_budget_bytes: 20_000_000_000,
-                workload: magnitude_cost_model::WorkloadPrior::default(),
+                target_kv_budget_bytes: 2_000_000_000,
+                // Prefill-heavy workload so FullModelOverlap is admitted on PCIe under BUG-049.
+                workload: magnitude_cost_model::WorkloadPrior {
+                    decode_weight: 0.2,
+                    prefill_weight: 0.8,
+                    prefill_rows: 2048,
+                },
             };
             let placement = magnitude_cost_model::solve_placement(&input)
                 .expect("FullModelOverlap scenario must succeed");
             assert!(
                 placement.full_model_overlap_funded,
-                "expected FullModelOverlap to be funded when 6.7 GB weights + 5 GB KV + 1 GB overhead <= 25 GB"
+                "expected FullModelOverlap to be funded when 6.7 GB weights + 2 GB KV + 1 GB overhead <= 25 GB"
             );
             assert!(
                 placement.device_overlap_bytes.iter().copied().sum::<u64>() > 0,

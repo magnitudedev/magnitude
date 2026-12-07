@@ -6840,7 +6840,7 @@ mod tests {
         let def = &manifest.definition;
         let cap = DeviceCapability::measured(100e9, 1e12, 4 << 30, 10e-6);
         let geom = ModelGeometry::dense(def.decoder.hidden, 128, 1, 2, 1, def.decoder.vocabulary, 4.0, 64);
-        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 10e9, 10e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
         let mut placement = solve_placement(&PlacementInput::two_device(
             [cap.clone(), cap],
             link,
@@ -6849,6 +6849,7 @@ mod tests {
             WorkloadPrior::default(),
         ))
         .unwrap();
+        assert_eq!(placement.active_devices.len(), 2);
 
         // 1. Without Prepare marker, UnpreparedUnits::Report stops upfront before opening devices.
         assert!(!prepared_marker_ready(&manifest, UnpreparedUnits::Report).unwrap());
@@ -6946,7 +6947,7 @@ mod tests {
             4.0,
             64,
         );
-        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 10e9, 10e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
         let mut placement = solve_placement(&PlacementInput::two_device(
             [cap.clone(), cap],
             link,
@@ -6955,6 +6956,7 @@ mod tests {
             WorkloadPrior::default(),
         ))
         .unwrap();
+        assert_eq!(placement.active_devices.len(), 2);
         placement.active_devices = vec![0, 1];
         placement.decode_active_devices = vec![0, 1];
         placement.prefill_active_devices = vec![0, 1];

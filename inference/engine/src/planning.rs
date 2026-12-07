@@ -2966,35 +2966,71 @@ mod tests {
         use magnitude_cost_model::{ExpertPlacement, InterconnectKind, LinkCurve};
         use magnitude_executor::{
             AssessmentMemoryCharge, ExecutionPath, WeightBound,
-            fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest},
+            fixtures::streamed_experts_manifest,
             platform::{DeviceRequest, ReleaseRate},
         };
-        use magnitude_family_contracts::{FeedForwardUp, Operator};
+        use magnitude_family_contracts::{
+            ActivationFunction, ExpertSelection, FeedForwardUp, Operator, RouteNormalization,
+            RoutedFfn, Router, RouterInput, ScoreFunction, WeightDescriptor,
+        };
 
         let cache = tempfile::tempdir().unwrap();
-        let mut definition = qwen4exp_fixture_definition();
-        // Scale routed experts (128 experts, intermediate 1024) so routed weights
-        // (~53 MiB) dominate the streamed-bank floor (~13 MiB), letting an unsliced
-        // singleton stream under `mid_bound` while 2-rank sliced ExpertOwned EP fits.
+        // Build a 4-layer standard-Residual MoE (no HyperConnections or host-resident
+        // n-gram table) with 128 experts and intermediate 1024 so routed weights
+        // dominate the streamed-bank floor, letting an unsliced singleton stream under
+        // `mid_bound` while 2-rank sliced ExpertOwned EP fits.
+        const LAYERS: u64 = 4;
         const EXPERTS: u64 = 128;
         const INTERMEDIATE: u64 = 1024;
-        for block in &mut definition.decoder.blocks {
-            for sub in &mut block.sublayers {
-                if let Operator::RoutedFfn(routed) = &mut sub.op {
-                    routed.experts = EXPERTS;
-                    routed.intermediate = INTERMEDIATE;
-                    routed.router.weight.shape[0] = EXPERTS;
-                    if let FeedForwardUp::Gated { gate, up, .. } = &mut routed.expert_up {
-                        gate.shape[0] = EXPERTS;
-                        gate.shape[1] = INTERMEDIATE;
-                        up.shape[0] = EXPERTS;
-                        up.shape[1] = INTERMEDIATE;
-                    }
-                    routed.expert_down.shape[0] = EXPERTS;
-                    routed.expert_down.shape[2] = INTERMEDIATE;
-                }
-            }
-        }
+        let mut definition = magnitude_executor::fixtures::tiny_definition();
+        definition.decoder.context_limit = 128;
+        let hidden = definition.decoder.hidden;
+        let template_block = definition.decoder.blocks[0].clone();
+        definition.decoder.blocks = (0..LAYERS)
+            .map(|b| {
+                let mut block = template_block.clone();
+                let routed = RoutedFfn {
+                    experts: EXPERTS,
+                    selected: 2,
+                    intermediate: INTERMEDIATE,
+                    router: Router {
+                        weight: WeightDescriptor::stored(
+                            format!("blk.{b}.ffn_gate_inp"),
+                            vec![EXPERTS, hidden],
+                        ),
+                        input: RouterInput::Operator,
+                        score: ScoreFunction::Softmax,
+                        selection: ExpertSelection::TopK { bias: None },
+                        media_bias: None,
+                        normalization: RouteNormalization::Sum,
+                        scale: 1.0,
+                    },
+                    expert_up: FeedForwardUp::Gated {
+                        activation: ActivationFunction::Silu,
+                        limit: None,
+                        gate: WeightDescriptor::stored(
+                            format!("blk.{b}.ffn_gate_exps"),
+                            vec![EXPERTS, INTERMEDIATE, hidden],
+                        ),
+                        up: WeightDescriptor::stored(
+                            format!("blk.{b}.ffn_up_exps"),
+                            vec![EXPERTS, INTERMEDIATE, hidden],
+                        ),
+                    },
+                    expert_down: WeightDescriptor::stored(
+                        format!("blk.{b}.ffn_down_exps"),
+                        vec![EXPERTS, hidden, INTERMEDIATE],
+                    ),
+                    expert_scale: None,
+                    expert_output_norm: None,
+                    input_basis: None,
+                    latent: None,
+                    shared: None,
+                };
+                block.sublayers[1].op = Operator::RoutedFfn(Box::new(routed));
+                block
+            })
+            .collect();
         let pkg_manifest = streamed_experts_manifest(&definition);
         let base_model = crate::options::ModelPolicy::default()
             .resolve(&definition)
@@ -3351,7 +3387,7 @@ mod tests {
 
         // 1. qwen3.8-flash-next:gguf:q2 scale (~46-50 GB weights + ~4.2 GB KV):
         //    P=2 must succeed streamed across both GPUs; P=3 and P=4 promote to resident ExpertOwned.
-        let qwen38_manifest = build_oversized_moe(16, 512, 8192);
+        let qwen38_manifest = build_oversized_moe(28, 512, 8192);
         let qwen38_geom =
             model_geometry_from_manifest(&qwen38_manifest.definition, &qwen38_manifest.package);
         assert!(
