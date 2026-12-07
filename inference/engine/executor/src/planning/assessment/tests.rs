@@ -4344,3 +4344,196 @@ fn device_process_bytes_replays_decode_and_vision_streams_disjointly() {
         proc_stacked.slack
     );
 }
+
+/// When the shared startup execution workspace arena (e.g., 494 MB for large
+/// vocab readout) already covers the target family's elastic prefill workspace
+/// (e.g., 383 MB), `AssessmentGraphResourceBounds::idle_class_demand` must not
+/// charge a redundant second prefill arena. When the prefill arena exceeds the
+/// shared startup arena, it must be charged in full.
+#[test]
+fn idle_class_demand_deducts_prefill_arena_covered_by_shared_startup_arena() {
+    let target_floor_ws = 16 << 20;
+    let prefill_ws = 383_313_408u64;
+    let readout_ws_covering = 494_592_000u64;
+    let readout_ws_smaller = 64 << 20;
+    let pass = crate::PassLaunches::FLOOR;
+
+    let make_charge = |workspace_bytes: u64, activations: usize| NativeGraphCharge {
+        workspace_bytes,
+        sync_bytes: 0,
+        output_bytes: 0,
+        upload_regions: Vec::new(),
+        mirrors_upload: false,
+        activations,
+        output_slots: 0,
+        committed_bytes: 0,
+        graphs: seismic::LaunchGraphs::default(),
+    };
+    let make_bounds = |readout_ws: u64| AssessmentGraphResourceBounds {
+        target: TargetGraphBounds {
+            charge: make_charge(target_floor_ws, 1),
+            sealed: crate::PlannedSealedGraphs::default(),
+            binding_constant_bytes: 0,
+            binding_constant_allocations: Vec::new(),
+            group_demand: crate::planning::ByPass::of(pass, |_| {
+                Ok::<_, String>(ClaimDemand {
+                    device: prefill_ws,
+                    ..Default::default()
+                })
+            })
+            .unwrap(),
+            prefill_arena: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(prefill_ws))
+                .unwrap(),
+            census: Default::default(),
+        },
+        readout: make_charge(readout_ws, 1),
+        head: None,
+        vision: None,
+        state: make_charge(4 << 20, 1),
+        binding_constant_bytes: 0,
+        binding_constant_allocations: Vec::new(),
+        total_bytes: readout_ws.max(target_floor_ws),
+        recorded_graphs: seismic::GraphCensus::default(),
+        sealed_state_graphs: seismic::HostHeap::default(),
+        drafter_graph_host_bytes: 0,
+        readout_census: Default::default(),
+        draft_census: None,
+        other_kernels: Default::default(),
+        state_kernels: Default::default(),
+        state_bank_capacity: None,
+    };
+
+    let limits = crate::planning::fixtures::LIMITS;
+    let load = ModelLoadPlan::from_vision(Vec::new());
+
+    // Shared startup arena (494 MB) >= prefill workspace (383 MB) => 0 extra.
+    let covered = make_bounds(readout_ws_covering);
+    let demand_covered = covered
+        .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
+        .unwrap();
+    assert_eq!(
+        demand_covered.device, 0,
+        "prefill_arena ({prefill_ws}) <= shared arena ({readout_ws_covering}) must demand 0 extra device bytes"
+    );
+
+    // Shared startup arena (64 MB) < prefill workspace (383 MB) => full 383 MB.
+    let uncovered = make_bounds(readout_ws_smaller);
+    let demand_uncovered = uncovered
+        .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
+        .unwrap();
+    assert_eq!(
+        demand_uncovered.device, prefill_ws,
+        "prefill_arena ({prefill_ws}) > shared arena ({readout_ws_smaller}) must demand full prefill_arena"
+    );
+
+    // Context-specific override: a native 262K prefill arena (1.23 GB) exceeds
+    // the 494 MB shared startup arena, but overriding with the 64K arena
+    // (383 MB <= 494 MB) reduces demand to 0, while a 128K arena (664 MB >
+    // 494 MB) charges exactly 664 MB.
+    let native_262k_ws = 1_227_442_688u64;
+    let ctx_128k_ws = 664_000_000u64;
+    let mut native_bounds = make_bounds(readout_ws_covering);
+    native_bounds.target.prefill_arena =
+        crate::planning::ByPass::of(pass, |_| Ok::<_, String>(native_262k_ws)).unwrap();
+    native_bounds.target.group_demand = crate::planning::ByPass::of(pass, |_| {
+        Ok::<_, String>(ClaimDemand {
+            device: native_262k_ws,
+            ..Default::default()
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        native_bounds
+            .idle_class_demand(pass, limits, &load, true, seismic::GraphCost::None)
+            .unwrap()
+            .device,
+        native_262k_ws
+    );
+    assert_eq!(
+        native_bounds
+            .idle_class_demand_with_prefill_arena(
+                pass,
+                limits,
+                &load,
+                true,
+                seismic::GraphCost::None,
+                Some(prefill_ws),
+            )
+            .unwrap()
+            .device,
+        0,
+        "64K prefill_arena override ({prefill_ws}) <= shared arena ({readout_ws_covering}) must demand 0"
+    );
+    assert_eq!(
+        native_bounds
+            .idle_class_demand_with_prefill_arena(
+                pass,
+                limits,
+                &load,
+                true,
+                seismic::GraphCost::None,
+                Some(ctx_128k_ws),
+            )
+            .unwrap()
+            .device,
+        ctx_128k_ws,
+        "128K prefill_arena override ({ctx_128k_ws}) > shared arena ({readout_ws_covering}) must demand exact override"
+    );
+}
+
+/// Whole-resident admission (`MemoryBudget::fit_resident`) must price non-zero
+/// `idle_class_demand` even at `places == 1` (e.g. a 1-place elastic prefill
+/// arena exceeding the shared startup arena) so assessment never admits a
+/// context limit whose 1-place prefill would 503.
+#[test]
+fn fit_resident_prices_nonzero_one_place_idle_class_demand() {
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+    let base_serving = 6_400_000_000u64;
+    let one_place_prefill = 400_000_000u64;
+    let mut charge = fixture_charge(base_serving, 0);
+    charge.state_bytes = 1_800_000_000;
+    charge.startup_state_bytes = 200_000_000;
+    charge.bounds.graph_bytes = 600_000_000;
+    charge.bounds.recorded_graph_bytes = 250_000_000;
+    charge.bounds.qualification_peak_bytes = 500_000_000;
+    charge.bounds.target_upload_peak_bytes = 500_000_000;
+    charge.weight_demand = ClaimDemand {
+        device: 3_750_000_000,
+        ..Default::default()
+    };
+    charge.idle_class_demand = ClaimDemand {
+        device: one_place_prefill,
+        ..Default::default()
+    };
+    charge.held_pass = crate::PassLaunches::FLOOR;
+    charge.largest_single_allocation_bytes = 1_000_000_000;
+
+    // Budget of 6.6 GB fits base_serving (6.4 GB) without idle, but does NOT
+    // fit base_serving + 1-place prefill (6.8 GB).
+    let tight = crate::planning::MemoryBudget::fixed(6_600_000_000, Some(32_000_000_000));
+    assert!(
+        matches!(
+            tight.fit(&cuda_topo, cuda_exec, &charge).unwrap().verdict,
+            AssessmentFitVerdict::Fits
+        ),
+        "setup: base serving alone fits 6.6 GB"
+    );
+    assert!(
+        matches!(
+            tight.fit_resident(&cuda_topo, cuda_exec, &charge).unwrap().verdict,
+            AssessmentFitVerdict::DoesNotFit { .. }
+        ),
+        "fit_resident must refuse when 1-place idle_class_demand pushes serving past budget"
+    );
+
+    // Budget of 6.9 GB fits base_serving + 1-place prefill (6.8 GB).
+    let roomy = crate::planning::MemoryBudget::fixed(6_900_000_000, Some(32_000_000_000));
+    assert!(
+        matches!(
+            roomy.fit_resident(&cuda_topo, cuda_exec, &charge).unwrap().verdict,
+            AssessmentFitVerdict::Fits
+        ),
+        "fit_resident must admit when budget covers serving + 1-place idle_class_demand"
+    );
+}

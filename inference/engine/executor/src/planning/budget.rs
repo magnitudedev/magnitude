@@ -435,6 +435,31 @@ impl MemoryBudget {
         let demands = charge
             .store_demands(topology, executor)
             .map_err(PlanError::ResourcePlanning)?;
+        self.fit_assessment_demands(topology, executor, charge, demands)
+    }
+
+    /// Full per-store fit of a whole-resident `charge` (including serving-only
+    /// elastic `idle_class_demand` at `charge.held_pass`, even at `places == 1`)
+    /// against this budget via [`AssessmentMemoryCharge::resident_store_demands`].
+    pub fn fit_resident(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        charge: &AssessmentMemoryCharge,
+    ) -> Result<AssessmentFit, PlanError> {
+        let demands = charge
+            .resident_store_demands(topology, executor, true)
+            .map_err(PlanError::ResourcePlanning)?;
+        self.fit_assessment_demands(topology, executor, charge, demands)
+    }
+
+    fn fit_assessment_demands(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        charge: &AssessmentMemoryCharge,
+        demands: StoreDemands,
+    ) -> Result<AssessmentFit, PlanError> {
         let domain_fit = |budget: StoreBudget, store: StoreId, required: u64| -> Result<DomainFit, PlanError> {
             let remaining_bytes = if required <= budget.available {
                 i64::try_from(budget.available - required)
@@ -601,20 +626,21 @@ impl MemoryBudget {
     }
 
     /// Whether a whole-resident plan's structural demand (including serving-only
-    /// `idle_class_demand` for multi-place `places > 1` under actual store
-    /// contracts, maxed against qualification/loading peaks) fits every store's
-    /// structural `capacity` and the device's `max_allocation_bytes` ceiling.
+    /// `idle_class_demand` under actual store contracts, even at `places == 1`
+    /// when a 1-place elastic prefill arena exceeds the shared startup arena,
+    /// maxed against qualification/loading peaks) fits every store's structural
+    /// `capacity` and the device's `max_allocation_bytes` ceiling.
     pub fn fits_resident_capacity(
         &self,
         draft: &ExecutionPlanDraft,
         charge: &AssessmentMemoryCharge,
-        places: u64,
+        _places: u64,
     ) -> Result<bool, PlanError> {
         if charge.largest_single_allocation_bytes > self.max_allocation_bytes {
             return Ok(false);
         }
         let demands = charge
-            .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), true)
             .map_err(PlanError::ResourcePlanning)?;
         Ok(self.fits_demands_capacity(demands))
     }
@@ -648,15 +674,16 @@ impl MemoryBudget {
 
     /// Fit of a whole-resident plan against this budget using
     /// [`AssessmentMemoryCharge::resident_store_demands`] (pricing
-    /// `max(qualification, loading, serving + idle)` per store for `places > 1`).
+    /// `max(qualification, loading, serving + idle)` per store, including any
+    /// 1-place elastic prefill arena beyond the shared startup arena).
     pub fn fit_whole_resident(
         &self,
         draft: &ExecutionPlanDraft,
         charge: &AssessmentMemoryCharge,
-        places: u64,
+        _places: u64,
     ) -> Result<WholeFit, PlanError> {
         let demands = charge
-            .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), true)
             .map_err(PlanError::ResourcePlanning)?;
         Ok(self.with_single_allocation_cap(self.fit_demands(demands), charge))
     }

@@ -38,9 +38,13 @@ pub(crate) struct BoundTargetGraphs {
     /// The buffers of the group of more places held now, if any: kept while
     /// memory is Normal, released at Reclaim's surplus rung.
     pub(super) held: RefCell<Option<Arc<GroupBuffers>>>,
+    /// Workspace bytes already covered by every target slot's shared startup
+    /// arena (`AllocatedResources::arena`), or `0` when the target family's
+    /// decode floor workspace is `0`.
+    pub(super) covered_workspace_bytes: u64,
     /// Unified elastic workspace arena for all prefill graphs (`rows > VERIFY_ROWS`,
-    /// `Fill`, and `Pass`) whose workspace exceeds the decode-only startup floor
-    /// arena. Held for the duration of a prompt group (`hold_group`) and
+    /// `Fill`, and `Pass`) whose workspace exceeds `covered_workspace_bytes`.
+    /// Held for the duration of a prompt group (`hold_group`) and
     /// released with `IdleClass` (`take_group`) so decode reclaims 100% of
     /// prefill workspace for the expert bank.
     pub(super) prefill_arena: RefCell<Option<Arc<seismic::NativeGraphArena>>>,
@@ -608,14 +612,17 @@ impl BoundTargetGraphs {
     }
 
     /// Per-contract demand a group of `places` places' buffers hold beside the
-    /// floor's (`hold_group`): none of one place when no block splits.
+    /// floor's (`hold_group`): none of one place when no block splits and the
+    /// shared startup arena already covers 1-place prefill workspace.
     pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
-        self.prepared.group_demand(places)
+        self.prepared.group_demand_beyond(places, self.covered_workspace_bytes)
     }
 
-    /// Startup decode-only floor workspace bytes (`PreparedTargetGraphs::workspace_bytes`).
-    pub(crate) fn workspace_bytes(&self) -> u64 {
-        self.prepared.workspace_bytes()
+    /// Workspace bytes already covered by every target slot's shared startup
+    /// arena (`AllocatedResources::arena`), or `0` when the target family's
+    /// decode floor workspace is `0`.
+    pub(crate) fn covered_workspace_bytes(&self) -> u64 {
+        self.covered_workspace_bytes
     }
 
     /// Unified elastic prefill workspace arena currently held for a prompt
@@ -631,7 +638,9 @@ impl BoundTargetGraphs {
         let held = (places.get() > 1 || self.split_layers.is_some())
             .then(|| GroupBuffers::new(&self.prepared, charges, places.get(), self.split_layers.as_ref()).map(Arc::new))
             .transpose()?;
-        let arena_bytes = self.prepared.prefill_arena_bytes(places.get());
+        let arena_bytes = self
+            .prepared
+            .prefill_arena_bytes_beyond(places.get(), self.covered_workspace_bytes);
         let prefill_arena = if arena_bytes > 0 {
             let reusable = self
                 .prefill_arena

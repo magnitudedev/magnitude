@@ -16,7 +16,7 @@ use seismic_ir::schedule::{AnyScalarSlot, FillValue};
 use seismic_lang::expr::compiled::InvocationValues;
 use seismic_memory::entry::{Entry, Store};
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Per-device pool of completed CUDA [`Event`] handles, eliminating per-submission
 /// and per-transfer `cuEventCreate`/`cuEventDestroy_v2` driver calls on hot decode
@@ -307,6 +307,10 @@ pub struct Device {
     /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM;
     /// `None` on Linux and Windows TCC.
     luid: Option<[u8; 8]>,
+    /// Resolved per-device graph cost (`GraphCost::Pooled`) supplied by the
+    /// runtime opener or measured on opening so `GraphPool` / `DirectGraphBuilder`
+    /// always charge using the exact same cost as planning and `Device::graph_cost`.
+    graph_cost: Arc<OnceLock<seismic_compiler::graph_cost::GraphCost>>,
 }
 
 /// One `cuMemGetInfo` sample.
@@ -382,7 +386,22 @@ impl Device {
             memory_is_host,
             prefers_direct_prefill,
             luid,
+            graph_cost: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Record the resolved [`seismic_compiler::graph_cost::GraphCost`] for this
+    /// opened device (whether supplied from a cached measurement by the opener
+    /// or freshly measured in this process) so [`crate::graph_cost::GraphPool`]
+    /// charges the exact same cost that planning and `Device::graph_cost` use.
+    pub fn set_graph_cost(&self, cost: seismic_compiler::graph_cost::GraphCost) {
+        let _ = self.graph_cost.set(cost);
+    }
+
+    /// The resolved [`seismic_compiler::graph_cost::GraphCost`] recorded on this
+    /// opened device, if any.
+    pub(crate) fn resolved_graph_cost(&self) -> Option<seismic_compiler::graph_cost::GraphCost> {
+        self.graph_cost.get().copied()
     }
 
     /// Whether the device shares host memory (integrated or NUMA host-backed)

@@ -1244,12 +1244,27 @@ impl PreparedTargetGraphs {
         self.group.extents(&self.served, places)
     }
 
+    /// Effective workspace bytes covered by every target slot's shared startup
+    /// arena (`shared_arena_bytes`), or `0` when the target family's decode
+    /// floor workspace is `0` (so slots bind no shared scratch arena).
+    pub fn covered_workspace_bytes(&self, shared_arena_bytes: u64) -> u64 {
+        if self.floor_workspace_bytes > 0 {
+            self.floor_workspace_bytes.max(shared_arena_bytes)
+        } else {
+            0
+        }
+    }
+
     /// Unified elastic prefill workspace arena bytes required for a prompt
-    /// group of `places` places beyond the decode-only startup floor workspace,
-    /// or `0` when every prefill graph up to `places` fits in the floor arena.
-    pub(super) fn prefill_arena_bytes(&self, places: usize) -> u64 {
+    /// group of `places` places beyond `covered_workspace_bytes`, or `0` when
+    /// every prefill graph up to `places` fits in the covered arena.
+    pub(super) fn prefill_arena_bytes_beyond(
+        &self,
+        places: usize,
+        covered_workspace_bytes: u64,
+    ) -> u64 {
         super::certify::prefill_arena_bytes(
-            self.floor_workspace_bytes,
+            covered_workspace_bytes,
             self.prefill_floor_workspace_bytes,
             self.passes,
             &self.pass_workspaces,
@@ -1258,9 +1273,13 @@ impl PreparedTargetGraphs {
     }
 
     /// Per-contract demand a prompt group of `places` places' own buffers,
-    /// unified elastic prefill workspace arena, and BlockAttnRes group scratch
-    /// hold beside the floor's (`GroupRows::group_demand`).
-    pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
+    /// unified elastic prefill workspace arena beyond `covered_workspace_bytes`,
+    /// and BlockAttnRes group scratch hold beside the floor's (`GroupRows::group_demand`).
+    pub fn group_demand_beyond(
+        &self,
+        places: usize,
+        covered_workspace_bytes: u64,
+    ) -> Result<crate::memory::ClaimDemand, String> {
         let buffers = self.group.group_demand(&self.served, places)?;
         let bar_group_bytes = match &self.block_attn_res {
             Some(bar) => super::block_attn_res_graph::bar_group_elastic_bytes(
@@ -1274,7 +1293,7 @@ impl PreparedTargetGraphs {
             None => 0,
         };
         let extra_device = self
-            .prefill_arena_bytes(places)
+            .prefill_arena_bytes_beyond(places, covered_workspace_bytes)
             .checked_add(bar_group_bytes)
             .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())?;
         buffers
@@ -1283,6 +1302,13 @@ impl PreparedTargetGraphs {
                 ..Default::default()
             })
             .ok_or_else(|| "group bytes overflow".to_owned())
+    }
+
+    /// Per-contract demand a prompt group of `places` places' own buffers,
+    /// unified elastic prefill workspace arena (beyond the target's own decode
+    /// floor workspace), and BlockAttnRes group scratch hold beside the floor's.
+    pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
+        self.group_demand_beyond(places, self.floor_workspace_bytes)
     }
 
     /// `notice`: the selection notice of a load that has one; `landing`: the
@@ -2165,17 +2191,20 @@ impl PreparedTargetGraphs {
         &self.family
     }
 
-    /// Bind every graph to the resident weights. The bound graphs share
-    /// these prepared graphs; what they add on the host is one binding a
-    /// graph and the vectors that hold them, which the load's plan counted
-    /// before any graph was sealed (`PlannedSealedGraphs::bound`). Each
-    /// block's bindings are built from that block alone, into a vector of
-    /// its own.
+    /// Bind every graph to the resident weights with `shared_arena_bytes`
+    /// indicating the size of the shared startup `AllocatedResources::arena`
+    /// bound by every target slot. The bound graphs share these prepared
+    /// graphs; what they add on the host is one binding a graph and the
+    /// vectors that hold them, which the load's plan counted before any graph
+    /// was sealed (`PlannedSealedGraphs::bound`). Each block's bindings are
+    /// built from that block alone, into a vector of its own.
     pub(crate) fn bind_weights(
         self: &Arc<Self>,
         charges: &seismic::Charges,
         resident: &ResidentTarget,
+        shared_arena_bytes: u64,
     ) -> Result<BoundTargetGraphs, String> {
+        let covered_workspace_bytes = self.covered_workspace_bytes(shared_arena_bytes);
         if let Some(prepared_bar) = &self.block_attn_res {
             let bound_bar = super::block_attn_res::BoundBlockAttnRes::bind(
                 Arc::clone(prepared_bar),
@@ -2253,6 +2282,7 @@ impl PreparedTargetGraphs {
                 split_layers: None,
                 floor,
                 held: RefCell::new(None),
+                covered_workspace_bytes,
                 prefill_arena: RefCell::new(None),
                 embedding,
                 stored: BTreeMap::new(),
@@ -2397,6 +2427,7 @@ impl PreparedTargetGraphs {
             split_layers,
             floor,
             held: RefCell::new(None),
+            covered_workspace_bytes,
             prefill_arena: RefCell::new(None),
             embedding,
             stored,
