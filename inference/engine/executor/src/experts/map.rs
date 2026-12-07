@@ -29,10 +29,10 @@
 
 use super::Words;
 use super::directory::Point;
-use super::mirror::{DeviceTableMirror, MapMirror, MapRowSnapshot};
+use super::mirror::{MapMirror, MapRowSnapshot};
 use super::watcher::{MapStep, Step, Steps, Unbegun, UnmapStep};
 use magnitude_kernels::constants::{MAP_FROM, MAP_RECORD, MAP_STAGE, MAP_UNTIL, MAP_WORDS};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// Encode an opportunistic DMA staging publication for `(step, record)` into
 /// the 32-bit `MAP_STAGE` word: high 16 bits = `step & 0xFFFF`, low 16 bits =
@@ -251,22 +251,15 @@ impl StampedMap {
 #[derive(Clone)]
 pub(in crate::experts) enum LandingMap {
     Tier(Words),
-    TierMirrored { words: Words, mirror: Arc<DeviceTableMirror>, layer_rep: usize },
     Bank { map: std::sync::Arc<StampedMap>, steps: std::sync::Arc<Steps> },
 }
 
 impl LandingMap {
-    /// A host-tier landing map whose mutations also mark `mirror`'s `tier_dev`
-    /// dirty for step-boundary H2D sync.
-    pub fn tier_mirrored(words: Words, mirror: Arc<DeviceTableMirror>, layer_rep: usize) -> Self {
-        Self::TierMirrored { words, mirror, layer_rep }
-    }
-
     /// Map `expert` to `record`, or unmap it (none), from the first step
     /// not yet begun.
     pub fn store(&self, expert: usize, record: Option<u32>) {
         match self {
-            Self::Tier(_) | Self::TierMirrored { .. } => self.store_unbegun(expert, record, None),
+            Self::Tier(_) => self.store_unbegun(expert, record, None),
             Self::Bank { steps, .. } => steps.unbegun(|at| self.store_unbegun(expert, record, Some(at))),
         }
     }
@@ -277,10 +270,6 @@ impl LandingMap {
     pub fn store_unbegun(&self, expert: usize, record: Option<u32>, at: Option<&Unbegun>) {
         match self {
             Self::Tier(tier) => tier.store(expert, record.map_or(-1, |record| record as i32)),
-            Self::TierMirrored { words, mirror, layer_rep } => {
-                words.store(expert, record.map_or(-1, |record| record as i32));
-                mirror.mark_tier_dirty(*layer_rep);
-            }
             Self::Bank { map, .. } => {
                 let at = at.expect("a stamped map is stored from the first step not yet begun");
                 match record {
@@ -299,10 +288,6 @@ impl LandingMap {
     pub fn map_reached(&self, expert: usize, record: u32, reached: Point, layer: usize) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
-            Self::TierMirrored { words, mirror, layer_rep } => {
-                words.store(expert, record as i32);
-                mirror.mark_tier_dirty(*layer_rep);
-            }
             Self::Bank { map, steps } => steps.unresolved(reached, |unresolved| map.map(expert, record as usize, unresolved.from(layer).into())),
         }
     }
@@ -317,10 +302,6 @@ impl LandingMap {
     pub fn map_from(&self, expert: usize, record: u32, from: MapStep) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
-            Self::TierMirrored { words, mirror, layer_rep } => {
-                words.store(expert, record as i32);
-                mirror.mark_tier_dirty(*layer_rep);
-            }
             Self::Bank { map, steps } => steps.unbegun(|at| map.map(expert, record as usize, from.min(at.into()))),
         }
     }
@@ -333,10 +314,6 @@ impl LandingMap {
     pub fn map_covering(&self, expert: usize, record: u32, from: MapStep) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
-            Self::TierMirrored { words, mirror, layer_rep } => {
-                words.store(expert, record as i32);
-                mirror.mark_tier_dirty(*layer_rep);
-            }
             Self::Bank { map, steps } => steps.unbegun(|at| map.map_covering(expert, record as usize, from.min(at.into()))),
         }
     }
@@ -355,10 +332,6 @@ impl LandingMap {
     pub fn unmap_from(&self, expert: usize, record: u32, from: Option<UnmapStep>) {
         match self {
             Self::Tier(tier) => tier.store(expert, -1),
-            Self::TierMirrored { words, mirror, layer_rep } => {
-                words.store(expert, -1);
-                mirror.mark_tier_dirty(*layer_rep);
-            }
             Self::Bank { map, steps } => steps.unbegun(|at| {
                 let until = if map.has_device_mirror() {
                     at.into()

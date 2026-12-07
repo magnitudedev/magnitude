@@ -2979,6 +2979,10 @@ impl Directory {
         }
         let lending = at.lending();
         let until: UnmapStep = at.into();
+        // When `map_dev` is synced only at step boundaries, mid-step unmaps are
+        // invisible to already-begun steps `< at`: reclaiming a held slot is
+        // safe only once every step `< at` has passed `v_last_visit`.
+        let mirrored = self.bank.has_device_mirror();
         let want = overflows.len();
         let victims: Vec<(Staged, usize, UnmapStep)> = if self.prompt_reads.is_empty() {
             let reuse = self.reuse_now();
@@ -3000,7 +3004,11 @@ impl Directory {
                 }
                 let from = self.bank.map_from(v_layer, v_expert);
                 let v_last_visit = self.last_visits[v_layer];
-                let unmap_until = UnmapStep::from(park.unresolved(v_last_visit));
+                let unmap_until = if mirrored {
+                    until
+                } else {
+                    UnmapStep::from(park.unresolved(v_last_visit))
+                };
                 if !park.frees(v_last_visit, from, until.step())
                     || !is_served(from, unmap_until.step(), v_last_visit, progress)
                 {
@@ -3025,7 +3033,11 @@ impl Directory {
                     continue;
                 }
                 let v_last_visit = self.last_visits[v_layer];
-                let unmap_until = UnmapStep::from(park.unresolved(v_last_visit));
+                let unmap_until = if mirrored {
+                    until
+                } else {
+                    UnmapStep::from(park.unresolved(v_last_visit))
+                };
                 for v_expert in 0..self.bank.experts(v_layer) {
                     let Some(record) = self.bank.held(v_layer, v_expert) else {
                         continue;

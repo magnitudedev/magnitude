@@ -1497,7 +1497,7 @@ impl HostRecords {
         {
             return None;
         }
-        if !immediate && !is_served(whole.from.step(), at.next(), vacating.0, progress) {
+        if !immediate && !is_served(whole.from.step(), at.next(), self.last_visits[vacating.0], progress) {
             return None;
         }
         if let Some(map) = &self.maps[vacating.0] {
