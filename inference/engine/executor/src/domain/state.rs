@@ -1198,16 +1198,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(quiet) = self.quiet() else {
             return Ok(());
         };
-        // If this group cannot reuse `IdleClass` in place and finished requests
-        // left idle `CacheKind::Spare` slabs allocated in the state pool(s),
-        // return those empty slabs to the OS before `claim_group_class` runs
-        // `admit_units`; otherwise `estimate.allocatable()` excludes those
-        // physically-held spare blocks and can needlessly step `places` down.
-        if self.idle_class.held_places().is_none_or(|held| held.get() < chunks)
-            && self.resources.ledgers().device().estimate().cache_of(crate::memory::ledger::CacheKind::Spare) > 0
-        {
-            if let Some(mut unchained) = self.unchained(bindings) {
-                let _ = self.yield_state(&mut unchained)?;
+        // If this group cannot reuse `IdleClass` in place, check whether its
+        // full-width device claim exceeds uncached room (`free - guarantee` or
+        // physical `allocatable`). Only when cache reclaim is actually needed —
+        // and finished requests left idle `CacheKind::Spare` slabs in the state
+        // pool(s) — return those empty slabs to the OS before `claim_group_class`
+        // runs `admit_units`; otherwise `admit_units` cannot shrink `StateStore`
+        // itself (`StateSlabs` is `Reclaim::Unbacked`) and would needlessly evict
+        // higher-value `CacheKind::Bank` or step `places` down. When uncached
+        // room already covers the claim, keep warm spare slabs pooled so they
+        // remain reusable (and subject to ledger relief) without unmap/remap
+        // thrash.
+        if !self.idle_class.taken() && self.idle_class.held_places().is_none_or(|held| held.get() < chunks) {
+            let est = self.resources.ledgers().device().estimate();
+            if est.cache_of(crate::memory::ledger::CacheKind::Spare) > 0 {
+                let device = self.domain.device().clone();
+                let demand = class_demand(&self.execution, &mut self.resources, &self.family, &device, chunks)?;
+                let (on_device, _) = self.resources.ledgers().placed(&device, demand);
+                let uncached_room = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
+                if on_device > uncached_room {
+                    if let Some(mut unchained) = self.unchained(bindings) {
+                        let _ = self.yield_state(&mut unchained)?;
+                    }
+                }
             }
         }
         // A closed group's idle slots, which this group's class takes up
@@ -2278,7 +2291,7 @@ impl StateSlabs {
 /// (`AllocatedResources::class_bytes`), and the graphs those slots make
 /// as they are allocated, priced by the device's graph cost beyond its
 /// budget (`graph_demand`).
-fn class_demand<F: ProgramFamily>(
+pub(super) fn class_demand<F: ProgramFamily>(
     execution: &ExecutionPlan,
     resources: &mut AllocatedResources,
     family: &F,
