@@ -15886,10 +15886,16 @@ fn routed_m1_and_m8_operand_recipes_parity() {
                 EUW: up.element(),
             });
             let gu_statics = vec![("H", h as u64), ("K", k_dec as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n)];
+            // CPU defaults `INT8 = 1` (Q8-quantized activations) for rounded packed
+            // weights (`nvfp4g16`), which carries ~0.4% Q8 quantization error vs the
+            // exact BF16/F32 reference below. Pin `INT8 = 0` on CPU to check the exact
+            // operand-recipe arithmetic within 1 BF16 ULP, and separately verify CPU's
+            // default `INT8 = 1` Q8 path stays within the standard relative-L2 bound.
+            let exact_params: &[(&'static str, u64)] = if is_cpu(device) { &[("INT8", 0)] } else { &[] };
             let gu_k = declared::prepared(
                 device,
                 &gu_entry,
-                &decode_specialization::<routed_gate_up::Entry>(device, &gu_statics, &[]),
+                &decode_specialization::<routed_gate_up::Entry>(device, &gu_statics, exact_params),
             )
             .unwrap();
             let dn_entry = routed_down::native_entry_with(routed_down::Elements {
@@ -15901,9 +15907,24 @@ fn routed_m1_and_m8_operand_recipes_parity() {
             let dn_k = declared::prepared(
                 device,
                 &dn_entry,
-                &decode_specialization::<routed_down::Entry>(device, &dn_statics, &[]),
+                &decode_specialization::<routed_down::Entry>(device, &dn_statics, exact_params),
             )
             .unwrap();
+            let cpu_q8 = (is_cpu(device) && repr == "nvfp4g16").then(|| {
+                let gu_q8 = declared::prepared(
+                    device,
+                    &gu_entry,
+                    &decode_specialization::<routed_gate_up::Entry>(device, &gu_statics, &[]),
+                )
+                .unwrap();
+                let dn_q8 = declared::prepared(
+                    device,
+                    &dn_entry,
+                    &decode_specialization::<routed_down::Entry>(device, &dn_statics, &[]),
+                )
+                .unwrap();
+                (gu_q8, dn_q8)
+            });
             let policy = i32_tensor(device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
 
             for &m_rows in m_list {
@@ -16012,6 +16033,59 @@ fn routed_m1_and_m8_operand_recipes_parity() {
                 assert_eq!(dnf, 0, "{:?} M={m_rows} {repr} down non-finite", device.backend());
                 assert!(pr <= 1.0, "{:?} M={m_rows} {repr} gate_up r_bf16={pr:.4}", device.backend());
                 assert!(dr <= 1.0, "{:?} M={m_rows} {repr} down r_bf16={dr:.4}", device.backend());
+                if let Some((gu_q8, dn_q8)) = &cpu_q8 {
+                    let q8_prod_t = gu_q8
+                        .call(
+                            &charges,
+                            routed_gate_up::Args {
+                                normalized: &norm_t,
+                                routes: &routes_t,
+                                sources: &no_sources(device, m_rows as u64, k_dec as u64),
+                                expert_gate: &gate,
+                                expert_up: &up,
+                                tier_gate: &no_tier(&gate),
+                                tier_up: &no_tier(&up),
+                                activation: 0,
+                                glu_limit: &glu_limit,
+                                gate_scale: &gate_scale,
+                                up_scale: &up_scale,
+                            },
+                        )
+                        .unwrap()
+                        .value;
+                    let q8_out_t = dn_q8
+                        .call(
+                            &charges,
+                            routed_down::Args {
+                                base: &base_t,
+                                product: &q8_prod_t,
+                                routes: &routes_t,
+                                sources: &no_sources(device, m_rows as u64, k_dec as u64),
+                                weights: &weights_t,
+                                expert_down: &down,
+                                tier_down: &no_tier(&down),
+                                policy: &policy,
+                            },
+                        )
+                        .unwrap()
+                        .value;
+                    let got_q8_prod = read_bf16(&q8_prod_t);
+                    let got_q8_out = read_f32(&q8_out_t);
+                    assert_arithmetic(
+                        &format!("Cpu M={m_rows} {repr} INT8=1 gate_up"),
+                        &got_q8_prod,
+                        &ref_prod,
+                        true,
+                        &[],
+                    );
+                    assert_arithmetic(
+                        &format!("Cpu M={m_rows} {repr} INT8=1 down"),
+                        &got_q8_out,
+                        &ref_out,
+                        true,
+                        &[],
+                    );
+                }
             }
         }
         }

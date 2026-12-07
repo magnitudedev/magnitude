@@ -90,7 +90,7 @@ fn routed_experts_grids<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, _group:
     pack_grid[2] = 1;
 }
 
-/// Packs each used block's gathered activation rows (`live >= 8`) into shared
+/// Packs each used block's gathered activation rows (`live > 0`) into shared
 /// `expand_a_tiles` ONCE per block so every output tile in
 /// `routed_experts_expand` streams the pre-packed BF16 A-tiles without
 /// repeating activation packing.
@@ -124,7 +124,7 @@ fn routed_experts_pack_expand<L: Isa, E: Elements>(
     }
     let order = cx.arg_order().row([block, 0]);
     let live = routed::block_rows(order);
-    if live < 8 {
+    if live == 0 {
         return;
     }
     // SAFETY: the form launch wrote every row of the window before this launch;
@@ -185,7 +185,8 @@ fn routed_experts_expand<L: Isa, E: Elements>(
         cx.arg_expert_down().operand_recipe(),
     );
     let live = routed::block_rows(order);
-    let bf16_ok = live >= 8
+    let bf16_ok = live > 0
+        && cx.dim_t() >= 8
         && cx.param_int8() == 1
         && cx.param_bf16_tiles() == 1
         && seismic::cpu::amx::available();
@@ -313,7 +314,8 @@ fn routed_experts_down<L: Isa, E: Elements>(
     let output = cx.result_0();
     let order = cx.arg_order().row([block, 0]);
     let live = routed::block_rows(order);
-    if live >= 8
+    if live > 0
+        && cx.dim_t() >= 8
         && cx.param_int8() == 1
         && cx.param_bf16_tiles() == 1
         && down.quantized()

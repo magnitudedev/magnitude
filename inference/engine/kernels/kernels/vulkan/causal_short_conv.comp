@@ -44,6 +44,11 @@ void causal_sconv_convolve(int row, uint64_t channel) {
         return;
     }
     const versions_slot slot = versions_slot_of(slot_index);
+    if (row < slot.lo) {
+        if (!accumulate)
+            out_put(out_buf, elem, 0.0);
+        return;
+    }
     const Out source = versions_out_bank(window, slot.source, SEISMIC_WINDOW_STRIDE_0);
     const int local = row - slot.lo;
     const uint hd = uint(SEISMIC_DIM_HD);

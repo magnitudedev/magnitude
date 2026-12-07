@@ -1606,6 +1606,15 @@ pub(crate) fn device_defaults(
         return implementation;
     };
     if !seismic_native_cpu::Tier::detected().is_some_and(|tier| tier.quantized_dots() > 0) {
+        for parameter in &mut implementation.params {
+            if parameter.role == NativeParameterRole::Declared
+                && parameter.form
+                && parameter.name == "INT8"
+                && parameter.values.contains(&0)
+            {
+                parameter.default = NativeDefault::Value(NativeNatExpr::Constant(0));
+            }
+        }
         return implementation;
     }
     let packed = bindings.iter().any(|(_, representation)| {
