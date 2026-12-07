@@ -128,6 +128,16 @@ pub enum BuildError {
         entry: String,
         kernel: String,
     },
+    /// A CUDA launch whose block size may exceed 256 threads omits
+    /// `__launch_bounds__` (or `WRITTEN_GRID_LAUNCH_BOUNDS` for a written grid),
+    /// allowing `ptxas` to allocate more registers per thread than the block size
+    /// permits and cap `CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` below the launch.
+    CudaLaunchBoundsMissing {
+        entry: String,
+        kernel: String,
+        max_threads: Option<u64>,
+        written_grid: bool,
+    },
     /// A CPU library file or CPU native signature the generated Rust cannot
     /// express.
     CpuNative {
@@ -196,6 +206,29 @@ impl std::fmt::Display for BuildError {
                 f,
                 "native Vulkan implementation of `{entry}` launches `{kernel}`, but its source defines no `void {kernel}()`"
             ),
+            Self::CudaLaunchBoundsMissing {
+                entry,
+                kernel,
+                max_threads,
+                written_grid,
+            } => {
+                let requirement = if *written_grid {
+                    "`WRITTEN_GRID_LAUNCH_BOUNDS`"
+                } else {
+                    "`__launch_bounds__`"
+                };
+                let limit = internals::CUDA_UNBOUNDED_THREADS_LIMIT;
+                match max_threads {
+                    Some(threads) => write!(
+                        f,
+                        "native CUDA implementation of `{entry}` launches `{kernel}` with up to {threads} threads per block (> {limit}), but its source omits {requirement}"
+                    ),
+                    None => write!(
+                        f,
+                        "native CUDA implementation of `{entry}` launches `{kernel}` with an unbounded block size (may exceed {limit} threads), but its source omits {requirement}"
+                    ),
+                }
+            }
             Self::CpuNative { path, reason } => {
                 write!(f, "CPU native source {}: {reason}", path.display())
             }
@@ -720,7 +753,7 @@ mod internals {
                 match dialect {
                     SourceDialect::Metal => validate_metal_buffer_slots(entry, definition, &mut violations),
                     SourceDialect::Vulkan => validate_vulkan_kernels(entry, definition, source, &mut violations),
-                    SourceDialect::Cuda => {}
+                    SourceDialect::Cuda => validate_cuda_launch_bounds(entry, definition, source, &mut violations),
                 }
             }
             if any {
@@ -814,6 +847,14 @@ mod internals {
 
     /// Metal's per-stage buffer argument table size.
     const METAL_BUFFER_SLOTS: usize = 31;
+
+    /// CUDA guarantees 65,536 32-bit registers per block across SM_70..SM_120 and
+    /// at most 255 registers per thread (allocated in 8-register granules = 256).
+    /// Blocks of at most 256 threads always fit (`256 * 256 == 65,536`); any wider
+    /// block can exceed the register budget unless the kernel declares
+    /// `__launch_bounds__` so `ptxas` caps registers per thread and cannot drop
+    /// `CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` below the launch's thread count.
+    pub(super) const CUDA_UNBOUNDED_THREADS_LIMIT: u64 = 256;
 
     /// The typed group-memory views of the Vulkan prefix
     /// (`seismic_runtime`'s `VULKAN_SHARED_VIEWS`), as `SEISMIC_SHARED_<view>`.
@@ -1267,6 +1308,255 @@ mod internals {
                 });
             }
         }
+    }
+
+    fn validate_cuda_launch_bounds(
+        entry: &EntryInfo,
+        definition: &NativeImplementation,
+        source: &str,
+        violations: &mut Vec<BuildError>,
+    ) {
+        use seismic_lang::native_source::{tokens, TokenKind};
+        let toks: Vec<_> = tokens(source).collect();
+        for launch in &definition.launches {
+            let param_range = |name: &str| {
+                launch
+                    .params
+                    .iter()
+                    .chain(&definition.params)
+                    .find(|param| param.name == name)
+                    .and_then(|param| {
+                        let min = *param.values.iter().min()?;
+                        let max = *param.values.iter().max()?;
+                        Some((min, max))
+                    })
+            };
+            let max_threads = launch.group_extent.iter().try_fold(1u64, |product, axis| {
+                let (_, hi) = cuda_nat_bounds(axis, &param_range);
+                match (product, hi) {
+                    (0, _) | (_, Some(0)) => Some(0),
+                    (p, Some(h)) => p.checked_mul(h),
+                    _ => None,
+                }
+            });
+            if max_threads.is_some_and(|max| max <= CUDA_UNBOUNDED_THREADS_LIMIT) {
+                continue;
+            }
+            let written_grid = launch.grid.is_some();
+            let has_bounds = if written_grid {
+                toks.iter().any(|token| {
+                    token.kind == TokenKind::Identifier
+                        && token.text == "WRITTEN_GRID_LAUNCH_BOUNDS"
+                })
+            } else {
+                cuda_kernel_has_launch_bounds(&toks, &launch.kernel)
+            };
+            if !has_bounds {
+                violations.push(BuildError::CudaLaunchBoundsMissing {
+                    entry: entry.name.clone(),
+                    kernel: launch.kernel.clone(),
+                    max_threads,
+                    written_grid,
+                });
+            }
+        }
+    }
+
+    /// Inclusive `(lower, upper)` bounds on a CUDA launch expression, returning
+    /// `None` for an unbounded end. Conservative on the upper end so any launch
+    /// that may exceed [`CUDA_UNBOUNDED_THREADS_LIMIT`] requires `__launch_bounds__`.
+    fn cuda_nat_bounds(
+        expr: &seismic_lang::checked::NativeNatExpr,
+        param_range: &impl Fn(&str) -> Option<(u64, u64)>,
+    ) -> (Option<u64>, Option<u64>) {
+        use seismic_lang::checked::NativeNatExpr;
+        match expr {
+            NativeNatExpr::Constant(value) => (Some(*value), Some(*value)),
+            NativeNatExpr::Parameter(name) => match param_range(name) {
+                Some((lo, hi)) => (Some(lo), Some(hi)),
+                None => (Some(0), None),
+            },
+            NativeNatExpr::Dimension(_) | NativeNatExpr::Element(..) | NativeNatExpr::Device(_) => {
+                (Some(0), None)
+            }
+            NativeNatExpr::Add(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                (
+                    alo.and_then(|x| blo.and_then(|y| x.checked_add(y))),
+                    ahi.and_then(|x| bhi.and_then(|y| x.checked_add(y))),
+                )
+            }
+            NativeNatExpr::Sub(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo
+                    .and_then(|x| bhi.map(|y| x.saturating_sub(y)))
+                    .or(Some(0));
+                let hi = ahi.map(|x| x.saturating_sub(blo.unwrap_or(0)));
+                (lo, hi)
+            }
+            NativeNatExpr::Mul(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo.and_then(|x| blo.and_then(|y| x.checked_mul(y)));
+                let hi = match (ahi, bhi) {
+                    (Some(0), _) | (_, Some(0)) => Some(0),
+                    (Some(x), Some(y)) => x.checked_mul(y),
+                    _ => None,
+                };
+                (lo, hi)
+            }
+            NativeNatExpr::Div(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo
+                    .and_then(|x| bhi.filter(|&y| y > 0).map(|y| x / y))
+                    .or(Some(0));
+                let hi = ahi.map(|x| match blo {
+                    Some(y) if y > 0 => x / y,
+                    _ => x,
+                });
+                (lo, hi)
+            }
+            NativeNatExpr::CeilDiv(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo
+                    .and_then(|x| bhi.filter(|&y| y > 0).map(|y| x.div_ceil(y)))
+                    .or(Some(0));
+                let hi = ahi.map(|x| match blo {
+                    Some(y) if y > 0 => x.div_ceil(y),
+                    _ => x,
+                });
+                (lo, hi)
+            }
+            NativeNatExpr::Rem(a, b) => {
+                let (_, ahi) = cuda_nat_bounds(a, param_range);
+                let (_, bhi) = cuda_nat_bounds(b, param_range);
+                let hi = match (ahi, bhi) {
+                    (Some(x), Some(y)) if y > 0 => Some(x.min(y - 1)),
+                    (_, Some(y)) if y > 0 => Some(y - 1),
+                    (Some(x), None) => Some(x),
+                    _ => None,
+                };
+                (Some(0), hi)
+            }
+            NativeNatExpr::Min(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo.and_then(|x| blo.map(|y| x.min(y)));
+                let hi = match (ahi, bhi) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                };
+                (lo, hi)
+            }
+            NativeNatExpr::Max(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = match (alo, blo) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                };
+                let hi = ahi.and_then(|x| bhi.map(|y| x.max(y)));
+                (lo, hi)
+            }
+        }
+    }
+
+    /// Whether every `__global__` definition of `kernel` in `toks` carries a
+    /// `__launch_bounds__(...)` attribute (placed before `__global__`, between
+    /// `__global__` and `void`, or between `void` and `kernel`).
+    fn cuda_kernel_has_launch_bounds(
+        toks: &[seismic_lang::native_source::Token<'_>],
+        kernel: &str,
+    ) -> bool {
+        use seismic_lang::native_source::TokenKind;
+        let skip_launch_bounds = |start: usize| -> (usize, bool) {
+            if toks.get(start).is_some_and(|t| {
+                t.kind == TokenKind::Identifier && t.text == "__launch_bounds__"
+            }) && toks
+                .get(start + 1)
+                .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == "(")
+            {
+                let mut depth = 0usize;
+                let mut i = start + 1;
+                while i < toks.len() {
+                    if toks[i].kind == TokenKind::Punctuator {
+                        if toks[i].text == "(" {
+                            depth += 1;
+                        } else if toks[i].text == ")" {
+                            depth -= 1;
+                            if depth == 0 {
+                                return (i + 1, true);
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            (start, false)
+        };
+        let preceded_by_launch_bounds = |global_index: usize| -> bool {
+            if global_index < 3
+                || toks[global_index - 1].kind != TokenKind::Punctuator
+                || toks[global_index - 1].text != ")"
+            {
+                return false;
+            }
+            let mut depth = 0usize;
+            let mut i = global_index - 1;
+            loop {
+                if toks[i].kind == TokenKind::Punctuator {
+                    if toks[i].text == ")" {
+                        depth += 1;
+                    } else if toks[i].text == "(" {
+                        depth -= 1;
+                        if depth == 0 {
+                            return i > 0
+                                && toks[i - 1].kind == TokenKind::Identifier
+                                && toks[i - 1].text == "__launch_bounds__";
+                        }
+                    }
+                }
+                if i == 0 {
+                    return false;
+                }
+                i -= 1;
+            }
+        };
+
+        let mut definitions = 0usize;
+        for (index, token) in toks.iter().enumerate() {
+            if token.kind != TokenKind::Identifier || token.text != "__global__" {
+                continue;
+            }
+            let (after_global, lb_after_global) = skip_launch_bounds(index + 1);
+            if !toks
+                .get(after_global)
+                .is_some_and(|t| t.kind == TokenKind::Identifier && t.text == "void")
+            {
+                continue;
+            }
+            let (after_void, lb_after_void) = skip_launch_bounds(after_global + 1);
+            if !toks
+                .get(after_void)
+                .is_some_and(|t| t.kind == TokenKind::Identifier && t.text == kernel)
+                || !toks
+                    .get(after_void + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == "(")
+            {
+                continue;
+            }
+            definitions += 1;
+            if !(preceded_by_launch_bounds(index) || lb_after_global || lb_after_void) {
+                return false;
+            }
+        }
+        definitions > 0
     }
 
     fn native_abi_symbols(
@@ -4975,6 +5265,108 @@ mod native_tests {
             BuildError::NativeAbi { symbol, .. } => assert_eq!(symbol, "SEISMIC_TUNE_WIDTH"),
             other => panic!("unexpected error: {other}"),
         }
+        fs::remove_dir_all(&root).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn cuda_launches_above_256_threads_require_launch_bounds() {
+        let root = fixture("cuda-launch-bounds");
+        fs::create_dir_all(root.join("native")).expect("native directory");
+        let source = root.join("ops.seismic");
+        let cuda = root.join("native/scale.cu");
+        let build = |name: &str| {
+            Build::new("fixture")
+                .source(&source)
+                .std(false)
+                .out_dir(root.join(name))
+                .run()
+                .map_err(first_violation)
+        };
+
+        // 1. Fixed 1024-thread block without __launch_bounds__ is rejected.
+        fs::write(
+            &source,
+            "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cuda from \"native/scale.cu\":\n    launch scale:\n        threadgroups (ceil_div(N, 1024), 1, 1)\n        threads_per_threadgroup (1024, 1, 1)\n",
+        )
+        .expect("Seismic fixture");
+        fs::write(&cuda, "extern \"C\" __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n")
+            .expect("CUDA fixture");
+        match build("reject-1024").expect_err("1024-thread launch without __launch_bounds__ is rejected") {
+            BuildError::CudaLaunchBoundsMissing {
+                entry,
+                kernel,
+                max_threads,
+                written_grid,
+            } => {
+                assert_eq!(entry, "scale");
+                assert_eq!(kernel, "scale");
+                assert_eq!(max_threads, Some(1024));
+                assert!(!written_grid);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // 2. All three legal CUDA placements of __launch_bounds__ are accepted.
+        for (label, decl) in [
+            (
+                "after-void",
+                "extern \"C\" __global__ void __launch_bounds__(1024) scale(SEISMIC_KERNEL_PARAMS) {}\n",
+            ),
+            (
+                "before-global",
+                "extern \"C\" __launch_bounds__(1024, 1) __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n",
+            ),
+            (
+                "after-global",
+                "extern \"C\" __global__ __launch_bounds__(1024) void scale(SEISMIC_KERNEL_PARAMS) {}\n",
+            ),
+        ] {
+            fs::write(&cuda, decl).expect("CUDA fixture");
+            build(label).unwrap_or_else(|e| panic!("{label} should pass: {e}"));
+        }
+
+        // 3. Tuned WIDTH in [256, 512] requires __launch_bounds__, while <= 256 does not.
+        fs::write(
+            &source,
+            "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cuda from \"native/scale.cu\":\n    params (WIDTH in [256, 512] default 256)\n    launch scale:\n        threadgroups (ceil_div(N, WIDTH), 1, 1)\n        threads_per_threadgroup (WIDTH, 1, 1)\n",
+        )
+        .expect("Seismic fixture");
+        fs::write(&cuda, "extern \"C\" __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n")
+            .expect("CUDA fixture");
+        match build("reject-width-512").expect_err("WIDTH up to 512 without __launch_bounds__ is rejected") {
+            BuildError::CudaLaunchBoundsMissing { max_threads, .. } => {
+                assert_eq!(max_threads, Some(512));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        fs::write(
+            &cuda,
+            "extern \"C\" __global__ void __launch_bounds__(SEISMIC_TUNE_WIDTH) scale(SEISMIC_KERNEL_PARAMS) {}\n",
+        )
+        .expect("CUDA fixture");
+        build("accept-width-512").expect("WIDTH with __launch_bounds__(SEISMIC_TUNE_WIDTH) passes");
+
+        // 4. Dimension-dependent unbounded block size requires __launch_bounds__.
+        fs::write(
+            &source,
+            "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cuda from \"native/scale.cu\":\n    static (N)\n    launch scale:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (N, 1, 1)\n",
+        )
+        .expect("Seismic fixture");
+        fs::write(&cuda, "extern \"C\" __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n")
+            .expect("CUDA fixture");
+        match build("reject-unbounded").expect_err("unbounded thread count without __launch_bounds__ is rejected") {
+            BuildError::CudaLaunchBoundsMissing { max_threads, .. } => {
+                assert_eq!(max_threads, None);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        fs::write(
+            &cuda,
+            "extern \"C\" __global__ void __launch_bounds__(SEISMIC_DIM_N) scale(SEISMIC_KERNEL_PARAMS) {}\n",
+        )
+        .expect("CUDA fixture");
+        build("accept-unbounded").expect("unbounded thread count with __launch_bounds__ passes");
+
         fs::remove_dir_all(&root).expect("remove fixture directory");
     }
 

@@ -139,7 +139,7 @@ extern "C" __global__ void __launch_bounds__(attention::prefill::MMA_THREADS, 1)
         PREFILL_BLOCK(), SELECTION(), PICKED());
 }
 
-extern "C" __global__ void attention_prefill_merge(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(attention::W) attention_prefill_merge(SEISMIC_KERNEL_PARAMS) {
     int tile_group = 1;
     if constexpr (attention::G > attention::prefill::WARPS * 8 && attention::G % 8 == 0 &&
                   SEISMIC_DIM_B == 0 && SEISMIC_DIM_KS == 0) {
@@ -150,7 +150,7 @@ extern "C" __global__ void attention_prefill_merge(SEISMIC_KERNEL_PARAMS) {
 }
 
 // The output rotary (RO = 1): block (row, query head), thread per pair.
-extern "C" __global__ void attention_prefill_rotate(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(attention::P > 0 ? attention::P : 1) attention_prefill_rotate(SEISMIC_KERNEL_PARAMS) {
     attention::prefill::output_rotary(ATTENTION_INPUTS(), SEISMIC_RESULT_0_OUT, blockIdx.x,
                                       static_cast<int>(blockIdx.y), static_cast<int>(threadIdx.x));
 }

@@ -7,7 +7,7 @@
 #include "../streaming/round.hpp"
 #include "../streaming/scratch_request.hpp"
 
-extern "C" __global__ void routed_scratch_request(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(SEISMIC_CONST_REQUEST_THREADS) routed_scratch_request(SEISMIC_KERNEL_PARAMS) {
     __shared__ int counts[SEISMIC_DIM_E];
     streaming_scratch_request(reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)),
                               reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_STEP)),

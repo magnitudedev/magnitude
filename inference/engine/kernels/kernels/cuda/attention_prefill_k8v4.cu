@@ -191,7 +191,7 @@ extern "C" __global__ void __launch_bounds__(attention::prefill::MMA_THREADS + a
         SELECTION());
 }
 
-extern "C" __global__ void attention_prefill_k8v4_merge(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(attention::W) attention_prefill_k8v4_merge(SEISMIC_KERNEL_PARAMS) {
     attention::prefill::merge_partitions(ATTENTION_INPUTS(), SPLIT(), SEISMIC_RESULT_0_OUT);
 }
 

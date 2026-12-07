@@ -230,7 +230,7 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32)
 #endif
 
 
-extern "C" __global__ void attention_decode_merge(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(attention::W) attention_decode_merge(SEISMIC_KERNEL_PARAMS) {
     constexpr int Q_TILE =
         SEISMIC_TUNE_MATRIX ? ((SEISMIC_TUNE_WARPS * 16 / SEISMIC_DIM_G) > 0 ? (SEISMIC_TUNE_WARPS * 16 / SEISMIC_DIM_G) : 1) : 1;
     const int row_slices = static_cast<int>((SEISMIC_DIM_M + Q_TILE - 1) / Q_TILE);
