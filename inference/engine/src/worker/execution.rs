@@ -516,6 +516,11 @@ fn is_sharded_state_pressure_error(err: &str) -> bool {
         || err.contains("state capacity requires")
         || err.contains("slab")
         || err.contains("exhausted")
+        || err.contains("the driver refused an allocation")
+        || err.contains("allocate output slot")
+        || err.contains("workspace arena")
+        || err.contains("out of memory")
+        || err.contains("allocate sharded")
 }
 
 /// Apply `retention` to `generation`, look up any reusable `MeshCheckpoint`
@@ -682,14 +687,14 @@ fn retain_sharded_checkpoint(
     point: CachePoint,
     held: impl FnOnce(&PrefixCache<MeshCheckpoint>) -> BTreeSet<u64>,
     occupied_bytes: impl Fn() -> u64,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let position = seq.position();
     if position != generation.resident_position() {
         return Err("cached mesh prefix state differs from its generation position".into());
     }
     let path = PrefixPath::of(generation);
     if position < prefix_cache.thresholds().min_prefix_hit || !path.exact_boundary(position) {
-        return Ok(());
+        return Ok(0);
     }
     let outcome = prefix_cache.retain(
         path,
@@ -698,11 +703,13 @@ fn retain_sharded_checkpoint(
         seq.checkpoint(),
         MethodCheckpoint::Plain,
     )?;
-    if outcome.inserted() {
+    let evicted = if outcome.inserted() {
         let held_set = held(prefix_cache);
-        prefix_cache.release_beyond_workload(&held_set, occupied_bytes);
-    }
-    Ok(())
+        prefix_cache.release_beyond_workload(&held_set, occupied_bytes)
+    } else {
+        0
+    };
+    Ok(evicted)
 }
 
 /// Release physical sequence state and signal request retirement to the
@@ -972,6 +979,8 @@ pub(crate) trait ShardedExecutorOps {
     fn supports_drafter(&self) -> bool;
     fn drafter_domain_id(&self) -> Option<ResourceDomainId>;
     fn mesh_state_occupied_bytes(&self) -> u64;
+    fn reclaim_state_pools(&mut self) -> u64;
+    fn reclaim_under_pressure(&mut self) -> u64;
     fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation>;
     fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading>;
     fn create_sequence(&mut self) -> Result<MeshSequenceState, String>;
@@ -1062,6 +1071,12 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
 
     fn mesh_state_occupied_bytes(&self) -> u64 {
         ShardedMeshExecutor::mesh_state_occupied_bytes(self)
+    }
+    fn reclaim_state_pools(&mut self) -> u64 {
+        ShardedMeshExecutor::reclaim_state_pools(self)
+    }
+    fn reclaim_under_pressure(&mut self) -> u64 {
+        ShardedMeshExecutor::reclaim_under_pressure(self)
     }
 
     fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> {
@@ -1261,7 +1276,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         let Some(seq) = req.seq.as_ref() else {
             return;
         };
-        let Some(executor) = self.executor.as_ref() else {
+        let Some(executor) = self.executor.as_mut() else {
             return;
         };
         // Drafter-enabled executors require matching `head_seq` checkpoints;
@@ -1270,15 +1285,21 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             return;
         }
         let active = &self.active;
-        let occupied = || executor.mesh_state_occupied_bytes();
-        let _ = retain_sharded_checkpoint(
-            &mut self.prefix_cache,
-            &req.generation,
-            seq,
-            point,
-            |cache| Self::held_entries_with(cache, active, Some(req)),
-            occupied,
-        );
+        let evicted = {
+            let occupied = || executor.mesh_state_occupied_bytes();
+            retain_sharded_checkpoint(
+                &mut self.prefix_cache,
+                &req.generation,
+                seq,
+                point,
+                |cache| Self::held_entries_with(cache, active, Some(req)),
+                occupied,
+            )
+            .unwrap_or(0)
+        };
+        if evicted > 0 {
+            executor.reclaim_state_pools();
+        }
     }
 
     fn flush_all_pending(&mut self) {
@@ -1365,6 +1386,11 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         }
         req.sender.fail(RequestError::Input(err));
         retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+        if self.active.is_empty() && self.prefix_cache.len() == 0 {
+            if let Some(executor) = self.executor.as_mut() {
+                executor.reclaim_state_pools();
+            }
+        }
         if self.has_runnable_request() {
             self.wakes.completion().complete();
         }
@@ -1395,6 +1421,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
         let verify_res = {
             let mut cur_seq = seq;
+            let mut reclaimed_pressure = false;
             loop {
                 match executor.step_verify_with_conditioning(
                     cur_seq,
@@ -1414,6 +1441,13 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                             let mut held = Self::held_entries_with(prefix_cache, active, None);
                             held.extend(req_held_ids.iter().copied());
                             if prefix_cache.evict_one(&held) {
+                                executor.reclaim_state_pools();
+                                cur_seq = seq_back;
+                                continue;
+                            }
+                            if !reclaimed_pressure {
+                                reclaimed_pressure = true;
+                                executor.reclaim_under_pressure();
                                 cur_seq = seq_back;
                                 continue;
                             }
@@ -1516,6 +1550,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
         let step_res = {
             let mut cur_seq = seq;
+            let mut reclaimed_pressure = false;
             loop {
                 match executor.step_tokens_with_work_recoverable(
                     cur_seq,
@@ -1531,6 +1566,13 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                             let mut held = Self::held_entries_with(prefix_cache, active, None);
                             held.extend(req_held_ids.iter().copied());
                             if prefix_cache.evict_one(&held) {
+                                executor.reclaim_state_pools();
+                                cur_seq = seq_back;
+                                continue;
+                            }
+                            if !reclaimed_pressure {
+                                reclaimed_pressure = true;
+                                executor.reclaim_under_pressure();
                                 cur_seq = seq_back;
                                 continue;
                             }
@@ -1663,6 +1705,11 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                     ready_timings,
                 );
                 retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+                if self.active.is_empty() && self.prefix_cache.len() == 0 {
+                    if let Some(executor) = self.executor.as_mut() {
+                        executor.reclaim_state_pools();
+                    }
+                }
             } else {
                 // Output queue is still full: keep request active until every
                 // buffered token is delivered, NEVER dropping tokens or
@@ -1960,6 +2007,9 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                         && self.prefix_cache.evict_one(&held)
                     {}
                 }
+                if let Some(executor) = self.executor.as_mut() {
+                    executor.reclaim_under_pressure();
+                }
             }
             Event::ReleaseMeasurementRoom => {
                 self.measurement_room_claim = None;
@@ -2100,6 +2150,14 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         };
 
         let forward = started.round_forward();
+        if forward.prime.is_some() {
+            req.generation = started.abandon();
+            return self.fail_active_request(
+                req,
+                "sharded execution requires deferred prefill priming; inline device priming is unsupported"
+                    .into(),
+            );
+        }
         let tokens_i32: Vec<i32> = forward.tokens.iter().map(|t| t.0 as i32).collect();
         let committed_rows = forward.committed;
         let acceptable_rows = tokens_i32.len().saturating_sub(committed_rows);
@@ -4390,6 +4448,12 @@ mod tests {
             fn mesh_state_occupied_bytes(&self) -> u64 {
                 self.inner.mesh_state_occupied_bytes()
             }
+            fn reclaim_state_pools(&mut self) -> u64 {
+                self.inner.reclaim_state_pools()
+            }
+            fn reclaim_under_pressure(&mut self) -> u64 {
+                self.inner.reclaim_under_pressure()
+            }
             fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> {
                 self.inner.store_allocations()
             }
@@ -4855,5 +4919,730 @@ mod tests {
             }
             Err((_, err)) => panic!("decode start_round failed: {err}"),
         }
+    }
+
+    /// Regression test (BUG-058): `ShardedExecutionOwner` with deferred prefill
+    /// priming keeps rank-0 `head_seq` locked in step with `DrafterState` across:
+    /// 1. Single-chunk multi-token prefill (`prompt_len = 70` -> primed `0..69`)
+    ///    for BOTH `DFlash` (DFlash2) and embedded `Mtp`, followed by multiple
+    ///    speculative draft + verify + partial-acceptance decode steps;
+    /// 2. Multi-chunk prefill (`prompt_len = 140`, chunked `64 + 64 + 12` with
+    ///    `max_entry_rows = 32` -> multi-flush priming `0 -> 32 -> 64 -> 96 ->
+    ///    128 -> 139`), followed by speculative decode;
+    /// 3. Structural guard: a misconfigured non-deferred drafter `Method` is
+    ///    rejected cleanly BEFORE desyncing `head_seq`, retiring both `seq` and
+    ///    `head_seq` with zero leaked sequence handles.
+    #[test]
+    fn sharded_owner_deferred_prefill_priming_dflash2_and_mtp_multi_chunk_speculative_decode() {
+        use magnitude_artifacts::InputLayout;
+        use magnitude_family_contracts::PreparedModelInput;
+        use magnitude_generation::{
+            DFlash, EndOfGeneration, GenerationSeed, MethodChoice, Mtp, Options, Sampling, Shaping,
+        };
+        use magnitude_scheduler::publication::Publication;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        struct StrictDrafterHarness {
+            inner: Box<magnitude_executor::ShardedMeshExecutor>,
+            head_store: std::rc::Rc<magnitude_state::StateStore>,
+            head_bindings: magnitude_state::StoreBindings,
+            active_seqs: Arc<AtomicUsize>,
+            drafter_steps: usize,
+            priming_steps: usize,
+            proposing_steps: usize,
+            verify_steps: usize,
+            max_head_entry_rows: usize,
+        }
+
+        impl StrictDrafterHarness {
+            fn new(
+                inner: Box<magnitude_executor::ShardedMeshExecutor>,
+                max_head_entry_rows: usize,
+                active_seqs: Arc<AtomicUsize>,
+            ) -> Self {
+                let catalog = seismic::Devices::discover(&[]).unwrap();
+                let (cpu, _) = seismic::testing::open_backend_tallied(
+                    &catalog,
+                    seismic::BackendName::Cpu,
+                    Default::default(),
+                )
+                .unwrap();
+                let charges = seismic::Charges::tally(&cpu);
+                let pool_charges = seismic::PoolCharges::one(&charges);
+                let granule = 64 * 1024u64;
+                let history_pool = seismic::Pool::open(
+                    &pool_charges,
+                    seismic::Contract::DeviceOnly,
+                    granule,
+                    granule * 16,
+                )
+                .expect("head pool");
+                let (head_store, head_bindings) = magnitude_state::StateStore::new(
+                    &charges,
+                    magnitude_state::StatePools {
+                        history: history_pool,
+                        recurrent: None,
+                    },
+                    2048,
+                    2048,
+                    Vec::new(),
+                    Vec::new(),
+                    magnitude_state::BankCapacity {
+                        active: 2,
+                        in_flight: 2,
+                        retained: 0,
+                    },
+                )
+                .expect("head store");
+                Self {
+                    inner,
+                    head_store,
+                    head_bindings,
+                    active_seqs,
+                    drafter_steps: 0,
+                    priming_steps: 0,
+                    proposing_steps: 0,
+                    verify_steps: 0,
+                    max_head_entry_rows,
+                }
+            }
+        }
+
+        impl ShardedExecutorOps for StrictDrafterHarness {
+            fn is_quarantined(&self) -> bool {
+                self.inner.is_quarantined()
+            }
+            fn hidden(&self) -> u64 {
+                self.inner.hidden()
+            }
+            fn supports_vision(&self) -> bool {
+                false
+            }
+            fn encode_vision(
+                &mut self,
+                _: &magnitude_family_contracts::PreparedVisionInput,
+            ) -> Result<Vec<u8>, String> {
+                Err("no vision".into())
+            }
+            fn supports_drafter(&self) -> bool {
+                true
+            }
+            fn drafter_domain_id(&self) -> Option<ResourceDomainId> {
+                Some(ResourceDomainId::new("strict-drafter-rank-0").unwrap())
+            }
+            fn mesh_state_occupied_bytes(&self) -> u64 {
+                self.inner.mesh_state_occupied_bytes()
+            }
+            fn reclaim_state_pools(&mut self) -> u64 {
+                self.inner.reclaim_state_pools()
+            }
+            fn reclaim_under_pressure(&mut self) -> u64 {
+                self.inner.reclaim_under_pressure()
+            }
+            fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> {
+                self.inner.store_allocations()
+            }
+            fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading> {
+                self.inner.observe_memory()
+            }
+            fn create_sequence(&mut self) -> Result<MeshSequenceState, String> {
+                self.active_seqs.fetch_add(1, Ordering::SeqCst);
+                self.inner.create_sequence()
+            }
+            fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String> {
+                self.head_store.create().map_err(|e| e.to_string())
+            }
+            fn step_drafter(
+                &mut self,
+                head_seq: magnitude_state::SequenceState,
+                operation: &Operation,
+            ) -> Result<
+                (magnitude_state::SequenceState, magnitude_executor::Outcome),
+                (Option<magnitude_state::SequenceState>, String),
+            > {
+                let Operation::Head {
+                    tokens,
+                    position,
+                    proposals,
+                    ..
+                } = operation
+                else {
+                    return Err((Some(head_seq), "expected Operation::Head".into()));
+                };
+                // Exact invariant check from `ShardedDrafterRuntime::step`!
+                let head_pos = head_seq.position();
+                if head_pos != *position {
+                    return Err((
+                        Some(head_seq),
+                        format!(
+                            "sharded drafter head_seq position {head_pos} != operation position {position}"
+                        ),
+                    ));
+                }
+                if tokens.len() > self.max_head_entry_rows {
+                    return Err((
+                        Some(head_seq),
+                        format!(
+                            "entry rows {} exceed max_head_entry_rows {}",
+                            tokens.len(),
+                            self.max_head_entry_rows
+                        ),
+                    ));
+                }
+                let demands = head_seq.demands(tokens.len());
+                if let Err(e) = self.head_bindings.provision(&demands, 0) {
+                    return Err((Some(head_seq), e.to_string()));
+                }
+                let adv = match magnitude_state::OwnedStateAdvance::begin(head_seq, tokens.len()) {
+                    Ok(a) => a,
+                    Err((seq_back, e)) => return Err((Some(seq_back), e.to_string())),
+                };
+                let next_seq = match adv.commit(tokens.len()) {
+                    Ok(magnitude_state::OwnedAdvanceResolution::Committed(s)) => s,
+                    Ok(_) => unreachable!(),
+                    Err((seq_back, e)) => return Err((Some(seq_back), e.to_string())),
+                };
+                self.drafter_steps += 1;
+                if proposals.is_empty() {
+                    self.priming_steps += 1;
+                } else {
+                    self.proposing_steps += 1;
+                }
+                // Propose deterministic tokens (some will mismatch target -> exercises partial acceptance / rollback!).
+                let selected: Vec<magnitude_executor::Selected> = (0..proposals.len())
+                    .map(|k| {
+                        magnitude_executor::Selected::Token(TokenId(
+                            ((position + k) % 13 + 1) as u32,
+                        ))
+                    })
+                    .collect();
+                Ok((
+                    next_seq,
+                    magnitude_executor::Outcome::Head {
+                        proposals: selected,
+                        confidence: None,
+                    },
+                ))
+            }
+            fn reconcile_head_sequence(
+                &self,
+                head_seq: magnitude_state::SequenceState,
+                target_position: usize,
+            ) -> Result<magnitude_state::SequenceState, String> {
+                if head_seq.position() > target_position {
+                    head_seq.checkpoint().fork_at(target_position)
+                } else {
+                    Ok(head_seq)
+                }
+            }
+            fn step_verify_with_conditioning(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                committed: usize,
+                acceptable: usize,
+                out_rows: usize,
+                collect_full_logits: bool,
+                capture_features: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (
+                    magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                    magnitude_executor::MeshVerifyOutput,
+                ),
+                (MeshSequenceState, String),
+            > {
+                if acceptable > 0 {
+                    self.verify_steps += 1;
+                }
+                self.inner.step_verify_with_conditioning(
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    committed,
+                    acceptable,
+                    out_rows,
+                    collect_full_logits,
+                    capture_features,
+                    launch_work,
+                )
+            }
+            fn commit_verify(
+                &mut self,
+                advance: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                accepted: usize,
+            ) -> Result<MeshSequenceState, String> {
+                self.inner.commit_verify(advance, accepted)
+            }
+            fn abort_verify(
+                &mut self,
+                advance: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+            ) -> MeshSequenceState {
+                self.inner.abort_verify(advance)
+            }
+            fn step_tokens_with_work_recoverable(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                collect_full_logits: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (MeshSequenceState, magnitude_executor::MeshStepOutput),
+                (MeshSequenceState, String),
+            > {
+                self.inner.step_tokens_with_work_recoverable(
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    collect_full_logits,
+                    launch_work,
+                )
+            }
+        }
+
+        let fixture = TestShardedMmFixture::new();
+        let make_opts = |method: MethodChoice, max_tokens: usize| Options {
+            vocabulary: 32,
+            max_tokens,
+            context_limit: 256,
+            output_capacity: 32,
+            sampling: Sampling::Greedy,
+            shaping: Shaping {
+                temperature: 0.0,
+                ..Shaping::default()
+            },
+            suppressed_tokens: BTreeSet::new(),
+            stop_tokens: BTreeSet::new(),
+            seed: 0,
+            forced_quantum: 0,
+            method,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+
+        let cases: [(&str, MethodChoice, Arc<dyn Method>); 2] = [
+            (
+                "DFlash2",
+                MethodChoice::DFlash { proposals: 3 },
+                Arc::new(
+                    DFlash::new("test-dflash2", 3)
+                        .unwrap()
+                        .with_deferred_prefill_priming(32),
+                ),
+            ),
+            (
+                "MTP",
+                MethodChoice::Mtp { proposals: 2 },
+                Arc::new(
+                    Mtp::new("test-mtp", 2)
+                        .unwrap()
+                        .with_deferred_prefill_priming(32),
+                ),
+            ),
+        ];
+
+        for (label, choice, method) in cases {
+            let active_seqs = Arc::new(AtomicUsize::new(0));
+            let inner = fixture.build_executor(false, 256);
+            let harness = Box::new(StrictDrafterHarness::new(inner, 32, Arc::clone(&active_seqs)));
+            let service = ServiceLimits {
+                prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
+                decode_tokens: 16,
+                decode_share: 0.5,
+                locality_seconds: 1.0,
+                conversations: std::num::NonZeroUsize::MIN,
+            };
+            let mut owner = ShardedExecutionOwner::new(
+                harness,
+                method,
+                service,
+                Arc::new(TestShardedRecordingWakes),
+                16 << 20,
+                4,
+            );
+            let waker = Waker::from(Arc::new(TestShardedNoopWake));
+            let mut cx = Context::from_waker(&waker);
+
+            // Request 1 (`prompt_len = 70`, chunked 64 + 6) & Request 2 (`prompt_len = 140`, chunked 64 + 64 + 12)
+            for (req_idx, prompt_len) in [(1usize, 70usize), (2usize, 140usize)] {
+                let prompt: Vec<TokenId> = (0..prompt_len)
+                    .map(|i| TokenId(((i % 15) + 1) as u32))
+                    .collect();
+                let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+                let seed =
+                    GenerationSeed::new(prompt, layout, make_opts(choice, 8), None).unwrap();
+                let WorkerReply::Admitted { mut receiver, .. } = owner
+                    .command(
+                        WorkerCommand::Admit(AdmitRequest {
+                            seed,
+                            input: PreparedModelInput::continuation_only(),
+                            retention: PrefixRetention::Transient,
+                            output_capacity: 32,
+                        }),
+                        0,
+                    )
+                    .unwrap()
+                else {
+                    panic!("{label} req {req_idx}: Admit must succeed");
+                };
+
+                let mut emitted = Vec::new();
+                let mut completed = None;
+                for tick in 0..64 {
+                    owner.run(tick).unwrap();
+                    while let Poll::Ready(Some(item)) = receiver.poll_next(&mut cx) {
+                        match item {
+                            Publication::Output(toks) => emitted.extend(toks),
+                            Publication::Completed { finish, .. } => completed = Some(finish),
+                            Publication::Failed(err) => {
+                                panic!("{label} req {req_idx} failed unexpectedly: {err:?}")
+                            }
+                        }
+                    }
+                    if completed.is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    completed,
+                    Some(FinishReason::Length),
+                    "{label} req {req_idx} (prompt_len={prompt_len}) must finish cleanly"
+                );
+                assert_eq!(
+                    emitted.len(),
+                    8,
+                    "{label} req {req_idx} must emit all 8 tokens"
+                );
+                assert!(
+                    owner.active.is_empty(),
+                    "{label} req {req_idx}: retired request must leave zero active requests"
+                );
+            }
+            let exec = owner.executor.as_ref().expect("executor alive");
+            assert!(
+                exec.priming_steps >= 6,
+                "{label}: expected multi-chunk priming flushes (>= 6), got {}",
+                exec.priming_steps
+            );
+            assert!(
+                exec.proposing_steps >= 2,
+                "{label}: expected proposing drafter steps, got {}",
+                exec.proposing_steps
+            );
+            assert!(
+                exec.verify_steps >= 2,
+                "{label}: expected speculative verify steps, got {}",
+                exec.verify_steps
+            );
+            assert_eq!(
+                exec.mesh_state_occupied_bytes(),
+                0,
+                "{label}: zero target KV bytes must remain occupied after requests retire"
+            );
+        }
+
+        // Structural guard: a non-deferred drafter Method is rejected explicitly
+        // BEFORE running target prefill or desyncing head_seq.
+        let active_seqs = Arc::new(AtomicUsize::new(0));
+        let inner = fixture.build_executor(false, 256);
+        let harness = Box::new(StrictDrafterHarness::new(inner, 32, Arc::clone(&active_seqs)));
+        let non_deferred: Arc<dyn Method> = Arc::new(DFlash::new("non-deferred", 3).unwrap());
+        let service = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let mut owner = ShardedExecutionOwner::new(
+            harness,
+            non_deferred,
+            service,
+            Arc::new(TestShardedRecordingWakes),
+            16 << 20,
+            4,
+        );
+        let prompt: Vec<TokenId> = (1..=10).map(TokenId).collect();
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let seed = GenerationSeed::new(
+            prompt,
+            layout,
+            make_opts(MethodChoice::DFlash { proposals: 3 }, 4),
+            None,
+        )
+        .unwrap();
+        let WorkerReply::Admitted { mut receiver, .. } = owner
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed,
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Transient,
+                    output_capacity: 16,
+                }),
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("Admit must succeed");
+        };
+        owner.run(0).unwrap();
+        let waker = Waker::from(Arc::new(TestShardedNoopWake));
+        let mut cx = Context::from_waker(&waker);
+        match receiver.poll_next(&mut cx) {
+            Poll::Ready(Some(Publication::Failed(RequestError::Input(msg)))) => {
+                assert!(
+                    msg.contains("deferred prefill priming"),
+                    "unexpected guard error: {msg}"
+                );
+            }
+            other => panic!("expected deferred-prefill-priming guard error, got {other:?}"),
+        }
+        assert!(owner.active.is_empty());
+        assert_eq!(
+            owner.executor.as_ref().unwrap().mesh_state_occupied_bytes(),
+            0,
+            "guard failure must retire seq and leak zero KV bytes"
+        );
+    }
+
+    /// Regression test (BUG-058 Defect B): a driver allocation refusal such as
+    /// `allocate output slot: the driver refused an allocation of ...` is
+    /// classified as recoverable memory pressure, triggers `prefix_cache`
+    /// eviction + `reclaim_state_pools()` and `reclaim_under_pressure()` retry,
+    /// and completes the request cleanly instead of failing.
+    #[test]
+    fn sharded_owner_recovers_from_output_slot_driver_oom_via_reclaim_under_pressure() {
+        use magnitude_artifacts::InputLayout;
+        use magnitude_family_contracts::PreparedModelInput;
+        use magnitude_generation::GenerationSeed;
+        use magnitude_scheduler::publication::Publication;
+        use std::task::{Context, Poll, Waker};
+
+        assert!(is_sharded_state_pressure_error(
+            "allocate output slot: the driver refused an allocation of 1073741824 bytes: the device has 610861056 of its 33711521792 bytes free"
+        ));
+        assert!(is_sharded_state_pressure_error(
+            "allocate shared row-class workspace arena (134217728 B): out of memory"
+        ));
+
+        struct OomOnceExecutor {
+            inner: Box<magnitude_executor::ShardedMeshExecutor>,
+            fail_first_step: bool,
+            reclaim_pressure_calls: usize,
+            reclaim_pool_calls: usize,
+        }
+
+        impl ShardedExecutorOps for OomOnceExecutor {
+            fn is_quarantined(&self) -> bool {
+                self.inner.is_quarantined()
+            }
+            fn hidden(&self) -> u64 {
+                self.inner.hidden()
+            }
+            fn supports_vision(&self) -> bool {
+                false
+            }
+            fn encode_vision(
+                &mut self,
+                _: &magnitude_family_contracts::PreparedVisionInput,
+            ) -> Result<Vec<u8>, String> {
+                Err("no vision".into())
+            }
+            fn supports_drafter(&self) -> bool {
+                false
+            }
+            fn drafter_domain_id(&self) -> Option<ResourceDomainId> {
+                None
+            }
+            fn mesh_state_occupied_bytes(&self) -> u64 {
+                self.inner.mesh_state_occupied_bytes()
+            }
+            fn reclaim_state_pools(&mut self) -> u64 {
+                self.reclaim_pool_calls += 1;
+                self.inner.reclaim_state_pools()
+            }
+            fn reclaim_under_pressure(&mut self) -> u64 {
+                self.reclaim_pressure_calls += 1;
+                self.inner.reclaim_under_pressure()
+            }
+            fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> {
+                self.inner.store_allocations()
+            }
+            fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading> {
+                self.inner.observe_memory()
+            }
+            fn create_sequence(&mut self) -> Result<MeshSequenceState, String> {
+                self.inner.create_sequence()
+            }
+            fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String> {
+                self.inner.create_head_sequence()
+            }
+            fn step_drafter(
+                &mut self,
+                head_seq: magnitude_state::SequenceState,
+                op: &Operation,
+            ) -> Result<
+                (magnitude_state::SequenceState, magnitude_executor::Outcome),
+                (Option<magnitude_state::SequenceState>, String),
+            > {
+                self.inner.step_drafter(head_seq, op)
+            }
+            fn reconcile_head_sequence(
+                &self,
+                head_seq: magnitude_state::SequenceState,
+                pos: usize,
+            ) -> Result<magnitude_state::SequenceState, String> {
+                self.inner.reconcile_head_sequence(head_seq, pos)
+            }
+            fn step_verify_with_conditioning(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                committed: usize,
+                acceptable: usize,
+                out_rows: usize,
+                collect_full_logits: bool,
+                capture_features: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (
+                    magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                    magnitude_executor::MeshVerifyOutput,
+                ),
+                (MeshSequenceState, String),
+            > {
+                self.inner.step_verify_with_conditioning(
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    committed,
+                    acceptable,
+                    out_rows,
+                    collect_full_logits,
+                    capture_features,
+                    launch_work,
+                )
+            }
+            fn commit_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                accepted: usize,
+            ) -> Result<MeshSequenceState, String> {
+                self.inner.commit_verify(adv, accepted)
+            }
+            fn abort_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+            ) -> MeshSequenceState {
+                self.inner.abort_verify(adv)
+            }
+            fn step_tokens_with_work_recoverable(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                collect_full_logits: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (MeshSequenceState, magnitude_executor::MeshStepOutput),
+                (MeshSequenceState, String),
+            > {
+                if self.fail_first_step {
+                    self.fail_first_step = false;
+                    return Err((
+                        seq,
+                        "allocate output slot: the driver refused an allocation of 1073741824 bytes: the device has 610861056 of its 33711521792 bytes free".into(),
+                    ));
+                }
+                self.inner.step_tokens_with_work_recoverable(
+                    seq,
+                    tokens,
+                    coords,
+                    conditioning,
+                    collect_full_logits,
+                    launch_work,
+                )
+            }
+        }
+
+        let fixture = TestShardedMmFixture::new();
+        let exec = Box::new(OomOnceExecutor {
+            inner: fixture.build_executor(false, 256),
+            fail_first_step: true,
+            reclaim_pressure_calls: 0,
+            reclaim_pool_calls: 0,
+        });
+        let service = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let mut owner = ShardedExecutionOwner::new(
+            exec,
+            Arc::new(Plain),
+            service,
+            Arc::new(TestShardedRecordingWakes),
+            16 << 20,
+            4,
+        );
+        let prompt: Vec<TokenId> = (1..=8).map(TokenId).collect();
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let seed = GenerationSeed::new(prompt, layout, fixture.make_options(3, 256), None).unwrap();
+        let WorkerReply::Admitted { mut receiver, .. } = owner
+            .command(
+                WorkerCommand::Admit(AdmitRequest {
+                    seed,
+                    input: PreparedModelInput::continuation_only(),
+                    retention: PrefixRetention::Transient,
+                    output_capacity: 16,
+                }),
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("Admit must succeed");
+        };
+        let waker = Waker::from(Arc::new(TestShardedNoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut emitted = Vec::new();
+        let mut finished = None;
+        for tick in 0..16 {
+            owner.run(tick).unwrap();
+            while let Poll::Ready(Some(item)) = receiver.poll_next(&mut cx) {
+                match item {
+                    Publication::Output(toks) => emitted.extend(toks),
+                    Publication::Completed { finish, .. } => finished = Some(finish),
+                    Publication::Failed(err) => panic!("unexpected failure: {err:?}"),
+                }
+            }
+            if finished.is_some() {
+                break;
+            }
+        }
+        assert_eq!(finished, Some(FinishReason::Length));
+        assert_eq!(emitted.len(), 3);
+        let exec = owner.executor.as_ref().unwrap();
+        assert_eq!(
+            exec.reclaim_pressure_calls, 1,
+            "driver allocation refusal must trigger reclaim_under_pressure() retry"
+        );
+        assert!(
+            exec.reclaim_pool_calls >= 1,
+            "transient completion must reclaim idle state pools"
+        );
+        assert_eq!(exec.mesh_state_occupied_bytes(), 0);
     }
 }

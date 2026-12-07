@@ -775,6 +775,388 @@ fn make_reusable_outputs(
         .map_err(|e| format!("activate output slot: {e}"))
 }
 
+fn shared_workspace_requirement(plan: &NativeGraphPlan) -> u64 {
+    if plan.has_prewritten_ports() {
+        0
+    } else {
+        plan.workspace_bytes()
+    }
+}
+
+fn make_shared_slot(
+    plan: &NativeGraphPlan,
+    charges: &Charges,
+    arena: &seismic::NativeExecutionArena,
+    label: &str,
+) -> Result<NativeGraphSlot, String> {
+    if !plan.has_prewritten_ports() && plan.workspace_bytes() <= arena.bytes() {
+        plan.new_slot_in(charges, arena)
+            .map_err(|e| format!("{label} shared slot: {e}"))
+    } else {
+        plan.new_slot(charges)
+            .map_err(|e| format!("{label} slot: {e}"))
+    }
+}
+
+fn materialize_hc_join(
+    j: ShardedHcJoinGraph<()>,
+    charges: &Charges,
+    arena: &seismic::NativeExecutionArena,
+) -> Result<ShardedHcJoinGraph, String> {
+    let slot = make_shared_slot(&j.plan, charges, arena, "hc join")?;
+    Ok(ShardedHcJoinGraph {
+        plan: j.plan,
+        bound: j.bound,
+        slot,
+        outputs: j.outputs,
+        streams_in: j.streams_in,
+        join_in: j.join_in,
+        streams_out: j.streams_out,
+    })
+}
+
+fn materialize_grouped_stage(
+    s: ShardedGroupedStage<()>,
+    charges: &Charges,
+    arena: &seismic::NativeExecutionArena,
+    label: &str,
+) -> Result<ShardedGroupedStage, String> {
+    let slot = make_shared_slot(&s.plan, charges, arena, label)?;
+    Ok(ShardedGroupedStage {
+        plan: s.plan,
+        bound: s.bound,
+        slot,
+        outputs: s.outputs,
+        bank_ports: s.bank_ports,
+    })
+}
+
+type MaterializedRowClassSlots = (
+    seismic::NativeExecutionArena,
+    ShardedEntryGraph,
+    Option<ShardedHcWidenGraph>,
+    Vec<ShardedLayerGraphs>,
+    Option<ShardedHcCollapseGraph>,
+    Option<ShardedReadoutGraph>,
+);
+
+#[inline(never)]
+fn materialize_row_class_slots(
+    charges: &Charges,
+    entry: ShardedEntryGraph<()>,
+    hc_widen: Option<ShardedHcWidenGraph<()>>,
+    layers: Vec<ShardedLayerGraphs<()>>,
+    hc_collapse: Option<ShardedHcCollapseGraph<()>>,
+    readout: Option<ShardedReadoutGraph<()>>,
+) -> Result<MaterializedRowClassSlots, String> {
+    let mut max_ws = shared_workspace_requirement(&entry.plan);
+    if let Some(w) = &hc_widen {
+        max_ws = max_ws.max(shared_workspace_requirement(&w.plan));
+    }
+    for layer in &layers {
+        match &layer.mixer {
+            ShardedMixerGraph::Attention { plan, hc_join, .. } => {
+                max_ws = max_ws.max(shared_workspace_requirement(plan));
+                if let Some(j) = hc_join {
+                    max_ws = max_ws.max(shared_workspace_requirement(&j.plan));
+                }
+            }
+            ShardedMixerGraph::Recurrent { plan, .. } => {
+                max_ws = max_ws.max(shared_workspace_requirement(plan));
+            }
+            ShardedMixerGraph::BlockAttention => {}
+        }
+        if let Some(ffn) = &layer.ffn {
+            match ffn {
+                ShardedFfnGraph::Whole(w) => {
+                    max_ws = max_ws.max(shared_workspace_requirement(&w.plan));
+                    if let Some(j) = &w.hc_join {
+                        max_ws = max_ws.max(shared_workspace_requirement(&j.plan));
+                    }
+                }
+                ShardedFfnGraph::GroupedStreamed(g) => {
+                    max_ws = max_ws
+                        .max(shared_workspace_requirement(&g.front.plan))
+                        .max(shared_workspace_requirement(&g.fill.plan))
+                        .max(shared_workspace_requirement(&g.pass.plan))
+                        .max(shared_workspace_requirement(&g.combine.plan));
+                    if let Some(j) = &g.hc_join {
+                        max_ws = max_ws.max(shared_workspace_requirement(&j.plan));
+                    }
+                }
+            }
+        }
+        if let Some(ng) = &layer.ngram {
+            max_ws = max_ws.max(shared_workspace_requirement(&ng.plan));
+        }
+    }
+    if let Some(c) = &hc_collapse {
+        max_ws = max_ws.max(shared_workspace_requirement(&c.plan));
+    }
+    if let Some(r) = &readout {
+        max_ws = max_ws.max(shared_workspace_requirement(&r.plan));
+    }
+
+    let workspace_arena = seismic::NativeExecutionArena::new(charges, max_ws)
+        .map_err(|e| format!("allocate shared row-class workspace arena ({max_ws} B): {e}"))?;
+
+    let entry_slot = make_shared_slot(&entry.plan, charges, &workspace_arena, "entry")?;
+    let entry = ShardedEntryGraph {
+        plan: entry.plan,
+        bound: entry.bound,
+        slot: entry_slot,
+        outputs: entry.outputs,
+        tokens_port: entry.tokens_port,
+        kept_tokens_port: entry.kept_tokens_port,
+        hidden_out: entry.hidden_out,
+    };
+
+    let hc_widen = match hc_widen {
+        Some(w) => {
+            let slot = make_shared_slot(&w.plan, charges, &workspace_arena, "hc widen")?;
+            Some(ShardedHcWidenGraph {
+                plan: w.plan,
+                bound: w.bound,
+                slot,
+                outputs: w.outputs,
+                hidden_in: w.hidden_in,
+                streams_out: w.streams_out,
+                initial_pre: w.initial_pre,
+            })
+        }
+        None => None,
+    };
+
+    let mut mat_layers = Vec::with_capacity(layers.len());
+    for (block_idx, layer) in layers.into_iter().enumerate() {
+        let mixer = match layer.mixer {
+            ShardedMixerGraph::Attention {
+                block_index,
+                sharded,
+                plan,
+                bound,
+                slot: (),
+                outputs,
+                hidden_in,
+                pre_in,
+                planes,
+                partial_out,
+                join_out,
+                pre_out,
+                hc_join,
+            } => {
+                let slot = make_shared_slot(
+                    &plan,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} mixer"),
+                )?;
+                let hc_join = hc_join
+                    .map(|j| materialize_hc_join(j, charges, &workspace_arena))
+                    .transpose()?;
+                ShardedMixerGraph::Attention {
+                    block_index,
+                    sharded,
+                    plan,
+                    bound,
+                    slot,
+                    outputs,
+                    hidden_in,
+                    pre_in,
+                    planes,
+                    partial_out,
+                    join_out,
+                    pre_out,
+                    hc_join,
+                }
+            }
+            ShardedMixerGraph::Recurrent {
+                component_offset,
+                sharded,
+                plan,
+                bound,
+                slot: (),
+                outputs,
+                hidden_in,
+                state_ports,
+                hidden_out,
+            } => {
+                let slot = make_shared_slot(
+                    &plan,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} recurrent mixer"),
+                )?;
+                ShardedMixerGraph::Recurrent {
+                    component_offset,
+                    sharded,
+                    plan,
+                    bound,
+                    slot,
+                    outputs,
+                    hidden_in,
+                    state_ports,
+                    hidden_out,
+                }
+            }
+            ShardedMixerGraph::BlockAttention => ShardedMixerGraph::BlockAttention,
+        };
+
+        let ffn = match layer.ffn {
+            None => None,
+            Some(ShardedFfnGraph::Whole(w)) => {
+                let w = *w;
+                let slot = make_shared_slot(
+                    &w.plan,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} ffn"),
+                )?;
+                let hc_join = w
+                    .hc_join
+                    .map(|j| materialize_hc_join(j, charges, &workspace_arena))
+                    .transpose()?;
+                Some(ShardedFfnGraph::Whole(Box::new(ShardedWholeFfn {
+                    plan: w.plan,
+                    bound: w.bound,
+                    slot,
+                    outputs: w.outputs,
+                    hidden_in: w.hidden_in,
+                    pre_in: w.pre_in,
+                    output: w.output,
+                    join_out: w.join_out,
+                    pre_out: w.pre_out,
+                    hc_join,
+                    bank_ports: w.bank_ports,
+                    router_probe: w.router_probe,
+                    sharded: w.sharded,
+                })))
+            }
+            Some(ShardedFfnGraph::GroupedStreamed(g)) => {
+                let g = *g;
+                let front = materialize_grouped_stage(
+                    g.front,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} grouped front"),
+                )?;
+                let fill = materialize_grouped_stage(
+                    g.fill,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} grouped fill"),
+                )?;
+                let pass = materialize_grouped_stage(
+                    g.pass,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} grouped pass"),
+                )?;
+                let combine = materialize_grouped_stage(
+                    g.combine,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} grouped combine"),
+                )?;
+                let hc_join = g
+                    .hc_join
+                    .map(|j| materialize_hc_join(j, charges, &workspace_arena))
+                    .transpose()?;
+                Some(ShardedFfnGraph::GroupedStreamed(Box::new(
+                    ShardedGroupedStreamedFfn {
+                        layer_index: g.layer_index,
+                        front,
+                        front_hidden_in: g.front_hidden_in,
+                        front_pre_in: g.front_pre_in,
+                        front_crossing: g.front_crossing,
+                        shared_input_out: g.shared_input_out,
+                        join_out: g.join_out,
+                        pre_out: g.pre_out,
+                        fill,
+                        pass,
+                        pass_ports: g.pass_ports,
+                        combine,
+                        combine_hidden_in: g.combine_hidden_in,
+                        combine_back_ports: g.combine_back_ports,
+                        combine_output: g.combine_output,
+                        split_extents: g.split_extents,
+                        split_view: g.split_view,
+                        hc_join,
+                        sharded: g.sharded,
+                    },
+                )))
+            }
+        };
+
+        let ngram = match layer.ngram {
+            None => None,
+            Some(ng) => {
+                let slot = make_shared_slot(
+                    &ng.plan,
+                    charges,
+                    &workspace_arena,
+                    &format!("block {block_idx} ngram"),
+                )?;
+                Some(ShardedNGramGraph {
+                    component_offset: ng.component_offset,
+                    plan: ng.plan,
+                    bound: ng.bound,
+                    slot,
+                    outputs: ng.outputs,
+                    streams_in: ng.streams_in,
+                    step_ports: ng.step_ports,
+                    bank_ports: ng.bank_ports,
+                    streams_out: ng.streams_out,
+                    stored_table: ng.stored_table,
+                    hash: ng.hash,
+                })
+            }
+        };
+
+        mat_layers.push(ShardedLayerGraphs { mixer, ffn, ngram });
+    }
+
+    let hc_collapse = match hc_collapse {
+        Some(c) => {
+            let slot = make_shared_slot(&c.plan, charges, &workspace_arena, "hc collapse")?;
+            Some(ShardedHcCollapseGraph {
+                plan: c.plan,
+                bound: c.bound,
+                slot,
+                outputs: c.outputs,
+                streams_in: c.streams_in,
+                pre_in: c.pre_in,
+                hidden_out: c.hidden_out,
+            })
+        }
+        None => None,
+    };
+
+    let readout = match readout {
+        Some(r) => {
+            let slot = make_shared_slot(&r.plan, charges, &workspace_arena, "readout")?;
+            Some(ShardedReadoutGraph {
+                plan: r.plan,
+                bound: r.bound,
+                slot,
+                outputs: r.outputs,
+                hidden_in: r.hidden_in,
+                logits_out: r.logits_out,
+            })
+        }
+        None => None,
+    };
+
+    Ok((
+        workspace_arena,
+        entry,
+        hc_widen,
+        mat_layers,
+        hc_collapse,
+        readout,
+    ))
+}
+
 fn recycle_outputs(
     slot: &mut Option<NativeGraphOutputs>,
     plan: &NativeGraphPlan,
@@ -790,10 +1172,10 @@ fn recycle_outputs(
     Ok(())
 }
 
-struct ShardedEntryGraph {
+struct ShardedEntryGraph<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     tokens_port: NativePort,
     kept_tokens_port: Option<NativePort>,
@@ -803,10 +1185,10 @@ struct ShardedEntryGraph {
 /// Replicated widening graph for `ResidualForm::HyperConnections`: widens
 /// `[M, H]` embedded rows to `[M, S * H]` streams (and optional initial one-hot
 /// `pre: [M, S]` for `SinkhornInput::PreviousSite`).
-struct ShardedHcWidenGraph {
+struct ShardedHcWidenGraph<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     hidden_in: NativePort,
     streams_out: WorkflowTensor,
@@ -822,10 +1204,10 @@ impl ShardedHcWidenGraph {
 /// Replicated post-AllReduce graph for one `ResidualForm::HyperConnections`
 /// sublayer: joins the AllReduced `[M, H]` partial into `[M, S * H]` streams
 /// via `stream_join` and zeroes `reduced_buf` for the next sublayer.
-struct ShardedHcJoinGraph {
+struct ShardedHcJoinGraph<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     streams_in: NativePort,
     join_in: NativePort,
@@ -841,10 +1223,10 @@ impl ShardedHcJoinGraph {
 /// Replicated exit-collapse graph for `ResidualForm::HyperConnections`:
 /// collapses `[M, S * H]` (and optional `pre: [M, S]`) into `[M, H]` F32 for
 /// `ShardedReadoutGraph`.
-struct ShardedHcCollapseGraph {
+struct ShardedHcCollapseGraph<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     streams_in: NativePort,
     pre_in: Option<NativePort>,
@@ -859,11 +1241,11 @@ impl ShardedHcCollapseGraph {
 
 /// Replicated `Operator::NGramInput` (Engram) sublayer graph over `[M, S * H]`
 /// streams (zero collectives).
-struct ShardedNGramGraph {
+struct ShardedNGramGraph<S = NativeGraphSlot> {
     component_offset: usize,
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     streams_in: NativePort,
     step_ports: NGramStepPorts,
@@ -1038,6 +1420,7 @@ impl Drop for ShardedTrackedPrefillPass {
 /// Per-row-class execution state for `ResidualForm::BlockAttention` (Inkling 2).
 struct ShardedBarRowClass {
     family: ShardedBarFamily,
+    _workspace_arena: seismic::NativeExecutionArena,
     entry_slot: NativeGraphSlot,
     entry_outputs: Option<NativeGraphOutputs>,
     block_slots: Vec<(
@@ -1065,13 +1448,13 @@ impl ShardedBarRowClass {
     }
 }
 
-enum ShardedMixerGraph {
+enum ShardedMixerGraph<S = NativeGraphSlot> {
     Attention {
         block_index: usize,
         sharded: bool,
         plan: NativeGraphPlan,
         bound: BoundNativeGraphPlan,
-        slot: NativeGraphSlot,
+        slot: S,
         outputs: Option<NativeGraphOutputs>,
         hidden_in: NativePort,
         pre_in: Option<NativePort>,
@@ -1079,7 +1462,7 @@ enum ShardedMixerGraph {
         partial_out: WorkflowTensor,
         join_out: Option<WorkflowTensor>,
         pre_out: Option<WorkflowTensor>,
-        hc_join: Option<ShardedHcJoinGraph>,
+        hc_join: Option<ShardedHcJoinGraph<S>>,
     },
     /// GatedDelta recurrent mixer: when `sharded == true`, sums onto zeros and
     /// reduces across ranks via `AllReduce + residual add`; when `sharded == false`,
@@ -1089,7 +1472,7 @@ enum ShardedMixerGraph {
         sharded: bool,
         plan: NativeGraphPlan,
         bound: BoundNativeGraphPlan,
-        slot: NativeGraphSlot,
+        slot: S,
         outputs: Option<NativeGraphOutputs>,
         hidden_in: NativePort,
         state_ports: RecurrentStatePorts,
@@ -1129,10 +1512,10 @@ impl ShardedMixerGraph {
     }
 }
 
-struct ShardedWholeFfn {
+struct ShardedWholeFfn<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     hidden_in: NativePort,
     pre_in: Option<NativePort>,
@@ -1142,7 +1525,7 @@ struct ShardedWholeFfn {
     output: WorkflowTensor,
     join_out: Option<WorkflowTensor>,
     pre_out: Option<WorkflowTensor>,
-    hc_join: Option<ShardedHcJoinGraph>,
+    hc_join: Option<ShardedHcJoinGraph<S>>,
     bank_ports: Option<ShardedBankPorts>,
     router_probe: Option<ShardedFfnRouterProbe>,
     /// `true` iff this FFN sublayer is TP-sharded or EP-streamed across ranks
@@ -1152,10 +1535,10 @@ struct ShardedWholeFfn {
 
 /// One bound native stage of a grouped streamed routed FFN (`Front`, `Fill`,
 /// `Pass`, or `Combine`).
-struct ShardedGroupedStage {
+struct ShardedGroupedStage<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     bank_ports: ShardedBankPorts,
 }
@@ -1163,9 +1546,9 @@ struct ShardedGroupedStage {
 /// Four-stage grouped streamed routed FFN (`Split::Front` -> `OnceStage::Fill`/DMA
 /// -> `OnceStage::Pass` -> `Split::Combine`) for `rows > VERIFY_ROWS`
 /// (`StepRoute::Grouped`), reusing `origin/streaming-perf`'s single authority.
-struct ShardedGroupedStreamedFfn {
+struct ShardedGroupedStreamedFfn<S = NativeGraphSlot> {
     layer_index: usize,
-    front: ShardedGroupedStage,
+    front: ShardedGroupedStage<S>,
     front_hidden_in: NativePort,
     front_pre_in: Option<NativePort>,
     front_crossing: Crossing<NativePort>,
@@ -1175,22 +1558,22 @@ struct ShardedGroupedStreamedFfn {
     shared_input_out: Option<WorkflowTensor>,
     join_out: Option<WorkflowTensor>,
     pre_out: Option<WorkflowTensor>,
-    fill: ShardedGroupedStage,
-    pass: ShardedGroupedStage,
+    fill: ShardedGroupedStage<S>,
+    pass: ShardedGroupedStage<S>,
     pass_ports: PassPorts,
-    combine: ShardedGroupedStage,
+    combine: ShardedGroupedStage<S>,
     combine_hidden_in: Option<NativePort>,
     combine_back_ports: BackPorts,
     combine_output: WorkflowTensor,
     split_extents: SplitValues<Extents>,
     split_view: Option<SplitValues<Tensor>>,
-    hc_join: Option<ShardedHcJoinGraph>,
+    hc_join: Option<ShardedHcJoinGraph<S>>,
     sharded: bool,
 }
 
-enum ShardedFfnGraph {
-    Whole(Box<ShardedWholeFfn>),
-    GroupedStreamed(Box<ShardedGroupedStreamedFfn>),
+enum ShardedFfnGraph<S = NativeGraphSlot> {
+    Whole(Box<ShardedWholeFfn<S>>),
+    GroupedStreamed(Box<ShardedGroupedStreamedFfn<S>>),
 }
 
 impl ShardedFfnGraph {
@@ -1270,19 +1653,19 @@ impl ShardedFfnGraph {
     }
 }
 
-struct ShardedReadoutGraph {
+struct ShardedReadoutGraph<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
-    slot: NativeGraphSlot,
+    slot: S,
     outputs: Option<NativeGraphOutputs>,
     hidden_in: NativePort,
     logits_out: WorkflowTensor,
 }
 
-struct ShardedLayerGraphs {
-    mixer: ShardedMixerGraph,
-    ffn: Option<ShardedFfnGraph>,
-    ngram: Option<ShardedNGramGraph>,
+struct ShardedLayerGraphs<S = NativeGraphSlot> {
+    mixer: ShardedMixerGraph<S>,
+    ffn: Option<ShardedFfnGraph<S>>,
+    ngram: Option<ShardedNGramGraph<S>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1381,6 +1764,14 @@ impl ControlSlab {
 pub const MAX_RETAINED_ROW_CLASSES: usize = 4;
 
 struct ShardedRowClassGraphs {
+    /// Isolated per-row-class allocation ledger so ephemeral row-class blocks
+    /// never share device blocks with permanent weights and release 100% of
+    /// their backing memory immediately upon LRU eviction.
+    charges: Rc<Charges>,
+    /// Single shared workspace arena sized to the maximum single-plan workspace
+    /// across all sequential layers in this row class (avoids L× redundant
+    /// per-layer workspace arenas on deep models).
+    workspace_arena: seismic::NativeExecutionArena,
     entry: ShardedEntryGraph,
     hc_widen: Option<ShardedHcWidenGraph>,
     layers: Vec<ShardedLayerGraphs>,
@@ -1651,6 +2042,7 @@ impl ShardedVisionRuntime {
 /// plain requests pay zero drafter VRAM or startup cost.
 pub struct ShardedDrafterRuntime {
     loader: crate::ComponentLoader<crate::ResidentHead>,
+    charges: Charges,
     program: Option<crate::programs::native_drafter::NativeDrafterProgram>,
     pool: crate::NativeGraphPool,
     head_bindings: magnitude_state::StoreBindings,
@@ -1696,6 +2088,7 @@ impl ShardedDrafterRuntime {
         let conditioning_bytes = crate::domain::head::head_conditioning_bytes_for(definition);
         Ok(Self {
             loader,
+            charges,
             program: None,
             pool,
             head_bindings,
@@ -1709,6 +2102,12 @@ impl ShardedDrafterRuntime {
 
     pub fn method(&self) -> PlannedMethod {
         self.method
+    }
+
+    /// Maximum entry rows accepted per single `Operation::Head` launch on this
+    /// drafter (used to bound deferred prefill priming flushes).
+    pub fn max_entry_rows(&self) -> usize {
+        self.limits.max_launch_rows
     }
 
     pub fn domain_id(&self) -> &crate::ResourceDomainId {
@@ -1733,10 +2132,25 @@ impl ShardedDrafterRuntime {
         }
     }
 
+    pub fn shrink_and_return_freed(&mut self) -> u64 {
+        let next = magnitude_state::NextSteps::default();
+        let Ok(freed) = self.head_bindings.shrink_by_pool(&next) else {
+            return 0;
+        };
+        let mut returned = self
+            .head_bindings
+            .pool()
+            .return_freed_sync(freed.history)
+            .unwrap_or(0);
+        if let Some(rpool) = self.head_bindings.recurrent_pool() {
+            returned += rpool.return_freed_sync(freed.recurrent).unwrap_or(0);
+        }
+        returned
+    }
+
     #[inline(never)]
     fn ensure_program_bound(
         &mut self,
-        charges: &Charges,
         attested: &AttestedPrograms,
         definition: &ModelDefinition,
     ) -> Result<(), String> {
@@ -1745,10 +2159,10 @@ impl ShardedDrafterRuntime {
         }
         let resident = self
             .loader
-            .load(charges)
+            .load(&self.charges)
             .map_err(|e| format!("sharded drafter weight import failed: {e}"))?;
         let program = attested
-            .bind_head(charges, resident, None, definition)
+            .bind_head(&self.charges, resident, None, definition)
             .map_err(|e| format!("sharded drafter bind failed: {e}"))?;
         if matches!(
             program,
@@ -1871,7 +2285,6 @@ impl ShardedDrafterRuntime {
 
     pub(crate) fn step(
         &mut self,
-        charges: &Charges,
         attested: &AttestedPrograms,
         definition: &ModelDefinition,
         head_seq: magnitude_state::SequenceState,
@@ -1905,7 +2318,7 @@ impl ShardedDrafterRuntime {
             ));
         }
 
-        if let Err(e) = self.ensure_program_bound(charges, attested, definition) {
+        if let Err(e) = self.ensure_program_bound(attested, definition) {
             return Err((Some(head_seq), e));
         }
 
@@ -1988,9 +2401,14 @@ impl ShardedDrafterRuntime {
             }
         };
         let windowed = !(*form == crate::DraftForm::Block && steps == 0)
-            || match phase {
-                crate::HeadPhase::Priming { .. } | crate::HeadPhase::Generation => true,
-            };
+            || crate::domain::head::skippable_window(&self.head_store).is_none_or(|window| {
+                match phase {
+                    crate::HeadPhase::Priming { draft_from } => {
+                        *position + tokens.len() + window > *draft_from
+                    }
+                    crate::HeadPhase::Generation => true,
+                }
+            });
         let inputs = crate::HeadLaunchInputs::new(
             batch,
             vec![tentative],
@@ -2094,6 +2512,10 @@ pub struct ShardedRank {
     streams: Option<StreamsGeometry>,
     vision: Option<Box<ShardedVisionRuntime>>,
     drafter: Option<Box<ShardedDrafterRuntime>>,
+    /// Mesh-wide target execution method (mirrors rank 0's admitted drafter
+    /// method across all ranks so non-rank-0 ranks plan identical target
+    /// limits and recurrent tape geometry).
+    target_method: PlannedMethod,
     f32_copy_kernel: Option<seismic::NativeKernel<feature_copy::Entry>>,
     conditioning_overlays: BTreeMap<u64, ShardedOverlayGraph>,
     pub resident_weight_bytes: u64,
@@ -3583,6 +4005,7 @@ impl ShardedRank {
         init: Box<ShardedRankInit>,
         shard_plan: &MeshShardPlan,
         readout_vocab: RankReadoutVocab,
+        target_method: PlannedMethod,
     ) -> Result<Self, String> {
         let ShardedRankInit {
             rank,
@@ -3672,6 +4095,7 @@ impl ShardedRank {
             streams,
             vision: vision.map(Box::new),
             drafter: drafter.map(Box::new),
+            target_method,
             f32_copy_kernel: None,
             conditioning_overlays: BTreeMap::new(),
             resident_weight_bytes,
@@ -3733,23 +4157,65 @@ impl ShardedRank {
         Ok(overlay)
     }
 
+    /// Evict the single least-recently-used idle row class (excluding `keep`),
+    /// preferring non-decode (`rows != 1`) classes so steady-state decode stays
+    /// pinned. Returns `true` if a class was removed and its isolated `Charges`
+    /// dropped back to the device allocator.
+    fn evict_one_idle_row_class(&mut self, keep: Option<(u64, u64)>) -> bool {
+        let victim = self
+            .graphs
+            .iter()
+            .filter(|(&k, _)| Some(k) != keep && k.0 != 1)
+            .min_by_key(|(_, g)| g.last_used_epoch)
+            .or_else(|| {
+                self.graphs
+                    .iter()
+                    .filter(|(&k, _)| Some(k) != keep)
+                    .min_by_key(|(_, g)| g.last_used_epoch)
+            })
+            .map(|(&k, _)| k);
+        match victim {
+            Some(victim_key) => {
+                self.graphs.remove(&victim_key);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn evict_lru_if_full(&mut self) {
         let cap = self.max_retained_row_classes.max(1);
         while self.graphs.len() >= cap {
-            // Prefer evicting the least-recently-used non-decode class (`rows != 1`)
-            // so steady-state decode remains pinned. Fall back to the oldest
-            // `rows == 1` entry only if every retained class is `rows == 1`.
-            let victim = self
-                .graphs
-                .iter()
-                .filter(|(&(rows, _), _)| rows != 1)
-                .min_by_key(|(_, g)| g.last_used_epoch)
-                .or_else(|| self.graphs.iter().min_by_key(|(_, g)| g.last_used_epoch))
-                .map(|(&k, _)| k);
-            let Some(victim_key) = victim else {
+            if !self.evict_one_idle_row_class(None) {
                 break;
-            };
-            self.graphs.remove(&victim_key);
+            }
+        }
+    }
+
+    fn build_graphs_with_eviction(
+        &mut self,
+        rows: u64,
+        segments: u64,
+        submission: SubmissionMode,
+        allow_drop_pipelined: bool,
+    ) -> Result<Box<ShardedRowClassGraphs>, String> {
+        loop {
+            match self.build_graphs(rows, segments, submission) {
+                Ok(built) => return Ok(built),
+                Err(err) => {
+                    // Under tight VRAM, evict idle cached row classes (each owns
+                    // its own isolated `Charges` so eviction immediately frees
+                    // 100% of its device blocks) and idle pipelined banks before
+                    // failing.
+                    if self.evict_one_idle_row_class(None) {
+                        continue;
+                    }
+                    if allow_drop_pipelined && self.pipelined_banks.take().is_some() {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -3766,13 +4232,9 @@ impl ShardedRank {
             return Ok(self.graphs.get_mut(&key).expect("present"));
         }
         self.evict_lru_if_full();
-        let method = self
-            .drafter
-            .as_deref()
-            .map_or(PlannedMethod::Plain, ShardedDrafterRuntime::method);
-        let limits = default_sharded_limits_for_method(rows.max(1), method);
+        let limits = default_sharded_limits_for_method(rows.max(1), self.target_method);
         let submission = self.load_plan.target_prefill_submission(rows, limits);
-        let mut built = self.build_graphs(rows, segments, submission)?;
+        let mut built = self.build_graphs_with_eviction(rows, segments, submission, true)?;
         built.last_used_epoch = epoch;
         self.graphs.insert(key, built);
         Ok(self.graphs.get_mut(&key).expect("inserted"))
@@ -3858,6 +4320,7 @@ impl ShardedRank {
 
     fn build_bar_row_class(
         &self,
+        graph_charges: &Charges,
         rows: u64,
         segments: u64,
         adv_bindings: &magnitude_state::OwnedAdvanceBindings,
@@ -3877,32 +4340,47 @@ impl ShardedRank {
             segments,
             submission_override,
         )?;
-        let entry_slot = family
-            .entry
-            .plan
-            .new_slot(&self.charges)
-            .map_err(|e| format!("bar entry slot: {e}"))?;
-        let entry_outputs = make_reusable_outputs(&family.entry.plan, &self.charges)?;
+        let mut max_ws = shared_workspace_requirement(&family.entry.plan)
+            .max(shared_workspace_requirement(&family.exit.plan));
+        for (attn_part, attn_post) in &family.blocks {
+            max_ws = max_ws
+                .max(shared_workspace_requirement(&attn_part.plan))
+                .max(shared_workspace_requirement(&attn_post.plan));
+        }
+        let workspace_arena = seismic::NativeExecutionArena::new(graph_charges, max_ws)
+            .map_err(|e| format!("bar shared workspace arena ({max_ws} B): {e}"))?;
+        let entry_slot = make_shared_slot(
+            &family.entry.plan,
+            graph_charges,
+            &workspace_arena,
+            "bar entry",
+        )?;
+        let entry_outputs = make_reusable_outputs(&family.entry.plan, graph_charges)?;
         let mut block_slots = Vec::with_capacity(family.blocks.len());
         for (i, (attn_part, attn_post)) in family.blocks.iter().enumerate() {
-            let s1 = attn_part
-                .plan
-                .new_slot(&self.charges)
-                .map_err(|e| format!("bar block {i} attn_partial slot: {e}"))?;
-            let o1 = make_reusable_outputs(&attn_part.plan, &self.charges)?;
-            let s2 = attn_post
-                .plan
-                .new_slot(&self.charges)
-                .map_err(|e| format!("bar block {i} attn_post slot: {e}"))?;
-            let o2 = make_reusable_outputs(&attn_post.plan, &self.charges)?;
+            let s1 = make_shared_slot(
+                &attn_part.plan,
+                graph_charges,
+                &workspace_arena,
+                &format!("bar block {i} attn_partial"),
+            )?;
+            let o1 = make_reusable_outputs(&attn_part.plan, graph_charges)?;
+            let s2 = make_shared_slot(
+                &attn_post.plan,
+                graph_charges,
+                &workspace_arena,
+                &format!("bar block {i} attn_post"),
+            )?;
+            let o2 = make_reusable_outputs(&attn_post.plan, graph_charges)?;
             block_slots.push((s1, Some(o1), s2, Some(o2)));
         }
-        let exit_slot = family
-            .exit
-            .plan
-            .new_slot(&self.charges)
-            .map_err(|e| format!("bar exit slot: {e}"))?;
-        let exit_outputs = make_reusable_outputs(&family.exit.plan, &self.charges)?;
+        let exit_slot = make_shared_slot(
+            &family.exit.plan,
+            graph_charges,
+            &workspace_arena,
+            "bar exit",
+        )?;
+        let exit_outputs = make_reusable_outputs(&family.exit.plan, graph_charges)?;
         let layer_conv_offsets: Vec<(bool, bool, bool, bool)> = layer_states
             .iter()
             .map(|ls| {
@@ -3916,6 +4394,7 @@ impl ShardedRank {
             .collect();
         Ok(ShardedBarRowClass {
             family,
+            _workspace_arena: workspace_arena,
             entry_slot,
             entry_outputs: Some(entry_outputs),
             block_slots,
@@ -3939,7 +4418,14 @@ impl ShardedRank {
         {
             return Ok(());
         }
-        let bar_rc = self.build_bar_row_class(rows, segments, adv_bindings, None)?;
+        let graph_charges = Rc::clone(
+            &self
+                .graphs
+                .get(&key)
+                .ok_or("ensure_bar_row_class called before ensure_graphs")?
+                .charges,
+        );
+        let bar_rc = self.build_bar_row_class(&graph_charges, rows, segments, adv_bindings, None)?;
         let g = self.graphs.get_mut(&key).expect("graphs ensured");
         g.bar_row_class = Some(bar_rc);
         Ok(())
@@ -3951,23 +4437,26 @@ impl ShardedRank {
         segments: u64,
         adv_bindings: &magnitude_state::OwnedAdvanceBindings,
     ) -> Result<(), String> {
-        let needs_a = self
+        let charges_a = self
             .pipelined_banks
             .as_ref()
-            .is_some_and(|s| s.bank_a.bar_row_class.is_none());
-        let needs_b = self.pipelined_banks.as_ref().is_some_and(|s| {
+            .filter(|s| s.bank_a.bar_row_class.is_none())
+            .map(|s| Rc::clone(&s.bank_a.charges));
+        let charges_b = self.pipelined_banks.as_ref().and_then(|s| {
             s.bank_b
                 .as_ref()
-                .is_some_and(|b| b.bar_row_class.is_none())
+                .filter(|b| b.bar_row_class.is_none())
+                .map(|b| Rc::clone(&b.charges))
         });
-        if !needs_a && !needs_b {
+        if charges_a.is_none() && charges_b.is_none() {
             return Ok(());
         }
         // Build `SubmissionMode::Graphed` plans so `CachedWholePrefill` can
         // compile BAR sublayers + Copy-Engine collectives into 1 CUDA Graph
         // per rank.
-        let bar_a = if needs_a {
+        let bar_a = if let Some(ref ca) = charges_a {
             Some(self.build_bar_row_class(
+                ca,
                 rows,
                 segments,
                 adv_bindings,
@@ -3976,8 +4465,9 @@ impl ShardedRank {
         } else {
             None
         };
-        let bar_b = if needs_b {
+        let bar_b = if let Some(ref cb) = charges_b {
             Some(self.build_bar_row_class(
+                cb,
                 rows,
                 segments,
                 adv_bindings,
@@ -4023,7 +4513,8 @@ impl ShardedRank {
                     .expect("pipelined banks present");
                 banks.invalidate_and_recycle()?;
                 banks.refused_whole_prefill = None;
-                let mut bank_b = self.build_graphs(rows, segments, SubmissionMode::Graphed)?;
+                let mut bank_b =
+                    self.build_graphs_with_eviction(rows, segments, SubmissionMode::Graphed, false)?;
                 bank_b.whole_step_hold = None;
                 self.pipelined_banks
                     .as_mut()
@@ -4032,13 +4523,19 @@ impl ShardedRank {
             }
             return Ok(());
         }
+        // Release the previous `PipelinedBankSet` BEFORE building the new one so
+        // its isolated `Charges` blocks return to the device allocator immediately
+        // instead of holding 2× `bank_a + bank_b` simultaneously across shape switches.
+        self.pipelined_banks = None;
         // Build `SubmissionMode::Graphed` plans so `CachedWholePrefill` can
         // compile the rank's entire prefill pipeline (sublayers + Copy-Engine
         // collectives + argmax) into 1 `CompiledWholeStep` per rank.
-        let mut bank_a = self.build_graphs(rows, segments, SubmissionMode::Graphed)?;
+        let mut bank_a =
+            self.build_graphs_with_eviction(rows, segments, SubmissionMode::Graphed, false)?;
         bank_a.whole_step_hold = None;
         let bank_b = if need_bank_b {
-            let mut b = self.build_graphs(rows, segments, SubmissionMode::Graphed)?;
+            let mut b =
+                self.build_graphs_with_eviction(rows, segments, SubmissionMode::Graphed, false)?;
             b.whole_step_hold = None;
             Some(b)
         } else {
@@ -5142,6 +5639,7 @@ impl ShardedRank {
     #[allow(clippy::too_many_arguments)]
     fn build_hc_widen_graph(
         &self,
+        graph_charges: &Charges,
         streams_geom: StreamsGeometry,
         streams_kernels: &crate::native::StreamsKernels,
         rows: u64,
@@ -5149,7 +5647,7 @@ impl ShardedRank {
         family_constants: &FamilyConstants,
         const_cache: &mut ConstantTensors,
         all_constants: &mut Vec<Tensor>,
-    ) -> Result<ShardedHcWidenGraph, String> {
+    ) -> Result<ShardedHcWidenGraph<()>, String> {
         let mut g = self.device.native_graph();
         let rows_dim = Dim::from(rows);
         let hidden_dim = Dim::from(streams_geom.hidden);
@@ -5182,16 +5680,13 @@ impl ShardedRank {
         }
         let fixed_refs: Vec<(&NativePort, &Tensor)> = fixed.iter().map(|(p, t)| (*p, t)).collect();
         let bound = plan
-            .bind_static(&self.charges, &fixed_refs)
+            .bind_static(graph_charges, &fixed_refs)
             .map_err(|e| format!("bind hc widen: {e}"))?;
-        let slot = plan
-            .new_slot(&self.charges)
-            .map_err(|e| format!("hc widen slot: {e}"))?;
-        let outputs = make_reusable_outputs(&plan, &self.charges)?;
+        let outputs = make_reusable_outputs(&plan, graph_charges)?;
         // Under Sinkhorn mixing by the previous site's pre (`SinkhornInput::PreviousSite`),
         // the first site reads one-hot `[1.0, 0.0, ..., 0.0]` per row.
         let initial_pre = if let Some(s) = streams_geom.carried_pre() {
-            let mut one_hot = Tensor::zeros(&self.charges, Element::f32(), &[rows, s])
+            let mut one_hot = Tensor::zeros(graph_charges, Element::f32(), &[rows, s])
                 .map_err(|e| format!("hc widen initial_pre: {e}"))?;
             let mut host = vec![0.0f32; (rows * s) as usize];
             for r in 0..(rows as usize) {
@@ -5208,7 +5703,7 @@ impl ShardedRank {
         Ok(ShardedHcWidenGraph {
             plan,
             bound,
-            slot,
+            slot: (),
             outputs: Some(outputs),
             hidden_in,
             streams_out,
@@ -5219,12 +5714,13 @@ impl ShardedRank {
     #[allow(clippy::too_many_arguments)]
     fn build_hc_join_graph(
         &self,
+        graph_charges: &Charges,
         streams_geom: StreamsGeometry,
         streams_kernels: &crate::native::StreamsKernels,
         reduced_buf: &Tensor,
         rows: u64,
         submission: SubmissionMode,
-    ) -> Result<ShardedHcJoinGraph, String> {
+    ) -> Result<ShardedHcJoinGraph<()>, String> {
         let entries: StreamsEntries<'_, NativeGraph> = streams_kernels.into();
         let join_entry = entries
             .sinkhorn()
@@ -5255,16 +5751,13 @@ impl ShardedRank {
         let plan = seal_plan_with_mode(g, submission).map_err(|e| format!("seal hc join: {e}"))?;
         let fixed_refs: [(&NativePort, &Tensor); 1] = [(&reduced_in, reduced_buf)];
         let bound = plan
-            .bind_static(&self.charges, &fixed_refs)
+            .bind_static(graph_charges, &fixed_refs)
             .map_err(|e| format!("bind hc join: {e}"))?;
-        let slot = plan
-            .new_slot(&self.charges)
-            .map_err(|e| format!("hc join slot: {e}"))?;
-        let outputs = make_reusable_outputs(&plan, &self.charges)?;
+        let outputs = make_reusable_outputs(&plan, graph_charges)?;
         Ok(ShardedHcJoinGraph {
             plan,
             bound,
-            slot,
+            slot: (),
             outputs: Some(outputs),
             streams_in,
             join_in,
@@ -5275,6 +5768,7 @@ impl ShardedRank {
     #[allow(clippy::too_many_arguments)]
     fn build_hc_collapse_graph(
         &self,
+        graph_charges: &Charges,
         decoder: &Decoder,
         streams_geom: StreamsGeometry,
         streams_kernels: &crate::native::StreamsKernels,
@@ -5283,7 +5777,7 @@ impl ShardedRank {
         family_constants: &FamilyConstants,
         const_cache: &mut ConstantTensors,
         all_constants: &mut Vec<Tensor>,
-    ) -> Result<ShardedHcCollapseGraph, String> {
+    ) -> Result<ShardedHcCollapseGraph<()>, String> {
         let entries: StreamsEntries<'_, NativeGraph> = streams_kernels.into();
         let collapse_entry = entries
             .sinkhorn()
@@ -5329,16 +5823,13 @@ impl ShardedRank {
         }
         let fixed_refs: Vec<(&NativePort, &Tensor)> = fixed.iter().map(|(p, t)| (*p, t)).collect();
         let bound = plan
-            .bind_static(&self.charges, &fixed_refs)
+            .bind_static(graph_charges, &fixed_refs)
             .map_err(|e| format!("bind hc collapse: {e}"))?;
-        let slot = plan
-            .new_slot(&self.charges)
-            .map_err(|e| format!("hc collapse slot: {e}"))?;
-        let outputs = make_reusable_outputs(&plan, &self.charges)?;
+        let outputs = make_reusable_outputs(&plan, graph_charges)?;
         Ok(ShardedHcCollapseGraph {
             plan,
             bound,
-            slot,
+            slot: (),
             outputs: Some(outputs),
             streams_in,
             pre_in,
@@ -5357,8 +5848,9 @@ impl ShardedRank {
         let decoder: &Decoder = &self.definition.decoder;
         let hidden = decoder.hidden;
         let planned: &dyn PlannedWeights = &*self.load_plan;
+        let graph_charges = Charges::tally(&self.device);
         let family_constants = FamilyConstants::default();
-        let mut const_cache = ConstantTensors::new(&self.charges);
+        let mut const_cache = ConstantTensors::new(&graph_charges);
         let mut all_constants: Vec<Tensor> = Vec::new();
 
         // 0. Preallocate per-row-class control tensors upfront in ONE contiguous
@@ -5395,7 +5887,7 @@ impl ShardedRank {
             None
         };
         let control_slab_elems = cursor.max(16);
-        let control_slab_dev = Tensor::zeros(&self.charges, Element::i32(), &[control_slab_elems])
+        let control_slab_dev = Tensor::zeros(&graph_charges, Element::i32(), &[control_slab_elems])
             .map_err(|e| e.to_string())?;
         let slice_ctrl = |span: (u64, u64), shape: &[u64]| -> Result<Tensor, String> {
             control_slab_dev
@@ -5408,7 +5900,7 @@ impl ShardedRank {
         let tokens_buf = slice_ctrl(tok_span, &[rows])?;
         let coords_buf = match coords_span {
             Some(span) => slice_ctrl(span, &[rows, 4])?,
-            None => Tensor::zeros(&self.charges, Element::i32(), &[rows, 4])
+            None => Tensor::zeros(&graph_charges, Element::i32(), &[rows, 4])
                 .map_err(|e| e.to_string())?,
         };
         let fresh_init: Vec<u8> = (0..rows_usize)
@@ -5431,11 +5923,11 @@ impl ShardedRank {
                 )
             } else {
                 (
-                    Tensor::zeros(&self.charges, Element::i32(), &[rows])
+                    Tensor::zeros(&graph_charges, Element::i32(), &[rows])
                         .map_err(|e| e.to_string())?,
-                    Tensor::zeros(&self.charges, Element::i32(), &[rows, segments, 2])
+                    Tensor::zeros(&graph_charges, Element::i32(), &[rows, segments, 2])
                         .map_err(|e| e.to_string())?,
-                    Tensor::zeros(&self.charges, Element::i32(), &[rows, 2])
+                    Tensor::zeros(&graph_charges, Element::i32(), &[rows, 2])
                         .map_err(|e| e.to_string())?,
                 )
             };
@@ -5452,9 +5944,9 @@ impl ShardedRank {
             });
         }
         let mut out_row_buf =
-            Tensor::zeros(&self.charges, Element::i32(), &[1]).map_err(|e| e.to_string())?;
+            Tensor::zeros(&graph_charges, Element::i32(), &[1]).map_err(|e| e.to_string())?;
         let mut segments_buf =
-            Tensor::zeros(&self.charges, Element::i32(), &[2, 2]).map_err(|e| e.to_string())?;
+            Tensor::zeros(&graph_charges, Element::i32(), &[2, 2]).map_err(|e| e.to_string())?;
         let (stop_buf, prev_bank_buf, prev_tape_buf, next_bank_buf) = match rec_spans {
             Some((s, pb, pt, nb)) => (
                 slice_ctrl(s, &[1])?,
@@ -5463,10 +5955,10 @@ impl ShardedRank {
                 slice_ctrl(nb, &[1])?,
             ),
             None => (
-                Tensor::zeros(&self.charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
-                Tensor::zeros(&self.charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
-                Tensor::zeros(&self.charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
-                Tensor::zeros(&self.charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
+                Tensor::zeros(&graph_charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
+                Tensor::zeros(&graph_charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
+                Tensor::zeros(&graph_charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
+                Tensor::zeros(&graph_charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
             ),
         };
         let mut control_slab = ControlSlab {
@@ -5528,7 +6020,7 @@ impl ShardedRank {
         )?;
         let emb_tensor = self.resident.embedding.tensor().clone();
         let dir_tensor =
-            Tensor::zeros(&self.charges, Element::i32(), &[0, 1]).map_err(|e| e.to_string())?;
+            Tensor::zeros(&graph_charges, Element::i32(), &[0, 1]).map_err(|e| e.to_string())?;
         let mut entry_fixed: Vec<(&NativePort, Tensor)> = vec![
             (&prepared_entry.table, emb_tensor),
             (&prepared_entry.directory, dir_tensor),
@@ -5536,14 +6028,14 @@ impl ShardedRank {
         let mut kept_tokens_rows_buf: Option<Tensor> = None;
         let mut kept_tokens_port: Option<NativePort> = None;
         if let Some(kt) = &prepared_entry.kept_tokens {
-            let kt_rows = Tensor::zeros(&self.charges, Element::i32(), &[rows, 2])
+            let kt_rows = Tensor::zeros(&graph_charges, Element::i32(), &[rows, 2])
                 .map_err(|e| format!("entry kept_tokens rows: {e}"))?;
             entry_fixed.push((&kt.rows, kt_rows.clone()));
             kept_tokens_rows_buf = Some(kt_rows);
             kept_tokens_port = Some(kt.uploaded.clone());
         }
         if let Some(kg) = &prepared_entry.kept_guesses {
-            let kg_rows = Tensor::zeros(&self.charges, Element::i32(), &[rows, 2])
+            let kg_rows = Tensor::zeros(&graph_charges, Element::i32(), &[rows, 2])
                 .map_err(|e| format!("entry kept_guesses rows: {e}"))?;
             entry_fixed.push((&kg.rows, kg_rows));
         }
@@ -5570,17 +6062,13 @@ impl ShardedRank {
             entry_fixed.iter().map(|(p, t)| (*p, t)).collect();
         let entry_bound = prepared_entry
             .plan
-            .bind_static(&self.charges, &entry_fixed_refs)
+            .bind_static(&graph_charges, &entry_fixed_refs)
             .map_err(|e| format!("bind entry graph: {e}"))?;
-        let entry_slot = prepared_entry
-            .plan
-            .new_slot(&self.charges)
-            .map_err(|e| format!("entry slot: {e}"))?;
-        let entry_outputs = make_reusable_outputs(&prepared_entry.plan, &self.charges)?;
+        let entry_outputs = make_reusable_outputs(&prepared_entry.plan, &graph_charges)?;
         let entry = ShardedEntryGraph {
             plan: prepared_entry.plan,
             bound: entry_bound,
-            slot: entry_slot,
+            slot: (),
             outputs: Some(entry_outputs),
             tokens_port: prepared_entry.tokens,
             kept_tokens_port,
@@ -5592,7 +6080,7 @@ impl ShardedRank {
         let streams_geom = self.streams;
         let hc_reduced_buf = if streams_geom.is_some() {
             Some(
-                Tensor::zeros(&self.charges, Element::f32(), &[rows, hidden])
+                Tensor::zeros(&graph_charges, Element::f32(), &[rows, hidden])
                     .map_err(|e| e.to_string())?,
             )
         } else {
@@ -5605,6 +6093,7 @@ impl ShardedRank {
                 .and_then(|b| b.streams.as_ref())
                 .ok_or("HyperConnections decoder missing streams kernels on block 0")?;
             Some(self.build_hc_widen_graph(
+                &graph_charges,
                 geom,
                 first_streams,
                 rows,
@@ -5747,6 +6236,7 @@ impl ShardedRank {
                             .map_err(|e| format!("block {block_idx} attn sinkhorn_site: {e}"))?;
                             let hc_join = if self.attention_sharded {
                                 Some(self.build_hc_join_graph(
+                                    &graph_charges,
                                     geom,
                                     s_kernels,
                                     hc_reduced_buf.as_ref().expect("hc_reduced_buf"),
@@ -5916,19 +6406,16 @@ impl ShardedRank {
                     let m_fixed_refs: Vec<(&NativePort, &Tensor)> =
                         m_fixed.iter().map(|(p, t)| (*p, t)).collect();
                     let m_bound = m_plan
-                        .bind_static(&self.charges, &m_fixed_refs)
+                        .bind_static(&graph_charges, &m_fixed_refs)
                         .map_err(|e| format!("bind block {block_idx} mixer: {e}"))?;
-                    let m_slot = m_plan
-                        .new_slot(&self.charges)
-                        .map_err(|e| format!("mixer slot: {e}"))?;
-                    let m_outputs = make_reusable_outputs(&m_plan, &self.charges)?;
+                    let m_outputs = make_reusable_outputs(&m_plan, &graph_charges)?;
                     has_attention = true;
                     ShardedMixerGraph::Attention {
                         block_index: block_idx,
                         sharded: attn_sharded,
                         plan: m_plan,
                         bound: m_bound,
-                        slot: m_slot,
+                        slot: (),
                         outputs: Some(m_outputs),
                         hidden_in: m_hidden_port,
                         pre_in: m_pre_in,
@@ -6027,12 +6514,9 @@ impl ShardedRank {
                     let m_fixed_refs: Vec<(&NativePort, &Tensor)> =
                         m_fixed.iter().map(|(p, t)| (*p, t)).collect();
                     let m_bound = m_plan
-                        .bind_static(&self.charges, &m_fixed_refs)
+                        .bind_static(&graph_charges, &m_fixed_refs)
                         .map_err(|e| format!("bind block {block_idx} recurrent mixer: {e}"))?;
-                    let m_slot = m_plan
-                        .new_slot(&self.charges)
-                        .map_err(|e| format!("recurrent mixer slot: {e}"))?;
-                    let m_outputs = make_reusable_outputs(&m_plan, &self.charges)?;
+                    let m_outputs = make_reusable_outputs(&m_plan, &graph_charges)?;
                     let comp_off = recurrent_component;
                     recurrent_component += 3;
                     has_recurrent = true;
@@ -6041,7 +6525,7 @@ impl ShardedRank {
                         sharded: rec_sharded,
                         plan: m_plan,
                         bound: m_bound,
-                        slot: m_slot,
+                        slot: (),
                         outputs: Some(m_outputs),
                         hidden_in: m_hidden_port,
                         state_ports: m_state_ports,
@@ -6221,7 +6705,7 @@ impl ShardedRank {
                                               step_inputs: Option<StepInputs>,
                                               with_reusable_outputs: bool,
                                               label: &str|
-                         -> Result<ShardedGroupedStage, String> {
+                         -> Result<ShardedGroupedStage<()>, String> {
                             let mut fixed_owned: Vec<(NativePort, Tensor)> = Vec::new();
                             for (wp, np) in weights {
                                 fixed_owned
@@ -6244,20 +6728,17 @@ impl ShardedRank {
                             let fixed_refs: Vec<(&NativePort, &Tensor)> =
                                 fixed_owned.iter().map(|(p, t)| (p, t)).collect();
                             let bound = plan
-                                .bind_static(&self.charges, &fixed_refs)
+                                .bind_static(&graph_charges, &fixed_refs)
                                 .map_err(|e| format!("bind block {block_idx} {label}: {e}"))?;
-                            let slot = plan
-                                .new_slot(&self.charges)
-                                .map_err(|e| format!("block {block_idx} {label} slot: {e}"))?;
                             let outputs = if with_reusable_outputs {
-                                Some(make_reusable_outputs(&plan, &self.charges)?)
+                                Some(make_reusable_outputs(&plan, &graph_charges)?)
                             } else {
                                 None
                             };
                             Ok(ShardedGroupedStage {
                                 plan,
                                 bound,
-                                slot,
+                                slot: (),
                                 outputs,
                                 bank_ports: ShardedBankPorts {
                                     layer_index: layer_idx,
@@ -6840,6 +7321,7 @@ impl ShardedRank {
                             let s_kernels =
                                 block_handle.streams.as_ref().expect("streams kernels");
                             Some(self.build_hc_join_graph(
+                                &graph_charges,
                                 geom,
                                 s_kernels,
                                 hc_reduced_buf.as_ref().expect("hc_reduced_buf"),
@@ -7175,6 +7657,7 @@ impl ShardedRank {
                         let s_kernels = block_handle.streams.as_ref().expect("streams kernels");
                         if f_sharded {
                             let hc_join = self.build_hc_join_graph(
+                                &graph_charges,
                                 geom,
                                 s_kernels,
                                 hc_reduced_buf.as_ref().expect("hc_reduced_buf"),
@@ -7244,12 +7727,9 @@ impl ShardedRank {
                     let f_fixed_refs: Vec<(&NativePort, &Tensor)> =
                         f_fixed_owned.iter().map(|(p, t)| (p, t)).collect();
                     let f_bound = f_plan
-                        .bind_static(&self.charges, &f_fixed_refs)
+                        .bind_static(&graph_charges, &f_fixed_refs)
                         .map_err(|e| format!("bind block {block_idx} ffn: {e}"))?;
-                    let f_slot = f_plan
-                        .new_slot(&self.charges)
-                        .map_err(|e| format!("ffn slot: {e}"))?;
-                    let f_outputs = make_reusable_outputs(&f_plan, &self.charges)?;
+                    let f_outputs = make_reusable_outputs(&f_plan, &graph_charges)?;
                     let bank_ports = if let Some(layer_idx) = served_layer.filter(|_| is_streamed) {
                         has_streamed_bank = true;
                         Some(ShardedBankPorts {
@@ -7265,7 +7745,7 @@ impl ShardedRank {
                     Some(ShardedFfnGraph::Whole(Box::new(ShardedWholeFfn {
                         plan: f_plan,
                         bound: f_bound,
-                        slot: f_slot,
+                        slot: (),
                         outputs: Some(f_outputs),
                         hidden_in: f_hidden_port,
                         pre_in: f_pre_in,
@@ -7383,12 +7863,9 @@ impl ShardedRank {
                     let ng_fixed_refs: Vec<(&NativePort, &Tensor)> =
                         ng_fixed.iter().map(|(p, t)| (*p, t)).collect();
                     let ng_bound = ng_plan
-                        .bind_static(&self.charges, &ng_fixed_refs)
+                        .bind_static(&graph_charges, &ng_fixed_refs)
                         .map_err(|e| format!("bind block {block_idx} ngram: {e}"))?;
-                    let ng_slot = ng_plan
-                        .new_slot(&self.charges)
-                        .map_err(|e| format!("ngram slot: {e}"))?;
-                    let ng_outputs = make_reusable_outputs(&ng_plan, &self.charges)?;
+                    let ng_outputs = make_reusable_outputs(&ng_plan, &graph_charges)?;
                     let stored_table = self
                         .resident
                         .sublayers
@@ -7409,7 +7886,7 @@ impl ShardedRank {
                         component_offset: comp_off,
                         plan: ng_plan,
                         bound: ng_bound,
-                        slot: ng_slot,
+                        slot: (),
                         outputs: Some(ng_outputs),
                         streams_in: ng_streams_in,
                         step_ports: ng_ports.step,
@@ -7442,14 +7919,14 @@ impl ShardedRank {
         if let Some((first_ext, rest_ext)) = grouped_extents.split_first() {
             let widest = SplitValues::widest(first_ext, rest_ext);
             let zeros_t = |(elem, exts): &Extents| -> Result<Tensor, String> {
-                Tensor::zeros(&self.charges, *elem, exts)
+                Tensor::zeros(&graph_charges, *elem, exts)
                     .map_err(|e| format!("allocate grouped split buffer: {e}"))
             };
             let (table_elem, table_exts) = &widest.merged.table;
             let count = i32::try_from(table_exts[0])
                 .map_err(|_| "grouped split table length exceeds i32".to_string())?;
             let counts: Vec<u8> = (0..count).flat_map(i32::to_le_bytes).collect();
-            let table = Tensor::from_host(&self.charges, *table_elem, table_exts, &counts)
+            let table = Tensor::from_host(&graph_charges, *table_elem, table_exts, &counts)
                 .map_err(|e| format!("allocate grouped split table: {e}"))?;
             let shared_split = SplitValues {
                 crossing: widest.crossing.try_map(zeros_t)?,
@@ -7474,6 +7951,7 @@ impl ShardedRank {
                 .and_then(|b| b.streams.as_ref())
                 .ok_or("HyperConnections decoder missing streams kernels on last block")?;
             Some(self.build_hc_collapse_graph(
+                &graph_charges,
                 decoder,
                 geom,
                 last_streams,
@@ -7490,7 +7968,22 @@ impl ShardedRank {
         // 3. Readout graph (last row [1, V_r] F32 logits via `readout_head_rows`).
         //    Participation is owned solely by the resolved `RankReadoutVocab`
         //    (`self.vocab_len > 0`), never hardcoding rank 0.
-        let readout = self.build_readout_graph_for_rows(rows, 1, &out_row_buf, submission)?;
+        let readout =
+            self.build_readout_graph_for_rows(&graph_charges, rows, 1, &out_row_buf, submission)?;
+
+        // 3b. Allocate ONE shared `NativeExecutionArena` sized to the maximum
+        //     single-plan workspace across all sequential plans in this row
+        //     class (eliminating L× redundant per-layer workspace arenas), and
+        //     materialize every graph slot against it.
+        let (workspace_arena, entry, hc_widen, layers, hc_collapse, readout) =
+            materialize_row_class_slots(
+                &graph_charges,
+                entry,
+                hc_widen,
+                layers,
+                hc_collapse,
+                readout,
+            )?;
 
         // Price and reserve ledger budget for this row class's whole-step
         // `DirectGraph` (SELECT + LOGITS variants, including embedded
@@ -7563,6 +8056,8 @@ impl ShardedRank {
             };
 
         Ok(Box::new(ShardedRowClassGraphs {
+            charges: Rc::new(graph_charges),
+            workspace_arena,
             entry,
             hc_widen,
             layers,
@@ -7597,11 +8092,12 @@ impl ShardedRank {
     /// plain prefill/decode; `O = rows` for multi-row speculative verification).
     fn build_readout_graph_for_rows(
         &self,
+        graph_charges: &Charges,
         rows: u64,
         out_rows: u64,
         out_row_buf: &Tensor,
         submission: SubmissionMode,
-    ) -> Result<Option<ShardedReadoutGraph>, String> {
+    ) -> Result<Option<ShardedReadoutGraph<()>>, String> {
         if self.vocab_len == 0 {
             return Ok(None);
         }
@@ -7717,29 +8213,26 @@ impl ShardedRank {
             r_fixed.push((&r_norm_port, norm_w.tensor().clone()));
         } else {
             let empty =
-                Tensor::zeros(&self.charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
+                Tensor::zeros(graph_charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
             r_fixed.push((&r_norm_port, empty));
         }
         if let Some(scale_t) = out_weight.scale() {
             r_fixed.push((&r_scale_port, scale_t.clone()));
         } else {
             let empty =
-                Tensor::zeros(&self.charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
+                Tensor::zeros(graph_charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
             r_fixed.push((&r_scale_port, empty));
         }
         let r_fixed_refs: Vec<(&NativePort, &Tensor)> =
             r_fixed.iter().map(|(p, t)| (*p, t)).collect();
         let r_bound = r_plan
-            .bind_static(&self.charges, &r_fixed_refs)
+            .bind_static(graph_charges, &r_fixed_refs)
             .map_err(|e| format!("bind readout: {e}"))?;
-        let r_slot = r_plan
-            .new_slot(&self.charges)
-            .map_err(|e| format!("readout slot: {e}"))?;
-        let r_outputs = make_reusable_outputs(&r_plan, &self.charges)?;
+        let r_outputs = make_reusable_outputs(&r_plan, graph_charges)?;
         Ok(Some(ShardedReadoutGraph {
             plan: r_plan,
             bound: r_bound,
-            slot: r_slot,
+            slot: (),
             outputs: Some(r_outputs),
             hidden_in: r_hidden_port,
             logits_out: r_logits,
@@ -7760,16 +8253,61 @@ impl ShardedRank {
         {
             return Ok(());
         }
-        let mut out_row_buf = Tensor::zeros(&self.charges, Element::i32(), &[rows])
-            .map_err(|e| format!("alloc verify_out_row_buf: {e}"))?;
+        let (graph_charges, workspace_arena) = {
+            let g = self
+                .graphs
+                .get(&class_key)
+                .ok_or("ensure_verify_readout called before ensure_graphs")?;
+            (Rc::clone(&g.charges), g.workspace_arena.clone())
+        };
         let row_bytes: Vec<u8> = (0..rows as i32)
             .flat_map(i32::to_le_bytes)
             .collect();
-        out_row_buf
-            .write_from_host(&row_bytes)
-            .map_err(|e| format!("init verify_out_row_buf: {e}"))?;
-        let verify_readout =
-            self.build_readout_graph_for_rows(rows, rows, &out_row_buf, SubmissionMode::Direct)?;
+        let (out_row_buf, verify_readout) = loop {
+            let attempt = (|| -> Result<(Tensor, Option<ShardedReadoutGraph>), String> {
+                let mut out_row_buf = Tensor::zeros(&graph_charges, Element::i32(), &[rows])
+                    .map_err(|e| format!("alloc verify_out_row_buf: {e}"))?;
+                out_row_buf
+                    .write_from_host(&row_bytes)
+                    .map_err(|e| format!("init verify_out_row_buf: {e}"))?;
+                let pending = self.build_readout_graph_for_rows(
+                    &graph_charges,
+                    rows,
+                    rows,
+                    &out_row_buf,
+                    SubmissionMode::Direct,
+                )?;
+                let readout = match pending {
+                    Some(r) => {
+                        let slot = make_shared_slot(
+                            &r.plan,
+                            &graph_charges,
+                            &workspace_arena,
+                            "verify readout",
+                        )?;
+                        Some(ShardedReadoutGraph {
+                            plan: r.plan,
+                            bound: r.bound,
+                            slot,
+                            outputs: r.outputs,
+                            hidden_in: r.hidden_in,
+                            logits_out: r.logits_out,
+                        })
+                    }
+                    None => None,
+                };
+                Ok((out_row_buf, readout))
+            })();
+            match attempt {
+                Ok(built) => break built,
+                Err(err) => {
+                    if self.evict_one_idle_row_class(Some(class_key)) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        };
         let g = self
             .graphs
             .get_mut(&class_key)
@@ -7805,11 +8343,12 @@ impl ShardedRank {
             return Err(format!("capture_tap_copy expects 2D tensor, got {shape:?}"));
         }
         self.ensure_f32_copy_kernel()?;
-        let dst = Tensor::zeros(&self.charges, Element::f32(), shape)
+        let tmp_charges = Charges::tally(&self.device);
+        let dst = Tensor::zeros(&tmp_charges, Element::f32(), shape)
             .map_err(|e| format!("alloc tap capture tensor: {e}"))?;
         enqueue_f32_copy_with(
             &self.device,
-            &self.charges,
+            &tmp_charges,
             self.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
             src,
             &dst,
@@ -7885,6 +8424,7 @@ impl ShardedRank {
                         .map_err(|e| format!("build SoftmaxMix FeatureRows: {e}"));
                 }
                 magnitude_family_contracts::DraftFusion::Linear { .. } => {
+                    let tmp_charges = Charges::tally(&self.device);
                     let fusion_plan = self
                         .load_plan
                         .draft_fusion()
@@ -7902,7 +8442,7 @@ impl ShardedRank {
                         .as_ref()
                         .ok_or("Linear draft fusion missing attested tap fusion kernel")?;
                     let width = fusion_plan.shape[1];
-                    let mut taps_t = Tensor::zeros(&self.charges, act_elem, &[rows, width])
+                    let mut taps_t = Tensor::zeros(&tmp_charges, act_elem, &[rows, width])
                         .map_err(|e| format!("alloc linear fusion taps tensor: {e}"))?;
                     taps_t
                         .write_from_host(&concat_bytes)
@@ -7951,15 +8491,15 @@ impl ShardedRank {
                     g.export(&fused).map_err(|e| e.to_string())?;
                     let plan = seal_plan_with_mode(g, SubmissionMode::Direct)
                         .map_err(|e| format!("seal linear draft fusion: {e}"))?;
-                    let empty_s = Tensor::zeros(&self.charges, Element::f32(), &[0])
+                    let empty_s = Tensor::zeros(&tmp_charges, Element::f32(), &[0])
                         .map_err(|e| e.to_string())?;
-                    let empty_b = Tensor::zeros(&self.charges, Element::f32(), &[0])
+                    let empty_b = Tensor::zeros(&tmp_charges, Element::f32(), &[0])
                         .map_err(|e| e.to_string())?;
                     let s_ref = fusion_weight.scale().unwrap_or(&empty_s);
                     let b_ref = fusion_weight.bound().unwrap_or(&empty_b);
                     let bound = plan
                         .bind_static(
-                            &self.charges,
+                            &tmp_charges,
                             &[
                                 (&src_port, &taps_t),
                                 (&w_port, fusion_weight.tensor()),
@@ -7969,9 +8509,9 @@ impl ShardedRank {
                         )
                         .map_err(|e| format!("bind linear draft fusion: {e}"))?;
                     let mut slot = plan
-                        .new_slot(&self.charges)
+                        .new_slot(&tmp_charges)
                         .map_err(|e| format!("slot linear draft fusion: {e}"))?;
-                    let outputs = make_reusable_outputs(&plan, &self.charges)?;
+                    let outputs = make_reusable_outputs(&plan, &tmp_charges)?;
                     let mut seq = self.device.native_sequence(NativeQueue::Compute);
                     let out = slot
                         .attach(bound.bindings(), outputs)
@@ -8025,7 +8565,8 @@ impl ShardedRank {
                         .map_err(|e| e.to_string())?
                 }
             };
-            let mut out_rows_t = Tensor::zeros(&self.charges, Element::i32(), &[rows])
+            let tmp_charges = Charges::tally(&self.device);
+            let mut out_rows_t = Tensor::zeros(&tmp_charges, Element::i32(), &[rows])
                 .map_err(|e| format!("alloc features out_rows: {e}"))?;
             let out_rows_bytes: Vec<u8> = (0..rows as i32).flat_map(i32::to_le_bytes).collect();
             out_rows_t
@@ -8069,7 +8610,7 @@ impl ShardedRank {
             let plan = seal_plan_with_mode(g, SubmissionMode::Direct)
                 .map_err(|e| format!("seal readout_features_rows: {e}"))?;
             let empty_norm =
-                Tensor::zeros(&self.charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
+                Tensor::zeros(&tmp_charges, Element::f32(), &[0]).map_err(|e| e.to_string())?;
             let norm_ref = self
                 .resident
                 .output_norm
@@ -8077,7 +8618,7 @@ impl ShardedRank {
                 .map_or(&empty_norm, |w| w.tensor());
             let bound = plan
                 .bind_static(
-                    &self.charges,
+                    &tmp_charges,
                     &[
                         (&h_port, exit_residual),
                         (&n_port, norm_ref),
@@ -8086,9 +8627,9 @@ impl ShardedRank {
                 )
                 .map_err(|e| format!("bind readout_features_rows: {e}"))?;
             let mut slot = plan
-                .new_slot(&self.charges)
+                .new_slot(&tmp_charges)
                 .map_err(|e| format!("slot readout_features_rows: {e}"))?;
-            let outputs = make_reusable_outputs(&plan, &self.charges)?;
+            let outputs = make_reusable_outputs(&plan, &tmp_charges)?;
             let mut seq = self.device.native_sequence(NativeQueue::Compute);
             let out = slot
                 .attach(bound.bindings(), outputs)
@@ -8771,6 +9312,39 @@ where
 }
 
 #[inline(never)]
+fn validate_recurrent_tape_symmetry(
+    rec0: &[magnitude_state::ComponentSpec],
+    rank: usize,
+    rec_r: &[magnitude_state::ComponentSpec],
+) -> Result<(), String> {
+    if rec_r.len() != rec0.len() {
+        return Err(format!(
+            "rank {rank} recurrent component count {} disagrees with rank 0 ({})",
+            rec_r.len(),
+            rec0.len()
+        ));
+    }
+    for (c_idx, (c0, cr)) in rec0.iter().zip(rec_r.iter()).enumerate() {
+        if cr.dtype != c0.dtype || cr.shape.len() != c0.shape.len() {
+            return Err(format!(
+                "rank {rank} recurrent component {c_idx} ({:?} {:?}) disagrees with rank 0 ({:?} {:?})",
+                cr.dtype, cr.shape, c0.dtype, c0.shape
+            ));
+        }
+        // 2D recurrent components (`ConvWindow`, `DeltaTape`, `SsmTape`)
+        // carry `tape_rows` in `shape[0]` (unsharded across ranks); any
+        // mismatch means a rank was planned with a different speculative
+        // `draft_rows()` and would read/write out-of-bounds on verify.
+        if c0.shape.len() == 2 && cr.shape[0] != c0.shape[0] {
+            return Err(format!(
+                "rank {rank} recurrent component {c_idx} tape/window rows {} disagrees with rank 0 ({})",
+                cr.shape[0], c0.shape[0]
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_sharded_rank_inits(rank_inits: &[ShardedRankInit]) -> Result<(u64, u64), String> {
     let hidden = rank_inits[0].definition.decoder.hidden;
     // Consume the single-owner `RankReadoutVocab` resolved before kernel
@@ -8789,6 +9363,13 @@ fn validate_sharded_rank_inits(rank_inits: &[ShardedRankInit]) -> Result<(u64, u
                 "rank {} unexpectedly carries a drafter runtime (drafter is rank-0 only)",
                 init.rank
             ));
+        }
+        if r > 0 {
+            validate_recurrent_tape_symmetry(
+                &rank_inits[0].state_plan.target_state().recurrent_components,
+                r,
+                &init.state_plan.target_state().recurrent_components,
+            )?;
         }
         let rv = init.readout_vocab;
         if rv.vocab_len > 0 {
@@ -8836,6 +9417,10 @@ fn load_sharded_ranks(
     shard_plan: &MeshShardPlan,
 ) -> Result<(Vec<magnitude_state::StoreBindings>, Vec<ShardedRank>), String> {
     let p = rank_inits.len();
+    let target_method = rank_inits
+        .first()
+        .and_then(|init| init.drafter.as_ref())
+        .map_or(PlannedMethod::Plain, ShardedDrafterRuntime::method);
     let mut store_bindings = Vec::with_capacity(p);
     let mut ranks = Vec::with_capacity(p);
     for init in rank_inits {
@@ -8843,7 +9428,7 @@ fn load_sharded_ranks(
         let readout_vocab = init.readout_vocab;
         let bindings = build_state_store_for_rank(&init.device, &init.state_plan)?;
         store_bindings.push(bindings);
-        ranks.push(ShardedRank::load(init, shard_plan, readout_vocab)?);
+        ranks.push(ShardedRank::load(init, shard_plan, readout_vocab, target_method)?);
     }
     Ok((store_bindings, ranks))
 }
@@ -11112,6 +11697,35 @@ impl ShardedMeshExecutor {
         self.mesh_state.occupied_bytes()
     }
 
+    /// Shrink every unreferenced KV/recurrent slab across all `P` ranks (and
+    /// rank 0's drafter head store, if present) and synchronously return
+    /// emptied pool blocks to the device driver.
+    pub fn reclaim_state_pools(&mut self) -> u64 {
+        if self.quarantined {
+            return 0;
+        }
+        let mut returned = self.mesh_state.shrink_and_return_freed().unwrap_or(0);
+        if let Some(drafter) = self.ranks.first_mut().and_then(|r| r.drafter.as_mut()) {
+            returned = returned.saturating_add(drafter.shrink_and_return_freed());
+        }
+        returned
+    }
+
+    /// Reclaim idle VRAM across all `P` ranks under memory pressure: drop idle
+    /// pipelined prefill banks, evict non-decode (`rows != 1`) cached row
+    /// classes (each releasing 100% of its isolated `Charges` device blocks),
+    /// and shrink/return all empty KV & recurrent pool blocks synchronously.
+    pub fn reclaim_under_pressure(&mut self) -> u64 {
+        if self.quarantined {
+            return 0;
+        }
+        for rank in self.ranks.iter_mut() {
+            rank.pipelined_banks = None;
+            rank.graphs.retain(|&(rows, _), _| rows == 1);
+        }
+        self.reclaim_state_pools()
+    }
+
     /// `(grouped_steps, decode_tail_steps)` executed on this executor's
     /// streamed expert bank: `grouped_steps` counts `StepRoute::Grouped`
     /// (`rows > VERIFY_ROWS`) steps, and `decode_tail_steps` counts
@@ -11741,6 +12355,71 @@ impl ShardedMeshExecutor {
             .map_or(PlannedMethod::Plain, ShardedDrafterRuntime::method)
     }
 
+    /// Maximum entry rows per single `Operation::Head` launch on rank 0's
+    /// drafter (`None` when no drafter is loaded).
+    pub fn drafter_max_entry_rows(&self) -> Option<usize> {
+        self.ranks
+            .first()
+            .and_then(|r| r.drafter.as_deref())
+            .map(ShardedDrafterRuntime::max_entry_rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_class_workspace_stats(
+        &self,
+        rank: usize,
+        key: (u64, u64),
+    ) -> Option<(u64, u64)> {
+        let g = self.ranks.get(rank)?.graphs.get(&key)?;
+        let mut sum = g.entry.plan.workspace_bytes();
+        if let Some(w) = &g.hc_widen {
+            sum += w.plan.workspace_bytes();
+        }
+        for l in &g.layers {
+            match &l.mixer {
+                ShardedMixerGraph::Attention { plan, hc_join, .. } => {
+                    sum += plan.workspace_bytes();
+                    if let Some(j) = hc_join {
+                        sum += j.plan.workspace_bytes();
+                    }
+                }
+                ShardedMixerGraph::Recurrent { plan, .. } => {
+                    sum += plan.workspace_bytes();
+                }
+                ShardedMixerGraph::BlockAttention => {}
+            }
+            if let Some(ffn) = &l.ffn {
+                match ffn {
+                    ShardedFfnGraph::Whole(w) => {
+                        sum += w.plan.workspace_bytes();
+                        if let Some(j) = &w.hc_join {
+                            sum += j.plan.workspace_bytes();
+                        }
+                    }
+                    ShardedFfnGraph::GroupedStreamed(gs) => {
+                        sum += gs.front.plan.workspace_bytes()
+                            + gs.fill.plan.workspace_bytes()
+                            + gs.pass.plan.workspace_bytes()
+                            + gs.combine.plan.workspace_bytes();
+                        if let Some(j) = &gs.hc_join {
+                            sum += j.plan.workspace_bytes();
+                        }
+                    }
+                }
+            }
+            if let Some(ng) = &l.ngram {
+                sum += ng.plan.workspace_bytes();
+            }
+        }
+        if let Some(c) = &g.hc_collapse {
+            sum += c.plan.workspace_bytes();
+        }
+        if let Some(r) = &g.readout {
+            sum += r.plan.workspace_bytes();
+        }
+        Some((g.workspace_arena.bytes(), sum))
+    }
+
     /// Rank 0's drafter resource domain ID (for constructing logical
     /// [`crate::FeatureRef`] handles).
     pub fn drafter_domain_id(&self) -> Option<crate::ResourceDomainId> {
@@ -11792,7 +12471,6 @@ impl ShardedMeshExecutor {
             ));
         };
         drafter.step(
-            &rank0.charges,
             &rank0.attested,
             &rank0.definition,
             head_seq,
@@ -13195,6 +13873,15 @@ impl ShardedMeshExecutor {
                         bar_layer_states_all.push(None);
                     }
                     let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                    // A row class previously compiled as a whole-step replay holds
+                    // consumed output leases until `compiled_whole_step` is dropped
+                    // and all graphs in the class are recycled. Any non-whole-step
+                    // transition on the same `(rows, segments)` class (e.g. feature
+                    // capture, verify, conditioning, or sampled full-logit fallback)
+                    // must release and recycle first so `attach` gets fresh leases.
+                    if g.compiled_whole_step.take().is_some() {
+                        recycle_row_class_graphs(g)?;
+                    }
                     let bindings = g.entry.bound.bindings();
                     let out_slot = g.entry.outputs.take().expect("entry outputs available");
                     if self.fail_next_after_outputs_take == Some(r_idx) {
@@ -24184,5 +24871,106 @@ mod tests {
                 .expect("rank 0 drafter head StateStore");
             let _head_seq = head_bindings.create().expect("create drafter head seq");
         }
+    }
+
+    /// Regression test (BUG-058): hybrid GatedDelta + DFlash2/MTP across P>=2
+    /// ranks must plan non-rank-0 target state with the mesh's speculative
+    /// `PlannedMethod` so every rank sizes `ConvWindow` and `DeltaTape` with
+    /// identical `tape_rows = method.draft_rows()` (while keeping `head_state`
+    /// rank-0 only), and `validate_recurrent_tape_symmetry` rejects any
+    /// rank-0 vs rank-1 tape mismatch at load time.
+    #[test]
+    fn sharded_recurrent_ranks_require_matching_speculative_tape_rows() {
+        let base = crate::planning::fixtures::glm_slice_fixture_definition();
+        let def_r0 = crate::planning::fixtures::with_mtp_head(base.clone());
+        let def_r1 = base;
+        let man_r0 = crate::planning::fixtures::fixture_manifest(&def_r0);
+        let man_r1 = crate::planning::fixtures::fixture_manifest(&def_r1);
+
+        let max_rows = 256u64;
+        let method = PlannedMethod::Mtp {
+            greedy_proposals: 15,
+            sampled_proposals: 15,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let load_r0 = ModelLoadPlan::derive(
+            &man_r0,
+            &def_r0,
+            crate::ComponentSelection {
+                head: true,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cpu),
+            method,
+            default_sharded_limits_for_method(max_rows, method),
+        )
+        .expect("rank 0 speculative load plan");
+        let load_r1 = ModelLoadPlan::derive(
+            &man_r1,
+            &def_r1,
+            crate::ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cpu),
+            PlannedMethod::Plain,
+            default_sharded_limits(max_rows),
+        )
+        .expect("rank 1 plain load plan");
+
+        let plan_r0 = plan_sharded_state_with_method(
+            &def_r0,
+            &load_r0,
+            method,
+            KvCodec::Dense,
+            max_rows,
+            2 << 30,
+        )
+        .expect("rank 0 state plan");
+        assert!(plan_r0.head_state().is_some());
+
+        // Buggy rank 1 plan using `Plain` allocates tape_rows=1 instead of 15.
+        let buggy_r1 = plan_sharded_state_with_method(
+            &def_r1,
+            &load_r1,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            max_rows,
+            2 << 30,
+        )
+        .expect("buggy rank 1 state plan");
+        let err = validate_recurrent_tape_symmetry(
+            &plan_r0.target_state().recurrent_components,
+            1,
+            &buggy_r1.target_state().recurrent_components,
+        )
+        .expect_err("mismatched rank 1 tape_rows must be rejected");
+        assert!(
+            err.contains("tape/window rows"),
+            "unexpected error for mismatched recurrent tape: {err}"
+        );
+
+        // Fixed rank 1 plan passes the mesh's `method` while `load_r1.head` is
+        // `None`: target recurrent tape matches rank 0 (15 rows) and rank 1
+        // allocates no drafter `head_state`.
+        let fixed_r1 = plan_sharded_state_with_method(
+            &def_r1,
+            &load_r1,
+            method,
+            KvCodec::Dense,
+            max_rows,
+            2 << 30,
+        )
+        .expect("fixed rank 1 state plan");
+        assert!(
+            fixed_r1.head_state().is_none(),
+            "non-rank-0 rank must not allocate drafter head_state"
+        );
+        validate_recurrent_tape_symmetry(
+            &plan_r0.target_state().recurrent_components,
+            1,
+            &fixed_r1.target_state().recurrent_components,
+        )
+        .expect("matching speculative recurrent tape across ranks must pass");
     }
 }

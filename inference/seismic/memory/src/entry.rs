@@ -437,6 +437,22 @@ impl<T> Backed<T, Charge> {
         let (carvable, carved) = own.into_carvable_with_first(first);
         Ok((Backed { parts: Some((native, carvable)) }, carved))
     }
+
+    /// Like [`Self::allocate_carvable_with_first`], passing a [`Charging`]
+    /// handle for `own` inside `change` so `allocate` may shrink speculative
+    /// uncarved block slack (for example, halving on driver out-of-memory
+    /// toward the allocation's granularity-aligned floor) before settling.
+    pub fn allocate_carvable_with_first_in<E>(
+        change: &Change,
+        mut own: Charge,
+        first: Charge,
+        allocate: impl FnOnce(&mut Charging<'_>, u64) -> Result<T, E>,
+    ) -> Result<(Backed<T, CarvableCharge>, Carved), E> {
+        let first_bytes = first.bytes();
+        let native = allocate(&mut Charging { change, charge: &mut own }, first_bytes)?;
+        let (carvable, carved) = own.into_carvable_with_first(first);
+        Ok((Backed { parts: Some((native, carvable)) }, carved))
+    }
 }
 
 impl<T, C: BackedCharge> Backed<T, C> {

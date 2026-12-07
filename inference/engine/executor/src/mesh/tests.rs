@@ -5205,3 +5205,799 @@ fn slice_planar_3d_mxfp8_and_fp8_grid_all_slice_kinds() {
         assert_eq!(got, build_planar(&exp_codes, &exp_grid, 2));
     }
 }
+
+/// End-to-end regression test (BUG-058) on a real 2-layer `P=2`
+/// `ShardedMeshExecutor` + real `ShardedDrafterRuntime` (DFlash2):
+/// - Verifies `drafter_max_entry_rows()` is exposed for deferred prefill priming;
+/// - Runs multi-token prefill (`prompt_len = 24`) + multi-step speculative
+///   draft/verify/partial-rollback decode, matching `P=1` greedy output
+///   token-for-token;
+/// - Runs a 69-token multi-chunk prefill (`32 + 37`) with multi-flush priming
+///   (`0 -> 32 -> 68`) + speculative draft at position 68 + verify/commit;
+/// - Verifies `ShardedRowClassGraphs` shares ONE `NativeExecutionArena` across
+///   layers (`arena_bytes < sum_of_plan_workspaces`), bounds retained row
+///   classes `<= MAX_RETAINED_ROW_CLASSES` across many shapes, and leaks zero
+///   KV/slot state after errors (`step_drafter` mismatch, `abort_verify`) and
+///   sequence release.
+#[test]
+fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_and_zero_leak() {
+    use crate::domain::fixtures::loaded::write_gguf_tensors;
+    use crate::mesh::sharded::{
+        default_sharded_limits_for_method, plan_sharded_state_with_method, resolve_readout_vocab,
+        shard_model_definition, ShardedDrafterRuntime, ShardedMeshExecutor, ShardedRankInit,
+        MAX_RETAINED_ROW_CLASSES,
+    };
+    use crate::mesh::DeviceGroup;
+    use crate::planning::fixtures::separate_draft_fixture;
+    use crate::{
+        AttestedPrograms, ComponentLoader, ComponentSelection, DeviceReader, DraftForm,
+        DraftWidths, ExecutionPath, ExecutionPlanner, FeatureRows, HeadFeatures, HeadPhase,
+        LaunchWork, LoadPools, MachineReading, Operation, PlannedMethod, RequestId, ResidencyStore,
+        ResourceDomainId, ResourcePlanner, Sampling, SelectSpec, Shaping, TokenId, TuningContext,
+        TuningSettings, UnpreparedUnits, UnreportedTuning,
+    };
+    use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
+    use magnitude_artifacts::Package;
+    use magnitude_cost_model::{
+        solve_placement, DeviceCapability, IndexRange, InterconnectKind, LinkCurve, ModelGeometry,
+        PlacementInput, WorkloadPrior,
+    };
+    use magnitude_family_contracts::{
+        ActivationDType, AttentionGate, BlockConvolutions, CandidateSelector, DraftMethod,
+        DynamicConvolution, LayerConvolutions, Operator, OutputProjection, QueryProjection,
+        SelectorSoftcapMode, TapPoint, WeightDescriptor, WeightKind, WeightRole, WeightScope,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Charges};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let (mut definition, mut manifest) = separate_draft_fixture(false);
+    definition.decoder.activation_dtype = ActivationDType::F16;
+    let vocab = definition.decoder.vocabulary;
+    let hidden = definition.decoder.hidden;
+    let width = 64u64;
+    if let Operator::Attention(attn) = &mut definition.decoder.blocks[0].sublayers[0].op {
+        attn.heads = 4;
+        attn.query = QueryProjection::Full(WeightDescriptor::stored("qg", [2 * 4 * width, hidden]));
+        attn.output = OutputProjection::Full(WeightDescriptor::stored("o", [hidden, 4 * width]));
+    }
+
+    const CONV_KERNEL: u64 = 4;
+    const CONV_GROUP: u64 = 16;
+    const SELECTOR_RANK: u64 = 32;
+    const SELECTOR_TOP_K: u64 = 4;
+    let conv_coeffs = 2 * CONV_KERNEL * (hidden / CONV_GROUP);
+    {
+        let draft = definition.draft.as_mut().unwrap();
+        draft.taps = vec![TapPoint::Exit];
+        draft.block_size = 4;
+        if let Operator::Attention(attn) = &mut draft.blocks[0].sublayers[0].op {
+            attn.gate = AttentionGate::None;
+            attn.query = QueryProjection::Full(WeightDescriptor::stored(
+                "d2_q",
+                [attn.heads * attn.width, hidden],
+            ));
+        }
+        draft.convolutions = Some(BlockConvolutions {
+            kernel: CONV_KERNEL,
+            group: CONV_GROUP,
+            layers: vec![LayerConvolutions {
+                attention: DynamicConvolution {
+                    base: WeightDescriptor::stored(
+                        "d2_0_attn_conv_base",
+                        [2, CONV_KERNEL, hidden],
+                    ),
+                    projection: WeightDescriptor::stored(
+                        "d2_0_attn_conv_proj",
+                        [conv_coeffs, hidden],
+                    ),
+                },
+                feed_forward: DynamicConvolution {
+                    base: WeightDescriptor::stored(
+                        "d2_0_ffn_conv_base",
+                        [2, CONV_KERNEL, hidden],
+                    ),
+                    projection: WeightDescriptor::stored(
+                        "d2_0_ffn_conv_proj",
+                        [conv_coeffs, hidden],
+                    ),
+                },
+            }],
+        });
+        draft.method = DraftMethod::DFlash2 {
+            selector: CandidateSelector {
+                rank: SELECTOR_RANK,
+                top_k: SELECTOR_TOP_K,
+                softcap_mode: SelectorSoftcapMode::BeforeCorrection,
+                hidden: WeightDescriptor::stored("d2_sel_hidden", [SELECTOR_RANK, hidden]),
+                predecessor: WeightDescriptor::stored("d2_sel_pred", [vocab, SELECTOR_RANK]),
+                successor: WeightDescriptor::stored("d2_sel_succ", [vocab, SELECTOR_RANK]),
+            },
+        };
+    }
+    definition.validate().expect("valid 2-layer DFlash2 definition");
+
+    let mut target_tensors = Vec::new();
+    let mut target_offset = 0u64;
+    for t in &mut manifest.target.tensors {
+        if t.name == "qg" {
+            t.shape = vec![2 * 4 * width, hidden];
+        } else if t.name == "o" {
+            t.shape = vec![hidden, 4 * width];
+        }
+        t.encoding = Encoding::F32;
+        t.nbytes = t.shape.iter().product::<u64>() * 4;
+        t.offset = target_offset;
+        target_offset += t.nbytes;
+        target_tensors.push(t.clone());
+    }
+
+    let draft_def = definition.draft.as_ref().unwrap();
+    let mut draft_offset = 0u64;
+    let draft_tensors: Vec<TensorDescriptor> = crate::operators::draft::fusion_weights(draft_def)
+        .into_iter()
+        .chain(crate::operators::draft::draft_weights(draft_def).unwrap())
+        .map(|(_, descriptor)| {
+            let nbytes = descriptor.shape.iter().product::<u64>() * 4;
+            let td = TensorDescriptor {
+                name: descriptor.name.clone(),
+                shape: descriptor.shape.clone(),
+                encoding: Encoding::F32,
+                offset: draft_offset,
+                nbytes,
+            };
+            draft_offset += nbytes;
+            td
+        })
+        .collect();
+
+    let dir = std::env::temp_dir().join(format!(
+        "magnitude-p2-dflash2-bug058-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = CleanupDir(dir.clone());
+    let target_path = dir.join("target.gguf");
+    let draft_path = dir.join("draft.gguf");
+    write_gguf_tensors(&target_tensors, &target_path, &|_| None);
+    write_gguf_tensors(&draft_tensors, &draft_path, &|_| None);
+    let package = Arc::new(
+        Package::open_without_projector(&target_path)
+            .expect("open target gguf")
+            .with_draft(&draft_path)
+            .expect("attach draft gguf"),
+    );
+    definition.artifact_identity = package.manifest().identity;
+    let pkg_manifest = package.manifest();
+
+    let catalog = Rc::new(seismic::Devices::discover(&[]).expect("discover"));
+    let release = crate::platform::ReleaseRate::of_machine(None);
+    let selected_cpu = crate::platform::select_device(
+        &catalog,
+        ExecutionPath::Native,
+        crate::platform::DeviceRequest::Backend(BackendName::Cpu),
+        &release,
+    )
+    .expect("select CPU");
+
+    const P: usize = 2;
+    let devices: Vec<seismic::Device> = (0..P)
+        .map(|r| {
+            crate::test_support::open_backend(&catalog, BackendName::Cpu)
+                .unwrap_or_else(|e| panic!("open CPU rank {r}: {e}"))
+        })
+        .collect();
+    let device_group = DeviceGroup::from_devices(devices.clone()).expect("P=2 DeviceGroup");
+
+    let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+    let geom = ModelGeometry::dense(hidden, 128, 1, 4, 1, vocab, 4.0, width);
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
+    let mut group_links = std::collections::BTreeMap::new();
+    group_links.insert((0..P).collect::<Vec<_>>(), link);
+    let mut placement = solve_placement(&PlacementInput {
+        devices: vec![dev_cap; P],
+        group_links,
+        model: geom,
+        target_kv_budget_bytes: 64 << 20,
+        workload: WorkloadPrior::default(),
+    })
+    .expect("solve P=2 placement");
+    placement.sublayers.attention.q_head_ranges = vec![IndexRange::new(0, 2), IndexRange::new(2, 4)];
+    placement.sublayers.attention.kv_head_ranges = vec![IndexRange::new(0, 1); P];
+    placement.sublayers.attention.kv_replicated = true;
+    let ffn_ranges = vec![IndexRange::new(0, 64), IndexRange::new(64, 128)];
+    placement.sublayers.ffn.residency = ffn_ranges
+        .iter()
+        .enumerate()
+        .map(|(r, &range)| magnitude_cost_model::DeviceFfnResidency {
+            device_index: r,
+            exclusive: range,
+            resident: range,
+            overlap_bytes: 0,
+        })
+        .collect();
+    placement.sublayers.ffn.overlap_columns = 0;
+    placement.sublayers.ffn.overlap_fraction = 0.0;
+    placement.sublayers.ffn.overlap_vram_bytes = 0;
+    for d in &mut placement.sublayers.ffn.dispatch_by_row_class {
+        d.cuts = vec![64];
+        d.ranges = ffn_ranges.clone();
+    }
+    let shard_v = vocab / P as u64;
+    placement.sublayers.vocab.ranges = vec![
+        IndexRange::new(0, shard_v),
+        IndexRange::new(shard_v, vocab),
+    ];
+    placement.full_model_overlap_funded = false;
+
+    let mut shard_plan =
+        MeshShardPlan::from_definition(&definition, &placement).expect("MeshShardPlan P=2");
+    for r in &mut shard_plan.ranks {
+        r.full_model_resident = false;
+    }
+
+    let target_artifact = package.target();
+    let resolve_encoding =
+        |w: &crate::WeightPlan| -> Result<(Encoding, Option<seismic::Grid>), crate::PlanError> {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            Ok((info.encoding, None))
+        };
+
+    let rank0_method = PlannedMethod::DFlash {
+        proposals: 3,
+        widths: DraftWidths::Adaptive,
+    };
+    let max_rows = 64u64;
+    let mut staged = Vec::with_capacity(P);
+    for (rank, device) in devices.iter().enumerate() {
+        let head = rank == 0;
+        let method = if head { rank0_method } else { PlannedMethod::Plain };
+        let rank_def = if rank > 0 {
+            let mut stripped = definition.clone();
+            stripped.draft = None;
+            stripped
+        } else {
+            definition.clone()
+        };
+        let limits = default_sharded_limits_for_method(max_rows, method);
+        let base_draft = ExecutionPlanner::prepare(
+            &selected_cpu,
+            &pkg_manifest,
+            &rank_def,
+            ComponentSelection { head, vision: false },
+            ExecutionPath::Native,
+            method,
+            KvCodec::Dense,
+            limits,
+        )
+        .expect("prepare base draft");
+        let sharded_def = shard_model_definition(&definition, &shard_plan, rank)
+            .expect("shard_model_definition");
+        let sharded_load = base_draft
+            .load()
+            .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+            .expect("sliced_for_rank");
+        staged.push((rank, device.clone(), method, base_draft, sharded_def, sharded_load));
+    }
+
+    let output_role = WeightRole {
+        scope: WeightScope::Target,
+        kind: WeightKind::Output,
+    };
+    let output_plans: Vec<&crate::WeightPlan> = staged
+        .iter()
+        .map(|(_, _, _, _, _, load)| {
+            load.weights()
+                .find(|w| w.role == output_role)
+                .expect("output plan")
+        })
+        .collect();
+    let (_, readout_vocabs) =
+        resolve_readout_vocab(&mut shard_plan, &output_plans, |r, start, end| {
+            output_plans[r]
+                .resident
+                .can_slice_leading(&output_plans[r].shape, start, end)
+        })
+        .expect("resolve_readout_vocab P=2");
+
+    let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let mut rank_inits = Vec::with_capacity(P);
+    for ((rank, device, method, base_draft, sharded_def, sharded_load), readout_vocab) in
+        staged.into_iter().zip(readout_vocabs)
+    {
+        let state_plan = plan_sharded_state_with_method(
+            &sharded_def,
+            &sharded_load,
+            method,
+            KvCodec::Dense,
+            max_rows,
+            1u64 << 28,
+        )
+        .expect("plan_sharded_state_with_method");
+        let sharded_load_for_prepare =
+            sharded_load.with_target_readout_vocabulary(readout_vocab.vocab_len);
+        let draft = base_draft
+            .with_sharded_load(&sharded_def, sharded_load_for_prepare)
+            .expect("with_sharded_load");
+        let charges = Charges::tally(&device);
+        let mut attested = AttestedPrograms::prepare_draft(
+            &draft,
+            &charges,
+            TuningContext {
+                definition: &sharded_def,
+                weights: package.as_ref(),
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile,
+                settings: TuningSettings::STANDARD,
+            },
+            UnpreparedUnits::ServeDefaults,
+        )
+        .expect("prepare_draft");
+        if rank == 0 {
+            attested
+                .prepare_drafter_graphs(
+                    &device,
+                    draft.load(),
+                    &sharded_def,
+                    draft.programs(),
+                    &state_plan,
+                    draft.policy().limits(),
+                    method,
+                )
+                .expect("prepare_drafter_graphs");
+        }
+        let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+        let execution_plan = draft.admit(resources).expect("admit");
+        let attested_rc = Rc::new(attested);
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(Rc::clone(&catalog))),
+            release,
+            Rc::new(device.clone()),
+        )
+        .expect("DeviceReader");
+        let scope = crate::memory::ledger::Ledgers::for_mesh_rank();
+        let (ledgers, reading) = reader.read_opened(crate::memory::ledger::DeviceLedgers::open_in(
+            &scope,
+            &device,
+            Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+        ));
+        let _own = ledgers.changes().own();
+        let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
+            .expect("LoadPools");
+        let domain_id = ResourceDomainId::new(format!("p2-bug058-rank-{rank}")).unwrap();
+        let drafter = if rank == 0 {
+            let head_state = state_plan.head_state().expect("head_state");
+            let drafter_store = ResidencyStore::for_component(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan.clone(),
+                domain_id.clone(),
+                ledgers.changes().clone(),
+                pools.clone(),
+            )
+            .expect("drafter store");
+            let loader = ComponentLoader::head(
+                drafter_store,
+                Rc::new(sharded_def.clone()),
+                Arc::clone(&package),
+            )
+            .expect("drafter loader");
+            Some(
+                ShardedDrafterRuntime::new(
+                    loader,
+                    &device,
+                    head_state,
+                    &attested_rc,
+                    &sharded_def,
+                    domain_id.clone(),
+                    method,
+                    execution_plan.policy().limits(),
+                    256,
+                )
+                .expect("ShardedDrafterRuntime::new"),
+            )
+        } else {
+            None
+        };
+        let host_tables = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &reading,
+                    &device,
+                    crate::memory::ledger::CommittedKind::Component,
+                    crate::memory::ClaimDemand::default(),
+                )
+            })
+            .expect("host_tables");
+        let mut store = ResidencyStore::for_component(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan.clone(),
+            domain_id,
+            ledgers.changes().clone(),
+            pools,
+        )
+        .expect("target store");
+        let resident = store
+            .load_target_without_bank(
+                &charges,
+                &sharded_def,
+                &package,
+                &host_tables,
+                Box::new(|_, _| {}),
+            )
+            .expect("load target");
+        let final_load_plan = execution_plan.load().clone();
+        rank_inits.push(ShardedRankInit {
+            rank,
+            device,
+            definition: sharded_def,
+            load_plan: final_load_plan,
+            resident,
+            attested: attested_rc,
+            state_plan,
+            readout_vocab,
+            vision: None,
+            drafter,
+        });
+    }
+
+    let mut mesh =
+        ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256).expect("load P=2 mesh");
+    assert_eq!(
+        mesh.drafter_max_entry_rows(),
+        Some(max_rows as usize),
+        "ShardedMeshExecutor must expose rank 0's drafter max_entry_rows"
+    );
+
+    let greedy_spec = |pos: usize| SelectSpec {
+        sampling: Sampling::Greedy,
+        seed: 0,
+        position: pos,
+        domain: 0,
+        mask: None,
+        shaping: Shaping::default(),
+        history: None,
+    };
+
+    // 1. Plain greedy reference on the exact same P=2 target (`prompt_len = 24`, 8 generated tokens).
+    let prompt24: Vec<i32> = (0..24).map(|i| ((i * 7 + 3) % (vocab as i32 - 1)) + 1).collect();
+    let mut ref_tokens = Vec::new();
+    {
+        let seq = mesh.create_sequence().expect("ref seq");
+        let (mut seq, out) = mesh.step_tokens(seq, &prompt24, false).expect("ref prefill");
+        let mut cur = out.argmax_token;
+        ref_tokens.push(cur);
+        for _ in 1..8 {
+            let (next_seq, step_out) = mesh.step_tokens(seq, &[cur as i32], false).expect("ref dec");
+            seq = next_seq;
+            cur = step_out.argmax_token;
+            ref_tokens.push(cur);
+        }
+        mesh.release_sequence(seq).expect("release ref seq");
+    }
+
+    // 2. Speculative DFlash2 deferred-priming decode on `prompt_len = 24`:
+    //    multi-token prefill -> priming flush (`0 -> 23`) -> draft -> verify -> partial rollback!
+    let mut spec_tokens = Vec::new();
+    {
+        let seq = mesh.create_sequence().expect("spec seq");
+        let head_seq = mesh.create_head_sequence().expect("spec head_seq");
+        let (adv, prefill_out) = mesh
+            .step_verify_with_conditioning(
+                seq,
+                &prompt24,
+                None,
+                None,
+                prompt24.len(),
+                0,
+                1,
+                false,
+                true,
+                LaunchWork::Prompt,
+            )
+            .map_err(|(_, e)| e)
+            .expect("prefill with feature capture");
+        let mut seq = mesh.commit_verify(adv, prompt24.len()).expect("commit prefill");
+        let prefill_feats = prefill_out.features.expect("captured prefill features");
+        assert_eq!(prefill_feats.rows(), prompt24.len());
+        let first_tok = prefill_out.argmax_tokens[0];
+        spec_tokens.push(first_tok);
+
+        // Flush prompt priming pairs `prompt[1..24]` paired with `prefill_feats[0..23]` at position 0.
+        let prime_op = Operation::Head {
+            request: RequestId(1),
+            phase: HeadPhase::Priming { draft_from: 23 },
+            tokens: prompt24[1..].iter().map(|&t| TokenId(t as u32)).collect(),
+            conditioning: HeadFeatures::Host(prefill_feats.slice(0, 23).unwrap()),
+            position: 0,
+            proposals: Vec::new(),
+            form: DraftForm::Block,
+        };
+        let (mut head_seq, prime_out) = mesh
+            .step_drafter(head_seq, &prime_op)
+            .map_err(|(_, e)| e)
+            .expect("DFlash2 priming flush 0 -> 23");
+        assert_eq!(head_seq.position(), 23);
+        assert!(matches!(prime_out, crate::Outcome::Head { ref proposals, .. } if proposals.is_empty()));
+
+        let mut pending_tokens = vec![TokenId(first_tok)];
+        let mut pending_feats = prefill_feats.slice(23, 1).unwrap();
+        let mut anchor_tok = first_tok;
+
+        while spec_tokens.len() < ref_tokens.len() {
+            let head_pos = head_seq.position();
+            let draft_op = Operation::Head {
+                request: RequestId(1),
+                phase: HeadPhase::Generation,
+                tokens: pending_tokens.clone(),
+                conditioning: HeadFeatures::Host(pending_feats.clone()),
+                position: head_pos,
+                proposals: (0..3).map(|k| greedy_spec(spec_tokens.len() + k)).collect(),
+                form: DraftForm::Block,
+            };
+            let (next_head, draft_outcome) = mesh
+                .step_drafter(head_seq, &draft_op)
+                .map_err(|(_, e)| e)
+                .expect("DFlash2 draft step");
+            head_seq = next_head;
+            assert_eq!(head_seq.position(), head_pos + pending_tokens.len());
+            let proposed: Vec<u32> = match draft_outcome {
+                crate::Outcome::Head { proposals, .. } => proposals
+                    .into_iter()
+                    .map(|s| match s {
+                        crate::Selected::Token(t) => t.0,
+                        other => panic!("expected token proposal, got {other:?}"),
+                    })
+                    .collect(),
+                other => panic!("expected Outcome::Head, got {other:?}"),
+            };
+            assert_eq!(proposed.len(), 3);
+
+            // Verify `[anchor_tok, prop0, prop1, prop2]` (`committed = 1`, `acceptable = 3`).
+            let mut verify_in = vec![anchor_tok as i32];
+            verify_in.extend(proposed.iter().map(|&t| t as i32));
+            let (v_adv, v_out) = mesh
+                .step_verify_with_conditioning(
+                    seq,
+                    &verify_in,
+                    None,
+                    None,
+                    1,
+                    proposed.len(),
+                    verify_in.len(),
+                    false,
+                    true,
+                    LaunchWork::Generation,
+                )
+                .map_err(|(_, e)| e)
+                .expect("verify step");
+            let v_feats = v_out.features.expect("verify features");
+            assert_eq!(v_feats.rows(), verify_in.len());
+
+            // Exact greedy speculative acceptance prefix (`1 <= accepted <= 4`).
+            let mut accepted = 1usize;
+            let mut emitted_round = vec![v_out.argmax_tokens[0]];
+            for (k, &prop) in proposed.iter().enumerate() {
+                if v_out.argmax_tokens[k] == prop {
+                    accepted += 1;
+                    emitted_round.push(v_out.argmax_tokens[k + 1]);
+                } else {
+                    break;
+                }
+            }
+            seq = mesh.commit_verify(v_adv, accepted).expect("commit verify");
+            head_seq = mesh
+                .reconcile_head_sequence(head_seq, seq.position())
+                .expect("reconcile head_seq");
+
+            pending_tokens = emitted_round.iter().map(|&t| TokenId(t)).collect();
+            pending_feats = v_feats.slice(0, accepted).unwrap();
+            anchor_tok = *emitted_round.last().unwrap();
+            for tok in emitted_round {
+                if spec_tokens.len() < ref_tokens.len() {
+                    spec_tokens.push(tok);
+                }
+            }
+        }
+        assert_eq!(
+            spec_tokens, ref_tokens,
+            "P=2 DFlash2 speculative decode must match greedy reference token-for-token"
+        );
+        drop(head_seq);
+        mesh.release_sequence(seq).expect("release spec seq");
+    }
+
+    // 3. Exact BUG-058 prompt length (69 tokens -> chunked 32 + 37, primed 32 + 36 = 68 -> draft at 68),
+    //    plus error/abort recovery (`step_drafter` position mismatch + `abort_verify`).
+    {
+        let prompt69: Vec<i32> = (0..69).map(|i| ((i * 5 + 1) % (vocab as i32 - 1)) + 1).collect();
+        let seq = mesh.create_sequence().expect("seq69");
+        let head_seq = mesh.create_head_sequence().expect("head69");
+        let (adv1, out1) = mesh
+            .step_verify_with_conditioning(
+                seq,
+                &prompt69[..32],
+                None,
+                None,
+                32,
+                0,
+                1,
+                false,
+                true,
+                LaunchWork::Prompt,
+            )
+            .map_err(|(_, e)| e)
+            .expect("chunk 1 prefill");
+        let seq = mesh.commit_verify(adv1, 32).expect("commit chunk 1");
+        let f1 = out1.features.expect("chunk 1 features");
+
+        let (adv2, out2) = mesh
+            .step_verify_with_conditioning(
+                seq,
+                &prompt69[32..],
+                None,
+                None,
+                37,
+                0,
+                1,
+                false,
+                true,
+                LaunchWork::Prompt,
+            )
+            .map_err(|(_, e)| e)
+            .expect("chunk 2 prefill");
+        let seq = mesh.commit_verify(adv2, 37).expect("commit chunk 2");
+        let f2 = out2.features.expect("chunk 2 features");
+        let tok69 = out2.argmax_tokens[0];
+
+        // Join chunk 1 & 2 features and flush priming in two chunks (`0..32`, `32..68`).
+        let mut all_bytes = Vec::with_capacity(f1.bytes().len() + f2.bytes().len());
+        all_bytes.extend_from_slice(f1.bytes());
+        all_bytes.extend_from_slice(f2.bytes());
+        let all_feats = FeatureRows::new(all_bytes.into(), 69).unwrap();
+
+        let (head_seq, _) = mesh
+            .step_drafter(
+                head_seq,
+                &Operation::Head {
+                    request: RequestId(2),
+                    phase: HeadPhase::Priming { draft_from: 68 },
+                    tokens: prompt69[1..33].iter().map(|&t| TokenId(t as u32)).collect(),
+                    conditioning: HeadFeatures::Host(all_feats.slice(0, 32).unwrap()),
+                    position: 0,
+                    proposals: Vec::new(),
+                    form: DraftForm::Block,
+                },
+            )
+            .map_err(|(_, e)| e)
+            .expect("prime 0 -> 32");
+        assert_eq!(head_seq.position(), 32);
+
+        // Verify a deliberately mismatched position returns `Some(head_seq)` cleanly without losing state.
+        let Err((head_back, mismatch_err)) = mesh.step_drafter(
+            head_seq,
+            &Operation::Head {
+                request: RequestId(2),
+                phase: HeadPhase::Generation,
+                tokens: vec![TokenId(tok69)],
+                conditioning: HeadFeatures::Host(all_feats.slice(68, 1).unwrap()),
+                position: 68,
+                proposals: vec![greedy_spec(1)],
+                form: DraftForm::Block,
+            },
+        ) else {
+            panic!("position 32 != 68 must fail cleanly");
+        };
+        assert!(mismatch_err.contains("position 32 != operation position 68"));
+        let head_seq = head_back.expect("failed step_drafter must return head_seq");
+
+        let (head_seq, _) = mesh
+            .step_drafter(
+                head_seq,
+                &Operation::Head {
+                    request: RequestId(2),
+                    phase: HeadPhase::Priming { draft_from: 68 },
+                    tokens: prompt69[33..69].iter().map(|&t| TokenId(t as u32)).collect(),
+                    conditioning: HeadFeatures::Host(all_feats.slice(32, 36).unwrap()),
+                    position: 32,
+                    proposals: Vec::new(),
+                    form: DraftForm::Block,
+                },
+            )
+            .map_err(|(_, e)| e)
+            .expect("prime 32 -> 68");
+        assert_eq!(head_seq.position(), 68);
+
+        let (head_seq, _) = mesh
+            .step_drafter(
+                head_seq,
+                &Operation::Head {
+                    request: RequestId(2),
+                    phase: HeadPhase::Generation,
+                    tokens: vec![TokenId(tok69)],
+                    conditioning: HeadFeatures::Host(all_feats.slice(68, 1).unwrap()),
+                    position: 68,
+                    proposals: vec![greedy_spec(1), greedy_spec(2), greedy_spec(3)],
+                    form: DraftForm::Block,
+                },
+            )
+            .map_err(|(_, e)| e)
+            .expect("draft at exact position 68 -> 69");
+        assert_eq!(head_seq.position(), 69);
+
+        // Verify `abort_verify` rolls back cleanly with zero leaked KV rows.
+        let (aborted_adv, _) = mesh
+            .step_verify_with_conditioning(
+                seq,
+                &[tok69 as i32, 1, 2],
+                None,
+                None,
+                1,
+                2,
+                3,
+                false,
+                true,
+                LaunchWork::Generation,
+            )
+            .map_err(|(_, e)| e)
+            .expect("verify before abort");
+        let seq = mesh.abort_verify(aborted_adv);
+        assert_eq!(seq.position(), 69);
+
+        drop(head_seq);
+        mesh.release_sequence(seq).expect("release seq69");
+    }
+
+    // 4. Verify shared workspace arena across the 2 decoder layers (`arena < sum(plan_ws)`),
+    //    bounded row-class retention across > MAX_RETAINED_ROW_CLASSES shapes, and 0 leaked KV bytes.
+    let (arena_bytes, plan_ws_sum) = mesh
+        .row_class_workspace_stats(0, (37, 1))
+        .or_else(|| mesh.row_class_workspace_stats(0, (32, 1)))
+        .expect("retained prefill row class must exist");
+    assert!(
+        arena_bytes > 0 && arena_bytes < plan_ws_sum,
+        "shared workspace arena ({arena_bytes} B) must be strictly smaller than sum of per-layer workspaces ({plan_ws_sum} B)"
+    );
+    for len in [5usize, 7, 9, 11, 13, 15] {
+        let seq = mesh.create_sequence().expect("shape seq");
+        let toks: Vec<i32> = (1..=len as i32).collect();
+        let (seq, _) = mesh.step_tokens(seq, &toks, false).expect("shape step");
+        mesh.release_sequence(seq).expect("release shape seq");
+    }
+    for (r, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
+        assert!(
+            count <= MAX_RETAINED_ROW_CLASSES,
+            "rank {r} retained row classes ({count}) must stay <= {MAX_RETAINED_ROW_CLASSES}"
+        );
+    }
+    let _ = mesh.reclaim_under_pressure();
+    for (r, count) in mesh.retained_row_class_counts().into_iter().enumerate() {
+        assert!(
+            count <= 1,
+            "reclaim_under_pressure must evict non-decode cached row classes on rank {r} (got {count})"
+        );
+    }
+    assert_eq!(
+        mesh.mesh_state_occupied_bytes(),
+        0,
+        "all KV/recurrent state must be released after sequences close"
+    );
+}

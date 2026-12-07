@@ -329,8 +329,9 @@ impl Packing {
 }
 
 /// One halving step toward `needed` in whole `granularity` multiples, shared
-/// by [`charge_block_for`] and [`Packing::allocate_for_owner`].
-fn halve_block_candidate(candidate: u64, needed: u64, granularity: u64) -> u64 {
+/// by [`charge_block_for`], [`Packing::allocate_for_owner`], and backend
+/// driver-OOM block step-down.
+pub fn halve_block_candidate(candidate: u64, needed: u64, granularity: u64) -> u64 {
     let halved = (candidate / 2).next_multiple_of(granularity).max(needed);
     if halved < candidate { halved } else { needed }
 }
@@ -779,5 +780,105 @@ mod tests {
         debt.allocate_for_owner(0, MIB + MIB / 2, 256).unwrap();
         assert_eq!(debt.held_bytes(), 4 * MIB);
         assert_eq!(debt.stranded_bytes(), MIB);
+    }
+
+    /// Regression test (BUG-058): when an unbounded tally speculatively opens a
+    /// `BLOCK_CAP_BYTES` (1 GiB) shared block for a small allocation (e.g. 20 MiB)
+    /// and the driver only has 580 MiB free, stepping `candidate` down with
+    /// `halve_block_candidate` + `Backed::allocate_carvable_with_first_in`
+    /// succeeds at 512 MiB with exact ledger accounting; and when the driver
+    /// truly has less than `needed`, it fails reporting `needed` (never 1 GiB)
+    /// and leaks zero ledger bytes.
+    #[test]
+    fn driver_oom_halves_speculative_shared_block_toward_needed() {
+        let g = 2 * MIB;
+        let bytes = 20 * MIB;
+        let needed = bytes.next_multiple_of(g);
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        let own_tally = seismic_memory::entry::Tally::unbounded(identity.clone());
+        let entry_tally = seismic_memory::entry::Tally::unbounded(identity);
+        let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+        let entry: Arc<dyn Entry> = Arc::new(entry_tally.clone());
+
+        // Driver has 580 MiB free: refuses 1 GiB, accepts 512 MiB.
+        let change = own.change();
+        let (remainder, first) = charge_block_for(
+            &change,
+            &own,
+            &entry,
+            Some(BLOCK_CAP_BYTES),
+            BLOCK_CAP_BYTES,
+            bytes,
+            g,
+        )
+        .unwrap();
+        assert_eq!(remainder.bytes() + first.bytes(), BLOCK_CAP_BYTES);
+        let mut attempts = Vec::new();
+        let (backed, carved) = seismic_memory::entry::Backed::allocate_carvable_with_first_in(
+            &change,
+            remainder,
+            first,
+            |charging, first_bytes| loop {
+                let candidate = charging.bytes() + first_bytes;
+                attempts.push(candidate);
+                if candidate <= 580 * MIB {
+                    break Ok(candidate);
+                }
+                if candidate > needed {
+                    let next = halve_block_candidate(candidate, needed, g);
+                    charging.shrink(candidate - next);
+                } else {
+                    break Err(candidate);
+                }
+            },
+        )
+        .unwrap();
+        drop(change);
+        assert_eq!(attempts, vec![1024 * MIB, 512 * MIB]);
+        assert_eq!(*backed, 512 * MIB);
+        assert_eq!(backed.charge().bytes(), 512 * MIB);
+        assert_eq!(entry_tally.held(), 20 * MIB);
+        assert_eq!(own_tally.held(), 512 * MIB - 20 * MIB);
+        drop(carved);
+        drop(backed);
+        assert_eq!(entry_tally.held(), 0);
+        assert_eq!(own_tally.held(), 0);
+
+        // Driver has only 10 MiB free (< 20 MiB needed): steps down to `needed`
+        // and reports 20 MiB (not 1 GiB), freeing all ledger charges cleanly.
+        let change = own.change();
+        let (remainder, first) = charge_block_for(
+            &change,
+            &own,
+            &entry,
+            Some(BLOCK_CAP_BYTES),
+            BLOCK_CAP_BYTES,
+            bytes,
+            g,
+        )
+        .unwrap();
+        let err = seismic_memory::entry::Backed::allocate_carvable_with_first_in(
+            &change,
+            remainder,
+            first,
+            |charging, first_bytes| loop {
+                let candidate = charging.bytes() + first_bytes;
+                if candidate <= 10 * MIB {
+                    break Ok(candidate);
+                }
+                if candidate > needed {
+                    let next = halve_block_candidate(candidate, needed, g);
+                    charging.shrink(candidate - next);
+                } else {
+                    break Err(candidate);
+                }
+            },
+        )
+        .err()
+        .unwrap();
+        drop(change);
+        assert_eq!(err, needed);
+        assert_eq!(entry_tally.held(), 0);
+        assert_eq!(own_tally.held(), 0);
     }
 }

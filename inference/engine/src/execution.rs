@@ -1398,16 +1398,17 @@ fn load_sharded_rank(
     rank: usize,
     device: seismic::Device,
 ) -> Result<LoadAttempt<magnitude_executor::ShardedRankInit>, LoadError> {
-    let rank_method = if rank == 0 {
-        admitted_sharded_drafter_method(manifest).1
-    } else {
-        magnitude_executor::PlannedMethod::Plain
-    };
+    // All ranks share the mesh's admitted speculative method when planning
+    // target state so every rank sizes target recurrent banks (`ConvWindow`
+    // and `DeltaTape`/`SsmTape`) with identical `tape_rows = method.draft_rows()`.
+    // Drafter `head_state` is gated separately on `sharded_load.head.is_some()`,
+    // which is only present on rank 0.
+    let target_method = admitted_sharded_drafter_method(manifest).1;
     let state_plan = Box::new(
         magnitude_executor::mesh::plan_sharded_state_with_method(
             &sharded_def,
             &sharded_load,
-            rank_method,
+            target_method,
             manifest.model.kv_codec,
             max_rows,
             kv_budget_bytes,
@@ -1469,7 +1470,7 @@ fn load_sharded_rank(
                 draft.programs(),
                 &state_plan,
                 draft.policy().limits(),
-                rank_method,
+                target_method,
             )
             .map_err(internal)?;
     }
@@ -1556,7 +1557,7 @@ fn load_sharded_rank(
                 &attested_rc,
                 &sharded_def,
                 domain_id.clone(),
-                rank_method,
+                target_method,
                 execution_plan.policy().limits(),
                 max_seq_len,
             )

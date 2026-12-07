@@ -5527,6 +5527,12 @@ impl NativeGraphPlan {
         super::FamilyGraphs::new(&self.device, layouts, graphs).slot().map_err(TensorError::Execution)
     }
 
+    /// Whether any port of this plan keeps a prewritten value in workspace
+    /// across runs (forbidding shared [`NativeExecutionArena`] placement).
+    pub fn has_prewritten_ports(&self) -> bool {
+        self.topology.ports.iter().any(|port| port.prewritten)
+    }
+
     /// A slot of this plan alone, holding a run's graphs in its device's
     /// graph budget ([`super::SlotGraphs`]). Its upload region is fixed, so
     /// host writes to its inputs wait for the slot's previous submission; a
@@ -5557,6 +5563,58 @@ impl NativeGraphPlan {
             sync,
             upload,
             hold: self.slot_hold()?,
+        })
+    }
+
+    /// A slot of this plan whose workspace is the shared `arena`, with its own
+    /// sync and upload regions allocated through `charges` (exact single-plan
+    /// counterpart of [`NativeGraphFamily::new_slot_in`]).
+    ///
+    /// # Panics
+    /// Where `charges` are of another device than the plan's.
+    pub fn new_slot_in(
+        self: &Arc<Self>,
+        charges: &Charges,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphSlot, WorkflowError> {
+        charges.of_device(&self.device);
+        if !Arc::ptr_eq(&arena.device, &self.device) {
+            return Err(WorkflowError::NativeGraphSlotMismatch);
+        }
+        if self.scratch_bytes > arena.bytes {
+            return Err(WorkflowError::NativeArenaTooSmall {
+                required: self.scratch_bytes,
+                capacity: arena.bytes,
+            });
+        }
+        if self.has_prewritten_ports() {
+            return Err(WorkflowError::NativeArenaPrewrittenPort);
+        }
+        let workspace = (self.scratch_bytes != 0)
+            .then(|| arena.allocation.clone())
+            .flatten();
+        let workspace_records = workspace
+            .as_ref()
+            .map(|workspace| self.workspace_record_table(charges, workspace))
+            .transpose()
+            .map_err(WorkflowError::TensorView)?
+            .flatten();
+        let sync = zeroed_region(charges, self.sync_bytes).map_err(WorkflowError::TensorView)?;
+        let upload = if self.upload_bytes == 0 {
+            None
+        } else {
+            Some(
+                UploadRegion::allocate(charges, self.upload_bytes)
+                    .map_err(|e| WorkflowError::TensorView(e.into()))?,
+            )
+        };
+        Ok(NativeGraphSlot {
+            plan: self.clone(),
+            workspace_records,
+            workspace,
+            sync,
+            upload,
+            hold: self.slot_hold().map_err(WorkflowError::TensorView)?,
         })
     }
 
