@@ -1033,6 +1033,12 @@ pub(crate) fn decode_demand_direct(
         .map_err(AssessmentError::Graph)?;
     let state = ResourcePlanner::state_plan(definition, load, method, codec, limits, capacity)
         .map_err(AssessmentError::Plan)?;
+    // Decode demand reads only `target.census` (`entry_calls` and the `M = 1`
+    // decode-regime `RunStage::Whole`/`Resident` calls, which never read pass
+    // capacity or build `Stage::Once` graphs). Pinning certification to
+    // `PassLaunches::FLOOR` avoids certifying up to `prompt_places` (2048 at 1M
+    // context) throwaway `OnceStage::Pass` graphs on unsettled whole-bank
+    // templates passed from `bank_ceiling` / `PlanPrices::of_bank`.
     let target = crate::programs::native_target_graph::checked_target_family(
         backend,
         load,
@@ -1040,7 +1046,7 @@ pub(crate) fn decode_demand_direct(
         &state,
         plan.target(),
         limits,
-        load.pass(limits),
+        crate::PassLaunches::FLOOR,
     )
     .map_err(AssessmentError::Graph)?;
     let (_, _, readout_census) =
@@ -1567,5 +1573,114 @@ pub(crate) mod tests {
                 "{entry}: elementwise RMSNorm must add zero matmul FLOPs"
             );
         }
+    }
+
+    /// Regression for BUG-019: `decode_demand_direct` on an unsettled 1M-context
+    /// whole-bank template (`places = 2048`, `chain_capacity = 2048`,
+    /// `bank.pass = 2048`) with >32 distinct `BlockGraphShape`s (matching
+    /// Qwen4 35B-A3B `IQ2_S` + DFlash2's 40 layers) must not certify 2048
+    /// throwaway `OnceStage::Pass` layouts or panic on `distinct graphed layouts`,
+    /// and must produce the exact same `DecodeDemand` as `chain_capacity = 1`.
+    #[test]
+    fn decode_demand_direct_1m_context_bank_template_matches_floor() {
+        use crate::planning::fixtures::{
+            LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition,
+        };
+        use magnitude_family_contracts::Operator;
+        use std::num::NonZeroUsize;
+
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 36,
+            experts: 16,
+            selected: 2,
+            hidden: 256,
+            intermediate: 128,
+        });
+        definition.decoder.context_limit = 1_048_576;
+        // Give each block a distinct attention scale so all 36 blocks have
+        // distinct `BlockGraphShape`s (36 * 2048 = 73,728 > u16::MAX if
+        // `decode_demand_direct` certified `bank.pass = 2048`).
+        for (i, block) in definition.decoder.blocks.iter_mut().enumerate() {
+            if let Operator::Attention(attn) = &mut block.sublayers[0].op {
+                attn.scale *= 1.0 + (i as f64) * 1e-4;
+            }
+        }
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let backend = BackendName::Cuda;
+        let selection = crate::ComponentSelection { head: false, vision: false };
+        let places = 2048u64;
+        let wide_limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            chain_capacity: NonZeroUsize::new(places as usize).unwrap(),
+            ..LIMITS
+        };
+        let floor_limits = ResourceLimits {
+            chain_capacity: NonZeroUsize::MIN,
+            ..wide_limits
+        };
+        let capacity = ResourceCapacity {
+            domain_bytes: 32u64 << 30,
+            tensor_operations: crate::TensorOperations::of(true),
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let substrate = crate::planning::BankSubstrate::new(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            crate::planning::HostTier::Linked,
+        );
+        let resident_wide = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            selection,
+            crate::resident_layout(crate::ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            wide_limits,
+        )
+        .unwrap();
+        let whole_bank_wide = resident_wide
+            .with_whole_expert_bank(&definition, None, places, wide_limits.flights(), substrate)
+            .unwrap();
+        assert_eq!(whole_bank_wide.pass(wide_limits).get(), places as usize);
+
+        let resident_floor = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            selection,
+            crate::resident_layout(crate::ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            floor_limits,
+        )
+        .unwrap();
+        let whole_bank_floor = resident_floor
+            .with_whole_expert_bank(&definition, None, 1, floor_limits.flights(), substrate)
+            .unwrap();
+
+        let wide_demand = decode_demand_direct(
+            &definition,
+            &whole_bank_wide,
+            KvCodec::Dense,
+            PlannedMethod::Plain,
+            wide_limits,
+            capacity,
+            backend,
+            false,
+        )
+        .unwrap();
+        let floor_demand = decode_demand_direct(
+            &definition,
+            &whole_bank_floor,
+            KvCodec::Dense,
+            PlannedMethod::Plain,
+            floor_limits,
+            capacity,
+            backend,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(wide_demand.boundaries, floor_demand.boundaries);
+        assert_eq!(wide_demand.calls.len(), floor_demand.calls.len());
+        assert_eq!(streamed(&wide_demand), streamed(&floor_demand));
     }
 }
