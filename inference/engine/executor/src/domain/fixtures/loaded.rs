@@ -323,7 +323,7 @@ pub(crate) fn write_gguf(
     write_gguf_tensors(&manifest.target.tensors, path, constant);
 }
 
-fn write_gguf_tensors(
+pub(crate) fn write_gguf_tensors(
     tensors: &[magnitude_artifacts::gguf::TensorDescriptor],
     path: &std::path::Path,
     constant: &dyn Fn(&str) -> Option<f32>,

@@ -408,11 +408,28 @@ pub fn definition_for_readout_prepare(
 
 /// Same as [`definition_for_readout_prepare`], authorizing `ExpertOwned` local
 /// expert stack dimensions when `owned_experts` is `Some(owned.len())`.
+///
+/// Rejects shrinking `active_vocabulary()` when a rank-0 drafter (`head` or
+/// `draft`) is present: callers with a drafter must keep `sharded_def`
+/// unmutated and record `readout_vocab.vocab_len` via
+/// [`ModelLoadPlan::with_target_readout_vocabulary`] so target readout uses
+/// the rank-local shard while the rank-0 drafter prepares against the full
+/// unsharded active vocabulary.
 pub fn definition_for_readout_prepare_with_owned(
     sharded_def: &ModelDefinition,
     readout_vocab: RankReadoutVocab,
     owned_experts: Option<u64>,
 ) -> Result<ModelDefinition, String> {
+    if (sharded_def.head.is_some() || sharded_def.draft.is_some())
+        && readout_vocab.vocab_len > 0
+        && readout_vocab.vocab_len < sharded_def.decoder.active_vocabulary()
+    {
+        return Err(format!(
+            "definition_for_readout_prepare cannot shrink active_vocabulary() to {} when a rank-0 drafter is present (full active_vocabulary={}); use ModelLoadPlan::with_target_readout_vocabulary instead",
+            readout_vocab.vocab_len,
+            sharded_def.decoder.active_vocabulary()
+        ));
+    }
     let mut prepare_def = sharded_def.clone();
     if readout_vocab.vocab_len > 0 && readout_vocab.vocab_len < prepare_def.decoder.vocabulary {
         prepare_def.decoder.exit.unpadded_vocabulary = Some(readout_vocab.vocab_len);
@@ -1564,7 +1581,7 @@ impl ShardedDrafterRuntime {
         }
         let charges = Charges::tally(device);
         let (head_store, head_bindings) =
-            build_state_store_from_plan(device, head_state_plan, max_seq_len)?;
+            build_state_store_from_plan(device, head_state_plan, max_seq_len, true)?;
         let pool = crate::NativeGraphPool::single_tallied(
             domain.clone(),
             graphs.family(),
@@ -2897,6 +2914,7 @@ fn build_state_store_from_plan(
     device: &Device,
     store_plan: &crate::StateStorePlan,
     max_seq_len: usize,
+    use_planned_logical_rows: bool,
 ) -> Result<(Rc<StateStore>, magnitude_state::StoreBindings), String> {
     let charges = Charges::tally(device);
     let pool_charges = PoolCharges::one(&charges);
@@ -2906,16 +2924,30 @@ fn build_state_store_from_plan(
     // store while kernels still divide by the planned `slab_rows`, indexing
     // unbacked slab table entries on rows >= planned `slab_rows`.
     let granule = store_plan.granule;
-    let total_logical_rows = max_seq_len.max(1);
-    let mut sized_domains = Vec::with_capacity(store_plan.history.len());
-    for mut dom in store_plan.history.clone() {
-        dom.logical_rows = total_logical_rows;
-        sized_domains.push(dom);
-    }
+    let pool_rows = max_seq_len.max(1);
+    let (context_capacity, max_advance, sized_domains) = if use_planned_logical_rows {
+        // Sealed drafter graphs (`NativeDraftProgram`, `NativeHeadProgram`)
+        // fix every KV plane port's leading extent to `store_plan.history`'s
+        // planned `logical_rows`, so the drafter `StateStore` must preserve
+        // the exact planned domain extents rather than rewriting them to
+        // `max_seq_len`.
+        (
+            store_plan.context_rows,
+            store_plan.max_advance,
+            store_plan.history.clone(),
+        )
+    } else {
+        let mut sized_domains = Vec::with_capacity(store_plan.history.len());
+        for mut dom in store_plan.history.clone() {
+            dom.logical_rows = pool_rows;
+            sized_domains.push(dom);
+        }
+        (pool_rows, pool_rows, sized_domains)
+    };
     let required_history_bytes: u64 = store_plan
         .domains
         .iter()
-        .map(|d| d.row_bytes.saturating_mul(total_logical_rows as u64))
+        .map(|d| d.row_bytes.saturating_mul(pool_rows as u64))
         .fold(0u64, u64::saturating_add);
     let rounded_required = required_history_bytes
         .saturating_add(granule.saturating_sub(1))
@@ -2943,8 +2975,8 @@ fn build_state_store_from_plan(
     StateStore::new(
         &charges,
         pools,
-        total_logical_rows,
-        total_logical_rows,
+        context_capacity,
+        max_advance,
         sized_domains,
         store_plan.recurrent_components.clone(),
         store_plan.bank_capacity,
@@ -3025,7 +3057,7 @@ fn build_state_store_for_rank(
     max_seq_len: usize,
 ) -> Result<magnitude_state::StoreBindings, String> {
     let (_store, bindings) =
-        build_state_store_from_plan(device, state_plan.target_state(), max_seq_len)?;
+        build_state_store_from_plan(device, state_plan.target_state(), max_seq_len, false)?;
     Ok(bindings)
 }
 
@@ -3160,6 +3192,94 @@ pub fn resolve_readout_vocab(
                 }
             })
             .collect();
+        return Ok((physical_vocab, assignments));
+    }
+
+    // Rank 0 retains `AxisSlice::Full` (e.g. a rank-0 drafter sharing
+    // `Target::Output` over the full vocabulary) while ranks `1..P` hold
+    // physically row-sliced `AxisSlice::Rows { start, len }` forming a
+    // contiguous partition of `[r0_len..physical_vocab)`. Rank 0 slices its
+    // leading `[0..r0_len)` view zero-copy for target readout (or falls back
+    // to rank-0-only full readout if `can_slice(0, 0, r0_len)` is false).
+    if p >= 2 && output_plans[0].slice.is_full() {
+        let physical_vocab = output_plans[0].shape[0];
+        if physical_vocab == 0 {
+            return Err("rank 0 full output.weight has 0 rows".into());
+        }
+        let mut tail_ranges: Vec<(u64, u64)> = Vec::with_capacity(p - 1);
+        for (r, w) in output_plans.iter().enumerate().skip(1) {
+            let crate::mesh::AxisSlice::Rows { start, len } = w.slice else {
+                return Err(format!(
+                    "rank {r} output.weight has invalid slice {:?} in rank-0-full row-sharded readout (expected AxisSlice::Rows on ranks 1..{p})",
+                    w.slice
+                ));
+            };
+            if w.shape[0] != len {
+                return Err(format!(
+                    "rank {r} output.weight rows {} != AxisSlice::Rows len {len}",
+                    w.shape[0]
+                ));
+            }
+            tail_ranges.push((start, len));
+        }
+        let r0_len = tail_ranges[0].0;
+        if r0_len > physical_vocab {
+            return Err(format!(
+                "rank 1 output.weight slice start {r0_len} exceeds rank 0 full output.weight rows {physical_vocab}"
+            ));
+        }
+        let mut cursor = r0_len;
+        let mut active_ranks = usize::from(r0_len > 0);
+        for (offset, &(start, len)) in tail_ranges.iter().enumerate() {
+            let r = offset + 1;
+            if start != cursor {
+                return Err(format!(
+                    "rank {r} output.weight slice [{start}..{}) breaks contiguous partition at {cursor}",
+                    start.saturating_add(len)
+                ));
+            }
+            cursor = cursor.checked_add(len).ok_or_else(|| {
+                format!("rank {r} output.weight slice [{start}..+{len}) overflowed u64")
+            })?;
+            if len > 0 {
+                active_ranks += 1;
+            }
+        }
+        if cursor != physical_vocab {
+            return Err(format!(
+                "rank 0 full output.weight rows {physical_vocab} != partitioned vocab {cursor}"
+            ));
+        }
+        shard_plan.clamp_vocab(physical_vocab);
+        let needs_r0_view_slice = r0_len > 0 && r0_len < physical_vocab;
+        if needs_r0_view_slice && !can_slice(0, 0, r0_len) {
+            let mut out = Vec::with_capacity(p);
+            for r in 0..p {
+                out.push(RankReadoutVocab {
+                    vocab_start: 0,
+                    vocab_len: if r == 0 { physical_vocab } else { 0 },
+                    vocab_sharded: false,
+                    slice_output_weight_view: false,
+                });
+            }
+            return Ok((physical_vocab, out));
+        }
+        let vocab_sharded = active_ranks >= 2;
+        let mut assignments = Vec::with_capacity(p);
+        assignments.push(RankReadoutVocab {
+            vocab_start: 0,
+            vocab_len: r0_len,
+            vocab_sharded,
+            slice_output_weight_view: needs_r0_view_slice,
+        });
+        for (vocab_start, vocab_len) in tail_ranges {
+            assignments.push(RankReadoutVocab {
+                vocab_start,
+                vocab_len,
+                vocab_sharded,
+                slice_output_weight_view: false,
+            });
+        }
         return Ok((physical_vocab, assignments));
     }
 
@@ -18672,12 +18792,61 @@ mod tests {
             .expect_err("overlap must fail");
         assert!(err.contains("breaks contiguous partition"), "unexpected: {err}");
 
-        // 2c. Mixed Full + Rows.
+        // 2c. Rank-0 Full (e.g. rank-0 drafter sharing Target::Output) + ranks 1..P Rows:
+        // valid when contiguous and matching physical_vocab, with rank 0 slicing its view;
+        // falls back to rank-0-only full readout when rank 0 cannot slice; rejects malformed
+        // mixes (Rows on rank 0 + Full on rank 1, or mismatched physical_vocab).
         let wp_full = test_output_weight_plan(128, 64, AxisSlice::Full);
         let wp_rows = test_output_weight_plan(64, 64, AxisSlice::Rows { start: 64, len: 64 });
-        let err = resolve_readout_vocab(&mut base_plan(), &[&wp_full, &wp_rows], |_, _, _| true)
-            .expect_err("mixed Full + Rows must fail");
+        let (v_mixed, assign_mixed) =
+            resolve_readout_vocab(&mut base_plan(), &[&wp_full, &wp_rows], |_, _, _| true)
+                .expect("valid rank-0 Full + rank-1 Rows must succeed");
+        assert_eq!(v_mixed, 128);
+        assert_eq!(
+            assign_mixed,
+            vec![
+                RankReadoutVocab {
+                    vocab_start: 0,
+                    vocab_len: 64,
+                    vocab_sharded: true,
+                    slice_output_weight_view: true,
+                },
+                RankReadoutVocab {
+                    vocab_start: 64,
+                    vocab_len: 64,
+                    vocab_sharded: true,
+                    slice_output_weight_view: false,
+                },
+            ]
+        );
+        let (v_fb, assign_fb) =
+            resolve_readout_vocab(&mut base_plan(), &[&wp_full, &wp_rows], |_, _, _| false)
+                .expect("rank-0 Full + rank-1 Rows must fall back when rank 0 cannot slice");
+        assert_eq!(v_fb, 128);
+        assert_eq!(
+            assign_fb,
+            vec![
+                RankReadoutVocab {
+                    vocab_start: 0,
+                    vocab_len: 128,
+                    vocab_sharded: false,
+                    slice_output_weight_view: false,
+                },
+                RankReadoutVocab {
+                    vocab_start: 0,
+                    vocab_len: 0,
+                    vocab_sharded: false,
+                    slice_output_weight_view: false,
+                },
+            ]
+        );
+        let err = resolve_readout_vocab(&mut base_plan(), &[&wp_gap0, &wp_full], |_, _, _| true)
+            .expect_err("Rows on rank 0 + Full on rank 1 must fail");
         assert!(err.contains("invalid slice"), "unexpected: {err}");
+        let wp_full_wrong = test_output_weight_plan(96, 64, AxisSlice::Full);
+        let err = resolve_readout_vocab(&mut base_plan(), &[&wp_full_wrong, &wp_rows], |_, _, _| true)
+            .expect_err("rank-0 Full with wrong physical_vocab must fail");
+        assert!(err.contains("!= partitioned vocab"), "unexpected: {err}");
 
         // 2d. Non-Rows slice (Cols).
         let wp_cols = test_output_weight_plan(64, 32, AxisSlice::Cols { start: 0, len: 32 });
