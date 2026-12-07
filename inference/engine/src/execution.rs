@@ -1715,12 +1715,14 @@ fn load_sharded_rank(
         // whole-step decode graphs, and `CachedWholePrefill` DAG across all
         // layers) before `admit_most_pair` claims remaining VRAM for
         // `ExpertBank` slots, matching `P = 1`'s startup graph reserve.
-        let recorded_graphs_demand =
+        let recorded_graphs_demand = uncharged_recorded_graph_demand(
             magnitude_executor::ResourcePlan::sharded_recorded_graph_demand(
                 &sharded_def.decoder,
                 device.graph_cost(),
             )
-            .map_err(internal)?;
+            .map_err(internal)?,
+            device.recorded_graph_bytes(),
+        );
         let _recorded_graphs_reserve = (recorded_graphs_demand.bytes() > 0)
             .then(|| {
                 ledgers
@@ -2968,8 +2970,21 @@ struct ImportedTarget {
     primes_drafter: bool,
 }
 
+/// Remaining startup recorded-graph demand not yet charged to the device's
+/// retained driver graph pool (e.g. decode graphs already instantiated by
+/// `NativeGraphPool::new` -> `record_decode()` on CUDA).
+fn uncharged_recorded_graph_demand(
+    mut demand: ClaimDemand,
+    already_charged_device: u64,
+) -> ClaimDemand {
+    demand.device = demand.device.saturating_sub(already_charged_device);
+    demand
+}
+
 /// Reserve the drafter's resident weights, binding constants, and priming
-/// boundary before `claim_target_import` sizes the expert bank.
+/// boundary in Phase B1b (after `upload_window` / `target_upload_peak_bytes` is
+/// released and before `claim_bank_growth` / `enable_decode_copies_if_headroom`
+/// sizes elastic device holdings).
 #[inline(never)]
 fn reserve_drafter(
     startup: &mut Startup,
@@ -2978,7 +2993,7 @@ fn reserve_drafter(
     manifest: &ExecutionManifest,
     head_enabled: bool,
     primes_drafter: bool,
-    planned_target_device_weights: u64,
+    unclaimed_target_device_weights: u64,
 ) -> Result<Option<Held>, LoadError> {
     if !head_enabled {
         return Ok(None);
@@ -2999,7 +3014,7 @@ fn reserve_drafter(
             .room_after(&startup.ledgers)
             .device
             .room()
-            .saturating_sub(planned_target_device_weights)
+            .saturating_sub(unclaimed_target_device_weights)
             .saturating_sub(plan.bytes().head_weights)
             .saturating_sub(boundary_bytes),
     );
@@ -3100,15 +3115,18 @@ fn allocate_target_resources(
         .map_err(|error| internal(error.to_string()))
 }
 
-/// Post-import bank sizing, growth claim, and bank open when the target was
-/// imported without its bank (`floor_demand` present). Extracted out of
-/// [`import_target`] to keep both functions below the workspace 64 KiB
-/// `large_stack_frames` stack frame limit.
+/// Post-import Phase B1b drafter reservation, bank sizing, growth claim, and
+/// bank open when the target was imported without its bank (`floor_demand`
+/// present). Extracted out of [`import_target`] to keep both functions below
+/// the workspace 64 KiB `large_stack_frames` stack frame limit.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn open_target_bank_after_import(
     startup: &mut Startup,
     device: &seismic::Device,
+    plan: &ResourcePlan,
+    programs: &AttestedPrograms,
+    manifest: &ExecutionManifest,
     package: &Arc<Package>,
     residency: &mut ResidencyStore,
     weights: &mut Held,
@@ -3118,13 +3136,25 @@ fn open_target_bank_after_import(
     floor_demand: ClaimDemand,
     defer_bank_floor: bool,
     head_enabled: bool,
-) -> Result<(ExecutionPlan, ExecutionPlanDraft, Option<Held>), LoadError> {
-    // Refresh `startup.reading` once after `release_upload()` so both
-    // `head_upload_reserve` and `claim_bank_growth` observe live post-import
-    // device and host headroom. Reserve `head_upload_peak_bytes` (Phase B1b)
-    // on both device and host staging BEFORE sizing elastic bank / host-tier
-    // slots so neither tier can starve `domain.bind_head()`.
+    primes_drafter: bool,
+    remaining_target_device_weights: u64,
+) -> Result<(ExecutionPlan, ExecutionPlanDraft, Option<Held>, Option<Held>), LoadError> {
+    // Refresh `startup.reading` once after `release_upload()` so
+    // `drafter_reserve`, `head_upload_reserve`, and `claim_bank_growth` all
+    // observe live post-import device and host headroom. Reserve the drafter
+    // and `head_upload_peak_bytes` (Phase B1b) BEFORE sizing elastic bank /
+    // host-tier slots so neither tier can starve `domain.bind_head()` and
+    // neither coexists with `target_upload_peak_bytes` (Phase B1a).
     startup.reading = startup.reader.settled_read(&startup.ledgers);
+    let drafter_reserve = reserve_drafter(
+        startup,
+        plan,
+        programs,
+        manifest,
+        head_enabled,
+        primes_drafter,
+        remaining_target_device_weights,
+    )?;
     let mut head_upload_reserve = None;
     if head_enabled {
         let head_peak = execution_plan.load().head_upload_peak_bytes();
@@ -3148,7 +3178,7 @@ fn open_target_bank_after_import(
             .map_err(|error| import_refused(&error, device, &startup.ledgers))
     })?;
     startup.recorded.record(bank_growth);
-    Ok((sized_plan, sized_planned, head_upload_reserve))
+    Ok((sized_plan, sized_planned, drafter_reserve, head_upload_reserve))
 }
 
 /// target import claimed, then the target imported at what its claim admits.
@@ -3271,26 +3301,21 @@ fn import_target(
                 ..
             }
         );
-    // Reserve the target-only upload window (head and vision are lazy-loaded
-    // later via `bind_component`) and the drafter's resident weights, binding
-    // constants, and priming boundary BEFORE target import claims weights.
+    // Phase B1a: reserve only the target upload window before claiming target
+    // weights. The drafter (Phase B1b) is reserved only after
+    // `residency.release_upload()`, matching `AssessmentMemoryCharge::phase_peaks`
+    // so `head_weights` never coexists with `target_upload_peak_bytes`.
     let target_upload = execution_plan.load().target_upload_demand().map_err(internal)?;
     let upload_window = startup.claim_as("target import", CommittedKind::Upload, target_upload)?;
-    let drafter_reserve = reserve_drafter(
-        &mut startup,
-        &plan,
-        &programs,
-        manifest,
-        head_enabled,
-        primes_drafter,
-        planned_target_device_weights,
-    )?;
-    // Reserve the startup recorded-graph memory (CUDA/Vulkan graph pools
-    // instantiated during `ExecutorDomain::new` / warm-up) before sizing the
-    // expert bank so bank growth never consumes VRAM needed for graph binding.
-    let recorded_graphs_demand = plan
-        .recorded_graph_demand(device.graph_cost())
-        .map_err(internal)?;
+    // Reserve only the startup recorded-graph headroom NOT already charged to
+    // the device's retained graph pool during `allocate_target_resources`
+    // (`NativeGraphPool::new` -> `record_decode()` on CUDA), so already-
+    // instantiated graphs are never double-counted while un-instantiated
+    // warm-up / Vulkan graphs stay protected from bank growth.
+    let recorded_graphs_demand = uncharged_recorded_graph_demand(
+        plan.recorded_graph_demand(device.graph_cost()).map_err(internal)?,
+        device.recorded_graph_bytes(),
+    );
     let recorded_graphs_reserve = (recorded_graphs_demand.bytes() > 0)
         .then(|| startup.claim_as("recorded graphs", CommittedKind::Arena, recorded_graphs_demand))
         .transpose()?;
@@ -3362,11 +3387,19 @@ fn import_target(
     if trimmed > 0 {
         tracing::info!("returned {trimmed} freed host bytes after weight import");
     }
+    // Phase B1b: `upload_window` (`target_upload_peak_bytes`) is released, so
+    // the drafter's resident weights, binding constants, and priming boundary
+    // never overlap with target import staging.
+    let mut drafter_reserve = None;
     let mut head_upload_reserve = None;
     if let Some(floor_demand) = floor_demand {
-        let (sized_plan, sized_planned, reserve) = open_target_bank_after_import(
+        let remaining_target_weights = planned_target_device_weights.saturating_sub(floor_demand.device);
+        let (sized_plan, sized_planned, drafter, head_upload) = open_target_bank_after_import(
             &mut startup,
             &device,
+            &plan,
+            &programs,
+            manifest,
             package,
             &mut residency,
             &mut weights,
@@ -3376,10 +3409,23 @@ fn import_target(
             floor_demand,
             defer_bank_floor,
             head_enabled,
+            primes_drafter,
+            remaining_target_weights,
         )?;
         execution_plan = sized_plan;
         planned = sized_planned;
-        head_upload_reserve = reserve;
+        drafter_reserve = drafter;
+        head_upload_reserve = head_upload;
+    } else if execution_plan.load().expert_bank().is_some() {
+        drafter_reserve = reserve_drafter(
+            &mut startup,
+            &plan,
+            &programs,
+            manifest,
+            head_enabled,
+            primes_drafter,
+            0,
+        )?;
     }
     programs.release_target_imports(
         execution_plan.load(),
@@ -7151,5 +7197,142 @@ mod tests {
             matches!(load_err, LoadError::InsufficientMemory { .. }),
             "DomainError::Capacity from measure_load/write_blocks must map to LoadError::InsufficientMemory, got {load_err:?}"
         );
+    }
+
+    #[test]
+    fn uncharged_recorded_graph_demand_never_double_counts_charged_graphs() {
+        let demand = ClaimDemand {
+            device: 119_537_664,
+            upload: 4_194_304,
+            ..ClaimDemand::default()
+        };
+        // Nothing charged yet (Vulkan / unrecorded): full demand preserved.
+        assert_eq!(uncharged_recorded_graph_demand(demand, 0), demand);
+        // Partially charged (e.g. decode flights recorded, prefill union pending):
+        // only the uncharged device remainder is reserved; upload stays intact.
+        assert_eq!(
+            uncharged_recorded_graph_demand(demand, 100_663_296),
+            ClaimDemand {
+                device: 119_537_664 - 100_663_296,
+                upload: 4_194_304,
+                ..ClaimDemand::default()
+            }
+        );
+        // Fully charged (or exceeded by prior qualification peak): device
+        // remainder clamps to 0 without underflowing, never double-charging.
+        assert_eq!(
+            uncharged_recorded_graph_demand(demand, 119_537_664),
+            ClaimDemand {
+                device: 0,
+                upload: 4_194_304,
+                ..ClaimDemand::default()
+            }
+        );
+        assert_eq!(
+            uncharged_recorded_graph_demand(demand, 200_000_000),
+            ClaimDemand {
+                device: 0,
+                upload: 4_194_304,
+                ..ClaimDemand::default()
+            }
+        );
+    }
+
+    /// Regression for BUG-018: on a tight 8 GB discrete GPU where Phase B1a
+    /// (`target_weights + target_upload_peak + startup_state + recorded_graphs`)
+    /// and Phase B1b (`target_weights + head_weights + head_upload_peak +
+    /// startup_state + recorded_graphs`) each fit individually within VRAM
+    /// (matching `AssessmentMemoryCharge::phase_peaks`), Phase B1a must admit
+    /// `target import` without overlapping `drafter_reserve` (`head_weights`)
+    /// or double-counting already-charged `recorded_graphs`, and Phase B1b
+    /// must then admit the drafter once `upload_window` is released.
+    #[test]
+    fn phase_b1a_target_import_disjoint_from_b1b_drafter_and_recorded_graphs_not_double_counted() {
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let opened = catalog.open_backend(BackendName::Cpu).unwrap();
+
+        let target_weights: u64 = 64 << 20;
+        let target_upload_peak: u64 = 8 << 20;
+        let head_weights: u64 = 4 << 20;
+        let head_upload_peak: u64 = 2 << 20;
+        let startup_state: u64 = 4 << 20;
+        let recorded_graphs_planned: u64 = 3 << 20;
+        let recorded_graphs_already_charged: u64 = 2 << 20;
+
+        // Exact Phase B1a peak (disjoint from `head_weights`, recorded graphs counted once).
+        let phase_b1a_peak =
+            target_weights + target_upload_peak + startup_state + recorded_graphs_planned;
+        let phase_b1b_peak =
+            target_weights + head_weights + head_upload_peak + startup_state + recorded_graphs_planned;
+        let budget = phase_b1a_peak.max(phase_b1b_peak);
+        // Confirm the overlap bug would have exceeded `budget`.
+        assert!(
+            phase_b1a_peak + head_weights > budget,
+            "fixture must exceed budget if Phase B1b drafter overlaps Phase B1a target upload"
+        );
+        assert!(
+            phase_b1a_peak + recorded_graphs_already_charged > budget,
+            "fixture must exceed budget if already-charged recorded graphs are double-counted"
+        );
+
+        let startup = startup_with_scripted_room(catalog, &opened, budget * 2, budget);
+
+        // Simulate `record_decode()` having already charged `recorded_graphs_already_charged`
+        // to the ledger, plus `startup_state` (`request_slot`).
+        let _already_charged_graphs = startup
+            .claim_as(
+                "already charged recorded graphs",
+                CommittedKind::Arena,
+                ClaimDemand { device: recorded_graphs_already_charged, ..ClaimDemand::default() },
+            )
+            .expect("already-charged graphs fit");
+        let _startup_state_claim = startup
+            .claim_as(
+                "startup state",
+                CommittedKind::Load,
+                ClaimDemand { device: startup_state, ..ClaimDemand::default() },
+            )
+            .expect("startup state fits");
+
+        // Reserve ONLY the uncharged remainder of recorded graphs (no double-count).
+        let remaining_graphs = uncharged_recorded_graph_demand(
+            ClaimDemand { device: recorded_graphs_planned, ..ClaimDemand::default() },
+            recorded_graphs_already_charged,
+        );
+        let _recorded_graphs_reserve = startup
+            .claim_as("recorded graphs", CommittedKind::Arena, remaining_graphs)
+            .expect("uncharged recorded graphs remainder fits");
+
+        // Phase B1a: claim `upload_window` and `target_weights` WITHOUT `drafter_reserve`.
+        let upload_window = startup
+            .claim_as(
+                "target import",
+                CommittedKind::Upload,
+                ClaimDemand { device: target_upload_peak, ..ClaimDemand::default() },
+            )
+            .expect("target upload window fits");
+        let _target_weights = startup
+            .claim(
+                "target import",
+                ClaimDemand { device: target_weights, ..ClaimDemand::default() },
+            )
+            .expect("Phase B1a target import must succeed without drafter overlap or graph double-count");
+
+        // Release Phase B1a upload window, then enter Phase B1b (drafter + head upload).
+        startup.ledgers.changes().change(|_| drop(upload_window));
+        let _head_weights = startup
+            .claim_as(
+                "drafter reserve",
+                CommittedKind::Component,
+                ClaimDemand { device: head_weights, ..ClaimDemand::default() },
+            )
+            .expect("Phase B1b drafter weights fit once target upload window is released");
+        let _head_upload = startup
+            .claim_as(
+                "the drafter head upload",
+                CommittedKind::Upload,
+                ClaimDemand { device: head_upload_peak, ..ClaimDemand::default() },
+            )
+            .expect("Phase B1b head upload fits once target upload window is released");
     }
 }

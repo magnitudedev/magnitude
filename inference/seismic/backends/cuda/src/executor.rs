@@ -361,7 +361,11 @@ impl Device {
             );
         }
         let placeholder = Arc::new(crate::direct::HostWord::on(&context, &stores.host.own()).map_err(unavailable)?);
-        let graphs = Arc::new(crate::graph_cost::GraphPool::new(stores.device.own(), context.clone()));
+        let graphs = Arc::new(crate::graph_cost::GraphPool::new(
+            context.ordinal() as u32,
+            stores.device.own(),
+            context.clone(),
+        ));
         let events = Arc::new(EventPool::new(&context).map_err(opening_error)?);
         let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
         let descriptor = crate::profile::describe(context.ordinal() as u32)?;
@@ -470,6 +474,19 @@ impl Device {
     /// ([`crate::graph_cost::GraphPool`]).
     pub(crate) fn graphs(&self) -> &Arc<crate::graph_cost::GraphPool> {
         &self.graphs
+    }
+
+    /// Install the device's resolved [`seismic_compiler::graph_cost::GraphCost`]
+    /// on its retained graph pool so graph instantiation charges at the exact
+    /// same cost as `Device::graph_cost()` even when a cached cost skips
+    /// per-process probing.
+    pub fn set_graph_cost(&self, cost: seismic_compiler::graph_cost::GraphCost) {
+        self.graphs.set_cost(cost);
+    }
+
+    /// Device bytes currently charged to the driver's retained graph pool.
+    pub fn recorded_graph_bytes(&self) -> u64 {
+        self.graphs.peak_bytes()
     }
 
     pub(crate) fn context(&self) -> &Arc<Context> {

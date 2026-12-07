@@ -69,22 +69,25 @@ static COSTS: Mutex<BTreeMap<u32, GraphCost>> = Mutex::new(BTreeMap::new());
 /// in the process and kept for the device's ordinal after.
 /// Its kernel forms through `programs`, the device's.
 pub fn graph_cost(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
-    let mut costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cost) = costs.get(&device.ordinal()) {
-        return Ok(*cost);
-    }
-    let cost = measure(device, programs)?;
-    costs.insert(device.ordinal(), cost);
+    let cost = {
+        let mut costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cost) = costs.get(&device.ordinal()) {
+            *cost
+        } else {
+            let cost = measure(device, programs)?;
+            costs.insert(device.ordinal(), cost);
+            cost
+        }
+    };
+    device.graphs().set_cost(cost);
     Ok(cost)
 }
 
-/// The driver memory graphs of `census` take on `device`, at its cost as
-/// measured in this process, else at [`UNMEASURED`]'s bound. Measures
-/// nothing.
+/// The driver memory graphs of `census` take on `device`, at its graph pool's
+/// cost (`GraphPool::set_cost` or measured via [`graph_cost`]), else at
+/// [`UNMEASURED`]'s bound. Measures nothing.
 pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost::GraphCensus) -> u64 {
-    let costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cost = costs.get(&device.ordinal()).copied().unwrap_or(UNMEASURED);
-    cost.bytes(census).map_or(u64::MAX, |bytes| bytes.device)
+    device.graphs().census_bytes(census)
 }
 
 /// The driver memory a device's instantiated graphs hold: the graphs and
@@ -104,15 +107,34 @@ pub(crate) struct GraphPool {
     state: Mutex<GraphPoolState>,
 }
 
-/// Pure high-water-mark accounting for a device's graph pool: live graph census
-/// and the monotonic context-lifetime peak bytes already charged.
-#[derive(Default)]
+/// Pure high-water-mark accounting for a device's graph pool: the device's
+/// graph cost, live graph census, and the monotonic context-lifetime peak
+/// bytes already charged.
 struct GraphPoolState {
+    cost: GraphCost,
     live: GraphCensus,
     peak_bytes: u64,
 }
 
+impl Default for GraphPoolState {
+    fn default() -> Self {
+        Self::new(UNMEASURED)
+    }
+}
+
 impl GraphPoolState {
+    fn new(cost: GraphCost) -> Self {
+        Self {
+            cost,
+            live: GraphCensus::default(),
+            peak_bytes: 0,
+        }
+    }
+
+    fn price_of(&self, census: GraphCensus) -> u64 {
+        self.cost.bytes(census).map_or(u64::MAX, |bytes| bytes.device)
+    }
+
     fn instantiated(
         &mut self,
         census: GraphCensus,
@@ -150,10 +172,39 @@ impl GraphPoolState {
 
 impl GraphPool {
     pub(crate) fn new(
+        ordinal: u32,
         own: std::sync::Arc<dyn seismic_memory::entry::Entry>,
         context: std::sync::Arc<driver::Context>,
     ) -> Self {
-        Self { own, context, state: Mutex::new(GraphPoolState::default()) }
+        let cost = COSTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ordinal)
+            .copied()
+            .unwrap_or(UNMEASURED);
+        Self { own, context, state: Mutex::new(GraphPoolState::new(cost)) }
+    }
+
+    /// Install the device's resolved [`GraphCost`] (either freshly measured by
+    /// [`graph_cost`] or supplied from cached platform configuration at device
+    /// open) so every subsequent graph instantiation prices at the exact same
+    /// cost as planning and `Device::graph_cost()`.
+    pub(crate) fn set_cost(&self, cost: GraphCost) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cost = cost;
+    }
+
+    /// Driver memory bytes `census` takes under this pool's installed cost.
+    pub(crate) fn census_bytes(&self, census: GraphCensus) -> u64 {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.price_of(census)
+    }
+
+    /// Context-lifetime high-water mark bytes currently charged to `self.own`
+    /// for instantiated graphs on this device.
+    pub(crate) fn peak_bytes(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.peak_bytes
     }
 
     /// The entry the graphs' memory is charged to: a graph's instantiation
@@ -162,15 +213,17 @@ impl GraphPool {
         &self.own
     }
 
-    /// A graph of `census` instantiated on `device`.
+    /// A graph of `census` instantiated on this device.
     pub(crate) fn instantiated(
         &self,
         change: &seismic_memory::entry::Change,
-        device: &Device,
         census: GraphCensus,
     ) -> Result<(), ExecutionError> {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(new_peak) = state.instantiated(census, |live| census_bytes(device, live))? {
+        let cost = state.cost;
+        if let Some(new_peak) =
+            state.instantiated(census, |live| cost.bytes(live).map_or(u64::MAX, |bytes| bytes.device))?
+        {
             self.context.grow_graph_charge(change, &self.own, new_peak);
         }
         Ok(())
@@ -822,5 +875,43 @@ mod tests {
         // Exceeding 4 MiB grows peak only to the new granule (6 MiB).
         assert_eq!(pool.instantiated(medium, price_of).unwrap(), Some(6 << 20));
         assert_eq!(pool.peak_bytes, 6 << 20);
+    }
+
+    /// Installing a cached measured `GraphCost` on `GraphPoolState` prices
+    /// recorded graphs at that exact cost instead of falling back to the ~2.3x
+    /// `UNMEASURED` bound (regression for BUG-018 where worker processes opened
+    /// CUDA with a cached `options.graph_cost`, left `COSTS` empty, and
+    /// phantom-overcharged `record_decode()` by >160 MiB on 8 GB GPUs).
+    #[test]
+    fn graph_pool_seeded_measured_cost_avoids_unmeasured_overcharge() {
+        let measured = GraphCost::Pooled {
+            graph: 98_687,
+            launch: 8_352,
+            granule: 2 << 20,
+        };
+        let mut seeded = GraphPoolState::new(measured);
+        let unseeded = GraphPoolState::default();
+        // Gemma-4-12B decode flights census: 484 graphs, 6246 launches.
+        let census = GraphCensus {
+            graphs: 484,
+            launches: 6_246,
+            ..GraphCensus::default()
+        };
+        let measured_bytes = seeded.price_of(census);
+        let unmeasured_bytes = unseeded.price_of(census);
+        assert_eq!(measured_bytes, measured.bytes(census).unwrap().device);
+        assert_eq!(unmeasured_bytes, UNMEASURED.bytes(census).unwrap().device);
+        assert!(
+            unmeasured_bytes > measured_bytes * 2,
+            "UNMEASURED ({unmeasured_bytes}) should exceed 2x measured ({measured_bytes})"
+        );
+        let cost = seeded.cost;
+        assert_eq!(
+            seeded
+                .instantiated(census, |live| cost.bytes(live).unwrap().device)
+                .unwrap(),
+            Some(measured_bytes)
+        );
+        assert_eq!(seeded.peak_bytes, measured_bytes);
     }
 }
