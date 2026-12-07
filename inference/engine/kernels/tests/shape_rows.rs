@@ -367,6 +367,194 @@ fn native_shape_constrained(
         .collect()
 }
 
+/// Regression check: CUDA `shape_rows` (`WIDTH = 512` on prepare/apply, 1024 on
+/// select) and `sample_rows` (`WIDTH = 512` on partition) must keep
+/// `CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK >= threads_per_block` on Ampere/SM_86
+/// and match the default `WIDTH = 256` results bit-for-bit.
+#[test]
+fn cuda_shape_and_sample_rows_launch_cleanly_at_wide_blocks() {
+    let Some(device) = seismic_native_tests::fresh_device(seismic::BackendName::Cuda) else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let rows = 2usize;
+    let vocabulary = 248_320usize;
+    let hn = 64usize;
+    let logits_host = logits_pattern(rows * vocabulary, 0x5120_1024, false);
+    let params_host: Vec<f32> = [
+        [0.7, 40.0, 0.9, 0.05, 1.1, 0.2, 0.1, 0.0],
+        [1.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let history_host: Vec<i32> = (0..rows * hn)
+        .map(|i| if i % 3 == 0 { -1 } else { ((i * 7919) % vocabulary) as i32 })
+        .collect();
+    let mask_words = vocabulary.div_ceil(32);
+    let mask_host = vec![0u32; rows * mask_words];
+    let constrained_host = vec![0i32; rows];
+    let draws_host: Vec<u32> = [
+        [0, 0, 0, 0, 0, 0],
+        [1, 0x1234_5678, 0x9abc_def0, 7, 11, 13],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let base_shaped = native_shape(
+        &device,
+        &logits_host,
+        rows,
+        vocabulary,
+        &params_host,
+        &history_host,
+        Some(64),
+    );
+    let base_sampled = native_sample(
+        &device,
+        &logits_host,
+        rows,
+        vocabulary,
+        &mask_host,
+        &constrained_host,
+        &draws_host,
+        Some(64),
+    );
+
+    let f32_bytes = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut logits = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::f32(),
+        &[rows as u64, vocabulary as u64],
+        &f32_bytes(&logits_host),
+    )
+    .unwrap();
+    let mask = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::u32(),
+        &[rows as u64, mask_words as u64],
+        &mask_host
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let constrained = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::i32(),
+        &[rows as u64],
+        &constrained_host
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let params = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::f32(),
+        &[rows as u64, 8],
+        &f32_bytes(&params_host),
+    )
+    .unwrap();
+    let history = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::i32(),
+        &[rows as u64, hn as u64],
+        &history_host
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    let shape_spec = seismic::NativeSpecialization::new()
+        .with_param("PARTS", 64)
+        .with_param("WIDTH", 512)
+        .with_static("V", vocabulary as u64)
+        .with_static("Hn", hn as u64);
+    declared::prepared(&device, &shape_rows::native_entry(), &shape_spec)
+        .unwrap()
+        .call(
+            &charges,
+            shape_rows::Args {
+                logits: &mut logits,
+                mask: &mask,
+                constrained: &constrained,
+                params: &params,
+                history: &history,
+            },
+        )
+        .unwrap();
+    let wide_shaped: Vec<f32> = logits
+        .read_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert!(
+        wide_shaped
+            .iter()
+            .zip(&base_shaped)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "WIDTH 512 shape_rows diverged from WIDTH 256"
+    );
+
+    let logits_for_sample = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::f32(),
+        &[rows as u64, vocabulary as u64],
+        &f32_bytes(&logits_host),
+    )
+    .unwrap();
+    let draws = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::u32(),
+        &[rows as u64, 6],
+        &draws_host
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut result = seismic::Tensor::from_host(
+        &charges,
+        seismic::Element::i32(),
+        &[rows as u64, 2],
+        &vec![0u8; rows * 8],
+    )
+    .unwrap();
+    let sample_spec = seismic::NativeSpecialization::new()
+        .with_param("PARTS", 64)
+        .with_param("WIDTH", 512)
+        .with_static("V", vocabulary as u64);
+    declared::prepared(&device, &sample_rows::native_entry(), &sample_spec)
+        .unwrap()
+        .call(
+            &charges,
+            sample_rows::Args {
+                logits: &logits_for_sample,
+                mask: &mask,
+                constrained: &constrained,
+                draws: &draws,
+                result: &mut result,
+            },
+        )
+        .unwrap();
+    let wide_sampled: Vec<i32> = result
+        .read_to_host()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(wide_sampled, base_sampled, "WIDTH 512 sample_rows diverged from WIDTH 256");
+}
+
 fn native_sample(
     device: &seismic::Device,
     logits: &[f32],

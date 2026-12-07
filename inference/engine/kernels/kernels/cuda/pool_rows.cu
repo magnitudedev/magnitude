@@ -371,7 +371,7 @@ static __device__ __forceinline__ void pool_rows_complete_row(
         reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_AMPLITUDES)),                                \
         SEISMIC_ROTARY_AMPLITUDES_STRIDE_0, SEISMIC_OUT_BLOCK_ROWS, SEISMIC_PARAM_BLOCK_SLAB_ROWS)
 
-extern "C" __global__ void pool_rows_fused(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(256) pool_rows_fused(SEISMIC_KERNEL_PARAMS) {
     extern __shared__ float exchange[];  // [M * W]: per-warp rotation exchange
     const pooled::u64 row = threadIdx.x >> 5;
     const pooled::u32 lane = threadIdx.x & 31u;
