@@ -356,10 +356,11 @@ fn hex_sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnitude_service_contracts::MemoryDomainId;
+    use magnitude_service_contracts::{HardwareDeviceId, HardwareInterconnect, MemoryDomainId};
     use magnitude_service_contracts::models::{
-        MemoryAssessment, MemoryBreakdown, ModelAssessmentId, ModelPlacement, ModelCapabilities, ModelPerformance,
-        ModelReasoningCapabilities, ModelResidency, PerformanceEvidence, ServingProfile,
+        MemoryAssessment, MemoryBreakdown, ModelAssessmentId, ModelCapabilities,
+        ModelMeshPlacement, ModelPerformance, ModelPlacement, ModelReasoningCapabilities,
+        ModelResidency, PerformanceEvidence, ServingProfile,
     };
 
     fn profile(context_length: u32) -> ServingProfile {
@@ -465,6 +466,7 @@ mod tests {
                 host_bytes: 0,
                 disk_bytes: 0,
                 lookup_disk_bytes: 0,
+                mesh: None,
             },
             residency: ModelResidency::Resident {
                 performance: ModelPerformance::Estimated {
@@ -527,6 +529,91 @@ mod tests {
             reopened.read_model_assessment("non-fit evidence"),
             Some(does_not_fit),
         );
+    }
+
+    #[test]
+    fn model_placement_mesh_round_trips_and_defaults_on_legacy_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let make_assessment = |mesh: Option<ModelMeshPlacement>| CachedModelAssessment {
+            capabilities: ModelCapabilities {
+                vision: false,
+                tools: true,
+                structured_output: true,
+                reasoning: ModelReasoningCapabilities {
+                    supported: false,
+                    efforts: Vec::new(),
+                    default_effort: None,
+                },
+            },
+            template_fingerprint: "template".to_owned(),
+            fingerprint: None,
+            profile: ModelAssessment::Fits {
+                profile: profile(32_768),
+                served: profile(32_768),
+                assessment_id: ModelAssessmentId("mesh-assessment".to_owned()),
+                memory: vec![MemoryAssessment {
+                    memory_domain_id: MemoryDomainId::system(),
+                    capacity_bytes: 100,
+                    required_bytes: 50,
+                    remaining_bytes: 50,
+                }],
+                memory_breakdown: MemoryBreakdown {
+                    weights_bytes: 30,
+                    context_bytes: 10,
+                    overhead_bytes: 10,
+                },
+                placement: ModelPlacement {
+                    device_bytes: 50,
+                    host_bytes: 0,
+                    disk_bytes: 0,
+                    lookup_disk_bytes: 0,
+                    mesh,
+                },
+                residency: ModelResidency::Resident {
+                    performance: ModelPerformance::Pending,
+                },
+                projector: magnitude_service_contracts::models::ProjectorVerdict::None,
+                drafter: magnitude_service_contracts::models::DrafterVerdict::None,
+            },
+        };
+
+        let multi_gpu = make_assessment(Some(ModelMeshPlacement {
+            gpu_count: 2,
+            devices: vec![
+                HardwareDeviceId::new("cuda:0"),
+                HardwareDeviceId::new("cuda:1"),
+            ],
+            split_percents: vec![50, 50],
+            gpu_split_bytes: vec![25, 25],
+            interconnect: Some(HardwareInterconnect::NvLink),
+            single_gpu_reason: None,
+        }));
+        let single_gpu_fallback = make_assessment(Some(ModelMeshPlacement {
+            gpu_count: 1,
+            devices: vec![HardwareDeviceId::new("cuda:0")],
+            split_percents: vec![100],
+            gpu_split_bytes: vec![50],
+            interconnect: None,
+            single_gpu_reason: Some("fits on primary GPU".to_owned()),
+        }));
+        let without_mesh = make_assessment(None);
+
+        let initial = ModelCache::new(directory.path()).unwrap();
+        initial.write_model_assessment("mesh-multi", &multi_gpu);
+        initial.write_model_assessment("mesh-fallback", &single_gpu_fallback);
+        initial.write_model_assessment("mesh-none", &without_mesh);
+
+        // `mesh: None` is omitted on disk, matching pre-mesh cached entries.
+        let none_path = directory
+            .path()
+            .join(index_path(ModelIndexKind::ModelAssessment, &evidence_digest("mesh-none")));
+        let raw_none: Value = serde_json::from_slice(&fs::read(&none_path).unwrap()).unwrap();
+        assert!(raw_none["profile"]["placement"].get("mesh").is_none());
+
+        let reopened = ModelCache::new(directory.path()).unwrap();
+        assert_eq!(reopened.read_model_assessment("mesh-multi"), Some(multi_gpu));
+        assert_eq!(reopened.read_model_assessment("mesh-fallback"), Some(single_gpu_fallback));
+        assert_eq!(reopened.read_model_assessment("mesh-none"), Some(without_mesh));
     }
 
     #[test]
