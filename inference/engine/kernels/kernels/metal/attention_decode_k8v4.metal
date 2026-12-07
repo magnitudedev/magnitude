@@ -360,17 +360,19 @@ kernel void attention_decode_k8v4_partial_multi(
     uint lane [[thread_index_in_simdgroup]]) {
 #if SEISMIC_TUNE_MATRIX && SEISMIC_TUNE_TOKENS == 1 && SEISMIC_TUNE_HEAD_BAND == 0 && (SEISMIC_TUNE_KEYS % 8 == 0)
     constexpr uint W = ATTENTION_W;
-    if constexpr (W == 64 || W == 128 || W == 256) {
+    constexpr uint G = SEISMIC_DIM_G;
+    constexpr bool WIDE_BANDED = (W == 256 && G > 8);
+    if constexpr (G > 8 && (W == 64 || W == 128 || W == 256)
+        && attention::decode_multi_shared(SEISMIC_TUNE_KEYS, WIDE_BANDED)
+            <= uint(SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP)) {
     typedef attention::lane_codes<ATTENTION_KEY_BITS> key_lane;
     typedef attention::lane_codes<ATTENTION_VALUE_BITS> value_lane;
     constexpr uint E = ATTENTION_E;
     constexpr uint KV = SEISMIC_DIM_KV;
-    constexpr uint G = SEISMIC_DIM_G;
     constexpr uint PARTS = SEISMIC_TUNE_PARTS;
-    constexpr bool WIDE_BANDED = (W == 256 && G > 8);
     constexpr uint MULTI_TOKENS = WIDE_BANDED ? 4 : 8;
     constexpr uint MULTI_SIMDS = 8;
-    constexpr uint MULTI_HEAD_BAND = G > 8 ? 8 : 0;
+    constexpr uint MULTI_HEAD_BAND = 8;
     constexpr uint HEAD_BANDS = (G + 7) / 8;
     const uint kv_head = group.x / HEAD_BANDS;
     const uint head_band = group.x % HEAD_BANDS;

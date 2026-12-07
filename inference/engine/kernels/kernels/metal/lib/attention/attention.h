@@ -4088,6 +4088,16 @@ inline void decode_matrix_fresh(threadgroup Operand *region, device const Scalar
     }
 }
 
+// Shared-memory bytes of the multi-row packed/banded decode form
+// (`attention_decode_partial_multi` and `attention_decode_k8v4_partial_multi`),
+// matching `MULTI_SHARED` / `max(4 * 8 * W * 2, KEYS * W * 4) + 64` in
+// `attention.seismic`.
+constexpr uint decode_multi_shared(uint keys, bool banded) {
+    const uint query_bytes = 4u * 8u * ATTENTION_W * 2u;
+    const uint work_bytes = keys * ATTENTION_W * 4u + (banded ? 2u * 8u * 8u * keys * 4u : 0u);
+    return (query_bytes > work_bytes ? query_bytes : work_bytes) + 64u;
+}
+
 // Threadgroup memory: the prepared queries [ROWS][W] (key operands); then the
 // simdgroups' tile regions [SIMDS][KEYS][WC + 8] (2-byte operands) and, with
 // several slices, the double-buffered partial scores [2][COLS][ROWS][KEYS]
