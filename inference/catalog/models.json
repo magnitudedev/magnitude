@@ -88,6 +88,14 @@
       "huggingFaceOrganizations": [
         "thinkingmachines"
       ]
+    },
+    {
+      "id": "amazon",
+      "name": "Amazon",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "Amazon-FMR"
+      ]
     }
   ],
   "families": [
@@ -157,6 +165,14 @@
       "lab": "zai",
       "architectures": [
         "glm5-next"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Amazon Ergo",
+      "lab": "amazon",
+      "architectures": [
+        "ergo"
       ],
       "status": "supported"
     }
