@@ -1174,12 +1174,48 @@ pub fn weight_bytes_per_elem_from_package(
     (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
+type WeightStorageKey<'a> = (&'a str, &'a [magnitude_family_contracts::ImportTransform]);
+
+fn descriptor_key(w: &magnitude_family_contracts::WeightDescriptor) -> WeightStorageKey<'_> {
+    (w.name.as_str(), w.transforms.as_slice())
+}
+
+fn attention_storage_keys(
+    attn: &magnitude_family_contracts::Attention,
+) -> [WeightStorageKey<'_>; 2] {
+    let q = match &attn.query {
+        magnitude_family_contracts::QueryProjection::Full(w) => descriptor_key(w),
+        magnitude_family_contracts::QueryProjection::LowRank { up, .. } => descriptor_key(up),
+    };
+    let o = match &attn.output {
+        magnitude_family_contracts::OutputProjection::Full(w) => descriptor_key(w),
+        magnitude_family_contracts::OutputProjection::GroupedLowRank { b, .. } => descriptor_key(b),
+    };
+    [q, o]
+}
+
+fn visit_block_operators<'a>(
+    op: &'a magnitude_family_contracts::Operator,
+    visit: &mut impl FnMut(&'a magnitude_family_contracts::Operator),
+) {
+    match op {
+        magnitude_family_contracts::Operator::Parallel(branches) => {
+            for branch in branches {
+                visit_block_operators(&branch.op, visit);
+            }
+        }
+        other => visit(other),
+    }
+}
+
 /// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
 /// `definition` and an effective `weight_bytes_per_elem`.
 pub fn model_geometry_from_definition(
     definition: &magnitude_family_contracts::ModelDefinition,
     weight_bytes_per_elem: f64,
 ) -> magnitude_cost_model::ModelGeometry {
+    use std::collections::HashSet;
+
     let decoder = &definition.decoder;
     let hidden = decoder.hidden;
     let layers = decoder.blocks.len().max(1) as u64;
@@ -1277,79 +1313,157 @@ pub fn model_geometry_from_definition(
             geom.dense_ffn_layers = Some(dense_ffn_layers);
         }
     }
+    let mut seen_mixer_blocks: HashSet<Vec<WeightStorageKey<'_>>> = HashSet::new();
+    let mut seen_dense_ffn_blocks: HashSet<Vec<WeightStorageKey<'_>>> = HashSet::new();
+    let mut seen_routed_ffn_blocks: HashSet<Vec<WeightStorageKey<'_>>> = HashSet::new();
+    let mut seen_shared_ffn_blocks: HashSet<Vec<WeightStorageKey<'_>>> = HashSet::new();
+    let mut seen_recurrent_weights: HashSet<WeightStorageKey<'_>> = HashSet::new();
+
     let mut rec_layers = 0u64;
     let mut rec_first: Option<(u64, u64, u64, bool, bool, bool)> = None;
     let mut rec_uniform = true;
     let mut total_sharded_weight_bytes = 0u64;
+    let mut step_sharded_weight_bytes = 0u64;
     let mut total_sharded_state_bytes = 0u64;
     let mut total_state_flops_per_row = 0u64;
     for block in &decoder.blocks {
+        let mut block_mixers: Vec<WeightStorageKey<'_>> = Vec::new();
+        let mut block_dense_ffn: Vec<WeightStorageKey<'_>> = Vec::new();
+        let mut block_routed_ffn: Vec<WeightStorageKey<'_>> = Vec::new();
+        let mut block_shared_ffn: Vec<WeightStorageKey<'_>> = Vec::new();
+
         for sub in &block.sublayers {
-            if let magnitude_family_contracts::Operator::GatedDelta(delta) = &sub.op {
-                rec_layers += 1;
-                let tiled = matches!(
-                    delta.head_mapping,
-                    magnitude_family_contracts::RecurrentHeadMapping::Tiled
-                );
-                let per_channel_decay = matches!(
-                    delta.decay,
-                    magnitude_family_contracts::RecurrentDecay::PerChannel { .. }
-                );
-                let low_rank_gate = matches!(
-                    delta.output_gate.projection,
-                    magnitude_family_contracts::GateProjection::LowRank(_)
-                );
-                let sig = (
-                    delta.key_heads,
-                    delta.value_heads,
-                    delta.width,
-                    tiled,
-                    per_channel_decay,
-                    low_rank_gate,
-                );
-                if let Some(first) = rec_first {
-                    if first != sig {
-                        rec_uniform = false;
-                    }
-                } else {
-                    rec_first = Some(sig);
+            visit_block_operators(&sub.op, &mut |op| match op {
+                magnitude_family_contracts::Operator::Attention(attn) => {
+                    block_mixers.extend_from_slice(&attention_storage_keys(attn));
                 }
-                let v_ch = delta.value_heads * delta.width;
-                let k_ch = delta.key_heads * delta.width;
-                // Sharded Q/K (Grouped only) + V + output + beta.
-                let qk_params = if tiled { 0 } else { 2 * k_ch * hidden };
-                let mut layer_sharded_params =
-                    qk_params + v_ch * hidden + hidden * v_ch + delta.value_heads * hidden;
-                // Actual gate projection shape: Full `[NV*W, H]` vs LowRank up `[NV*W, rank]`.
-                layer_sharded_params += match &delta.output_gate.projection {
-                    magnitude_family_contracts::GateProjection::Full(_) => v_ch * hidden,
-                    magnitude_family_contracts::GateProjection::LowRank(lr) => {
-                        lr.up.shape.iter().copied().product::<u64>()
+                magnitude_family_contracts::Operator::ShortConv(conv) => {
+                    block_mixers.push(descriptor_key(&conv.output));
+                }
+                magnitude_family_contracts::Operator::StateSpace(ssm) => {
+                    block_mixers.push(descriptor_key(&ssm.output));
+                }
+                magnitude_family_contracts::Operator::DenseFfn(dense) => {
+                    block_dense_ffn.push(descriptor_key(&dense.down));
+                }
+                magnitude_family_contracts::Operator::RoutedFfn(r) => {
+                    block_routed_ffn.push(descriptor_key(&r.expert_down));
+                    if let Some(shared) = &r.shared {
+                        block_shared_ffn.push(descriptor_key(&shared.down));
                     }
-                };
-                // Actual decay projection shape: PerHead alpha `[NV, H]` vs PerChannel up `[NV*W, rank]`.
-                layer_sharded_params += match &delta.decay {
-                    magnitude_family_contracts::RecurrentDecay::PerHead { .. } => {
-                        delta.value_heads * hidden
+                }
+                magnitude_family_contracts::Operator::GatedDelta(delta) => {
+                    let delta_key = descriptor_key(&delta.output);
+                    block_mixers.push(delta_key);
+                    rec_layers += 1;
+                    let tiled = matches!(
+                        delta.head_mapping,
+                        magnitude_family_contracts::RecurrentHeadMapping::Tiled
+                    );
+                    let per_channel_decay = matches!(
+                        delta.decay,
+                        magnitude_family_contracts::RecurrentDecay::PerChannel { .. }
+                    );
+                    let low_rank_gate = matches!(
+                        delta.output_gate.projection,
+                        magnitude_family_contracts::GateProjection::LowRank(_)
+                    );
+                    let sig = (
+                        delta.key_heads,
+                        delta.value_heads,
+                        delta.width,
+                        tiled,
+                        per_channel_decay,
+                        low_rank_gate,
+                    );
+                    if let Some(first) = rec_first {
+                        if first != sig {
+                            rec_uniform = false;
+                        }
+                    } else {
+                        rec_first = Some(sig);
                     }
-                    magnitude_family_contracts::RecurrentDecay::PerChannel { projection, .. } => {
-                        projection.up.shape.iter().copied().product::<u64>()
+                    let v_ch = delta.value_heads * delta.width;
+                    let k_ch = delta.key_heads * delta.width;
+                    // Sharded Q/K (Grouped only) + V + output + beta.
+                    let qk_params = if tiled { 0 } else { 2 * k_ch * hidden };
+                    let mut layer_sharded_params =
+                        qk_params + v_ch * hidden + hidden * v_ch + delta.value_heads * hidden;
+                    // Actual gate projection shape: Full `[NV*W, H]` vs LowRank up `[NV*W, rank]`.
+                    layer_sharded_params += match &delta.output_gate.projection {
+                        magnitude_family_contracts::GateProjection::Full(_) => v_ch * hidden,
+                        magnitude_family_contracts::GateProjection::LowRank(lr) => {
+                            lr.up.shape.iter().copied().product::<u64>()
+                        }
+                    };
+                    // Actual decay projection shape: PerHead alpha `[NV, H]` vs PerChannel up `[NV*W, rank]`.
+                    layer_sharded_params += match &delta.decay {
+                        magnitude_family_contracts::RecurrentDecay::PerHead { .. } => {
+                            delta.value_heads * hidden
+                        }
+                        magnitude_family_contracts::RecurrentDecay::PerChannel {
+                            projection,
+                            ..
+                        } => projection.up.shape.iter().copied().product::<u64>(),
+                    };
+                    let layer_w_bytes =
+                        ((layer_sharded_params as f64) * weight_bytes_per_elem).round() as u64;
+                    let layer_s_bytes = (delta.value_heads * delta.width * delta.width
+                        + v_ch * delta.convolution_width)
+                        * 4;
+                    let layer_s_flops = 2 * delta.value_heads * delta.width * delta.width;
+                    step_sharded_weight_bytes =
+                        step_sharded_weight_bytes.saturating_add(layer_w_bytes);
+                    if seen_recurrent_weights.insert(delta_key) {
+                        total_sharded_weight_bytes =
+                            total_sharded_weight_bytes.saturating_add(layer_w_bytes);
                     }
-                };
-                let layer_w_bytes =
-                    ((layer_sharded_params as f64) * weight_bytes_per_elem).round() as u64;
-                let layer_s_bytes = (delta.value_heads * delta.width * delta.width
-                    + v_ch * delta.convolution_width)
-                    * 4;
-                let layer_s_flops = 2 * delta.value_heads * delta.width * delta.width;
-                total_sharded_weight_bytes =
-                    total_sharded_weight_bytes.saturating_add(layer_w_bytes);
-                total_sharded_state_bytes =
-                    total_sharded_state_bytes.saturating_add(layer_s_bytes);
-                total_state_flops_per_row =
-                    total_state_flops_per_row.saturating_add(layer_s_flops);
-            }
+                    total_sharded_state_bytes =
+                        total_sharded_state_bytes.saturating_add(layer_s_bytes);
+                    total_state_flops_per_row =
+                        total_state_flops_per_row.saturating_add(layer_s_flops);
+                }
+                _ => {}
+            });
         }
+
+        if !block_mixers.is_empty() {
+            seen_mixer_blocks.insert(block_mixers);
+        }
+        if !block_dense_ffn.is_empty() {
+            seen_dense_ffn_blocks.insert(block_dense_ffn);
+        }
+        if !block_routed_ffn.is_empty() {
+            seen_routed_ffn_blocks.insert(block_routed_ffn);
+        }
+        if !block_shared_ffn.is_empty() {
+            seen_shared_ffn_blocks.insert(block_shared_ffn);
+        }
+    }
+    let unique_attention_layers = if seen_mixer_blocks.is_empty() {
+        layers
+    } else {
+        seen_mixer_blocks.len() as u64
+    };
+    let unique_dense_ffn_layers =
+        if seen_dense_ffn_blocks.is_empty() && seen_routed_ffn_blocks.is_empty() {
+            layers
+        } else {
+            seen_dense_ffn_blocks.len() as u64
+        };
+    let unique_moe_routed_layers = seen_routed_ffn_blocks.len() as u64;
+    let unique_moe_shared_layers = seen_shared_ffn_blocks.len() as u64;
+    let needs_physical_counts = unique_attention_layers != layers
+        || unique_dense_ffn_layers != layers
+        || (routed.is_some() && unique_moe_routed_layers != layers)
+        || (geom.moe_shared_intermediate > 0 && unique_moe_shared_layers != layers);
+    if needs_physical_counts {
+        geom.physical_weight_layers = Some(magnitude_cost_model::PhysicalWeightLayers {
+            attention: unique_attention_layers,
+            ffn: unique_dense_ffn_layers,
+            moe_routed: unique_moe_routed_layers,
+            moe_shared: unique_moe_shared_layers,
+        });
     }
     if let Some((key_heads, value_heads, width, tiled, _, _)) = rec_first {
         geom.recurrent = Some(magnitude_cost_model::RecurrentGeometry {
@@ -1360,6 +1474,8 @@ pub fn model_geometry_from_definition(
             tiled,
             uniform: rec_uniform,
             total_sharded_weight_bytes,
+            step_sharded_weight_bytes: (step_sharded_weight_bytes != total_sharded_weight_bytes)
+                .then_some(step_sharded_weight_bytes),
             total_sharded_state_bytes,
             total_state_flops_per_row,
         });
@@ -1565,7 +1681,13 @@ fn resident_ep_fits_per_rank(
     let mut routed_bytes = 0u64;
     let mut shared_bytes = 0u64;
     let mut tp_sharded_bytes = 0u64;
+    let mut seen = std::collections::HashSet::new();
     for weight in load.weights() {
+        // Deduplicate by physical storage identity so looped-core visits and
+        // tied weights are counted strictly once, matching `load.weight_bytes()`.
+        if !seen.insert(weight.storage_identity()) {
+            continue;
+        }
         let Ok(bytes) = weight.storage_bytes() else {
             return false;
         };
@@ -3515,6 +3637,207 @@ mod tests {
         assert_eq!(plan.placement.active_devices, vec![1]);
         assert_eq!(plan.devices[0].info.id(), selected[1].info.id());
         assert!(plan.primary_draft.is_some());
+    }
+
+    #[test]
+    fn model_geometry_from_definition_deduplicates_looped_core_weight_layers() {
+        use magnitude_cost_model::{
+            DeviceCapability, ExpertPlacement, InterconnectKind, LinkCurve, PlacementInput,
+            WorkloadPrior, solve_placement,
+        };
+        use magnitude_family_contracts::{
+            ActivationFunction, Attention, AttentionGate, AttentionSinks, Block, ExpertSelection,
+            FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm, MediaRowAttention,
+            Operator, OutputForm, OutputProjection, ProjectedRows, QueryKeys, QueryProjection,
+            RmsNorm, Rotary, RouteNormalization, RoutedFfn, Router, RouterInput, RowProducer,
+            RowRounding, ScoreFunction, Sublayer, TokenDomain, ValueNorm, ValueSource,
+            WeightDescriptor,
+        };
+
+        const H: u64 = 2304;
+        const Q_HEADS: u64 = 24;
+        const KV_HEADS: u64 = 8;
+        const HEAD_DIM: u64 = 128;
+        const EXPERTS: u64 = 128;
+        const SELECTED: u64 = 8;
+        const EXP_INTER: u64 = 1152;
+        const VOCAB: u64 = 201_024;
+        const BPE: f64 = 0.721059;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let make_physical_block = |ip: u64| -> Block {
+            let p = format!("blk.{ip}.");
+            let attn = Attention {
+                heads: Q_HEADS,
+                kv_heads: KV_HEADS,
+                width: HEAD_DIM,
+                query: QueryProjection::Full(WeightDescriptor::stored(
+                    format!("{p}attn_q.weight"),
+                    [Q_HEADS * HEAD_DIM, H],
+                )),
+                query_keys: QueryKeys::Direct,
+                gate: AttentionGate::None,
+                query_norm: HeadNorm::None,
+                history: vec![HistorySource::visible(HistoryRows::Own(
+                    RowProducer::Projected(ProjectedRows {
+                        key: WeightDescriptor::stored(
+                            format!("{p}attn_k.weight"),
+                            [KV_HEADS * HEAD_DIM, H],
+                        ),
+                        value: ValueSource::Projected(WeightDescriptor::stored(
+                            format!("{p}attn_v.weight"),
+                            [KV_HEADS * HEAD_DIM, H],
+                        )),
+                        key_conv: None,
+                        value_conv: None,
+                        key_norm: HeadNorm::None,
+                        value_norm: ValueNorm::None,
+                        domain: TokenDomain::Token,
+                        rounding: RowRounding::None,
+                    }),
+                ))],
+                rotary: Rotary::None,
+                relative_bias: None,
+                log_scale: None,
+                scale: 1.0 / (HEAD_DIM as f64).sqrt(),
+                media_rows: MediaRowAttention::Causal,
+                sinks: AttentionSinks::None,
+                output: OutputProjection::Full(WeightDescriptor::stored(
+                    format!("{p}attn_output.weight"),
+                    [H, Q_HEADS * HEAD_DIM],
+                )),
+            };
+            let routed = RoutedFfn {
+                experts: EXPERTS,
+                selected: SELECTED,
+                intermediate: EXP_INTER,
+                router: Router {
+                    weight: WeightDescriptor::stored(format!("{p}ffn_gate_inp.weight"), [EXPERTS, H]),
+                    input: RouterInput::Operator,
+                    score: ScoreFunction::Sigmoid,
+                    selection: ExpertSelection::TopK { bias: None },
+                    media_bias: None,
+                    normalization: RouteNormalization::Sum,
+                    scale: 1.0,
+                },
+                expert_up: FeedForwardUp::Gated {
+                    activation: ActivationFunction::Silu,
+                    limit: None,
+                    gate: WeightDescriptor::stored(
+                        format!("{p}ffn_gate_exps.weight"),
+                        [EXPERTS, EXP_INTER, H],
+                    ),
+                    up: WeightDescriptor::stored(
+                        format!("{p}ffn_up_exps.weight"),
+                        [EXPERTS, EXP_INTER, H],
+                    ),
+                },
+                expert_down: WeightDescriptor::stored(
+                    format!("{p}ffn_down_exps.weight"),
+                    [EXPERTS, H, EXP_INTER],
+                ),
+                expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
+                latent: None,
+                shared: None,
+            };
+            let norm = |name: String| {
+                InputNorm::Rms(RmsNorm {
+                    weight: WeightDescriptor::stored(name, [H]),
+                    epsilon: 1e-6,
+                })
+            };
+            Block {
+                sublayers: vec![
+                    Sublayer {
+                        input: norm(format!("{p}attn_norm.weight")),
+                        op: Operator::Attention(Box::new(attn)),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                    Sublayer {
+                        input: norm(format!("{p}ffn_norm.weight")),
+                        op: Operator::RoutedFfn(Box::new(routed)),
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                ],
+                transition: None,
+            }
+        };
+
+        // Inkling-2-Mini looped layout: 6 prelude + 12 core x 3 passes + 6 coda = 48 visits, 24 physical layers.
+        let physical: Vec<Block> = (0..24).map(make_physical_block).collect();
+        let mut looped_blocks = Vec::with_capacity(48);
+        looped_blocks.extend(physical[0..6].iter().cloned());
+        for _pass in 0..3 {
+            looped_blocks.extend(physical[6..18].iter().cloned());
+        }
+        looped_blocks.extend(physical[18..24].iter().cloned());
+        assert_eq!(looped_blocks.len(), 48);
+
+        let mut looped_def = magnitude_executor::fixtures::tiny_definition();
+        looped_def.decoder.hidden = H;
+        looped_def.decoder.vocabulary = VOCAB;
+        looped_def.decoder.entry.embedding =
+            WeightDescriptor::stored("token_embd.weight", [VOCAB, H]);
+        looped_def.decoder.exit.output = WeightDescriptor::stored("output.weight", [VOCAB, H]);
+        looped_def.decoder.blocks = looped_blocks;
+
+        let looped_geom = model_geometry_from_definition(&looped_def, BPE);
+        assert_eq!(looped_geom.layers, 48, "logical visit count must stay 48");
+        assert_eq!(looped_geom.attention_weight_layers(), 24);
+        assert_eq!(looped_geom.moe_routed_weight_layers(), 24);
+        assert_eq!(looped_geom.ffn_weight_layers(), 0);
+        assert_eq!(looped_geom.total_allreduces(), 96);
+        let looped_weights = looped_geom.resident_weight_bytes();
+        assert!(
+            looped_weights > 18_000_000_000 && looped_weights < 20_000_000_000,
+            "Inkling-2-Mini physical resident weights must be ~18.6 GB (not ~36.6 GB), got {looped_weights}"
+        );
+
+        // Non-looped 48-layer sibling (Inkling-2-Small) must still price all 48 distinct physical layers.
+        let mut non_looped_def = looped_def.clone();
+        non_looped_def.decoder.blocks = (0..48).map(make_physical_block).collect();
+        let non_looped_geom = model_geometry_from_definition(&non_looped_def, BPE);
+        assert_eq!(non_looped_geom.layers, 48);
+        assert_eq!(non_looped_geom.attention_weight_layers(), 48);
+        assert_eq!(non_looped_geom.moe_routed_weight_layers(), 48);
+        assert!(
+            non_looped_geom.resident_weight_bytes() > 35_000_000_000,
+            "non-looped 48-layer MoE must still price all 48 physical layers"
+        );
+
+        // Exact failing T5 Case 7A scenario: 2x RTX 5090 (~29 GiB usable each) + 27.26 GB KV budget.
+        // Non-looped 48-layer sibling (~36.6 GB weights -> ~18.47 GB/rank + 13.63 GB/rank KV) overflows;
+        // looped 24-physical-layer Inkling-2-Mini (~18.6 GB weights -> ~9.48 GB/rank + 13.63 GB/rank KV) fits!
+        let rtx5090 = DeviceCapability::measured(1.79e12, 209e12, 29 * GIB, 12e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 12e-6, 14e9, 18e-6);
+        assert!(
+            solve_placement(&PlacementInput::two_device(
+                [rtx5090.clone(), rtx5090.clone()],
+                link,
+                non_looped_geom,
+                27_263_510_528,
+                WorkloadPrior::default(),
+            ))
+            .is_err(),
+            "non-looped 48-physical-layer geometry must overflow 2x 29 GiB usable VRAM"
+        );
+        let plan = solve_placement(&PlacementInput::two_device(
+            [rtx5090.clone(), rtx5090],
+            link,
+            looped_geom,
+            27_263_510_528,
+            WorkloadPrior::default(),
+        ))
+        .expect("Inkling-2-Mini looped geometry must find feasible P=2 placement on 2x RTX 5090");
+        assert_eq!(plan.active_devices, vec![0, 1]);
+        assert!(matches!(
+            plan.expert_placement,
+            ExpertPlacement::ExpertOwned { .. }
+        ));
     }
 }
 

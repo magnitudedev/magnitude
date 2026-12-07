@@ -543,10 +543,17 @@ pub struct RecurrentGeometry {
     /// `true` iff every recurrent layer in the model shares identical head,
     /// mapping, gate, and decay structure (required for sharding at load).
     pub uniform: bool,
-    /// Sum across all recurrent layers of stored weight bytes that scale
-    /// linearly with value-head sharding (derived from each layer's actual
-    /// gate/decay/projection shapes).
+    /// Sum across all unique physical recurrent layers of stored weight bytes
+    /// that scale linearly with value-head sharding (derived from each unique
+    /// physical layer's actual gate/decay/projection shapes). Used for VRAM
+    /// residency budgets.
     pub total_sharded_weight_bytes: u64,
+    /// Optional sum across all logical recurrent visits of weight bytes read
+    /// per forward step (`None` defaults to `total_sharded_weight_bytes`).
+    /// Differs from `total_sharded_weight_bytes` on looped-core models whose
+    /// physical recurrent weights are reused across multiple visits per step.
+    #[serde(default)]
+    pub step_sharded_weight_bytes: Option<u64>,
     /// Sum across all recurrent layers of per-sequence recurrent state bytes
     /// (`DeltaState` + V-conv) that scale linearly with value-head sharding.
     pub total_sharded_state_bytes: u64,
@@ -740,6 +747,13 @@ pub fn partition_recurrent_heads(
 }
 
 impl RecurrentGeometry {
+    /// Logical per-step sharded weight bytes read across all `layers` visits
+    /// (`step_sharded_weight_bytes` if set, else `total_sharded_weight_bytes`).
+    pub fn effective_step_sharded_weight_bytes(&self) -> u64 {
+        self.step_sharded_weight_bytes
+            .unwrap_or(self.total_sharded_weight_bytes)
+    }
+
     /// Compute the exact per-rank `(key_heads, value_heads)` partition using
     /// the single shared [`partition_recurrent_heads`] authority.
     pub fn partition_for_weights(
@@ -758,6 +772,40 @@ impl RecurrentGeometry {
             weights,
             k_align,
         )
+    }
+}
+
+/// Unique physical weight-bearing layer counts stored in VRAM when physical
+/// weight tensors are shared across unrolled logical visits (e.g. looped-core
+/// architectures such as Inkling 2 Mini) or present only on a subset of blocks.
+///
+/// Forward-pass compute FLOPs, HBM per-step weight traffic, AllReduce
+/// collectives, and per-visit KV caches continue to scale with logical
+/// [`ModelGeometry::layers`], while resident VRAM weight storage scales with
+/// these deduplicated physical layer counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalWeightLayers {
+    /// Unique physical attention/mixer weight layers stored in VRAM.
+    pub attention: u64,
+    /// Unique physical dense FFN weight layers stored in VRAM.
+    pub ffn: u64,
+    /// Unique physical routed MoE weight layers stored in VRAM.
+    pub moe_routed: u64,
+    /// Unique physical shared MoE expert weight layers stored in VRAM.
+    pub moe_shared: u64,
+}
+
+impl PhysicalWeightLayers {
+    /// Uniform physical weight layer count across all sublayer families (e.g. a
+    /// looped-core model whose `layers` physical blocks are each visited
+    /// multiple times per forward step).
+    pub const fn uniform(layers: u64) -> Self {
+        Self {
+            attention: layers,
+            ffn: layers,
+            moe_routed: layers,
+            moe_shared: layers,
+        }
     }
 }
 
@@ -798,6 +846,11 @@ pub struct ModelGeometry {
     /// dense FFN.
     #[serde(default)]
     pub dense_ffn_layers: Option<u64>,
+    /// Optional deduplicated physical weight-bearing layer counts stored in
+    /// VRAM (`None` means every logical layer in `layers` owns distinct
+    /// physical weights).
+    #[serde(default)]
+    pub physical_weight_layers: Option<PhysicalWeightLayers>,
 }
 
 impl ModelGeometry {
@@ -831,12 +884,37 @@ impl ModelGeometry {
             moe_shared_intermediate: 0,
             recurrent: None,
             dense_ffn_layers: None,
+            physical_weight_layers: None,
         }
     }
 
     /// Effective number of dense FFN layers (`dense_ffn_layers` if set, else `layers`).
     pub fn effective_ffn_layers(&self) -> u64 {
         self.dense_ffn_layers.unwrap_or(self.layers)
+    }
+
+    /// Unique physical attention/mixer weight layers stored in VRAM.
+    pub fn attention_weight_layers(&self) -> u64 {
+        self.physical_weight_layers
+            .map_or(self.layers, |w| w.attention)
+    }
+
+    /// Unique physical dense FFN weight layers stored in VRAM.
+    pub fn ffn_weight_layers(&self) -> u64 {
+        self.physical_weight_layers
+            .map_or_else(|| self.effective_ffn_layers(), |w| w.ffn)
+    }
+
+    /// Unique physical routed MoE weight layers stored in VRAM.
+    pub fn moe_routed_weight_layers(&self) -> u64 {
+        self.physical_weight_layers
+            .map_or(self.layers, |w| w.moe_routed)
+    }
+
+    /// Unique physical shared MoE expert weight layers stored in VRAM.
+    pub fn moe_shared_weight_layers(&self) -> u64 {
+        self.physical_weight_layers
+            .map_or(self.layers, |w| w.moe_shared)
     }
 
     /// Effective per-head dimension (`head_dim` if set, else `hidden / q_heads`).
@@ -857,21 +935,55 @@ impl ModelGeometry {
         6.0 * self.hidden as f64
     }
 
-    /// Total stored FFN weight bytes across all dense FFN layers.
+    /// Total stored FFN weight bytes across all unique physical dense FFN layers.
     pub fn total_ffn_bytes(&self) -> u64 {
-        (self.effective_ffn_layers() as f64
+        (self.ffn_weight_layers() as f64
             * self.ffn_intermediate as f64
             * self.ffn_column_bytes_per_layer())
-            .ceil() as u64
+        .ceil() as u64
     }
 
-    /// Total stored attention weight bytes across all layers (Q, K, V, O).
-    pub fn total_attention_bytes(&self) -> u64 {
+    fn attention_bytes_for_layers(&self, layer_count: u64) -> u64 {
         let hd = self.effective_head_dim() as f64;
         let h = self.hidden as f64;
         let per_layer_elems =
             2.0 * h * (self.q_heads as f64 * hd) + 2.0 * h * (self.kv_heads as f64 * hd);
-        (self.layers as f64 * per_layer_elems * self.weight_bytes_per_elem).ceil() as u64
+        (layer_count as f64 * per_layer_elems * self.weight_bytes_per_elem).ceil() as u64
+    }
+
+    /// Total stored attention weight bytes across all unique physical attention
+    /// layers (Q, K, V, O).
+    pub fn total_attention_bytes(&self) -> u64 {
+        self.attention_bytes_for_layers(self.attention_weight_layers())
+    }
+
+    /// Attention weight bytes read from HBM across all logical forward visits.
+    fn step_attention_bytes(&self) -> u64 {
+        self.attention_bytes_for_layers(self.layers)
+    }
+
+    /// Dense weight bytes read from HBM across all logical forward visits
+    /// (identical to [`Self::resident_weight_bytes`] when no weights are shared
+    /// across visits).
+    fn step_dense_weight_bytes(&self) -> u64 {
+        let ffn = (self.layers as f64
+            * self.ffn_intermediate as f64
+            * self.ffn_column_bytes_per_layer())
+        .ceil() as u64;
+        let shared = if self.moe.is_some() && self.moe_shared_intermediate > 0 {
+            self.layers.saturating_mul(MoeGeometry::shared_expert_bytes_per_layer(
+                self.hidden,
+                self.moe_shared_intermediate,
+                self.weight_bytes_per_elem,
+            ))
+        } else {
+            0
+        };
+        self.step_attention_bytes()
+            .saturating_add(ffn)
+            .saturating_add(self.lm_head_bytes())
+            .saturating_add(self.embed_bytes())
+            .saturating_add(shared)
     }
 
     /// Stored LM head weight bytes (`vocab * hidden`).
@@ -888,8 +1000,8 @@ impl ModelGeometry {
         }
     }
 
-    /// Total resident model weight bytes across all layers, LM head, and embeddings
-    /// (dense FFN view).
+    /// Total resident model weight bytes across all unique physical layers,
+    /// LM head, and embeddings (dense FFN view).
     pub fn total_weight_bytes(&self) -> u64 {
         self.total_attention_bytes()
             .saturating_add(self.total_ffn_bytes())
@@ -897,29 +1009,31 @@ impl ModelGeometry {
             .saturating_add(self.embed_bytes())
     }
 
-    /// Stored bytes across all layers for resident routed + shared MoE experts
-    /// when `self.moe` is resident (`is_resident_moe()`), or `None` for dense /
-    /// streamed MoE models.
+    /// Stored bytes across all unique physical MoE layers for resident routed +
+    /// shared experts when `self.moe` is resident (`is_resident_moe()`), or
+    /// `None` for dense / streamed MoE models.
     fn moe_resident_bytes(&self) -> Option<u64> {
         let moe = self.moe.as_ref().filter(|m| m.is_resident_moe())?;
         Some(
-            self.layers
+            self.moe_routed_weight_layers()
                 .saturating_mul(moe.routed_experts)
                 .saturating_mul(moe.expert_bytes)
                 .saturating_add(self.moe_shared_bytes()),
         )
     }
 
-    /// Stored bytes across all layers for any configured shared MoE expert.
+    /// Stored bytes across all unique physical shared-expert layers for any
+    /// configured shared MoE expert.
     fn moe_shared_bytes(&self) -> u64 {
         if self.moe.is_none() || self.moe_shared_intermediate == 0 {
             return 0;
         }
-        self.layers.saturating_mul(MoeGeometry::shared_expert_bytes_per_layer(
-            self.hidden,
-            self.moe_shared_intermediate,
-            self.weight_bytes_per_elem,
-        ))
+        self.moe_shared_weight_layers()
+            .saturating_mul(MoeGeometry::shared_expert_bytes_per_layer(
+                self.hidden,
+                self.moe_shared_intermediate,
+                self.weight_bytes_per_elem,
+            ))
     }
 
     /// Whether step compute/memory pricing replaces dense FFN with MoE active
@@ -931,10 +1045,11 @@ impl ModelGeometry {
         })
     }
 
-    /// Single-owner resident model weight bytes across all layers, LM head, and
-    /// embeddings: incorporates resident MoE replacement (replacing dense FFN),
-    /// includes any resident shared MoE expert on streamed models, and excludes
-    /// per-sequence sharded recurrent state (`RecurrentGeometry::total_sharded_state_bytes`).
+    /// Single-owner resident model weight bytes across all unique physical
+    /// layers, LM head, and embeddings: incorporates resident MoE replacement
+    /// (replacing dense FFN), includes any resident shared MoE expert on
+    /// streamed models, and excludes per-sequence sharded recurrent state
+    /// (`RecurrentGeometry::total_sharded_state_bytes`).
     pub fn resident_weight_bytes(&self) -> u64 {
         let non_ffn = self
             .total_attention_bytes()
@@ -950,8 +1065,8 @@ impl ModelGeometry {
     }
 
     /// Active `(dec_bytes, dec_flops, pre_bytes, pre_flops)` for the MoE sublayers
-    /// across all layers (`0.0` when `self.moe` is `None`), using the same
-    /// grouped `T = 32` tile model as [`price_expert_owned`].
+    /// across all logical layers (`0.0` when `self.moe` is `None`), using the
+    /// same grouped `T = 32` tile model as [`price_expert_owned`].
     fn moe_active_work(&self, prefill_rows: u64) -> (f64, f64, f64, f64) {
         let Some(moe) = &self.moe else {
             return (0.0, 0.0, 0.0, 0.0);
@@ -981,12 +1096,12 @@ impl ModelGeometry {
         (dec_b, dec_f, pre_b, pre_f)
     }
 
-    /// Full-step `(dec_bytes, dec_flops, pre_bytes, pre_flops)` across attention,
-    /// FFN/MoE, LM head, and embeddings.
+    /// Full-step `(dec_bytes, dec_flops, pre_bytes, pre_flops)` across all
+    /// logical attention, FFN/MoE, LM head, and embedding visits.
     fn step_work(&self, prefill_rows: u64) -> (f64, f64, f64, f64) {
         if self.uses_moe_compute() {
             let non_ffn_b = (self
-                .total_attention_bytes()
+                .step_attention_bytes()
                 .saturating_add(self.lm_head_bytes())
                 .saturating_add(self.embed_bytes())) as f64;
             let ffn_flops = self.effective_ffn_layers() as f64
@@ -1001,7 +1116,7 @@ impl ModelGeometry {
                 non_ffn_f + moe_pre_f,
             )
         } else {
-            let w = self.resident_weight_bytes() as f64;
+            let w = self.step_dense_weight_bytes() as f64;
             let shared_f = if self.moe.is_some() {
                 self.layers as f64
                     * MoeGeometry::shared_expert_flops_per_row(
@@ -1824,7 +1939,7 @@ fn replicated_baseline_work(model: &ModelGeometry) -> (f64, f64) {
         unsharded_flops += 2.0 * (model.vocab as f64 * model.hidden as f64);
     }
     if let Some(rec) = &model.recurrent {
-        let rec_b = rec.total_sharded_weight_bytes as f64;
+        let rec_b = rec.effective_step_sharded_weight_bytes() as f64;
         let rec_params = rec_b / model.weight_bytes_per_elem.max(0.125);
         unsharded_bytes += rec_b;
         unsharded_flops += 2.0 * rec_params + rec.total_state_flops_per_row as f64;
@@ -2023,6 +2138,16 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
             && input.model.vocab > 0,
         "invariant violated: ModelGeometry dimensions must be positive"
     );
+    if let Some(phys) = input.model.physical_weight_layers {
+        assert!(
+            phys.attention <= input.model.layers
+                && phys.ffn <= input.model.layers
+                && phys.moe_routed <= input.model.layers
+                && phys.moe_shared <= input.model.layers,
+            "invariant violated: physical_weight_layers ({phys:?}) cannot exceed logical layers ({})",
+            input.model.layers
+        );
+    }
     for group in input.group_links.keys() {
         assert!(
             group.len() >= 2,
@@ -2464,9 +2589,10 @@ fn price_streamed_moe_misses(
             .collect()
     };
 
+    let routed_weight_layers = model.moe_routed_weight_layers() as f64;
     let miss_frac: Vec<f64> = (0..p)
         .map(|r| {
-            let owned_bytes = layers * expert_counts[r] as f64 * expert_bytes;
+            let owned_bytes = routed_weight_layers * expert_counts[r] as f64 * expert_bytes;
             if owned_bytes <= 0.0 {
                 0.0
             } else {
@@ -2899,7 +3025,7 @@ fn evaluate_candidate_with_modes(
     } else {
         None
     };
-    let shared_bytes_all_layers = model.layers.checked_mul(
+    let shared_bytes_all_layers = model.moe_shared_weight_layers().checked_mul(
         MoeGeometry::shared_expert_bytes_per_layer(
             model.hidden,
             model.moe_shared_intermediate,
@@ -2915,7 +3041,7 @@ fn evaluate_candidate_with_modes(
     // embedding/output table `Full` on every rank, so every rank must be
     // charged the FULL `lm_head_bytes()` (never undercharged by `1/P`).
     let ffn_col_bytes_all_layers =
-        model.effective_ffn_layers() as f64 * model.ffn_column_bytes_per_layer();
+        model.ffn_weight_layers() as f64 * model.ffn_column_bytes_per_layer();
     let embed_per_device = if model.tied_embeddings {
         model.lm_head_bytes()
     } else {
@@ -2950,7 +3076,7 @@ fn evaluate_candidate_with_modes(
             let moe = model.moe.as_ref()?;
             let owned_routed = ranges[r]
                 .len()
-                .checked_mul(model.layers)?
+                .checked_mul(model.moe_routed_weight_layers())?
                 .checked_mul(moe.expert_bytes)?;
             let owned_shared = if shared_owner == Some(r) {
                 shared_bytes_all_layers
@@ -2961,7 +3087,7 @@ fn evaluate_candidate_with_modes(
         } else if let Some(moe) = model.moe.as_ref().filter(|m| m.is_resident_moe()) {
             let total_routed = moe
                 .routed_experts
-                .checked_mul(model.layers)?
+                .checked_mul(model.moe_routed_weight_layers())?
                 .checked_mul(moe.expert_bytes)?;
             let (owned_routed, owned_shared) = if p > 1 {
                 if let Some((exp_inter, ref ranges, ref shared_ranges)) =
@@ -3712,8 +3838,8 @@ fn recurrent_sharding_deltas(
 
     // 1. Decode (M = 1): critical-rank replicated time vs critical-rank sharded
     //    time using exact per-rank `parts[r]` shares and `active_caps[r]` BW.
-    let total_active_bytes =
-        (rec.total_sharded_weight_bytes + rec.total_sharded_state_bytes) as f64;
+    let step_weight_bytes = rec.effective_step_sharded_weight_bytes();
+    let total_active_bytes = (step_weight_bytes + rec.total_sharded_state_bytes) as f64;
     let repl_dec_s = total_active_bytes / min_bw;
     let shard_dec_s = parts
         .iter()
@@ -3729,7 +3855,7 @@ fn recurrent_sharding_deltas(
     // 2. Prefill (M = prefill_rows): critical-rank replicated vs sharded
     //    roofline using exact per-rank `parts[r]` shares and `active_caps[r]`.
     let prefill_rows = workload.prefill_rows.max(1);
-    let total_w_bytes = rec.total_sharded_weight_bytes as f64;
+    let total_w_bytes = step_weight_bytes as f64;
     let sharded_params = total_w_bytes / model.weight_bytes_per_elem.max(0.125);
     let state_flops_per_row = rec.total_state_flops_per_row as f64;
     let row_flops = 2.0 * sharded_params + state_flops_per_row;
@@ -4070,7 +4196,7 @@ fn solve_ffn_with_overlap(
     }
 
     let col_bytes_all_layers =
-        model.effective_ffn_layers() as f64 * model.ffn_column_bytes_per_layer();
+        model.ffn_weight_layers() as f64 * model.ffn_column_bytes_per_layer();
 
     // For each internal boundary b between rank b and rank b+1:
     //   min_b = min_M cut_b*(M), max_b = max_M cut_b*(M).
@@ -4284,10 +4410,9 @@ fn solve_attention(
     let p = devs.len();
     let hd = model.effective_head_dim() as f64;
     let h = model.hidden as f64;
-    let q_head_weight_bytes =
-        model.layers as f64 * 2.0 * h * hd * model.weight_bytes_per_elem;
-    let kv_head_weight_bytes =
-        model.layers as f64 * 2.0 * h * hd * model.weight_bytes_per_elem;
+    let attn_weight_layers = model.attention_weight_layers() as f64;
+    let q_head_weight_bytes = attn_weight_layers * 2.0 * h * hd * model.weight_bytes_per_elem;
+    let kv_head_weight_bytes = attn_weight_layers * 2.0 * h * hd * model.weight_bytes_per_elem;
 
     if p == 1 {
         let attn_bytes = model.total_attention_bytes();
@@ -5400,6 +5525,7 @@ mod tests {
             tiled: true,
             uniform: true,
             total_sharded_weight_bytes: 30 * 25 * 1024 * 1024,
+            step_sharded_weight_bytes: None,
             total_sharded_state_bytes: 30 * 2 * 1024 * 1024,
             total_state_flops_per_row: 30 * 2 * 32 * 128 * 128,
         });
@@ -5511,6 +5637,7 @@ mod tests {
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 30 * 16 * 1024 * 1024,
+            step_sharded_weight_bytes: None,
             total_sharded_state_bytes: 30 * 1024 * 1024,
             total_state_flops_per_row: 30 * 2 * 12 * 64 * 64,
         });
@@ -6588,6 +6715,7 @@ mod tests {
             tiled: true,
             uniform: true,
             total_sharded_weight_bytes: 24 * 32 * 1024 * 1024,
+            step_sharded_weight_bytes: None,
             total_sharded_state_bytes: 24 * 2 * 1024 * 1024,
             total_state_flops_per_row: 24 * 2 * 32 * 128 * 128,
         });
@@ -6658,6 +6786,7 @@ mod tests {
             tiled: true,
             uniform: true,
             total_sharded_weight_bytes: 48 * 60 * 1024 * 1024,
+            step_sharded_weight_bytes: None,
             total_sharded_state_bytes: 48 * 3 * 1024 * 1024,
             total_state_flops_per_row: 48 * 2 * 64 * 128 * 128,
         });
@@ -6816,5 +6945,142 @@ mod tests {
             "small streamed MoE fitting in 1 GPU's spare VRAM should pick P=1, got {:?}",
             plan_tiny.active_devices
         );
+    }
+
+    #[test]
+    fn looped_core_inkling2_mini_vram_deduplicates_physical_layers_while_preserving_logical_compute()
+    {
+        // Exact Inkling-2-Mini-NVFP4 geometry:
+        // 48 logical block visits (6 prelude + 12 looped core x 3 + 6 coda)
+        // executing 24 unique physical layers, 128 routed experts (top-8),
+        // H=2304, F_exp=1152, Q=24, KV=8, D=128, V=201024, bpe=0.721059.
+        let bpe = 0.721059;
+        let mut unrolled = ModelGeometry::dense(2304, 0, 8, 24, 48, 201_024, bpe, 256);
+        unrolled.head_dim = Some(128);
+        unrolled.moe = Some(MoeGeometry::resident(128, 8, 2304, 1152, bpe));
+
+        let mut looped = unrolled.clone();
+        looped.physical_weight_layers = Some(PhysicalWeightLayers {
+            attention: 24,
+            ffn: 0,
+            moe_routed: 24,
+            moe_shared: 0,
+        });
+
+        // Unrolled (buggy) geometry inflates weights to ~36.6 GB; looped physical
+        // geometry truthfully reports ~18.6 GB (~half).
+        let unrolled_bytes = unrolled.resident_weight_bytes();
+        let looped_bytes = looped.resident_weight_bytes();
+        assert!(
+            unrolled_bytes > 35_000_000_000 && unrolled_bytes < 38_000_000_000,
+            "expected unrolled 48-layer weights ~36.6 GB, got {unrolled_bytes}"
+        );
+        assert!(
+            looped_bytes > 18_000_000_000 && looped_bytes < 20_000_000_000,
+            "expected looped 24-physical-layer weights ~18.6 GB, got {looped_bytes}"
+        );
+
+        // Compute FLOPs, HBM per-step reads, and AllReduces must still reflect
+        // all 48 logical block visits identically to the unrolled 48-layer graph.
+        assert_eq!(looped.total_allreduces(), 96);
+        assert_eq!(looped.total_allreduces(), unrolled.total_allreduces());
+        assert!(
+            (looped.total_row_flops() - unrolled.total_row_flops()).abs() < 1e-3,
+            "logical FLOPs must not shrink when physical weights are deduplicated"
+        );
+        assert_eq!(looped.step_work(512), unrolled.step_work(512));
+
+        // 2x RTX 5090 (each ~29 GiB usable VRAM after MemoryBudget reserve) with
+        // Inkling-2-Mini's 27.26 GB KV budget across all 48 logical visits:
+        // - Unrolled 36.6 GB (~18.47 GB/rank) + 27.26 GB KV (~13.63 GB/rank) = 32.10 GB > 29 GiB (infeasible).
+        // - Looped 18.6 GB (~9.48 GB/rank) + 27.26 GB KV (~13.63 GB/rank) = 23.11 GB <= 29 GiB (feasible!).
+        let gpu = DeviceCapability::measured(1.79e12, 209e12, 29 * GIB, 12e-6);
+        let link = host_staged_link();
+        let kv_budget = 27_263_510_528u64;
+
+        let err = solve_placement(&PlacementInput::two_device(
+            [gpu.clone(), gpu.clone()],
+            link,
+            unrolled,
+            kv_budget,
+            WorkloadPrior::default(),
+        ))
+        .expect_err("unrolled 36.6 GB weights + 27.26 GB KV must overflow 2x RTX 5090");
+        assert!(matches!(err, PlacementError::Infeasible { .. }));
+
+        let plan = solve_placement(&PlacementInput::two_device(
+            [gpu.clone(), gpu],
+            link,
+            looped.clone(),
+            kv_budget,
+            WorkloadPrior::default(),
+        ))
+        .expect("looped 18.6 GB physical weights + 27.26 GB KV must fit on 2x RTX 5090");
+        assert_eq!(plan.active_devices, vec![0, 1]);
+        assert!(plan.expert_placement.is_expert_owned());
+        let sum_rank_weights: u64 = plan.device_weight_bytes.iter().copied().sum();
+        let expected_sum = looped.resident_weight_bytes() + looped.embed_bytes();
+        assert!(
+            sum_rank_weights.abs_diff(expected_sum) <= 4,
+            "per-rank weights ({sum_rank_weights}) must match deduplicated physical weights + replicated embed ({expected_sum})"
+        );
+        assert_eq!(
+            plan.device_kv_bytes.iter().copied().sum::<u64>(),
+            kv_budget,
+            "full 48-visit KV budget must be preserved across active ranks"
+        );
+    }
+
+    #[test]
+    fn looped_dense_and_non_looped_uniform_parity() {
+        // 1. Non-looped uniform parity: PhysicalWeightLayers::uniform(layers)
+        //    must produce bit-for-bit identical pricing and placement to None.
+        let base = ModelGeometry::dense(4096, 14336, 8, 32, 32, 128_256, 0.5625, 256);
+        let mut explicit = base.clone();
+        explicit.physical_weight_layers = Some(PhysicalWeightLayers::uniform(32));
+        assert_eq!(base.resident_weight_bytes(), explicit.resident_weight_bytes());
+        assert_eq!(base.step_work(512), explicit.step_work(512));
+        let p_base = solve_placement(&PlacementInput::two_device(
+            [rtx_5090(24), rtx_3090(24)],
+            host_staged_link(),
+            base,
+            2 * GIB,
+            WorkloadPrior::default(),
+        ))
+        .unwrap();
+        let p_explicit = solve_placement(&PlacementInput::two_device(
+            [rtx_5090(24), rtx_3090(24)],
+            host_staged_link(),
+            explicit,
+            2 * GIB,
+            WorkloadPrior::default(),
+        ))
+        .unwrap();
+        assert_eq!(p_base, p_explicit);
+
+        // 2. Looped dense model (48 logical visits, 24 physical layers):
+        //    VRAM drops by ~2x while step_work, FLOPs, and AllReduces stay at 48 visits.
+        let dense_unrolled = ModelGeometry::dense(4096, 14336, 8, 32, 48, 128_256, 1.0, 256);
+        let mut dense_looped = dense_unrolled.clone();
+        dense_looped.physical_weight_layers = Some(PhysicalWeightLayers::uniform(24));
+        assert_eq!(dense_looped.total_ffn_bytes() * 2, dense_unrolled.total_ffn_bytes());
+        assert_eq!(
+            dense_looped.total_attention_bytes() * 2,
+            dense_unrolled.total_attention_bytes()
+        );
+        assert_eq!(dense_looped.step_work(512), dense_unrolled.step_work(512));
+        assert_eq!(dense_looped.total_allreduces(), dense_unrolled.total_allreduces());
+        assert_eq!(dense_looped.total_row_flops(), dense_unrolled.total_row_flops());
+
+        // Single 16 GiB GPU fits 24-physical-layer dense weights (~10.5 GiB) + 2 GiB KV,
+        // whereas 48 unrolled layers (~21 GiB) + 2 GiB KV cannot fit.
+        let plan_single = solve_placement(&PlacementInput::single_device(
+            rtx_5090(16),
+            dense_looped.clone(),
+            2 * GIB,
+            WorkloadPrior::default(),
+        ))
+        .expect("looped dense model must fit in 16 GiB via 24 physical weight layers");
+        assert_eq!(plan_single.device_weight_bytes[0], dense_looped.resident_weight_bytes());
     }
 }

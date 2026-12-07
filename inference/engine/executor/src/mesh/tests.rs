@@ -722,6 +722,7 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
         tiled: true,
         uniform: true,
         total_sharded_weight_bytes: 30 * 25 * 1024 * 1024,
+        step_sharded_weight_bytes: None,
         total_sharded_state_bytes: 30 * 2 * 1024 * 1024,
         total_state_flops_per_row: 30 * 2 * 32 * 128 * 128,
     });
