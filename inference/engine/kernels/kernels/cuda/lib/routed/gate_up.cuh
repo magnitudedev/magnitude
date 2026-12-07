@@ -62,10 +62,12 @@ constexpr bool STAGED_OPERANDS = RECIPE != 0;
                     0) != 0)                                                                                    \
         return;                                                                                                 \
     /* Block-collective: before any warp leaves. */                                                             \
-    const auto pro = projection::shared_row(                                                                     \
+    constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1>();     \
+    const auto pro = projection::one_row_source<USE_SHARED_ROW>(                                                \
         Pro{Raw{normalized + m * SEISMIC_NORMALIZED_STRIDE_0 * 2, SEISMIC_NORMALIZED_STRIDE_0,                  \
                 projection::AllRows{}}},                                                                        \
-        SEISMIC_DIM_H);                                                                                         \
+        SEISMIC_DIM_H,                                                                                          \
+        STAGED_OPERANDS ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) + m * SEISMIC_DIM_H * 2 : nullptr);      \
     const Weights weights = CHOICE_WEIGHTS(source);                                                             \
     const element::Out<ELEMENT_OF(SEISMIC_ELEMENT_A)> product =                                                 \
         ROUTED_GATE_UP_PRODUCT_OUT.offset(m * ROUTED_GATE_UP_PRODUCT_STRIDE_0 + k * ROUTED_GATE_UP_PRODUCT_STRIDE_1); \
