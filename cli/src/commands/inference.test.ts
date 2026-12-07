@@ -10,6 +10,7 @@ import {
   ModelVersionNotRunnable,
   CountryCodeSchema,
   LabIdSchema,
+  type LocalInferenceHardware,
   type LocalModel,
   type ModelCatalogState,
 } from "@magnitudedev/sdk"
@@ -44,7 +45,7 @@ import {
   recommendedModel,
 } from "./fixtures/inference"
 import { registerInferenceCommands } from "./inference"
-import type { CliModelsClient } from "./inference-client"
+import { CliModelsConnection, type CliModelsClient } from "./inference-client"
 import { parseDrafterArgument, parsePullReference } from "./model-references"
 import { asJson, jsonDocument, renderCommandError, runCommand } from "./output"
 import { findModel, fitDetailSections } from "./model-format"
@@ -68,6 +69,7 @@ import {
   renderFamilies,
   renderDevices,
   renderHardware,
+  setDevices,
   renderInspection,
   renderPreparation,
   downloadSizeLine,
@@ -1513,5 +1515,72 @@ describe("hardware output", () => {
     expect(table).toContain("DEVICE")
     expect(table).toContain("NVIDIA GeForce RTX 5090")
     expect(table).toContain("Active")
+  })
+
+  it("prints the updated custom device snapshot from magnitude devices set --json", async () => {
+    const GiB = 1024 ** 3
+    const system = LocalInferenceMemoryDomainIdSchema.make("host-ram")
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("gpu-0-vram")
+    const vram1 = LocalInferenceMemoryDomainIdSchema.make("gpu-1-vram")
+    const baseDualGpu = {
+      ...makeHardware(),
+      accelerators: [
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu-0"),
+          name: "NVIDIA GeForce RTX 3090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda" as const, memoryDomainIds: [vram0] }],
+        },
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu-1"),
+          name: "NVIDIA GeForce RTX 3090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"), backend: "cuda" as const, memoryDomainIds: [vram1] }],
+        },
+      ],
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+      activeDeviceIds: [LocalInferenceDeviceIdSchema.make("cuda:0"), LocalInferenceDeviceIdSchema.make("cuda:1")],
+      deviceSelectionMode: "automatic" as const,
+      interconnect: "pcie" as const,
+      memoryDomains: [
+        { memoryDomainId: system, kind: "System" as const, totalBytes: 128 * GiB, availableBytes: Option.some(96 * GiB) },
+        { memoryDomainId: vram0, kind: "PhysicalDevice" as const, totalBytes: 24 * GiB, availableBytes: Option.some(24 * GiB) },
+        { memoryDomainId: vram1, kind: "PhysicalDevice" as const, totalBytes: 24 * GiB, availableBytes: Option.some(24 * GiB) },
+      ],
+    }
+
+    let currentHardware: LocalInferenceHardware = baseDualGpu
+    const setGpuDevices = vi.fn((change: { mode: "automatic" | "custom"; deviceIds: readonly string[] }) => {
+      const { interconnect: _prevInterconnect, ...withoutInterconnect } = baseDualGpu
+      currentHardware = {
+        ...withoutInterconnect,
+        deviceSelectionMode: change.mode,
+        activeDeviceIds: change.deviceIds.map((id) => LocalInferenceDeviceIdSchema.make(id)),
+        ...(change.deviceIds.length > 1 ? { interconnect: "pcie" as const } : {}),
+      }
+      return Effect.succeed({ mode: change.mode, deviceIds: [...change.deviceIds] })
+    })
+    const client = {
+      models: {
+        getLocalEnvironment: vi.fn(() => Effect.sync(() => currentHardware)),
+      },
+      configuration: {
+        setGpuDevices,
+      },
+    } as unknown as CliModelsClient
+
+    const { stdout, stderr } = await capture(() =>
+      setDevices(["1"], { json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+
+    expect(stderr).toBe("")
+    expect(setGpuDevices).toHaveBeenCalledWith({ mode: "custom", deviceIds: ["cuda:0"] })
+    const parsed = JSON.parse(stdout)
+    expect(parsed.mode).toBe("custom")
+    expect(parsed.interconnect).toBeNull()
+    expect(parsed.devices).toEqual([
+      { index: 1, name: "NVIDIA GeForce RTX 3090", vramBytes: 24 * GiB, backend: "CUDA", active: true },
+      { index: 2, name: "NVIDIA GeForce RTX 3090", vramBytes: 24 * GiB, backend: "CUDA", active: false },
+    ])
   })
 })
