@@ -486,7 +486,7 @@ impl Pool {
     }
 
     /// Block until `releasing` is empty, `dropping == 0`, and `waiting` is false.
-    fn wait_release_idle(&self) {
+    pub(crate) fn wait_release_idle(&self) {
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let signal = done.clone();
         self.wake_on_release(move || {

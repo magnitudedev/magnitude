@@ -4904,6 +4904,7 @@ pub mod kernel {
                 assert!(slabs.free_slab(slot).unwrap());
             }
             assert_eq!(pool.return_freed(1 << 18).unwrap(), 1 << 18);
+            pool.wait_release_idle();
             assert_eq!(tally.held(), absent, "stale cached SlabReach must not keep freed pool blocks alive");
             assert_eq!(logical.extents(), &[16, 2]);
         }

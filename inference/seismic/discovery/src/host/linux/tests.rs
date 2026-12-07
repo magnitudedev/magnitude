@@ -234,7 +234,7 @@ fn psi_tracker_uses_instantaneous_total_rate_and_ignores_stale_avg10_tail() {
         "some avg10=2.40 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.80 avg60=0.15 avg300=0.05 total=50000\n",
     )
     .expect("valid psi");
-    assert_eq!(tracker.observe(1, path, t0, r0), PressureLevel::Critical);
+    assert_eq!(tracker.observe(path, t0, r0), PressureLevel::Critical);
 
     // 500 ms later: stall has completely stopped (`Δtotal = 0`), even though
     // `avg10` is still 0.72% (decays over 10s). Instantaneous rate is 0% -> Normal!
@@ -243,7 +243,7 @@ fn psi_tracker_uses_instantaneous_total_rate_and_ignores_stale_avg10_tail() {
     )
     .expect("valid psi");
     assert_eq!(
-        tracker.observe(1, path, t0 + Duration::from_millis(500), r1),
+        tracker.observe(path, t0 + Duration::from_millis(500), r1),
         PressureLevel::Normal
     );
 
@@ -253,7 +253,7 @@ fn psi_tracker_uses_instantaneous_total_rate_and_ignores_stale_avg10_tail() {
     )
     .expect("valid psi");
     assert_eq!(
-        tracker.observe(1, path, t0 + Duration::from_millis(1000), r2),
+        tracker.observe(path, t0 + Duration::from_millis(1000), r2),
         PressureLevel::Warn
     );
 
@@ -263,9 +263,38 @@ fn psi_tracker_uses_instantaneous_total_rate_and_ignores_stale_avg10_tail() {
     )
     .expect("valid psi");
     assert_eq!(
-        tracker.observe(1, path, t0 + Duration::from_millis(1500), r3),
+        tracker.observe(path, t0 + Duration::from_millis(1500), r3),
         PressureLevel::Critical
     );
+}
+
+/// End-to-end `sample()` PSI rate tracking uses the fixture's deterministic
+/// clock rather than wall time: advancing the clock past `PSI_MIN_DELTA` with
+/// unchanged `total=` drops immediately to `Normal`, while an active `total=`
+/// increment raises `Warn`/`Critical` deterministically.
+#[test]
+fn sample_psi_tracks_instantaneous_rate_deterministically() {
+    let mut machine = Machine::in_cgroup("psi-rate", "0::/app\n", V2_MOUNT);
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file(
+        "/proc/pressure/memory",
+        "some avg10=2.40 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.80 avg60=0.15 avg300=0.05 total=50000\n",
+    );
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Critical));
+
+    machine.advance(Duration::from_millis(500));
+    machine.file(
+        "/proc/pressure/memory",
+        "some avg10=2.10 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.72 avg60=0.15 avg300=0.05 total=50000\n",
+    );
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Normal));
+
+    machine.advance(Duration::from_millis(500));
+    machine.file(
+        "/proc/pressure/memory",
+        "some avg10=0.10 avg60=0.10 avg300=0.10 total=108000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=50000\n",
+    );
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Warn));
 }
 
 /// Without `/proc/vmstat` there is no harm, even with the own cgroup's

@@ -211,7 +211,7 @@ mod tests {
             let freed = (2 * per_block - 2) * GRANULE;
             assert_eq!(pool.return_freed(0).unwrap(), 0, "each block keeps a live slab");
             let charged = tally.held();
-            let returned = pool.return_freed(freed).unwrap();
+            let returned = pool.return_freed_sync(freed).unwrap();
             assert!(returned >= block, "the newer block returned: {returned} of {block}");
             assert_eq!(pool.held_bytes(), held - returned, "the pool holds one block less");
             assert_eq!(tally.held(), charged - returned, "its charge left with it");
