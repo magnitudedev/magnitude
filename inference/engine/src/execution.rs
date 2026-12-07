@@ -233,28 +233,48 @@ fn cost_model_link_curve(
     )
 }
 
-/// Returns `Some(label)` when `definition` contains a decoder sublayer output
-/// form (`PostNorm` / `ScaledPostNorm`) not yet supported by
-/// `ShardedMeshExecutor`, so multi-device selection falls back to `P = 1`
+/// Returns `Some(label)` when `definition` contains a decoder residual,
+/// sublayer, or attention feature not yet supported by `ShardedMeshExecutor`,
+/// so multi-device preview, search, and load fall back cleanly to `P = 1`
 /// before opening peer links or building sharded graphs.
-fn sharded_mesh_unsupported_output_form(
+pub(crate) fn sharded_mesh_unsupported_feature(
     definition: &magnitude_family_contracts::ModelDefinition,
 ) -> Option<&'static str> {
+    use magnitude_family_contracts::{
+        HistoryReads, HistoryRows, HyperConnectionMixing, Operator, OutputForm, ResidualForm,
+        RowProducer,
+    };
+    let is_hyper = match &definition.decoder.residual {
+        ResidualForm::HyperConnections(hc) => {
+            if matches!(hc.mixing, HyperConnectionMixing::LowRankGated { .. }) {
+                return Some("HyperConnections(LowRankGated)");
+            }
+            true
+        }
+        ResidualForm::Single | ResidualForm::BlockAttention { .. } => false,
+    };
     for block in &definition.decoder.blocks {
         for sublayer in &block.sublayers {
             match sublayer.output {
-                magnitude_family_contracts::OutputForm::Residual
-                | magnitude_family_contracts::OutputForm::Scatter
-                | magnitude_family_contracts::OutputForm::BlockCommit => {}
-                magnitude_family_contracts::OutputForm::PostNorm(_) => {
-                    return Some("PostNorm");
+                OutputForm::Residual | OutputForm::Scatter | OutputForm::BlockCommit => {}
+                OutputForm::PostNorm(_) => return Some("PostNorm"),
+                OutputForm::ScaledPostNorm { .. } => return Some("ScaledPostNorm"),
+                OutputForm::GatedPostNorm { .. } => return Some("GatedPostNorm"),
+            }
+            match &sublayer.op {
+                Operator::Parallel(_) => return Some("ParallelSublayer"),
+                Operator::GatedDelta(_) if is_hyper => {
+                    return Some("HyperConnections(GatedDelta)");
                 }
-                magnitude_family_contracts::OutputForm::ScaledPostNorm { .. } => {
-                    return Some("ScaledPostNorm");
+                Operator::Attention(attn) => {
+                    if attn.history.iter().any(|h| {
+                        !matches!(h.reads, HistoryReads::Visible)
+                            || matches!(h.rows, HistoryRows::Own(RowProducer::Pooled(_)))
+                    }) {
+                        return Some("PooledSelectionAttention");
+                    }
                 }
-                magnitude_family_contracts::OutputForm::GatedPostNorm { .. } => {
-                    return Some("GatedPostNorm");
-                }
+                _ => {}
             }
         }
     }
@@ -363,7 +383,7 @@ pub fn discover_and_measure_group_links(
     selected: &[magnitude_executor::platform::SelectedDevice],
     opened_devices: &[seismic::Device],
 ) -> Result<std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>, LoadError> {
-    if selected.len() < 2 || sharded_mesh_unsupported_output_form(&manifest.definition).is_some() {
+    if selected.len() < 2 || sharded_mesh_unsupported_feature(&manifest.definition).is_some() {
         return Ok(std::collections::BTreeMap::new());
     }
     if opened_devices.len() != selected.len() {
@@ -1892,7 +1912,7 @@ pub(crate) fn load_mesh_domain_in(
     if !prepared_marker_ready(manifest, unprepared)? {
         return Ok(LoadAttempt::Unprepared);
     }
-    let selected = crate::planning::select_mesh_devices(catalog, manifest)
+    let mut selected = crate::planning::select_mesh_devices(catalog, manifest)
         .map_err(platform_error)?;
 
     let candidate_count = selected.len();
@@ -1904,16 +1924,19 @@ pub(crate) fn load_mesh_domain_in(
         crate::planning::requested_kv_plan(manifest, &selected[0])
             .map_err(|e| planning_load_error(e, &selected[0]))?;
 
-    // Gate unsupported sublayer output forms (PostNorm / ScaledPostNorm) BEFORE
-    // opening peer links or selecting a multi-device placement so the model
-    // cleanly falls back to `P = 1` single-device execution.
+    // Gate unsupported decoder features (PostNorm, LowRankGated HyperConnections,
+    // HyperConnections + GatedDelta, QSA PooledSelectionAttention, Parallel)
+    // BEFORE opening peer links or selecting a multi-device placement so the
+    // model cleanly falls back to `P = 1` single-device execution on the same
+    // primary device (`selected[0]`) that `preview()` and `search()` measure.
     let mut preopened: Option<Vec<seismic::Device>> = None;
-    if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition) {
+    if let Some(unsupported) = sharded_mesh_unsupported_feature(&manifest.definition) {
         if selected.len() >= 2 || !group_links.is_empty() {
             tracing::info!(
-                output_form = unsupported,
-                "sharded multi-device ineligible for {unsupported} output form; falling back to single-device execution"
+                feature = unsupported,
+                "sharded multi-device ineligible for {unsupported}; falling back to single-device execution"
             );
+            selected.truncate(1);
             group_links.clear();
         }
     } else if selected.len() >= 2 && group_links.is_empty() {
@@ -2367,6 +2390,12 @@ pub(crate) fn search(
         crate::options::DeviceSelection::Single(_)
     ) {
         None
+    } else if let Some(unsupported) = sharded_mesh_unsupported_feature(&manifest.definition) {
+        tracing::info!(
+            feature = unsupported,
+            "sharded multi-device search ineligible for {unsupported}; falling back to single-device search"
+        );
+        None
     } else {
         let selected =
             crate::planning::select_mesh_devices(&catalog, manifest).map_err(platform_error)?;
@@ -2376,27 +2405,16 @@ pub(crate) fn search(
             let (target_kv_budget_bytes, _) =
                 crate::planning::requested_kv_plan(manifest, &selected[0])
                     .map_err(|e| planning_load_error(e, &selected[0]))?;
-            let (opened, group_links) =
-                if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition)
-                {
-                    tracing::info!(
-                        output_form = unsupported,
-                        "sharded multi-device search ineligible for {unsupported} output form; falling back to single-device search"
-                    );
-                    (Vec::new(), std::collections::BTreeMap::new())
-                } else {
-                    let mut opened = Vec::with_capacity(selected.len());
-                    for sel in &selected {
-                        opened.push(
-                            catalog
-                                .open(sel.info.id())
-                                .map_err(|e| platform_error(PlatformError::Open(e)))?,
-                        );
-                    }
-                    let group_links =
-                        discover_and_measure_group_links(&catalog, manifest, &selected, &opened)?;
-                    (opened, group_links)
-                };
+            let mut opened = Vec::with_capacity(selected.len());
+            for sel in &selected {
+                opened.push(
+                    catalog
+                        .open(sel.info.id())
+                        .map_err(|e| platform_error(PlatformError::Open(e)))?,
+                );
+            }
+            let group_links =
+                discover_and_measure_group_links(&catalog, manifest, &selected, &opened)?;
             let primary_selected = selected[0].clone();
             let mesh_plan = crate::planning::plan_mesh_execution::<
                 magnitude_executor::AssessmentMemoryCharge,
@@ -7056,7 +7074,15 @@ mod tests {
         let sel1 = sel0.clone();
 
         // Standard Residual form is eligible for multi-device.
-        assert_eq!(sharded_mesh_unsupported_output_form(&manifest.definition), None);
+        assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
+
+        // Qwen4Exp (LowRankGated HyperConnections + QSA pooled selection) is gated
+        // before multi-device link probing until ShardedMeshExecutor implements them.
+        let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
+        assert_eq!(
+            sharded_mesh_unsupported_feature(&qwen4_def),
+            Some("HyperConnections(LowRankGated)")
+        );
 
         let hidden = manifest.definition.decoder.hidden;
         let norm = RmsNorm {
@@ -7068,7 +7094,7 @@ mod tests {
         manifest.definition.decoder.blocks[0].sublayers[0].output =
             OutputForm::PostNorm(norm.clone());
         assert_eq!(
-            sharded_mesh_unsupported_output_form(&manifest.definition),
+            sharded_mesh_unsupported_feature(&manifest.definition),
             Some("PostNorm")
         );
         let links = discover_and_measure_group_links(
@@ -7086,7 +7112,7 @@ mod tests {
             layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
         };
         assert_eq!(
-            sharded_mesh_unsupported_output_form(&manifest.definition),
+            sharded_mesh_unsupported_feature(&manifest.definition),
             Some("ScaledPostNorm")
         );
         let links = discover_and_measure_group_links(

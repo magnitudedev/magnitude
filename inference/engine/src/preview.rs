@@ -54,7 +54,9 @@ impl ExecutionManifest {
     /// shares its host artifacts elsewhere can still preview.
     pub fn preview(&self, catalog: &Devices) -> Result<LoadPreview, PreviewError> {
         let manifest = self;
-        if !manifest.device_selection.is_single() {
+        if !manifest.device_selection.is_single()
+            && crate::execution::sharded_mesh_unsupported_feature(&manifest.definition).is_none()
+        {
             let candidates = crate::planning::select_mesh_devices(catalog, manifest)
                 .map_err(|error| PreviewError::from(classify_platform(error)))?;
             if candidates.len() >= 2 {

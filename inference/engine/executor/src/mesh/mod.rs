@@ -12,7 +12,8 @@ pub mod slice;
 
 pub use group::{DeviceGroup, DeviceHostStagedEndpoint};
 pub use plan::{
-    AttentionShard, ExpertShard, FfnShard, MeshShardPlan, RankShardPlan, RecurrentShard, VocabShard,
+    AttentionScopeKey, AttentionShard, ExpertShard, FfnShard, LayerAttentionShard, MeshShardPlan,
+    RankShardPlan, RecurrentShard, VocabShard,
 };
 pub use readout::{GlobalLogitReduction, LocalLogitSummary, LogitCandidate};
 pub use sharded::{

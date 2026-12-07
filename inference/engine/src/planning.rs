@@ -1034,6 +1034,55 @@ pub fn weight_bytes_per_elem_from_package(
     (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
+fn attention_layer_geometry(
+    attn: &magnitude_family_contracts::Attention,
+) -> magnitude_cost_model::AttentionLayerGeometry {
+    let (query_row_stride, query_keys_absorbed) = match &attn.query_keys {
+        magnitude_family_contracts::QueryKeys::Direct => {
+            let mult = if matches!(
+                attn.gate,
+                magnitude_family_contracts::AttentionGate::Interleaved { .. }
+            ) {
+                2
+            } else {
+                1
+            };
+            (attn.width.saturating_mul(mult), false)
+        }
+        magnitude_family_contracts::QueryKeys::Absorbed { width, .. } => (*width, true),
+    };
+    let grouped_output = match &attn.output {
+        magnitude_family_contracts::OutputProjection::Full(_) => None,
+        magnitude_family_contracts::OutputProjection::GroupedLowRank { groups, rank, .. } => {
+            Some((*groups, *rank))
+        }
+    };
+    magnitude_cost_model::AttentionLayerGeometry {
+        q_heads: attn.heads,
+        kv_heads: attn.kv_heads,
+        head_dim: attn.width,
+        query_row_stride,
+        query_keys_absorbed,
+        grouped_output,
+    }
+}
+
+fn visit_block_operators<'a>(
+    block: &'a magnitude_family_contracts::Block,
+    mut f: impl FnMut(&'a magnitude_family_contracts::Operator),
+) {
+    for sublayer in &block.sublayers {
+        match &sublayer.op {
+            magnitude_family_contracts::Operator::Parallel(branches) => {
+                for branch in branches {
+                    f(&branch.op);
+                }
+            }
+            op => f(op),
+        }
+    }
+}
+
 /// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
 /// `definition` and an effective `weight_bytes_per_elem`.
 pub fn model_geometry_from_definition(
@@ -1044,56 +1093,48 @@ pub fn model_geometry_from_definition(
     let hidden = decoder.hidden;
     let layers = decoder.blocks.len().max(1) as u64;
     let vocab = decoder.vocabulary;
-    let (q_heads, kv_heads, head_dim) = decoder
-        .blocks
-        .iter()
-        .flat_map(|block| block.sublayers.iter())
-        .find_map(|sublayer| match &sublayer.op {
+    let mut distinct_attn: Vec<magnitude_cost_model::AttentionLayerGeometry> = Vec::new();
+    let mut dense_ffn_intermediate: Option<u64> = None;
+    let mut routed: Option<&magnitude_family_contracts::RoutedFfn> = None;
+    let mut attn_layers = 0u64;
+    let mut ffn_layers = 0u64;
+    for block in &decoder.blocks {
+        let mut block_has_attn = false;
+        let mut block_has_ffn = false;
+        visit_block_operators(block, |op| match op {
             magnitude_family_contracts::Operator::Attention(attn) => {
-                Some((attn.heads, attn.kv_heads, attn.width))
+                block_has_attn = true;
+                let spec = attention_layer_geometry(attn);
+                if !distinct_attn.contains(&spec) {
+                    distinct_attn.push(spec);
+                }
             }
-            _ => None,
-        })
-        .unwrap_or((1, 1, hidden));
-    let ffn_intermediate = decoder
-        .blocks
-        .iter()
-        .flat_map(|block| block.sublayers.iter())
-        .find_map(|sublayer| match &sublayer.op {
-            magnitude_family_contracts::Operator::DenseFfn(dense) => Some(dense.intermediate),
-            _ => None,
-        })
-        .unwrap_or(hidden.saturating_mul(4));
-    let routed = decoder
-        .blocks
-        .iter()
-        .flat_map(|block| block.sublayers.iter())
-        .find_map(|sublayer| match &sublayer.op {
-            magnitude_family_contracts::Operator::RoutedFfn(r) => Some(r),
-            _ => None,
+            magnitude_family_contracts::Operator::DenseFfn(dense) => {
+                block_has_ffn = true;
+                if dense_ffn_intermediate.is_none() {
+                    dense_ffn_intermediate = Some(dense.intermediate);
+                }
+            }
+            magnitude_family_contracts::Operator::RoutedFfn(r) => {
+                block_has_ffn = true;
+                if routed.is_none() {
+                    routed = Some(r);
+                }
+            }
+            _ => {}
         });
-    let attn_layers = decoder
-        .blocks
-        .iter()
-        .filter(|block| {
-            block.sublayers.iter().any(|s| {
-                matches!(s.op, magnitude_family_contracts::Operator::Attention(_))
-            })
-        })
-        .count() as u64;
-    let ffn_layers = decoder
-        .blocks
-        .iter()
-        .filter(|block| {
-            block.sublayers.iter().any(|s| {
-                matches!(
-                    s.op,
-                    magnitude_family_contracts::Operator::DenseFfn(_)
-                        | magnitude_family_contracts::Operator::RoutedFfn(_)
-                )
-            })
-        })
-        .count() as u64;
+        if block_has_attn {
+            attn_layers += 1;
+        }
+        if block_has_ffn {
+            ffn_layers += 1;
+        }
+    }
+    let (q_heads, kv_heads, head_dim) = distinct_attn
+        .first()
+        .map(|a| (a.q_heads, a.kv_heads, a.head_dim))
+        .unwrap_or((1, 1, hidden));
+    let ffn_intermediate = dense_ffn_intermediate.unwrap_or(hidden.saturating_mul(4));
     let avg_ar_per_layer = ((attn_layers + ffn_layers).div_ceil(layers)).clamp(1, 2);
     let mut geom = magnitude_cost_model::ModelGeometry::dense(
         hidden,
@@ -1107,6 +1148,7 @@ pub fn model_geometry_from_definition(
     );
     geom.allreduces_per_layer = avg_ar_per_layer;
     geom.head_dim = Some(head_dim);
+    geom.attention_layers = distinct_attn;
     geom.tied_embeddings = decoder.exit.output.name == decoder.entry.embedding.name;
     if let Some(r) = routed {
         geom.moe = Some(magnitude_cost_model::MoeGeometry::resident(

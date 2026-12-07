@@ -240,6 +240,8 @@ pub fn validate_slice(
     let per_head_rows = matches!(
         kind,
         WeightKind::QueryNorm
+            | WeightKind::KeyNorm
+            | WeightKind::AttentionGate
             | WeightKind::AttentionSinks
             | WeightKind::RelativeQuery
             | WeightKind::RelativeQueryNorm

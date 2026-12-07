@@ -1929,6 +1929,41 @@ impl StateResourcePlan {
         Ok(())
     }
 
+    /// Clamp each stored history domain's `logical_rows` down to the
+    /// element-wise cross-rank minimum so asymmetric sharded ranks (for
+    /// example odd `P=3` GQA splits where one rank owns more KV heads and
+    /// therefore plans fewer logical rows for the same VRAM budget) satisfy
+    /// `MeshStateStore::new`'s cross-rank logical capacity equality invariant.
+    /// `Shared` domains always remain at `0`.
+    pub fn clamp_history_logical_rows(&mut self, min_logical_rows: &[usize]) -> Result<(), String> {
+        if min_logical_rows.len() != self.target_state.history.len() {
+            return Err(format!(
+                "history logical_rows clamp length {} disagrees with plan domain count {}",
+                min_logical_rows.len(),
+                self.target_state.history.len()
+            ));
+        }
+        let mut stored_idx = 0usize;
+        for (plan, &limit) in self
+            .target_state
+            .history
+            .iter_mut()
+            .zip(min_logical_rows.iter())
+        {
+            if matches!(plan.layout, HistoryDomainLayout::Shared { .. }) {
+                plan.logical_rows = 0;
+                continue;
+            }
+            let clamped = plan.logical_rows.min(limit);
+            plan.logical_rows = clamped;
+            if let Some(dom) = self.target_state.domains.get_mut(stored_idx) {
+                dom.rows = clamped;
+            }
+            stored_idx += 1;
+        }
+        Ok(())
+    }
+
     /// Consume this plan into its context-invariant layout parts for sizing
     /// state at other context limits via [`ResourcePlanner::state_bytes_from_layout`].
     pub(crate) fn into_layout_parts(
