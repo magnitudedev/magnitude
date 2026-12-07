@@ -2384,6 +2384,31 @@ impl ModelLoadPlan {
             .ok_or_else(overflow)
     }
 
+    /// Weight bytes held in the device's own memory store (what device room
+    /// and [`crate::WeightBound::Room`] bound). On a split discrete GPU
+    /// (`split_host = true`, i.e. `HostTier::Linked`), host-mapped `shared`
+    /// and `upload` allocations live in host RAM rather than device VRAM, so
+    /// only `demand.device` consumes device room; on unified memory, all three
+    /// share the unified store.
+    pub fn device_weight_bytes(&self, split_host: bool) -> Result<u64, String> {
+        let overflow = || "resident device weight byte count overflow".to_owned();
+        let [target, head, vision] = self.weight_demands()?;
+        [target, head, vision]
+            .into_iter()
+            .try_fold(0u64, |acc, demand| {
+                let bytes = if split_host {
+                    demand.device
+                } else {
+                    demand
+                        .device
+                        .checked_add(demand.upload)?
+                        .checked_add(demand.shared)?
+                };
+                acc.checked_add(bytes)
+            })
+            .ok_or_else(overflow)
+    }
+
     /// The model's weights as its files store them, by where the load holds
     /// them as it runs ([`WeightPlacement`]).
     pub fn weight_placement(&self) -> Result<WeightPlacement, String> {

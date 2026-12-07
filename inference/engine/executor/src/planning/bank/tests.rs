@@ -3839,3 +3839,61 @@ fn floor_with_paths_uses_per_group_tier_reserve_on_multi_group_unified_bank() {
         assert_eq!(floor, materialized.floor(), "3-group reserve={reserve}");
     }
 }
+
+/// Issue #382 regression: `layer_host_slots` is inclusive (`host_slots.min(layer.experts)`)
+/// so a full host tier holds all `E` experts. `host_only_bytes()` must exclude experts
+/// already resident in VRAM (`layer.experts - vram`) so `weight_placement()` and
+/// `ModelPlacement::of_bank()` never report 0 GPU expert bytes when RAM backs all experts.
+#[test]
+fn host_only_bytes_excludes_vram_resident_experts_when_host_tier_is_complete() {
+    use crate::planning::fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest};
+
+    let experts = 128u64;
+    let vram_slots = 48u64;
+    let definition = qwen4exp_fixture_definition_of(3, experts);
+    let manifest = streamed_experts_manifest(&definition);
+    let selection = crate::ComponentSelection { head: false, vision: false };
+    let resident = crate::ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        selection,
+        crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cuda),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let substrate = cuda(HostTier::Linked);
+    let mut partial = resident
+        .with_expert_bank(&definition, vram_slots, None, 1, FlightDepth::PIPELINED, substrate)
+        .unwrap();
+    partial.bank.as_mut().unwrap().host_slots = experts;
+    let bank = partial.expert_bank().unwrap();
+    let expert_stored = bank.stacks().try_fold(0u64, |acc, layer| {
+        let per_expert = bank.groups()[layer.group]
+            .record
+            .iter()
+            .try_fold(0u64, |b, (_, t)| b.checked_add(t.stored_bytes().unwrap()))?;
+        acc.checked_add(per_expert)
+    }).unwrap();
+
+    // Full host cover (`host_slots == 128`) beside `vram_slots == 48`:
+    // 48 experts/layer are in GPU VRAM, only 80 experts/layer are host-only, 0 unheld.
+    assert_eq!(bank.host_only_bytes().unwrap(), (experts - vram_slots) * expert_stored);
+    assert_eq!(bank.unheld_bytes().unwrap(), 0);
+    let placement = partial.weight_placement().unwrap();
+    assert_eq!(placement.host, (experts - vram_slots) * expert_stored);
+    assert_eq!(placement.streamed, 0);
+    assert!(
+        placement.held >= vram_slots * expert_stored,
+        "GPU held bytes ({}) must include all {vram_slots} VRAM expert slots ({} bytes)",
+        placement.held,
+        vram_slots * expert_stored,
+    );
+
+    // Partial host tier (`host_slots == 50` beside `vram_slots == 48`):
+    // 48 in VRAM, 50 host-only, 30 unheld -> 48 + 50 + 30 = 128.
+    let partial_host = partial.with_load_slots(vram_slots, 50).unwrap();
+    let bank2 = partial_host.expert_bank().unwrap();
+    assert_eq!(bank2.host_only_bytes().unwrap(), 50 * expert_stored);
+    assert_eq!(bank2.unheld_bytes().unwrap(), (experts - vram_slots - 50) * expert_stored);
+}

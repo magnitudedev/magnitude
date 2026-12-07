@@ -1636,9 +1636,10 @@ impl ExpertBankPlan {
         })
     }
 
-    /// The stored bytes of the experts the disjoint host tier holds that the
-    /// bank's slots do not: what the plan holds in host RAM alone. None
-    /// without a tier.
+    /// The stored bytes of the experts held in host RAM alone (excluding
+    /// experts also resident in the device bank's VRAM slots, matching
+    /// [`Self::held_slots_runtime`] and [`Self::unheld_bytes`]). None without
+    /// a tier.
     pub fn host_only_bytes(&self) -> Result<u64, String> {
         let overflow = || "host tier expert bytes overflow".to_owned();
         self.stacks().try_fold(0u64, |total, layer| {
@@ -1646,7 +1647,10 @@ impl ExpertBankPlan {
                 .record
                 .iter()
                 .try_fold(0u64, |bytes, (_, tensor)| bytes.checked_add(tensor.stored_bytes()?).ok_or_else(overflow))?;
-            let alone = self.layer_host_slots(layer, self.slots, self.host_slots);
+            let vram = self.layer_vram_slots(layer, self.slots);
+            let alone = self
+                .layer_host_slots(layer, self.slots, self.host_slots)
+                .min(layer.experts.saturating_sub(vram));
             alone.checked_mul(expert).and_then(|bytes| total.checked_add(bytes)).ok_or_else(overflow)
         })
     }
