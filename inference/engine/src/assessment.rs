@@ -1037,17 +1037,21 @@ fn mesh_device_capabilities(
         Measurements::Measured { costs, .. } => Some(costs.as_ref()),
         _ => None,
     };
+    let primary_info = &structure.devices[0].info;
     let caps: Vec<magnitude_cost_model::DeviceCapability> = structure
         .devices
         .iter()
         .zip(&budget.devices)
         .enumerate()
         .map(|(idx, (dev, store))| {
-            crate::planning::device_capability_for_device(
-                dev,
-                store.available,
-                if idx == 0 { measured_costs } else { None },
-            )
+            let costs_for_dev = if idx == 0
+                || crate::planning::same_device_model(primary_info, &dev.info)
+            {
+                measured_costs
+            } else {
+                None
+            };
+            crate::planning::device_capability_for_device(dev, store.available, costs_for_dev)
         })
         .collect();
     let interconnect =
@@ -1061,13 +1065,91 @@ fn estimate_weight_bytes_per_elem(
     total_weight_bytes: u64,
 ) -> f64 {
     let geom_fp16 = crate::planning::model_geometry_from_definition(definition, 1.0);
-    let approx_elems = geom_fp16.total_weight_bytes().max(1) as f64;
+    let approx_elems = geom_fp16.resident_weight_bytes().max(1) as f64;
     let ratio = (total_weight_bytes as f64) / approx_elems;
     if ratio.is_finite() && ratio > 0.1 && ratio <= 4.0 {
         ratio
     } else {
         0.5625
     }
+}
+
+/// Reserve `per_rank_overhead_bytes` on each candidate device before invoking
+/// `solve_placement` so optional spare-VRAM consumers (`FullModelOverlap`, FFN
+/// overlap bands) never consume VRAM required for per-rank runtime/workspace
+/// overhead.
+fn deduct_per_rank_overhead(
+    caps: &[magnitude_cost_model::DeviceCapability],
+    per_rank_overhead_bytes: u64,
+) -> Vec<magnitude_cost_model::DeviceCapability> {
+    caps.iter()
+        .map(|cap| {
+            let mut adjusted = cap.clone();
+            adjusted.vram_available_bytes = cap
+                .vram_available_bytes
+                .saturating_sub(per_rank_overhead_bytes);
+            adjusted
+        })
+        .collect()
+}
+
+/// Build per-rank [`DomainFit`] entries and the matching [`MemoryBreakdown`]
+/// for a multi-device [`PlacementPlan`] so all memory evidence invariants hold
+/// by construction:
+///
+/// - Every active rank maps to a distinct [`seismic::StoreId`].
+/// - Every rank's required bytes equal
+///   `(device_weight_bytes[r] + device_overlap_bytes[r]) + device_kv_bytes[r] + per_rank_overhead_bytes`
+///   and fit within its capacity (`remaining_bytes == capacity - required >= 0`).
+/// - `breakdown.weights_bytes + breakdown.context_bytes + breakdown.overhead_bytes`
+///   equals `sum(domains[r].required_bytes)` to the single byte.
+fn build_mesh_domains_and_breakdown(
+    placement: &magnitude_cost_model::PlacementPlan,
+    per_rank_overhead_bytes: u64,
+    rank_domains: &[(seismic::StoreId, u64)],
+) -> Option<(
+    Vec<magnitude_executor::assessment::DomainFit>,
+    magnitude_executor::assessment::MemoryBreakdown,
+)> {
+    let p = placement.active_devices.len();
+    if p == 0 || rank_domains.len() != p {
+        return None;
+    }
+    let mut domains = Vec::with_capacity(p);
+    let mut seen_stores = Vec::with_capacity(p);
+    let mut total_weights = 0u64;
+    let mut total_context = 0u64;
+    for (rank, &(store, cap)) in rank_domains.iter().enumerate() {
+        if seen_stores.contains(&store) {
+            return None;
+        }
+        seen_stores.push(store);
+        let base_w = placement.device_weight_bytes.get(rank).copied().unwrap_or(0);
+        let overlap_w = placement.device_overlap_bytes.get(rank).copied().unwrap_or(0);
+        let w = base_w.checked_add(overlap_w)?;
+        let kv = placement.device_kv_bytes.get(rank).copied().unwrap_or(0);
+        let req = w.checked_add(kv)?.checked_add(per_rank_overhead_bytes)?;
+        if req > cap {
+            return None;
+        }
+        let remaining_bytes = i64::try_from(cap - req).ok()?;
+        total_weights = total_weights.checked_add(w)?;
+        total_context = total_context.checked_add(kv)?;
+        domains.push(magnitude_executor::assessment::DomainFit {
+            role: magnitude_executor::platform::DomainRole::Allocation,
+            domain: store,
+            capacity_bytes: cap,
+            required_bytes: req,
+            remaining_bytes,
+        });
+    }
+    let breakdown = magnitude_executor::assessment::MemoryBreakdown::from_domains(
+        &domains,
+        total_weights,
+        total_context,
+    )
+    .ok()?;
+    Some((domains, breakdown))
 }
 
 fn build_mesh_summary(
@@ -1111,11 +1193,26 @@ fn evaluate_mesh_summary_for_fit(
     else {
         return (None, None);
     };
+    let primary = execution.primary();
+    let per_rank_overhead = primary
+        .structure
+        .charge_at_context_with_pricing(
+            u64::from(fit.fit_context_tokens),
+            &primary.draft,
+            structure.selected.graph_cost,
+        )
+        .ok()
+        .and_then(|charge| {
+            charge
+                .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                .ok()
+        })
+        .unwrap_or(0);
     let total_weights = fit.breakdown.weights_bytes.max(fit.placement.device_bytes);
     let bpe = estimate_weight_bytes_per_elem(execution.definition(), total_weights);
     let model = crate::planning::model_geometry_from_definition(execution.definition(), bpe);
     let input = magnitude_cost_model::PlacementInput {
-        devices: caps,
+        devices: deduct_per_rank_overhead(&caps, per_rank_overhead),
         group_links: links,
         model,
         target_kv_budget_bytes: fit.breakdown.context_bytes,
@@ -1171,12 +1268,11 @@ fn assess_mesh_pooled_fit(
             .charge_at_context_with_pricing(u64::from(tier), &primary.draft, pricing)
             .ok()?;
         let kv_bytes = charge.state_bytes;
-        let overhead_bytes = charge
-            .serving_bytes
-            .saturating_sub(total_weights)
-            .saturating_sub(kv_bytes);
+        let per_rank_overhead = charge
+            .device_overhead_bytes(&structure.topology, &structure.selected.info)
+            .unwrap_or(0);
         let input = magnitude_cost_model::PlacementInput {
-            devices: caps.clone(),
+            devices: deduct_per_rank_overhead(&caps, per_rank_overhead),
             group_links: links.clone(),
             model: model.clone(),
             target_kv_budget_bytes: kv_bytes,
@@ -1188,54 +1284,35 @@ fn assess_mesh_pooled_fit(
         if placement.is_single_device() {
             continue;
         }
-        let mut domains = Vec::with_capacity(placement.active_devices.len());
-        let mut all_fit = true;
-        let mut sum_weights = 0u64;
-        let mut sum_kv = 0u64;
-        for (rank, &dev_idx) in placement.active_devices.iter().enumerate() {
-            let w = placement.device_weight_bytes.get(rank).copied().unwrap_or(0);
-            let kv = placement.device_kv_bytes.get(rank).copied().unwrap_or(0);
-            let ov = placement
-                .device_overlap_bytes
-                .get(rank)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(overhead_bytes / (placement.active_devices.len() as u64).max(1));
-            let req = w.saturating_add(kv).saturating_add(ov);
+        let mut rank_domains = Vec::with_capacity(placement.active_devices.len());
+        let mut stores_ok = true;
+        for &dev_idx in &placement.active_devices {
             let cap = budget.devices[dev_idx].available;
-            if req > cap {
-                all_fit = false;
-                break;
-            }
-            sum_weights = sum_weights.saturating_add(w);
-            sum_kv = sum_kv.saturating_add(kv);
             let dev = &structure.devices[dev_idx];
-            let store = dev
-                .info
-                .paths(seismic::Contract::DeviceOnly)
-                .first()
-                .and_then(|&path_id| structure.topology.access_path(path_id))
-                .map(|path| path.store())
-                .unwrap_or_else(|| structure.topology.host_ram().id());
-            domains.push(magnitude_executor::assessment::DomainFit {
-                role: magnitude_executor::platform::DomainRole::Allocation,
-                domain: store,
-                capacity_bytes: cap,
-                required_bytes: req,
-                remaining_bytes: (cap as i64).saturating_sub(req as i64),
-            });
+            let Some(store) = budget.devices[dev_idx].store.or_else(|| {
+                dev.info
+                    .paths(seismic::Contract::DeviceOnly)
+                    .first()
+                    .and_then(|&path_id| structure.topology.access_path(path_id))
+                    .map(|path| path.store())
+            }) else {
+                stores_ok = false;
+                break;
+            };
+            rank_domains.push((store, cap));
         }
-        if !all_fit {
+        if !stores_ok {
             continue;
         }
+        let Some((domains, breakdown)) =
+            build_mesh_domains_and_breakdown(&placement, per_rank_overhead, &rank_domains)
+        else {
+            continue;
+        };
         let fit = ExecutionFit {
             fit_context_tokens: tier,
             domains,
-            breakdown: magnitude_executor::assessment::MemoryBreakdown {
-                weights_bytes: sum_weights.max(total_weights),
-                context_bytes: sum_kv.max(kv_bytes),
-                overhead_bytes,
-            },
+            breakdown,
             placement: magnitude_executor::assessment::ModelPlacement {
                 device_bytes: total_weights,
                 host_bytes: 0,
@@ -3356,5 +3433,484 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn multi_rtx3090_topology(count: usize) -> (DeviceTopology, Vec<seismic::StoreId>) {
+        let mut reports = seismic::fixtures::rtx3090_host();
+        for i in 0..count {
+            let mut uuid = seismic::fixtures::rtx3090_uuid();
+            uuid[15] = uuid[15].wrapping_add(i as u8);
+            reports.cuda.push(seismic::fixtures::rtx3090_cuda(uuid));
+        }
+        let topology = seismic::fixtures::topology(&reports);
+        let stores: Vec<seismic::StoreId> = topology
+            .executors()
+            .iter()
+            .filter(|ex| ex.backend() == seismic::BackendName::Cuda)
+            .map(|ex| {
+                ex.paths(seismic::Contract::DeviceOnly)
+                    .first()
+                    .and_then(|&id| topology.access_path(id))
+                    .map(|p| p.store())
+                    .expect("CUDA device has DeviceOnly store")
+            })
+            .collect();
+        assert_eq!(stores.len(), count);
+        (topology, stores)
+    }
+
+    /// Assert the exact `packages/acn-protocol/src/schemas/model-state.ts`
+    /// `LocalModelMemorySchema` invariant on `(domains, breakdown)`.
+    fn assert_memory_evidence_invariant(
+        domains: &[magnitude_executor::assessment::DomainFit],
+        breakdown: &magnitude_executor::assessment::MemoryBreakdown,
+    ) {
+        let mut unique_stores = Vec::with_capacity(domains.len());
+        let mut total_required = 0u64;
+        for domain in domains {
+            assert!(
+                !unique_stores.contains(&domain.domain),
+                "duplicate memory domain {:?}",
+                domain.domain
+            );
+            unique_stores.push(domain.domain);
+            assert!(
+                domain.required_bytes <= domain.capacity_bytes,
+                "domain {:?} required {} > capacity {}",
+                domain.domain,
+                domain.required_bytes,
+                domain.capacity_bytes
+            );
+            assert_eq!(
+                domain.remaining_bytes,
+                (domain.capacity_bytes - domain.required_bytes) as i64,
+                "domain {:?} remaining_bytes must equal capacity - required",
+                domain.domain
+            );
+            total_required = total_required
+                .checked_add(domain.required_bytes)
+                .expect("domain required_bytes sum must not overflow");
+        }
+        let breakdown_total = breakdown
+            .checked_total()
+            .expect("breakdown total must not overflow");
+        assert_eq!(
+            breakdown_total, total_required,
+            "weights ({}) + context ({}) + overhead ({}) = {} != sum(domains.required_bytes) = {}",
+            breakdown.weights_bytes,
+            breakdown.context_bytes,
+            breakdown.overhead_bytes,
+            breakdown_total,
+            total_required
+        );
+    }
+
+    fn pcie_link_curve() -> magnitude_cost_model::LinkCurve {
+        magnitude_cost_model::LinkCurve::single_regime(
+            magnitude_cost_model::InterconnectKind::PcieP2p,
+            25e-6,
+            12e9,
+            50e-6,
+        )
+    }
+
+    fn rtx3090_cap(vram_bytes: u64) -> magnitude_cost_model::DeviceCapability {
+        magnitude_cost_model::DeviceCapability::measured(820e9, 110e12, vram_bytes, 12e-6)
+    }
+
+    fn all_group_links(
+        n: usize,
+        link: magnitude_cost_model::LinkCurve,
+    ) -> std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve> {
+        let mut map = std::collections::BTreeMap::new();
+        for k in 2..=n {
+            map.insert((0..k).collect(), link);
+        }
+        map
+    }
+
+    /// Regression test for BUG-008: on `muse-glimmer` (~23.8 GB dense model,
+    /// 3.56 GB KV at 131K context) across 4× RTX 3090 (25.006 GB each),
+    /// deducting realistic per-rank runtime overhead before calling
+    /// `solve_placement` prevents `FullModelOverlap` from falsely packing every
+    /// GPU to 24.7 GB (98.9 GB total, 67.4 GB overlap), produces symmetric
+    /// `[25, 25, 25, 25]` splits, and upholds the exact memory-evidence
+    /// invariant.
+    #[test]
+    fn muse_glimmer_4x3090_reserves_overhead_avoids_false_full_overlap_and_holds_invariant() {
+        const CAP: u64 = 25_006_000_000;
+        const PER_RANK_OVERHEAD: u64 = 1_200_000_007; // intentionally non-divisible by 4
+        const KV_BYTES: u64 = 3_561_000_000;
+
+        let (_, stores) = multi_rtx3090_topology(4);
+        let mut model = magnitude_cost_model::ModelGeometry::dense(
+            6656,
+            20_480,
+            2,
+            32,
+            52,
+            202_048,
+            0.5625,
+            256,
+        );
+        model.head_dim = Some(128);
+        // Tune weight_bytes_per_elem so resident_weight_bytes() ≈ 23.828 GB.
+        let scale = 23_828_000_000.0 / model.resident_weight_bytes() as f64;
+        model.weight_bytes_per_elem *= scale;
+        assert!(
+            (model.resident_weight_bytes() as i64 - 23_828_000_000).abs() < 10_000_000,
+            "expected ~23.828 GB resident weights, got {}",
+            model.resident_weight_bytes()
+        );
+
+        let raw_caps = vec![rtx3090_cap(CAP); 4];
+        let input = magnitude_cost_model::PlacementInput {
+            devices: deduct_per_rank_overhead(&raw_caps, PER_RANK_OVERHEAD),
+            group_links: all_group_links(4, pcie_link_curve()),
+            model,
+            target_kv_budget_bytes: KV_BYTES,
+            workload: magnitude_cost_model::WorkloadPrior::default(),
+        };
+        let placement = magnitude_cost_model::solve_placement(&input)
+            .expect("muse-glimmer must fit across 4x RTX 3090");
+        assert_eq!(placement.active_devices.len(), 4);
+        assert!(
+            !placement.full_model_overlap_funded,
+            "FullModelOverlap must NOT be funded when full weights + KV + overhead exceed 25 GB"
+        );
+        assert_eq!(
+            placement.device_overlap_bytes,
+            vec![0, 0, 0, 0],
+            "homogeneous 4x RTX 3090 without FullModelOverlap must have zero overlap bytes"
+        );
+        assert_eq!(
+            crate::planning::split_percents(&placement),
+            vec![25, 25, 25, 25],
+            "identical GPUs with shared measured costs must split symmetrically"
+        );
+
+        let rank_domains: Vec<(seismic::StoreId, u64)> = placement
+            .active_devices
+            .iter()
+            .map(|&idx| (stores[idx], CAP))
+            .collect();
+        let (domains, breakdown) =
+            build_mesh_domains_and_breakdown(&placement, PER_RANK_OVERHEAD, &rank_domains)
+                .expect("mesh domains and breakdown must succeed");
+        assert_memory_evidence_invariant(&domains, &breakdown);
+        assert_eq!(breakdown.overhead_bytes, 4 * PER_RANK_OVERHEAD);
+        for d in &domains {
+            assert!(
+                d.required_bytes < 12_000_000_000,
+                "each RTX 3090 should need ~9 GB, not 24.7 GB; got {}",
+                d.required_bytes
+            );
+        }
+    }
+
+    /// Verify the exact memory-evidence invariant across P = 1, 2, 3, 4 for:
+    /// - resident dense placements (both sharded and FullModelOverlap-funded),
+    /// - heterogeneous multi-GPU with non-zero FFN overlap band,
+    /// - resident MoE (`ExpertOwned`) placements, and
+    /// - streamed MoE placements (`streamed_experts = true`, `candidate_unique_slots > 0`).
+    #[test]
+    fn mesh_domains_and_breakdown_hold_memory_invariant_across_all_placement_modes() {
+        const CAP: u64 = 25_000_000_000;
+        const ODD_OVERHEAD: u64 = 1_000_000_007; // prime, never divisible by 2, 3, or 4
+
+        let (_, stores) = multi_rtx3090_topology(4);
+        let link = pcie_link_curve();
+
+        // 1. P = 1, 2, 3, 4 resident dense placements (including prime overhead & FullModelOverlap).
+        for p in 1..=4usize {
+            let mut model = magnitude_cost_model::ModelGeometry::dense(
+                4096,
+                14_336,
+                8,
+                32,
+                32,
+                128_000,
+                1.0,
+                256,
+            );
+            // Make P=1 fit a smaller model and P>=2 exercise both sharded and overlap fits.
+            if p >= 2 {
+                model.layers = 64; // ~26 GB dense model -> forces multi-GPU on 25 GB cards
+            }
+            let raw_caps = vec![rtx3090_cap(CAP); p];
+            let mut group_links = std::collections::BTreeMap::new();
+            if p >= 2 {
+                group_links.insert((0..p).collect(), link);
+            }
+            let input = magnitude_cost_model::PlacementInput {
+                devices: deduct_per_rank_overhead(&raw_caps, ODD_OVERHEAD),
+                group_links,
+                model,
+                target_kv_budget_bytes: 2_000_000_003,
+                workload: magnitude_cost_model::WorkloadPrior::default(),
+            };
+            let placement = magnitude_cost_model::solve_placement(&input)
+                .unwrap_or_else(|e| panic!("P={p} dense placement must succeed: {e}"));
+            let rank_domains: Vec<(seismic::StoreId, u64)> = placement
+                .active_devices
+                .iter()
+                .map(|&idx| (stores[idx], CAP))
+                .collect();
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("dense placement domains/breakdown must succeed");
+            assert_memory_evidence_invariant(&domains, &breakdown);
+            assert_eq!(
+                breakdown.overhead_bytes,
+                placement.active_devices.len() as u64 * ODD_OVERHEAD
+            );
+        }
+
+        // 2. Small model where FullModelOverlap genuinely fits WITH overhead reserved:
+        //    device_overlap_bytes > 0 must appear in both domains and breakdown.weights_bytes.
+        {
+            let model = magnitude_cost_model::ModelGeometry::dense(
+                4096,
+                11_008,
+                8,
+                32,
+                32,
+                32_000,
+                1.0,
+                256,
+            ); // ~6.7 GB weights + 20 GB KV -> doesn't fit 1 GPU (26.7 > 24), FullModelOverlap fits 4 GPUs!
+            let raw_caps = vec![rtx3090_cap(CAP); 4];
+            let mut group_links = std::collections::BTreeMap::new();
+            group_links.insert(vec![0, 1, 2, 3], link);
+            let input = magnitude_cost_model::PlacementInput {
+                devices: deduct_per_rank_overhead(&raw_caps, ODD_OVERHEAD),
+                group_links,
+                model,
+                target_kv_budget_bytes: 20_000_000_000,
+                workload: magnitude_cost_model::WorkloadPrior::default(),
+            };
+            let placement = magnitude_cost_model::solve_placement(&input)
+                .expect("FullModelOverlap scenario must succeed");
+            assert!(
+                placement.full_model_overlap_funded,
+                "expected FullModelOverlap to be funded when 6.7 GB weights + 5 GB KV + 1 GB overhead <= 25 GB"
+            );
+            assert!(
+                placement.device_overlap_bytes.iter().copied().sum::<u64>() > 0,
+                "expected non-zero device_overlap_bytes"
+            );
+            let rank_domains: Vec<(seismic::StoreId, u64)> = placement
+                .active_devices
+                .iter()
+                .map(|&idx| (stores[idx], CAP))
+                .collect();
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("FullModelOverlap domains/breakdown must succeed");
+            assert_memory_evidence_invariant(&domains, &breakdown);
+            let expected_weights: u64 = placement
+                .device_weight_bytes
+                .iter()
+                .zip(&placement.device_overlap_bytes)
+                .map(|(w, o)| w + o)
+                .sum();
+            assert_eq!(breakdown.weights_bytes, expected_weights);
+        }
+
+        // 3. Heterogeneous 2-GPU with non-zero FFN overlap band (different BW/FLOPS ratios).
+        {
+            let model = magnitude_cost_model::ModelGeometry::dense(
+                5120,
+                16_384,
+                8,
+                40,
+                96,
+                64_000,
+                1.0,
+                256,
+            ); // ~28 GB -> 2 GPUs, cannot fit FullModelOverlap on 25 GB cards, exercises FFN overlap band
+            let fast_bw =
+                magnitude_cost_model::DeviceCapability::measured(1000e9, 60e12, CAP, 12e-6);
+            let fast_flops =
+                magnitude_cost_model::DeviceCapability::measured(450e9, 180e12, CAP, 12e-6);
+            let raw_caps = vec![fast_bw, fast_flops];
+            let mut group_links = std::collections::BTreeMap::new();
+            group_links.insert(vec![0, 1], link);
+            let input = magnitude_cost_model::PlacementInput {
+                devices: deduct_per_rank_overhead(&raw_caps, ODD_OVERHEAD),
+                group_links,
+                model,
+                target_kv_budget_bytes: 4_000_000_000,
+                workload: magnitude_cost_model::WorkloadPrior::default(),
+            };
+            let placement = magnitude_cost_model::solve_placement(&input)
+                .expect("heterogeneous FFN overlap scenario must succeed");
+            assert!(!placement.is_single_device());
+            assert!(!placement.full_model_overlap_funded);
+            assert!(
+                placement.device_overlap_bytes.iter().copied().sum::<u64>() > 0,
+                "heterogeneous BW/FLOPS ratios should produce a funded FFN overlap band"
+            );
+            let rank_domains: Vec<(seismic::StoreId, u64)> = placement
+                .active_devices
+                .iter()
+                .map(|&idx| (stores[idx], CAP))
+                .collect();
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("heterogeneous domains/breakdown must succeed");
+            assert_memory_evidence_invariant(&domains, &breakdown);
+        }
+
+        // 4. Resident MoE (ExpertOwned) across P = 2, 3, 4.
+        for p in 2..=4usize {
+            let mut model = magnitude_cost_model::ModelGeometry::dense(
+                4096,
+                0,
+                8,
+                32,
+                32,
+                64_000,
+                0.5625,
+                256,
+            );
+            model.moe = Some(magnitude_cost_model::MoeGeometry::resident(
+                64, 4, 4096, 2048, 0.5625,
+            ));
+            let raw_caps = vec![rtx3090_cap(CAP); p];
+            let mut group_links = std::collections::BTreeMap::new();
+            group_links.insert((0..p).collect(), link);
+            let input = magnitude_cost_model::PlacementInput {
+                devices: deduct_per_rank_overhead(&raw_caps, ODD_OVERHEAD),
+                group_links,
+                model,
+                target_kv_budget_bytes: 2_000_000_000,
+                workload: magnitude_cost_model::WorkloadPrior::default(),
+            };
+            let placement = magnitude_cost_model::solve_placement(&input)
+                .unwrap_or_else(|e| panic!("P={p} resident MoE placement must succeed: {e}"));
+            let rank_domains: Vec<(seismic::StoreId, u64)> = placement
+                .active_devices
+                .iter()
+                .map(|&idx| (stores[idx], CAP))
+                .collect();
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("resident MoE domains/breakdown must succeed");
+            assert_memory_evidence_invariant(&domains, &breakdown);
+        }
+
+        // 5. Streamed MoE placement (`streamed_experts = true` with spare-VRAM slots).
+        {
+            let mut model = magnitude_cost_model::ModelGeometry::dense(
+                4096,
+                10_240,
+                8,
+                32,
+                40,
+                64_000,
+                0.5625,
+                256,
+            );
+            let mut moe = magnitude_cost_model::MoeGeometry::resident(
+                128, 8, 4096, 1536, 0.5625,
+            );
+            moe.streamed_experts = true;
+            moe.candidate_unique_slots = 16;
+            moe.unique_slot_seconds_saved = 1e-4;
+            moe.hot_overlap_experts = 4;
+            moe.hot_overlap_seconds_saved = 5e-5;
+            model.moe = Some(moe);
+            let raw_caps = vec![rtx3090_cap(CAP); 4];
+            let mut group_links = std::collections::BTreeMap::new();
+            group_links.insert(vec![0, 1, 2, 3], link);
+            let input = magnitude_cost_model::PlacementInput {
+                devices: deduct_per_rank_overhead(&raw_caps, ODD_OVERHEAD),
+                group_links,
+                model,
+                target_kv_budget_bytes: 8_000_000_000,
+                workload: magnitude_cost_model::WorkloadPrior::default(),
+            };
+            let placement = magnitude_cost_model::solve_placement(&input)
+                .expect("streamed MoE placement must succeed");
+            let rank_domains: Vec<(seismic::StoreId, u64)> = placement
+                .active_devices
+                .iter()
+                .map(|&idx| (stores[idx], CAP))
+                .collect();
+            let (domains, breakdown) =
+                build_mesh_domains_and_breakdown(&placement, ODD_OVERHEAD, &rank_domains)
+                    .expect("streamed MoE domains/breakdown must succeed");
+            assert_memory_evidence_invariant(&domains, &breakdown);
+        }
+    }
+
+    /// `build_mesh_domains_and_breakdown` must reject duplicate domain stores
+    /// (`uniqueDomains` invariant) and over-capacity placements by construction.
+    #[test]
+    fn mesh_domains_builder_rejects_duplicate_stores_and_over_capacity() {
+        const CAP: u64 = 25_000_000_000;
+        let (_, stores) = multi_rtx3090_topology(2);
+        let model = magnitude_cost_model::ModelGeometry::dense(
+            5120,
+            16_384,
+            8,
+            40,
+            60,
+            64_000,
+            1.0,
+            256,
+        );
+        let raw_caps = vec![rtx3090_cap(CAP); 2];
+        let mut group_links = std::collections::BTreeMap::new();
+        group_links.insert(vec![0, 1], pcie_link_curve());
+        let input = magnitude_cost_model::PlacementInput {
+            devices: raw_caps,
+            group_links,
+            model,
+            target_kv_budget_bytes: 2_000_000_000,
+            workload: magnitude_cost_model::WorkloadPrior::default(),
+        };
+        let placement = magnitude_cost_model::solve_placement(&input).unwrap();
+        assert_eq!(placement.active_devices.len(), 2);
+
+        // Duplicate store ID must be rejected.
+        assert!(
+            build_mesh_domains_and_breakdown(&placement, 1024, &[(stores[0], CAP), (stores[0], CAP)])
+                .is_none(),
+            "duplicate StoreId must be rejected to enforce uniqueDomains"
+        );
+        // Over-capacity rank must be rejected.
+        assert!(
+            build_mesh_domains_and_breakdown(&placement, CAP, &[(stores[0], CAP), (stores[1], CAP)])
+                .is_none(),
+            "rank requiring more than capacity must be rejected"
+        );
+    }
+
+    #[test]
+    fn same_device_model_matches_identical_rtx3090_peers() {
+        let (topology, _) = multi_rtx3090_topology(4);
+        let cudas: Vec<&seismic::Executor> = topology
+            .executors()
+            .iter()
+            .filter(|ex| ex.backend() == seismic::BackendName::Cuda)
+            .collect();
+        assert_eq!(cudas.len(), 4);
+        for peer in &cudas[1..] {
+            assert!(
+                crate::planning::same_device_model(cudas[0], peer),
+                "identical RTX 3090 peers must share measured device capabilities"
+            );
+        }
+        let cpu = topology
+            .executors()
+            .iter()
+            .find(|ex| ex.backend() == seismic::BackendName::Cpu)
+            .expect("host CPU executor");
+        assert!(
+            !crate::planning::same_device_model(cudas[0], cpu),
+            "different backends must not share measured device capabilities"
+        );
     }
 }
