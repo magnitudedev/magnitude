@@ -2257,7 +2257,7 @@ fn plan_on_device(
     manifest: &ExecutionManifest,
     package: &Package,
     progress: &dyn Fn(LoadProgress),
-) -> Result<PlannedModel, LoadError> {
+) -> Result<Box<PlannedModel>, LoadError> {
     // This runs inside the numerical worker: its own Seismic catalog and its
     // own process-scoped observations decide selection and admission. An
     // exact selector from the host is re-resolved here; a missing or
@@ -2267,13 +2267,14 @@ fn plan_on_device(
 }
 
 /// Open `selected` and plan `manifest`'s model on it.
+#[inline(never)]
 fn plan_on_selected(
     catalog: Rc<Devices>,
     manifest: &ExecutionManifest,
     selected: platform::SelectedDevice,
     package: &Package,
     progress: &dyn Fn(LoadProgress),
-) -> Result<PlannedModel, LoadError> {
+) -> Result<Box<PlannedModel>, LoadError> {
     let mut phase_started = Instant::now();
     if package.manifest() != manifest.package {
         return Err(LoadError::Artifact(ArtifactError::Invalid {
@@ -2316,7 +2317,7 @@ fn plan_on_selected(
         CommittedKind::Qualification,
         ClaimDemand { device: qualification, ..ClaimDemand::default() },
     )?;
-    Ok(PlannedModel {
+    Ok(Box::new(PlannedModel {
         startup,
         programs_claim,
         qualification_claim,
@@ -2327,7 +2328,7 @@ fn plan_on_selected(
         held_pass,
         kernel_cache,
         numerical_profile,
-    })
+    }))
 }
 
 /// The tuning report of `work` on `manifest`: progress to the host, units to
@@ -2356,84 +2357,83 @@ fn tuning_report(
 /// no record for, within the manifest's tuning budget, publishing each
 /// unit's record as it stands. Nothing is prepared for serving and the model
 /// is not imported: the process ends here, and a load reads the records.
-pub(crate) fn search(
-    catalog: Rc<Devices>,
+#[inline(never)]
+fn resolve_search_target(
+    catalog: &Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: &Package,
+) -> Result<Option<Option<platform::SelectedDevice>>, LoadError> {
+    if matches!(
+        manifest.device_selection,
+        crate::options::DeviceSelection::Single(_)
+    ) {
+        return Ok(Some(None));
+    }
+    let selected =
+        crate::planning::select_mesh_devices(catalog, manifest).map_err(platform_error)?;
+    if selected.len() == 1 {
+        return Ok(Some(Some(
+            selected.into_iter().next().expect("selected len == 1"),
+        )));
+    }
+    let (target_kv_budget_bytes, _) =
+        crate::planning::requested_kv_plan(manifest, &selected[0])
+            .map_err(|e| planning_load_error(e, &selected[0]))?;
+    let (opened, group_links) =
+        if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition) {
+            tracing::info!(
+                output_form = unsupported,
+                "sharded multi-device search ineligible for {unsupported} output form; falling back to single-device search"
+            );
+            (Vec::new(), std::collections::BTreeMap::new())
+        } else {
+            let mut opened = Vec::with_capacity(selected.len());
+            for sel in &selected {
+                opened.push(
+                    catalog
+                        .open(sel.info.id())
+                        .map_err(|e| platform_error(PlatformError::Open(e)))?,
+                );
+            }
+            let group_links =
+                discover_and_measure_group_links(catalog, manifest, &selected, &opened)?;
+            (opened, group_links)
+        };
+    let primary_selected = selected[0].clone();
+    let mesh_plan = crate::planning::plan_mesh_execution::<
+        magnitude_executor::AssessmentMemoryCharge,
+    >(manifest, selected, group_links, target_kv_budget_bytes)
+    .map_err(|e| planning_load_error(e, &primary_selected))?;
+    if mesh_plan.devices.len() >= 2 {
+        let active_devices: Vec<seismic::Device> = mesh_plan
+            .placement
+            .active_devices
+            .iter()
+            .map(|&idx| opened[idx].clone())
+            .collect();
+        let _ = search_sharded_mesh(manifest, package, &mesh_plan.placement, active_devices)?;
+        if let Some(cache) = open_kernel_cache(manifest)? {
+            cache
+                .store_prepared(&prepared_key(manifest)?)
+                .map_err(internal)?;
+        }
+        return Ok(None);
+    }
+    // Drop preopened candidate handles before opening the collapsed
+    // single device under process ledgers; tune that exact device.
+    drop(opened);
+    Ok(Some(Some(
+        mesh_plan.devices.into_iter().next().expect("P == 1 device"),
+    )))
+}
+
+#[inline(never)]
+fn search_planned_model(
+    planned: Box<PlannedModel>,
     manifest: &ExecutionManifest,
     package: &Package,
     progress: Rc<dyn Fn(LoadProgress)>,
 ) -> Result<(), LoadError> {
-    let _search = OpenChange::begin(Ledgers::process().changes());
-    let _planning = seismic::PlanningSession::begin();
-    let target_selected = if matches!(
-        manifest.device_selection,
-        crate::options::DeviceSelection::Single(_)
-    ) {
-        None
-    } else {
-        let selected =
-            crate::planning::select_mesh_devices(&catalog, manifest).map_err(platform_error)?;
-        if selected.len() == 1 {
-            Some(selected.into_iter().next().expect("selected len == 1"))
-        } else {
-            let (target_kv_budget_bytes, _) =
-                crate::planning::requested_kv_plan(manifest, &selected[0])
-                    .map_err(|e| planning_load_error(e, &selected[0]))?;
-            let (opened, group_links) =
-                if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition)
-                {
-                    tracing::info!(
-                        output_form = unsupported,
-                        "sharded multi-device search ineligible for {unsupported} output form; falling back to single-device search"
-                    );
-                    (Vec::new(), std::collections::BTreeMap::new())
-                } else {
-                    let mut opened = Vec::with_capacity(selected.len());
-                    for sel in &selected {
-                        opened.push(
-                            catalog
-                                .open(sel.info.id())
-                                .map_err(|e| platform_error(PlatformError::Open(e)))?,
-                        );
-                    }
-                    let group_links =
-                        discover_and_measure_group_links(&catalog, manifest, &selected, &opened)?;
-                    (opened, group_links)
-                };
-            let primary_selected = selected[0].clone();
-            let mesh_plan = crate::planning::plan_mesh_execution::<
-                magnitude_executor::AssessmentMemoryCharge,
-            >(manifest, selected, group_links, target_kv_budget_bytes)
-            .map_err(|e| planning_load_error(e, &primary_selected))?;
-            if mesh_plan.devices.len() >= 2 {
-                let active_devices: Vec<seismic::Device> = mesh_plan
-                    .placement
-                    .active_devices
-                    .iter()
-                    .map(|&idx| opened[idx].clone())
-                    .collect();
-                let _ = search_sharded_mesh(
-                    manifest,
-                    package,
-                    &mesh_plan.placement,
-                    active_devices,
-                )?;
-                if let Some(cache) = open_kernel_cache(manifest)? {
-                    cache
-                        .store_prepared(&prepared_key(manifest)?)
-                        .map_err(internal)?;
-                }
-                return Ok(());
-            }
-            // Drop preopened candidate handles before opening the collapsed
-            // single device under process ledgers; tune that exact device.
-            drop(opened);
-            Some(mesh_plan.devices.into_iter().next().expect("P == 1 device"))
-        }
-    };
-    let planned = match target_selected {
-        Some(selected) => plan_on_selected(catalog, manifest, selected, package, progress.as_ref())?,
-        None => plan_on_device(catalog, manifest, package, progress.as_ref())?,
-    };
     let PlannedModel {
         startup,
         // Held while the search prepares and qualifies its programs.
@@ -2444,9 +2444,10 @@ pub(crate) fn search(
         kernel_cache,
         numerical_profile,
         ..
-    } = planned;
+    } = *planned;
     let searching = Instant::now();
-    let report = tuning_report(manifest, TracedWork::Search, &numerical_profile, opened.device(), progress)?;
+    let report =
+        tuning_report(manifest, TracedWork::Search, &numerical_profile, opened.device(), progress)?;
     let room = startup.room();
     let tuned = programs_claim
         .allocate(opened.device(), |charges| {
@@ -2495,6 +2496,24 @@ pub(crate) fn search(
         cache.store_prepared(&prepared_key(manifest)?).map_err(internal)?;
     }
     Ok(())
+}
+
+pub(crate) fn search(
+    catalog: Rc<Devices>,
+    manifest: &ExecutionManifest,
+    package: &Package,
+    progress: Rc<dyn Fn(LoadProgress)>,
+) -> Result<(), LoadError> {
+    let _search = OpenChange::begin(Ledgers::process().changes());
+    let _planning = seismic::PlanningSession::begin();
+    let Some(target_selected) = resolve_search_target(&catalog, manifest, package)? else {
+        return Ok(());
+    };
+    let planned = match target_selected {
+        Some(selected) => plan_on_selected(catalog, manifest, selected, package, progress.as_ref())?,
+        None => plan_on_device(catalog, manifest, package, progress.as_ref())?,
+    };
+    search_planned_model(planned, manifest, package, progress)
 }
 
 /// The kernel cache key under which a finished Prepare of `manifest` is
@@ -2623,21 +2642,49 @@ pub enum LoadAttempt<L> {
 /// tuning records. A load never searches: at a unit without a record it
 /// stops unprepared or prepares the unit at its canonical default, as
 /// `unprepared` says.
-fn prepare(
-    catalog: Rc<Devices>,
+#[inline(never)]
+fn finalize_prepared_draft(
+    startup: &Startup,
+    draft: ExecutionPlanDraft,
+    programs: &mut AttestedPrograms,
     manifest: &ExecutionManifest,
-    selected: Option<platform::SelectedDevice>,
+    numerical_profile: &magnitude_executor::ResolvedNumericalProfile,
+) -> Result<(ExecutionPlanDraft, Vec<Option<magnitude_executor::assessment::SiteRequest>>), LoadError>
+{
+    let own_untracked = seismic::ProcessMemory::footprint_now()
+        .unwrap_or(0)
+        .saturating_sub(startup.reading.room_after(&startup.ledgers).device.allocated());
+    let budget = MemoryBudget::live_ledger(
+        draft.device().topology(),
+        draft.device().executor(),
+        &startup.reading,
+        &startup.ledgers,
+        AttestedPrograms::DEVICE_BYTES,
+    )
+    .credit_own_host_footprint(own_untracked);
+    let (draft_topology, draft_executor) =
+        (draft.device().topology().clone(), draft.device().executor().clone());
+    let draft = draft
+        .finalize_readout(&manifest.definition, programs.readout_choices(), &budget)
+        .and_then(|draft| draft.finalize_sites(|bank| programs.sited_layers(bank)))
+        .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
+    if draft.load().readout_choices() != programs.readout_choices() {
+        programs
+            .discard_readout_choices()
+            .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
+    }
+    let site_requests = draft.site_requests(numerical_profile).map_err(internal)?;
+    Ok((draft, site_requests))
+}
+
+#[inline(never)]
+fn prepare_from_planned(
+    planned: Box<PlannedModel>,
+    manifest: &ExecutionManifest,
     package: &Package,
     unprepared: UnpreparedUnits,
     progress: Rc<dyn Fn(LoadProgress)>,
 ) -> Result<LoadAttempt<PreparedPrograms>, LoadError> {
-    // A load asked to report stops here when no Prepare of it has finished,
-    // or when its Prepare is to search afresh: before the device is opened,
-    // so a host that loads in its own process has formed no program when
-    // its Prepare runs ([`KernelCache::prepared`]).
-    if !prepared_marker_ready(manifest, unprepared)? {
-        return Ok(LoadAttempt::Unprepared);
-    }
     let PlannedModel {
         mut startup,
         mut programs_claim,
@@ -2649,30 +2696,30 @@ fn prepare(
         held_pass,
         kernel_cache,
         numerical_profile,
-    } = match selected {
-        Some(selected) => plan_on_selected(catalog, manifest, selected, package, progress.as_ref())?,
-        None => plan_on_device(catalog, manifest, package, progress.as_ref())?,
-    };
+    } = *planned;
     progress(LoadProgress::Initializing);
     let preparing = Instant::now();
     let workers = Arc::new(seismic::Workers::of_the_host());
     opened.device().staff(Some(workers.clone()));
-    let report = tuning_report(manifest, TracedWork::Load, &numerical_profile, opened.device(), progress)?;
+    let report =
+        tuning_report(manifest, TracedWork::Load, &numerical_profile, opened.device(), progress)?;
     // The programs' storage is made under its claim, one change with its
     // record.
-    let mut programs = match programs_claim.allocate(opened.device(), |charges| AttestedPrograms::prepare_draft(
-        &draft,
-        charges,
-        TuningContext {
-            definition: &manifest.definition,
-            weights: package,
-            observer: &report,
-            cache: kernel_cache.as_deref(),
-            numerical_profile: &numerical_profile,
-            settings: manifest.tuning,
-        },
-        unprepared,
-    )) {
+    let mut programs = match programs_claim.allocate(opened.device(), |charges| {
+        AttestedPrograms::prepare_draft(
+            &draft,
+            charges,
+            TuningContext {
+                definition: &manifest.definition,
+                weights: package,
+                observer: &report,
+                cache: kernel_cache.as_deref(),
+                numerical_profile: &numerical_profile,
+                settings: manifest.tuning,
+            },
+            unprepared,
+        )
+    }) {
         Ok(programs) => programs,
         Err(CatalogError {
             failure: CatalogFailure::Unprepared { entry, bindings },
@@ -2693,28 +2740,8 @@ fn prepare(
     // Qualification ran, its fixtures freed; the programs' storage stays.
     drop(qualification_claim);
     startup.recorded.record(programs_claim);
-    let own_untracked = seismic::ProcessMemory::footprint_now()
-        .unwrap_or(0)
-        .saturating_sub(startup.reading.room_after(&startup.ledgers).device.allocated());
-    let budget = MemoryBudget::live_ledger(
-        draft.device().topology(),
-        draft.device().executor(),
-        &startup.reading,
-        &startup.ledgers,
-        AttestedPrograms::DEVICE_BYTES,
-    )
-    .credit_own_host_footprint(own_untracked);
-    let (draft_topology, draft_executor) = (draft.device().topology().clone(), draft.device().executor().clone());
-    let draft = draft
-        .finalize_readout(&manifest.definition, programs.readout_choices(), &budget)
-        .and_then(|draft| draft.finalize_sites(|bank| programs.sited_layers(bank)))
-        .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
-    if draft.load().readout_choices() != programs.readout_choices() {
-        programs
-            .discard_readout_choices()
-            .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
-    }
-    let site_requests = draft.site_requests(&numerical_profile).map_err(internal)?;
+    let (draft, site_requests) =
+        finalize_prepared_draft(&startup, draft, &mut programs, manifest, &numerical_profile)?;
     let tuned = programs.tuned();
     if let Some(trace) = &report.trace {
         trace.conclude(tuned).map_err(internal)?;
@@ -2742,6 +2769,28 @@ fn prepare(
         held_pass,
         workers,
     })))
+}
+
+fn prepare(
+    catalog: Rc<Devices>,
+    manifest: &ExecutionManifest,
+    selected: Option<platform::SelectedDevice>,
+    package: &Package,
+    unprepared: UnpreparedUnits,
+    progress: Rc<dyn Fn(LoadProgress)>,
+) -> Result<LoadAttempt<PreparedPrograms>, LoadError> {
+    // A load asked to report stops here when no Prepare of it has finished,
+    // or when its Prepare is to search afresh: before the device is opened,
+    // so a host that loads in its own process has formed no program when
+    // its Prepare runs ([`KernelCache::prepared`]).
+    if !prepared_marker_ready(manifest, unprepared)? {
+        return Ok(LoadAttempt::Unprepared);
+    }
+    let planned = match selected {
+        Some(selected) => plan_on_selected(catalog, manifest, selected, package, progress.as_ref())?,
+        None => plan_on_device(catalog, manifest, package, progress.as_ref())?,
+    };
+    prepare_from_planned(planned, manifest, package, unprepared, progress)
 }
 
 /// A load: one code path whose `unprepared` decides only what happens at a

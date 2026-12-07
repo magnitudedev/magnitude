@@ -2029,7 +2029,7 @@ impl AttestedPrograms {
                         bank,
                         seismic::Charges::none(&charges.device()),
                     )
-                    .map(NativeDrafterProgram::Head)
+                    .map(|program| NativeDrafterProgram::Head(Box::new(program)))
                     .map_err(|error| missing("head", error))
                 }
                 (
@@ -2047,7 +2047,7 @@ impl AttestedPrograms {
                         graphs,
                         seismic::Charges::none(&charges.device()),
                     )
-                    .map(NativeDrafterProgram::SharedHead)
+                    .map(|program| NativeDrafterProgram::SharedHead(Box::new(program)))
                     .map_err(|error| missing("head", error))
                 }
                 (
@@ -2072,7 +2072,7 @@ impl AttestedPrograms {
                         bank,
                         seismic::Charges::none(&charges.device()),
                     )
-                    .map(NativeDrafterProgram::Draft)
+                    .map(|program| NativeDrafterProgram::Draft(Box::new(program)))
                     .map_err(|error| missing("draft", error))
                 }
                 (crate::PreparedDrafterGraphs::Draft(_), _) => Err(missing("draft", "disabled")),

@@ -703,6 +703,227 @@ fn prepare_streamed_decode_stage<'a>(
     })
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_streamed_grouped_front_stage<'a>(
+    device: &Device,
+    load: &ModelLoadPlan,
+    ffn_scope: WeightScope,
+    m: u64,
+    hidden: u64,
+    ffn_eps: f32,
+    submission: crate::programs::graph::SubmissionMode,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer_dim: &crate::operators::routed::split::SplitLayer<Dim>,
+    gr_entries: GeneralRoutedGraphEntries<'a, seismic::NativeGraph>,
+    bank_entries: BankGraphEntries<'a, seismic::NativeGraph>,
+    topology: &crate::operators::routed::graph::GeneralRoutedTopology,
+    numbers: &crate::operators::routed::graph::GeneralRoutedLayer,
+) -> Result<PreparedStreamedStage, GraphError> {
+    let rows_dim = Dim::from(m);
+    let mut graph = device.native_graph();
+    let residual = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
+    let mut split_build = SplitPorts::of(
+        &mut graph,
+        RunStage::Front,
+        Some((split_form, split_layer_dim)),
+        &rows_dim,
+        &rows_dim,
+    )?
+    .ok_or("expected Front SplitBuild")?;
+    let mut weights = Vec::new();
+    let mut banks = Vec::new();
+    let mut parks = Vec::new();
+    let mut constants = Vec::new();
+    let bank = LayerBank::Streamed(BankGraph {
+        entries: bank_entries,
+        ports: &mut banks,
+        parks: &mut parks,
+        unified: None,
+    });
+    let (_, step_inputs) = general_routed(
+        &mut graph,
+        gr_entries,
+        bank,
+        topology,
+        numbers,
+        load,
+        ffn_scope,
+        &mut weights,
+        &mut constants,
+        Some(residual.tensor()),
+        RoutedSum::Branch,
+        &rows_dim,
+        Argument::from(ffn_eps),
+        Some(split_build.split()),
+    )?;
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| GraphError::from(e.to_string()))?;
+    Ok(PreparedStreamedStage {
+        plan,
+        residual: Some(residual),
+        output: None,
+        weights,
+        banks,
+        parks,
+        constants,
+        step_inputs,
+        split: Some(split_build.into_ports()),
+        pass_ports: None,
+        unified_decode: None,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_streamed_grouped_pass_stage<'a>(
+    device: &Device,
+    load: &ModelLoadPlan,
+    ffn_scope: WeightScope,
+    m: u64,
+    submission: crate::programs::graph::SubmissionMode,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer_dim: &crate::operators::routed::split::SplitLayer<Dim>,
+    gr_entries: GeneralRoutedGraphEntries<'a, seismic::NativeGraph>,
+    bank_entries: BankGraphEntries<'a, seismic::NativeGraph>,
+    topology: &crate::operators::routed::graph::GeneralRoutedTopology,
+    numbers: &crate::operators::routed::graph::GeneralRoutedLayer,
+) -> Result<PreparedStreamedStage, GraphError> {
+    let rows_dim = Dim::from(m);
+    let mut graph = device.native_graph();
+    let (mut pass_ports, blocks_dim) = PassPorts::of(
+        &mut graph,
+        split_form,
+        split_layer_dim,
+        &rows_dim,
+        &rows_dim,
+    )?;
+    let mut weights = Vec::new();
+    let mut banks = Vec::new();
+    let mut parks = Vec::new();
+    let mut constants = Vec::new();
+    let bank = LayerBank::Streamed(BankGraph {
+        entries: bank_entries,
+        ports: &mut banks,
+        parks: &mut parks,
+        unified: None,
+    });
+    let _ = general_pass(
+        &mut graph,
+        gr_entries,
+        bank,
+        topology,
+        numbers,
+        load,
+        ffn_scope,
+        &mut weights,
+        &mut constants,
+        &mut pass_ports,
+        &blocks_dim,
+        &rows_dim,
+    )?;
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| GraphError::from(e.to_string()))?;
+    Ok(PreparedStreamedStage {
+        plan,
+        residual: None,
+        output: None,
+        weights,
+        banks,
+        parks,
+        constants,
+        step_inputs: None,
+        split: None,
+        pass_ports: Some(pass_ports),
+        unified_decode: None,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_streamed_grouped_back_stage<'a>(
+    device: &Device,
+    load: &ModelLoadPlan,
+    ffn_scope: WeightScope,
+    m: u64,
+    hidden: u64,
+    ffn_eps: f32,
+    has_shared: bool,
+    submission: crate::programs::graph::SubmissionMode,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer_dim: &crate::operators::routed::split::SplitLayer<Dim>,
+    gr_entries: GeneralRoutedGraphEntries<'a, seismic::NativeGraph>,
+    bank_entries: BankGraphEntries<'a, seismic::NativeGraph>,
+    topology: &crate::operators::routed::graph::GeneralRoutedTopology,
+    numbers: &crate::operators::routed::graph::GeneralRoutedLayer,
+) -> Result<PreparedStreamedStage, GraphError> {
+    let rows_dim = Dim::from(m);
+    let mut graph = device.native_graph();
+    let residual_port = if has_shared {
+        Some(GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?)
+    } else {
+        None
+    };
+    let out_port = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
+    let mut split_build = SplitPorts::of(
+        &mut graph,
+        RunStage::Combine,
+        Some((split_form, split_layer_dim)),
+        &rows_dim,
+        &rows_dim,
+    )?
+    .ok_or("expected Combine SplitBuild")?;
+    let residual_tensor = match &residual_port {
+        Some(port) => port.tensor().clone(),
+        None => match &split_build {
+            SplitBuild::Back(bp, _) => bp.crossing.weights.tensor().clone(),
+            _ => unreachable!(),
+        },
+    };
+    let mut weights = Vec::new();
+    let mut banks = Vec::new();
+    let mut parks = Vec::new();
+    let mut constants = Vec::new();
+    let bank = LayerBank::Streamed(BankGraph {
+        entries: bank_entries,
+        ports: &mut banks,
+        parks: &mut parks,
+        unified: None,
+    });
+    let (output, step_inputs) = general_routed(
+        &mut graph,
+        gr_entries,
+        bank,
+        topology,
+        numbers,
+        load,
+        ffn_scope,
+        &mut weights,
+        &mut constants,
+        Some(&residual_tensor),
+        RoutedSum::Branch,
+        &rows_dim,
+        Argument::from(ffn_eps),
+        Some(split_build.split()),
+    )?;
+    GraphDraft::store(&mut graph, &output, &out_port)?;
+    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+        .map_err(|e| GraphError::from(e.to_string()))?;
+    Ok(PreparedStreamedStage {
+        plan,
+        residual: residual_port,
+        output: Some(out_port),
+        weights,
+        banks,
+        parks,
+        constants,
+        step_inputs,
+        split: Some(split_build.into_ports()),
+        pass_ports: None,
+        unified_decode: None,
+    })
+}
+
 fn prepare_streamed_routed_blocks(
     device: &Device,
     load: &ModelLoadPlan,
@@ -842,7 +1063,6 @@ fn prepare_streamed_routed_blocks(
         let mut decode_map = BTreeMap::new();
         let mut grouped_map = BTreeMap::new();
         for &m in row_classes {
-            let rows_dim = Dim::from(m);
             if decodes(m) {
                 let stage = prepare_streamed_decode_stage(
                     device,
@@ -860,177 +1080,50 @@ fn prepare_streamed_routed_blocks(
                 decode_map.insert(m, stage);
             } else {
                 let submission = load.target_prefill_submission(m, limits);
-                // Front
-                let front = {
-                    let mut graph = device.native_graph();
-                    let residual = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
-                    let mut split_build = SplitPorts::of(
-                        &mut graph,
-                        RunStage::Front,
-                        Some((&split_form, &split_layer_dim)),
-                        &rows_dim,
-                        &rows_dim,
-                    )?
-                    .ok_or("expected Front SplitBuild")?;
-                    let mut weights = Vec::new();
-                    let mut banks = Vec::new();
-                    let mut parks = Vec::new();
-                    let mut constants = Vec::new();
-                    let bank = LayerBank::Streamed(BankGraph {
-                        entries: bank_entries,
-                        ports: &mut banks,
-                        parks: &mut parks,
-                        unified: None,
-                    });
-                    let (_, step_inputs) = general_routed(
-                        &mut graph,
-                        gr_entries,
-                        bank,
-                        &topology,
-                        &numbers,
-                        load,
-                        ffn_scope,
-                        &mut weights,
-                        &mut constants,
-                        Some(residual.tensor()),
-                        RoutedSum::Branch,
-                        &rows_dim,
-                        Argument::from(ffn_eps),
-                        Some(split_build.split()),
-                    )?;
-                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
-                        .map_err(|e| GraphError::from(e.to_string()))?;
-                    PreparedStreamedStage {
-                        plan,
-                        residual: Some(residual),
-                        output: None,
-                        weights,
-                        banks,
-                        parks,
-                        constants,
-                        step_inputs,
-                        split: Some(split_build.into_ports()),
-                        pass_ports: None,
-                        unified_decode: None,
-                    }
-                };
-                // Pass
-                let pass = {
-                    let mut graph = device.native_graph();
-                    let (mut pass_ports, blocks_dim) = PassPorts::of(
-                        &mut graph,
-                        &split_form,
-                        &split_layer_dim,
-                        &rows_dim,
-                        &rows_dim,
-                    )?;
-                    let mut weights = Vec::new();
-                    let mut banks = Vec::new();
-                    let mut parks = Vec::new();
-                    let mut constants = Vec::new();
-                    let bank = LayerBank::Streamed(BankGraph {
-                        entries: bank_entries,
-                        ports: &mut banks,
-                        parks: &mut parks,
-                        unified: None,
-                    });
-                    let _ = general_pass(
-                        &mut graph,
-                        gr_entries,
-                        bank,
-                        &topology,
-                        &numbers,
-                        load,
-                        ffn_scope,
-                        &mut weights,
-                        &mut constants,
-                        &mut pass_ports,
-                        &blocks_dim,
-                        &rows_dim,
-                    )?;
-                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
-                        .map_err(|e| GraphError::from(e.to_string()))?;
-                    PreparedStreamedStage {
-                        plan,
-                        residual: None,
-                        output: None,
-                        weights,
-                        banks,
-                        parks,
-                        constants,
-                        step_inputs: None,
-                        split: None,
-                        pass_ports: Some(pass_ports),
-                        unified_decode: None,
-                    }
-                };
-                // Back (Combine onto zeros -> ffn_raw)
-                let back = {
-                    let mut graph = device.native_graph();
-                    let residual_port = if routed.shared.is_some() {
-                        Some(GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?)
-                    } else {
-                        None
-                    };
-                    let out_port = GraphDraft::port(&mut graph, Element::f32(), &[m, hidden])?;
-                    let mut split_build = SplitPorts::of(
-                        &mut graph,
-                        RunStage::Combine,
-                        Some((&split_form, &split_layer_dim)),
-                        &rows_dim,
-                        &rows_dim,
-                    )?
-                    .ok_or("expected Combine SplitBuild")?;
-                    let residual_tensor = match &residual_port {
-                        Some(port) => port.tensor().clone(),
-                        None => match &split_build {
-                            SplitBuild::Back(bp, _) => bp.crossing.weights.tensor().clone(),
-                            _ => unreachable!(),
-                        },
-                    };
-                    let mut weights = Vec::new();
-                    let mut banks = Vec::new();
-                    let mut parks = Vec::new();
-                    let mut constants = Vec::new();
-                    let bank = LayerBank::Streamed(BankGraph {
-                        entries: bank_entries,
-                        ports: &mut banks,
-                        parks: &mut parks,
-                        unified: None,
-                    });
-                    let (output, step_inputs) = general_routed(
-                        &mut graph,
-                        gr_entries,
-                        bank,
-                        &topology,
-                        &numbers,
-                        load,
-                        ffn_scope,
-                        &mut weights,
-                        &mut constants,
-                        Some(&residual_tensor),
-                        RoutedSum::Branch,
-                        &rows_dim,
-                        Argument::from(ffn_eps),
-                        Some(split_build.split()),
-                    )?;
-                    GraphDraft::store(&mut graph, &output, &out_port)?;
-                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
-                        .map_err(|e| GraphError::from(e.to_string()))?;
-                    PreparedStreamedStage {
-                        plan,
-                        residual: residual_port,
-                        output: Some(out_port),
-                        weights,
-                        banks,
-                        parks,
-                        constants,
-                        step_inputs,
-                        split: Some(split_build.into_ports()),
-                        pass_ports: None,
-                        unified_decode: None,
-                    }
-                };
+                let front = prepare_streamed_grouped_front_stage(
+                    device,
+                    load,
+                    ffn_scope,
+                    m,
+                    hidden,
+                    ffn_eps,
+                    submission,
+                    &split_form,
+                    &split_layer_dim,
+                    gr_entries,
+                    bank_entries,
+                    &topology,
+                    &numbers,
+                )?;
+                let pass = prepare_streamed_grouped_pass_stage(
+                    device,
+                    load,
+                    ffn_scope,
+                    m,
+                    submission,
+                    &split_form,
+                    &split_layer_dim,
+                    gr_entries,
+                    bank_entries,
+                    &topology,
+                    &numbers,
+                )?;
+                let back = prepare_streamed_grouped_back_stage(
+                    device,
+                    load,
+                    ffn_scope,
+                    m,
+                    hidden,
+                    ffn_eps,
+                    routed.shared.is_some(),
+                    submission,
+                    &split_form,
+                    &split_layer_dim,
+                    gr_entries,
+                    bank_entries,
+                    &topology,
+                    &numbers,
+                )?;
                 grouped_map.insert(m, (front, pass, back));
             }
         }

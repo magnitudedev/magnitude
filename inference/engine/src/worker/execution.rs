@@ -10,8 +10,8 @@ use magnitude_executor::{
     ShardedMeshExecutor, TokenId,
 };
 use magnitude_generation::{
-    FinishReason, FrontGrant, Generation, Method, MethodCheckpoint, OutputToken, PrefixReuse,
-    RoundStart,
+    FinishReason, FrontGrant, Generation, Method, MethodCheckpoint, MethodEffects, OutputToken,
+    PrefixReuse, RoundStart, StartedRound,
 };
 use magnitude_scheduler::{
     owner::{AdmissionError, Owner, Ran, Status},
@@ -1178,7 +1178,7 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
 pub(crate) struct ShardedExecutionOwner<E: ShardedExecutorOps = ShardedMeshExecutor> {
     /// Active requests holding live `MeshSequenceState`s. Declared BEFORE
     /// `executor` so live states drop before `ManuallyDrop<MeshStateStore>`.
-    active: VecDeque<ShardedRequest>,
+    active: VecDeque<Box<ShardedRequest>>,
     /// Retained `MeshCheckpoint` prefix cache. MUST be declared BEFORE
     /// `executor` so Rust drops all checkpoints before `ShardedMeshExecutor`
     /// drops its `ManuallyDrop<MeshStateStore>`.
@@ -1236,11 +1236,12 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
 
     fn held_entries_with(
         prefix_cache: &PrefixCache<MeshCheckpoint>,
-        active: &VecDeque<ShardedRequest>,
+        active: &VecDeque<Box<ShardedRequest>>,
         current: Option<&ShardedRequest>,
     ) -> BTreeSet<u64> {
         active
             .iter()
+            .map(Box::as_ref)
             .chain(current)
             .filter(|req| req.retain && req.seq.is_some())
             .flat_map(|req| {
@@ -1324,7 +1325,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     /// the failed request and every other active request with `DeviceError::Lost`.
     fn quarantine_unload(
         &mut self,
-        failed_req: Option<ShardedRequest>,
+        failed_req: Option<Box<ShardedRequest>>,
         reason: String,
     ) -> UnloadCause {
         let cause = UnloadCause::DeviceLost {
@@ -1356,7 +1357,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
     /// admission stays closed.
     fn fail_active_request(
         &mut self,
-        mut req: ShardedRequest,
+        mut req: Box<ShardedRequest>,
         err: String,
     ) -> Result<Reread, UnloadCause> {
         if self.is_executor_quarantined() {
@@ -1364,6 +1365,314 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         }
         req.sender.fail(RequestError::Input(err));
         retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+        if self.has_runnable_request() {
+            self.wakes.completion().complete();
+        }
+        Ok(Reread::Settled)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_sharded_verify_step(
+        executor: &mut E,
+        prefix_cache: &mut PrefixCache<MeshCheckpoint>,
+        active: &VecDeque<Box<ShardedRequest>>,
+        req_id: RequestId,
+        started: StartedRound,
+        seq: MeshSequenceState,
+        tokens_i32: &[i32],
+        row_coords: &[[i32; 3]],
+        conditioning: Option<&[ConditioningOverlay<'_>]>,
+        committed_rows: usize,
+        acceptable_rows: usize,
+        out_rows: usize,
+        needs_selection: bool,
+        needs_logits: bool,
+        capture_features: bool,
+        selects: &[SelectSpec],
+        launch_work: magnitude_executor::LaunchWork,
+        req_held_ids: &BTreeSet<u64>,
+    ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
+        let verify_res = {
+            let mut cur_seq = seq;
+            loop {
+                match executor.step_verify_with_conditioning(
+                    cur_seq,
+                    tokens_i32,
+                    Some(row_coords),
+                    conditioning,
+                    committed_rows,
+                    acceptable_rows,
+                    out_rows,
+                    needs_logits,
+                    capture_features,
+                    launch_work,
+                ) {
+                    Ok(ok) => break Ok(ok),
+                    Err((seq_back, err)) => {
+                        if !executor.is_quarantined() && is_sharded_state_pressure_error(&err) {
+                            let mut held = Self::held_entries_with(prefix_cache, active, None);
+                            held.extend(req_held_ids.iter().copied());
+                            if prefix_cache.evict_one(&held) {
+                                cur_seq = seq_back;
+                                continue;
+                            }
+                        }
+                        break Err((seq_back, err));
+                    }
+                }
+            }
+        };
+        let (advance, verify_out) = match verify_res {
+            Ok(ok) => ok,
+            Err((seq_back, err)) => {
+                drop(seq_back);
+                return Err((started.abandon(), err));
+            }
+        };
+
+        let samples_res: Result<Vec<TokenId>, String> = if needs_selection {
+            selects
+                .iter()
+                .enumerate()
+                .map(|(i, spec)| {
+                    let row_idx = if out_rows == 1 { 0 } else { i };
+                    if let Some(logits_rows) = verify_out.full_logits.as_deref() {
+                        select_token_from_spec(&logits_rows[row_idx], spec)
+                    } else {
+                        Ok(TokenId(verify_out.argmax_tokens[row_idx]))
+                    }
+                })
+                .collect()
+        } else {
+            Ok(Vec::new())
+        };
+        let samples = match samples_res {
+            Ok(s) => s,
+            Err(err) => {
+                let seq_back = executor.abort_verify(advance);
+                drop(seq_back);
+                return Err((started.abandon(), err));
+            }
+        };
+
+        let (feature_ref, boundary_ref) = match verify_out.features.as_ref() {
+            Some(feats) => {
+                let domain = executor.drafter_domain_id().unwrap_or_else(|| {
+                    ResourceDomainId::new("sharded-rank-0").expect("valid domain id")
+                });
+                match sharded_feature_ref(domain, feats) {
+                    Ok((r, boundary)) => (Some(r), Some(boundary)),
+                    Err(err) => {
+                        let seq_back = executor.abort_verify(advance);
+                        drop(seq_back);
+                        return Err((started.abandon(), err.to_string()));
+                    }
+                }
+            }
+            None => (None, None),
+        };
+        let mut reader = HostFeatureReader::new(verify_out.features.as_ref(), boundary_ref);
+        let transition = match started.prepare_round_transition(
+            req_id,
+            &samples,
+            Vec::new(),
+            feature_ref,
+            &mut reader,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                let seq_back = executor.abort_verify(advance);
+                drop(seq_back);
+                return Err((started.abandon(), err));
+            }
+        };
+        let accepted_rows = transition.decision().accepted_rows;
+        let seq_after = match executor.commit_verify(advance, accepted_rows) {
+            Ok(s) => s,
+            Err(err) => return Err((started.abandon(), err)),
+        };
+        let (generation, effects) = started.commit(transition);
+        Ok((seq_after, generation, effects))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_sharded_plain_step(
+        executor: &mut E,
+        prefix_cache: &mut PrefixCache<MeshCheckpoint>,
+        active: &VecDeque<Box<ShardedRequest>>,
+        req_id: RequestId,
+        started: StartedRound,
+        seq: MeshSequenceState,
+        tokens_i32: &[i32],
+        row_coords: &[[i32; 3]],
+        conditioning: Option<&[ConditioningOverlay<'_>]>,
+        needs_selection: bool,
+        needs_logits: bool,
+        select_spec: Option<&SelectSpec>,
+        launch_work: magnitude_executor::LaunchWork,
+        req_held_ids: &BTreeSet<u64>,
+    ) -> Result<(MeshSequenceState, Generation, MethodEffects), (Generation, String)> {
+        let step_res = {
+            let mut cur_seq = seq;
+            loop {
+                match executor.step_tokens_with_work_recoverable(
+                    cur_seq,
+                    tokens_i32,
+                    Some(row_coords),
+                    conditioning,
+                    needs_logits,
+                    launch_work,
+                ) {
+                    Ok(ok) => break Ok(ok),
+                    Err((seq_back, err)) => {
+                        if !executor.is_quarantined() && is_sharded_state_pressure_error(&err) {
+                            let mut held = Self::held_entries_with(prefix_cache, active, None);
+                            held.extend(req_held_ids.iter().copied());
+                            if prefix_cache.evict_one(&held) {
+                                cur_seq = seq_back;
+                                continue;
+                            }
+                        }
+                        break Err((seq_back, err));
+                    }
+                }
+            }
+        };
+        let (seq_after, step_out) = match step_res {
+            Ok(ok) => ok,
+            Err((seq_back, err)) => {
+                drop(seq_back);
+                return Err((started.abandon(), err));
+            }
+        };
+
+        let samples = if needs_selection {
+            let chosen = if let (Some(logits), Some(spec)) =
+                (step_out.full_logits.as_deref(), select_spec)
+            {
+                match select_token_from_spec(logits, spec) {
+                    Ok(tok) => tok,
+                    Err(err) => return Err((started.abandon(), err)),
+                }
+            } else {
+                TokenId(step_out.argmax_token)
+            };
+            vec![chosen]
+        } else {
+            Vec::new()
+        };
+
+        let mut reader = HostFeatureReader::empty();
+        let transition = match started.prepare_round_transition(
+            req_id,
+            &samples,
+            Vec::new(),
+            None,
+            &mut reader,
+        ) {
+            Ok(t) => t,
+            Err(err) => return Err((started.abandon(), err)),
+        };
+        let (generation, effects) = started.commit(transition);
+        Ok((seq_after, generation, effects))
+    }
+
+    #[inline(never)]
+    fn finish_sharded_round(
+        &mut self,
+        mut req: Box<ShardedRequest>,
+        effects: MethodEffects,
+    ) -> Result<Reread, UnloadCause> {
+        let Some(executor) = self.executor.as_mut() else {
+            req.sender.fail(RequestError::WorkerClosed);
+            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            return Err(UnloadCause::Shutdown);
+        };
+        if !effects.operations.is_empty() {
+            if let Err(err) = run_sharded_head_operations(
+                &mut **executor,
+                &mut req.head_seq,
+                &mut req.generation,
+                effects.operations,
+            ) {
+                return self.fail_active_request(req, err);
+            }
+        }
+        if let Some(hs) = req.head_seq.take() {
+            match executor.reconcile_head_sequence(hs, req.generation.resident_position()) {
+                Ok(reconciled) => req.head_seq = Some(reconciled),
+                Err(err) => {
+                    return self.fail_active_request(req, err);
+                }
+            }
+        }
+
+        if req.retain && req.generation.finish_reason().is_none() {
+            let resident = req.generation.resident_position();
+            let hit_branch = req.branches.contains(&resident);
+            req.branches.retain(|&b| b > resident);
+            if hit_branch {
+                let point = if req.user_branch == Some(resident) {
+                    CachePoint::UserBranch
+                } else {
+                    CachePoint::Branch
+                };
+                self.retain_request_checkpoint(&req, point);
+            }
+            if !req.prompt_boundary_retained
+                && req.generation.prompt().len().checked_sub(1) == Some(resident)
+            {
+                self.retain_request_checkpoint(&req, CachePoint::PromptBoundary);
+                req.prompt_boundary_retained = true;
+            }
+        }
+
+        if req.generation.output_len() > 0 {
+            if req.first_token_at.is_none() {
+                req.first_token_at = Some(Instant::now());
+            }
+            if let Ok(out_tokens) = req.generation.take(req.generation.output_len()) {
+                req.output.push_output(out_tokens);
+            }
+        }
+
+        let flush_status = req.output.flush(&mut req.sender);
+        if flush_status == FlushOutcome::Closed {
+            self.retain_request_checkpoint(&req, CachePoint::Terminal);
+            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            if self.has_runnable_request() {
+                self.wakes.completion().complete();
+            }
+            return Ok(Reread::Settled);
+        }
+
+        if let Some(finish) = req.generation.finish_reason() {
+            let timings = sharded_request_timings(&req);
+            // Retain terminal prefix checkpoint BEFORE dropping `req.seq`.
+            self.retain_request_checkpoint(&req, CachePoint::Terminal);
+            drop(req.head_seq.take());
+            drop(req.seq.take());
+            req.output.set_finish(finish, timings);
+            if let Some((ready_finish, ready_timings)) = req.output.take_ready_finish() {
+                req.sender.complete(
+                    ready_finish,
+                    req.generation.detailed_usage(),
+                    req.generation.method_identity().to_owned(),
+                    ready_timings,
+                );
+                retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
+            } else {
+                // Output queue is still full: keep request active until every
+                // buffered token is delivered, NEVER dropping tokens or
+                // completing early.
+                self.active.push_back(req);
+            }
+        } else {
+            self.active.push_back(req);
+        }
+
         if self.has_runnable_request() {
             self.wakes.completion().complete();
         }
@@ -1493,7 +1802,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 .map_err(|e| e.to_string())?;
                 let retirement = receiver.retirement();
                 sender.began();
-                self.active.push_back(ShardedRequest {
+                self.active.push_back(Box::new(ShardedRequest {
                     id: request,
                     generation,
                     input,
@@ -1510,7 +1819,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     branches: plan.branches,
                     user_branch: plan.user_branch,
                     prompt_boundary_retained: plan.prompt_boundary_retained,
-                });
+                }));
                 self.wakes.completion().complete();
                 Ok(WorkerReply::Admitted { request, receiver })
             }
@@ -1886,298 +2195,60 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         }
         let conditioning = (!overlays.is_empty()).then_some(overlays.as_slice());
         let launch_work = magnitude_executor::LaunchWork::of([forward.kind]);
-        let (mut generation, effects) = if use_verify_path {
-            let verify_res = {
-                let mut cur_seq = seq;
-                loop {
-                    match executor.step_verify_with_conditioning(
-                        cur_seq,
-                        &tokens_i32,
-                        Some(&row_coords),
-                        conditioning,
-                        committed_rows,
-                        acceptable_rows,
-                        out_rows,
-                        needs_logits,
-                        capture_features,
-                        launch_work,
-                    ) {
-                        Ok(ok) => break Ok(ok),
-                        Err((seq_back, err)) => {
-                            if !executor.is_quarantined() && is_sharded_state_pressure_error(&err)
-                            {
-                                let mut held = Self::held_entries_with(
-                                    &self.prefix_cache,
-                                    &self.active,
-                                    None,
-                                );
-                                held.extend(req_held_ids.iter().copied());
-                                if self.prefix_cache.evict_one(&held) {
-                                    cur_seq = seq_back;
-                                    continue;
-                                }
-                            }
-                            break Err((seq_back, err));
-                        }
-                    }
-                }
-            };
-            let (advance, verify_out) = match verify_res {
-                Ok(ok) => ok,
-                Err((seq_back, err)) => {
-                    drop(seq_back);
-                    req.generation = started.abandon();
-                    return self.fail_active_request(req, err);
-                }
-            };
-            drop(overlays);
-
-            let samples_res: Result<Vec<TokenId>, String> = if needs_selection {
-                selects
-                    .iter()
-                    .enumerate()
-                    .map(|(i, spec)| {
-                        let row_idx = if out_rows == 1 { 0 } else { i };
-                        if let Some(logits_rows) = verify_out.full_logits.as_deref() {
-                            select_token_from_spec(&logits_rows[row_idx], spec)
-                        } else {
-                            Ok(TokenId(verify_out.argmax_tokens[row_idx]))
-                        }
-                    })
-                    .collect()
-            } else {
-                Ok(Vec::new())
-            };
-            let samples = match samples_res {
-                Ok(s) => s,
-                Err(err) => {
-                    let seq_back = executor.abort_verify(advance);
-                    drop(seq_back);
-                    req.generation = started.abandon();
-                    return self.fail_active_request(req, err);
-                }
-            };
-
-            let (feature_ref, boundary_ref) = match verify_out.features.as_ref() {
-                Some(feats) => {
-                    let domain = executor.drafter_domain_id().unwrap_or_else(|| {
-                        ResourceDomainId::new("sharded-rank-0").expect("valid domain id")
-                    });
-                    match sharded_feature_ref(domain, feats) {
-                        Ok((r, boundary)) => (Some(r), Some(boundary)),
-                        Err(err) => {
-                            let seq_back = executor.abort_verify(advance);
-                            drop(seq_back);
-                            req.generation = started.abandon();
-                            return self.fail_active_request(req, err.to_string());
-                        }
-                    }
-                }
-                None => (None, None),
-            };
-            let mut reader = HostFeatureReader::new(verify_out.features.as_ref(), boundary_ref);
-            let transition = match started.prepare_round_transition(
-                req.id,
-                &samples,
-                Vec::new(),
-                feature_ref,
-                &mut reader,
-            ) {
-                Ok(t) => t,
-                Err(err) => {
-                    let seq_back = executor.abort_verify(advance);
-                    drop(seq_back);
-                    req.generation = started.abandon();
-                    return self.fail_active_request(req, err);
-                }
-            };
-            let accepted_rows = transition.decision().accepted_rows;
-            let seq_after = match executor.commit_verify(advance, accepted_rows) {
-                Ok(s) => s,
-                Err(err) => {
-                    req.generation = started.abandon();
-                    return self.fail_active_request(req, err);
-                }
-            };
-            if seq_after.position() >= req.input.tokens().len() {
-                req.encoded_vision.clear();
-            }
-            req.seq = Some(seq_after);
-
-            started.commit(transition)
-        } else {
-            let select_spec = selects.first();
-            let step_res = {
-                let mut cur_seq = seq;
-                loop {
-                    match executor.step_tokens_with_work_recoverable(
-                        cur_seq,
-                        &tokens_i32,
-                        Some(&row_coords),
-                        conditioning,
-                        needs_logits,
-                        launch_work,
-                    ) {
-                        Ok(ok) => break Ok(ok),
-                        Err((seq_back, err)) => {
-                            if !executor.is_quarantined() && is_sharded_state_pressure_error(&err)
-                            {
-                                let mut held = Self::held_entries_with(
-                                    &self.prefix_cache,
-                                    &self.active,
-                                    None,
-                                );
-                                held.extend(req_held_ids.iter().copied());
-                                if self.prefix_cache.evict_one(&held) {
-                                    cur_seq = seq_back;
-                                    continue;
-                                }
-                            }
-                            break Err((seq_back, err));
-                        }
-                    }
-                }
-            };
-            let (seq_after, step_out) = match step_res {
-                Ok(ok) => ok,
-                Err((seq_back, err)) => {
-                    drop(seq_back);
-                    req.generation = started.abandon();
-                    return self.fail_active_request(req, err);
-                }
-            };
-            drop(overlays);
-            if seq_after.position() >= req.input.tokens().len() {
-                req.encoded_vision.clear();
-            }
-            req.seq = Some(seq_after);
-
-            let samples = if needs_selection {
-                let chosen = if let (Some(logits), Some(spec)) =
-                    (step_out.full_logits.as_deref(), select_spec)
-                {
-                    match select_token_from_spec(logits, spec) {
-                        Ok(tok) => tok,
-                        Err(err) => {
-                            req.generation = started.abandon();
-                            return self.fail_active_request(req, err);
-                        }
-                    }
-                } else {
-                    TokenId(step_out.argmax_token)
-                };
-                vec![chosen]
-            } else {
-                Vec::new()
-            };
-
-            let mut reader = HostFeatureReader::empty();
-            let transition = match started.prepare_round_transition(
-                req.id,
-                &samples,
-                Vec::new(),
-                None,
-                &mut reader,
-            ) {
-                Ok(t) => t,
-                Err(err) => {
-                    req.generation = started.abandon();
-                    return self.fail_active_request(req, err);
-                }
-            };
-            started.commit(transition)
-        };
-
-        if !effects.operations.is_empty() {
-            if let Err(err) = run_sharded_head_operations(
+        let req_id = req.id;
+        let step_result = if use_verify_path {
+            Self::execute_sharded_verify_step(
                 &mut **executor,
-                &mut req.head_seq,
-                &mut generation,
-                effects.operations,
-            ) {
+                &mut self.prefix_cache,
+                &self.active,
+                req_id,
+                started,
+                seq,
+                &tokens_i32,
+                &row_coords,
+                conditioning,
+                committed_rows,
+                acceptable_rows,
+                out_rows,
+                needs_selection,
+                needs_logits,
+                capture_features,
+                &selects,
+                launch_work,
+                &req_held_ids,
+            )
+        } else {
+            Self::execute_sharded_plain_step(
+                &mut **executor,
+                &mut self.prefix_cache,
+                &self.active,
+                req_id,
+                started,
+                seq,
+                &tokens_i32,
+                &row_coords,
+                conditioning,
+                needs_selection,
+                needs_logits,
+                selects.first(),
+                launch_work,
+                &req_held_ids,
+            )
+        };
+        drop(overlays);
+        let (seq_after, generation, effects) = match step_result {
+            Ok(ok) => ok,
+            Err((generation, err)) => {
                 req.generation = generation;
                 return self.fail_active_request(req, err);
             }
+        };
+        if seq_after.position() >= req.input.tokens().len() {
+            req.encoded_vision.clear();
         }
-        if let Some(hs) = req.head_seq.take() {
-            match executor.reconcile_head_sequence(hs, generation.resident_position()) {
-                Ok(reconciled) => req.head_seq = Some(reconciled),
-                Err(err) => {
-                    req.generation = generation;
-                    return self.fail_active_request(req, err);
-                }
-            }
-        }
+        req.seq = Some(seq_after);
         req.generation = generation;
-
-        if req.retain && req.generation.finish_reason().is_none() {
-            let resident = req.generation.resident_position();
-            let hit_branch = req.branches.contains(&resident);
-            req.branches.retain(|&b| b > resident);
-            if hit_branch {
-                let point = if req.user_branch == Some(resident) {
-                    CachePoint::UserBranch
-                } else {
-                    CachePoint::Branch
-                };
-                self.retain_request_checkpoint(&req, point);
-            }
-            if !req.prompt_boundary_retained
-                && req.generation.prompt().len().checked_sub(1) == Some(resident)
-            {
-                self.retain_request_checkpoint(&req, CachePoint::PromptBoundary);
-                req.prompt_boundary_retained = true;
-            }
-        }
-
-        if req.generation.output_len() > 0 {
-            if req.first_token_at.is_none() {
-                req.first_token_at = Some(Instant::now());
-            }
-            if let Ok(out_tokens) = req.generation.take(req.generation.output_len()) {
-                req.output.push_output(out_tokens);
-            }
-        }
-
-        let flush_status = req.output.flush(&mut req.sender);
-        if flush_status == FlushOutcome::Closed {
-            self.retain_request_checkpoint(&req, CachePoint::Terminal);
-            retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
-            if self.has_runnable_request() {
-                self.wakes.completion().complete();
-            }
-            return Ok(Reread::Settled);
-        }
-
-        if let Some(finish) = req.generation.finish_reason() {
-            let timings = sharded_request_timings(&req);
-            // Retain terminal prefix checkpoint BEFORE dropping `req.seq`.
-            self.retain_request_checkpoint(&req, CachePoint::Terminal);
-            drop(req.head_seq.take());
-            drop(req.seq.take());
-            req.output.set_finish(finish, timings);
-            if let Some((ready_finish, ready_timings)) = req.output.take_ready_finish() {
-                req.sender.complete(
-                    ready_finish,
-                    req.generation.detailed_usage(),
-                    req.generation.method_identity().to_owned(),
-                    ready_timings,
-                );
-                retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
-            } else {
-                // Output queue is still full: keep request active until every
-                // buffered token is delivered, NEVER dropping tokens or
-                // completing early.
-                self.active.push_back(req);
-            }
-        } else {
-            self.active.push_back(req);
-        }
-
-        if self.has_runnable_request() {
-            self.wakes.completion().complete();
-        }
-        Ok(Reread::Settled)
+        self.finish_sharded_round(req, effects)
     }
 }
 
@@ -3461,6 +3532,203 @@ mod tests {
             }
         }
 
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn prepare_rank_exec_plan(
+            rank: usize,
+            device: &seismic::Device,
+            charges: &seismic::Charges,
+            base_draft: Box<magnitude_executor::ExecutionPlanDraft>,
+            sharded_def: &magnitude_family_contracts::ModelDefinition,
+            sharded_load: &magnitude_executor::ModelLoadPlan,
+            rv: magnitude_executor::mesh::RankReadoutVocab,
+            pkg: &magnitude_artifacts::Package,
+            with_vision: bool,
+            context_len: usize,
+        ) -> (
+            Box<magnitude_executor::StateResourcePlan>,
+            std::rc::Rc<magnitude_executor::AttestedPrograms>,
+            std::rc::Rc<magnitude_executor::ExecutionPlan>,
+            usize,
+        ) {
+            use magnitude_executor::{
+                mesh::{definition_for_readout_prepare, plan_sharded_state},
+                AttestedPrograms, ResolvedNumericalProfile, ResourcePlanner, TuningContext,
+                TuningSettings, UnpreparedUnits, UnreportedTuning,
+            };
+            use magnitude_state::KvCodec;
+            use std::rc::Rc;
+
+            let state_plan = Box::new(
+                plan_sharded_state(
+                    sharded_def,
+                    sharded_load,
+                    KvCodec::Dense,
+                    context_len as u64,
+                    1u64 << 28,
+                )
+                .unwrap(),
+            );
+            let draft = Box::new(
+                base_draft
+                    .with_sharded_load(sharded_def, sharded_load.clone())
+                    .unwrap(),
+            );
+            let prep_def = Box::new(definition_for_readout_prepare(sharded_def, rv).unwrap());
+            let mut attested = AttestedPrograms::prepare_draft(
+                &draft,
+                charges,
+                TuningContext {
+                    definition: &prep_def,
+                    weights: pkg,
+                    observer: &UnreportedTuning,
+                    cache: None,
+                    numerical_profile: &ResolvedNumericalProfile::standard(),
+                    settings: TuningSettings::STANDARD,
+                },
+                UnpreparedUnits::ServeDefaults,
+            )
+            .unwrap();
+            let max_cells = draft.policy().limits().max_image_cells;
+            if rank == 0 && with_vision {
+                attested
+                    .prepare_vision_graphs(device, draft.load(), sharded_def, max_cells)
+                    .unwrap();
+            }
+            let resources = ResourcePlanner::plan_sharded((*state_plan).clone()).unwrap();
+            let exec_plan = Rc::new(draft.admit(resources).unwrap());
+            (state_plan, Rc::new(attested), exec_plan, max_cells)
+        }
+
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn build_rank_init(
+            rank: usize,
+            device: seismic::Device,
+            base_draft: Box<magnitude_executor::ExecutionPlanDraft>,
+            sharded_def: Box<magnitude_family_contracts::ModelDefinition>,
+            sharded_load: Box<magnitude_executor::ModelLoadPlan>,
+            rv: magnitude_executor::mesh::RankReadoutVocab,
+            pkg: &Arc<magnitude_artifacts::Package>,
+            with_vision: bool,
+            context_len: usize,
+        ) -> Box<magnitude_executor::mesh::ShardedRankInit> {
+            use magnitude_executor::{
+                mesh::{ShardedRankInit, ShardedVisionRuntime},
+                memory::{
+                    ledger::{CommittedKind, DeviceLedgers, LoadShape},
+                    ClaimDemand,
+                },
+                platform::ReleaseRate,
+                ComponentLoader, DeviceReader, LoadPools, MachineReading, ResidencyStore,
+                ResourceDomainId,
+            };
+            use seismic::Charges;
+            use std::rc::Rc;
+
+            let charges = Charges::tally(&device);
+            let (state_plan, attested_rc, exec_plan, max_cells) = Self::prepare_rank_exec_plan(
+                rank,
+                &device,
+                &charges,
+                base_draft,
+                &sharded_def,
+                &sharded_load,
+                rv,
+                pkg.as_ref(),
+                with_vision,
+                context_len,
+            );
+            let reader = DeviceReader::open(
+                Rc::new(MachineReading::new(Rc::new(
+                    seismic::Devices::discover(&[]).unwrap(),
+                ))),
+                ReleaseRate::of_machine(None),
+                Rc::new(device.clone()),
+            )
+            .unwrap();
+            let scope = magnitude_executor::memory::ledger::Ledgers::for_mesh_rank();
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+                &scope,
+                &device,
+                Arc::new(LoadShape { stores: Vec::new() }),
+            ));
+            let _own = ledgers.changes().own();
+            let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &exec_plan).unwrap();
+            let domain_id = ResourceDomainId::new(format!("owner-mm-{rank}")).unwrap();
+            let vision = if rank == 0 && with_vision {
+                let vstore = ResidencyStore::for_component(
+                    Rc::new(device.clone()),
+                    Rc::clone(&attested_rc),
+                    (*exec_plan).clone(),
+                    domain_id.clone(),
+                    ledgers.changes().clone(),
+                    pools.clone(),
+                )
+                .unwrap();
+                let loader = ComponentLoader::vision(
+                    vstore,
+                    Rc::new((*sharded_def).clone()),
+                    Arc::clone(pkg),
+                )
+                .unwrap();
+                Some(
+                    ShardedVisionRuntime::new(
+                        loader,
+                        &attested_rc,
+                        &sharded_def,
+                        domain_id.clone(),
+                        max_cells,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            let host_tables = ledgers
+                .changes()
+                .back(|c| {
+                    ledgers.claim_at(
+                        &c,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        ClaimDemand::default(),
+                    )
+                })
+                .unwrap();
+            let mut store = ResidencyStore::for_component(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                (*exec_plan).clone(),
+                domain_id,
+                ledgers.changes().clone(),
+                pools,
+            )
+            .unwrap();
+            let resident = store
+                .load_target_without_bank(
+                    &charges,
+                    &sharded_def,
+                    pkg.as_ref(),
+                    &host_tables,
+                    Box::new(|_, _| {}),
+                )
+                .unwrap();
+            Box::new(ShardedRankInit {
+                rank,
+                device,
+                definition: *sharded_def,
+                load_plan: *sharded_load,
+                resident,
+                attested: attested_rc,
+                state_plan: *state_plan,
+                readout_vocab: rv,
+                vision,
+                drafter: None,
+            })
+        }
+
         fn build_executor(&self, with_vision: bool, context_len: usize) -> Box<ShardedMeshExecutor> {
             use magnitude_artifacts::Package;
             use magnitude_cost_model::{
@@ -3469,23 +3737,14 @@ mod tests {
             };
             use magnitude_executor::{
                 mesh::{
-                    default_sharded_limits, definition_for_readout_prepare, plan_sharded_state,
-                    resolve_readout_vocab, shard_model_definition, DeviceGroup, MeshShardPlan,
-                    ShardedRankInit, ShardedVisionRuntime,
-                },
-                memory::{
-                    ledger::{CommittedKind, DeviceLedgers, LoadShape},
-                    ClaimDemand,
+                    default_sharded_limits, resolve_readout_vocab, shard_model_definition,
+                    DeviceGroup, MeshShardPlan,
                 },
                 platform::{DeviceRequest, ReleaseRate},
-                AttestedPrograms, ComponentLoader, ComponentSelection, DeviceReader, ExecutionPath,
-                ExecutionPlanner, LoadPools, MachineReading, PlannedMethod, ResidencyStore,
-                ResolvedNumericalProfile, ResourceDomainId, ResourcePlanner, TuningContext,
-                TuningSettings, UnpreparedUnits, UnreportedTuning,
+                ComponentSelection, ExecutionPath, ExecutionPlanner, PlannedMethod,
             };
             use magnitude_state::KvCodec;
-            use seismic::{BackendName, Charges};
-            use std::rc::Rc;
+            use seismic::BackendName;
 
             let hidden = self.def.decoder.hidden;
             let vocab = self.def.decoder.vocabulary;
@@ -3590,7 +3849,13 @@ mod tests {
                     .load()
                     .sliced_for_rank(&shard_plan, rank, &resolve_enc)
                     .unwrap();
-                staged.push((rank, device, base_draft, sharded_def, sharded_load));
+                staged.push((
+                    rank,
+                    device,
+                    Box::new(base_draft),
+                    Box::new(sharded_def),
+                    Box::new(sharded_load),
+                ));
             }
             let out_role = magnitude_family_contracts::WeightRole {
                 scope: magnitude_family_contracts::WeightScope::Target,
@@ -3608,131 +3873,18 @@ mod tests {
             for ((rank, device, base_draft, sharded_def, sharded_load), rv) in
                 staged.into_iter().zip(rvs)
             {
-                let state_plan = plan_sharded_state(
-                    &sharded_def,
-                    &sharded_load,
-                    KvCodec::Dense,
-                    context_len as u64,
-                    1u64 << 28,
-                )
-                .unwrap();
-                let draft = base_draft
-                    .with_sharded_load(&sharded_def, sharded_load.clone())
-                    .unwrap();
-                let charges = Charges::tally(&device);
-                let prep_def = definition_for_readout_prepare(&sharded_def, rv).unwrap();
-                let mut attested = AttestedPrograms::prepare_draft(
-                    &draft,
-                    &charges,
-                    TuningContext {
-                        definition: &prep_def,
-                        weights: pkg.as_ref(),
-                        observer: &UnreportedTuning,
-                        cache: None,
-                        numerical_profile: &ResolvedNumericalProfile::standard(),
-                        settings: TuningSettings::STANDARD,
-                    },
-                    UnpreparedUnits::ServeDefaults,
-                )
-                .unwrap();
-                let max_cells = draft.policy().limits().max_image_cells;
-                if rank == 0 && with_vision {
-                    attested
-                        .prepare_vision_graphs(&device, draft.load(), &sharded_def, max_cells)
-                        .unwrap();
-                }
-                let resources = ResourcePlanner::plan_sharded(state_plan.clone()).unwrap();
-                let exec_plan = draft.admit(resources).unwrap();
-                let attested_rc = Rc::new(attested);
-                let reader = DeviceReader::open(
-                    Rc::new(MachineReading::new(Rc::new(
-                        seismic::Devices::discover(&[]).unwrap(),
-                    ))),
-                    ReleaseRate::of_machine(None),
-                    Rc::new(device.clone()),
-                )
-                .unwrap();
-                let scope = magnitude_executor::memory::ledger::Ledgers::for_mesh_rank();
-                let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
-                    &scope,
-                    &device,
-                    Arc::new(LoadShape { stores: Vec::new() }),
-                ));
-                let _own = ledgers.changes().own();
-                let pools =
-                    LoadPools::open_at(&device, &ledgers, Some(&reading), &exec_plan).unwrap();
-                let domain_id = ResourceDomainId::new(format!("owner-mm-{rank}")).unwrap();
-                let vision = if rank == 0 && with_vision {
-                    let vstore = ResidencyStore::for_component(
-                        Rc::new(device.clone()),
-                        Rc::clone(&attested_rc),
-                        exec_plan.clone(),
-                        domain_id.clone(),
-                        ledgers.changes().clone(),
-                        pools.clone(),
-                    )
-                    .unwrap();
-                    let loader = ComponentLoader::vision(
-                        vstore,
-                        Rc::new(sharded_def.clone()),
-                        Arc::clone(&pkg),
-                    )
-                    .unwrap();
-                    Some(
-                        ShardedVisionRuntime::new(
-                            loader,
-                            &attested_rc,
-                            &sharded_def,
-                            domain_id.clone(),
-                            max_cells,
-                        )
-                        .unwrap(),
-                    )
-                } else {
-                    None
-                };
-                let host_tables = ledgers
-                    .changes()
-                    .back(|c| {
-                        ledgers.claim_at(
-                            &c,
-                            &reading,
-                            &device,
-                            CommittedKind::Component,
-                            ClaimDemand::default(),
-                        )
-                    })
-                    .unwrap();
-                let mut store = ResidencyStore::for_component(
-                    Rc::new(device.clone()),
-                    Rc::clone(&attested_rc),
-                    exec_plan,
-                    domain_id,
-                    ledgers.changes().clone(),
-                    pools,
-                )
-                .unwrap();
-                let resident = store
-                    .load_target_without_bank(
-                        &charges,
-                        &sharded_def,
-                        pkg.as_ref(),
-                        &host_tables,
-                        Box::new(|_, _| {}),
-                    )
-                    .unwrap();
-                inits.push(ShardedRankInit {
+                let init = Self::build_rank_init(
                     rank,
                     device,
-                    definition: sharded_def,
-                    load_plan: sharded_load,
-                    resident,
-                    attested: attested_rc,
-                    state_plan,
-                    readout_vocab: rv,
-                    vision,
-                    drafter: None,
-                });
+                    base_draft,
+                    sharded_def,
+                    sharded_load,
+                    rv,
+                    &pkg,
+                    with_vision,
+                    context_len,
+                );
+                inits.push(*init);
             }
             Box::new(
                 ShardedMeshExecutor::load(device_group, shard_plan, inits, context_len).unwrap(),

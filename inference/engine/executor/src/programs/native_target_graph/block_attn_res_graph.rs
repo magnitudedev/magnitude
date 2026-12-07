@@ -4416,6 +4416,425 @@ fn enqueue_pass_transition(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+fn enqueue_bar_rel_bias(
+    prepared: &PreparedBlockAttnRes,
+    weights: &HashMap<WeightRole, BoundWeight>,
+    graph: &mut seismic::NativeGraph,
+    sc: &mut StaticCollector<'_, '_>,
+    attn: &magnitude_family_contracts::Attention,
+    attn_scope: WeightScope,
+    m: u64,
+    xq_norm: &seismic::WorkflowTensorView,
+    fused_r_v: Option<&seismic::WorkflowTensorView>,
+    fused_r_ready: Option<(WorkflowTensor, WorkflowTensor, WorkflowTensor)>,
+    coords: &NativePort,
+    log_floor: f32,
+    log_alpha: f32,
+) -> Result<
+    (
+        WorkflowTensor,
+        Option<WorkflowTensor>,
+        Option<seismic::WorkflowTensorView>,
+        WorkflowTensor,
+    ),
+    String,
+> {
+    let mut r_3d_view: Option<seismic::WorkflowTensorView> = None;
+    let (rel_bias_t, rel_query_opt, rel_proj_t) = if let Some((rb, rq, rp)) = fused_r_ready {
+        (rb, Some(rq), rp)
+    } else if let Some(RelativeBias {
+        d_rel,
+        rel_clip,
+        ..
+    }) = &attn.relative_bias
+    {
+        let w_rb = weights
+            .get(&WeightRole {
+                scope: attn_scope,
+                kind: WeightKind::RelativeBiasProjection,
+            })
+            .ok_or("missing RelativeBiasProjection")?;
+        let r_3d = match fused_r_v {
+            Some(rv) => rv.reshape(&[m, attn.heads, *d_rel]),
+            None => {
+                let w_r = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::RelativeQuery,
+                    })
+                    .ok_or("missing RelativeQuery")?;
+                enqueue_project(
+                    prepared,
+                    graph,
+                    sc,
+                    m,
+                    xq_norm.into(),
+                    prepared.activation,
+                    w_r,
+                    prepared.activation,
+                )?
+                .reshape(&[m, attn.heads, *d_rel])
+            }
+        };
+        if w_rb.element() == prepared.activation {
+            let r_ready: Option<WorkflowTensor> = match rel_clip {
+                HeadNorm::L2Clip {
+                    threshold,
+                    epsilon,
+                    scale,
+                } => {
+                    let sc_port = if scale.is_some() {
+                        let w = weights
+                            .get(&WeightRole {
+                                scope: attn_scope,
+                                kind: WeightKind::RelativeQueryNorm,
+                            })
+                            .ok_or("missing RelativeQueryNorm")?;
+                        sc.bind_tensor(graph, &w.tensor)?
+                    } else {
+                        sc.bind_empty(graph, Element::f32(), &[0, *d_rel])?
+                    };
+                    Some(
+                        graph
+                            .enqueue(
+                                &prepared.head_l2_clip,
+                                head_l2_clip::WorkflowArgs {
+                                    x: (&r_3d).into(),
+                                    scale: sc_port.tensor().into(),
+                                    coordinates: coords.tensor().into(),
+                                    threshold: (*threshold as f32).into(),
+                                    epsilon: (*epsilon as f32).into(),
+                                    log_floor: log_floor.into(),
+                                    log_alpha: log_alpha.into(),
+                                },
+                            )
+                            .map_err(|e| format!("enqueue R head_l2_clip: {e}"))?
+                            .value,
+                    )
+                }
+                _ => {
+                    r_3d_view = Some(r_3d);
+                    None
+                }
+            };
+            let empty_rb = sc.bind_empty(graph, Element::f32(), &[m, attn.heads, 0])?;
+            let wrb_port = sc.bind_tensor(graph, &w_rb.tensor)?;
+            (empty_rb.tensor().clone(), r_ready, wrb_port.tensor().clone())
+        } else {
+            let (sc_port, r_threshold, r_epsilon, r_log_floor, r_log_alpha) = match rel_clip {
+                HeadNorm::L2Clip {
+                    threshold,
+                    epsilon,
+                    scale,
+                } => {
+                    let port = if scale.is_some() {
+                        let w = weights
+                            .get(&WeightRole {
+                                scope: attn_scope,
+                                kind: WeightKind::RelativeQueryNorm,
+                            })
+                            .ok_or("missing RelativeQueryNorm")?;
+                        sc.bind_tensor(graph, &w.tensor)?
+                    } else {
+                        sc.bind_empty(graph, Element::f32(), &[0, *d_rel])?
+                    };
+                    (port, *threshold as f32, *epsilon as f32, log_floor, log_alpha)
+                }
+                _ => (
+                    sc.bind_empty(graph, Element::f32(), &[0, *d_rel])?,
+                    0.0f32,
+                    0.0f32,
+                    1.0f32,
+                    0.0f32,
+                ),
+            };
+            let rb_kernel = prepared
+                .rel_bias_projects
+                .get(&(prepared.activation, w_rb.element()))
+                .ok_or_else(|| {
+                    format!(
+                        "missing rel_bias_project kernel for ({:?}, {:?})",
+                        prepared.activation,
+                        w_rb.element()
+                    )
+                })?;
+            let wrb_port = sc.bind_tensor(graph, &w_rb.tensor)?;
+            let rb = graph
+                .enqueue(
+                    rb_kernel,
+                    rel_bias_project::WorkflowArgs {
+                        r: (&r_3d).into(),
+                        weight: wrb_port.tensor().into(),
+                        scale: sc_port.tensor().into(),
+                        coordinates: coords.tensor().into(),
+                        threshold: r_threshold.into(),
+                        epsilon: r_epsilon.into(),
+                        log_floor: r_log_floor.into(),
+                        log_alpha: r_log_alpha.into(),
+                    },
+                )
+                .map_err(|e| format!("enqueue rel_bias_project: {e}"))?
+                .value;
+            let empty_rq = sc.bind_empty(graph, prepared.activation, &[m, attn.heads, 0])?;
+            let empty_rp = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+            (rb, Some(empty_rq.tensor().clone()), empty_rp.tensor().clone())
+        }
+    } else {
+        let empty_rb = sc.bind_empty(graph, Element::f32(), &[m, attn.heads, 0])?;
+        let empty_rq = sc.bind_empty(graph, prepared.activation, &[m, attn.heads, 0])?;
+        let empty_rp = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+        (
+            empty_rb.tensor().clone(),
+            Some(empty_rq.tensor().clone()),
+            empty_rp.tensor().clone(),
+        )
+    };
+    Ok((rel_bias_t, rel_query_opt, r_3d_view, rel_proj_t))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_sharded_bar_attn_post(
+    bound_bar: &BoundBlockAttnRes,
+    b_idx: usize,
+    attn_sub: &magnitude_family_contracts::Sublayer,
+    attn_scope: WeightScope,
+    ffn_sub_opt: Option<&magnitude_family_contracts::Sublayer>,
+    ffn_scope: WeightScope,
+    sched: BarBlockSchedule,
+    layer_state: &BlockAttnResLayerState,
+    slab_banks: u32,
+    slots: u64,
+    m: u64,
+    h: u64,
+    norm_eps: f32,
+    scale_mix: f32,
+    norm_values: i32,
+    needs_bank_port: bool,
+    needs_cp_msgs_port: bool,
+    submission: SubmissionMode,
+    statics: &mut FamilyStatics,
+    all_plans: &mut Vec<NativeGraphPlan>,
+) -> Result<ShardedBarAttnPost, String> {
+    let prepared = &bound_bar.prepared;
+    let charges = &bound_bar.charges;
+    let device = charges.device();
+    let weights = &bound_bar.weights;
+    let schedule = &prepared.schedule;
+
+    // Build the replicated post-AllReduce graph: `attn_post_conv` or
+    // `stream_join` + commit into `sources_buf[attn_partial_out_slot]`
+    // and FFN `block_attn_res_mix`. (`attn_reduced_buf` is overwritten
+    // directly by `ReduceWriteMode::OverwriteDst` on the next step.)
+    let mut post_graph = device.native_graph();
+    let mut post_sc = StaticCollector::new(
+        charges,
+        &bound_bar.fused_proj_cache,
+        &bound_bar.empty_tensor_cache,
+        statics,
+    );
+    let mut post_sources = post_graph
+        .port(Element::f32(), &[schedule.max_sources, m, h])
+        .map_err(|e| e.to_string())?;
+    let post_attn_reduced = post_graph
+        .port(Element::f32(), &[m, h])
+        .map_err(|e| e.to_string())?;
+    let post_bank_buf = if needs_bank_port {
+        Some(
+            post_graph
+                .port(Element::f32(), &[schedule.max_bank, m, h])
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let post_cp_msgs_buf = if needs_cp_msgs_port {
+        Some(
+            post_graph
+                .port(Element::f32(), &[schedule.max_pass_cp_queries, m, h])
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (p_cs, p_cstop, p_cpb, p_cpt, p_cnb) = if attn_sub.post_conv.is_some() {
+        (
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots + 1, 2])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+            Some(
+                post_graph
+                    .port(Element::i32(), &[slots])
+                    .map_err(|e| e.to_string())?,
+            ),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
+    let post_attn_conv_win = if let Some(post_conv) = &attn_sub.post_conv {
+        let accumulate = match attn_sub.output {
+            OutputForm::BlockCommit => false,
+            OutputForm::Residual => {
+                if sched.attn_partial_in_slot != sched.attn_partial_out_slot {
+                    return Err(format!(
+                        "Residual attention partial slot mismatch: in={} out={}",
+                        sched.attn_partial_in_slot, sched.attn_partial_out_slot
+                    ));
+                }
+                true
+            }
+            _ => return Err("unsupported attention OutputForm".into()),
+        };
+        let cw = weights
+            .get(&WeightRole {
+                scope: attn_scope,
+                kind: WeightKind::PostShortConv,
+            })
+            .ok_or("missing attn PostShortConv")?;
+        let win_t = layer_state
+            .attn_post_conv_window
+            .as_ref()
+            .ok_or("missing attn_post_conv_window")?;
+        let mut win = post_graph
+            .port(win_t.element(), win_t.extents())
+            .map_err(|e| e.to_string())?;
+        let mut dst_slot = post_sources
+            .tensor_mut()
+            .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+            .reshape(&[m, h]);
+        enqueue_conv_into(
+            prepared,
+            &mut post_graph,
+            &mut post_sc,
+            post_attn_reduced.tensor().into(),
+            true,
+            &cw.tensor,
+            None,
+            &mut win,
+            (&mut dst_slot).into(),
+            accumulate,
+            post_conv.residual_scale as f32,
+            slab_banks,
+            p_cs.as_ref().unwrap(),
+            p_cstop.as_ref().unwrap(),
+            p_cpb.as_ref().unwrap(),
+            p_cpt.as_ref().unwrap(),
+            p_cnb.as_ref().unwrap(),
+            m,
+            post_conv.kernel_size,
+            true,
+        )?;
+        Some(win)
+    } else {
+        let prev_p = match attn_sub.output {
+            OutputForm::BlockCommit => None,
+            OutputForm::Residual => Some(
+                post_sources
+                    .tensor()
+                    .slice_leading(sched.attn_partial_in_slot, sched.attn_partial_in_slot + 1)
+                    .reshape(&[m, h]),
+            ),
+            _ => return Err("unsupported attention OutputForm".into()),
+        };
+        let joined = match &prev_p {
+            None => post_attn_reduced.tensor().clone(),
+            Some(prev_p) => {
+                let empty_inj = post_sc.bind_empty(&mut post_graph, Element::f32(), &[m, 0])?;
+                post_graph
+                    .enqueue(
+                        &prepared.stream_join,
+                        stream_join::WorkflowArgs {
+                            residual: prev_p.into(),
+                            y: post_attn_reduced.tensor().into(),
+                            inject: empty_inj.tensor().into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue sharded attn stream_join: {e}"))?
+                    .value
+            }
+        };
+        let mut dst_slot = post_sources
+            .tensor_mut()
+            .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+            .reshape(&[m, h]);
+        post_graph
+            .enqueue(
+                &prepared.f32_copy,
+                feature_copy::WorkflowArgs {
+                    input: (&joined).into(),
+                    out: (&mut dst_slot).into(),
+                },
+            )
+            .map_err(|e| format!("enqueue sharded attn partial store: {e}"))?;
+        None
+    };
+
+    let (post_ffn_in_buf, post_ffn_in_is_3d) = if let Some(ffn_sub) = ffn_sub_opt {
+        let (port, is_3d) = enqueue_ffn_mix_port(
+            prepared,
+            weights,
+            &mut post_graph,
+            &mut post_sc,
+            &post_sources,
+            post_bank_buf.as_ref(),
+            post_cp_msgs_buf.as_ref().map(|p| p.tensor()),
+            None,
+            ffn_sub,
+            ffn_scope,
+            sched,
+            m,
+            h,
+            norm_eps,
+            scale_mix,
+            norm_values,
+        )?;
+        (Some(port), is_3d)
+    } else {
+        (None, false)
+    };
+    let post_plan = crate::programs::graph::seal_plan_with_mode(post_graph, submission)
+        .map_err(|e| format!("seal sharded block {b_idx} attn_post: {e}"))?;
+    let post_bound =
+        post_sc.finish_bind(&post_plan, &format!("sharded block {b_idx} attn_post"))?;
+    all_plans.push(post_plan.clone());
+
+    Ok(ShardedBarAttnPost {
+        plan: post_plan,
+        bound: post_bound,
+        sources_buf: post_sources,
+        bank_buf: post_bank_buf,
+        cp_msgs_buf: post_cp_msgs_buf,
+        attn_reduced_buf: post_attn_reduced,
+        attn_post_conv_window: post_attn_conv_win,
+        conv_segments: p_cs,
+        conv_stop: p_cstop,
+        conv_prev_bank: p_cpb,
+        conv_prev_tape: p_cpt,
+        conv_next_bank: p_cnb,
+        ffn_in_buf: post_ffn_in_buf,
+        ffn_in_is_3d: post_ffn_in_is_3d,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn build_bound_attn_and_mix(
     bound_bar: &BoundBlockAttnRes,
     decoder: &Decoder,
@@ -5155,145 +5574,21 @@ fn build_bound_attn_and_mix(
             // `attention_rel_bias` whenever `w_rb` is in the activation dtype (32 KB/layer
             // L1/L2-resident, eliminating `rel_bias_project` and `[M, H, 1024]` F32 DRAM
             // materialization); fall back to precomputed `rel_bias_project` otherwise.
-            let mut r_3d_view: Option<seismic::WorkflowTensorView> = None;
-            let (rel_bias_t, rel_query_opt, rel_proj_t): (
-                WorkflowTensor,
-                Option<WorkflowTensor>,
-                WorkflowTensor,
-            ) = if let Some((rb, rq, rp)) = fused_r_ready {
-                (rb, Some(rq), rp)
-            } else if let Some(RelativeBias {
-                d_rel,
-                rel_clip,
-                ..
-            }) = &attn.relative_bias
-            {
-                let w_rb = weights
-                    .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeBiasProjection })
-                    .ok_or("missing RelativeBiasProjection")?;
-                let r_3d = match &fused_r_v {
-                    Some(rv) => rv.reshape(&[m, attn.heads, *d_rel]),
-                    None => {
-                        let w_r = weights
-                            .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQuery })
-                            .ok_or("missing RelativeQuery")?;
-                        enqueue_project(
-                            prepared,
-                            &mut graph,
-                            &mut sc,
-                            m,
-                            (&xq_norm).into(),
-                            prepared.activation,
-                            w_r,
-                            prepared.activation,
-                        )?
-                        .reshape(&[m, attn.heads, *d_rel])
-                    }
-                };
-                if w_rb.element() == prepared.activation {
-                    let r_ready: Option<WorkflowTensor> = match rel_clip {
-                        HeadNorm::L2Clip { threshold, epsilon, scale } => {
-                            let sc_port = if scale.is_some() {
-                                let w = weights
-                                    .get(&WeightRole {
-                                        scope: attn_scope,
-                                        kind: WeightKind::RelativeQueryNorm,
-                                    })
-                                    .ok_or("missing RelativeQueryNorm")?;
-                                sc.bind_tensor(&mut graph, &w.tensor)?
-                            } else {
-                                sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
-                            };
-                            Some(
-                                graph
-                                    .enqueue(
-                                        &prepared.head_l2_clip,
-                                        head_l2_clip::WorkflowArgs {
-                                            x: (&r_3d).into(),
-                                            scale: sc_port.tensor().into(),
-                                            coordinates: coords.tensor().into(),
-                                            threshold: (*threshold as f32).into(),
-                                            epsilon: (*epsilon as f32).into(),
-                                            log_floor: log_floor.into(),
-                                            log_alpha: log_alpha.into(),
-                                        },
-                                    )
-                                    .map_err(|e| format!("enqueue R head_l2_clip: {e}"))?
-                                    .value,
-                            )
-                        }
-                        _ => {
-                            r_3d_view = Some(r_3d);
-                            None
-                        }
-                    };
-                    let empty_rb = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
-                    let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
-                    (empty_rb.tensor().clone(), r_ready, wrb_port.tensor().clone())
-                } else {
-                    let (sc_port, r_threshold, r_epsilon, r_log_floor, r_log_alpha) = match rel_clip {
-                        HeadNorm::L2Clip { threshold, epsilon, scale } => {
-                            let port = if scale.is_some() {
-                                let w = weights
-                                    .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQueryNorm })
-                                    .ok_or("missing RelativeQueryNorm")?;
-                                sc.bind_tensor(&mut graph, &w.tensor)?
-                            } else {
-                                sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
-                            };
-                            (port, *threshold as f32, *epsilon as f32, log_floor, log_alpha)
-                        }
-                        _ => (
-                            sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?,
-                            0.0f32,
-                            0.0f32,
-                            1.0f32,
-                            0.0f32,
-                        ),
-                    };
-                    let rb_kernel = prepared
-                        .rel_bias_projects
-                        .get(&(prepared.activation, w_rb.element()))
-                        .ok_or_else(|| {
-                            format!(
-                                "missing rel_bias_project kernel for ({:?}, {:?})",
-                                prepared.activation,
-                                w_rb.element()
-                            )
-                        })?;
-                    let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
-                    let rb = graph
-                        .enqueue(
-                            rb_kernel,
-                            rel_bias_project::WorkflowArgs {
-                                r: (&r_3d).into(),
-                                weight: wrb_port.tensor().into(),
-                                scale: sc_port.tensor().into(),
-                                coordinates: coords.tensor().into(),
-                                threshold: r_threshold.into(),
-                                epsilon: r_epsilon.into(),
-                                log_floor: r_log_floor.into(),
-                                log_alpha: r_log_alpha.into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue rel_bias_project: {e}"))?
-                        .value;
-                    let empty_rq =
-                        sc.bind_empty(&mut graph, prepared.activation, &[m, attn.heads, 0])?;
-                    let empty_rp = sc.bind_empty(&mut graph, prepared.activation, &[0, 0])?;
-                    (rb, Some(empty_rq.tensor().clone()), empty_rp.tensor().clone())
-                }
-            } else {
-                let empty_rb = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
-                let empty_rq =
-                    sc.bind_empty(&mut graph, prepared.activation, &[m, attn.heads, 0])?;
-                let empty_rp = sc.bind_empty(&mut graph, prepared.activation, &[0, 0])?;
-                (
-                    empty_rb.tensor().clone(),
-                    Some(empty_rq.tensor().clone()),
-                    empty_rp.tensor().clone(),
-                )
-            };
+            let (rel_bias_t, rel_query_opt, r_3d_view, rel_proj_t) = enqueue_bar_rel_bias(
+                prepared,
+                weights,
+                &mut graph,
+                &mut sc,
+                attn,
+                attn_scope,
+                m,
+                &xq_norm,
+                fused_r_v.as_ref(),
+                fused_r_ready,
+                &coords,
+                log_floor,
+                log_alpha,
+            )?;
 
             // Dynamic or static sinks
             let sinks_t: WorkflowTensor = match &attn.sinks {
@@ -5428,202 +5723,28 @@ fn build_bound_attn_and_mix(
                 let bound = sc.finish_bind(&plan, &format!("sharded block {b_idx} attn_partial"))?;
                 all_plans.push(plan.clone());
 
-                // Build the replicated post-AllReduce graph: `attn_post_conv` or
-                // `stream_join` + commit into `sources_buf[attn_partial_out_slot]`
-                // and FFN `block_attn_res_mix`. (`attn_reduced_buf` is overwritten
-                // directly by `ReduceWriteMode::OverwriteDst` on the next step.)
-                let mut post_graph = device.native_graph();
-                let mut post_sc = StaticCollector::new(
-                    charges,
-                    &bound_bar.fused_proj_cache,
-                    &bound_bar.empty_tensor_cache,
+                let post = build_sharded_bar_attn_post(
+                    bound_bar,
+                    b_idx,
+                    attn_sub,
+                    attn_scope,
+                    ffn_sub_opt,
+                    ffn_scope,
+                    sched,
+                    layer_state,
+                    slab_banks,
+                    slots,
+                    m,
+                    h,
+                    norm_eps,
+                    scale_mix,
+                    norm_values,
+                    needs_bank_port,
+                    needs_cp_msgs_port,
+                    submission,
                     statics,
-                );
-                let mut post_sources = post_graph
-                    .port(Element::f32(), &[schedule.max_sources, m, h])
-                    .map_err(|e| e.to_string())?;
-                let post_attn_reduced = post_graph
-                    .port(Element::f32(), &[m, h])
-                    .map_err(|e| e.to_string())?;
-                let post_bank_buf = if needs_bank_port {
-                    Some(
-                        post_graph
-                            .port(Element::f32(), &[schedule.max_bank, m, h])
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                let post_cp_msgs_buf = if needs_cp_msgs_port {
-                    Some(
-                        post_graph
-                            .port(Element::f32(), &[schedule.max_pass_cp_queries, m, h])
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                let (p_cs, p_cstop, p_cpb, p_cpt, p_cnb) = if attn_sub.post_conv.is_some() {
-                    (
-                        Some(
-                            post_graph
-                                .port(Element::i32(), &[slots + 1, 2])
-                                .map_err(|e| e.to_string())?,
-                        ),
-                        Some(
-                            post_graph
-                                .port(Element::i32(), &[slots])
-                                .map_err(|e| e.to_string())?,
-                        ),
-                        Some(
-                            post_graph
-                                .port(Element::i32(), &[slots])
-                                .map_err(|e| e.to_string())?,
-                        ),
-                        Some(
-                            post_graph
-                                .port(Element::i32(), &[slots])
-                                .map_err(|e| e.to_string())?,
-                        ),
-                        Some(
-                            post_graph
-                                .port(Element::i32(), &[slots])
-                                .map_err(|e| e.to_string())?,
-                        ),
-                    )
-                } else {
-                    (None, None, None, None, None)
-                };
-                let post_attn_conv_win = if let Some(post_conv) = &attn_sub.post_conv {
-                    let accumulate = match attn_sub.output {
-                        OutputForm::BlockCommit => false,
-                        OutputForm::Residual => {
-                            if sched.attn_partial_in_slot != sched.attn_partial_out_slot {
-                                return Err(format!(
-                                    "Residual attention partial slot mismatch: in={} out={}",
-                                    sched.attn_partial_in_slot, sched.attn_partial_out_slot
-                                ));
-                            }
-                            true
-                        }
-                        _ => return Err("unsupported attention OutputForm".into()),
-                    };
-                    let cw = weights
-                        .get(&WeightRole {
-                            scope: attn_scope,
-                            kind: WeightKind::PostShortConv,
-                        })
-                        .ok_or("missing attn PostShortConv")?;
-                    let win_t = layer_state
-                        .attn_post_conv_window
-                        .as_ref()
-                        .ok_or("missing attn_post_conv_window")?;
-                    let mut win = post_graph
-                        .port(win_t.element(), win_t.extents())
-                        .map_err(|e| e.to_string())?;
-                    let mut dst_slot = post_sources
-                        .tensor_mut()
-                        .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
-                        .reshape(&[m, h]);
-                    enqueue_conv_into(
-                        prepared,
-                        &mut post_graph,
-                        &mut post_sc,
-                        post_attn_reduced.tensor().into(),
-                        true,
-                        &cw.tensor,
-                        None,
-                        &mut win,
-                        (&mut dst_slot).into(),
-                        accumulate,
-                        post_conv.residual_scale as f32,
-                        slab_banks,
-                        p_cs.as_ref().unwrap(),
-                        p_cstop.as_ref().unwrap(),
-                        p_cpb.as_ref().unwrap(),
-                        p_cpt.as_ref().unwrap(),
-                        p_cnb.as_ref().unwrap(),
-                        m,
-                        post_conv.kernel_size,
-                        true,
-                    )?;
-                    Some(win)
-                } else {
-                    let prev_p = match attn_sub.output {
-                        OutputForm::BlockCommit => None,
-                        OutputForm::Residual => Some(
-                            post_sources
-                                .tensor()
-                                .slice_leading(
-                                    sched.attn_partial_in_slot,
-                                    sched.attn_partial_in_slot + 1,
-                                )
-                                .reshape(&[m, h]),
-                        ),
-                        _ => return Err("unsupported attention OutputForm".into()),
-                    };
-                    let joined = match &prev_p {
-                        None => post_attn_reduced.tensor().clone(),
-                        Some(prev_p) => {
-                            let empty_inj =
-                                post_sc.bind_empty(&mut post_graph, Element::f32(), &[m, 0])?;
-                            post_graph
-                                .enqueue(
-                                    &prepared.stream_join,
-                                    stream_join::WorkflowArgs {
-                                        residual: prev_p.into(),
-                                        y: post_attn_reduced.tensor().into(),
-                                        inject: empty_inj.tensor().into(),
-                                    },
-                                )
-                                .map_err(|e| format!("enqueue sharded attn stream_join: {e}"))?
-                                .value
-                        }
-                    };
-                    let mut dst_slot = post_sources
-                        .tensor_mut()
-                        .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
-                        .reshape(&[m, h]);
-                    post_graph
-                        .enqueue(
-                            &prepared.f32_copy,
-                            feature_copy::WorkflowArgs {
-                                input: (&joined).into(),
-                                out: (&mut dst_slot).into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue sharded attn partial store: {e}"))?;
-                    None
-                };
-
-                let (post_ffn_in_buf, post_ffn_in_is_3d) = if let Some(ffn_sub) = ffn_sub_opt {
-                    let (port, is_3d) = enqueue_ffn_mix_port(
-                        prepared,
-                        weights,
-                        &mut post_graph,
-                        &mut post_sc,
-                        &post_sources,
-                        post_bank_buf.as_ref(),
-                        post_cp_msgs_buf.as_ref().map(|p| p.tensor()),
-                        None,
-                        ffn_sub,
-                        ffn_scope,
-                        sched,
-                        m,
-                        h,
-                        norm_eps,
-                        scale_mix,
-                        norm_values,
-                    )?;
-                    (Some(port), is_3d)
-                } else {
-                    (None, false)
-                };
-                let post_plan = crate::programs::graph::seal_plan_with_mode(post_graph, submission)
-                    .map_err(|e| format!("seal sharded block {b_idx} attn_post: {e}"))?;
-                let post_bound =
-                    post_sc.finish_bind(&post_plan, &format!("sharded block {b_idx} attn_post"))?;
-                all_plans.push(post_plan.clone());
+                    all_plans,
+                )?;
 
                 return Ok((
                     BoundBarAttnAndMix {
@@ -5654,22 +5775,7 @@ fn build_bound_attn_and_mix(
                         tap_buf,
                         attn_partial_out: Some(attn_partial),
                     },
-                    Some(ShardedBarAttnPost {
-                        plan: post_plan,
-                        bound: post_bound,
-                        sources_buf: post_sources,
-                        bank_buf: post_bank_buf,
-                        cp_msgs_buf: post_cp_msgs_buf,
-                        attn_reduced_buf: post_attn_reduced,
-                        attn_post_conv_window: post_attn_conv_win,
-                        conv_segments: p_cs,
-                        conv_stop: p_cstop,
-                        conv_prev_bank: p_cpb,
-                        conv_prev_tape: p_cpt,
-                        conv_next_bank: p_cnb,
-                        ffn_in_buf: post_ffn_in_buf,
-                        ffn_in_is_3d: post_ffn_in_is_3d,
-                    }),
+                    Some(post),
                 ));
             }
             // Commit or residual-add `attn_out` directly into `sources_buf[attn_partial_out_slot]`.
