@@ -10637,12 +10637,12 @@ fn a_streamed_route_assigns_its_misses_only_once_priced() {
     }
     // Priced, with a front row (STEP_FRONT): row 0 (exact) routes to
     // experts 1, 6, 2, 3 and row 1 (front) to 5, 6, 1, 4, best first (each
-    // row's residual names its own router column). Expert 5 is absent, the
-    // tier holding every other (7 stays unrouted here): the front row skips
-    // 5, which neither side serves. The assignment runs over the exact row
-    // alone, as at one row: its experts are the CPU's, the front row's
-    // choices of them too, and expert 4, which only the front row chose, is
-    // no part of it and stays in place across the link.
+    // row's residual names its own router column). Expert 5 is absent and
+    // expert 4 is host-tier-only (not in Tier-0 VRAM, not chosen by the exact
+    // row): the front row skips both 5 and 4 so front-only host-tier experts
+    // never trigger critical-path Phase A H2D transfers. The assignment runs
+    // over the exact row alone, as at one row: its experts are the CPU's, the
+    // front row's choices of them too.
     let m = 2u64;
     let preferred: [[i32; 4]; 2] = [[1, 6, 2, 3], [5, 6, 1, 4]];
     let mut residual = vec![0.0; (m * h) as usize];
@@ -10694,7 +10694,7 @@ fn a_streamed_route_assigns_its_misses_only_once_priced() {
     };
     assert_eq!((row_experts(0), row_experts(1)), (vec![1, 2, 3, 6], vec![1, 4, 5, 6]), "{:?}: routes", device.backend());
     let (records, sites): (Vec<i32>, Vec<i32>) =
-        routes.iter().map(|&expert| match expert { 5 => (-1, -1), 4 => (-2 - expert, -1), _ => (-1, expert) }).unzip();
+        routes.iter().map(|&expert| match expert { 4 | 5 => (-1, -1), _ => (-1, expert) }).unzip();
     assert_eq!(read_i32(&sources), magnitude_kernels::source_words(&records, &sites), "{:?}, a front row", device.backend());
 }
 

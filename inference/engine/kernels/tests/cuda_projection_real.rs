@@ -403,6 +403,7 @@ fn real_12b_physical_f16_projection_operands() {
             }),
             &Mapping {
                 int8: 0,
+                k64: 0,
                 ksplit: 4,
                 rotate: 1,
                 residency: 1,

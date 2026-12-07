@@ -1422,10 +1422,15 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     };
     // The next superblock's (or k-block's) loads are in flight while the
     // current one decodes; the first loads are issued before the source is
-    // ready. Under KBLOCK_PIPE each k-block is independent, so KSPLIT warps
-    // divide `kblocks` directly instead of whole 4-kblock superblocks.
-    const u64 kblock_begin = KBLOCK_PIPE ? kblocks * part / KSPLIT : 4 * begin;
-    const u64 kblock_end = KBLOCK_PIPE
+    // ready. Only dense weights (which have no 256-value superblock and always
+    // take KBLOCK_PIPE regardless of NB or Gathered<W>) divide `kblocks`
+    // directly across KSPLIT warps; packed weights always divide whole
+    // superblocks so register-staging choices (KBlockPipe vs DoubleSuper) never
+    // perturb reduction order between full/gathered or M=1..8/M=9..16 GEMVs.
+    constexpr bool SPLIT_KBLOCKS =
+        !S8 && KBLOCK_PIPE && WA::DENSE && (Same<WB, NoWeight>::value || WB::DENSE);
+    const u64 kblock_begin = SPLIT_KBLOCKS ? kblocks * part / KSPLIT : 4 * begin;
+    const u64 kblock_end = SPLIT_KBLOCKS
                                ? (tile0 < tiles ? kblocks * (part + 1) / KSPLIT : kblock_begin)
                                : (begin < end ? (4 * end < kblocks ? 4 * end : kblocks) : kblock_begin);
     typename element::Select<KBLOCK_PIPE, KStage, Stage>::type current;
@@ -3899,7 +3904,7 @@ template <class Shape, class WA, class WB, bool S8, bool FP4 = false, bool MXFP8
 // One warp's multiply of a single-stream 16-bit dense staged k-block `stage`:
 // loads and converts B fragments once per k16 step, streams each live A tile
 // one `mi` at a time to eliminate fragment spills, and (for OpF16) accumulates
-// into caller-held FP16 registers widened every 4 k-blocks (256 products) into
+// into caller-held FP16 registers widened each k-block (64 products) into
 // FP32 `acc`.
 template <class Shape, class Operands = SemanticGemmOperands, class Weights, class HAcc>
 __device__ __forceinline__ void gemm_multiply_dense_step(
@@ -4848,10 +4853,8 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
             gemm_multiply_mxfp8<Shape>(acc, weights, stage, index, warp, lane, live_tiles);
         else if constexpr (Weights::STAGE_DENSE) {
             gemm_multiply_dense_step<Shape, Operands>(acc, dense_hacc, weights, stage, warp, lane, live_tiles);
-            if constexpr (DENSE_F16_ACC) {
-                if ((index & 3ull) == 3ull || index + 1ull == kblocks)
-                    gemm_widen_dense_f16_acc<Shape>(acc, dense_hacc, live_tiles);
-            }
+            if constexpr (DENSE_F16_ACC)
+                gemm_widen_dense_f16_acc<Shape>(acc, dense_hacc, live_tiles);
         } else
             gemm_multiply<Shape, Operands>(acc, weights, stage, index, warp, lane, live_tiles);
     };
