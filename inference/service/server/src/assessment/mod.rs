@@ -767,11 +767,16 @@ impl ManagedModelAssessments {
                 context_choice,
             };
         }
-        if self.assessor.awaits_explore_drafter_fit(&subject) {
+        if self.assessor.awaits_drafter_fit(&subject) {
             return AssessmentTarget {
                 key: AssessmentWorkKey(
-                    serde_json::to_string(&(&subject, &profile, "awaiting explore drafter fit"))
-                        .expect("assessment target identity is serializable"),
+                    serde_json::to_string(&(
+                        &subject,
+                        &profile,
+                        context_choice,
+                        "awaiting drafter fit",
+                    ))
+                    .expect("assessment target identity is serializable"),
                 ),
                 entry: ModelAssessmentEntry {
                     subject,

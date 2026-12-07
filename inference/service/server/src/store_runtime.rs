@@ -1067,15 +1067,26 @@ impl LocalModels for SwappableRuntime {
     ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
         let active = self.active();
         Self::run_detached(async move {
-            let previous_contexts: std::collections::BTreeMap<ModelId, ContextChoice> = active
-                .model_services
-                .local
-                .configuration()
-                .await
+            let previous_config = active.model_services.local.configuration().await.ok();
+            let previous_contexts: std::collections::BTreeMap<ModelId, ContextChoice> =
+                previous_config
+                    .as_ref()
+                    .map(|cfg| {
+                        cfg.contexts
+                            .iter()
+                            .map(|entry| (entry.model_id.clone(), entry.context))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let previous_drafters: std::collections::BTreeMap<
+                ModelId,
+                magnitude_service_contracts::models::DrafterChoice,
+            > = previous_config
+                .as_ref()
                 .map(|cfg| {
-                    cfg.contexts
-                        .into_iter()
-                        .map(|entry| (entry.model_id, entry.context))
+                    cfg.drafters
+                        .iter()
+                        .map(|entry| (entry.model_id.clone(), entry.drafter.clone()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1085,7 +1096,15 @@ impl LocalModels for SwappableRuntime {
                 .iter()
                 .map(|entry| (entry.model_id.clone(), entry.context))
                 .collect();
-            let mut changed_models = std::collections::BTreeSet::new();
+            let next_drafters: std::collections::BTreeMap<
+                ModelId,
+                magnitude_service_contracts::models::DrafterChoice,
+            > = updated
+                .drafters
+                .iter()
+                .map(|entry| (entry.model_id.clone(), entry.drafter.clone()))
+                .collect();
+            let mut changed_context_models = std::collections::BTreeSet::new();
             for (model_id, choice) in &previous_contexts {
                 if next_contexts
                     .get(model_id)
@@ -1093,7 +1112,7 @@ impl LocalModels for SwappableRuntime {
                     .unwrap_or(ContextChoice::Auto)
                     != *choice
                 {
-                    changed_models.insert(model_id.clone());
+                    changed_context_models.insert(model_id.clone());
                 }
             }
             for (model_id, choice) in &next_contexts {
@@ -1103,10 +1122,34 @@ impl LocalModels for SwappableRuntime {
                     .unwrap_or(ContextChoice::Auto)
                     != *choice
                 {
-                    changed_models.insert(model_id.clone());
+                    changed_context_models.insert(model_id.clone());
                 }
             }
-            for model_id in changed_models {
+            let mut drafter_refresh_models = changed_context_models.clone();
+            for (model_id, previous_drafter) in &previous_drafters {
+                let next_drafter = next_drafters
+                    .get(model_id)
+                    .cloned()
+                    .unwrap_or(magnitude_service_contracts::models::DrafterChoice::Auto);
+                if next_drafter == magnitude_service_contracts::models::DrafterChoice::Auto
+                    && *previous_drafter != next_drafter
+                {
+                    drafter_refresh_models.insert(model_id.clone());
+                }
+            }
+            for model_id in &changed_context_models {
+                active.instances.cancel_optimizations_for(model_id);
+            }
+            for model_id in &drafter_refresh_models {
+                if let Err(error) = active.candidates.refresh_context_drafter_fit(model_id).await {
+                    tracing::warn!(
+                        model.id = %model_id.as_str(),
+                        %error,
+                        "synchronous context drafter fit refresh failed"
+                    );
+                }
+            }
+            for model_id in changed_context_models {
                 active.instances.cancel_optimizations_for(&model_id);
                 active.instances.release_idle_model(model_id).await;
             }

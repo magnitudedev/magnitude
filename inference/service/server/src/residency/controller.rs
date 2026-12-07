@@ -219,17 +219,17 @@ impl ModelInstances {
     /// it would serve. A model whose assessment failed, or a service without an assessment pool,
     /// serves the full context, guarded only by the engine's own resource plan.
     async fn serving_target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let (target, drafter_choice) = self.target(model_id)?;
+        let (target, _) = self.target(model_id)?;
         let Some(assessments) = self.assessments.get() else {
             return Ok(target);
         };
-        let expected_choice = self
-            .environment
-            .model_variants
-            .model_context_choice(&target.model_id);
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
+            let expected_choice = self
+                .environment
+                .model_variants
+                .model_context_choice(&target.model_id);
             let snapshot = assessments.snapshot().await?;
             match served_profile(
                 &snapshot,
@@ -238,13 +238,25 @@ impl ModelInstances {
                 expected_choice,
             ) {
                 ServedProfile::Served(profile) => {
+                    // Re-read the serving configuration after assessment settles so any
+                    // automatic drafter shedding/restoration for `expected_choice` that landed
+                    // while waiting is reflected in the loaded bundle.
+                    let (fresh_target, fresh_drafter_choice) = self.target(model_id)?;
+                    if self
+                        .environment
+                        .model_variants
+                        .model_context_choice(&fresh_target.model_id)
+                        != expected_choice
+                    {
+                        continue;
+                    }
                     return Ok(residency_target(
-                        target.model_id,
+                        fresh_target.model_id,
                         ModelServingConfiguration {
                             profile,
-                            ..target.configuration
+                            ..fresh_target.configuration
                         },
-                        drafter_choice,
+                        fresh_drafter_choice,
                     ));
                 }
                 ServedProfile::Refused(refusal) => return Err(refusal),

@@ -59,6 +59,7 @@ pub struct CustomModelFacts<'a> {
     pub name: Option<&'a str>,
     pub architecture: Option<&'a str>,
     pub base_models: &'a [GgufBaseModel],
+    pub context_choice: ContextChoice,
 }
 
 /// A local model's lineage hint, license, its automatic drafter candidates (every candidate the
@@ -107,22 +108,48 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
     fn knows(&self, _model: &CustomModelFacts<'_>) -> bool {
         true
     }
+    /// Whether the local automatic-drafter fit for `(model_id, target_id, context_choice)` has
+    /// been evaluated (or failed evaluation) so assessment will not read a stale `Auto` drafter
+    /// decision from another context choice.
+    fn knows_local_drafter_fit(
+        &self,
+        _model_id: &ModelId,
+        _target_id: &str,
+        _context_choice: ContextChoice,
+    ) -> bool {
+        true
+    }
     /// The bytes a drafter reference names, when known, so a copy of them anywhere on this
     /// computer is used as that drafter.
     fn drafter_content(&self, _reference: &DrafterReference) -> Option<DrafterContent> {
         None
     }
-    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine,
-    /// when withheld.
-    fn explore_drafter_withheld_reason(&self, _model_id: &ModelId) -> Option<DrafterWithheldReason> {
+    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine at
+    /// `context_choice`, when withheld.
+    fn explore_drafter_withheld_reason(
+        &self,
+        _model_id: &ModelId,
+        _context_choice: ContextChoice,
+    ) -> Option<DrafterWithheldReason> {
         None
     }
-    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
-    fn explore_drafter_withheld(&self, model_id: &ModelId) -> bool {
-        self.explore_drafter_withheld_reason(model_id).is_some()
+    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine at
+    /// `context_choice`.
+    fn explore_drafter_withheld(
+        &self,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.explore_drafter_withheld_reason(model_id, context_choice)
+            .is_some()
     }
-    /// Whether `explore_drafter_withheld` answers from knowledge rather than before fit completed.
-    fn knows_explore_drafter_fit(&self, _model_id: &ModelId) -> bool {
+    /// Whether `explore_drafter_withheld` answers from knowledge at `context_choice` rather than
+    /// before fit completed.
+    fn knows_explore_drafter_fit(
+        &self,
+        _model_id: &ModelId,
+        _context_choice: ContextChoice,
+    ) -> bool {
         true
     }
 }
@@ -250,11 +277,12 @@ impl ModelDomainResolver {
         &self,
         model_id: &ModelId,
     ) -> Option<DrafterWithheldReason> {
+        let context_choice = self.model_context_choice(model_id);
         self.local
             .enrichment
             .read()
             .ok()
-            .and_then(|enrichment| enrichment.explore_drafter_withheld_reason(model_id))
+            .and_then(|enrichment| enrichment.explore_drafter_withheld_reason(model_id, context_choice))
     }
 
     /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
@@ -262,12 +290,28 @@ impl ModelDomainResolver {
         self.explore_drafter_withheld_reason(model_id).is_some()
     }
 
-    /// Whether a not-yet-installed Explore model's drafter fit is known yet.
+    /// Whether a not-yet-installed Explore model's drafter fit is known yet for its current
+    /// configured context choice.
     pub fn knows_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
+        let context_choice = self.model_context_choice(model_id);
         self.local
             .enrichment
             .read()
-            .map(|enrichment| enrichment.knows_explore_drafter_fit(model_id))
+            .map(|enrichment| enrichment.knows_explore_drafter_fit(model_id, context_choice))
+            .unwrap_or(true)
+    }
+
+    /// Whether an installed model's local automatic-drafter fit is known for `(target_id, context_choice)`.
+    pub fn knows_local_drafter_fit(
+        &self,
+        model_id: &ModelId,
+        target_id: &str,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.local
+            .enrichment
+            .read()
+            .map(|enrichment| enrichment.knows_local_drafter_fit(model_id, target_id, context_choice))
             .unwrap_or(true)
     }
 
@@ -364,6 +408,25 @@ impl ModelDomainResolver {
                         )
                 })
             && !self.knows_explore_drafter_fit(model_id)
+    }
+
+    /// Whether assessing `subject` should wait for its automatic drafter fit at the current
+    /// context choice to finish first (both installed `DrafterChoice::Auto` models and
+    /// not-yet-installed Explore models with speculative drafters).
+    pub fn awaits_drafter_fit(&self, subject: &ModelAssessmentSubject) -> bool {
+        let model_id = subject.model_id();
+        if let Ok(configuration) = self.custom_serving_configuration(model_id) {
+            if self.drafter_choice(model_id).ok() != Some(DrafterChoice::Auto) {
+                return false;
+            }
+            let target_id = match &configuration.bundle {
+                ServableModelBundle::Standalone { package }
+                | ServableModelBundle::SpeculativeDecoding { target: package, .. } => &package.id.0,
+            };
+            let context_choice = self.model_context_choice(model_id);
+            return !self.knows_local_drafter_fit(model_id, target_id, context_choice);
+        }
+        self.awaits_explore_drafter_fit(subject)
     }
 
     /// Why `model_id` is currently withheld from using its recommended drafter, if withheld.
@@ -1313,6 +1376,7 @@ impl ModelContext<'_> {
             .map(|definition| Some(definition.variant_label.clone()))
             .or_else(|| inspected.as_ref().map(|known| Some(known.variant_label.clone())))
             .unwrap_or(variant_label);
+        let context_choice = self.context_choice(&model_id);
         let facts = CustomModelFacts {
             model_id: &model_id,
             origin: &origin,
@@ -1326,6 +1390,7 @@ impl ModelContext<'_> {
             name: evidence.name.as_deref(),
             architecture: evidence.architecture.as_deref(),
             base_models: &evidence.base_models,
+            context_choice,
         };
         let enriched = enrichment.enrich(&facts);
         let enrichment_known = enrichment.knows(&facts);
@@ -6295,7 +6360,11 @@ mod tests {
         fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
             CustomModelEnrichmentResult::default()
         }
-        fn knows_explore_drafter_fit(&self, _model_id: &ModelId) -> bool {
+        fn knows_explore_drafter_fit(
+            &self,
+            _model_id: &ModelId,
+            _context_choice: ContextChoice,
+        ) -> bool {
             false
         }
     }

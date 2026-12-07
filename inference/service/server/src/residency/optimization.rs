@@ -380,13 +380,18 @@ async fn prepare(
 ) -> Result<Preparation, ModelOperationFailure> {
     let mut configuration = environment.model_variants.serving_configuration(model_id)?;
     if let Some(assessments) = assessments.get() {
-        let expected_choice = environment.model_variants.model_context_choice(model_id);
         let mut changes = assessments.watch();
         let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
         loop {
+            let expected_choice = environment.model_variants.model_context_choice(model_id);
             let snapshot = assessments.snapshot().await?;
             match served_profile(&snapshot, model_id, &configuration.profile, expected_choice) {
                 ServedProfile::Served(profile) => {
+                    configuration = environment.model_variants.serving_configuration(model_id)?;
+                    if environment.model_variants.model_context_choice(model_id) != expected_choice
+                    {
+                        continue;
+                    }
                     configuration.profile = profile;
                     break;
                 }
