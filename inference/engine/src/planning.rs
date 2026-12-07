@@ -22,7 +22,9 @@ use magnitude_scheduler::ServiceLimits;
 use seismic::Devices;
 use std::fmt;
 
-pub use magnitude_executor::mesh::sharded_mesh_unsupported_output_form;
+pub use magnitude_executor::mesh::{
+    sharded_mesh_unsupported_feature, sharded_mesh_unsupported_output_form,
+};
 pub use magnitude_executor::platform::same_device_model;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1194,17 +1196,59 @@ fn attention_storage_keys(
     [q, o]
 }
 
-fn visit_block_operators<'a>(
+fn attention_layer_geometry(
+    attn: &magnitude_family_contracts::Attention,
+) -> magnitude_cost_model::AttentionLayerGeometry {
+    let (query_row_stride, query_keys_absorbed) = match &attn.query_keys {
+        magnitude_family_contracts::QueryKeys::Direct => {
+            let mult = if matches!(
+                attn.gate,
+                magnitude_family_contracts::AttentionGate::Interleaved { .. }
+            ) {
+                2
+            } else {
+                1
+            };
+            (attn.width.saturating_mul(mult), false)
+        }
+        magnitude_family_contracts::QueryKeys::Absorbed { width, .. } => (*width, true),
+    };
+    let grouped_output = match &attn.output {
+        magnitude_family_contracts::OutputProjection::Full(_) => None,
+        magnitude_family_contracts::OutputProjection::GroupedLowRank { groups, rank, .. } => {
+            Some((*groups, *rank))
+        }
+    };
+    magnitude_cost_model::AttentionLayerGeometry {
+        q_heads: attn.heads,
+        kv_heads: attn.kv_heads,
+        head_dim: attn.width,
+        query_row_stride,
+        query_keys_absorbed,
+        grouped_output,
+    }
+}
+
+fn visit_operator<'a>(
     op: &'a magnitude_family_contracts::Operator,
     visit: &mut impl FnMut(&'a magnitude_family_contracts::Operator),
 ) {
     match op {
         magnitude_family_contracts::Operator::Parallel(branches) => {
             for branch in branches {
-                visit_block_operators(&branch.op, visit);
+                visit_operator(&branch.op, visit);
             }
         }
         other => visit(other),
+    }
+}
+
+fn visit_block_operators<'a>(
+    block: &'a magnitude_family_contracts::Block,
+    mut f: impl FnMut(&'a magnitude_family_contracts::Operator),
+) {
+    for sublayer in &block.sublayers {
+        visit_operator(&sublayer.op, &mut f);
     }
 }
 
@@ -1220,72 +1264,60 @@ pub fn model_geometry_from_definition(
     let hidden = decoder.hidden;
     let layers = decoder.blocks.len().max(1) as u64;
     let vocab = decoder.vocabulary;
-    let (q_heads, kv_heads, head_dim) = decoder
-        .blocks
-        .iter()
-        .flat_map(|block| block.sublayers.iter())
-        .find_map(|sublayer| match &sublayer.op {
+    let mut distinct_attn: Vec<magnitude_cost_model::AttentionLayerGeometry> = Vec::new();
+    let mut dense_ffn_intermediate: Option<u64> = None;
+    let mut dense_ffn_layers = 0u64;
+    let mut routed: Option<&magnitude_family_contracts::RoutedFfn> = None;
+    let mut attn_layers = 0u64;
+    let mut ffn_layers = 0u64;
+    for block in &decoder.blocks {
+        let mut block_has_attn = false;
+        let mut block_has_dense_ffn = false;
+        let mut block_has_ffn = false;
+        visit_block_operators(block, |op| match op {
             magnitude_family_contracts::Operator::Attention(attn) => {
-                Some((attn.heads, attn.kv_heads, attn.width))
+                block_has_attn = true;
+                let spec = attention_layer_geometry(attn);
+                if !distinct_attn.contains(&spec) {
+                    distinct_attn.push(spec);
+                }
             }
-            _ => None,
-        })
+            magnitude_family_contracts::Operator::DenseFfn(dense) => {
+                block_has_dense_ffn = true;
+                block_has_ffn = true;
+                if dense_ffn_intermediate.is_none() {
+                    dense_ffn_intermediate = Some(dense.intermediate);
+                }
+            }
+            magnitude_family_contracts::Operator::RoutedFfn(r) => {
+                block_has_ffn = true;
+                if routed.is_none() {
+                    routed = Some(r);
+                }
+            }
+            _ => {}
+        });
+        if block_has_attn {
+            attn_layers += 1;
+        }
+        if block_has_dense_ffn {
+            dense_ffn_layers += 1;
+        }
+        if block_has_ffn {
+            ffn_layers += 1;
+        }
+    }
+    let (q_heads, kv_heads, head_dim) = distinct_attn
+        .first()
+        .map(|a| (a.q_heads, a.kv_heads, a.head_dim))
         .unwrap_or((1, 1, hidden));
-    let dense_ffn = decoder
-        .blocks
-        .iter()
-        .flat_map(|block| block.sublayers.iter())
-        .find_map(|sublayer| match &sublayer.op {
-            magnitude_family_contracts::Operator::DenseFfn(dense) => Some(dense.intermediate),
-            _ => None,
-        });
-    let routed = decoder
-        .blocks
-        .iter()
-        .flat_map(|block| block.sublayers.iter())
-        .find_map(|sublayer| match &sublayer.op {
-            magnitude_family_contracts::Operator::RoutedFfn(r) => Some(r),
-            _ => None,
-        });
-    let dense_ffn_layers = decoder
-        .blocks
-        .iter()
-        .filter(|block| {
-            block
-                .sublayers
-                .iter()
-                .any(|s| matches!(s.op, magnitude_family_contracts::Operator::DenseFfn(_)))
-        })
-        .count() as u64;
-    let ffn_intermediate = dense_ffn.unwrap_or_else(|| {
+    let ffn_intermediate = dense_ffn_intermediate.unwrap_or_else(|| {
         if routed.is_some() {
             0
         } else {
             hidden.saturating_mul(4)
         }
     });
-    let attn_layers = decoder
-        .blocks
-        .iter()
-        .filter(|block| {
-            block.sublayers.iter().any(|s| {
-                matches!(s.op, magnitude_family_contracts::Operator::Attention(_))
-            })
-        })
-        .count() as u64;
-    let ffn_layers = decoder
-        .blocks
-        .iter()
-        .filter(|block| {
-            block.sublayers.iter().any(|s| {
-                matches!(
-                    s.op,
-                    magnitude_family_contracts::Operator::DenseFfn(_)
-                        | magnitude_family_contracts::Operator::RoutedFfn(_)
-                )
-            })
-        })
-        .count() as u64;
     let avg_ar_per_layer = ((attn_layers + ffn_layers).div_ceil(layers)).clamp(1, 2);
     let mut geom = magnitude_cost_model::ModelGeometry::dense(
         hidden,
@@ -1299,6 +1331,7 @@ pub fn model_geometry_from_definition(
     );
     geom.allreduces_per_layer = avg_ar_per_layer;
     geom.head_dim = Some(head_dim);
+    geom.attention_layers = distinct_attn;
     geom.tied_embeddings = decoder.exit.output.name == decoder.entry.embedding.name;
     if let Some(r) = routed {
         geom.moe = Some(magnitude_cost_model::MoeGeometry::resident(
@@ -1333,7 +1366,7 @@ pub fn model_geometry_from_definition(
         let mut block_shared_ffn: Vec<WeightStorageKey<'_>> = Vec::new();
 
         for sub in &block.sublayers {
-            visit_block_operators(&sub.op, &mut |op| match op {
+            visit_operator(&sub.op, &mut |op| match op {
                 magnitude_family_contracts::Operator::Attention(attn) => {
                     block_mixers.extend_from_slice(&attention_storage_keys(attn));
                 }
@@ -3172,7 +3205,7 @@ mod tests {
         use magnitude_cost_model::{InterconnectKind, LinkCurve};
         use magnitude_executor::{
             AssessmentMemoryCharge, ExecutionPath, PlanForm,
-            fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest},
+            fixtures::streamed_experts_manifest,
             platform::{DeviceRequest, GraphPricing, ReleaseRate},
         };
         use magnitude_family_contracts::{FeedForwardUp, Operator};
@@ -3244,22 +3277,63 @@ mod tests {
         assert_eq!(rtx3090s.len(), 4);
 
         let build_oversized_moe = |blocks: u64, experts: u64, intermediate: u64| {
-            let mut def = qwen4exp_fixture_definition_of(blocks, experts);
-            for block in &mut def.decoder.blocks {
-                for sub in &mut block.sublayers {
-                    if let Operator::RoutedFfn(routed) = &mut sub.op {
-                        routed.intermediate = intermediate;
-                        if let FeedForwardUp::Gated { gate, up, .. } = &mut routed.expert_up {
-                            gate.shape[1] = intermediate;
-                            up.shape[1] = intermediate;
-                        }
-                        routed.expert_down.shape[2] = intermediate;
-                    }
-                }
-            }
+            use magnitude_family_contracts::{
+                ActivationFunction, ExpertSelection, RouteNormalization, RoutedFfn, Router,
+                RouterInput, ScoreFunction, WeightDescriptor,
+            };
+            let mut def = magnitude_executor::fixtures::tiny_definition();
+            def.decoder.context_limit = 16_384;
+            let hidden = def.decoder.hidden;
+            let template_block = def.decoder.blocks[0].clone();
+            def.decoder.blocks = (0..blocks)
+                .map(|b| {
+                    let mut block = template_block.clone();
+                    let routed = RoutedFfn {
+                        experts,
+                        selected: 2,
+                        intermediate,
+                        router: Router {
+                            weight: WeightDescriptor::stored(
+                                format!("blk.{b}.ffn_gate_inp"),
+                                vec![experts, hidden],
+                            ),
+                            input: RouterInput::Operator,
+                            score: ScoreFunction::Softmax,
+                            selection: ExpertSelection::TopK { bias: None },
+                            media_bias: None,
+                            normalization: RouteNormalization::Sum,
+                            scale: 1.0,
+                        },
+                        expert_up: FeedForwardUp::Gated {
+                            activation: ActivationFunction::Silu,
+                            limit: None,
+                            gate: WeightDescriptor::stored(
+                                format!("blk.{b}.ffn_gate_exps"),
+                                vec![experts, intermediate, hidden],
+                            ),
+                            up: WeightDescriptor::stored(
+                                format!("blk.{b}.ffn_up_exps"),
+                                vec![experts, intermediate, hidden],
+                            ),
+                        },
+                        expert_down: WeightDescriptor::stored(
+                            format!("blk.{b}.ffn_down_exps"),
+                            vec![experts, hidden, intermediate],
+                        ),
+                        expert_scale: None,
+                        expert_output_norm: None,
+                        input_basis: None,
+                        latent: None,
+                        shared: None,
+                    };
+                    block.sublayers[1].op = Operator::RoutedFfn(Box::new(routed));
+                    block
+                })
+                .collect();
+            assert_eq!(sharded_mesh_unsupported_feature(&def), None);
             let pkg = streamed_experts_manifest(&def);
             let model_policy = crate::options::ModelPolicy::default().resolve(&def).unwrap();
-            let manifest = ExecutionManifest::new(
+            ExecutionManifest::new(
                 pkg,
                 def,
                 model_policy,
@@ -3270,15 +3344,14 @@ mod tests {
                 None,
                 release,
             )
-            .unwrap();
-            manifest
+            .unwrap()
         };
 
         let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 12e-6, 14e9, 18e-6);
 
         // 1. qwen3.8-flash-next:gguf:q2 scale (~46-50 GB weights + ~4.2 GB KV):
         //    P=2 must succeed streamed across both GPUs; P=3 and P=4 promote to resident ExpertOwned.
-        let qwen38_manifest = build_oversized_moe(13, 512, 8192);
+        let qwen38_manifest = build_oversized_moe(16, 512, 8192);
         let qwen38_geom =
             model_geometry_from_manifest(&qwen38_manifest.definition, &qwen38_manifest.package);
         assert!(
@@ -3318,7 +3391,7 @@ mod tests {
 
         // 2. qwen4-35b-a3b:gguf:q6 scale (~31 GB weights + ~12.2 GB KV):
         //    P=2, P=3, P=4 must all succeed cleanly without Infeasible.
-        let qwen4_manifest = build_oversized_moe(8, 512, 8192);
+        let qwen4_manifest = build_oversized_moe(10, 512, 8192);
         let qwen4_kv = 12_187_440_032u64;
         for p in 2..=4usize {
             let mut group_links = std::collections::BTreeMap::new();

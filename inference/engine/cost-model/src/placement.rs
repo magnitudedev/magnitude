@@ -809,6 +809,293 @@ impl PhysicalWeightLayers {
     }
 }
 
+/// Distinct attention layer geometry for multi-device head-sharding admission
+/// and exact GQA/alignment validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttentionLayerGeometry {
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    /// Query projection rows per Q head (`head_dim`, `2 * head_dim` for
+    /// interleaved query+gate, or `query_width` for `QueryKeys::Absorbed`).
+    pub query_row_stride: u64,
+    /// `true` when the layer uses `QueryKeys::Absorbed` (`[heads * head_dim, query_width]`).
+    #[serde(default)]
+    pub query_keys_absorbed: bool,
+    /// `Some((groups, rank))` for `OutputProjection::GroupedLowRank`; `None`
+    /// for `OutputProjection::Full`.
+    #[serde(default)]
+    pub grouped_output: Option<(u64, u64)>,
+}
+
+/// Base N-axis row alignment for 2D attention projections (`BASE_N_ALIGN`).
+const ATTENTION_BASE_N_ALIGN: u64 = 32;
+
+/// Derive the exact contiguous KV-head range `[kv_start, kv_end)` required by
+/// a rank owning query-head range `q_range` in a GQA layer with `(q_heads, kv_heads)`.
+///
+/// Guarantees that the rank's uniform GQA attention kernel
+/// (`local_kv = local_q / (q_range.len() / kv_range.len())`) maps every local
+/// query head `j in 0..q_range.len()` to the exact same global KV head
+/// `(q_range.start + j) / (q_heads / kv_heads)` as unsharded attention:
+/// - `kv_len == 1`: all Q heads in `q_range` belong to one KV group.
+/// - `kv_len == 2`: `q_range` straddles one KV-group boundary symmetrically
+///   (`left == right`).
+/// - `kv_len >= 3`: `q_range` aligns to whole KV-group boundaries.
+///
+/// By construction, `q_range.len().is_multiple_of(kv_range.len())` always holds.
+pub fn expected_attention_kv_range(
+    q_heads: u64,
+    kv_heads: u64,
+    q_range: IndexRange,
+) -> Result<IndexRange, String> {
+    if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
+        return Err(format!(
+            "invalid attention geometry: q_heads={q_heads}, kv_heads={kv_heads}"
+        ));
+    }
+    if q_range.end <= q_range.start || q_range.end > q_heads {
+        return Err(format!(
+            "invalid attention q_range {:?} for q_heads={q_heads}",
+            q_range
+        ));
+    }
+    let g = q_heads / kv_heads;
+    let kv_start = q_range.start / g;
+    let kv_end = (q_range.end - 1) / g + 1;
+    let kv_len = kv_end - kv_start;
+    match kv_len {
+        1 => Ok(IndexRange::new(kv_start, kv_end)),
+        2 => {
+            let boundary = (kv_start + 1) * g;
+            let left = boundary - q_range.start;
+            let right = q_range.end - boundary;
+            if left == right {
+                Ok(IndexRange::new(kv_start, kv_end))
+            } else {
+                Err(format!(
+                    "attention q_range {:?} straddles KV boundary {boundary} asymmetrically ({left} vs {right}) for GQA group={g}",
+                    q_range
+                ))
+            }
+        }
+        _ => {
+            if q_range.start.is_multiple_of(g) && q_range.end.is_multiple_of(g) {
+                Ok(IndexRange::new(kv_start, kv_end))
+            } else {
+                Err(format!(
+                    "attention q_range {:?} spans {kv_len} KV heads without aligning to GQA group={g}",
+                    q_range
+                ))
+            }
+        }
+    }
+}
+
+/// Minimum Q-head slice step required for K-axis (`k_align`) and N-axis
+/// (`ATTENTION_BASE_N_ALIGN`) weight slicing on `layer`.
+pub fn attention_q_head_align(layer: &AttentionLayerGeometry, k_align: u64) -> Option<u64> {
+    if layer.q_heads == 0
+        || layer.kv_heads == 0
+        || layer.head_dim == 0
+        || layer.query_row_stride == 0
+        || !layer.q_heads.is_multiple_of(layer.kv_heads)
+    {
+        return None;
+    }
+    let k_align = k_align.max(1);
+    let q_o_align = match layer.grouped_output {
+        None => k_align / gcd_u64(k_align, layer.head_dim),
+        Some((groups, rank)) => {
+            if groups == 0 || rank == 0 || !layer.q_heads.is_multiple_of(groups) {
+                return None;
+            }
+            let heads_per_group = layer.q_heads / groups;
+            let group_k_align = k_align / gcd_u64(k_align, rank);
+            heads_per_group.checked_mul(group_k_align)?
+        }
+    };
+    let q_n_align = ATTENTION_BASE_N_ALIGN / gcd_u64(ATTENTION_BASE_N_ALIGN, layer.query_row_stride);
+    let mut unit = lcm_u64(q_o_align, q_n_align);
+    if layer.query_keys_absorbed {
+        let qk_n_align = ATTENTION_BASE_N_ALIGN / gcd_u64(ATTENTION_BASE_N_ALIGN, layer.head_dim);
+        unit = lcm_u64(unit, qk_n_align);
+    }
+    (unit > 0).then_some(unit)
+}
+
+/// Validate a single rank's `q_range` against `layer` (exact GQA mapping,
+/// `GroupedLowRank` group boundaries, `k_align`, and `ATTENTION_BASE_N_ALIGN`)
+/// and return its exact required `kv_range`.
+pub fn validate_attention_q_range_for_layer(
+    layer: &AttentionLayerGeometry,
+    q_range: IndexRange,
+    k_align: u64,
+) -> Result<IndexRange, String> {
+    let kv_range = expected_attention_kv_range(layer.q_heads, layer.kv_heads, q_range)?;
+    if q_range.start == 0 && q_range.end == layer.q_heads {
+        return Ok(kv_range);
+    }
+    let k_align = k_align.max(1);
+    let q_len = q_range.len();
+    match layer.grouped_output {
+        None => {
+            if !(q_range.start * layer.head_dim).is_multiple_of(k_align)
+                || !(q_len * layer.head_dim).is_multiple_of(k_align)
+            {
+                return Err(format!(
+                    "attention q_range {:?} violates k_align={k_align} (head_dim={})",
+                    q_range, layer.head_dim
+                ));
+            }
+        }
+        Some((groups, rank)) => {
+            if groups == 0 || rank == 0 || !layer.q_heads.is_multiple_of(groups) {
+                return Err(format!(
+                    "invalid grouped output geometry: groups={groups}, rank={rank}, q_heads={}",
+                    layer.q_heads
+                ));
+            }
+            let heads_per_group = layer.q_heads / groups;
+            if !q_range.start.is_multiple_of(heads_per_group)
+                || !q_len.is_multiple_of(heads_per_group)
+            {
+                return Err(format!(
+                    "attention q_range {:?} does not align to grouped output heads_per_group={heads_per_group}",
+                    q_range
+                ));
+            }
+            let g_start = q_range.start / heads_per_group;
+            let g_len = q_len / heads_per_group;
+            if !(g_start * rank).is_multiple_of(k_align) || !(g_len * rank).is_multiple_of(k_align) {
+                return Err(format!(
+                    "grouped attention output [{g_start}..{}) violates k_align={k_align} (rank={rank})",
+                    g_start + g_len
+                ));
+            }
+        }
+    }
+    let q_row_start = q_range.start * layer.query_row_stride;
+    let q_row_len = q_len * layer.query_row_stride;
+    if !q_row_start.is_multiple_of(ATTENTION_BASE_N_ALIGN)
+        || (!q_row_len.is_multiple_of(ATTENTION_BASE_N_ALIGN) && q_range.end != layer.q_heads)
+    {
+        return Err(format!(
+            "attention query slice [{q_row_start}..{}) violates BASE_N_ALIGN={ATTENTION_BASE_N_ALIGN}",
+            q_row_start + q_row_len
+        ));
+    }
+    if layer.query_keys_absorbed {
+        let qk_start = q_range.start * layer.head_dim;
+        let qk_len = q_len * layer.head_dim;
+        if !qk_start.is_multiple_of(ATTENTION_BASE_N_ALIGN)
+            || (!qk_len.is_multiple_of(ATTENTION_BASE_N_ALIGN) && q_range.end != layer.q_heads)
+        {
+            return Err(format!(
+                "absorbed query keys slice [{qk_start}..{}) violates BASE_N_ALIGN={ATTENTION_BASE_N_ALIGN}",
+                qk_start + qk_len
+            ));
+        }
+    }
+    if kv_range.start != 0 || kv_range.end != layer.kv_heads {
+        let kv_row_start = kv_range.start * layer.head_dim;
+        let kv_row_len = kv_range.len() * layer.head_dim;
+        if !kv_row_start.is_multiple_of(ATTENTION_BASE_N_ALIGN)
+            || (!kv_row_len.is_multiple_of(ATTENTION_BASE_N_ALIGN) && kv_range.end != layer.kv_heads)
+        {
+            return Err(format!(
+                "attention KV slice [{kv_row_start}..{}) violates BASE_N_ALIGN={ATTENTION_BASE_N_ALIGN}",
+                kv_row_start + kv_row_len
+            ));
+        }
+    }
+    Ok(kv_range)
+}
+
+/// Single-owner validation of an attention `(q_ranges, kv_ranges)` partition
+/// across `expected_ranks` for all distinct `layers` in a model.
+pub fn validate_attention_head_partition(
+    layers: &[AttentionLayerGeometry],
+    q_ranges: &[IndexRange],
+    kv_ranges: &[IndexRange],
+    kv_replicated: bool,
+    expected_ranks: usize,
+    k_align: u64,
+) -> Result<(), String> {
+    if q_ranges.len() != expected_ranks || kv_ranges.len() != expected_ranks {
+        return Err(format!(
+            "attention partition rank mismatch: q={} kv={} expected={expected_ranks}",
+            q_ranges.len(),
+            kv_ranges.len()
+        ));
+    }
+    let Some(primary) = layers.first() else {
+        return Err("attention partition requires at least one layer geometry".into());
+    };
+    let all_q_replicated = kv_replicated
+        && q_ranges
+            .iter()
+            .all(|qr| qr.start == 0 && qr.end == primary.q_heads)
+        && kv_ranges
+            .iter()
+            .all(|kvr| kvr.start == 0 && kvr.end == primary.kv_heads);
+    if all_q_replicated {
+        return Ok(());
+    }
+    let mut q_cursor = 0u64;
+    let mut kv_cursor = 0u64;
+    for r in 0..expected_ranks {
+        let qr = q_ranges[r];
+        let kvr = kv_ranges[r];
+        if qr.start != q_cursor || qr.end <= qr.start || qr.end > primary.q_heads {
+            return Err(format!(
+                "rank {r} attention q_range {:?} breaks disjoint partition of [0, {}) at {q_cursor}",
+                qr, primary.q_heads
+            ));
+        }
+        q_cursor = qr.end;
+        let expected_primary_kv = validate_attention_q_range_for_layer(primary, qr, k_align)
+            .map_err(|e| format!("rank {r} primary layer: {e}"))?;
+        if kvr != expected_primary_kv {
+            return Err(format!(
+                "rank {r} attention kv_range {:?} != expected {:?} for q_range {:?}",
+                kvr, expected_primary_kv, qr
+            ));
+        }
+        if !kv_replicated {
+            if kvr.start != kv_cursor || kvr.end <= kvr.start {
+                return Err(format!(
+                    "rank {r} non-replicated kv_range {:?} breaks disjoint partition at {kv_cursor}",
+                    kvr
+                ));
+            }
+            kv_cursor = kvr.end;
+        }
+        for (layer_idx, layer) in layers.iter().enumerate().skip(1) {
+            if layer.q_heads != primary.q_heads {
+                return Err(format!(
+                    "layer {layer_idx} q_heads {} disagrees with primary {} under sharded attention",
+                    layer.q_heads, primary.q_heads
+                ));
+            }
+            validate_attention_q_range_for_layer(layer, qr, k_align)
+                .map_err(|e| format!("rank {r} layer {layer_idx}: {e}"))?;
+        }
+    }
+    if q_cursor != primary.q_heads {
+        return Err(format!(
+            "attention q_ranges cover {q_cursor}, expected {}",
+            primary.q_heads
+        ));
+    }
+    if !kv_replicated && kv_cursor != primary.kv_heads {
+        return Err(format!(
+            "attention kv_ranges cover {kv_cursor}, expected {}",
+            primary.kv_heads
+        ));
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelGeometry {
     pub hidden: u64,
@@ -851,6 +1138,12 @@ pub struct ModelGeometry {
     /// physical weights).
     #[serde(default)]
     pub physical_weight_layers: Option<PhysicalWeightLayers>,
+    /// Distinct attention layer geometries across the model's decoder blocks.
+    ///
+    /// Empty defaults to the single uniform geometry described by
+    /// `(q_heads, kv_heads, effective_head_dim())`.
+    #[serde(default)]
+    pub attention_layers: Vec<AttentionLayerGeometry>,
 }
 
 impl ModelGeometry {
@@ -885,6 +1178,7 @@ impl ModelGeometry {
             recurrent: None,
             dense_ffn_layers: None,
             physical_weight_layers: None,
+            attention_layers: Vec::new(),
         }
     }
 
@@ -915,6 +1209,22 @@ impl ModelGeometry {
     pub fn moe_shared_weight_layers(&self) -> u64 {
         self.physical_weight_layers
             .map_or(self.layers, |w| w.moe_shared)
+    }
+
+    /// Effective distinct attention layer geometries for this model.
+    pub fn effective_attention_layers(&self) -> Vec<AttentionLayerGeometry> {
+        if !self.attention_layers.is_empty() {
+            return self.attention_layers.clone();
+        }
+        let hd = self.effective_head_dim();
+        vec![AttentionLayerGeometry {
+            q_heads: self.q_heads,
+            kv_heads: self.kv_heads,
+            head_dim: hd,
+            query_row_stride: hd,
+            query_keys_absorbed: false,
+            grouped_output: None,
+        }]
     }
 
     /// Effective per-head dimension (`head_dim` if set, else `hidden / q_heads`).
@@ -3318,8 +3628,10 @@ fn evaluate_candidate_with_modes(
     //     DP prefill and, when full KV also fits on rank 0, single-GPU decode).
     //     Checks `remaining_spare` (NEVER original pre-debit spare) so it cannot
     //     double-spend bytes already claimed by FFN overlap or funded MoE entries.
+    let rank0_has_full_kv = attention_placement.kv_head_ranges[0]
+        == IndexRange::new(0, model.kv_heads);
     let mut full_model_overlap_funded = false;
-    let mut full_kv_replicated_on_decode_rank = p == 1 || attention_placement.kv_replicated;
+    let mut full_kv_replicated_on_decode_rank = p == 1 || rank0_has_full_kv;
     let allow_full_model_overlap = norm_pre > norm_dec
         || link.is_some_and(|l| l.interconnect == InterconnectKind::NvLink);
     if p > 1
@@ -3348,7 +3660,7 @@ fn evaluate_candidate_with_modes(
             !be.prefer_multi_gpu_decode || !be.prefer_multi_gpu_prefill;
         let fund_rank0_kv = wants_single_rank0_phase
             && rank0_can_hold_full_kv
-            && !attention_placement.kv_replicated;
+            && !rank0_has_full_kv;
 
         let total_extra_bytes = extra_weight_bytes.saturating_add(if fund_rank0_kv {
             extra_kv_rank0
@@ -3748,46 +4060,20 @@ fn evaluate_candidate_with_modes(
         );
     }
 
-    // Disjoint active Q/KV head ownership invariant across active prefill ranks.
-    if p > 1 && (input.model.q_heads as usize) >= p {
-        let mut cursor = 0u64;
-        for (r, range) in attention_placement.q_head_ranges.iter().enumerate() {
-            assert_eq!(
-                range.start, cursor,
-                "invariant violated: rank {r} q_head_ranges start ({}) != expected ({cursor})",
-                range.start
-            );
-            assert!(
-                range.end > range.start,
-                "invariant violated: rank {r} q_head_ranges is empty"
-            );
-            cursor = range.end;
-        }
-        assert_eq!(
-            cursor, input.model.q_heads,
-            "invariant violated: q_head_ranges total ({cursor}) != model.q_heads ({})",
-            input.model.q_heads
-        );
-    }
-    if p > 1 && !attention_placement.kv_replicated {
-        let mut cursor = 0u64;
-        for (r, range) in attention_placement.kv_head_ranges.iter().enumerate() {
-            assert_eq!(
-                range.start, cursor,
-                "invariant violated: rank {r} kv_head_ranges start ({}) != expected ({cursor})",
-                range.start
-            );
-            assert!(
-                range.end > range.start,
-                "invariant violated: rank {r} kv_head_ranges is empty"
-            );
-            cursor = range.end;
-        }
-        assert!(
-            cursor == input.model.kv_heads,
-            "invariant violated: kv_head_ranges total ({cursor}) != model.kv_heads ({})",
-            input.model.kv_heads
-        );
+    // Active Q/KV head ownership invariant across active prefill ranks: either
+    // full attention replication on every rank, or a validated disjoint Q-head
+    // partition with exact GQA KV head ranges on every rank.
+    if p > 1 {
+        let layers = input.model.effective_attention_layers();
+        validate_attention_head_partition(
+            &layers,
+            &attention_placement.q_head_ranges,
+            &attention_placement.kv_head_ranges,
+            attention_placement.kv_replicated,
+            p,
+            input.model.k_align,
+        )
+        .expect("invariant violated: invalid attention head partition");
     }
 
     Some((
@@ -4401,6 +4687,184 @@ fn solve_ffn_with_overlap(
     )
 }
 
+fn kv_ranges_strictly_disjoint(kv_ranges: &[IndexRange], total_kv: u64) -> bool {
+    let mut cursor = 0u64;
+    for &r in kv_ranges {
+        if r.start != cursor || r.end <= r.start {
+            return false;
+        }
+        cursor = r.end;
+    }
+    cursor == total_kv
+}
+
+fn attention_kv_bytes_for_rank(
+    layers: &[AttentionLayerGeometry],
+    q_range: IndexRange,
+    target_kv_budget_bytes: u64,
+    primary_kv_range: IndexRange,
+    primary_kv_heads: u64,
+) -> u64 {
+    let mut max_frac = primary_kv_range.len() as f64 / primary_kv_heads.max(1) as f64;
+    for layer in layers.iter().skip(1) {
+        if let Ok(kvr) = expected_attention_kv_range(layer.q_heads, layer.kv_heads, q_range) {
+            let frac = kvr.len() as f64 / layer.kv_heads.max(1) as f64;
+            if frac > max_frac {
+                max_frac = frac;
+            }
+        }
+    }
+    if max_frac >= 1.0 - 1e-12 {
+        target_kv_budget_bytes
+    } else {
+        (max_frac * target_kv_budget_bytes as f64).round() as u64
+    }
+}
+
+/// Optimal dynamic-programming partition of `[0, primary.q_heads)` across `p`
+/// ranks on `q_unit`-aligned grid points, requiring every rank's `q_range` to
+/// satisfy `validate_attention_q_range_for_layer` across ALL distinct `layers`.
+///
+/// Minimizes `(vram_overflows, max_relative_bw_load, total_kv_heads, sum_sq_dev)`.
+#[allow(clippy::too_many_arguments)]
+fn partition_attention_heads_dp(
+    layers: &[AttentionLayerGeometry],
+    q_unit: u64,
+    devs: &[&DeviceCapability],
+    k_align: u64,
+    q_head_weight_bytes: f64,
+    kv_head_weight_bytes: f64,
+    target_kv_budget_bytes: u64,
+    non_attn_weight_bytes: &[u64],
+) -> Option<(Vec<IndexRange>, Vec<IndexRange>)> {
+    let primary = layers.first()?;
+    let p = devs.len();
+    if p < 2 || q_unit == 0 || !primary.q_heads.is_multiple_of(q_unit) {
+        return None;
+    }
+    let n_units = (primary.q_heads / q_unit) as usize;
+    if n_units < p {
+        return None;
+    }
+    let sum_bw: f64 = devs
+        .iter()
+        .map(|d| d.bandwidth_bytes_per_sec.max(1.0))
+        .sum();
+    let ideal_q: Vec<f64> = devs
+        .iter()
+        .map(|d| {
+            let frac = d.bandwidth_bytes_per_sec.max(1.0) / sum_bw;
+            (primary.q_heads as f64 * frac).max(1e-9)
+        })
+        .collect();
+
+    // Precompute valid grid segments `(start_unit, end_unit) -> primary_kv_range`.
+    let mut seg_kv: Vec<Vec<Option<IndexRange>>> = vec![vec![None; n_units + 1]; n_units];
+    for (start, row) in seg_kv.iter_mut().enumerate() {
+        for (end, cell) in row.iter_mut().enumerate().skip(start + 1) {
+            let qr = IndexRange::new((start as u64) * q_unit, (end as u64) * q_unit);
+            let Ok(primary_kv) = validate_attention_q_range_for_layer(primary, qr, k_align) else {
+                continue;
+            };
+            let all_ok = layers
+                .iter()
+                .skip(1)
+                .all(|layer| validate_attention_q_range_for_layer(layer, qr, k_align).is_ok());
+            if all_ok {
+                *cell = Some(primary_kv);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct DpCost {
+        overflows: usize,
+        max_rel_load: f64,
+        total_kv: u64,
+        sq_dev: f64,
+    }
+    impl DpCost {
+        fn better_than(self, other: Self) -> bool {
+            if self.overflows != other.overflows {
+                return self.overflows < other.overflows;
+            }
+            if (self.max_rel_load - other.max_rel_load).abs() > 1e-9 {
+                return self.max_rel_load < other.max_rel_load;
+            }
+            if self.total_kv != other.total_kv {
+                return self.total_kv < other.total_kv;
+            }
+            self.sq_dev + 1e-9 < other.sq_dev
+        }
+    }
+
+    let mut dp: Vec<Vec<Option<DpCost>>> = vec![vec![None; n_units + 1]; p + 1];
+    let mut parent: Vec<Vec<usize>> = vec![vec![0; n_units + 1]; p + 1];
+    dp[0][0] = Some(DpCost {
+        overflows: 0,
+        max_rel_load: 0.0,
+        total_kv: 0,
+        sq_dev: 0.0,
+    });
+
+    for r in 0..p {
+        let min_end = r + 1;
+        let max_end = n_units - (p - 1 - r);
+        for end in min_end..=max_end {
+            let min_start = r;
+            for start in min_start..end {
+                let Some(prev) = dp[r][start] else {
+                    continue;
+                };
+                let Some(primary_kv) = seg_kv[start][end] else {
+                    continue;
+                };
+                let qr = IndexRange::new((start as u64) * q_unit, (end as u64) * q_unit);
+                let q_len = qr.len() as f64;
+                let rel_load = q_len / ideal_q[r];
+                let dev = (q_len - ideal_q[r]) / ideal_q[r];
+                let attn_w = (q_len * q_head_weight_bytes
+                    + primary_kv.len() as f64 * kv_head_weight_bytes)
+                    .ceil() as u64;
+                let kv_b = attention_kv_bytes_for_rank(
+                    layers,
+                    qr,
+                    target_kv_budget_bytes,
+                    primary_kv,
+                    primary.kv_heads,
+                );
+                let used = non_attn_weight_bytes[r]
+                    .saturating_add(attn_w)
+                    .saturating_add(kv_b);
+                let overflow = usize::from(used > devs[r].vram_available_bytes);
+                let cand = DpCost {
+                    overflows: prev.overflows + overflow,
+                    max_rel_load: prev.max_rel_load.max(rel_load),
+                    total_kv: prev.total_kv + primary_kv.len(),
+                    sq_dev: prev.sq_dev + dev * dev,
+                };
+                if dp[r + 1][end].is_none_or(|cur| cand.better_than(cur)) {
+                    dp[r + 1][end] = Some(cand);
+                    parent[r + 1][end] = start;
+                }
+            }
+        }
+    }
+
+    dp[p][n_units]?;
+    let mut q_ranges = vec![IndexRange::new(0, 0); p];
+    let mut kv_ranges = vec![IndexRange::new(0, 0); p];
+    let mut end = n_units;
+    for r in (0..p).rev() {
+        let start = parent[r + 1][end];
+        let qr = IndexRange::new((start as u64) * q_unit, (end as u64) * q_unit);
+        q_ranges[r] = qr;
+        kv_ranges[r] = seg_kv[start][end]?;
+        end = start;
+    }
+    Some((q_ranges, kv_ranges))
+}
+
 fn solve_attention(
     devs: &[&DeviceCapability],
     model: &ModelGeometry,
@@ -4408,6 +4872,17 @@ fn solve_attention(
     non_attn_weight_bytes: &[u64],
 ) -> Option<(AttentionPlacement, Vec<u64>)> {
     let p = devs.len();
+    let layers = model.effective_attention_layers();
+    let primary = *layers.first()?;
+    for layer in &layers {
+        if layer.q_heads == 0
+            || layer.kv_heads == 0
+            || layer.head_dim == 0
+            || !layer.q_heads.is_multiple_of(layer.kv_heads)
+        {
+            return None;
+        }
+    }
     let hd = model.effective_head_dim() as f64;
     let h = model.hidden as f64;
     let attn_weight_layers = model.attention_weight_layers() as f64;
@@ -4428,31 +4903,172 @@ fn solve_attention(
         ));
     }
 
-    // Case 1: kv_heads < P -> replicate tiny KV latent on every active GPU,
-    // split Q heads by bandwidth (or replicate if q_heads < P).
-    if (model.kv_heads as usize) < p {
-        let kv_head_ranges = vec![IndexRange::new(0, model.kv_heads); p];
-        let kv_bytes_per_device = vec![target_kv_budget_bytes; p];
-        let q_counts = if (model.q_heads as usize) >= p {
-            allocate_whole_counts(model.q_heads, devs)
-        } else {
-            vec![model.q_heads; p]
+    let replicated_attention = || -> (AttentionPlacement, Vec<u64>) {
+        let attn_bytes = model.total_attention_bytes();
+        (
+            AttentionPlacement {
+                kv_replicated: true,
+                kv_head_ranges: vec![IndexRange::new(0, model.kv_heads); p],
+                q_head_ranges: vec![IndexRange::new(0, model.q_heads); p],
+                kv_bytes_per_device: vec![target_kv_budget_bytes; p],
+                shifted_for_vram: false,
+            },
+            vec![attn_bytes; p],
+        )
+    };
+
+    // Heterogeneous `q_heads` across layers cannot share one uniform Q-head
+    // partition; fall back cleanly to replicated attention.
+    if layers.iter().any(|l| l.q_heads != primary.q_heads) {
+        return Some(replicated_attention());
+    }
+
+    let k_align = model.k_align.max(1);
+    let mut q_unit = 1u64;
+    for layer in &layers {
+        let Some(u) = attention_q_head_align(layer, k_align) else {
+            return Some(replicated_attention());
         };
-        let q_head_ranges = if (model.q_heads as usize) >= p {
-            counts_to_ranges(&q_counts)
-        } else {
-            vec![IndexRange::new(0, model.q_heads); p]
+        q_unit = lcm_u64(q_unit, u);
+        if q_unit == 0 || !primary.q_heads.is_multiple_of(q_unit) {
+            return Some(replicated_attention());
+        }
+    }
+
+    // Tier 1: Whole-KV-head disjoint partition on the primary layer (zero KV
+    // duplication), weighted by bandwidth and shifted in aligned `kv_step`
+    // increments away from VRAM-bound devices.
+    let gqa_ratio = primary.q_heads / primary.kv_heads;
+    let kv_q_step = q_unit / gcd_u64(q_unit, gqa_ratio);
+    let kv_n_step = ATTENTION_BASE_N_ALIGN / gcd_u64(ATTENTION_BASE_N_ALIGN, primary.head_dim);
+    let kv_step = lcm_u64(kv_q_step, kv_n_step).max(1);
+    if primary.kv_heads.is_multiple_of(kv_step) && (primary.kv_heads / kv_step) as usize >= p {
+        let total_kv_blocks = primary.kv_heads / kv_step;
+        let mut kv_blocks = allocate_whole_counts(total_kv_blocks, devs);
+        let kv_bytes_per_head = target_kv_budget_bytes as f64 / primary.kv_heads as f64;
+        let weight_bytes_per_kv_group =
+            gqa_ratio as f64 * q_head_weight_bytes + kv_head_weight_bytes;
+
+        let headroom = |r: usize, blocks: u64| -> i128 {
+            let heads = blocks * kv_step;
+            let attn_w = (heads as f64 * weight_bytes_per_kv_group).ceil() as u64;
+            let kv_b = (heads as f64 * kv_bytes_per_head).ceil() as u64;
+            let used = non_attn_weight_bytes[r]
+                .saturating_add(attn_w)
+                .saturating_add(kv_b);
+            devs[r].vram_available_bytes as i128 - used as i128
         };
+
+        let mut shifted_for_vram = false;
+        for _ in 0..total_kv_blocks {
+            let over = (0..p)
+                .filter(|&r| kv_blocks[r] > 1 && headroom(r, kv_blocks[r]) < 0)
+                .min_by_key(|&r| headroom(r, kv_blocks[r]));
+            let Some(src) = over else {
+                break;
+            };
+            let dst = (0..p)
+                .filter(|&r| r != src)
+                .max_by_key(|&r| headroom(r, kv_blocks[r] + 1));
+            let Some(dst) = dst else {
+                break;
+            };
+            if headroom(dst, kv_blocks[dst] + 1) <= headroom(src, kv_blocks[src]) {
+                break;
+            }
+            kv_blocks[src] -= 1;
+            kv_blocks[dst] += 1;
+            shifted_for_vram = true;
+        }
+
+        let kv_counts: Vec<u64> = kv_blocks.iter().map(|&b| b * kv_step).collect();
+        let kv_head_ranges = counts_to_ranges(&kv_counts);
+        let q_counts: Vec<u64> = kv_counts.iter().map(|&k| k * gqa_ratio).collect();
+        let q_head_ranges = counts_to_ranges(&q_counts);
+        if validate_attention_head_partition(
+            &layers,
+            &q_head_ranges,
+            &kv_head_ranges,
+            false,
+            p,
+            k_align,
+        )
+        .is_ok()
+        {
+            let kv_bytes_per_device: Vec<u64> = (0..p)
+                .map(|r| {
+                    attention_kv_bytes_for_rank(
+                        &layers,
+                        q_head_ranges[r],
+                        target_kv_budget_bytes,
+                        kv_head_ranges[r],
+                        primary.kv_heads,
+                    )
+                })
+                .collect();
+            let attn_bytes: Vec<u64> = kv_counts
+                .iter()
+                .map(|&k| (k as f64 * weight_bytes_per_kv_group).ceil() as u64)
+                .collect();
+            return Some((
+                AttentionPlacement {
+                    kv_replicated: false,
+                    kv_head_ranges,
+                    q_head_ranges,
+                    kv_bytes_per_device,
+                    shifted_for_vram,
+                },
+                attn_bytes,
+            ));
+        }
+    }
+
+    // Tier 2: Optimal exact-GQA partition with minimal KV sharing across all
+    // layers (handles `kv_heads < P`, odd `P`, heterogeneous per-layer KV
+    // counts, and `GroupedLowRank` output constraints).
+    if let Some((q_head_ranges, kv_head_ranges)) = partition_attention_heads_dp(
+        &layers,
+        q_unit,
+        devs,
+        k_align,
+        q_head_weight_bytes,
+        kv_head_weight_bytes,
+        target_kv_budget_bytes,
+        non_attn_weight_bytes,
+    ) {
+        let kv_replicated = !kv_ranges_strictly_disjoint(&kv_head_ranges, primary.kv_heads);
+        debug_assert!(
+            validate_attention_head_partition(
+                &layers,
+                &q_head_ranges,
+                &kv_head_ranges,
+                kv_replicated,
+                p,
+                k_align,
+            )
+            .is_ok()
+        );
+        let kv_bytes_per_device: Vec<u64> = (0..p)
+            .map(|r| {
+                attention_kv_bytes_for_rank(
+                    &layers,
+                    q_head_ranges[r],
+                    target_kv_budget_bytes,
+                    kv_head_ranges[r],
+                    primary.kv_heads,
+                )
+            })
+            .collect();
         let attn_bytes: Vec<u64> = (0..p)
             .map(|r| {
                 (q_head_ranges[r].len() as f64 * q_head_weight_bytes
-                    + model.kv_heads as f64 * kv_head_weight_bytes)
+                    + kv_head_ranges[r].len() as f64 * kv_head_weight_bytes)
                     .ceil() as u64
             })
             .collect();
         return Some((
             AttentionPlacement {
-                kv_replicated: true,
+                kv_replicated,
                 kv_head_ranges,
                 q_head_ranges,
                 kv_bytes_per_device,
@@ -4462,72 +5078,10 @@ fn solve_attention(
         ));
     }
 
-    // Case 2: kv_heads >= P -> requires exact whole-KV-head GQA grouping (`q_heads % kv_heads == 0`),
-    // then whole KV-head splits weighted by bandwidth and shifted away from VRAM-bound devices.
-    if model.kv_heads == 0 || !model.q_heads.is_multiple_of(model.kv_heads) {
-        return None;
-    }
-    let gqa_ratio = model.q_heads / model.kv_heads;
-    let mut kv_counts = allocate_whole_counts(model.kv_heads, devs);
-    let kv_bytes_per_head = target_kv_budget_bytes as f64 / model.kv_heads as f64;
-    let weight_bytes_per_kv_group =
-        gqa_ratio as f64 * q_head_weight_bytes + kv_head_weight_bytes;
-
-    let headroom = |r: usize, heads: u64| -> i128 {
-        let attn_w = (heads as f64 * weight_bytes_per_kv_group).ceil() as u64;
-        let kv_b = (heads as f64 * kv_bytes_per_head).ceil() as u64;
-        let used = non_attn_weight_bytes[r]
-            .saturating_add(attn_w)
-            .saturating_add(kv_b);
-        devs[r].vram_available_bytes as i128 - used as i128
-    };
-
-    let mut shifted_for_vram = false;
-    // Iteratively shift 1 KV head at a time from the most over-budget device to
-    // the device with the highest positive headroom.
-    for _ in 0..model.kv_heads {
-        let over = (0..p)
-            .filter(|&r| kv_counts[r] > 1 && headroom(r, kv_counts[r]) < 0)
-            .min_by_key(|&r| headroom(r, kv_counts[r]));
-        let Some(src) = over else {
-            break;
-        };
-        let dst = (0..p)
-            .filter(|&r| r != src)
-            .max_by_key(|&r| headroom(r, kv_counts[r] + 1));
-        let Some(dst) = dst else {
-            break;
-        };
-        if headroom(dst, kv_counts[dst] + 1) <= headroom(src, kv_counts[src]) {
-            break;
-        }
-        kv_counts[src] -= 1;
-        kv_counts[dst] += 1;
-        shifted_for_vram = true;
-    }
-
-    let kv_head_ranges = counts_to_ranges(&kv_counts);
-    let q_counts: Vec<u64> = kv_counts.iter().map(|&k| k * gqa_ratio).collect();
-    let q_head_ranges = counts_to_ranges(&q_counts);
-    let kv_bytes_per_device: Vec<u64> = kv_counts
-        .iter()
-        .map(|&k| (k as f64 * kv_bytes_per_head).round() as u64)
-        .collect();
-    let attn_bytes: Vec<u64> = kv_counts
-        .iter()
-        .map(|&k| (k as f64 * weight_bytes_per_kv_group).ceil() as u64)
-        .collect();
-
-    Some((
-        AttentionPlacement {
-            kv_replicated: false,
-            kv_head_ranges,
-            q_head_ranges,
-            kv_bytes_per_device,
-            shifted_for_vram,
-        },
-        attn_bytes,
-    ))
+    // Tier 3: No valid aligned Q-head split across P ranks exists (e.g.
+    // `q_heads < P`, `groups < P`, or parity/alignment impossibility) ->
+    // replicate full attention on every rank with zero attention AllReduce.
+    Some(replicated_attention())
 }
 
 fn allocate_whole_counts(total: u64, devs: &[&DeviceCapability]) -> Vec<u64> {
@@ -7084,5 +7638,282 @@ mod tests {
         ))
         .expect("looped dense model must fit in 16 GiB via 24 physical weight layers");
         assert_eq!(plan_single.device_weight_bytes[0], dense_looped.resident_weight_bytes());
+    }
+
+    /// Exhaustive odd and non-divisor `P = 2..=8` audit across all attention
+    /// geometry families (Qwen4, Qwen3.5/3.8, Qwen2.5/3, DeepSeek4.1/GLM5Next,
+    /// Gemma4 heterogeneous KV, Inkling2, Ergo): proves every rank has valid
+    /// `q_heads % kv_heads == 0`, exact Q-to-KV head mapping equivalence with
+    /// unsharded GQA, and full `k_align` / `BASE_N_ALIGN` compliance.
+    #[test]
+    fn odd_and_non_divisor_p_attention_geometry_matrix() {
+        use std::collections::BTreeMap;
+
+        let link = host_staged_link();
+        let make_input = |p: usize, model: ModelGeometry| {
+            let devices = vec![rtx_3090(24); p];
+            let mut group_links = BTreeMap::new();
+            for mask in 1usize..(1usize << p) {
+                let subset: Vec<usize> = (0..p).filter(|&i| (mask & (1 << i)) != 0).collect();
+                if subset.len() >= 2 {
+                    group_links.insert(subset, link);
+                }
+            }
+            PlacementInput {
+                devices,
+                group_links,
+                model,
+                target_kv_budget_bytes: 2 * GIB,
+                workload: WorkloadPrior::default(),
+            }
+        };
+
+        let verify_exact_gqa = |name: &str,
+                                p: usize,
+                                model: &ModelGeometry,
+                                attn: &AttentionPlacement| {
+            let layers = model.effective_attention_layers();
+            validate_attention_head_partition(
+                &layers,
+                &attn.q_head_ranges,
+                &attn.kv_head_ranges,
+                attn.kv_replicated,
+                p,
+                model.k_align,
+            )
+            .unwrap_or_else(|e| panic!("{name} P={p}: invalid attention partition: {e}"));
+
+            let all_replicated = attn.kv_replicated
+                && attn
+                    .q_head_ranges
+                    .iter()
+                    .all(|r| r.start == 0 && r.end == model.q_heads);
+            if all_replicated {
+                return;
+            }
+            for (l_idx, layer) in layers.iter().enumerate() {
+                let global_g = layer.q_heads / layer.kv_heads;
+                let mut seen_q = vec![false; layer.q_heads as usize];
+                for r in 0..p {
+                    let qr = attn.q_head_ranges[r];
+                    let kvr = expected_attention_kv_range(layer.q_heads, layer.kv_heads, qr)
+                        .unwrap_or_else(|e| panic!("{name} P={p} rank={r} layer={l_idx}: {e}"));
+                    assert_eq!(
+                        qr.len() % kvr.len(),
+                        0,
+                        "{name} P={p} rank={r} layer={l_idx}: local q {} not multiple of kv {}",
+                        qr.len(),
+                        kvr.len()
+                    );
+                    let local_g = qr.len() / kvr.len();
+                    for j in 0..qr.len() {
+                        let global_q = qr.start + j;
+                        assert!(
+                            !seen_q[global_q as usize],
+                            "{name} P={p} layer={l_idx}: duplicate Q head {global_q}"
+                        );
+                        seen_q[global_q as usize] = true;
+                        let expected_global_kv = global_q / global_g;
+                        let actual_global_kv = kvr.start + j / local_g;
+                        assert_eq!(
+                            actual_global_kv, expected_global_kv,
+                            "{name} P={p} rank={r} layer={l_idx} Q={global_q}: local KV {actual_global_kv} != global KV {expected_global_kv}"
+                        );
+                    }
+                }
+                assert!(
+                    seen_q.iter().all(|&s| s),
+                    "{name} P={p} layer={l_idx}: uncovered Q heads"
+                );
+            }
+        };
+
+        // 1. Qwen4-35B-A3B (16 Q, 2 KV, head_dim=256, interleaved gate, 256 experts, GatedDelta 16/32)
+        let mut qwen4 = ModelGeometry::dense(2048, 0, 2, 16, 40, 248_320, 0.75, 256);
+        qwen4.head_dim = Some(256);
+        qwen4.moe = Some(MoeGeometry::resident(256, 8, 2048, 512, 0.75));
+        qwen4.moe_shared_intermediate = 512;
+        qwen4.attention_layers = vec![AttentionLayerGeometry {
+            q_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            query_row_stride: 512,
+            query_keys_absorbed: false,
+            grouped_output: None,
+        }];
+        qwen4.recurrent = Some(RecurrentGeometry {
+            layers: 30,
+            key_heads: 16,
+            value_heads: 32,
+            width: 128,
+            tiled: false,
+            uniform: true,
+            total_sharded_weight_bytes: 2 << 30,
+            step_sharded_weight_bytes: None,
+            total_sharded_state_bytes: 256 << 20,
+            total_state_flops_per_row: 30 * 2 * 32 * 128 * 128,
+        });
+
+        // 2. Qwen3.5 / Qwen3.8 (16 Q, 2 KV, head_dim=128, k_align=256 -> q_unit=2)
+        let mut qwen35 = ModelGeometry::dense(2048, 0, 2, 16, 40, 248_320, 0.75, 256);
+        qwen35.head_dim = Some(128);
+        qwen35.moe = Some(MoeGeometry::resident(128, 8, 2048, 512, 0.75));
+        qwen35.moe_shared_intermediate = 512;
+
+        // 3. Qwen2.5-32B / Qwen3-32B (40 Q, 8 KV, head_dim=128, G=5 odd, k_align=256 -> q_unit=2)
+        let qwen32b = ModelGeometry::dense(5120, 24576, 8, 40, 56, 151_936, 0.65, 256);
+
+        // 4. DeepSeek 4.1 / GLM5Next MLA (64 Q, 1 KV, hd=512, absorbed query_width=192, GroupedLowRank 4x256)
+        let mut deepseek = ModelGeometry::dense(4096, 0, 1, 64, 32, 129_280, 0.65, 256);
+        deepseek.head_dim = Some(512);
+        deepseek.moe = Some(MoeGeometry::resident(64, 6, 4096, 1024, 0.65));
+        deepseek.moe_shared_intermediate = 1024;
+        deepseek.attention_layers = vec![AttentionLayerGeometry {
+            q_heads: 64,
+            kv_heads: 1,
+            head_dim: 512,
+            query_row_stride: 192,
+            query_keys_absorbed: true,
+            grouped_output: Some((4, 256)),
+        }];
+
+        // 5. Gemma 4 heterogeneous KV (SWA 16/8 hd=256 + Global 16/2 hd=512)
+        let mut gemma4_kv2 = ModelGeometry::dense(3072, 12288, 8, 16, 48, 262_144, 0.75, 256);
+        gemma4_kv2.head_dim = Some(256);
+        gemma4_kv2.attention_layers = vec![
+            AttentionLayerGeometry {
+                q_heads: 16,
+                kv_heads: 8,
+                head_dim: 256,
+                query_row_stride: 256,
+                query_keys_absorbed: false,
+                grouped_output: None,
+            },
+            AttentionLayerGeometry {
+                q_heads: 16,
+                kv_heads: 2,
+                head_dim: 512,
+                query_row_stride: 512,
+                query_keys_absorbed: false,
+                grouped_output: None,
+            },
+        ];
+
+        // 6. Gemma 4 heterogeneous KV (SWA 16/8 hd=256 + Global 16/1 hd=512)
+        let mut gemma4_kv1 = gemma4_kv2.clone();
+        gemma4_kv1.attention_layers[1].kv_heads = 1;
+
+        // 7. Inkling 2 (SWA 32/8 hd=128 + Global 32/8 hd=256)
+        let mut inkling2 = ModelGeometry::dense(4096, 0, 8, 32, 48, 131_072, 0.65, 256);
+        inkling2.head_dim = Some(128);
+        inkling2.moe = Some(MoeGeometry::resident(64, 8, 4096, 1024, 0.65));
+        inkling2.attention_layers = vec![
+            AttentionLayerGeometry {
+                q_heads: 32,
+                kv_heads: 8,
+                head_dim: 128,
+                query_row_stride: 128,
+                query_keys_absorbed: false,
+                grouped_output: None,
+            },
+            AttentionLayerGeometry {
+                q_heads: 32,
+                kv_heads: 8,
+                head_dim: 256,
+                query_row_stride: 256,
+                query_keys_absorbed: false,
+                grouped_output: None,
+            },
+        ];
+
+        // 8. Ergo (32 Q, 4 KV, head_dim=128)
+        let ergo = ModelGeometry::dense(4096, 16384, 4, 32, 48, 131_072, 0.75, 256);
+
+        let models = [
+            ("Qwen4-35B-A3B", qwen4),
+            ("Qwen3.5/3.8", qwen35),
+            ("Qwen2.5/3-32B", qwen32b),
+            ("DeepSeek4.1-MLA", deepseek),
+            ("Gemma4-kv8+2", gemma4_kv2),
+            ("Gemma4-kv8+1", gemma4_kv1),
+            ("Inkling2", inkling2),
+            ("Ergo", ergo),
+        ];
+
+        for (name, model) in &models {
+            for p in 2..=8usize {
+                let devs = vec![rtx_3090(24); p];
+                let dev_refs: Vec<&DeviceCapability> = devs.iter().collect();
+                let non_attn = vec![0u64; p];
+                let (attn, _) = solve_attention(&dev_refs, model, 2 * GIB, &non_attn)
+                    .unwrap_or_else(|| panic!("{name} P={p}: solve_attention returned None"));
+                verify_exact_gqa(name, p, model, &attn);
+
+                // Specifically assert Qwen4-35B-A3B P=3 and P=4 produce exact sharded splits
+                // (not silently corrupted [4/2] on P=4 or crashing [5/2] on P=3).
+                if *name == "Qwen4-35B-A3B" && p == 3 {
+                    assert_eq!(
+                        attn.q_head_ranges,
+                        vec![
+                            IndexRange::new(0, 5),
+                            IndexRange::new(5, 11),
+                            IndexRange::new(11, 16),
+                        ]
+                    );
+                    assert_eq!(
+                        attn.kv_head_ranges,
+                        vec![
+                            IndexRange::new(0, 1),
+                            IndexRange::new(0, 2),
+                            IndexRange::new(1, 2),
+                        ]
+                    );
+                }
+                if *name == "Qwen4-35B-A3B" && p == 4 {
+                    assert_eq!(
+                        attn.q_head_ranges,
+                        vec![
+                            IndexRange::new(0, 4),
+                            IndexRange::new(4, 8),
+                            IndexRange::new(8, 12),
+                            IndexRange::new(12, 16),
+                        ]
+                    );
+                    assert_eq!(
+                        attn.kv_head_ranges,
+                        vec![
+                            IndexRange::new(0, 1),
+                            IndexRange::new(0, 1),
+                            IndexRange::new(1, 2),
+                            IndexRange::new(1, 2),
+                        ]
+                    );
+                }
+                if *name == "DeepSeek4.1-MLA" && p >= 5 {
+                    // Only 4 GroupedLowRank output groups exist -> P >= 5 cleanly replicates attention.
+                    assert!(attn.kv_replicated);
+                    assert!(attn
+                        .q_head_ranges
+                        .iter()
+                        .all(|r| *r == IndexRange::new(0, 64)));
+                }
+            }
+        }
+
+        // Also run full `solve_placement` on Qwen4-35B-A3B across P=2,3,4 (exact 3090 repro!).
+        let qwen4_model = &models[0].1;
+        for p in [2usize, 3, 4] {
+            let plan = solve_placement(&make_input(p, qwen4_model.clone()))
+                .unwrap_or_else(|e| panic!("Qwen4-35B-A3B P={p} solve_placement failed: {e}"));
+            let active_p = plan.active_devices.len();
+            if active_p >= 2 {
+                verify_exact_gqa(
+                    "Qwen4-35B-A3B-full-placement",
+                    active_p,
+                    qwen4_model,
+                    &plan.sublayers.attention,
+                );
+            }
+        }
     }
 }

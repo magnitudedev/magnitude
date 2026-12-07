@@ -233,7 +233,9 @@ fn cost_model_link_curve(
     )
 }
 
-pub(crate) use crate::planning::{candidate_mesh_groups, sharded_mesh_unsupported_output_form};
+pub(crate) use crate::planning::{
+    candidate_mesh_groups, sharded_mesh_unsupported_feature, sharded_mesh_unsupported_output_form,
+};
 
 /// Measure candidate ordered groups and install every actually measured group
 /// key into `group_links`. Under `auto_mesh`, a failed probe on one subset
@@ -281,9 +283,7 @@ pub fn discover_and_measure_group_links(
     selected: &[magnitude_executor::platform::SelectedDevice],
     opened_devices: &[seismic::Device],
 ) -> Result<std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>, LoadError> {
-    if selected.len() < 2
-        || crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition).is_some()
-    {
+    if selected.len() < 2 || sharded_mesh_unsupported_feature(&manifest.definition).is_some() {
         return Ok(std::collections::BTreeMap::new());
     }
     if opened_devices.len() != selected.len() {
@@ -1809,7 +1809,7 @@ pub(crate) fn load_mesh_domain_in(
     if !prepared_marker_ready(manifest, unprepared)? {
         return Ok(LoadAttempt::Unprepared);
     }
-    let selected = crate::planning::select_mesh_devices(catalog, manifest)
+    let mut selected = crate::planning::select_mesh_devices(catalog, manifest)
         .map_err(platform_error)?;
 
     let candidate_count = selected.len();
@@ -1821,18 +1821,19 @@ pub(crate) fn load_mesh_domain_in(
         crate::planning::requested_kv_plan(manifest, &selected[0])
             .map_err(|e| planning_load_error(e, &selected[0]))?;
 
-    // Gate unsupported sublayer output forms (PostNorm / ScaledPostNorm) BEFORE
-    // opening peer links or selecting a multi-device placement so the model
-    // cleanly falls back to `P = 1` single-device execution.
+    // Gate unsupported decoder features (PostNorm, LowRankGated HyperConnections,
+    // HyperConnections + GatedDelta, QSA PooledSelectionAttention, Parallel)
+    // BEFORE opening peer links or selecting a multi-device placement so the
+    // model cleanly falls back to `P = 1` single-device execution on the same
+    // primary device (`selected[0]`) that `preview()` and `search()` measure.
     let mut preopened: Option<Vec<seismic::Device>> = None;
-    if let Some(unsupported) =
-        crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition)
-    {
+    if let Some(unsupported) = sharded_mesh_unsupported_feature(&manifest.definition) {
         if selected.len() >= 2 || !group_links.is_empty() {
             tracing::info!(
-                output_form = unsupported,
-                "sharded multi-device ineligible for {unsupported} output form; falling back to single-device execution"
+                feature = unsupported,
+                "sharded multi-device ineligible for {unsupported}; falling back to single-device execution"
             );
+            selected.truncate(1);
             group_links.clear();
         }
     } else if selected.len() >= 2 && group_links.is_empty() {
@@ -7145,9 +7146,14 @@ mod tests {
         let sel1 = sel0.clone();
 
         // Standard Residual form is eligible for multi-device.
+        assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
+
+        // Qwen4Exp (LowRankGated HyperConnections + QSA pooled selection) is gated
+        // before multi-device link probing until ShardedMeshExecutor implements them.
+        let qwen4_def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
         assert_eq!(
-            crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
-            None
+            sharded_mesh_unsupported_feature(&qwen4_def),
+            Some("HyperConnections(LowRankGated)")
         );
 
         let hidden = manifest.definition.decoder.hidden;
@@ -7160,7 +7166,7 @@ mod tests {
         manifest.definition.decoder.blocks[0].sublayers[0].output =
             OutputForm::PostNorm(norm.clone());
         assert_eq!(
-            crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
+            sharded_mesh_unsupported_feature(&manifest.definition),
             Some("PostNorm")
         );
         let links = discover_and_measure_group_links(
@@ -7178,7 +7184,7 @@ mod tests {
             layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
         };
         assert_eq!(
-            crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
+            sharded_mesh_unsupported_feature(&manifest.definition),
             Some("ScaledPostNorm")
         );
         let links = discover_and_measure_group_links(

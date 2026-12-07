@@ -55,14 +55,16 @@ pub use launch::{FrontRoutes, LaunchPrices, TargetCensus};
 pub use lines::{FileLine, ReadLine, RecordLine};
 pub use miss_model::MissModel;
 pub use placement::{
-    apportion_weighted, break_even, partition_experts, partition_recurrent_heads,
-    price_expert_owned, solve_placement, validate_expert_partition,
-    validate_recurrent_head_partition, AttentionPlacement, BreakEvenAnalysis, DeviceCapability,
-    DeviceFfnResidency, ExpertOwnedPrice, ExpertPlacement, FfnPlacement, IndexRange, LinkCurve,
-    LinkRegime, ModelGeometry, MoeGeometry, PhysicalWeightLayers, PlacementError, PlacementInput,
-    PlacementPlan, RateSource, RecurrentGeometry, RecurrentPlacement, RowClassDispatch, SpareVramEntry,
-    SpareVramKind, SpareVramOrder, SublayerPlacement, VocabPlacement, WorkloadPrior,
-    DISPATCH_ROW_CLASSES, LINK_REGIME_CROSSOVER_BYTES, VOCAB_BITMASK_ALIGN,
+    apportion_weighted, attention_q_head_align, break_even, expected_attention_kv_range,
+    partition_experts, partition_recurrent_heads, price_expert_owned, solve_placement,
+    validate_attention_head_partition, validate_attention_q_range_for_layer,
+    validate_expert_partition, validate_recurrent_head_partition, AttentionLayerGeometry,
+    AttentionPlacement, BreakEvenAnalysis, DeviceCapability, DeviceFfnResidency, ExpertOwnedPrice,
+    ExpertPlacement, FfnPlacement, IndexRange, LinkCurve, LinkRegime, ModelGeometry, MoeGeometry,
+    PhysicalWeightLayers, PlacementError, PlacementInput, PlacementPlan, RateSource,
+    RecurrentGeometry, RecurrentPlacement, RowClassDispatch, SpareVramEntry, SpareVramKind,
+    SpareVramOrder, SublayerPlacement, VocabPlacement, WorkloadPrior, DISPATCH_ROW_CLASSES,
+    LINK_REGIME_CROSSOVER_BYTES, VOCAB_BITMASK_ALIGN,
 };
 pub use regime::{
     pipeline_front_stall_saved, Bytes, BytesPerSecond, Form, Needed, NeededByForm, PathAdmission,

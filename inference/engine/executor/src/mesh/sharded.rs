@@ -109,19 +109,336 @@ pub const fn sharded_mesh_unsupported_output_form_for(output: &OutputForm) -> Op
     }
 }
 
-/// Returns `Some(label)` when `definition` contains a decoder sublayer output
-/// form (`PostNorm` / `ScaledPostNorm` / `GatedPostNorm`) not yet supported by
-/// [`ShardedMeshExecutor`], so multi-device assessment, planning, preview, and
-/// execution all collapse to `P = 1`.
-pub fn sharded_mesh_unsupported_output_form(definition: &ModelDefinition) -> Option<&'static str> {
+/// Returns `Some(label)` when `definition` contains a decoder residual,
+/// sublayer, output form, or attention feature not yet supported by
+/// [`ShardedMeshExecutor`], so multi-device assessment, planning, preview,
+/// search, and execution all collapse cleanly to `P = 1`.
+pub fn sharded_mesh_unsupported_feature(definition: &ModelDefinition) -> Option<&'static str> {
+    use magnitude_family_contracts::{
+        HistoryReads, HistoryRows, HyperConnectionMixing, ResidualForm, RowProducer,
+    };
+    let is_hyper = match &definition.decoder.residual {
+        ResidualForm::HyperConnections(hc) => {
+            if matches!(hc.mixing, HyperConnectionMixing::LowRankGated { .. }) {
+                return Some("HyperConnections(LowRankGated)");
+            }
+            true
+        }
+        ResidualForm::Single | ResidualForm::BlockAttention { .. } => false,
+    };
     for block in &definition.decoder.blocks {
         for sublayer in &block.sublayers {
             if let Some(label) = sharded_mesh_unsupported_output_form_for(&sublayer.output) {
                 return Some(label);
             }
+            match &sublayer.op {
+                Operator::Parallel(_) => return Some("ParallelSublayer"),
+                Operator::GatedDelta(_) if is_hyper => {
+                    return Some("HyperConnections(GatedDelta)");
+                }
+                Operator::Attention(attn) => {
+                    if attn.history.iter().any(|h| {
+                        !matches!(h.reads, HistoryReads::Visible)
+                            || matches!(h.rows, HistoryRows::Own(RowProducer::Pooled(_)))
+                    }) {
+                        return Some("PooledSelectionAttention");
+                    }
+                }
+                _ => {}
+            }
         }
     }
     None
+}
+
+/// Alias for the single-owner [`sharded_mesh_unsupported_feature`] gate so all
+/// assessment, planning, preview, and execution callers enforce identical
+/// eligibility rules.
+pub fn sharded_mesh_unsupported_output_form(definition: &ModelDefinition) -> Option<&'static str> {
+    sharded_mesh_unsupported_feature(definition)
+}
+
+fn shard_operator(
+    op: &mut Operator,
+    scope_key: crate::mesh::AttentionScopeKey,
+    rank_plan: &crate::mesh::RankShardPlan,
+    drop_unowned_shared: bool,
+) -> Result<(), String> {
+    if let Operator::Parallel(branches) = op {
+        for (branch_idx, branch) in branches.iter_mut().enumerate() {
+            shard_operator(
+                &mut branch.op,
+                (scope_key.0, scope_key.1, Some(branch_idx as u32)),
+                rank_plan,
+                drop_unowned_shared,
+            )?;
+        }
+        return Ok(());
+    }
+    if drop_unowned_shared {
+        if let Operator::RoutedFfn(routed) = op {
+            // Non-owner ranks drop `routed.shared` completely: zero shared
+            // weight bytes in VRAM and zero shared projection launches.
+            routed.shared = None;
+        }
+    }
+    if rank_plan.full_model_resident {
+        return Ok(());
+    }
+    match op {
+        Operator::Attention(attn) => {
+            let orig_q_heads = attn.heads;
+            let orig_kv_heads = attn.kv_heads;
+            let (q_range, kv_range) =
+                rank_plan.attention_for_layer(scope_key, orig_q_heads, orig_kv_heads)?;
+            let new_q_heads = q_range.len();
+            let new_kv_heads = if rank_plan.attention.replicated_kv_on_rank_0 {
+                orig_kv_heads
+            } else {
+                kv_range.len()
+            };
+            let o_cols = new_q_heads * attn.width;
+            let kv_rows = new_kv_heads * attn.width;
+            let q_rows = match &mut attn.query_keys {
+                magnitude_family_contracts::QueryKeys::Direct => {
+                    let q_mult = if matches!(
+                        attn.gate,
+                        magnitude_family_contracts::AttentionGate::Interleaved { .. }
+                    ) {
+                        2
+                    } else {
+                        1
+                    };
+                    o_cols * q_mult
+                }
+                magnitude_family_contracts::QueryKeys::Absorbed {
+                    weight,
+                    width: query_width,
+                } => {
+                    weight.shape[0] = o_cols;
+                    new_q_heads * *query_width
+                }
+            };
+            attn.heads = new_q_heads;
+            attn.kv_heads = new_kv_heads;
+            match &mut attn.query {
+                magnitude_family_contracts::QueryProjection::Full(w) => {
+                    w.shape[0] = q_rows;
+                }
+                magnitude_family_contracts::QueryProjection::LowRank { up, .. } => {
+                    up.shape[0] = q_rows;
+                }
+            }
+            if let magnitude_family_contracts::AttentionGate::Separate {
+                weight,
+                granularity,
+                ..
+            } = &mut attn.gate
+            {
+                weight.shape[0] = match granularity {
+                    magnitude_family_contracts::GateGranularity::Element => o_cols,
+                    magnitude_family_contracts::GateGranularity::Head => new_q_heads,
+                };
+            }
+            if let magnitude_family_contracts::HeadNorm::L2Clip {
+                scale: Some(scale),
+                ..
+            } = &mut attn.query_norm
+            {
+                if scale.shape.len() == 2 && scale.shape[0] == orig_q_heads {
+                    scale.shape[0] = new_q_heads;
+                }
+            }
+            match &mut attn.sinks {
+                magnitude_family_contracts::AttentionSinks::None => {}
+                magnitude_family_contracts::AttentionSinks::Static(w)
+                | magnitude_family_contracts::AttentionSinks::Dynamic(w) => {
+                    if !w.shape.is_empty() && w.shape[0] == orig_q_heads {
+                        w.shape[0] = new_q_heads;
+                    }
+                }
+            }
+            if let Some(rel) = &mut attn.relative_bias {
+                rel.query_proj.shape[0] = new_q_heads * rel.d_rel;
+                if let magnitude_family_contracts::HeadNorm::L2Clip {
+                    scale: Some(scale),
+                    ..
+                } = &mut rel.rel_clip
+                {
+                    if scale.shape.len() == 2 && scale.shape[0] == orig_q_heads {
+                        scale.shape[0] = new_q_heads;
+                    }
+                }
+            }
+            for source in &mut attn.history {
+                if let magnitude_family_contracts::HistoryRows::Own(
+                    magnitude_family_contracts::RowProducer::Projected(proj),
+                ) = &mut source.rows
+                {
+                    proj.key.shape[0] = kv_rows;
+                    if let magnitude_family_contracts::ValueSource::Projected(v) = &mut proj.value {
+                        v.shape[0] = kv_rows;
+                    }
+                    if let magnitude_family_contracts::HeadNorm::L2Clip {
+                        scale: Some(scale),
+                        ..
+                    } = &mut proj.key_norm
+                    {
+                        if scale.shape.len() == 2 && scale.shape[0] == orig_kv_heads {
+                            scale.shape[0] = new_kv_heads;
+                        }
+                    }
+                    if let Some(k_conv) = &mut proj.key_conv {
+                        k_conv.weight.shape[0] = kv_rows;
+                        if let Some(dyn_tap) = &mut k_conv.dynamic {
+                            dyn_tap.heads = new_kv_heads;
+                            dyn_tap.proj.shape[0] = new_kv_heads * k_conv.kernel_size;
+                        }
+                    }
+                    if let Some(v_conv) = &mut proj.value_conv {
+                        v_conv.weight.shape[0] = kv_rows;
+                        if let Some(dyn_tap) = &mut v_conv.dynamic {
+                            dyn_tap.heads = new_kv_heads;
+                            dyn_tap.proj.shape[0] = new_kv_heads * v_conv.kernel_size;
+                        }
+                    }
+                }
+            }
+            match &mut attn.output {
+                magnitude_family_contracts::OutputProjection::Full(w) => {
+                    w.shape[1] = o_cols;
+                }
+                magnitude_family_contracts::OutputProjection::GroupedLowRank {
+                    groups,
+                    rank: out_rank,
+                    a,
+                    b,
+                    ..
+                } => {
+                    if orig_q_heads == 0 || !(*groups * new_q_heads).is_multiple_of(orig_q_heads) {
+                        return Err(format!(
+                            "sharded rank {} GroupedLowRank groups={groups} not divisible by Q-head slice {new_q_heads}/{orig_q_heads}",
+                            rank_plan.rank
+                        ));
+                    }
+                    let new_groups = (*groups * new_q_heads) / orig_q_heads;
+                    *groups = new_groups;
+                    a.shape[0] = new_groups * *out_rank;
+                    b.shape[1] = new_groups * *out_rank;
+                }
+            }
+        }
+        Operator::DenseFfn(dense) => {
+            let new_inter = rank_plan.ffn.resident.len();
+            dense.intermediate = new_inter;
+            match &mut dense.up {
+                magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } => {
+                    gate.shape[0] = new_inter;
+                    up.shape[0] = new_inter;
+                }
+                magnitude_family_contracts::FeedForwardUp::Plain { up, .. } => {
+                    up.shape[0] = new_inter;
+                }
+            }
+            dense.down.shape[1] = new_inter;
+        }
+        Operator::RoutedFfn(routed) => {
+            if let Some(exp) = rank_plan.expert.as_ref().filter(|e| e.is_sharded()) {
+                if let Some(owned) = exp.physical_owned_experts() {
+                    // Resident Expert Ownership (E-split): keep `routed.experts` = global E
+                    // (for global Router `[E, H]`), while slicing physical expert
+                    // weight stacks along axis 0 to `[owned.len(), ...]`.
+                    let new_e = owned.len();
+                    match &mut routed.expert_up {
+                        magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } => {
+                            gate.shape[0] = new_e;
+                            up.shape[0] = new_e;
+                        }
+                        magnitude_family_contracts::FeedForwardUp::Plain { up, .. } => {
+                            up.shape[0] = new_e;
+                        }
+                    }
+                    routed.expert_down.shape[0] = new_e;
+                } else if !exp.streamed_bank {
+                    let new_f = exp.intermediate.len();
+                    routed.intermediate = new_f;
+                    match &mut routed.expert_up {
+                        magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } => {
+                            gate.shape[1] = new_f;
+                            up.shape[1] = new_f;
+                        }
+                        magnitude_family_contracts::FeedForwardUp::Plain { up, .. } => {
+                            up.shape[1] = new_f;
+                        }
+                    }
+                    routed.expert_down.shape[2] = new_f;
+                    if let (Some(shared), Some(s_range)) =
+                        (&mut routed.shared, exp.shared_intermediate)
+                    {
+                        let new_s = s_range.len();
+                        shared.intermediate = new_s;
+                        match &mut shared.up {
+                            magnitude_family_contracts::FeedForwardUp::Gated {
+                                gate, up, ..
+                            } => {
+                                gate.shape[0] = new_s;
+                                up.shape[0] = new_s;
+                            }
+                            magnitude_family_contracts::FeedForwardUp::Plain { up, .. } => {
+                                up.shape[0] = new_s;
+                            }
+                        }
+                        shared.down.shape[1] = new_s;
+                    }
+                }
+            }
+        }
+        Operator::GatedDelta(delta) => {
+            if let Some(rec) = rank_plan.recurrent.as_ref().filter(|r| r.is_sharded()) {
+                let new_nk = rec.key_heads.len();
+                let new_nv = rec.value_heads.len();
+                let w = delta.width;
+                let new_channels = (2 * new_nk + new_nv) * w;
+                delta.key_heads = new_nk;
+                delta.value_heads = new_nv;
+                delta.query_key_value.shape[0] = new_channels;
+                delta.convolution.shape[0] = new_channels;
+                delta.beta.shape[0] = new_nv;
+                match &mut delta.decay {
+                    magnitude_family_contracts::RecurrentDecay::PerHead {
+                        alpha,
+                        time_bias,
+                        decay,
+                    } => {
+                        alpha.shape[0] = new_nv;
+                        time_bias.shape[0] = new_nv;
+                        decay.shape[0] = new_nv;
+                    }
+                    magnitude_family_contracts::RecurrentDecay::PerChannel {
+                        projection,
+                        bias,
+                        decay,
+                        ..
+                    } => {
+                        projection.up.shape[0] = new_nv * w;
+                        bias.shape[0] = new_nv * w;
+                        decay.shape[0] = new_nv;
+                    }
+                }
+                match &mut delta.output_gate.projection {
+                    magnitude_family_contracts::GateProjection::Full(g) => {
+                        g.shape[0] = new_nv * w;
+                    }
+                    magnitude_family_contracts::GateProjection::LowRank(lr) => {
+                        lr.up.shape[0] = new_nv * w;
+                    }
+                }
+                delta.output.shape[1] = new_nv * w;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Derive rank `rank`'s sharded [`ModelDefinition`] from `definition` and
@@ -154,256 +471,14 @@ pub fn shard_model_definition(
     if rank_plan.full_model_resident && !drop_unowned_shared {
         return Ok(sharded);
     }
-    for block in &mut sharded.decoder.blocks {
-        for sublayer in &mut block.sublayers {
-            if drop_unowned_shared {
-                if let Operator::RoutedFfn(routed) = &mut sublayer.op {
-                    // Non-owner ranks drop `routed.shared` completely: zero shared
-                    // weight bytes in VRAM and zero shared projection launches.
-                    routed.shared = None;
-                }
-            }
-            if rank_plan.full_model_resident {
-                continue;
-            }
-            match &mut sublayer.op {
-                Operator::Attention(attn) => {
-                    let orig_q_heads = attn.heads;
-                    let orig_kv_heads = attn.kv_heads;
-                    let new_q_heads = rank_plan.attention.q_heads.len();
-                    let new_kv_heads = if !rank_plan.attention.kv_replicated
-                        && !rank_plan.attention.replicated_kv_on_rank_0
-                    {
-                        rank_plan.attention.kv_heads.len()
-                    } else {
-                        attn.kv_heads
-                    };
-                    let q_mult = if matches!(
-                        attn.gate,
-                        magnitude_family_contracts::AttentionGate::Interleaved { .. }
-                    ) {
-                        2
-                    } else {
-                        1
-                    };
-                    let q_rows = new_q_heads * attn.width * q_mult;
-                    let o_cols = new_q_heads * attn.width;
-                    let kv_rows = new_kv_heads * attn.width;
-                    attn.heads = new_q_heads;
-                    attn.kv_heads = new_kv_heads;
-                    match &mut attn.query {
-                        magnitude_family_contracts::QueryProjection::Full(w) => {
-                            w.shape[0] = q_rows;
-                        }
-                        magnitude_family_contracts::QueryProjection::LowRank { up, .. } => {
-                            up.shape[0] = q_rows;
-                        }
-                    }
-                    if let magnitude_family_contracts::AttentionGate::Separate {
-                        weight,
-                        granularity,
-                        ..
-                    } = &mut attn.gate
-                    {
-                        weight.shape[0] = match granularity {
-                            magnitude_family_contracts::GateGranularity::Element => o_cols,
-                            magnitude_family_contracts::GateGranularity::Head => new_q_heads,
-                        };
-                    }
-                    if let magnitude_family_contracts::HeadNorm::L2Clip {
-                        scale: Some(scale),
-                        ..
-                    } = &mut attn.query_norm
-                    {
-                        if scale.shape.len() == 2 && scale.shape[0] == orig_q_heads {
-                            scale.shape[0] = new_q_heads;
-                        }
-                    }
-                    match &mut attn.sinks {
-                        magnitude_family_contracts::AttentionSinks::None => {}
-                        magnitude_family_contracts::AttentionSinks::Static(w)
-                        | magnitude_family_contracts::AttentionSinks::Dynamic(w) => {
-                            if !w.shape.is_empty() && w.shape[0] == orig_q_heads {
-                                w.shape[0] = new_q_heads;
-                            }
-                        }
-                    }
-                    if let Some(rel) = &mut attn.relative_bias {
-                        rel.query_proj.shape[0] = new_q_heads * rel.d_rel;
-                        if let magnitude_family_contracts::HeadNorm::L2Clip {
-                            scale: Some(scale),
-                            ..
-                        } = &mut rel.rel_clip
-                        {
-                            if scale.shape.len() == 2 && scale.shape[0] == orig_q_heads {
-                                scale.shape[0] = new_q_heads;
-                            }
-                        }
-                    }
-                    for source in &mut attn.history {
-                        if let magnitude_family_contracts::HistoryRows::Own(
-                            magnitude_family_contracts::RowProducer::Projected(proj),
-                        ) = &mut source.rows
-                        {
-                            proj.key.shape[0] = kv_rows;
-                            if let magnitude_family_contracts::ValueSource::Projected(v) =
-                                &mut proj.value
-                            {
-                                v.shape[0] = kv_rows;
-                            }
-                            if let Some(k_conv) = &mut proj.key_conv {
-                                k_conv.weight.shape[0] = kv_rows;
-                                if let Some(dyn_tap) = &mut k_conv.dynamic {
-                                    dyn_tap.heads = new_kv_heads;
-                                    dyn_tap.proj.shape[0] = new_kv_heads * k_conv.kernel_size;
-                                }
-                            }
-                            if let Some(v_conv) = &mut proj.value_conv {
-                                v_conv.weight.shape[0] = kv_rows;
-                                if let Some(dyn_tap) = &mut v_conv.dynamic {
-                                    dyn_tap.heads = new_kv_heads;
-                                    dyn_tap.proj.shape[0] = new_kv_heads * v_conv.kernel_size;
-                                }
-                            }
-                        }
-                    }
-                    let _ = orig_kv_heads;
-                    match &mut attn.output {
-                        magnitude_family_contracts::OutputProjection::Full(w) => {
-                            w.shape[1] = o_cols;
-                        }
-                        magnitude_family_contracts::OutputProjection::GroupedLowRank {
-                            groups,
-                            rank: out_rank,
-                            a,
-                            b,
-                            ..
-                        } => {
-                            let new_groups = (*groups * new_q_heads) / orig_q_heads.max(1);
-                            *groups = new_groups;
-                            a.shape[0] = new_groups * *out_rank;
-                            b.shape[1] = new_groups * *out_rank;
-                        }
-                    }
-                }
-                Operator::DenseFfn(dense) => {
-                    let new_inter = rank_plan.ffn.resident.len();
-                    dense.intermediate = new_inter;
-                    match &mut dense.up {
-                        magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } => {
-                            gate.shape[0] = new_inter;
-                            up.shape[0] = new_inter;
-                        }
-                        magnitude_family_contracts::FeedForwardUp::Plain { up, .. } => {
-                            up.shape[0] = new_inter;
-                        }
-                    }
-                    dense.down.shape[1] = new_inter;
-                }
-                Operator::RoutedFfn(routed) => {
-                    if let Some(exp) = rank_plan.expert.as_ref().filter(|e| e.is_sharded()) {
-                        if let Some(owned) = exp.physical_owned_experts() {
-                            // Resident Expert Ownership (E-split): keep `routed.experts` = global E
-                            // (for global Router `[E, H]`), while slicing physical expert
-                            // weight stacks along axis 0 to `[owned.len(), ...]`.
-                            let new_e = owned.len();
-                            match &mut routed.expert_up {
-                                magnitude_family_contracts::FeedForwardUp::Gated {
-                                    gate, up, ..
-                                } => {
-                                    gate.shape[0] = new_e;
-                                    up.shape[0] = new_e;
-                                }
-                                magnitude_family_contracts::FeedForwardUp::Plain { up, .. } => {
-                                    up.shape[0] = new_e;
-                                }
-                            }
-                            routed.expert_down.shape[0] = new_e;
-                        } else if !exp.streamed_bank {
-                            let new_f = exp.intermediate.len();
-                            routed.intermediate = new_f;
-                            match &mut routed.expert_up {
-                                magnitude_family_contracts::FeedForwardUp::Gated {
-                                    gate, up, ..
-                                } => {
-                                    gate.shape[1] = new_f;
-                                    up.shape[1] = new_f;
-                                }
-                                magnitude_family_contracts::FeedForwardUp::Plain { up, .. } => {
-                                    up.shape[1] = new_f;
-                                }
-                            }
-                            routed.expert_down.shape[2] = new_f;
-                            if let (Some(shared), Some(s_range)) =
-                                (&mut routed.shared, exp.shared_intermediate)
-                            {
-                                let new_s = s_range.len();
-                                shared.intermediate = new_s;
-                                match &mut shared.up {
-                                    magnitude_family_contracts::FeedForwardUp::Gated {
-                                        gate,
-                                        up,
-                                        ..
-                                    } => {
-                                        gate.shape[0] = new_s;
-                                        up.shape[0] = new_s;
-                                    }
-                                    magnitude_family_contracts::FeedForwardUp::Plain {
-                                        up, ..
-                                    } => {
-                                        up.shape[0] = new_s;
-                                    }
-                                }
-                                shared.down.shape[1] = new_s;
-                            }
-                        }
-                    }
-                }
-                Operator::GatedDelta(delta) => {
-                    if let Some(rec) = rank_plan.recurrent.as_ref().filter(|r| r.is_sharded()) {
-                        let new_nk = rec.key_heads.len();
-                        let new_nv = rec.value_heads.len();
-                        let w = delta.width;
-                        let new_channels = (2 * new_nk + new_nv) * w;
-                        delta.key_heads = new_nk;
-                        delta.value_heads = new_nv;
-                        delta.query_key_value.shape[0] = new_channels;
-                        delta.convolution.shape[0] = new_channels;
-                        delta.beta.shape[0] = new_nv;
-                        match &mut delta.decay {
-                            magnitude_family_contracts::RecurrentDecay::PerHead {
-                                alpha,
-                                time_bias,
-                                decay,
-                            } => {
-                                alpha.shape[0] = new_nv;
-                                time_bias.shape[0] = new_nv;
-                                decay.shape[0] = new_nv;
-                            }
-                            magnitude_family_contracts::RecurrentDecay::PerChannel {
-                                projection,
-                                bias,
-                                decay,
-                                ..
-                            } => {
-                                projection.up.shape[0] = new_nv * w;
-                                bias.shape[0] = new_nv * w;
-                                decay.shape[0] = new_nv;
-                            }
-                        }
-                        match &mut delta.output_gate.projection {
-                            magnitude_family_contracts::GateProjection::Full(g) => {
-                                g.shape[0] = new_nv * w;
-                            }
-                            magnitude_family_contracts::GateProjection::LowRank(lr) => {
-                                lr.up.shape[0] = new_nv * w;
-                            }
-                        }
-                        delta.output.shape[1] = new_nv * w;
-                    }
-                }
-                _ => {}
-            }
+    for (block_idx, block) in sharded.decoder.blocks.iter_mut().enumerate() {
+        for (sub_idx, sublayer) in block.sublayers.iter_mut().enumerate() {
+            shard_operator(
+                &mut sublayer.op,
+                (block_idx as u32, sub_idx as u32, None),
+                rank_plan,
+                drop_unowned_shared,
+            )?;
         }
     }
     let owned_len = (!rank_plan.full_model_resident)
@@ -2030,6 +2105,7 @@ pub struct ShardedRank {
     /// `slice_leading(vocab_start, vocab_start + vocab_len)` view.
     slice_output_weight_view: bool,
     attention_sharded: bool,
+    dense_ffn_sharded: bool,
     expert_sharded: bool,
     owned_experts: Option<(u64, u64)>,
     streamed_bank_ep: bool,
@@ -3412,6 +3488,7 @@ pub fn resolve_readout_vocab(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RankShardingFlags {
     attention_sharded: bool,
+    dense_ffn_sharded: bool,
     expert_sharded: bool,
     owned_experts: Option<(u64, u64)>,
     streamed_bank_ep: bool,
@@ -3432,6 +3509,8 @@ fn resolve_rank_sharding_flags(
         .is_some_and(|e| e.streamed_bank);
     let attention_sharded =
         !rank_plan.full_model_resident && rank_plan.attention.q_heads.len() < shard_plan.total_q_heads;
+    let dense_ffn_sharded = !rank_plan.full_model_resident
+        && rank_plan.ffn.resident.len() < shard_plan.total_ffn_intermediate;
     let expert_sharded = (!rank_plan.full_model_resident || streamed_bank_ep)
         && rank_plan
             .expert
@@ -3467,6 +3546,7 @@ fn resolve_rank_sharding_flags(
             .is_some_and(crate::mesh::RecurrentShard::is_sharded);
     Ok(RankShardingFlags {
         attention_sharded,
+        dense_ffn_sharded,
         expert_sharded,
         owned_experts,
         streamed_bank_ep,
@@ -3534,6 +3614,7 @@ impl ShardedRank {
         } = readout_vocab;
         let RankShardingFlags {
             attention_sharded,
+            dense_ffn_sharded,
             expert_sharded,
             owned_experts,
             streamed_bank_ep,
@@ -3599,6 +3680,7 @@ impl ShardedRank {
             vocab_sharded,
             slice_output_weight_view,
             attention_sharded,
+            dense_ffn_sharded,
             expert_sharded,
             owned_experts,
             streamed_bank_ep,
@@ -6806,34 +6888,57 @@ impl ShardedRank {
                                 dense_ffn::graph::split(&self.load_plan, ffn_scope, &dense_op.up)
                                     .map_err(|e| format!("block {block_idx} dense split: {e}"))?;
                             let dense_nums = constant(dense_nums_u64);
-                            let f_zeros = GraphConstant::row_zeros(
-                                &mut f_graph,
-                                Element::f32(),
-                                rows_dim,
-                                &hidden_dim,
-                                None,
-                            )
-                            .map_err(|e| e.to_string())?;
-                            let f_partial = dense_ffn::graph::dense(
-                                &mut f_graph,
-                                dense_kernels.into(),
-                                expansion,
-                                &dense_nums,
-                                planned,
-                                ffn_scope,
-                                &mut f_weights,
-                                &mut f_consts,
-                                SublayerInput::single(&f_input_tensor),
-                                f_zeros.port().tensor(),
-                                &Join::single(None),
-                                &rows_dim,
-                                None,
-                                seismic::Argument::from(eps),
-                                None,
-                            )
-                            .map_err(|e| format!("block {block_idx} dense graph: {e}"))?;
-                            f_consts.push(f_zeros);
-                            (f_partial, true, None)
+                            let sharded_out = self.dense_ffn_sharded;
+                            let f_out = if sharded_out || force_branch_zeros {
+                                let f_zeros = GraphConstant::row_zeros(
+                                    &mut f_graph,
+                                    Element::f32(),
+                                    rows_dim,
+                                    &hidden_dim,
+                                    None,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let f_partial = dense_ffn::graph::dense(
+                                    &mut f_graph,
+                                    dense_kernels.into(),
+                                    expansion,
+                                    &dense_nums,
+                                    planned,
+                                    ffn_scope,
+                                    &mut f_weights,
+                                    &mut f_consts,
+                                    SublayerInput::single(&f_input_tensor),
+                                    f_zeros.port().tensor(),
+                                    &Join::single(None),
+                                    &rows_dim,
+                                    None,
+                                    seismic::Argument::from(eps),
+                                    None,
+                                )
+                                .map_err(|e| format!("block {block_idx} dense graph: {e}"))?;
+                                f_consts.push(f_zeros);
+                                f_partial
+                            } else {
+                                dense_ffn::graph::dense(
+                                    &mut f_graph,
+                                    dense_kernels.into(),
+                                    expansion,
+                                    &dense_nums,
+                                    planned,
+                                    ffn_scope,
+                                    &mut f_weights,
+                                    &mut f_consts,
+                                    SublayerInput::single(&f_input_tensor),
+                                    &f_input_tensor,
+                                    &Join::single(None),
+                                    &rows_dim,
+                                    None,
+                                    seismic::Argument::from(eps),
+                                    None,
+                                )
+                                .map_err(|e| format!("block {block_idx} dense graph: {e}"))?
+                            };
+                            (f_out, sharded_out, None)
                         }
                         (
                             operators::FeedForward::Routed(routed_op),
@@ -20864,6 +20969,10 @@ mod tests {
                 !flags.attention_sharded,
                 "rank {rank}: full_model_resident must keep attention_sharded == false"
             );
+            assert!(
+                !flags.dense_ffn_sharded,
+                "rank {rank}: full_model_resident must keep dense_ffn_sharded == false (no P*FFN AllReduce)"
+            );
             let sharded_def = shard_model_definition(&def, &shard_plan, rank)
                 .expect("shard_model_definition");
             let Operator::Attention(rank_attn) = &sharded_def.decoder.blocks[0].sublayers[0].op
@@ -23373,6 +23482,103 @@ mod tests {
         let b0 = build_state_store_for_rank(&dev0, &plan_r0).expect("rank 0 StateStore");
         let b1 = build_state_store_for_rank(&dev1, &plan_r1).expect("rank 1 StateStore");
         MeshStateStore::new(vec![b0, b1]).expect("clamped ranks satisfy MeshStateStore invariant");
+    }
+
+    #[test]
+    fn build_state_store_uses_block_bytes_not_full_context_capacity() {
+        // Regression test:
+        // 1. Models with huge logical context lengths (e.g. Qwen4-35B-A3B at 1M
+        //    tokens) must open their history pool with `seismic::block_bytes`
+        //    rather than `total_logical_rows * row_bytes`, so startup backs only
+        //    the initial slabs instead of attempting a multi-GiB single-block
+        //    allocation.
+        // 2. `build_state_store_from_plan` must pass `store_plan.context_rows`,
+        //    `store_plan.max_advance`, and `store_plan.history` (never
+        //    overwriting `max_advance` with `context_rows`), so `Window` and
+        //    `Block` domains keep their planned `page_rows <= granule`.
+        // 3. Asymmetric ranks (different KV budgets / KV head counts) clamped
+        //    via `clamp_state_plan_bank_capacities` must reconcile history
+        //    `logical_rows` cleanly for `MeshStateStore::new`.
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let (dev0, _t0) = seismic::testing::open_backend_tallied(
+            &catalog,
+            seismic::BackendName::Cpu,
+            Default::default(),
+        )
+        .expect("open CPU rank 0");
+        let (dev1, _t1) = seismic::testing::open_backend_tallied(
+            &catalog,
+            seismic::BackendName::Cpu,
+            Default::default(),
+        )
+        .expect("open CPU rank 1");
+        let mut def = crate::planning::fixtures::fixture_definition();
+        let huge_context = 1_048_576usize;
+        def.decoder.context_limit = huge_context as u64;
+        // Also add a sliding-window attention layer to exercise `Window` domain
+        // `page_rows` consistency under `max_advance << context_limit`.
+        if let Some(sub) = def.decoder.blocks[0].sublayers.first_mut() {
+            if let magnitude_family_contracts::Operator::Attention(ref mut attn) = sub.op {
+                if let magnitude_family_contracts::HistoryRows::Own(
+                    magnitude_family_contracts::RowProducer::Projected(ref mut proj),
+                ) = attn.history[0].rows
+                {
+                    proj.domain = magnitude_family_contracts::TokenDomain::Window { tokens: 1024 };
+                }
+            }
+        }
+        let manifest = crate::planning::fixtures::fixture_manifest(&def);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &def,
+            crate::ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cpu),
+            crate::PlannedMethod::Plain,
+            default_sharded_limits(64),
+        )
+        .expect("derive fixture load plan");
+        let mut plan_r0 = plan_sharded_state(&def, &load, KvCodec::Dense, 64, 16 << 30)
+            .expect("plan rank 0 state");
+        let mut plan_r1 = plan_sharded_state(&def, &load, KvCodec::Dense, 64, 8 << 30)
+            .expect("plan rank 1 state");
+        clamp_state_plan_bank_capacities(vec![(0, &mut plan_r0), (1, &mut plan_r1)])
+            .expect("reconcile asymmetric rank bank capacities");
+        clamp_state_plan_history_rows(vec![(0, &mut plan_r0), (1, &mut plan_r1)])
+            .expect("reconcile asymmetric rank history capacities");
+
+        let target = plan_r0.target_state();
+        let expected_block = seismic::block_bytes(seismic::BlockSizing {
+            granule: target.granule,
+            allocations: dev0.native_allocations(),
+        })
+        .expect("size history block");
+        let full_context_bytes: u64 = target
+            .domains
+            .iter()
+            .map(|d| d.row_bytes.saturating_mul(huge_context as u64))
+            .sum();
+        assert!(
+            full_context_bytes > expected_block.bytes * 4,
+            "fixture must exercise full_context_bytes ({full_context_bytes}) >> block_bytes ({})",
+            expected_block.bytes
+        );
+
+        let b0 = build_state_store_from_plan(&dev0, plan_r0.target_state())
+            .expect("open 1M-context Window StateStore without page>granule or multi-GiB block");
+        let b1 = build_state_store_from_plan(&dev1, plan_r1.target_state())
+            .expect("open rank 1 1M-context Window StateStore");
+        assert!(
+            b0.committed_bytes() < full_context_bytes / 4,
+            "committed startup bytes ({}) must stay near block size ({}), not full logical context ({})",
+            b0.committed_bytes(),
+            expected_block.bytes,
+            full_context_bytes
+        );
+        MeshStateStore::new(vec![b0, b1])
+            .expect("reconciled asymmetric 1M-context Window ranks satisfy MeshStateStore");
     }
 
     #[test]

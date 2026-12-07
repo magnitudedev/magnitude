@@ -1485,6 +1485,403 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
     mesh.release_sequence(seq).expect("release_sequence");
 }
 
+/// Regression test for `P = 3` odd-rank `full_model_resident` dense FFN parity:
+/// when `full_model_overlap_funded == true` (e.g. a 17 GB dense model like
+/// Qwen3.8-27B on 3× 24 GB RTX 3090), every rank holds `AxisSlice::Full`
+/// `DenseFfn` weights, so `dense_ffn_sharded` MUST be `false` (adding onto
+/// residual with zero AllReduce rather than AllReducing `P × DenseFfn(x)`!).
+#[test]
+fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
+    use crate::domain::fixtures::loaded::{fixture_with, limits, load, Banked};
+    use crate::memory::ledger::{CommittedKind, DeviceLedgers, LoadShape};
+    use crate::memory::ClaimDemand;
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+    use crate::{
+        AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+        ExecutorDomain, LoadPools, MachineReading, Operation, Outcome, PhysicalDecision,
+        PlannedMethod, RequestId, ReservedResources, ResidencyStore, ResourceDomainId,
+        ResourcePlanner, TokenId, TuningContext, TuningSettings, UnpreparedUnits,
+        UnreportedTuning, WorkKind,
+    };
+    use magnitude_cost_model::{
+        DeviceCapability, DeviceFfnResidency, IndexRange, InterconnectKind, LinkCurve,
+        ModelGeometry, PlacementInput, WorkloadPrior, solve_placement,
+    };
+    use magnitude_family_contracts::{PreparedModelInput, WeightKind, WeightRole, WeightScope};
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Charges, Grid};
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    let f32_manifest = |def: &magnitude_family_contracts::ModelDefinition| {
+        let mut m = fixture_manifest(def);
+        let mut offset = 0u64;
+        for t in &mut m.target.tensors {
+            t.encoding = Encoding::F32;
+            t.nbytes = t.shape.iter().product::<u64>() * 4;
+            t.offset = offset;
+            offset += t.nbytes;
+        }
+        m
+    };
+    let mut def_f16 = fixture_definition();
+    def_f16.decoder.activation_dtype = magnitude_family_contracts::ActivationDType::F16;
+    let (directory, definition, package) =
+        fixture_with("non-cuda-p3-full-resident-e2e", def_f16, f32_manifest);
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanupDir(directory);
+
+    let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+    let prefill_tokens: [u32; 3] = [1, 5, 12];
+
+    let run_p1_step = |domain: &mut ExecutorDomain,
+                       mut bindings: crate::StateBindings,
+                       req: RequestId,
+                       kind: WorkKind,
+                       tokens: &[u32],
+                       position: usize|
+     -> (Vec<f32>, crate::StateBindings) {
+        let op = Operation::Forward {
+            request: req,
+            kind,
+            tokens: tokens.iter().map(|&t| TokenId(t)).collect(),
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::LOGITS,
+            select: Vec::new(),
+            committed: tokens.len(),
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let ops = vec![op];
+        let reserved = domain
+            .reserve(&mut bindings, &ops)
+            .expect("P=1 reserve")
+            .into_resources();
+        let ReservedResources::Target(reservation) = reserved else {
+            panic!("expected Target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, &ops, reservation)
+            .unwrap_or_else(|f| panic!("P=1 submit_target failed: {}", f.error()));
+        let (pending, bindings) = domain.finish_target(flight).expect("P=1 finish_target");
+        let outcome = pending[0].outcome().clone();
+        for p in pending {
+            domain
+                .reconcile(p, PhysicalDecision::rows(tokens.len()))
+                .expect("P=1 reconcile");
+        }
+        let Outcome::Forward { rows, .. } = outcome else {
+            panic!("expected Forward outcome");
+        };
+        let logits: Vec<f32> = rows
+            .last()
+            .expect("at least one row")
+            .logits
+            .as_ref()
+            .expect("scored row logits")
+            .read_to_host()
+            .expect("read P=1 logits");
+        (logits, bindings)
+    };
+
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+
+    let (p1_prefill_logits, p1_decode_logits) = {
+        let (mut domain, mut bindings, _, _) = load(
+            &catalog,
+            &definition,
+            &package,
+            BackendName::Cpu,
+            limits(8, false, 1, 8),
+            Banked::Resident,
+        );
+        let req = RequestId(1);
+        domain
+            .install_input(req, PreparedModelInput::continuation_only())
+            .expect("install input");
+        domain.open_served(&mut bindings, req, None).expect("open served");
+        let (prefill, b1) =
+            run_p1_step(&mut domain, bindings, req, WorkKind::Prefill, &prefill_tokens, 0);
+        let tok1 = argmax(&prefill);
+        let (decode, _) =
+            run_p1_step(&mut domain, b1, req, WorkKind::Decode, &[tok1], prefill_tokens.len());
+        (prefill, decode)
+    };
+
+    // P = 3 CPU ranks with `full_model_overlap_funded = true` (replicated DenseFfn + Attention,
+    // compute-sharded vocab readout across 3 ranks).
+    let devices: Vec<_> = (0..3)
+        .map(|r| {
+            crate::test_support::open_backend(&catalog, BackendName::Cpu)
+                .unwrap_or_else(|e| panic!("open CPU rank {r}: {e}"))
+        })
+        .collect();
+    let device_group =
+        DeviceGroup::from_devices(devices.clone()).expect("DeviceGroup::from_devices P=3 CPU");
+
+    let vocab = definition.decoder.vocabulary;
+    let hidden = definition.decoder.hidden;
+    let layers = definition.decoder.blocks.len() as u64;
+    let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+    let geom = ModelGeometry::dense(hidden, 128, 1, 2, layers, vocab, 4.0, 64);
+    let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 15e-6, 10e9, 15e-6);
+    let mut group_links = BTreeMap::new();
+    group_links.insert(vec![0, 1, 2], link);
+    let mut placement = solve_placement(&PlacementInput {
+        devices: vec![dev_cap; 3],
+        group_links,
+        model: geom,
+        target_kv_budget_bytes: 64 << 20,
+        workload: WorkloadPrior::default(),
+    })
+    .expect("solve P=3 placement");
+    placement.active_devices = vec![0, 1, 2];
+    placement.decode_active_devices = vec![0, 1, 2];
+    placement.prefill_active_devices = vec![0, 1, 2];
+    placement.full_model_overlap_funded = true;
+    placement.sublayers.attention.q_head_ranges = vec![IndexRange::new(0, 2); 3];
+    placement.sublayers.attention.kv_head_ranges = vec![IndexRange::new(0, 1); 3];
+    placement.sublayers.attention.kv_replicated = true;
+    placement.sublayers.ffn.residency = (0..3)
+        .map(|device_index| DeviceFfnResidency {
+            device_index,
+            exclusive: IndexRange::new(0, 128),
+            resident: IndexRange::new(0, 128),
+            overlap_bytes: 0,
+        })
+        .collect();
+    for d in &mut placement.sublayers.ffn.dispatch_by_row_class {
+        d.ranges = vec![IndexRange::new(0, 128); 3];
+        d.cuts = vec![128, 128];
+    }
+    placement.sublayers.vocab.ranges = vec![
+        IndexRange::new(0, 96),
+        IndexRange::new(96, 192),
+        IndexRange::new(192, vocab),
+    ];
+
+    let mut shard_plan =
+        MeshShardPlan::from_definition(&definition, &placement).expect("P=3 MeshShardPlan");
+    assert!(shard_plan.full_model_overlap_funded);
+    for r in 0..3 {
+        assert!(shard_plan.ranks[r].full_model_resident);
+    }
+
+    let target_artifact = package.target();
+    let resolve_encoding =
+        |w: &crate::WeightPlan| -> Result<(Encoding, Option<Grid>), crate::PlanError> {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            Ok((info.encoding, None))
+        };
+    let release = crate::platform::ReleaseRate::of_machine(None);
+    let selected_cpu = crate::platform::select_device(
+        &catalog,
+        ExecutionPath::Native,
+        crate::platform::DeviceRequest::Backend(BackendName::Cpu),
+        &release,
+    )
+    .expect("select CPU device");
+    let pkg_manifest = package.manifest();
+    let max_rows = definition.decoder.context_limit;
+
+    let mut staged = Vec::with_capacity(3);
+    for (rank, device) in devices.iter().enumerate() {
+        let base_draft = ExecutionPlanner::prepare(
+            &selected_cpu,
+            &pkg_manifest,
+            &definition,
+            ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            default_sharded_limits(max_rows),
+        )
+        .expect("prepare base draft");
+        let sharded_def =
+            shard_model_definition(&definition, &shard_plan, rank).expect("shard_model_definition");
+        let sharded_load = base_draft
+            .load()
+            .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+            .expect("sliced_for_rank");
+        staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load));
+    }
+
+    let output_role = WeightRole {
+        scope: WeightScope::Target,
+        kind: WeightKind::Output,
+    };
+    let output_plans: Vec<&crate::WeightPlan> = staged
+        .iter()
+        .map(|(_, _, _, _, load)| {
+            load.weights()
+                .find(|w| w.role == output_role)
+                .expect("output weight plan")
+        })
+        .collect();
+    let (_, readout_vocabs) =
+        resolve_readout_vocab(&mut shard_plan, &output_plans, |r, start, end| {
+            output_plans[r]
+                .resident
+                .can_slice_leading(&output_plans[r].shape, start, end)
+        })
+        .expect("resolve_readout_vocab");
+
+    let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let mut rank_inits = Vec::with_capacity(3);
+    for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+        staged.into_iter().zip(readout_vocabs)
+    {
+        let state_plan =
+            plan_sharded_state(&sharded_def, &sharded_load, KvCodec::Dense, max_rows, 1u64 << 30)
+                .expect("plan_sharded_state");
+        let draft = base_draft
+            .with_sharded_load(&sharded_def, sharded_load.clone())
+            .expect("with_sharded_load");
+        let charges = Charges::tally(&device);
+        let prepare_def =
+            definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def");
+        let attested = AttestedPrograms::prepare_draft(
+            &draft,
+            &charges,
+            TuningContext {
+                definition: &prepare_def,
+                weights: package.as_ref(),
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile: &numerical_profile,
+                settings: TuningSettings::STANDARD,
+            },
+            UnpreparedUnits::ServeDefaults,
+        )
+        .expect("prepare_draft");
+        let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+        let execution_plan = draft.admit(resources).expect("admit");
+        let attested_rc = Rc::new(attested);
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(Rc::new(
+                seismic::Devices::discover(&[]).expect("discover"),
+            ))),
+            crate::platform::ReleaseRate::of_machine(None),
+            Rc::new(device.clone()),
+        )
+        .expect("DeviceReader");
+        let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            &ledgers_scope,
+            &device,
+            std::sync::Arc::new(LoadShape { stores: Vec::new() }),
+        ));
+        let _owner = ledgers.changes().own();
+        let pools =
+            LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan).expect("pools");
+        let domain_id = ResourceDomainId::new(format!("test-p3-rank-{rank}")).expect("domain_id");
+        let host_tables = ledgers
+            .changes()
+            .back(|claiming| {
+                ledgers.claim_at(
+                    &claiming,
+                    &reading,
+                    &device,
+                    CommittedKind::Component,
+                    ClaimDemand::default(),
+                )
+            })
+            .expect("host_tables");
+        let mut store = ResidencyStore::for_component(
+            Rc::new(device.clone()),
+            Rc::clone(&attested_rc),
+            execution_plan,
+            domain_id,
+            ledgers.changes().clone(),
+            pools,
+        )
+        .expect("ResidencyStore");
+        let resident = store
+            .load_target_without_bank(
+                &charges,
+                &sharded_def,
+                package.as_ref(),
+                &host_tables,
+                Box::new(|_, _| {}),
+            )
+            .expect("load_target_without_bank");
+        rank_inits.push(ShardedRankInit {
+            rank,
+            device,
+            definition: sharded_def,
+            load_plan: sharded_load,
+            resident,
+            attested: attested_rc,
+            state_plan,
+            readout_vocab,
+            vision: None,
+            drafter: None,
+        });
+    }
+
+    let mut mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256)
+        .expect("ShardedMeshExecutor::load P=3 full_model_resident");
+    let seq = mesh.create_sequence().expect("create_sequence");
+    let prefill_i32: Vec<i32> = prefill_tokens.iter().map(|&t| t as i32).collect();
+    let (seq, prefill_out) = mesh
+        .step_tokens(seq, &prefill_i32, true)
+        .expect("P=3 prefill");
+    let p3_prefill = prefill_out.full_logits.expect("P=3 full prefill logits");
+    let max_prefill_diff = p1_prefill_logits
+        .iter()
+        .zip(&p3_prefill)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        prefill_out.argmax_token,
+        argmax(&p1_prefill_logits),
+        "P=3 full_model_resident prefill argmax mismatch (max_diff={max_prefill_diff})"
+    );
+    assert!(
+        max_prefill_diff < 5e-4,
+        "P=3 full_model_resident prefill logit diff {max_prefill_diff} >= 5e-4"
+    );
+
+    let (seq, decode_out) = mesh
+        .step_tokens(seq, &[prefill_out.argmax_token as i32], true)
+        .expect("P=3 decode");
+    let p3_decode = decode_out.full_logits.expect("P=3 full decode logits");
+    let max_decode_diff = p1_decode_logits
+        .iter()
+        .zip(&p3_decode)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        decode_out.argmax_token,
+        argmax(&p1_decode_logits),
+        "P=3 full_model_resident decode argmax mismatch (max_diff={max_decode_diff})"
+    );
+    assert!(
+        max_decode_diff < 5e-4,
+        "P=3 full_model_resident decode logit diff {max_decode_diff} >= 5e-4"
+    );
+    mesh.release_sequence(seq).expect("release_sequence");
+}
+
 /// Real CPU `P = 2` multimodal parity test:
 /// - Verifies `ShardedMeshExecutor::supports_vision() == true` for a vision-equipped model.
 /// - Verifies `encode_vision` on rank 0 produces F32 features matching `P = 1`.
