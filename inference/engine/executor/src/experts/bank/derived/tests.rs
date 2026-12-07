@@ -2262,3 +2262,182 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         drop(committed);
     }
 }
+
+/// Regression test for BUG-045 (discrete Vulkan / Windows WDDM stuck at 100% GPU):
+/// - A 24 GiB discrete GPU with `pressure_cache_reserve = true` loads a model
+///   at 100% GPU (`20.5 GiB` held <= `21.0 GiB` `discrete_device_safe_occupancy`).
+/// - Desktop apps / KV context press into the WDDM safety band, leaving
+///   `free = 1.1 GiB` (`budget = 21.6 GiB > held = 20.5 GiB`).
+/// - Because `held (20.5 GiB) > bank_budget (18.6 GiB)`, `derived::derive()`
+///   must shrink cleanly down to `bank_budget()` BEFORE WDDM evicts VRAM into
+///   shared system memory, instead of computing `external_over = held - budget = 0`
+///   and staying stuck at 100% GPU forever.
+/// - After shrinking to `bank_budget()`, repeated sub-block jitter and
+///   recurring external pulses must NOT oscillate slots.
+/// - Yielding non-bank cache (`GraphSlots` with lower value than `Bank`) must
+///   neither trigger false bank shrink nor block bank growth into its room.
+#[test]
+fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
+    use crate::memory::ledger::{
+        CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample, Value,
+    };
+    use crate::memory::supply::{discrete_device_cache_reserve, discrete_device_safe_occupancy};
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const VRAM: u64 = 24 * GIB;
+    const COMMITTED: u64 = 5 * GIB;
+    const SLOT_BYTES: u64 = 256 * MIB;
+    const POOL_BLOCK: u64 = 256 * MIB;
+    const FLOOR_SLOTS: u64 = 4;
+    const CEILING_SLOTS: u64 = 64; // 64 * 256 MiB = 16 GiB total bank -> 4*256M floor + 60*256M = 15 GiB cache -> 20 GiB held
+
+    let lag = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
+    let scope = Ledgers::new();
+    let start = Instant::now();
+    let host_at = |at: Instant| seismic::HostSample {
+        at,
+        page_bytes: 4_096,
+        total: 64 * GIB,
+        supply: seismic::Supply { free_beyond_target: (32 * GIB) as i64, clean_cache: 0, cold_reclaimable: 0 },
+        reclaim_band: 0,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: Some(0) },
+        evicted_anon: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: None,
+        pressure: Some(seismic::PressureLevel::Normal),
+        lag,
+    };
+    let grant_with_free = |free: u64| DeviceGrant::Own {
+        capacity: VRAM,
+        free,
+        cache_reserve: discrete_device_cache_reserve(VRAM, VRAM.saturating_sub(free)),
+        pressure_cache_reserve: true,
+    };
+
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
+        .read_granted(&Sample::scripted(scope.changes(), host_at(start)), grant_with_free(VRAM));
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+
+    let committed = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED))
+        .expect("committed fits");
+    ledger
+        .change(|_| committed.entry().take(&committed.entry().change(), COMMITTED, seismic::memory::Wiring::Pageable))
+        .expect("committed backed");
+    let bank_above = (CEILING_SLOTS - FLOOR_SLOTS) * SLOT_BYTES; // 15 GiB
+    let bank_entry = ledger.cached(CacheKind::Bank, bank_above).expect("100% GPU bank fits");
+    let total_held = COMMITTED + bank_above; // 20 GiB <= 21 GiB solo safe_occupancy
+    assert!(total_held <= discrete_device_safe_occupancy(VRAM, 0, VRAM));
+
+    let shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
+    let target_for = |slots: u64| {
+        let targets = [HoldingTarget {
+            holding: BankHolding::Experts,
+            tier: BankTier::Bank,
+            at: slots,
+            owed: 0,
+            prefill_reserve: 0,
+            shape,
+            charge: Box::new(|s| s * SLOT_BYTES),
+        }];
+        derive(&ledgers, &targets)[0].1
+    };
+
+    // 1. Calm at 100% GPU (`free = 4 GiB`, `others = 0`): stays at 64 slots.
+    let mut t = start + Duration::from_secs(1);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_at(t)), grant_with_free(VRAM - total_held));
+    assert_eq!(target_for(CEILING_SLOTS), CEILING_SLOTS);
+
+    // 2. Desktop apps / DWM claim 2.9 GiB -> `free = 1.1 GiB > 0`, `budget = 21.1 GiB > held = 20.0 GiB`,
+    //    but `bank_budget = discrete_device_safe_occupancy(24 GiB, 2.9 GiB, 21.1 GiB) = 18.1 GiB < held = 20.0 GiB`!
+    //    `derive()` MUST shrink cleanly down to `bank_budget()` instead of staying stuck at 100% GPU.
+    let external = 2 * GIB + 900 * MIB;
+    let live_free = VRAM - total_held - external; // 1.1 GiB
+    t += Duration::from_secs(1);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_at(t)), grant_with_free(live_free));
+    let est = ledger.estimate();
+    assert!(est.free() > GIB, "budget still exceeds held by ~1.1 GiB (Free = 1.1 GB)");
+    assert!(est.held() < est.budget(), "held < budget reproduces BUG-045 precondition");
+    assert!(est.held() > est.bank_budget(), "held exceeds safe discrete bank_budget");
+    let shrunk_to = target_for(CEILING_SLOTS);
+    assert!(
+        shrunk_to < CEILING_SLOTS,
+        "discrete bank must shrink when held exceeds bank_budget() even while held < budget() (got {shrunk_to})"
+    );
+    let expected_slots = target_slots(est.hold_room(), &shape, &|s| s * SLOT_BYTES);
+    assert_eq!(shrunk_to, expected_slots);
+
+    // 3. Apply the shrink and verify zero shrink/grow oscillation under
+    //    sub-block jitter and recurring external pulses.
+    let released_bytes = (CEILING_SLOTS - shrunk_to) * SLOT_BYTES;
+    drop(bank_entry);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), bank_above, seismic::memory::Wiring::Pageable));
+    let remaining_bank = (shrunk_to - FLOOR_SLOTS) * SLOT_BYTES;
+    let bank_entry = ledger.cached(CacheKind::Bank, remaining_bank).expect("shrunk bank fits");
+    let held_after = COMMITTED + remaining_bank;
+    assert_eq!(total_held - held_after, released_bytes);
+
+    let mut resizes = 0u64;
+    for cycle in 0..8u32 {
+        // Sub-block jitter (+128 MiB < 256 MiB block) and release back to baseline.
+        let ext = if cycle % 2 == 0 { external + 128 * MIB } else { external };
+        t += Duration::from_secs(1);
+        ledgers.read_granted(&Sample::scripted(scope.changes(), host_at(t)), grant_with_free(VRAM - held_after - ext));
+        let next = target_for(shrunk_to);
+        if next != shrunk_to {
+            resizes += 1;
+        }
+    }
+    assert_eq!(resizes, 0, "settled discrete bank must not oscillate under sub-block jitter");
+
+    // 4. Lower-value yielding `GraphSlots` that pushes raw `held > bank_budget`
+    //    while `committed + bank <= bank_budget` must NOT falsely shrink `Bank`
+    //    or block `Bank` from regrowing into the yielding `GraphSlots` once
+    //    external VRAM frees up and the earlier spike's `peak_rise` decays.
+    //    Advance past `peak_hold + peak_half_life` decay so `peak_rise` clears.
+    for _ in 0..3 {
+        t += Duration::from_secs(120);
+        ledgers.read_granted(
+            &Sample::scripted(scope.changes(), host_at(t)),
+            grant_with_free(VRAM - held_after),
+        );
+    }
+    let gs_bytes = 3 * GIB + 512 * MIB;
+    let graph_slots = ledger.cached(CacheKind::GraphSlots, gs_bytes).expect("graph slots fit");
+    bank_entry.value(Value::per_byte(10.0, NonZeroU64::new(1).unwrap()));
+    graph_slots.value(Value::per_byte(1.0, NonZeroU64::new(1).unwrap()));
+    t += Duration::from_secs(1);
+    ledgers.read_granted(
+        &Sample::scripted(scope.changes(), host_at(t)),
+        grant_with_free(VRAM - held_after - gs_bytes),
+    );
+    let est_yield = ledger.estimate();
+    assert!(est_yield.graph_slots_yield_to_bank());
+    assert!(
+        est_yield.held() > est_yield.bank_budget(),
+        "test setup: raw held ({}) must exceed bank_budget ({}) because of yielding GraphSlots",
+        est_yield.held(),
+        est_yield.bank_budget(),
+    );
+    assert!(
+        est_yield.held_non_yielding() <= est_yield.bank_budget(),
+        "test setup: non-yielding holdings ({}) stay within bank_budget ({})",
+        est_yield.held_non_yielding(),
+        est_yield.bank_budget(),
+    );
+    let grown = target_for(shrunk_to);
+    assert!(
+        grown > shrunk_to,
+        "yielding GraphSlots must not block discrete Bank growth into its reclaimed room (got {grown} vs {shrunk_to})"
+    );
+
+    drop(graph_slots);
+    drop(bank_entry);
+    drop(committed);
+}

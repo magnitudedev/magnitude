@@ -1772,11 +1772,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             | super::BankResized::Grown { refused: Some(_), .. }
             | super::BankResized::Stopped { .. } => {
                 let est = self.resources.ledgers().of(tier).estimate();
-                let pinned_or_wired = tier == crate::planning::BankTier::Host || est.wired_limit().is_some();
-                let (free, budget) = if pinned_or_wired {
-                    (est.pinned_free(), est.pinned_budget())
-                } else {
-                    (est.free(), est.budget())
+                let (free, budget) = match tier {
+                    crate::planning::BankTier::Host => (est.pinned_free(), est.pinned_budget()),
+                    crate::planning::BankTier::Bank => (est.bank_free(), est.bank_budget()),
                 };
                 self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
                     allocated: est.allocated(),
