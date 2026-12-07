@@ -5198,3 +5198,103 @@ fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirror
         }
     }
 }
+
+/// Regression for BUG-066: when `write_backs` are unpriced (`None`, matching
+/// `shared.copy == None` before `TierCopyCosts` is measured or when unavailable),
+/// `group_write_back_pays` must be `false` so `finish_demand_landings_batch`
+/// (`Decision::PromoteAndEvict`) NEVER enters `exit_into_slot` to emit
+/// `Record::Releasing { back: Some(_) }`, preserving `!directory.link_moving()`
+/// by construction while `shared.copy` is `None`.
+#[test]
+fn unpriced_write_backs_never_emit_link_move() {
+    use crate::experts::host_records::{Claim, Taking};
+
+    let layers = 2usize;
+    let experts = 16usize;
+    let present = 6usize; // 4 held + 2 free
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_maps = (0..layers)
+        .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
+        .collect::<Vec<_>>();
+    let tier_maps = (0..layers)
+        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .collect::<Vec<_>>();
+    let host = HostTier {
+        records: vec![8], // 3-tier bank: 6 VRAM, 8 host, 32 total experts (!tier_complete)
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
+    };
+    let mut directory = Directory::new(&[present], &[0, 0], &[experts, experts], host);
+    assert!(!directory.tier_complete());
+    directory.configure_decode_budget(1, 2, 1);
+
+    let mut layer0_tier_recs = Vec::new();
+    for layer in 0..layers {
+        directory.price_copies(layer, Some(0.0));
+        for expert in 0..4 {
+            let Claim::Taken(grant) = directory.claim_landing(layer, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+                panic!("host tier has room");
+            };
+            directory.landed(layer, HostRecord(grant.record()), expert, Some(1));
+            if layer == 0 {
+                layer0_tier_recs.push(grant.record());
+            }
+        }
+    }
+
+    // Promote 4 experts into VRAM and surrender their Host-RAM copies so all
+    // held experts are VRAM-only (`Located::Lacked`), while write-backs stay
+    // unpriced (`None`, matching `shared.copy == None`).
+    let steps = steps();
+    let step0 = steps.begin_group(1, None);
+    for s in 0..4 {
+        let step = if s == 0 { step0 } else { steps.begin_group(1, None) };
+        log(&directory, step, 0, &[0, 1]);
+        log(&directory, step, 1, &[0, 1]);
+        if s > 0 {
+            steps.end_played(step);
+        }
+    }
+    assert!(directory.settle_changes());
+    let wants = steps.unbegun(|at| directory.promotions(at, 4));
+    assert!(!wants.promotions.is_empty(), "expected at least one promoted expert");
+    for p in &wants.promotions {
+        let tier = directory.hold_tier(p.layer, p.expert).expect("in host tier");
+        directory.copy(p.group, p.record, tier, 0);
+    }
+    let completed: Vec<(usize, BankRecord)> = wants.promotions.iter().map(|p| (p.group, p.record)).collect();
+    directory.promoted(completed, at(step0, 0), &steps);
+    steps.end_played(step0);
+
+    assert!(!steps.unbegun(|at| directory.surrender_banked(at)).is_empty());
+    directory.retire_graces(past(step0), &steps);
+    assert!(
+        wants.promotions.iter().all(|p| directory.located(p.layer, p.expert) == Located::Lacked),
+        "promoted experts are VRAM-only (Located::Lacked)"
+    );
+
+    // Make host-tier expert (0, 2) strictly hotter than held experts so it is
+    // `in_top` and triggers `Decision::PromoteAndEvict` when landed while
+    // write-backs remain `None`.
+    for _ in 1..=10 {
+        let step = steps.begin_group(1, None);
+        log(&directory, step, 0, &[1, 2]);
+        log(&directory, step, 1, &[0, 1]);
+        steps.end_played(step);
+    }
+    assert!(directory.settle_changes());
+    let DemandSlotClaim::Allocated { staged, slot } =
+        directory.claim_demand_landing(0, layer0_tier_recs[2], false, |_| true)
+    else {
+        panic!("expected free demand slot");
+    };
+    assert_eq!(staged, Some((0, 2)));
+    let step_now = steps.begin_group(1, None);
+    let _ = directory.finish_demand_landings_batch(&[(0, slot, staged, true)], at(step_now, 0), &steps);
+    assert!(
+        !directory.link_moving(),
+        "unpriced write-backs must never queue a write-back link move (`link_moving()` must stay false)"
+    );
+    assert!(directory.backs_queued().is_empty());
+}

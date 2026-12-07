@@ -587,7 +587,31 @@ pub fn measure_in_process(
     store: &dyn RecordStore<PointKey>,
     requests: &[magnitude_executor::assessment::PointRequest],
 ) -> Result<(), String> {
+    use magnitude_executor::assessment::{ExecutorCosts, PointRequest};
+    let device = charges.device();
+    let (topology, info) = (device.topology(), device.info());
+    let has_costs = requests.iter().any(|request| matches!(request, PointRequest::Costs(_)));
+    let pending_requests = || -> Vec<PointRequest> {
+        let costs_outstanding = has_costs
+            .then(|| ExecutorCosts::stored(topology, info, store).ok().and_then(|stored| stored.outstanding()))
+            .flatten();
+        requests
+            .iter()
+            .filter(|request| request.outstanding(topology, info, store, costs_outstanding))
+            .cloned()
+            .collect()
+    };
+    // Cap non-expired remeasure passes: `TierCopy` has at most 4 independent
+    // derived checks (`FasterBeside`, `Transfer`, `ConcurrentHostRead`,
+    // `RoutedZeroCopy`), and each remeasure pass either resolves cleanly or
+    // records `Unobtainable` so `outstanding` clears.
+    const MAX_REMEASURE_PASSES: usize = 8;
+    let mut remeasure_passes = 0usize;
     loop {
+        let pending = pending_requests();
+        if pending.is_empty() {
+            return Ok(());
+        }
         let mut measurer = Measurer::new(magnitude_executor::SEARCH_SETTINGS.error_rate, magnitude_executor::MIN_SAMPLE_SECONDS);
         let deadline = requests::JobDeadlines::new(std::time::Instant::now(), job_time());
         let (mut measured, mut failed, mut expired) = (false, false, false);
@@ -595,7 +619,7 @@ pub fn measure_in_process(
             &mut measurer,
             charges,
             store,
-            &magnitude_executor::assessment::Outstanding { standing: Vec::new(), loads: requests.to_vec() },
+            &magnitude_executor::assessment::Outstanding { standing: Vec::new(), loads: pending },
             deadline,
             &mut |_| Attempt::Proceed,
             &mut |_, outcome| match outcome {
@@ -610,7 +634,14 @@ pub fn measure_in_process(
             return Err(error.to_string());
         }
         if !expired {
-            return Ok(());
+            if pending_requests().is_empty() || !measured {
+                return Ok(());
+            }
+            remeasure_passes += 1;
+            if remeasure_passes >= MAX_REMEASURE_PASSES {
+                return Ok(());
+            }
+            continue;
         }
         // A point begun runs to its end, so a walk whose time ended having
         // measured nothing never will.

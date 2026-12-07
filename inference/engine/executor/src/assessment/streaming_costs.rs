@@ -3110,4 +3110,89 @@ mod tests {
         assert_eq!(unified_costs.concurrent_host_byte_seconds, None);
     }
 
+    /// Regression for BUG-066: when stored `copy_stall` records fail with
+    /// `TierCopyError::FasterBeside`, `PointRequest::TierCopy.outstanding(...)`
+    /// MUST agree with `TierCopyCosts::priced(...)` (`Pending`) so in-process
+    /// `measure_tier_copy` / `measure_in_process` run the `Remeasure` pass
+    /// instead of skipping measurement and leaving `shared.copy == None`.
+    /// Once remeasured to valid overlapping intervals (or `Unobtainable`),
+    /// `outstanding(...)` clears.
+    #[test]
+    fn tier_copy_faster_beside_stays_outstanding_until_remeasured_or_unobtainable() {
+        let (topology, backend) = if cfg!(target_os = "macos") {
+            (seismic::fixtures::recorded::m4_pro(), seismic::BackendName::Metal)
+        } else {
+            (seismic::fixtures::recorded::gb10(), seismic::BackendName::Vulkan)
+        };
+        let executor = topology.executors().iter().find(|e| e.backend() == backend).unwrap();
+        let identity = executor_identity(&topology, executor).unwrap();
+        let tensor_ops = executor.forms_tensor_operations();
+        let (records, bytes) = TIER_COPY_PROBE;
+        let grid = magnitude_kernels::LIST_BLOCKS;
+        let store = seismic::measure::HeldStore::default();
+        let put = |key: PointKey, timing: Timing| {
+            RecordStore::store(&store, &key, &Record::Measured(timing)).unwrap();
+        };
+        put(TierCopyCosts::key(&identity, backend, tensor_ops, 1).unwrap(), Timing { median: 4e-3, interval: None, samples: 4 });
+        put(TierCopyCosts::key(&identity, backend, tensor_ops, grid).unwrap(), Timing { median: 2e-3, interval: None, samples: 4 });
+        for direction in [Direction::In, Direction::Out] {
+            put(
+                TierCopyCosts::transfer_key(&identity, 1, direction),
+                Timing { median: 5e-6 + bytes as f64 / 20e9, interval: None, samples: 4 },
+            );
+            put(
+                TierCopyCosts::transfer_key(&identity, records, direction),
+                Timing { median: 5e-6 + (records * bytes) as f64 / 20e9, interval: None, samples: 4 },
+            );
+        }
+        if let Some(element) = super::super::executor_costs::chain_element(backend) {
+            let zc_bytes = TierCopyCosts::routed_zerocopy_bytes(element).unwrap() as f64;
+            put(
+                TierCopyCosts::routed_zerocopy_key(&identity, backend, tensor_ops, element).unwrap(),
+                Timing { median: zc_bytes / 18e9, interval: None, samples: 4 },
+            );
+        }
+
+        // Simulate transient `FasterBeside`: `beside_high < alone_low`.
+        let alone_key = TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Alone).unwrap();
+        let copy_key = TierCopyCosts::stall_key(&identity, backend, tensor_ops, Beside::Copy).unwrap();
+        put(alone_key.clone(), Timing { median: 1.0e-3, interval: Some((0.95e-3, 1.05e-3)), samples: 8 });
+        put(copy_key.clone(), Timing { median: 0.75e-3, interval: Some((0.72e-3, 0.78e-3)), samples: 8 });
+
+        assert!(matches!(
+            TierCopyCosts::stored(&topology, executor, &store),
+            Err(TierCopyError::FasterBeside { .. })
+        ));
+        assert!(matches!(
+            TierCopyCosts::priced(&topology, executor, &store),
+            super::super::Priced::Pending(_)
+        ));
+        assert!(
+            super::super::PointRequest::TierCopy.outstanding(&topology, executor, &store, None),
+            "FasterBeside must remain outstanding so measure_tier_copy / measure_in_process remeasure it"
+        );
+
+        // `Remeasure` hides `Measured` entries so the remeasure pass overwrites them.
+        let remeasure = Remeasure(&store);
+        assert_eq!(RecordStore::load(&remeasure, &alone_key).unwrap(), None);
+        assert_eq!(RecordStore::load(&remeasure, &copy_key).unwrap(), None);
+
+        // After remeasurement produces overlapping intervals, `stored` succeeds
+        // and `outstanding` clears.
+        put(alone_key, Timing { median: 0.754e-3, interval: Some((0.679e-3, 0.796e-3)), samples: 25 });
+        put(copy_key.clone(), Timing { median: 0.729e-3, interval: Some((0.725e-3, 0.737e-3)), samples: 8 });
+        let costs = TierCopyCosts::stored(&topology, executor, &store).expect("overlapping stall intervals resolve");
+        assert_eq!(costs.stall_share, 0.0);
+        assert!(!super::super::PointRequest::TierCopy.outstanding(&topology, executor, &store, None));
+
+        // If remeasurement still fails and writes `Unobtainable`, `priced`
+        // settles to `Unavailable` and `outstanding` clears cleanly.
+        RecordStore::store(&store, &copy_key, &Record::Unobtainable { reason: Reason::new("faster beside twice") }).unwrap();
+        assert!(matches!(
+            TierCopyCosts::priced(&topology, executor, &store),
+            super::super::Priced::Unavailable(_)
+        ));
+        assert!(!super::super::PointRequest::TierCopy.outstanding(&topology, executor, &store, None));
+    }
+
     }

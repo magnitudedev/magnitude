@@ -3838,16 +3838,16 @@ fn measure_tier_copy(
     device: &seismic::Device,
     ledgers: &DeviceLedgers,
 ) -> Result<(), LoadError> {
-    use magnitude_executor::assessment::{PointRequest, TierCopyCosts, TierCopyError};
+    use magnitude_executor::assessment::PointRequest;
     let Some(root) = kernel_cache else {
         return Ok(());
     };
     let store = KernelCache::measurement_records(root);
     let (topology, info) = (device.topology(), device.info());
-    if !matches!(TierCopyCosts::stored(topology, info, &store), Err(TierCopyError::Unrecorded { .. })) {
+    let requests = [PointRequest::TierCopy];
+    if !requests[0].outstanding(topology, info, &store, None) {
         return Ok(());
     }
-    let requests = [PointRequest::TierCopy];
     let demand = PointRequest::measure_demand(device, &requests)
         .map_err(|error| internal(format!("the transfer queue's line: {error}")))?;
     let measurement = ledgers
