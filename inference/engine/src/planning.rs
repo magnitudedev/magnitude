@@ -880,6 +880,58 @@ pub fn select_mesh_devices(
     )
 }
 
+/// Candidate ordered device subsets for multi-device link probing and
+/// read-only topology-derived link curves.
+///
+/// - Explicit `Mesh` (`auto_mesh == false`) exposes only the exact ordered
+///   group `[0, 1, ..., device_count - 1]`.
+/// - `AutoMesh` (`auto_mesh == true`) enumerates viable `k`-of-`N` ordered
+///   subsets (`2..=N`) so `solve_placement` can select the optimal subset size
+///   (`P = 1, 2, ..., N`) and survive partial link probe failures.
+pub(crate) fn candidate_mesh_groups(device_count: usize, auto_mesh: bool) -> Vec<Vec<usize>> {
+    if device_count < 2 {
+        return Vec::new();
+    }
+    if !auto_mesh || device_count == 2 {
+        return vec![(0..device_count).collect()];
+    }
+    fn push_subsets(
+        start: usize,
+        n: usize,
+        target_len: usize,
+        cur: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        if cur.len() == target_len {
+            out.push(cur.clone());
+            return;
+        }
+        let remaining = target_len - cur.len();
+        if start + remaining > n {
+            return;
+        }
+        for idx in start..=(n - remaining) {
+            cur.push(idx);
+            push_subsets(idx + 1, n, target_len, cur, out);
+            cur.pop();
+        }
+    }
+    let mut groups = Vec::new();
+    let mut cur = Vec::with_capacity(device_count);
+    if device_count <= 6 {
+        for len in 2..=device_count {
+            push_subsets(0, device_count, len, &mut cur, &mut groups);
+        }
+    } else {
+        push_subsets(0, device_count, 2, &mut cur, &mut groups);
+        push_subsets(0, device_count, 3, &mut cur, &mut groups);
+        for len in 4..=device_count {
+            groups.push((0..len).collect());
+        }
+    }
+    groups
+}
+
 /// Discover the strongest GPU-to-GPU interconnect reported by `topology` among `selected`.
 pub fn topology_interconnect(
     topology: &seismic::DeviceTopology,
@@ -889,9 +941,23 @@ pub fn topology_interconnect(
         return None;
     }
     let selected_ids: Vec<seismic::ExecutorId> = selected.iter().map(|s| s.info.id()).collect();
+    let selected_stores: Vec<seismic::StoreId> = selected
+        .iter()
+        .filter_map(|s| {
+            s.info
+                .paths(seismic::Contract::DeviceOnly)
+                .first()
+                .and_then(|id| topology.access_path(*id))
+                .map(seismic::AccessPath::store)
+        })
+        .collect();
     let mut best: Option<seismic::InterconnectKind> = None;
     for path in topology.transfer_paths() {
-        if selected_ids.contains(&path.by()) {
+        let within_subset = selected_stores.len() < 2
+            || (path.from() != path.to()
+                && selected_stores.contains(&path.from())
+                && selected_stores.contains(&path.to()));
+        if within_subset && selected_ids.contains(&path.by()) {
             if let Some(kind) = path.interconnect() {
                 best = Some(match (best, kind) {
                     (Some(seismic::InterconnectKind::NvLink), _)
@@ -906,51 +972,82 @@ pub fn topology_interconnect(
     best.or(Some(seismic::InterconnectKind::HostStaged))
 }
 
-/// Build read-only topology-derived link curves (opening no device) for preview
-/// and assessment across candidate groups (`auto_mesh` exposes viable subsets
-/// identically to [`crate::execution::discover_and_measure_group_links`]).
+/// Derive a physics-scaled two-regime read-only [`magnitude_cost_model::LinkCurve`]
+/// for a collective across `rank_count >= 2` ranks over `kind`.
+///
+/// Accounts for ring/tree hop latency scaling `(P - 1)` and algorithmic ring
+/// bandwidth efficiency `P / (2 * (P - 1))`, plus shared host-bus contention
+/// (`2 / P`) on host-staged PCIe fabrics.
+pub fn topology_link_curve(
+    kind: seismic::InterconnectKind,
+    rank_count: usize,
+) -> magnitude_cost_model::LinkCurve {
+    use magnitude_cost_model::{
+        InterconnectKind as CostInterconnect, LinkCurve, LinkRegime, LINK_REGIME_CROSSOVER_BYTES,
+    };
+    let p = rank_count.max(2) as f64;
+    let ring_eff = p / (2.0 * (p - 1.0));
+    match kind {
+        seismic::InterconnectKind::NvLink => {
+            let lat = 4e-6 * (1.0 + 0.5 * (p - 2.0));
+            let bw = 200e9 * ring_eff;
+            let submit = 8e-6 * (1.0 + 0.25 * (p - 2.0));
+            LinkCurve::single_regime(CostInterconnect::NvLink, lat, bw, submit)
+        }
+        seismic::InterconnectKind::PcieP2p => {
+            let dec_lat = 14e-6 * (p - 1.0);
+            let dec_bw = 20e9 * ring_eff;
+            let pre_lat = 18e-6 * (p - 1.0);
+            let pre_bw = 24e9 * ring_eff;
+            let submit = 15e-6 * (p / 2.0);
+            LinkCurve::two_regime(
+                CostInterconnect::PcieP2p,
+                LINK_REGIME_CROSSOVER_BYTES,
+                LinkRegime::new(dec_lat, dec_bw),
+                LinkRegime::new(pre_lat, pre_bw),
+                submit,
+            )
+        }
+        seismic::InterconnectKind::HostStaged => {
+            let host_share = 2.0 / p;
+            let dec_lat = 20e-6 * (p - 1.0);
+            let dec_bw = 12e9 * host_share;
+            let pre_lat = 24e-6 * (p - 1.0);
+            let pre_bw = 14e9 * host_share;
+            let submit = 18e-6 * (p / 2.0);
+            LinkCurve::two_regime(
+                CostInterconnect::HostStaged,
+                LINK_REGIME_CROSSOVER_BYTES,
+                LinkRegime::new(dec_lat, dec_bw),
+                LinkRegime::new(pre_lat, pre_bw),
+                submit,
+            )
+        }
+    }
+}
+
+/// Build read-only topology-derived link curves (opening no device) for preview and assessment.
+///
+/// When `auto_mesh` is `true`, enumerates `k`-of-`N` candidate subsets (`2..=N`)
+/// via [`candidate_mesh_groups`] with per-subset interconnect detection and
+/// rank-scaled [`topology_link_curve`]s so `solve_placement` compares `P = 1..=N`.
 pub fn topology_group_links_for(
     topology: &seismic::DeviceTopology,
     selected: &[SelectedDevice],
     auto_mesh: bool,
 ) -> std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve> {
     let mut out = std::collections::BTreeMap::new();
-    if selected.len() < 2 {
-        return out;
-    }
-    for group in crate::execution::candidate_mesh_groups(selected.len(), auto_mesh) {
+    for group in candidate_mesh_groups(selected.len(), auto_mesh) {
         let sub_selected: Vec<SelectedDevice> =
-            group.iter().map(|&i| selected[i].clone()).collect();
+            group.iter().map(|&idx| selected[idx].clone()).collect();
         let kind = topology_interconnect(topology, &sub_selected)
             .unwrap_or(seismic::InterconnectKind::HostStaged);
-        let curve = match kind {
-            seismic::InterconnectKind::NvLink => magnitude_cost_model::LinkCurve::single_regime(
-                magnitude_cost_model::InterconnectKind::NvLink,
-                4e-6,
-                200e9,
-                8e-6,
-            ),
-            seismic::InterconnectKind::PcieP2p => magnitude_cost_model::LinkCurve::single_regime(
-                magnitude_cost_model::InterconnectKind::PcieP2p,
-                8e-6,
-                24e9,
-                12e-6,
-            ),
-            seismic::InterconnectKind::HostStaged => {
-                magnitude_cost_model::LinkCurve::single_regime(
-                    magnitude_cost_model::InterconnectKind::HostStaged,
-                    12e-6,
-                    14e9,
-                    18e-6,
-                )
-            }
-        };
-        out.insert(group, curve);
+        out.insert(group.clone(), topology_link_curve(kind, group.len()));
     }
     out
 }
 
-/// Build read-only topology-derived link curves (opening no device) for preview and assessment.
+/// Build read-only topology-derived link curve for the full explicit group `[0..selected.len()]`.
 pub fn topology_group_links(
     topology: &seismic::DeviceTopology,
     selected: &[SelectedDevice],
@@ -958,10 +1055,9 @@ pub fn topology_group_links(
     topology_group_links_for(topology, selected, false)
 }
 
-/// Integer weight-share percentages (summing to 100) for a multi-device [`PlacementPlan`].
-/// Returns an empty vector for single-device placements.
-pub fn split_percents(placement: &magnitude_cost_model::PlacementPlan) -> Vec<u8> {
-    let weights = &placement.device_weight_bytes;
+/// Integer weight-share percentages (summing to 100) for a per-rank byte vector.
+/// Returns an empty vector for single-device placements (`weights.len() <= 1`).
+pub fn split_percents_from_bytes(weights: &[u64]) -> Vec<u8> {
     if weights.len() <= 1 {
         return Vec::new();
     }
@@ -994,6 +1090,12 @@ pub fn split_percents(placement: &magnitude_cost_model::PlacementPlan) -> Vec<u8
         leftover -= 1;
     }
     floors
+}
+
+/// Integer weight-share percentages (summing to 100) for a multi-device [`PlacementPlan`].
+/// Returns an empty vector for single-device placements.
+pub fn split_percents(placement: &magnitude_cost_model::PlacementPlan) -> Vec<u8> {
+    split_percents_from_bytes(&placement.device_weight_bytes)
 }
 
 /// Short explanation when multiple GPUs were available to the load, yet the placement
@@ -1092,9 +1194,10 @@ pub fn model_geometry_from_definition(
         .blocks
         .iter()
         .filter(|block| {
-            block.sublayers.iter().any(|s| {
-                matches!(s.op, magnitude_family_contracts::Operator::DenseFfn(_))
-            })
+            block
+                .sublayers
+                .iter()
+                .any(|s| matches!(s.op, magnitude_family_contracts::Operator::DenseFfn(_)))
         })
         .count() as u64;
     let ffn_intermediate = dense_ffn.unwrap_or_else(|| {
@@ -1677,10 +1780,9 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         group_links,
         model,
         target_kv_budget_bytes,
-        workload: magnitude_cost_model::WorkloadPrior {
-            prefill_rows: manifest.service.prefill_tokens() as u64,
-            ..magnitude_cost_model::WorkloadPrior::default()
-        },
+        workload: magnitude_cost_model::WorkloadPrior::interactive(
+            manifest.service.prefill_tokens() as u64,
+        ),
     };
     let placement = magnitude_cost_model::solve_placement(&input)
         .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string())))?;
@@ -3014,6 +3116,52 @@ mod tests {
             )
             .is_err(),
             "PlanForm::Whole must still refuse oversized P=2 resident MoE"
+        );
+    }
+
+    #[test]
+    fn topology_link_curve_scales_monotonically_with_rank_count_and_automesh_groups() {
+        for kind in [
+            seismic::InterconnectKind::HostStaged,
+            seismic::InterconnectKind::PcieP2p,
+            seismic::InterconnectKind::NvLink,
+        ] {
+            let p2 = topology_link_curve(kind, 2);
+            let p3 = topology_link_curve(kind, 3);
+            let p4 = topology_link_curve(kind, 4);
+            assert!(p2.is_valid() && p3.is_valid() && p4.is_valid());
+            assert!(
+                p2.decode_regime.latency_seconds < p3.decode_regime.latency_seconds
+                    && p3.decode_regime.latency_seconds < p4.decode_regime.latency_seconds,
+                "{kind:?}: decode collective latency must increase with rank count"
+            );
+            assert!(
+                p2.prefill_regime.bandwidth_bytes_per_sec
+                    > p3.prefill_regime.bandwidth_bytes_per_sec
+                    && p3.prefill_regime.bandwidth_bytes_per_sec
+                        > p4.prefill_regime.bandwidth_bytes_per_sec,
+                "{kind:?}: algorithmic collective bandwidth must decrease with rank count"
+            );
+        }
+
+        // AutoMesh enumerates all k-of-4 subsets (6 pairs + 4 triples + 1 quad = 11),
+        // while explicit Mesh emits only [0, 1, 2, 3].
+        assert_eq!(candidate_mesh_groups(4, false), vec![vec![0, 1, 2, 3]]);
+        let auto4 = candidate_mesh_groups(4, true);
+        assert_eq!(auto4.len(), 11);
+        assert!(auto4.contains(&vec![0, 1]));
+        assert!(auto4.contains(&vec![0, 1, 2]));
+        assert!(auto4.contains(&vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn model_geometry_from_definition_omits_phantom_dense_ffn_on_pure_moe() {
+        let def = magnitude_executor::fixtures::qwen4exp_fixture_definition();
+        let geom = model_geometry_from_definition(&def, 0.35);
+        assert!(geom.moe.is_some());
+        assert_eq!(
+            geom.ffn_intermediate, 0,
+            "pure MoE model must not fabricate hidden*4 phantom dense FFN weights"
         );
     }
 }
