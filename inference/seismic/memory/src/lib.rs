@@ -1177,16 +1177,37 @@ mod host {
 mod tests {
     use super::*;
 
+    /// Environment marker set when this test binary re-executes itself in a
+    /// single-threaded child process to observe `/proc/self/maps` around
+    /// `host::map` with exclusive ownership of the process's virtual address
+    /// space (no concurrent `libtest` workers, thread stacks, glibc arenas, or
+    /// sibling `mmap` tests racing into the freshly unmapped alignment excess).
+    const TRIM_CHECK_CHILD_ENV: &str = "SEISMIC_MEMORY_ISOLATED_MAP_TRIM_CHILD";
+
+    /// Read every mapped `[start, end)` range of `/proc/self/maps` in address
+    /// order into pre-allocated buffers so observing maps while `host::map` is
+    /// live cannot itself trigger heap `mmap`s.
+    fn read_mappings_into(raw: &mut String, out: &mut Vec<(usize, usize)>) {
+        use std::io::Read;
+        raw.clear();
+        let mut file = std::fs::File::open("/proc/self/maps").expect("open /proc/self/maps");
+        file.read_to_string(raw).expect("read /proc/self/maps");
+        out.clear();
+        for line in raw.lines() {
+            if let Some((start, end)) = line.split_whitespace().next().and_then(|r| r.split_once('-')) {
+                if let (Ok(s), Ok(e)) = (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16)) {
+                    out.push((s, e));
+                }
+            }
+        }
+    }
+
     /// Every mapped `[start, end)` range of `/proc/self/maps`, in address order.
     fn mappings() -> Vec<(usize, usize)> {
-        std::fs::read_to_string("/proc/self/maps")
-            .unwrap()
-            .lines()
-            .filter_map(|line| {
-                let (start, end) = line.split_whitespace().next()?.split_once('-')?;
-                Some((usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?))
-            })
-            .collect()
+        let mut raw = String::new();
+        let mut out = Vec::new();
+        read_mappings_into(&mut raw, &mut out);
+        out
     }
 
     /// Whether every address in `[lo, hi)` is covered by `maps` (sorted by start).
@@ -1231,38 +1252,103 @@ mod tests {
         COUNTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A block of whole large pages lies at a large page, its excess
-    /// returned on both sides, and each of its large pages is counted large or
-    /// small, uncounted as it drops.
-    #[test]
-    fn large_page_blocks_are_aligned_trimmed_and_counted() {
-        let _counting = counting();
-        let Some(large) = large_page().unwrap() else {
-            eprintln!("no large pages on this host");
-            return;
-        };
+    /// Verify `host::map` itself trims the alignment excess on both sides,
+    /// tolerating kernel VMA merging with any pre-existing adjacent anonymous
+    /// mapping. Must run inside an isolated `--test-threads=1` child process
+    /// so no concurrent thread can `mmap` into the freshly unmapped excess VA
+    /// ranges between `host::map`'s `munmap` calls and the `/proc/self/maps`
+    /// snapshot.
+    fn assert_host_map_trims_excess(large: usize) {
         let page = host::page().unwrap();
         let pages = 3;
         let bytes = pages * large;
         let excess = large - page;
 
-        // Verify `host::map` itself trims the alignment excess on both sides
-        // without spawning `fault_in` worker threads, and tolerates kernel VMA
-        // merging with any pre-existing adjacent anonymous mapping.
-        let before_map = mappings();
-        let raw = host::map(bytes, large).unwrap();
-        let raw_base = raw.as_ptr() as usize;
-        let raw_end = raw_base + bytes;
-        let during_map = mappings();
-        unsafe { host::unmap(raw, bytes) };
-        assert_eq!(raw_base % large, 0, "aligned to a large page");
-        assert!(covered(raw_base, raw_end, &during_map), "the whole mapping is present");
+        // Warm up and over-allocate buffers so reading `/proc/self/maps` while
+        // `raw` is live performs zero heap allocations (and therefore zero
+        // glibc `mmap`s).
+        let mut raw_text = String::with_capacity(64 * 1024);
+        let mut before_map = Vec::with_capacity(1024);
+        let mut during_map = Vec::with_capacity(1024);
+        read_mappings_into(&mut raw_text, &mut before_map);
+        raw_text.reserve(16 * 1024);
+        during_map.reserve(before_map.len() + 64);
+
+        // Hold allocations and spacers larger than `span = bytes + excess`
+        // across probes so successive mappings cannot fit in prior trimmed
+        // holes and land at distinct offsets modulo `large`:
+        // - no spacer after an aligned block: `lead = excess`, `tail = 0`
+        // - spacer `span + 3 * page`: `lead = page`, `tail = excess - page`
+        // - spacer `span + 2 * page`: `lead = 0`, `tail = excess`
+        // This deterministically exercises both leading and trailing trimming.
+        let span = bytes + excess;
+        let mut held: Vec<(NonNull<u8>, usize)> = Vec::with_capacity(8);
+        for (probe, spacer_len) in [0, 0, span + 3 * page, span + 2 * page].into_iter().enumerate() {
+            if spacer_len > 0 {
+                let spacer = host::map(spacer_len, page).unwrap();
+                held.push((spacer, spacer_len));
+            }
+            read_mappings_into(&mut raw_text, &mut before_map);
+            let raw = host::map(bytes, large).unwrap();
+            let raw_base = raw.as_ptr() as usize;
+            let raw_end = raw_base + bytes;
+            read_mappings_into(&mut raw_text, &mut during_map);
+
+            assert_eq!(raw_base % large, 0, "probe {probe}: aligned to a large page");
+            assert!(covered(raw_base, raw_end, &during_map), "probe {probe}: the whole mapping is present");
+            assert!(
+                no_new_mapping_in(raw_base.saturating_sub(excess), raw_base, &before_map, &during_map)
+                    && no_new_mapping_in(raw_end, raw_end.saturating_add(excess), &before_map, &during_map),
+                "probe {probe}: the excess is returned on both sides (base={raw_base:#x}, end={raw_end:#x}, excess={excess:#x})"
+            );
+
+            held.push((raw, bytes));
+        }
+        for (ptr, len) in held {
+            unsafe { host::unmap(ptr, len) };
+        }
+    }
+
+    /// A block of whole large pages lies at a large page, its excess
+    /// returned on both sides, and each of its large pages is counted large or
+    /// small, uncounted as it drops.
+    #[test]
+    fn large_page_blocks_are_aligned_trimmed_and_counted() {
+        let Some(large) = large_page().unwrap() else {
+            eprintln!("no large pages on this host");
+            return;
+        };
+        if std::env::var_os(TRIM_CHECK_CHILD_ENV).is_some() {
+            assert_host_map_trims_excess(large);
+            return;
+        }
+
+        // Run the `/proc/self/maps` excess-trimming check in an isolated
+        // single-threaded child process so concurrent test threads (`libtest`
+        // workers, thread stacks, allocator arenas, or sibling `mmap` tests)
+        // cannot race into the freshly unmapped alignment excess.
+        let exe = std::env::current_exe().expect("current test binary path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::large_page_blocks_are_aligned_trimmed_and_counted",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(TRIM_CHECK_CHILD_ENV, "1")
+            .output()
+            .expect("spawn isolated child process for host::map trim check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            no_new_mapping_in(raw_base.saturating_sub(excess), raw_base, &before_map, &during_map)
-                && no_new_mapping_in(raw_end, raw_end.saturating_add(excess), &before_map, &during_map),
-            "the excess is returned on both sides"
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated host::map trim verification failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
         );
 
+        let _counting = counting();
+        let pages = 3;
+        let bytes = pages * large;
         let before = large_page_backing();
         let block = HostBlock::allocate(bytes as u64, PageSize::Large).unwrap();
         let base = block.base().as_ptr() as usize;
