@@ -3858,6 +3858,9 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
     // Helper: press other programs so `budget` drops below `committed` by
     // `non_bank_cache + short_by` (`FloorShort`), forcing relief to shed
     // `short_by` bytes from our `Reclaim::Backed` `CacheKind::Bank` entry.
+    // `Press::take` holds bytes on top of `StillHost`'s baseline host snapshot
+    // (never replacing baseline `others`), so incremental pressure adds to
+    // `press.held()`, not `est.others()`.
     let press_into_bank = |short_by: u64| {
         let est = ledger.estimate();
         let non_bank_cache = est.cache().saturating_sub(est.cache_of(CacheKind::Bank));
@@ -3865,7 +3868,7 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
         let deficit = est.committed().saturating_sub(est.budget());
         let target_over = non_bank_cache + short_by;
         let extra = headroom + target_over.saturating_sub(deficit);
-        press.take(est.others() + extra);
+        press.take(press.held().saturating_add(extra));
     };
 
     // 1. In-flight `read_memory`: shortage yields our `Reclaim::Backed` piece

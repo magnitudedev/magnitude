@@ -67,6 +67,12 @@ pub struct Press {
 }
 
 impl Press {
+    /// Bytes currently held by this synthetic other program on top of the
+    /// fixture's baseline host snapshot.
+    pub fn held(&self) -> u64 {
+        self.pressed.holds.borrow().get(&self.store).copied().unwrap_or(0)
+    }
+
     /// Hold `bytes` of the store from now, in place of what it held.
     pub fn take(&self, bytes: u64) {
         self.pressed.holds.borrow_mut().insert(self.store, bytes);
@@ -1480,7 +1486,7 @@ impl FakeBank {
                     for slot in &added {
                         self.slots.free_slab(*slot)?;
                     }
-                    self.slots.pool().return_freed(added.len() as u64 * self.row())?;
+                    self.slots.pool().return_freed_sync(added.len() as u64 * self.row())?;
                     return Err(error);
                 }
             }
@@ -1497,7 +1503,7 @@ impl FakeBank {
         self.cache.changes().clone().change(|_| {
             let after = self.charged();
             if after < before.0 {
-                self.slots.pool().return_freed(before.0 - after).expect("a test bank's freed slots return to the OS");
+                self.slots.pool().return_freed_sync(before.0 - after).expect("a test bank's freed slots return to the OS");
                 self.cache.fit(crate::BankHolding::Experts, after.saturating_sub(self.row()));
             }
         });
