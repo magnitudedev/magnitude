@@ -4613,3 +4613,107 @@ fn recorded_claim_arena_targets_reserve_to_owning_claim() {
     ledger.change(|_| records_pool.freed(&records_pool.change(), bank_room, Pageable));
     assert_eq!(ledger.estimate().free(), BUDGET);
 }
+
+/// Regression for #393 (Windows AMD/Intel integrated UMA GPUs):
+/// - On a 16 GiB Windows Radeon 780M (`reclaim_band == 0`, 4 GiB BIOS carve-out
+///   + 12 GiB Windows RAM), attaching `windows_uma_bank_reserve` activates
+///   `is_unwired_unified_host()` so `unwired_uma_import_room` deducts
+///   `cache_reserve` + `unit` + `prefill_idle_class_bytes` and clamps to live
+///   Vulkan `grant` (preventing 64-slot -> 256-slot over-admission).
+/// - On a 128 GiB Windows Strix Halo (`32 GiB` Windows RAM + `96 GiB` BIOS
+///   carve-out via `Reading::with_dedicated`), `live_uma_bank_headroom` retains
+///   `dedicated` in its fresh-sample `immediate_supply` while still clamping to
+///   `grant - cache_reserve - unit`.
+#[test]
+fn windows_uma_16gb_radeon_780m_import_and_strix_halo_live_growth_are_bounded() {
+    use crate::memory::supply::windows_uma_bank_reserve;
+
+    const MIB: u64 = 1 << 20;
+
+    // --- 1. 16 GiB Windows Radeon 780M (12 GiB OS RAM + 4 GiB BIOS carve-out) ---
+    let (_scope1, apu16, _pool1) = host();
+    let mut clock1 = Clock::new();
+    let t1 = clock1.next();
+    let win_sample_16 = seismic::HostSample {
+        at: t1,
+        counted: seismic::Counted { at: t1, lag: Duration::ZERO },
+        supply: seismic::Supply {
+            free_beyond_target: i64::try_from(7 * GB).unwrap(),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0, // Windows always reports reclaim_band == 0
+        wired: None,
+        ..host_sample(12 * GB, 0)
+    };
+    let reserve_16 = windows_uma_bank_reserve(16 * GB);
+    assert_eq!(reserve_16, 512 * MIB);
+    // Live Vulkan budget across both heaps (after submit_reserve): 8.5 GiB left of 12 GiB cap.
+    let reading_16 = Reading::host_budget(&win_sample_16, 12 * GB, 8500 * MIB)
+        .with_dedicated(4 * GB)
+        .with_cache_reserve(reserve_16);
+    apu16.read(apu16.sampled(t1), reading_16);
+    let _non_bank = commit(&apu16, 4 * GB);
+    let est16 = apu16.estimate();
+    assert!(
+        est16.is_unwired_unified_host(),
+        "Windows UMA with non-zero windows_uma_bank_reserve must be classified as unwired unified host"
+    );
+    let prefill_reserve = 2 * GB;
+    let import_room_16 = est16.unwired_uma_import_room(prefill_reserve, 0);
+    // Grant is 8500 MiB (0 visible allocated at read + 8500 MiB left);
+    // `used_and_demand` includes 4 GiB committed + 2 GiB prefill_reserve = 6 GiB,
+    // leaving at most `8500 MiB - 512 MiB (reserve) - unit - 6 GiB` (< 2 GiB),
+    // forbidding a 7.37 GiB 256-slot bank expansion that would exhaust Vulkan heaps.
+    assert!(
+        import_room_16 < 2 * GB,
+        "16 GiB Radeon 780M unwired_uma_import_room ({import_room_16}) must reserve prefill + WDDM reserve and clamp to Vulkan grant"
+    );
+    assert!(
+        import_room_16 > 0,
+        "16 GiB Radeon 780M still admits planned partial bank slots inside grant"
+    );
+
+    // --- 2. 128 GiB Windows Strix Halo (32 GiB OS RAM + 96 GiB BIOS carve-out) ---
+    let (_scope2, halo, _pool2) = host();
+    let mut clock2 = Clock::new();
+    let s1 = clock2.next();
+    let halo_sample = |at| seismic::HostSample {
+        at,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        supply: seismic::Supply {
+            free_beyond_target: i64::try_from(20 * GB).unwrap(),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        wired: None,
+        ..host_sample(32 * GB, 0)
+    };
+    let reserve_128 = windows_uma_bank_reserve(128 * GB);
+    assert_eq!(reserve_128, 2 * GB);
+    let make_halo_reading = |at| {
+        Reading::host_budget(&halo_sample(at), 112 * GB, 90 * GB)
+            .with_dedicated(96 * GB)
+            .with_cache_reserve(reserve_128)
+    };
+    halo.read(halo.sampled(s1), make_halo_reading(s1));
+    let _weights = commit(&halo, 30 * GB);
+    // Two settled post-commit readings advance the paging boundary past its
+    // growth-step harm window so `grows == true`.
+    let s2 = s1 + Duration::from_secs(5);
+    halo.read(halo.sampled(s2), make_halo_reading(s2));
+    let s3 = s2 + Duration::from_secs(5);
+    halo.read(halo.sampled(s3), make_halo_reading(s3));
+    let est_halo = halo.estimate();
+    assert!(est_halo.is_unwired_unified_host());
+    // Without preserving `dedicated` (96 GiB), `live_uma_bank_headroom` would see
+    // only 20 GiB free Windows RAM (< 30 GiB committed!) and collapse to 0.
+    // With `dedicated` preserved, it sees `20 + 96 = 116 GiB` immediate supply
+    // and clamps cleanly to Vulkan grant (`30 + 90 = 120 GiB`, capped at `112 GiB` capacity).
+    let live = est_halo.live_uma_bank_headroom(&halo_sample(s3), 4 * GB, 0, 0);
+    assert!(
+        live > 60 * GB,
+        "Strix Halo live_uma_bank_headroom ({live}) must preserve 96 GiB BIOS carve-out instead of stalling at 20 GiB OS RAM"
+    );
+}

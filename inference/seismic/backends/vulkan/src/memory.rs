@@ -840,16 +840,18 @@ impl Memory {
             let change = driver.change();
             *charge = (snap.settled.driver > 0).then(|| Charge::took(&change, driver, snap.settled.driver, Wiring::Pageable));
         }
+        let submit_reserve = self.non_device_local_submit_reserve();
         let room = self
             .device_heaps
             .iter()
             .map(|&heap| {
                 let idx = heap as usize;
-                device_local_heap_room(
+                reconcile_heap_room(
                     self.layout.heaps[idx].bytes,
-                    snap.budgets[idx].budget,
-                    snap.budgets[idx].usage,
+                    self.layout.heaps[idx].device_local,
+                    snap.budgets[idx],
                     snap.heap_held[idx],
+                    submit_reserve,
                 )
             })
             .sum::<u64>();
@@ -1333,6 +1335,21 @@ impl Memory {
             .map(|room| room.available)
     }
 
+    fn non_device_local_submit_reserve(&self) -> u64 {
+        let device_local_bytes: u64 = self
+            .layout
+            .heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .map(|h| h.bytes)
+            .sum();
+        let staging_unit = crate::device::staging_bytes_for_device(device_local_bytes, None);
+        let staging_bound = staging_unit.saturating_mul(2);
+        let upload_bound = self.least_object.max(staging_unit);
+        let command_bound = staging_unit.max(COMMAND_SUBMIT_HEADROOM_MIN);
+        submit_reserve_bytes(staging_bound, upload_bound, command_bound)
+    }
+
     fn non_device_local_room_at(
         &self,
         heap_index: usize,
@@ -1345,18 +1362,7 @@ impl Memory {
         // driver.baseline`: on UMA that driver usage is already inside
         // `reported.usage` (subtracting it again double-counts), and on
         // discrete GPUs `driver.beyond` measures VRAM, not GTT.
-        let device_local_bytes: u64 = self
-            .layout
-            .heaps
-            .iter()
-            .filter(|h| h.device_local)
-            .map(|h| h.bytes)
-            .sum();
-        let staging_unit = crate::device::staging_bytes_for_device(device_local_bytes, None);
-        let staging_bound = staging_unit.saturating_mul(2);
-        let upload_bound = self.least_object.max(staging_unit);
-        let command_bound = staging_unit.max(COMMAND_SUBMIT_HEADROOM_MIN);
-        let submit_reserve = submit_reserve_bytes(staging_bound, upload_bound, command_bound);
+        let submit_reserve = self.non_device_local_submit_reserve();
         Some(non_device_local_room(
             self.layout.heaps[heap_index].bytes,
             reported.budget,
@@ -1766,6 +1772,28 @@ fn coherent_device_local_block_room(
     device_local_heap_room(heap_size, heap_budget, heap_usage, tracked_usage)
         .saturating_sub(unshown_beyond)
         .saturating_sub(additional_driver)
+}
+
+/// Admissible headroom on one heap in `device_heaps` during [`Memory::reconcile`]:
+/// - `DEVICE_LOCAL` heaps use `device_local_heap_room` (no `submit_reserve` deduction).
+/// - Non-device-local heaps included in `device_heaps` on unified 2-heap APUs
+///   (e.g. Windows AMD Radeon 780M / Strix Halo shared Windows RAM heap) deduct
+///   `submit_reserve` via `non_device_local_room`, matching `candidate_block_room`
+///   and `block_kinds` by construction so the ledger never admits bytes that
+///   physical pool allocation refuses (#393).
+fn reconcile_heap_room(
+    heap_bytes: u64,
+    device_local: bool,
+    reported: crate::HeapBudget,
+    tracked: u64,
+    submit_reserve: u64,
+) -> u64 {
+    if device_local {
+        device_local_heap_room(heap_bytes, reported.budget, reported.usage, tracked)
+    } else {
+        non_device_local_room(heap_bytes, reported.budget, reported.usage, tracked, submit_reserve)
+            .available
+    }
 }
 
 /// Available bytes on a `DEVICE_LOCAL` heap: respects the live `heap_budget`
@@ -2934,5 +2962,48 @@ mod tests {
         assert_eq!(recovered, LocalEviction { bytes: 0, active: false });
         let recovered_room = device_local_heap_room(heap_size, heap_budget, shrunk_held, shrunk_held);
         assert_eq!(apply_local_eviction(recovered_room, recovered), recovered_room);
+    }
+
+    /// Regression for #393: on a 2-heap Windows AMD APU (Heap 0 non-device-local
+    /// shared Windows RAM + Heap 1 `DEVICE_LOCAL` BIOS carve-out, both in
+    /// `device_heaps`), `reconcile_heap_room` MUST deduct `submit_reserve` on the
+    /// non-device-local shared heap so `reconcile()` agrees with `block_kinds()`
+    /// and never admits bank slots that fail `Contract::Upload` pool allocation,
+    /// while leaving `DEVICE_LOCAL` heaps on discrete GPUs untouched.
+    #[test]
+    fn reconcile_heap_room_deducts_submit_reserve_only_on_non_device_local_unified_heaps() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let submit_reserve = 384 * MIB;
+
+        // 16 GiB Radeon 780M Windows layout: 4 GiB DEVICE_LOCAL carve-out + 6 GiB shared budget.
+        let local_budget = crate::HeapBudget { budget: 3800 * MIB, usage: 500 * MIB };
+        let shared_budget = crate::HeapBudget { budget: 6 * GIB, usage: 500 * MIB };
+
+        let local_room = reconcile_heap_room(4 * GIB, true, local_budget, 500 * MIB, submit_reserve);
+        assert_eq!(
+            local_room,
+            device_local_heap_room(4 * GIB, local_budget.budget, local_budget.usage, 500 * MIB),
+            "DEVICE_LOCAL heaps must not deduct submit_reserve (discrete Vulkan unchanged)"
+        );
+
+        let shared_room = reconcile_heap_room(8 * GIB, false, shared_budget, 500 * MIB, submit_reserve);
+        let expected_shared = non_device_local_room(
+            8 * GIB,
+            shared_budget.budget,
+            shared_budget.usage,
+            500 * MIB,
+            submit_reserve,
+        )
+        .available;
+        assert_eq!(
+            shared_room, expected_shared,
+            "non-device-local shared heap in device_heaps must match non_device_local_room"
+        );
+        assert_eq!(
+            shared_room,
+            (6 * GIB - 500 * MIB) - submit_reserve,
+            "shared heap room must preserve full submit_reserve so block_kinds never refuses"
+        );
     }
 }

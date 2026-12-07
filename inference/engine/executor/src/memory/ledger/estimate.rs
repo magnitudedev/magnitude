@@ -94,6 +94,10 @@ pub(super) struct Read {
     /// The store's total physical bytes (`Reading::total`), without a wired
     /// GPU ceiling subtracted.
     total: u64,
+    /// OS-unmanaged device-dedicated bytes folded into `total` and
+    /// `immediate_supply` via `Reading::with_dedicated` (Windows APUs with
+    /// BIOS carve-outs); `0` everywhere else.
+    dedicated: u64,
     /// The store's supply, others' cold pages in it only once harm is
     /// judged ([`Boundary::judges`]).
     supply: i64,
@@ -829,7 +833,7 @@ impl Estimate {
             return 0;
         }
         self.unwired_uma_incremental_headroom(
-            Reading::host(sample).immediate_supply(),
+            Reading::host(sample).with_dedicated(self.read.dedicated).immediate_supply(),
             sample.pressure,
             self.guarantee(),
             planned_prefill_reserve,
@@ -1334,6 +1338,7 @@ impl State {
             at,
             capacity: reading.capacity(),
             total: reading.total(),
+            dedicated: reading.dedicated(),
             supply,
             immediate_supply,
             pinned_reserve,
