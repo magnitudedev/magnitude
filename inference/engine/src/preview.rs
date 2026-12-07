@@ -100,7 +100,7 @@ impl ExecutionManifest {
                         let avail = mesh_plan
                             .budget
                             .devices
-                            .get(mesh_plan.placement.active_devices[rank])
+                            .get(rank)
                             .map(|d| d.available)
                             .unwrap_or(0);
                         if rank_req > avail {

@@ -3350,25 +3350,43 @@ impl AssessmentMemoryCharge {
         Ok(self.startup_store_demands(topology, executor)?.allocation_bytes())
     }
 
+    /// Device-side runtime overhead (prepared programs, graph pools, recorded
+    /// graphs, workspace, device process bytes, and loading peaks) excluding
+    /// resident weights and workload state.
+    pub fn device_overhead_bytes(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<u64, String> {
+        let demands = self.store_demands(topology, executor)?;
+        let total_weights = self
+            .weight_demand
+            .checked_bytes()
+            .ok_or("weight demand overflows")?;
+        let device_weights = match demands {
+            StoreDemands::Unified { .. } => total_weights,
+            StoreDemands::Split { .. } => {
+                let host_weights = if let Some(components) = self.components {
+                    self.phase_peaks(components, topology, executor)?.host_weights
+                } else {
+                    self.split_host_weight_bytes(topology, executor)?
+                };
+                total_weights.saturating_sub(host_weights)
+            }
+        };
+        Ok(demands
+            .device_bytes()
+            .saturating_sub(device_weights)
+            .saturating_sub(self.state_bytes))
+    }
+
     /// What `domains`, this charge's fit, require in all: the weights (their
     /// complete physical demand, [`Self::weight_demand`], in every storage
     /// it lies in: of a streamed plan, what its bank and host tier hold),
     /// the workload's state, and the rest as overhead.
     pub fn breakdown(&self, domains: &[DomainFit]) -> Result<MemoryBreakdown, String> {
         let weights_bytes = self.weight_demand.checked_bytes().ok_or("weight demand overflows")?;
-        let required_bytes = domains
-            .iter()
-            .try_fold(0u64, |total, domain| total.checked_add(domain.required_bytes))
-            .ok_or("required bytes overflow")?;
-        let overhead_bytes = required_bytes
-            .checked_sub(weights_bytes)
-            .and_then(|bytes| bytes.checked_sub(self.state_bytes))
-            .ok_or("the fit requires less than the weights and state it holds")?;
-        Ok(MemoryBreakdown {
-            weights_bytes,
-            context_bytes: self.state_bytes,
-            overhead_bytes,
-        })
+        MemoryBreakdown::from_domains(domains, weights_bytes, self.state_bytes)
     }
 
     /// Whether the charge fits `executor` at stable capacity via the single

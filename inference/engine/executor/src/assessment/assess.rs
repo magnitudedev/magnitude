@@ -65,6 +65,39 @@ pub struct MemoryBreakdown {
     pub overhead_bytes: u64,
 }
 
+impl MemoryBreakdown {
+    /// Total required bytes summed across weights, context, and overhead.
+    pub fn checked_total(&self) -> Option<u64> {
+        self.weights_bytes
+            .checked_add(self.context_bytes)?
+            .checked_add(self.overhead_bytes)
+    }
+
+    /// Construct a breakdown from `domains` and explicit `weights_bytes` /
+    /// `context_bytes`, deriving `overhead_bytes` as the exact remainder so
+    /// `weights_bytes + context_bytes + overhead_bytes == sum(domains.required_bytes)`
+    /// holds by construction.
+    pub fn from_domains(
+        domains: &[DomainFit],
+        weights_bytes: u64,
+        context_bytes: u64,
+    ) -> Result<Self, String> {
+        let required_bytes = domains
+            .iter()
+            .try_fold(0u64, |total, domain| total.checked_add(domain.required_bytes))
+            .ok_or("required bytes overflow")?;
+        let overhead_bytes = required_bytes
+            .checked_sub(weights_bytes)
+            .and_then(|bytes| bytes.checked_sub(context_bytes))
+            .ok_or("the fit requires less than the weights and state it holds")?;
+        Ok(Self {
+            weights_bytes,
+            context_bytes,
+            overhead_bytes,
+        })
+    }
+}
+
 /// How a fitting plan holds the model's weights as it runs, as its files
 /// store them, so the four sum to the weights' stored bytes: `device_bytes`
 /// held in the serving device's memory (GPU memory, or unified memory on

@@ -1238,6 +1238,15 @@ pub fn model_geometry_from_manifest(
     model_geometry_from_definition(definition, weight_bytes_per_elem)
 }
 
+/// Whether two executors represent the same hardware GPU/CPU model so stored
+/// per-device measurements taken on one peer apply identically to the other.
+pub fn same_device_model(a: &seismic::Executor, b: &seismic::Executor) -> bool {
+    a.backend() == b.backend()
+        && a.kind() == b.kind()
+        && a.name() == b.name()
+        && a.properties() == b.properties()
+}
+
 /// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from optional
 /// measured [`ExecutorCosts`] or proportional discovered hardware properties.
 pub fn device_capability_for_device(
@@ -1552,10 +1561,40 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             }
         }
     }
+    let per_device_costs: Vec<Option<std::sync::Arc<magnitude_executor::assessment::ExecutorCosts>>> =
+        selected
+            .iter()
+            .map(|dev| {
+                manifest.kernel_cache.as_deref().and_then(|kernels| {
+                    match crate::assessment::stored_measurements(
+                        &dev.reading.topology,
+                        &dev.info,
+                        kernels,
+                        manifest.store(),
+                    ) {
+                        Measurements::Measured { costs, .. } => Some(costs),
+                        _ => None,
+                    }
+                })
+            })
+            .collect();
     let device_caps: Vec<magnitude_cost_model::DeviceCapability> = selected
         .iter()
         .zip(&initial_budget.devices)
-        .map(|(dev, store)| device_capability_for(manifest, dev, store.available))
+        .enumerate()
+        .map(|(idx, (dev, store))| {
+            let costs = per_device_costs[idx].as_deref().or_else(|| {
+                selected
+                    .iter()
+                    .zip(&per_device_costs)
+                    .find_map(|(peer, peer_costs)| {
+                        peer_costs
+                            .as_deref()
+                            .filter(|_| same_device_model(&dev.info, &peer.info))
+                    })
+            });
+            device_capability_for_device(dev, store.available, costs)
+        })
         .collect();
     let input = magnitude_cost_model::PlacementInput {
         devices: device_caps,
