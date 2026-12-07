@@ -2255,17 +2255,19 @@ impl TargetFamilyComposition {
             })
         };
 
-        // Intern table for `LaunchGraphs` layouts.
+        // Intern table for `LaunchGraphs` layouts (`u32` fits in the exact same
+        // 16-byte tuple padding as `u16` while eliminating any 65,535-layout
+        // overflow cliff for large 1M-context multi-shape models).
         let mut graphed_table: Vec<Graphed> = Vec::new();
-        let mut graphed_ids: FxHashMap<Graphed, u16> = fx_map();
-        let mut intern = |graphed: Graphed| -> u16 {
+        let mut graphed_ids: FxHashMap<Graphed, u32> = fx_map();
+        let mut intern = |graphed: Graphed| -> u32 {
             *graphed_ids.entry(graphed).or_insert_with(|| {
-                let id = u16::try_from(graphed_table.len()).expect("distinct graphed layouts exceed u16");
+                let id = u32::try_from(graphed_table.len()).expect("distinct graphed layouts exceed u32");
                 graphed_table.push(graphed);
                 id
             })
         };
-        let mut entry_ids: Vec<u16> = Vec::with_capacity(entries.len() + usize::from(per_layer.is_some()));
+        let mut entry_ids: Vec<u32> = Vec::with_capacity(entries.len() + usize::from(per_layer.is_some()));
         for &source in entries.keys() {
             entry_ids.push(intern(Graphed::Entry(source)));
         }
@@ -2293,7 +2295,7 @@ impl TargetFamilyComposition {
         let mut sealed_least = GraphCounts::default();
         let mut block_classes = vec![GraphCounts::default(); block_count];
         let mut block_bindings = vec![GraphCounts::default(); block_count];
-        let mut once_staged: Vec<(u16, OnceStage, u64)> = Vec::new();
+        let mut once_staged: Vec<(u32, OnceStage, u64)> = Vec::new();
 
         let seg_count = segment_classes(max_segments).count() as u64;
         let scores: Vec<bool> = blocks.iter().map(|&slot| slot_scores(slot)).collect();
@@ -2516,7 +2518,7 @@ impl TargetFamilyComposition {
             served: ServedForm,
             listings: &'a BlockListings,
             count: u64,
-            once_runs: Vec<(u16, u64)>,
+            once_runs: Vec<(u32, u64)>,
         }
 
         let mut block_groups: Vec<BlockGroup<'_>> = Vec::new();
@@ -2708,28 +2710,39 @@ impl TargetFamilyComposition {
             };
             Ok(layout.storage_bytes().recorded)
         };
-        let chain = |launches: usize| {
-            let further = chained_once_runs(passes, launches, windows);
-            let mut runs = vec![0u64; graphed_table.len()];
-            for &(id, once, rows) in &once_staged {
-                if let Some(&(_, count)) = further.iter().find(|&&(key, _)| key == (once, rows)) {
-                    runs[id as usize] += count;
-                }
-            }
-            runs.iter().enumerate().filter(|&(_, &count)| count > 0).try_fold(
-                GraphCensus::default(),
-                |census, (id, &count)| {
-                    census
-                        .plus(recorded(graphed_table[id])?.times(count).ok_or_else(overflow)?)
-                        .ok_or_else(overflow)
-                },
-            )
-        };
         let chained = match outline.backend.graphs_update_in_flight() {
             true => Vec::new(),
-            false => (2..=limits.chain_capacity.get())
-                .map(chain)
-                .collect::<Result<Vec<_>, _>>()?,
+            false => {
+                // Pre-aggregate per-`(once, rows)` recorded census once outside
+                // the `2..=chain_capacity` loop: `GraphCensus::{plus, times}`
+                // distribute over positive run counts, avoiding O(chain_capacity
+                // * once_staged * passes) work at 1M context.
+                let mut once_census: FxHashMap<(OnceStage, u64), GraphCensus> = fx_map();
+                if !direct_once {
+                    for &(id, once, rows) in &once_staged {
+                        let c = recorded(graphed_table[id as usize])?;
+                        let entry = once_census.entry((once, rows)).or_default();
+                        *entry = entry.plus(c).ok_or_else(overflow)?;
+                    }
+                }
+                (2..=limits.chain_capacity.get())
+                    .map(|launches| {
+                        if once_census.is_empty() {
+                            return Ok(GraphCensus::default());
+                        }
+                        chained_once_runs(passes, launches, windows)
+                            .into_iter()
+                            .try_fold(GraphCensus::default(), |census, (key, count)| {
+                                match once_census.get(&key) {
+                                    Some(&per_run) => census
+                                        .plus(per_run.times(count).ok_or_else(overflow)?)
+                                        .ok_or_else(overflow),
+                                    None => Ok(census),
+                                }
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
         };
         if decode.iter().all(|&count| count == 0) {
             return Err("a target family has no decode launch class".into());
@@ -2934,10 +2947,10 @@ fn verify_composition_against_enumeration<L: Certified>(
     );
 
     let mut graphed_table: Vec<Graphed> = Vec::new();
-    let mut graphed_ids: HashMap<Graphed, u16> = HashMap::new();
-    let mut intern = |graphed: Graphed| -> u16 {
+    let mut graphed_ids: HashMap<Graphed, u32> = HashMap::new();
+    let mut intern = |graphed: Graphed| -> u32 {
         *graphed_ids.entry(graphed).or_insert_with(|| {
-            let id = u16::try_from(graphed_table.len()).expect("distinct graphed layouts exceed u16");
+            let id = u32::try_from(graphed_table.len()).expect("distinct graphed layouts exceed u32");
             graphed_table.push(graphed);
             id
         })
@@ -2949,8 +2962,8 @@ fn verify_composition_against_enumeration<L: Certified>(
     if per_layer.is_some() {
         entry_ids.push(intern(Graphed::PerLayer));
     }
-    let mut once_staged: Vec<(u16, OnceStage, u64)> = Vec::new();
-    let mut run_entries: Vec<(usize, StagedClass, u16)> = Vec::new();
+    let mut once_staged: Vec<(u32, OnceStage, u64)> = Vec::new();
+    let mut run_entries: Vec<(usize, StagedClass, u32)> = Vec::new();
     for (index, staged) in enumeration
         .sealing
         .iter()
@@ -3037,10 +3050,14 @@ fn verify_composition_against_enumeration<L: Certified>(
         Ok(layout.storage_bytes().recorded)
     };
     let chain = |launches: usize| {
-        let further = chained_once_runs(passes, launches, windows);
+        if direct_once {
+            return Ok(GraphCensus::default());
+        }
+        let further: HashMap<(OnceStage, u64), u64> =
+            chained_once_runs(passes, launches, windows).into_iter().collect();
         let mut runs = vec![0u64; graphed_table.len()];
         for &(id, once, rows) in &once_staged {
-            if let Some(&(_, count)) = further.iter().find(|&&(key, _)| key == (once, rows)) {
+            if let Some(&count) = further.get(&(once, rows)) {
                 runs[id as usize] += count;
             }
         }
@@ -3185,5 +3202,132 @@ mod cache_scope_tests {
         assert_eq!(base, base.clone());
         assert_ne!(base, different_binding);
         assert_ne!(base, different_weight);
+    }
+
+    #[test]
+    fn chained_once_runs_closed_form_matches_exhaustive_merge_sets() {
+        use super::super::classes::{Passes, chained_once_runs};
+        use crate::operators::routed::split::OnceStage;
+
+        for max_launches in 1..=16usize {
+            let passes = Passes { region: 512, launches: max_launches };
+            for launches in 0..=40usize {
+                for windows in 1..=3u64 {
+                    let mut most = vec![0u64; max_launches + 1];
+                    for merged in 1..=launches {
+                        let singles = launches - merged;
+                        let full = merged / max_launches;
+                        let rest = merged % max_launches;
+                        let of_length = |length: usize| {
+                            usize::from(length == 1) * singles
+                                + usize::from(length == max_launches) * full
+                                + usize::from(length == rest)
+                        };
+                        for length in [1, max_launches, rest].into_iter().filter(|&l| l > 0) {
+                            most[length] = most[length].max(of_length(length) as u64);
+                        }
+                    }
+                    let expected: Vec<((OnceStage, u64), u64)> = most
+                        .into_iter()
+                        .enumerate()
+                        .skip(1)
+                        .map(|(length, count)| {
+                            let base = if length == 1 { windows } else { 1 };
+                            ((OnceStage::Pass, passes.of_chain(length)), (count * windows).saturating_sub(base))
+                        })
+                        .chain([(
+                            (OnceStage::Fill, passes.rows()),
+                            (launches as u64 * windows).saturating_sub(windows),
+                        )])
+                        .filter(|&(_, further)| further > 0)
+                        .collect();
+                    assert_eq!(
+                        chained_once_runs(passes, launches, windows),
+                        expected,
+                        "mismatch at max_launches={max_launches}, launches={launches}, windows={windows}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Structural regression for BUG-019: even when a target family legitimately
+    /// exceeds 65,535 distinct `Graphed` layouts (`36` distinct block shapes ×
+    /// `2048` `OnceStage::Pass` lengths = `73,728+`), `checked_target_family`
+    /// and its debug `verify_composition_against_enumeration` check must both
+    /// succeed without overflowing `u16`.
+    #[test]
+    fn checked_target_family_exceeds_u16_distinct_graphed_layouts() {
+        use crate::planning::fixtures::{
+            LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition,
+        };
+        use crate::{
+            ComponentSelection, ExecutionPath, ModelLoadPlan, PassLaunches, PlannedMethod,
+            ResourceCapacity, ResourceLimits, ResourcePlanner, resident_layout,
+        };
+        use magnitude_family_contracts::Operator;
+        use magnitude_state::KvCodec;
+        use std::num::NonZeroUsize;
+
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 36,
+            experts: 16,
+            selected: 2,
+            hidden: 256,
+            intermediate: 128,
+        });
+        definition.decoder.context_limit = 1_048_576;
+        // Distinct attention scale per block gives 36 distinct `BlockGraphShape`s
+        // while keeping a single shared `OnceGraphShape` (feed-forward only).
+        for (i, block) in definition.decoder.blocks.iter_mut().enumerate() {
+            if let Operator::Attention(attn) = &mut block.sublayers[0].op {
+                attn.scale *= 1.0 + (i as f64) * 1e-4;
+            }
+        }
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let backend = BackendName::Metal;
+        let places = 2048usize;
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            chain_capacity: NonZeroUsize::new(places).unwrap(),
+            ..LIMITS
+        };
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let capacity = ResourceCapacity {
+            domain_bytes: 32u64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            capacity,
+        )
+        .unwrap();
+        let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        let pass = PassLaunches::new(NonZeroUsize::new(places).unwrap());
+        let checked = super::checked_target_family(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            pass,
+        )
+        .expect("certifying >65,535 distinct graphed layouts must not overflow u16");
+        assert_eq!(checked.group_demand.most(), pass);
     }
 }
