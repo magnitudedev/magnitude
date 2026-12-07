@@ -163,25 +163,16 @@ fn slice_transformed_upload_bytes(
             };
             crate::mesh::slice_raw_bytes(transformed, shape, encoding, &plan.slice)
         }
-        Stored::GgmlBlocks { encoding, grid, .. } => {
-            let Some(stored_grid) = grid else {
-                return crate::mesh::slice_raw_bytes(transformed, shape, *encoding, &plan.slice);
-            };
-            let (block_elems, block_bytes) = crate::mesh::block_geometry(*encoding)?;
-            let k = *shape.last().ok_or("empty shape for transformed slice")?;
-            let leading: u64 = shape[..shape.len() - 1].iter().copied().product();
-            let codes_len = usize::try_from(leading * (k / block_elems) * block_bytes)
-                .map_err(|_| "transformed codes byte length overflows usize".to_owned())?;
-            if transformed.len() < codes_len {
-                return Err("transformed buffer shorter than expected codes plane".into());
-            }
-            let (codes, grid_bytes) = transformed.split_at(codes_len);
-            let mut out = crate::mesh::slice_raw_bytes(codes, shape, *encoding, &plan.slice)?;
-            let sliced_grid =
-                crate::mesh::slice_grid_bytes(grid_bytes, shape, stored_grid.grid, &plan.slice)?;
-            out.extend_from_slice(&sliced_grid);
-            Ok(out)
-        }
+        Stored::GgmlBlocks { encoding, grid, .. } => match grid {
+            None => crate::mesh::slice_raw_bytes(transformed, shape, *encoding, &plan.slice),
+            Some(stored_grid) => crate::mesh::slice_planar_upload_bytes(
+                transformed,
+                shape,
+                *encoding,
+                stored_grid.grid,
+                &plan.slice,
+            ),
+        },
     }
 }
 
@@ -793,5 +784,200 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(dense_result.read_to_host().unwrap(), dense_bytes);
+    }
+
+    /// Regression test for BUG-059: 3D batched `GgufScales::Grid` (`MXFP8` /
+    /// `FP8-Grid`) weights uploaded natively (`plan.upload == plan.source`, as
+    /// on CUDA RTX 5090 for `Inkling-2-Mini-NVFP4` layers `ip >= mxfp8_start`)
+    /// are laid out per-matrix planar (`[m0_codes, m0_grid, m1_codes, m1_grid, ...]`).
+    /// Slicing along any axis (`Leading` for `ExpertOwned`, `Rows`/`Cols`/`MultiRows`
+    /// for `FeatureSplit`) must preserve per-matrix planar layout so UE8M0 `0x7F`
+    /// (`1.0`) scale bytes never bleed into `F8E4M3` codes (where `0x7F == NaN`)
+    /// and every decoded weight matches the full tensor slice bit-for-bit.
+    #[test]
+    fn slice_transformed_3d_mxfp8_preserves_per_matrix_planar_layout_and_never_injects_nan() {
+        use crate::mesh::AxisSlice;
+        use crate::planning::{ArtifactComponent, ArtifactComponentKind, WeightPlan};
+        use crate::residency::{Stored, StoredGrid};
+        use magnitude_artifacts::gguf::Encoding;
+        use magnitude_artifacts::ArtifactIdentity;
+        use magnitude_family_contracts::{
+            ImportTransform, ScaleCodes, ScaledActivations, WeightDescriptor, WeightKind,
+            WeightRole, WeightScope,
+        };
+        use seismic::{Element, GgufScales, Grid, GridScale};
+        use std::sync::Arc;
+
+        let (e, n, k) = (4u64, 64u64, 128u64);
+        let grid = Grid {
+            scale: GridScale::E8m0,
+            tile: [1, 32],
+        };
+        let source = Element::gguf_packet_source(Encoding::F8E4M3, GgufScales::Grid(grid))
+            .expect("registered MXFP8 source element");
+        let shape = vec![e, n, k];
+        let full_codes_len = (e * n * k) as usize;
+        let full_grid_len = (e * n * (k / 32)) as usize;
+
+        // Distinct finite F8E4M3 codes (mantissa/exp strictly away from 0x7F / 0xFF NaN).
+        let mut raw_codes = Vec::with_capacity(full_codes_len);
+        for ex in 0..e {
+            for r in 0..n {
+                for c in 0..k {
+                    // Valid finite positive/negative E4M3 codes in [0x20..0x5F] / [0xA0..0xDF].
+                    let mag = 0x20u8 + (((ex * 13 + r * 7 + c * 3) % 48) as u8);
+                    let sign = if (ex + r + c) & 1 == 0 { 0u8 } else { 0x80u8 };
+                    raw_codes.push(sign | mag);
+                }
+            }
+        }
+        // UE8M0 scales centered at 0x7F (= 2^0 = 1.0), which is literally NaN in F8E4M3!
+        let mut raw_grid = Vec::with_capacity(full_grid_len);
+        for ex in 0..e {
+            for r in 0..n {
+                for g in 0..(k / 32) {
+                    let scale = match (ex + r + g) % 3 {
+                        0 => 0x7Fu8, // 1.0 in UE8M0 == NaN in E4M3FN!
+                        1 => 0x7Eu8, // 0.5 in UE8M0
+                        _ => 0x80u8, // 2.0 in UE8M0
+                    };
+                    raw_grid.push(scale);
+                }
+            }
+        }
+
+        // Write a tiny backing file so `Stored::GgmlBlocks` and `StoredGrid` are real.
+        let path = std::env::temp_dir().join(format!(
+            "magnitude-bug059-mxfp8-planar-{}.bin",
+            std::process::id()
+        ));
+        let mut file_bytes = Vec::with_capacity(full_codes_len + full_grid_len);
+        file_bytes.extend_from_slice(&raw_codes);
+        file_bytes.extend_from_slice(&raw_grid);
+        std::fs::write(&path, &file_bytes).expect("write temp mxfp8 file");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let file_source = Arc::new(
+            magnitude_artifacts::FileSource::open(&path).expect("open FileSource"),
+        );
+
+        let stored = Stored::GgmlBlocks {
+            source: Arc::clone(&file_source),
+            offset: 0,
+            nbytes: full_codes_len as u64,
+            encoding: Encoding::F8E4M3,
+            shape: shape.clone(),
+            grid: Some(StoredGrid {
+                source: Arc::clone(&file_source),
+                offset: full_codes_len as u64,
+                nbytes: full_grid_len as u64,
+                grid,
+            }),
+            parts: Vec::new(),
+        };
+
+        let descriptor = WeightDescriptor {
+            name: "blk.4.ffn_down_exps.weight".into(),
+            shape: shape.clone(),
+            transforms: vec![ImportTransform::ScaleBlocks {
+                tensor: "blk.4.ffn_down_exps.weight_scale".into(),
+                tile: [1, 32],
+                codes: ScaleCodes::Ue8m0,
+                activations: ScaledActivations::Rounded,
+            }],
+        };
+
+        // Produce exact production host-transformed per-matrix planar bytes.
+        let transformed = crate::import_transforms::apply(
+            &descriptor,
+            &shape,
+            raw_codes.clone(),
+            Some(&raw_grid),
+            &[],
+        )
+        .expect("import_transforms::apply");
+
+        // Ground-truth full F32 decode of `[E, N, K]`.
+        let full_f32_bytes = crate::import_transforms::dequantize(source, &shape, &transformed)
+            .expect("dequantize full MXFP8");
+        let full_f32: Vec<f32> = full_f32_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert!(full_f32.iter().all(|v| v.is_finite()), "full decode must be finite");
+
+        let slices = [
+            AxisSlice::Leading { start: 0, len: 2 },
+            AxisSlice::Leading { start: 2, len: 2 },
+            AxisSlice::Rows { start: 0, len: 32 },
+            AxisSlice::Rows { start: 32, len: 32 },
+            AxisSlice::Cols { start: 0, len: 64 },
+            AxisSlice::Cols { start: 64, len: 64 },
+            AxisSlice::MultiRows(vec![(0, 16), (32, 16)]),
+        ];
+
+        for slice in &slices {
+            let sliced_shape = slice.sliced_shape(&shape).expect("sliced_shape");
+            let plan = WeightPlan {
+                role: WeightRole {
+                    scope: WeightScope::Target,
+                    kind: WeightKind::ExpertDown,
+                },
+                component: ArtifactComponent {
+                    kind: ArtifactComponentKind::Target,
+                    identity: ArtifactIdentity([9; 32]),
+                },
+                source,
+                upload: source, // Native CUDA MXFP8 path: upload == source!
+                resident: source,
+                shape: sliced_shape.clone(),
+                descriptor: descriptor.clone(),
+                source_bytes: 0,
+                resident_bytes: 0,
+                scale: None,
+                bound: 0,
+                holding: crate::Holding::Whole,
+                slice: slice.clone(),
+            };
+
+            let got_transformed = slice_transformed_upload_bytes(&plan, &stored, &transformed)
+                .unwrap_or_else(|e| panic!("slice_transformed_upload_bytes({slice:?}) failed: {e}"));
+            let got_f32_bytes =
+                crate::import_transforms::dequantize(source, &sliced_shape, &got_transformed)
+                    .unwrap_or_else(|e| panic!("dequantize({slice:?}) failed: {e}"));
+            let got_f32: Vec<f32> = got_f32_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            // Every single decoded value must be finite (no 0x7F UE8M0-as-E4M3 NaN!)
+            let nan_count = got_f32.iter().filter(|v| !v.is_finite()).count();
+            assert_eq!(
+                nan_count, 0,
+                "slice_transformed_upload_bytes({slice:?}) injected {nan_count} non-finite values"
+            );
+
+            // And must match the exact sliced F32 reference bit-for-bit!
+            let expected_f32_bytes =
+                crate::mesh::slice_raw_bytes(&full_f32_bytes, &shape, Encoding::F32, slice)
+                    .expect("slice full F32 reference");
+            assert_eq!(
+                got_f32_bytes, expected_f32_bytes,
+                "slice_transformed_upload_bytes({slice:?}) decoded F32 mismatch vs full reference"
+            );
+
+            // Also verify `slice_stored_upload_bytes` produces the exact same per-matrix planar bytes!
+            let got_stored = crate::mesh::slice_stored_upload_bytes(&stored, slice)
+                .unwrap_or_else(|e| panic!("slice_stored_upload_bytes({slice:?}) failed: {e}"));
+            assert_eq!(
+                got_stored, got_transformed,
+                "slice_stored_upload_bytes({slice:?}) must match slice_transformed_upload_bytes"
+            );
+        }
     }
 }

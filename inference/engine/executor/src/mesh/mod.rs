@@ -27,8 +27,9 @@ pub use sharded::{
     MAX_RETAINED_ROW_CLASSES,
 };
 pub use slice::{
-    block_geometry, gcd, k_align_for, lcm, n_align_for, slice_grid_bytes, slice_raw_bytes,
-    slice_stored_upload_bytes, validate_slice, AxisSlice, BASE_N_ALIGN, UNIVERSAL_K_ALIGN,
+    block_geometry, gcd, k_align_for, lcm, n_align_for, slice_grid_bytes,
+    slice_planar_upload_bytes, slice_raw_bytes, slice_stored_upload_bytes, validate_slice,
+    AxisSlice, BASE_N_ALIGN, UNIVERSAL_K_ALIGN,
 };
 
 #[cfg(test)]

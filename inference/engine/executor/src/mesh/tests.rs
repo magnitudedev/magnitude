@@ -4397,3 +4397,811 @@ fn p2_sharded_dflash_own_output_and_mtp_head_prepare_and_bind() {
             .expect("prepare_drafter_graphs P=2 embedded MTP");
     }
 }
+
+/// Write a minimal synthetic looped `inkling2` GGUF combining ALL FOUR
+/// `Inkling-2-Mini-NVFP4` features:
+/// 1. Block Attention Residuals (BAR) with SWA + Global layers, `CausalShortConv`,
+///    `RelativeBias`, `AttentionSinks::Dynamic`, `AttentionGate::Separate`,
+///    `HeadNorm::L2Clip`, `ValueNorm::RmsUnweighted`, and `SiTu` limit.
+/// 2. Looped core (`core_start=2, core_end=4, num_loops=2`) with
+///    `SnapshotPrelude`, `ResetToPreludeAndBank`, and `CrossPassInput` controllers.
+/// 3. Native `NVFP4` (`Encoding::Nvfp4` + F32 `[E]` `.scale`) routed experts on
+///    physical layers `0..mxfp8_start`.
+/// 4. Native `MXFP8` (`Encoding::F8E4M3` + `Encoding::I8` UE8M0 `[E, rows, cols/32]`
+///    `.scale` grid containing realistic `0x7F` = `1.0` scales) routed experts on
+///    physical layers `mxfp8_start..phys_layers`.
+fn write_synthetic_looped_inkling2_nvfp4_mxfp8_gguf(
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+
+    let phys_layers = 6u64;
+    let block_size = 2u64;
+    let core_start = 2u64;
+    let core_end = 4u64;
+    let num_loops = 2u64;
+    let gate_rank = 16u64;
+    let mxfp8_start = 4u64;
+
+    let hidden = 256u64;
+    let q_heads = 4u64;
+    let kv_heads = 2u64;
+    let head_dim = 64u64;
+    let experts = 4u64;
+    let selected = 2u64;
+    let expert_inter = 128u64;
+    let vocab = 128u64;
+    let conv_k = 4u64;
+    let d_rel = 16u64;
+    let sliding_window = 64u64;
+    let rel_extent = 128u64;
+
+    let mut visits = Vec::new();
+    visits.extend(0..core_start);
+    for _ in 0..num_loops {
+        visits.extend(core_start..core_end);
+    }
+    visits.extend(core_end..phys_layers);
+    let is_swa_phys: Vec<bool> = (0..phys_layers).map(|ip| (ip + 1) % block_size != 0).collect();
+    let swa_pattern: Vec<bool> = visits.iter().map(|&p| is_swa_phys[p as usize]).collect();
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        F32Ones,
+        F32Small,
+        F32ExpertScales,
+        Bf16Small,
+        Nvfp4,
+        F8E4M3,
+        Ue8m0Scales,
+    }
+
+    let mut tensors: Vec<(String, Vec<u64>, Kind, u64)> = Vec::new();
+    let mut add = |name: String, shape: Vec<u64>, kind: Kind| {
+        let elems: u64 = shape.iter().product();
+        let nbytes = match kind {
+            Kind::F32Ones | Kind::F32Small | Kind::F32ExpertScales => elems * 4,
+            Kind::Bf16Small => elems * 2,
+            Kind::Nvfp4 => {
+                assert_eq!(elems % 64, 0);
+                (elems / 64) * 36
+            }
+            Kind::F8E4M3 | Kind::Ue8m0Scales => elems,
+        };
+        tensors.push((name, shape, kind, nbytes));
+    };
+
+    add("token_embd.weight".into(), vec![vocab, hidden], Kind::Bf16Small);
+    add("token_embd_norm.weight".into(), vec![hidden], Kind::F32Ones);
+    add("output.weight".into(), vec![vocab, hidden], Kind::Bf16Small);
+    add("output_norm.weight".into(), vec![hidden], Kind::F32Ones);
+    add("output_res_query.weight".into(), vec![hidden], Kind::F32Small);
+    let n_loop_q = 2 * (core_end - core_start);
+    add("loop_res_query.weight".into(), vec![n_loop_q, hidden], Kind::F32Small);
+    add("loop_kv_res_query.weight".into(), vec![n_loop_q, hidden], Kind::F32Small);
+
+    for ip in 0..phys_layers {
+        let p = format!("blk.{ip}.");
+        let swa = is_swa_phys[ip as usize];
+        let extent = if swa { sliding_window } else { rel_extent };
+        if ip > 0 {
+            if swa {
+                add(format!("{p}attn_res_query.weight"), vec![hidden], Kind::F32Small);
+            } else {
+                add(format!("{p}attn_res_query.weight"), vec![3, hidden], Kind::F32Small);
+            }
+        }
+        if swa {
+            add(format!("{p}attn_norm.weight"), vec![hidden], Kind::F32Ones);
+        } else {
+            add(format!("{p}attn_q_inp_norm.weight"), vec![hidden], Kind::F32Ones);
+            add(format!("{p}attn_k_inp_norm.weight"), vec![hidden], Kind::F32Ones);
+            add(format!("{p}attn_v_inp_norm.weight"), vec![hidden], Kind::F32Ones);
+            add(format!("{p}attn_k_conv_proj.weight"), vec![kv_heads * conv_k, hidden], Kind::Bf16Small);
+            add(format!("{p}attn_v_conv_proj.weight"), vec![kv_heads * conv_k, hidden], Kind::Bf16Small);
+        }
+        add(format!("{p}attn_q.weight"), vec![q_heads * head_dim, hidden], Kind::Bf16Small);
+        add(format!("{p}attn_k.weight"), vec![kv_heads * head_dim, hidden], Kind::Bf16Small);
+        add(format!("{p}attn_v.weight"), vec![kv_heads * head_dim, hidden], Kind::Bf16Small);
+        add(format!("{p}attn_output.weight"), vec![hidden, q_heads * head_dim], Kind::Bf16Small);
+        add(format!("{p}attn_gate.weight"), vec![q_heads * head_dim, hidden], Kind::Bf16Small);
+        add(format!("{p}attn_q_clip.weight"), vec![q_heads, head_dim], Kind::F32Ones);
+        add(format!("{p}attn_sink_proj.weight"), vec![q_heads, hidden], Kind::Bf16Small);
+        add(format!("{p}attn_rel.weight"), vec![q_heads * d_rel, hidden], Kind::Bf16Small);
+        add(format!("{p}attn_rel_bias.weight"), vec![extent, d_rel], Kind::F32Small);
+        add(format!("{p}attn_rel_clip.weight"), vec![q_heads, d_rel], Kind::F32Ones);
+        add(format!("{p}attn_k_conv.weight"), vec![kv_heads * head_dim, conv_k], Kind::F32Small);
+        add(format!("{p}attn_v_conv.weight"), vec![kv_heads * head_dim, conv_k], Kind::F32Small);
+        add(format!("{p}attn_post_conv.weight"), vec![hidden, conv_k], Kind::F32Small);
+        add(format!("{p}ffn_post_conv.weight"), vec![hidden, conv_k], Kind::F32Small);
+        add(format!("{p}ffn_res_query.weight"), vec![hidden], Kind::F32Small);
+        add(format!("{p}ffn_norm.weight"), vec![hidden], Kind::F32Ones);
+        add(format!("{p}ffn_gate_inp.weight"), vec![experts, hidden], Kind::Bf16Small);
+        add(format!("{p}exp_probs_b.bias"), vec![experts], Kind::F32Small);
+
+        if ip < mxfp8_start {
+            add(format!("{p}ffn_gate_up_exps.weight"), vec![experts, 2 * expert_inter, hidden], Kind::Nvfp4);
+            add(format!("{p}ffn_gate_up_exps.scale"), vec![experts], Kind::F32ExpertScales);
+            add(format!("{p}ffn_down_exps.weight"), vec![experts, hidden, expert_inter], Kind::Nvfp4);
+            add(format!("{p}ffn_down_exps.scale"), vec![experts], Kind::F32ExpertScales);
+        } else {
+            add(format!("{p}ffn_gate_up_exps.weight"), vec![experts, 2 * expert_inter, hidden], Kind::F8E4M3);
+            add(format!("{p}ffn_gate_up_exps.scale"), vec![experts, 2 * expert_inter, hidden / 32], Kind::Ue8m0Scales);
+            add(format!("{p}ffn_down_exps.weight"), vec![experts, hidden, expert_inter], Kind::F8E4M3);
+            add(format!("{p}ffn_down_exps.scale"), vec![experts, hidden, expert_inter / 32], Kind::Ue8m0Scales);
+        }
+
+        if ip >= core_start && ip < core_end {
+            for module in ["attn", "k", "v", "mlp"] {
+                add(format!("{p}loop_{module}_down.weight"), vec![gate_rank, 2 * hidden], Kind::Bf16Small);
+                add(format!("{p}loop_{module}_gain.weight"), vec![hidden, gate_rank], Kind::Bf16Small);
+                add(format!("{p}loop_{module}_forget.weight"), vec![hidden, gate_rank], Kind::Bf16Small);
+            }
+        }
+    }
+
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(buf, v);
+    };
+    let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_bool_arr = |buf: &mut Vec<u8>, k: &str, vals: &[bool]| {
+        push_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &b in vals {
+            buf.push(u8::from(b));
+        }
+    };
+
+    let kv_count = 32u64;
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&kv_count.to_le_bytes());
+
+    push_kv_str(&mut hdr, "general.architecture", "inkling2");
+    push_kv_str(&mut hdr, "general.name", "synthetic-inkling2-mini-nvfp4-mxfp8");
+    push_kv_u32(&mut hdr, "inkling2.block_count", visits.len() as u32);
+    push_kv_u32(&mut hdr, "inkling2.embedding_length", hidden as u32);
+    push_kv_u32(&mut hdr, "inkling2.context_length", 512);
+    push_kv_u32(&mut hdr, "inkling2.attention.head_count", q_heads as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.head_count_kv", kv_heads as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.key_length", head_dim as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.value_length", head_dim as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.key_length_swa", head_dim as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.value_length_swa", head_dim as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.sliding_window", sliding_window as u32);
+    push_kv_bool_arr(&mut hdr, "inkling2.attention.sliding_window_pattern", &swa_pattern);
+    push_kv_f32(&mut hdr, "inkling2.attention.layer_norm_rms_epsilon", 1e-6);
+    push_kv_f32(&mut hdr, "inkling2.attention.qk_clip", 22.627417);
+    push_kv_u32(&mut hdr, "inkling2.attn_res.block_size", block_size as u32);
+    push_kv_u32(&mut hdr, "inkling2.shortconv.l_cache", conv_k as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.relative_length", d_rel as u32);
+    push_kv_u32(&mut hdr, "inkling2.attention.relative_extent", rel_extent as u32);
+    push_kv_f32(&mut hdr, "inkling2.attention.relative_clip", 8.0);
+    push_kv_u32(&mut hdr, "inkling2.attention.log_scale_floor", 32);
+    push_kv_f32(&mut hdr, "inkling2.attention.log_scale_alpha", 0.1);
+    push_kv_u32(&mut hdr, "inkling2.vocab_size", vocab as u32);
+    push_kv_u32(&mut hdr, "inkling2.vocab_size_unpadded", vocab as u32);
+    push_kv_u32(&mut hdr, "inkling2.expert_count", experts as u32);
+    push_kv_u32(&mut hdr, "inkling2.expert_used_count", selected as u32);
+    push_kv_u32(&mut hdr, "inkling2.expert_feed_forward_length", expert_inter as u32);
+    push_kv_f32(&mut hdr, "inkling2.expert_weights_scale", 8.0);
+    push_kv_f32(&mut hdr, "inkling2.activation.situ_beta", 4.0);
+    push_kv_f32(&mut hdr, "inkling2.activation.situ_linear_beta", 25.0);
+    push_kv_u32(&mut hdr, "inkling2.num_loops", num_loops as u32);
+    push_kv_u32(&mut hdr, "inkling2.loop.core_start", core_start as u32);
+    push_kv_u32(&mut hdr, "inkling2.loop.core_end", core_end as u32);
+    push_kv_u32(&mut hdr, "inkling2.loop.gate_rank", gate_rank as u32);
+    // Patch kv_count (34 keys above).
+    let actual_kv_count = 34u64;
+    hdr[16..24].copy_from_slice(&actual_kv_count.to_le_bytes());
+
+    let mut cur_offset = 0u64;
+    for (name, shape, kind, nbytes) in &tensors {
+        push_str(&mut hdr, name);
+        hdr.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for &d in shape.iter().rev() {
+            hdr.extend_from_slice(&d.to_le_bytes());
+        }
+        let ggml_type: u32 = match kind {
+            Kind::F32Ones | Kind::F32Small | Kind::F32ExpertScales => 0,
+            Kind::Bf16Small => 30,
+            Kind::Nvfp4 => 40,
+            Kind::F8E4M3 => 43,
+            Kind::Ue8m0Scales => 24,
+        };
+        hdr.extend_from_slice(&ggml_type.to_le_bytes());
+        hdr.extend_from_slice(&cur_offset.to_le_bytes());
+        cur_offset += nbytes.next_multiple_of(32);
+    }
+    let pad = hdr.len().next_multiple_of(32) - hdr.len();
+    hdr.resize(hdr.len() + pad, 0);
+
+    let file = std::fs::File::create(path)?;
+    let mut w = BufWriter::new(file);
+    w.write_all(&hdr)?;
+
+    // Valid finite FP8 E4M3FN non-zero values (±0.25, ±0.5, ±0.75, ±1.0).
+    let e4m3_vals: [u8; 8] = [0x28, 0x30, 0x34, 0x38, 0xA8, 0xB0, 0xB4, 0xB8];
+
+    for (t_idx, (_, shape, kind, nbytes)) in tensors.iter().enumerate() {
+        let mut written = 0u64;
+        let elems: u64 = shape.iter().product();
+        match kind {
+            Kind::F32Ones => {
+                for _ in 0..elems {
+                    w.write_all(&1.0f32.to_le_bytes())?;
+                    written += 4;
+                }
+            }
+            Kind::F32Small => {
+                for i in 0..elems {
+                    let v = (((t_idx as u64 * 31 + i * 17) % 19) as f32 - 9.0) * 0.01;
+                    w.write_all(&v.to_le_bytes())?;
+                    written += 4;
+                }
+            }
+            Kind::F32ExpertScales => {
+                // Distinct per-expert second-level scales so E-split scale slicing is exercised.
+                for i in 0..elems {
+                    let v = 0.02 + 0.015 * (i as f32);
+                    w.write_all(&v.to_le_bytes())?;
+                    written += 4;
+                }
+            }
+            Kind::Bf16Small => {
+                for i in 0..elems {
+                    let v = (((t_idx as u64 * 29 + i * 13) % 19) as f32 - 9.0) * 0.01;
+                    let bf16 = (v.to_bits() >> 16) as u16;
+                    w.write_all(&bf16.to_le_bytes())?;
+                    written += 2;
+                }
+            }
+            Kind::Nvfp4 => {
+                let nblocks = nbytes / 36;
+                let mut blk = [0u8; 36];
+                for b in 0..nblocks {
+                    // Valid finite non-negative E4M3 block scales (0.25..0.5).
+                    blk[0] = 0x28;
+                    blk[1] = 0x30;
+                    blk[2] = 0x2C;
+                    blk[3] = 0x30;
+                    for j in 0..32 {
+                        let lo = ((t_idx as u64 + b * 5 + j as u64 * 3) % 15) as u8;
+                        let hi = ((t_idx as u64 + b * 7 + j as u64 * 11) % 15) as u8;
+                        blk[4 + j] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                    }
+                    w.write_all(&blk)?;
+                    written += 36;
+                }
+            }
+            Kind::F8E4M3 => {
+                for i in 0..elems {
+                    let b = e4m3_vals[((t_idx as u64 * 11 + i * 7) % 8) as usize];
+                    w.write_all(&[b])?;
+                    written += 1;
+                }
+            }
+            Kind::Ue8m0Scales => {
+                // Realistic UE8M0 scales including 0x7F (2^0 = 1.0, which is E4M3FN NaN
+                // if planar matrix interleaving ever leaks scale bytes into code planes!).
+                let ue8m0: [u8; 4] = [0x7F, 0x7E, 0x7D, 0x7F];
+                for i in 0..elems {
+                    let b = ue8m0[((t_idx as u64 + i) % 4) as usize];
+                    w.write_all(&[b])?;
+                    written += 1;
+                }
+            }
+        }
+        assert_eq!(written, *nbytes);
+        let pad_n = nbytes.next_multiple_of(32) - nbytes;
+        if pad_n > 0 {
+            w.write_all(&vec![0u8; pad_n as usize])?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// BUG-059 regression witness: `P=2` `ExpertOwned` looped `Inkling-2-Mini` with
+/// Block Attention Residuals + NVFP4 experts + MXFP8 (`F8E4M3` + UE8M0 `ScaleBlocks`)
+/// experts must produce finite logits matching `P=1` on both prefill (`M > 8`) and
+/// decode (`M = 1`), across full-logit readout and greedy argmax, and with zero-copy
+/// Rank-0 `slice_output_weight_view` enabled.
+#[test]
+fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
+    use crate::experts::LoadPools;
+    use crate::memory::ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape};
+    use crate::memory::ClaimDemand;
+    use crate::mesh::sharded::{
+        default_sharded_limits, definition_for_readout_prepare_with_owned, plan_sharded_state,
+        resolve_readout_vocab, shard_model_definition, ShardedMeshExecutor, ShardedRankInit,
+    };
+    use crate::{
+        AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+        MachineReading, PlannedMethod, ResidencyStore, ResourceDomainId, ResourcePlanner,
+        TuningContext, TuningSettings, UnpreparedUnits, UnreportedTuning,
+    };
+    use magnitude_artifacts::Package;
+    use magnitude_cost_model::{
+        solve_placement, DeviceCapability, ExpertPlacement, IndexRange, InterconnectKind,
+        LinkCurve, ModelGeometry, MoeGeometry, PlacementInput, PlacementPlan, WorkloadPrior,
+    };
+    use magnitude_family_contracts::{
+        ImportTransform, ScaleCodes, WeightKind, WeightRole, WeightScope,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Charges, Grid, GridScale};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let gguf_path = std::env::temp_dir().join(format!(
+        "magnitude-inkling2-looped-nvfp4-mxfp8-p2-{}.gguf",
+        std::process::id()
+    ));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(gguf_path.clone());
+    write_synthetic_looped_inkling2_nvfp4_mxfp8_gguf(&gguf_path)
+        .expect("write looped inkling2 NVFP4+MXFP8 GGUF");
+
+    let package = Arc::new(
+        Package::open_without_projector(&gguf_path).expect("open looped inkling2 GGUF package"),
+    );
+    let pkg_manifest = package.manifest();
+    let target_dir = package.target().directory();
+    let family = magnitude_family_registry::FAMILIES
+        .iter()
+        .find(|f| f.recognizes(target_dir))
+        .expect("inkling2 family recognizes synthetic GGUF");
+    let definition = Rc::new(
+        family
+            .inspect(target_dir, None, pkg_manifest.identity)
+            .expect("inspect looped inkling2 definition"),
+    );
+    assert_eq!(definition.decoder.blocks.len(), 8);
+
+    let catalog = Rc::new(seismic::Devices::discover(&[]).expect("discover devices"));
+    let prefill_i32: Vec<i32> = (1..=12).collect();
+
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ib.cmp(ia)))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    };
+
+    let target_artifact = package.target();
+    let resolve_encoding =
+        |w: &crate::WeightPlan| -> Result<(Encoding, Option<Grid>), crate::PlanError> {
+            let info = target_artifact
+                .tensor(&w.descriptor.name)
+                .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+            let grid = w.descriptor.transforms.iter().find_map(|t| match t {
+                ImportTransform::ScaleBlocks { tile, codes, .. } => {
+                    let scale = match codes {
+                        ScaleCodes::F32 => GridScale::F32,
+                        ScaleCodes::Ue8m0 => GridScale::E8m0,
+                    };
+                    Some(Grid { tile: *tile, scale })
+                }
+                _ => None,
+            });
+            Ok((info.encoding, grid))
+        };
+
+    let release = crate::platform::ReleaseRate::of_machine(None);
+    let selected_cpu = crate::platform::select_device(
+        &catalog,
+        ExecutionPath::Native,
+        crate::platform::DeviceRequest::Backend(BackendName::Cpu),
+        &release,
+    )
+    .expect("select CPU");
+    let max_rows = 32u64;
+    let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let output_role = WeightRole {
+        scope: WeightScope::Target,
+        kind: WeightKind::Output,
+    };
+
+    let build_mesh = |tag: &str, placement: &PlacementPlan, p: usize| -> ShardedMeshExecutor {
+        let devices: Vec<_> = (0..p)
+            .map(|_| crate::test_support::open_backend(&catalog, BackendName::Cpu).expect("cpu"))
+            .collect();
+        let device_group = DeviceGroup::from_devices(devices.clone()).expect("DeviceGroup");
+        let mut shard_plan =
+            MeshShardPlan::from_definition(&definition, placement).expect("MeshShardPlan");
+        for r in &mut shard_plan.ranks {
+            r.full_model_resident = false;
+        }
+        let mut staged = Vec::with_capacity(p);
+        for (rank, device) in devices.iter().enumerate() {
+            let base_draft = ExecutionPlanner::prepare(
+                &selected_cpu,
+                &pkg_manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                default_sharded_limits(max_rows),
+            )
+            .expect("prepare base draft");
+            let sharded_def = shard_model_definition(&definition, &shard_plan, rank)
+                .expect("shard_model_definition");
+            let sharded_load = base_draft
+                .load()
+                .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                .expect("sliced_for_rank");
+            staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load));
+        }
+        let out_plans: Vec<&crate::WeightPlan> = staged
+            .iter()
+            .map(|(_, _, _, _, load)| load.weights().find(|w| w.role == output_role).unwrap())
+            .collect();
+        let (_, readout_vocabs) = resolve_readout_vocab(&mut shard_plan, &out_plans, |r, s, e| {
+            out_plans[r].resident.can_slice_leading(&out_plans[r].shape, s, e)
+        })
+        .expect("resolve_readout_vocab");
+
+        let mut rank_inits = Vec::with_capacity(p);
+        for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+            staged.into_iter().zip(readout_vocabs)
+        {
+            let owned_len = shard_plan.ranks[rank]
+                .expert
+                .as_ref()
+                .and_then(|e| e.physical_owned_experts().map(|r| r.len()));
+            let state_plan = plan_sharded_state(
+                &sharded_def,
+                &sharded_load,
+                KvCodec::Dense,
+                max_rows,
+                1u64 << 28,
+            )
+            .expect("plan_sharded_state");
+            let draft = base_draft
+                .with_sharded_load(&sharded_def, sharded_load.clone())
+                .expect("with_sharded_load");
+            let charges = Charges::tally(&device);
+            let prepare_def =
+                definition_for_readout_prepare_with_owned(&sharded_def, readout_vocab, owned_len)
+                    .expect("prepare_def");
+            let attested = AttestedPrograms::prepare_draft(
+                &draft,
+                &charges,
+                TuningContext {
+                    definition: &prepare_def,
+                    weights: package.as_ref(),
+                    observer: &UnreportedTuning,
+                    cache: None,
+                    numerical_profile: &numerical_profile,
+                    settings: TuningSettings::STANDARD,
+                },
+                UnpreparedUnits::ServeDefaults,
+            )
+            .expect("prepare_draft");
+            let resources =
+                ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+            let execution_plan = draft.admit(resources).expect("admit");
+            let attested_rc = Rc::new(attested);
+            let reader = DeviceReader::open(
+                Rc::new(MachineReading::new(Rc::new(
+                    seismic::Devices::discover(&[]).expect("discover"),
+                ))),
+                crate::platform::ReleaseRate::of_machine(None),
+                Rc::new(device.clone()),
+            )
+            .expect("reader");
+            let ledgers_scope = Ledgers::for_mesh_rank();
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+                &ledgers_scope,
+                &device,
+                Arc::new(LoadShape { stores: Vec::new() }),
+            ));
+            let _owner = ledgers.changes().own();
+            let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
+                .expect("pools");
+            let domain_id =
+                ResourceDomainId::new(format!("inkling2-{tag}-rank-{rank}")).expect("domain_id");
+            let host_tables = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        ClaimDemand::default(),
+                    )
+                })
+                .expect("host_tables");
+            let mut store = ResidencyStore::for_component(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan,
+                domain_id,
+                ledgers.changes().clone(),
+                pools,
+            )
+            .expect("ResidencyStore::for_component");
+            let resident = store
+                .load_target_without_bank_for_owned_experts(
+                    &charges,
+                    &sharded_def,
+                    package.as_ref(),
+                    &host_tables,
+                    Box::new(|_, _| {}),
+                    owned_len,
+                )
+                .expect("load_target_without_bank_for_owned_experts");
+            rank_inits.push(ShardedRankInit {
+                rank,
+                device,
+                definition: sharded_def,
+                load_plan: sharded_load,
+                resident,
+                attested: attested_rc,
+                state_plan,
+                readout_vocab,
+                vision: None,
+                drafter: None,
+            });
+        }
+        ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 256)
+            .expect("ShardedMeshExecutor::load looped inkling2")
+    };
+
+    let vocab = definition.decoder.vocabulary;
+    let hidden = definition.decoder.hidden;
+    let dev_cap = DeviceCapability::measured(100e9, 1e12, 4u64 << 30, 5e-6);
+    let mut geom = ModelGeometry::dense(hidden, 0, 2, 4, 8, vocab, 2.0, 64);
+    geom.moe = Some(MoeGeometry::resident(4, 2, hidden, 128, 1.0));
+    let link = LinkCurve::single_regime(InterconnectKind::NvLink, 0.0, 1e12, 0.0);
+    let make_p2_placement = |expert_placement: ExpertPlacement| {
+        let mut placement = solve_placement(&PlacementInput::two_device(
+            [dev_cap.clone(), dev_cap.clone()],
+            link.clone(),
+            geom.clone(),
+            64 << 20,
+            WorkloadPrior::default(),
+        ))
+        .expect("solve P=2 placement");
+        placement.full_model_overlap_funded = false;
+        placement.sublayers.attention.q_head_ranges =
+            vec![IndexRange::new(0, 2), IndexRange::new(2, 4)];
+        placement.sublayers.attention.kv_head_ranges =
+            vec![IndexRange::new(0, 1), IndexRange::new(1, 2)];
+        placement.sublayers.attention.kv_replicated = false;
+        placement.sublayers.vocab.ranges = vec![
+            IndexRange::new(0, vocab / 2),
+            IndexRange::new(vocab / 2, vocab),
+        ];
+        placement.expert_placement = expert_placement;
+        placement
+    };
+
+    // 1. P = 2 Replicated reference (`AxisSlice::Full` on all NVFP4 & MXFP8 expert weights).
+    let (p1_prefill, p1_decode1, p1_decode2) = {
+        let repl_placement = make_p2_placement(ExpertPlacement::Replicated);
+        let mut mesh_ref = build_mesh("repl", &repl_placement, 2);
+        let seq1 = mesh_ref.create_sequence().expect("ref create_sequence");
+        let (seq1, out_pre) = mesh_ref
+            .step_tokens(seq1, &prefill_i32, true)
+            .expect("ref prefill");
+        let prefill_logits = out_pre.full_logits.expect("ref prefill logits");
+        assert!(prefill_logits.iter().all(|v| v.is_finite()), "ref prefill must be finite");
+        let tok1 = out_pre.argmax_token;
+
+        let (seq1, out_d1) = mesh_ref
+            .step_tokens(seq1, &[tok1 as i32], true)
+            .expect("ref decode1");
+        let decode1_logits = out_d1.full_logits.expect("ref decode1 logits");
+        assert!(decode1_logits.iter().all(|v| v.is_finite()), "ref decode1 must be finite");
+        let tok2 = out_d1.argmax_token;
+
+        let (_seq1, out_d2) = mesh_ref
+            .step_tokens(seq1, &[tok2 as i32], true)
+            .expect("ref decode2");
+        let decode2_logits = out_d2.full_logits.expect("ref decode2 logits");
+        assert!(decode2_logits.iter().all(|v| v.is_finite()), "ref decode2 must be finite");
+        (prefill_logits, decode1_logits, decode2_logits)
+    };
+
+    // 2. P = 2 ExpertOwned (`AxisSlice::Leading` on NVFP4 & MXFP8 expert stacks).
+    let placement = make_p2_placement(ExpertPlacement::ExpertOwned {
+        expert_ranges: vec![IndexRange::new(0, 2), IndexRange::new(2, 4)],
+        shared_owner: None,
+    });
+
+    let mut mesh = build_mesh("eo", &placement, 2);
+    let seq = mesh.create_sequence().expect("create_sequence");
+
+    let kl_div = |p_logits: &[f32], q_logits: &[f32]| -> f64 {
+        let log_softmax = |xs: &[f32]| -> Vec<f64> {
+            let max_v = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let sum_exp: f64 = xs.iter().map(|&x| ((x as f64) - max_v).exp()).sum();
+            let lse = max_v + sum_exp.ln();
+            xs.iter().map(|&x| (x as f64) - lse).collect()
+        };
+        let lp = log_softmax(p_logits);
+        let lq = log_softmax(q_logits);
+        lp.iter()
+            .zip(lq.iter())
+            .map(|(&a, &b)| a.exp() * (a - b))
+            .sum::<f64>()
+    };
+
+    let check_close = |label: &str, p1: &[f32], p2: &[f32]| {
+        assert_eq!(p1.len(), p2.len());
+        let mut max_diff = 0.0f32;
+        for (i, (&a, &b)) in p1.iter().zip(p2.iter()).enumerate() {
+            assert!(b.is_finite(), "{label}: P=2 logit[{i}] is non-finite ({b})");
+            max_diff = max_diff.max((a - b).abs());
+        }
+        let kl = kl_div(p1, p2);
+        assert!(
+            max_diff < 5e-2 && kl < 1e-4,
+            "{label}: P=2 vs P=1 diverged (max_diff={max_diff:.4e}, kl={kl:.4e})"
+        );
+        assert_eq!(argmax(p1), argmax(p2), "{label}: argmax mismatch");
+    };
+
+    // Prefill (M = 12): full logits must be finite and match P=1.
+    let (seq, out_pre) = mesh
+        .step_tokens(seq, &prefill_i32, true)
+        .expect("P=2 prefill must succeed without NaN");
+    let p2_prefill = out_pre.full_logits.as_ref().expect("full_logits");
+    check_close("prefill", &p1_prefill, p2_prefill);
+
+    // Decode 1 (M = 1): full logits must be finite and match P=1.
+    let tok1 = out_pre.argmax_token;
+    let (seq, out_d1) = mesh
+        .step_tokens(seq, &[tok1 as i32], true)
+        .expect("P=2 decode1 must succeed without NaN");
+    let p2_decode1 = out_d1.full_logits.as_ref().expect("full_logits");
+    check_close("decode1", &p1_decode1, p2_decode1);
+
+    // Decode 2 (M = 1): greedy-only argmax path (`collect_full_logits = false`).
+    let tok2 = out_d1.argmax_token;
+    let (_seq, out_d2) = mesh
+        .step_tokens(seq, &[tok2 as i32], false)
+        .expect("P=2 decode2 greedy must succeed without NaN");
+    assert_eq!(out_d2.argmax_token, argmax(&p1_decode2), "decode2 greedy argmax mismatch");
+}
+
+/// Regression test for BUG-059: `slice_planar_upload_bytes` across 3D MXFP8
+/// (`F8E4M3` + `I8` UE8M0 `[1, 32]`, with `0x7F` = `1.0` scale bytes that would
+/// be `NaN` if leaked into `F8E4M3` codes), 3D FP8-Grid (`F8E4M3` + `F32`
+/// `[128, 128]`), and 4D leading-axis batches across every `AxisSlice` variant.
+#[test]
+fn slice_planar_3d_mxfp8_and_fp8_grid_all_slice_kinds() {
+    use seismic::{Grid, GridScale};
+
+    let build_planar = |codes: &[u8], grid: &[u8], batches: usize| -> Vec<u8> {
+        let mc = codes.len() / batches;
+        let mg = grid.len() / batches;
+        let mut out = Vec::with_capacity(codes.len() + grid.len());
+        for (c, g) in codes.chunks_exact(mc).zip(grid.chunks_exact(mg)) {
+            out.extend_from_slice(c);
+            out.extend_from_slice(g);
+        }
+        out
+    };
+
+    // Case 1: 3D MXFP8 `[E=4, N=64, K=128]` with UE8M0 `0x7F` (`1.0`) scales.
+    {
+        let (e, n, k) = (4u64, 64u64, 128u64);
+        let shape = [e, n, k];
+        let grid = Grid { scale: GridScale::E8m0, tile: [1, 32] };
+        let codes: Vec<u8> = (0..(e * n * k))
+            .map(|i| 0x20u8 + ((i % 48) as u8)) // never 0x7F or 0xFF
+            .collect();
+        let scales = vec![0x7Fu8; (e * n * (k / 32)) as usize];
+        let full_planar = build_planar(&codes, &scales, e as usize);
+
+        let slices = [
+            AxisSlice::Full,
+            AxisSlice::Leading { start: 0, len: 2 },
+            AxisSlice::Leading { start: 2, len: 2 },
+            AxisSlice::Rows { start: 0, len: 32 },
+            AxisSlice::Rows { start: 32, len: 32 },
+            AxisSlice::Cols { start: 0, len: 64 },
+            AxisSlice::Cols { start: 64, len: 64 },
+            AxisSlice::MultiRows(vec![(0, 16), (32, 16)]),
+        ];
+        for slice in &slices {
+            let got = slice_planar_upload_bytes(&full_planar, &shape, Encoding::F8E4M3, grid, slice)
+                .unwrap_or_else(|err| panic!("MXFP8 slice_planar({slice:?}) failed: {err}"));
+            let exp_codes = slice_raw_bytes(&codes, &shape, Encoding::F8E4M3, slice).unwrap();
+            let exp_grid = slice_grid_bytes(&scales, &shape, grid, slice).unwrap();
+            let sliced_shape = slice.sliced_shape(&shape).unwrap();
+            let out_batches = sliced_shape[0] as usize;
+            let expected = build_planar(&exp_codes, &exp_grid, out_batches);
+            assert_eq!(got, expected, "MXFP8 per-matrix planar mismatch for {slice:?}");
+
+            // Confirm zero 0x7F/0xFF scale bytes bled into any matrix's code plane.
+            let mat_c = exp_codes.len() / out_batches;
+            let mat_g = exp_grid.len() / out_batches;
+            for mat in got.chunks_exact(mat_c + mat_g) {
+                assert!(
+                    !mat[..mat_c].iter().any(|&b| b == 0x7F || b == 0xFF),
+                    "MXFP8 {slice:?}: 0x7F/0xFF (FP8 NaN) leaked into code plane"
+                );
+                assert!(
+                    mat[mat_c..].iter().all(|&b| b == 0x7F),
+                    "MXFP8 {slice:?}: scale plane corrupted"
+                );
+            }
+        }
+    }
+
+    // Case 2: 3D FP8-Grid `[E=4, N=256, K=256]` with F32 `[128, 128]` scales.
+    {
+        let (e, n, k) = (4u64, 256u64, 256u64);
+        let shape = [e, n, k];
+        let grid = Grid { scale: GridScale::F32, tile: [128, 128] };
+        let codes: Vec<u8> = (0..(e * n * k)).map(|i| ((i * 7 + 1) & 0x3F) as u8).collect();
+        let scales: Vec<u8> = (0..(e * (n / 128) * (k / 128)))
+            .flat_map(|i| (1.0f32 + i as f32 * 0.25).to_le_bytes())
+            .collect();
+        let full_planar = build_planar(&codes, &scales, e as usize);
+
+        let slices = [
+            AxisSlice::Full,
+            AxisSlice::Leading { start: 1, len: 2 },
+            AxisSlice::Rows { start: 128, len: 128 },
+            AxisSlice::Cols { start: 128, len: 128 },
+            AxisSlice::MultiRows(vec![(0, 128), (128, 128)]),
+        ];
+        for slice in &slices {
+            let got = slice_planar_upload_bytes(&full_planar, &shape, Encoding::F8E4M3, grid, slice)
+                .unwrap_or_else(|err| panic!("FP8-Grid slice_planar({slice:?}) failed: {err}"));
+            let exp_codes = slice_raw_bytes(&codes, &shape, Encoding::F8E4M3, slice).unwrap();
+            let exp_grid = slice_grid_bytes(&scales, &shape, grid, slice).unwrap();
+            let sliced_shape = slice.sliced_shape(&shape).unwrap();
+            let expected = build_planar(&exp_codes, &exp_grid, sliced_shape[0] as usize);
+            assert_eq!(got, expected, "FP8-Grid per-matrix planar mismatch for {slice:?}");
+        }
+    }
+
+    // Case 3: 4D Leading slice `[2, 2, 64, 128]` preserves all inner batches.
+    {
+        let shape = [2u64, 2, 64, 128];
+        let grid = Grid { scale: GridScale::E8m0, tile: [1, 32] };
+        let codes: Vec<u8> = (0..(4 * 64 * 128)).map(|i| 0x10u8 + ((i % 32) as u8)).collect();
+        let scales: Vec<u8> = (0..(4 * 64 * 4)).map(|i| 0x70u8 + ((i % 16) as u8)).collect();
+        let full_planar = build_planar(&codes, &scales, 4);
+        let slice = AxisSlice::Leading { start: 1, len: 1 };
+        let got = slice_planar_upload_bytes(&full_planar, &shape, Encoding::F8E4M3, grid, &slice)
+            .expect("4D Leading planar slice");
+        let exp_codes = slice_raw_bytes(&codes, &shape, Encoding::F8E4M3, &slice).unwrap();
+        let exp_grid = slice_grid_bytes(&scales, &shape, grid, &slice).unwrap();
+        assert_eq!(got, build_planar(&exp_codes, &exp_grid, 2));
+    }
+}
