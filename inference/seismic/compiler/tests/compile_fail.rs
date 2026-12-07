@@ -88,6 +88,7 @@ fn invalid_public_transitions_do_not_compile() {
         .parent()
         .expect("compiler crate has a subsystem directory")
         .join("native-target");
+    let lockfile = workspace_lockfile(&compiler);
     let root = std::env::temp_dir().join(format!(
         "seismic-compiler-compile-fail-{}",
         std::process::id()
@@ -99,7 +100,7 @@ fn invalid_public_transitions_do_not_compile() {
 
     let mismatches: Vec<String> = CASES
         .iter()
-        .filter_map(|case| run_case(&root, &compiler, &lang, &native_target, case))
+        .filter_map(|case| run_case(&root, &compiler, &lang, &native_target, &lockfile, case))
         .collect();
 
     fs::remove_dir_all(&root).expect("remove compile-fail directory");
@@ -118,6 +119,7 @@ fn run_case(
     compiler: &Path,
     lang: &Path,
     native_target: &Path,
+    lockfile: &Path,
     case: &Case,
 ) -> Option<String> {
     let fixture = compiler
@@ -136,6 +138,7 @@ fn run_case(
         native_target,
     );
     fs::write(directory.join("Cargo.toml"), manifest).expect("write fixture manifest");
+    fs::copy(lockfile, directory.join("Cargo.lock")).expect("copy workspace Cargo.lock");
 
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["check", "--quiet", "--offline"])
@@ -157,4 +160,19 @@ fn run_case(
     } else {
         None
     }
+}
+
+/// Locates the enclosing workspace `Cargo.lock` so offline fixture checks reuse
+/// the workspace's exact dependency resolution (including yanked crates).
+fn workspace_lockfile(manifest_dir: &Path) -> PathBuf {
+    manifest_dir
+        .ancestors()
+        .map(|directory| directory.join("Cargo.lock"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "workspace Cargo.lock not found in ancestors of {}",
+                manifest_dir.display()
+            )
+        })
 }
