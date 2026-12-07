@@ -83,6 +83,7 @@ pub struct StoreRuntimeConfig {
 pub struct StoreRuntime {
     inventory: Arc<ManagedModelStore>,
     model_downloads: Arc<ManagedModelDownloads>,
+    model_variants: Arc<ModelDomainResolver>,
     model_services: ManagedModelServices,
     assessments: Arc<ManagedModelAssessments>,
     candidates: Arc<ManagedModelCandidates>,
@@ -122,6 +123,7 @@ type SettledMeasurementKey = (seismic::Revision, seismic::ExecutorSelector, Path
 impl PreparedStructure {
     async fn build(
         served: ServedStore,
+        existing_downloads: Option<Arc<ManagedModelDownloads>>,
         hub_token: Option<String>,
         device_preference: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
@@ -154,11 +156,14 @@ impl PreparedStructure {
             .await
             .context("failed to establish the assessment structure")?
         };
-        let model_downloads = Arc::new(
-            ManagedModelDownloads::open(inventory.clone())
-                .await
-                .context("failed to initialize model downloads")?,
-        );
+        let model_downloads = match existing_downloads {
+            Some(downloads) => downloads,
+            None => Arc::new(
+                ManagedModelDownloads::open(inventory.clone())
+                    .await
+                    .context("failed to initialize model downloads")?,
+            ),
+        };
         Ok(Self {
             inventory,
             catalog,
@@ -177,6 +182,7 @@ impl PreparedStructure {
         config: &StoreRuntimeConfig,
         reused_measurements: Option<Measurements>,
         initial_instances_revision: u64,
+        initial_local_generation: u64,
     ) -> anyhow::Result<StoreRuntime> {
         let Self {
             inventory,
@@ -225,8 +231,11 @@ impl PreparedStructure {
             host.settled(),
             measurement_shutdown_rx,
         );
-        let model_variants =
-            ModelDomainResolver::new(inventory.clone(), config.release_catalog.catalog().clone());
+        let model_variants = ModelDomainResolver::with_initial_generation(
+            inventory.clone(),
+            config.release_catalog.catalog().clone(),
+            initial_local_generation,
+        );
         let assessor = Arc::new(ModelAssessor::new(
             inventory.clone(),
             model_variants.clone(),
@@ -309,6 +318,7 @@ impl PreparedStructure {
         Ok(StoreRuntime {
             inventory,
             model_downloads,
+            model_variants,
             model_services,
             assessments,
             candidates,
@@ -416,24 +426,31 @@ impl StoreRuntime {
     async fn start(
         config: &StoreRuntimeConfig,
         served: ServedStore,
+        existing_downloads: Option<Arc<ManagedModelDownloads>>,
+        initial_local_generation: u64,
         hub_token: Option<String>,
         device_preference: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
-        PreparedStructure::build(served, hub_token, device_preference)
+        PreparedStructure::build(served, existing_downloads, hub_token, device_preference)
             .await?
-            .activate(config, None, 0)
+            .activate(config, None, 0, initial_local_generation)
             .await
     }
 
-    async fn shutdown(&self) {
-        if let Some(task) = self
+    /// Stops compute-bound subsystems (assessments, candidates, residency, measurement, and
+    /// device-bound kernel optimizations) while leaving the model store and active file downloads
+    /// running for handoff to a replacement compute runtime during `set_devices`.
+    async fn shutdown_compute(&self) {
+        let resume_task = self
             .resume_task
             .lock()
             .expect("resume task lock poisoned")
-            .take()
-        {
+            .take();
+        if let Some(task) = resume_task {
             task.abort();
+            task.ended().await;
         }
+        self.model_downloads.pause_optimizations().await;
         self.assessments.shutdown();
         self.candidates.shutdown();
         self.instances.shutdown();
@@ -441,6 +458,14 @@ impl StoreRuntime {
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
         }
+    }
+
+    /// Full teardown when the store itself is being closed (process exit or `set_root`). Cancels
+    /// any active downloads without discarding partial files or persisted requests so checkpoints
+    /// are flushed and repository locks are released cleanly.
+    async fn shutdown(&self) {
+        self.shutdown_compute().await;
+        self.model_downloads.shutdown().await;
     }
 }
 
@@ -468,7 +493,7 @@ impl SwappableRuntime {
         initial_devices: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
         let served = StoreRuntime::open_store(&config, initial_root, initial_local_models).await?;
-        let runtime = StoreRuntime::start(&config, served, None, initial_devices).await?;
+        let runtime = StoreRuntime::start(&config, served, None, 0, None, initial_devices).await?;
         let (generation_tx, _) = watch::channel(0u64);
         Ok(Self(Arc::new(SwappableRuntimeInner {
             config,
@@ -525,22 +550,37 @@ impl SwappableRuntime {
 
     /// Shuts down `old`, activates `prepared`, and atomically installs it into `self.0.current`.
     ///
-    /// Running `old.shutdown().await` before cost-graph retracing frees all CPU cores from `old`'s
-    /// background assessment pool and measurement worker. If activation fails after shutdown, this
-    /// restarts a healthy runtime from `old`'s store and device preference so `self.0.current` is
-    /// never left pointing at a shut-down runtime.
+    /// When `reuse_downloads` is `true` (during `set_devices`), only compute-bound subsystems are
+    /// shut down so in-flight downloads continue streaming uninterrupted on the single
+    /// [`ManagedModelDownloads`] owner. When `false` (during `set_root`), the full store teardown
+    /// cancels active downloads cleanly before switching roots.
+    ///
+    /// Running shutdown before cost-graph retracing frees all CPU cores from `old`'s background
+    /// assessment pool and measurement worker. If activation fails after shutdown, this restarts a
+    /// healthy runtime from `old`'s store and device preference so `self.0.current` is never left
+    /// pointing at a shut-down runtime.
     async fn commit_swap(
         &self,
         old: &Arc<StoreRuntime>,
         prepared: PreparedStructure,
         allow_measurement_reuse: bool,
+        reuse_downloads: bool,
         old_instances_revision: u64,
         failure_context: &str,
     ) -> Result<Arc<StoreRuntime>, InventoryError> {
         let next_revision = old_instances_revision.saturating_add(1);
+        let next_local_generation = if reuse_downloads {
+            old.model_variants.local_generation().saturating_add(1)
+        } else {
+            0
+        };
         let fallback_hub_token = old.inventory.hub_token();
         let fallback_device_preference = old.serving_device.as_preference();
-        old.shutdown().await;
+        if reuse_downloads {
+            old.shutdown_compute().await;
+        } else {
+            old.shutdown().await;
+        }
 
         if let Some((key, settled)) = old.settled_measurements() {
             self.0
@@ -595,7 +635,12 @@ impl SwappableRuntime {
             Err(anyhow::anyhow!("injected activation failure"))
         } else {
             prepared
-                .activate(&self.0.config, reused_measurements, next_revision)
+                .activate(
+                    &self.0.config,
+                    reused_measurements,
+                    next_revision,
+                    next_local_generation,
+                )
                 .await
         };
 
@@ -612,15 +657,22 @@ impl SwappableRuntime {
                     &old.inventory.derived_cache().kernel_directory(),
                     old.inventory.root(),
                 );
+                let fallback_downloads = reuse_downloads.then(|| Arc::clone(&old.model_downloads));
                 match PreparedStructure::build(
                     old.served_store(),
+                    fallback_downloads,
                     fallback_hub_token,
                     Some(fallback_device_preference),
                 )
                 .await
                 {
                     Ok(recovered) => match recovered
-                        .activate(&self.0.config, reused, next_revision)
+                        .activate(
+                            &self.0.config,
+                            reused,
+                            next_revision,
+                            next_local_generation,
+                        )
                         .await
                     {
                         Ok(recovered) => {
@@ -843,6 +895,7 @@ impl ModelStoreController for SwappableRuntime {
                 })?;
             let prepared = PreparedStructure::build(
                 served,
+                None,
                 hub_token.clone(),
                 Some(device_preference.clone()),
             )
@@ -864,6 +917,7 @@ impl ModelStoreController for SwappableRuntime {
                 .commit_swap(
                     &old,
                     prepared,
+                    false,
                     false,
                     instances_snapshot.revision,
                     &failure_context,
@@ -936,17 +990,25 @@ impl HardwareDeviceController for SwappableRuntime {
                 )
             });
 
-            // Reuse the open store, device catalog, and served volumes directly: changing GPU
-            // selection does not change the model storage root or machine topology. Validate and
-            // build the new structure BEFORE unloading models or shutting down the old runtime.
+            // Reuse the open store, device catalog, served volumes, and single download owner
+            // directly: changing GPU selection does not change the model storage root or machine
+            // topology, so in-flight downloads continue streaming uninterrupted with live progress
+            // and zero repository-lock contention. Validate and build the new structure BEFORE
+            // unloading models or shutting down the old compute runtime.
             let served = old.served_store();
-            let prepared = PreparedStructure::build(served, None, Some(request.clone()))
-                .await
-                .map_err(|error| {
-                    InventoryError::Internal(format!(
-                        "Failed to prepare inference runtime with new GPU selection: {error}"
-                    ))
-                })?;
+            let downloads = Arc::clone(&old.model_downloads);
+            let prepared = PreparedStructure::build(
+                served,
+                Some(downloads),
+                None,
+                Some(request.clone()),
+            )
+            .await
+            .map_err(|error| {
+                InventoryError::Internal(format!(
+                    "Failed to prepare inference runtime with new GPU selection: {error}"
+                ))
+            })?;
 
             // Stop any active model instances cleanly so their VRAM is freed before activating the
             // next runtime.
@@ -976,6 +1038,7 @@ impl HardwareDeviceController for SwappableRuntime {
                     &old,
                     prepared,
                     !has_active_instance,
+                    true,
                     final_revision,
                     "Failed to restart inference runtime with new GPU selection",
                 )

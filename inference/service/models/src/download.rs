@@ -190,6 +190,15 @@ pub(crate) struct DownloadOperation {
     sender: watch::Sender<ModelDownloadEvent>,
     control: TransferControl,
     discard_partial: AtomicBool,
+    finished: watch::Sender<bool>,
+}
+
+struct FinishOnDrop(watch::Sender<bool>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 impl DownloadOperation {
@@ -198,6 +207,7 @@ impl DownloadOperation {
             sender: watch::channel(initial).0,
             control: TransferControl::new(SOURCE_STALL_TIMEOUT),
             discard_partial: AtomicBool::new(false),
+            finished: watch::channel(false).0,
         }
     }
 
@@ -211,6 +221,11 @@ impl DownloadOperation {
 
     fn is_cancelled(&self) -> bool {
         self.control.is_cancelled()
+    }
+
+    async fn wait_finished(&self) {
+        let mut receiver = self.finished.subscribe();
+        let _ = receiver.wait_for(|done| *done).await;
     }
 
     fn ensure_active(&self) -> Result<(), DownloadError> {
@@ -698,6 +713,21 @@ impl ManagedModelStore {
         Ok(())
     }
 
+    /// Stops every active package download without discarding partial files and waits for every
+    /// task to flush its checkpoint and release its repository lock.
+    pub(crate) async fn cancel_all_downloads_and_wait(&self) {
+        let operations: Vec<Arc<DownloadOperation>> = {
+            let operations = self.operations.lock().await;
+            operations.values().cloned().collect()
+        };
+        for operation in &operations {
+            operation.cancel();
+        }
+        for operation in operations {
+            operation.wait_finished().await;
+        }
+    }
+
     /// Bytes a package still has to write into this store's volume, from each component's source.
     async fn outstanding_bytes(&self, package: &ValidatedDownloadPackage) -> std::io::Result<u64> {
         let (repository, _) = package.repository_revision();
@@ -749,6 +779,7 @@ impl ManagedModelStore {
         operation: Arc<DownloadOperation>,
         admitted_space: SpaceAdmission,
     ) {
+        let _finished = FinishOnDrop(operation.finished.clone());
         let result = self
             .run_download_locked(&operation_id, package, &operation, admitted_space)
             .await;
