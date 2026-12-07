@@ -10,6 +10,7 @@ fixed-length row tiles."""
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 
 import pytest
@@ -85,12 +86,12 @@ def same(a: torch.Tensor, b: torch.Tensor) -> bool:
 def moved(function, threads: int) -> list[int]:
     """The prefix lengths whose rows differ from the same rows of the whole call, at a team of `threads`."""
     x = torch.randn(1, ROWS, WIDTH, generator=torch.Generator().manual_seed(1))
-    torch.set_num_threads(threads)
+    model.set_threads(threads)
     try:
         whole = function(x)
         return [p for p in PREFIXES if not same(function(x[:, :p].contiguous()), whole[:, :p])]
     finally:
-        torch.set_num_threads(model.THREADS)
+        model.set_threads(model.THREADS)
 
 
 def row_ops() -> dict[str, list[str]]:
@@ -124,3 +125,36 @@ def test_pointwise_keeps_a_rows_bits(function) -> None:
     """`model.pointwise` makes a row's bits its own for the ops that round by length on some platform."""
     for threads in TEAMS:
         assert not moved(lambda x: model.pointwise(function, x), threads), threads
+
+
+def test_thread_teams_stay_pinned_across_threads() -> None:
+    """`model.set_threads` fixes a thread's own team size without letting another thread's `set_threads`
+    overwrite it on the first `at::get_num_threads()` (e.g. a pool worker flipping from 1 to `THREADS`, or a
+    fresh reference thread flipping from `THREADS` to 1)."""
+    # Fresh worker pinned to 1 stays 1 after main pins to THREADS and the worker runs a parallel op.
+    with ThreadPoolExecutor(1, initializer=model.set_threads, initargs=(1,)) as workers:
+        workers.submit(lambda: None).result()
+        model.set_threads(model.THREADS)
+
+        def worker_check() -> tuple[int, int]:
+            before = torch.get_num_threads()
+            torch.nn.functional.silu(torch.ones(1000, 64))
+            return before, torch.get_num_threads()
+
+        assert workers.submit(worker_check).result() == (1, 1)
+
+    # Fresh reference thread pinned to THREADS stays THREADS after a new worker pins to 1.
+    def caller_check() -> int:
+        model.set_threads(model.THREADS)
+        with ThreadPoolExecutor(1, initializer=model.set_threads, initargs=(1,)) as workers:
+            workers.submit(lambda: None).result()
+        return torch.get_num_threads()
+
+    with ThreadPoolExecutor(1) as caller:
+        assert caller.submit(caller_check).result() == model.THREADS
+
+    # Shared DECODERS and EXPERTS pools keep every worker at 1 while the caller stays at THREADS.
+    model.set_threads(model.THREADS)
+    for pool in (model.DECODERS, model.EXPERTS):
+        assert {pool.submit(torch.get_num_threads).result() for _ in range(4)} == {1}
+    assert torch.get_num_threads() == model.THREADS

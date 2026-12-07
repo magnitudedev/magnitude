@@ -56,10 +56,27 @@ MAX_UE8M0 = UE8M0_CODES.largest  # the largest byte whose E4M3 products are exac
 THREADS = 16
 torch.backends.mkldnn.enabled = False
 WORKERS = os.cpu_count() or 1
+
+
+def set_threads(count: int) -> None:
+    """Fix the calling thread's intra-op team size to `count`.
+
+    PyTorch's `at::set_num_threads` sets the calling thread's OpenMP and MKL teams and stores `count` as a
+    process-global default, without marking the calling thread's TLS team initialised: the first subsequent
+    `at::get_num_threads()` on that thread re-reads the process-global default (`at::init_num_threads`) and
+    silently overwrites this thread's team with whatever another thread last passed to `set_num_threads`.
+    Reading `get_num_threads()` first marks this thread's TLS initialised before setting its team, so neither
+    pool workers nor the reference thread ever inherit another thread's team size.
+    """
+    torch.get_num_threads()
+    torch.set_num_threads(count)
+    assert torch.get_num_threads() == count
+
+
 # Two pools, so no task waits on its own pool: a dense tensor's row parts (`Weights.decode`), and a mixture's
 # experts (`mixture`), which may read dense tensors.
-DECODERS = ThreadPoolExecutor(WORKERS, thread_name_prefix="decode", initializer=torch.set_num_threads, initargs=(1,))
-EXPERTS = ThreadPoolExecutor(WORKERS, thread_name_prefix="expert", initializer=torch.set_num_threads, initargs=(1,))
+DECODERS = ThreadPoolExecutor(WORKERS, thread_name_prefix="decode", initializer=set_threads, initargs=(1,))
+EXPERTS = ThreadPoolExecutor(WORKERS, thread_name_prefix="expert", initializer=set_threads, initargs=(1,))
 
 
 def submit(pool: ThreadPoolExecutor, task: Callable, *arguments) -> Future:
@@ -126,7 +143,7 @@ class Weights:
 
     def __init__(self, package: Package, device: torch.device, cache: bool, perturbation: Perturbation | None = None):
         self.package, self.device, self.cache, self.perturbation = package, device, cache, perturbation
-        torch.set_num_threads(THREADS)  # this thread's team size (`THREADS`): the reference runs here
+        set_threads(THREADS)  # this thread's team size (`THREADS`): the reference runs here
         assert not torch.backends.mkldnn.enabled, "oneDNN sizes its own teams from the host: a reference keeps it off"
         self.values: dict[str, torch.Tensor] = {}
         self.read: set[str] = set()

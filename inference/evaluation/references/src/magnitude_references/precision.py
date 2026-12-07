@@ -23,6 +23,7 @@ from magnitude_rig.host.identity import sha256
 from magnitude_references.contract import LOGITS, check_match, read_artifacts, read_logits, read_rendered
 from magnitude_references.families import family_of, open_reference
 from magnitude_references.gguf import Package
+from magnitude_references.model import set_threads
 from magnitude_references.sanity import Bounds, Gate
 
 
@@ -346,7 +347,7 @@ def checked_reference(path, rendered, vocabulary):
 
 def run(args) -> dict:
     started = record.utc_now()
-    torch.set_num_threads(args.threads)
+    set_threads(args.threads)
     torch.set_num_interop_threads(1)
     artifacts = read_artifacts(args.artifacts)
     if sha256(artifacts.target) != artifacts.target_sha256:
