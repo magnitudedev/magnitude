@@ -2603,8 +2603,10 @@ fn weight_word(weight: f32) -> i32:
 #
 # Front rows (the step's STEP_FRONT bits): a two-row decode pass's
 # provisional row never waits, and computes only the choices of an expert
-# the step holds or an exact row chooses (`computes`), whose bytes are on
-# the device or read anyway. Any other choice of it takes source -1
+# Tier 0 already holds (`source >= 0`) or an exact row chooses (`computes`),
+# whose bytes are on the device or read anyway (front-only host-tier experts
+# never trigger critical-path Phase A H2D transfers). Any other choice of it
+# takes source -1
 # in the snapshot alone (the routing record keeps its source as resolved),
 # so it contributes nothing (`decode_source`), and its request word names it
 # held (-1 - expert), so the tier wait leaves it. Every choice of a front
@@ -2722,12 +2724,13 @@ fn owned_expert(expert: i32, own_masked: i32, own_start: i32, own_end: i32) -> b
     return own_masked == 0 or (expert >= own_start and expert < own_end)
 
 # Whether choice (row, choice) of `routes`, its expert of source `source`
-# as resolved (-1 absent), is computed: any choice of a row that is not a
-# front row (bit `row` of `rows_front`, STEP_FRONT's); a front row's where
-# the step holds its expert (`source` not -1) or an exact row chooses it.
+# as resolved (-1 absent, <= -2 host-tier resident, >= 0 Tier-0 resident), is
+# computed: any choice of a row that is not a front row (bit `row` of
+# `rows_front`, STEP_FRONT's); a front row's only where Tier 0 holds its
+# expert (`source >= 0`) or an exact row chooses it.
 fn computes[M, K](routes: &tensor[M, K] i32, rows_front: i32, active_rows: i32, row: i32, choice: i32, source: i32) -> bool:
     let mut computed = ((rows_front >> row) & 1) == 0
-    if not computed and source != -1:
+    if not computed and source >= 0:
         computed = true
     if not computed:
         computed = exact_chooses(routes, rows_front, active_rows, routes[row, choice])

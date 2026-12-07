@@ -234,12 +234,12 @@ fn grouped_project_rows_match_host_model(format: Format) {
         },
     );
     for o in ROWS {
-        if format.operands == OperandRecipe::Nvfp4Rows {
+        if format.operands != OperandRecipe::Rounded {
             assert!(
                 candidates(o)
                     .iter()
                     .all(|&mapping| !projection.admits(&device, mapping)),
-                "{format:?} O={o}: a grouped NVFP4-operand projection is refused"
+                "{format:?} O={o}: a grouped non-rounded-operand projection is refused"
             );
             continue;
         }
@@ -788,14 +788,7 @@ fn head_rows_match_host_model(format: Format) {
         let norm = f32_tensor(&device, &[d as u64], &case.norm);
         let out_rows = i32_tensor(&device, &[o as u64], &case.out_rows);
         for mapping in mappings("readout_head_rows", o, |mapping| readout.admits(&device, mapping)) {
-            // The head's GEMMs are the 16-bit path.
-            let (expected, tolerance) = head_expected(
-                &case,
-                &head,
-                v,
-                Some(format),
-                Mapping { int8: 0, ..mapping },
-            );
+            let (expected, tolerance) = head_expected(&case, &head, v, Some(format), mapping);
             let logits = readout
                 .kernel(&device, mapping)
                 .call(&charges, readout_head_rows::Args {
@@ -951,6 +944,7 @@ fn cuda_indexed_readout_logits_are_the_full_readout_logits() {
                 .with_static("WS", 0)
                 .with_param("OPERAND", 0)
                 .with_param("KSPLIT", 4)
+                .with_param("GATHER_KSPLIT", 4)
                 .with_launch_param(4, "ROTATE", 2),
         )
         .unwrap()
