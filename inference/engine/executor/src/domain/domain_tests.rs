@@ -845,6 +845,146 @@ fn spare_slabs_owed_wait_for_a_held_chain_and_release_once_it_ends() {
     assert_eq!(domain.state_slabs.spare_owed(), 0);
 }
 
+/// `open_group` preserves warm `CacheKind::Spare` slabs when uncached room
+/// already covers its full-width `GroupClass` device claim (avoiding needless
+/// OS unmap/remap thrash across turns), and yields them before
+/// `claim_group_class` runs `admit_units` when uncached room is short so
+/// `places` does not step down needlessly.
+#[test]
+fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    let setup = || {
+        let mut definition = super::fixtures::tiny_definition();
+        definition.decoder.context_limit = 2048;
+        let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+            definition,
+            super::fixtures::limits(512, 3, false),
+            crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            1,
+        );
+        let (other, request) = (RequestId(802), RequestId(803));
+        open(&mut domain, &mut bindings, other);
+        for chunk in 0..4 {
+            let step = Operation::Forward {
+                request: other,
+                kind: WorkKind::Prefill,
+                tokens: vec![crate::TokenId(1); 512],
+                position: chunk * 512,
+                conditioning: None,
+                demand: crate::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: 512,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
+            let (pending, next) = finish_one(&mut domain, flight);
+            bindings = next;
+            domain
+                .reconcile(
+                    pending,
+                    PhysicalDecision { accepted_rows: 512, ahead: crate::AheadVerdict::default() },
+                )
+                .unwrap();
+        }
+        domain.close(other).unwrap();
+        domain
+            .install_input(request, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = domain.unchained(&mut bindings).expect("no chain is under way");
+        assert!(domain.open_state(unchained, request, None, 3).unwrap().is_empty());
+        domain.plan_successors(vec![prefill(request, 1), prefill(request, 2)]);
+        (domain, bindings, request)
+    };
+
+    // 1. Plenty of uncached room: `open_group` opens full width without
+    //    evicting warm spare slabs.
+    {
+        let (mut domain, mut bindings, request) = setup();
+        let ledger = domain.resources.ledgers().device().clone();
+        let spare_before = ledger.estimate().cache_of(CacheKind::Spare);
+        let backed_before = domain.target_store.backed_slab_bytes();
+        assert!(spare_before > 0, "closed request's slabs must register as CacheKind::Spare");
+
+        domain.open_group(&mut bindings, &[prefill(request, 0)]).unwrap();
+        assert_eq!(domain.group_places().get(), 3, "group opens at full width");
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Spare),
+            spare_before,
+            "open_group must preserve warm CacheKind::Spare when uncached room covers GroupClass"
+        );
+        assert_eq!(
+            domain.target_store.backed_slab_bytes(),
+            backed_before,
+            "open_group must not shrink warm spare slabs when uncached room covers GroupClass"
+        );
+    }
+
+    // 2. Uncached room short of `on_device` while `Spare` covers the deficit:
+    //    `open_group` yields spare slabs so `GroupClass` still opens at full width.
+    {
+        let (mut domain, mut bindings, request) = setup();
+        let ledger = domain.resources.ledgers().device().clone();
+        let device = domain.domain.device().clone();
+        let demand = super::state::class_demand(
+            &domain.execution,
+            &mut domain.resources,
+            &domain.family,
+            &device,
+            3,
+        )
+        .unwrap();
+        let (on_device, _) = domain.resources.ledgers().placed(&device, demand);
+        let est = ledger.estimate();
+        let spare_before = est.cache_of(CacheKind::Spare);
+        let backed_before = domain.target_store.backed_slab_bytes();
+        assert!(on_device > 0 && spare_before > 0, "test requires non-zero demand ({on_device}) and spare ({spare_before})");
+
+        let uncached = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
+        let short = spare_before.min(on_device).div_ceil(2);
+        let keep = on_device - short;
+        assert!(uncached > keep, "fixture uncached room ({uncached}) must exceed keep ({keep})");
+        let pin_bytes = uncached - keep;
+        let pin = ledger
+            .change(|keeping| {
+                ledger
+                    .claim_at(&keeping.claims(), None, CommittedKind::Scratch, pin_bytes)
+                    .expect("pin uncached room below on_device")
+            });
+        ledger
+            .change(|_| pin.entry().take(&pin.entry().change(), pin_bytes, seismic::memory::Wiring::Pageable))
+            .expect("physically back scratch pin");
+        let est_pinned = ledger.estimate();
+        assert!(
+            est_pinned.free().saturating_sub(est_pinned.guarantee()).min(est_pinned.allocatable()) < on_device,
+            "pinned uncached room must be below on_device ({on_device})"
+        );
+        assert_eq!(est_pinned.cache_of(CacheKind::Spare), spare_before);
+
+        domain.open_group(&mut bindings, &[prefill(request, 0)]).unwrap();
+        assert_eq!(
+            domain.group_places().get(),
+            3,
+            "open_group must yield CacheKind::Spare to preserve full width when uncached room is short"
+        );
+        assert!(
+            domain.target_store.backed_slab_bytes() < backed_before,
+            "open_group must shrink spare slabs when uncached room is short"
+        );
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Spare) < spare_before,
+            "yielded spare slabs must drop from CacheKind::Spare"
+        );
+
+        ledger.change(|_| {
+            pin.entry().freed(&pin.entry().change(), pin_bytes, seismic::memory::Wiring::Pageable);
+        });
+        drop(pin);
+    }
+}
+
 /// When `yield_state` releases granules inside a partially-occupied
 /// multi-granule state pool block that cannot empty or vacate right now
 /// (`pool.owed() > 0 && !pool.releasing()`), `release_yielded` must NOT report
