@@ -25,12 +25,28 @@ pub struct ModelDomainResolver {
 impl ModelDomainResolver {
     #[must_use]
     pub fn new(inventory: Arc<ManagedModelStore>, catalog: RecommendableModelCatalog) -> Arc<Self> {
+        Self::with_initial_generation(inventory, catalog, 0)
+    }
+
+    #[must_use]
+    pub fn with_initial_generation(
+        inventory: Arc<ManagedModelStore>,
+        catalog: RecommendableModelCatalog,
+        initial_generation: u64,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inventory,
             catalog,
-            local: LocalModelsContext::new(),
+            local: LocalModelsContext::with_initial_generation(initial_generation),
             upstream: UpstreamUpdates::new(),
         })
+    }
+
+    /// The local-models generation counter used to keep revisions strictly monotonic across
+    /// compute-device swaps that reuse the same underlying model store.
+    #[must_use]
+    pub fn local_generation(&self) -> u64 {
+        self.local.generation()
     }
 
     /// Read-only Explore overlay (curated recommended models, supported families, and legacy

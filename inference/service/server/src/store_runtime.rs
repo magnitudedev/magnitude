@@ -56,7 +56,7 @@ use crate::assessment::{HostDevice, ManagedModelAssessments};
 use crate::configurations::{LoadBounds, ResolvedConfigurations};
 use crate::device_lock::DeviceLock;
 use crate::hardware::HardwareInventory;
-use crate::model_store::{ServedStore, open_served_store};
+use crate::model_store::{ServedStore, ServedVolumes, open_served_store};
 use crate::residency::controller::{MODEL_IDLE_TIMEOUT, ModelInstances, ResidencyEnvironment};
 use crate::serving::ServiceModels;
 use crate::worker_process::WorkerLauncher;
@@ -75,6 +75,7 @@ pub struct StoreRuntimeConfig {
 pub struct StoreRuntime {
     inventory: Arc<ManagedModelStore>,
     model_downloads: Arc<ManagedModelDownloads>,
+    model_variants: Arc<ModelDomainResolver>,
     model_services: ManagedModelServices,
     assessments: Arc<ManagedModelAssessments>,
     candidates: Arc<ManagedModelCandidates>,
@@ -82,6 +83,7 @@ pub struct StoreRuntime {
     hardware: Arc<HardwareInventory>,
     serving_device: ServingDevice,
     catalog: Arc<seismic::Devices>,
+    volumes: ServedVolumes,
     hugging_face: Arc<HuggingFaceDiscovery>,
     serving: Arc<ServiceModels>,
     measurement_shutdown_tx: Arc<watch::Sender<bool>>,
@@ -116,9 +118,19 @@ impl StoreRuntime {
         open_served_store(inventory_config).await
     }
 
+    fn served_store(&self) -> ServedStore {
+        ServedStore {
+            store: Arc::clone(&self.inventory),
+            devices: Arc::clone(&self.catalog),
+            volumes: self.volumes.clone(),
+        }
+    }
+
     async fn start(
         config: &StoreRuntimeConfig,
         served: ServedStore,
+        existing_downloads: Option<Arc<ManagedModelDownloads>>,
+        initial_local_generation: u64,
         hub_token: Option<String>,
         device_preference: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
@@ -176,13 +188,19 @@ impl StoreRuntime {
             host.settled(),
             measurement_shutdown_rx,
         );
-        let model_downloads = Arc::new(
-            ManagedModelDownloads::open(inventory.clone())
-                .await
-                .context("failed to initialize model downloads")?,
+        let model_downloads = match existing_downloads {
+            Some(downloads) => downloads,
+            None => Arc::new(
+                ManagedModelDownloads::open(inventory.clone())
+                    .await
+                    .context("failed to initialize model downloads")?,
+            ),
+        };
+        let model_variants = ModelDomainResolver::with_initial_generation(
+            inventory.clone(),
+            config.release_catalog.catalog().clone(),
+            initial_local_generation,
         );
-        let model_variants =
-            ModelDomainResolver::new(inventory.clone(), config.release_catalog.catalog().clone());
         let assessor = Arc::new(ModelAssessor::new(
             inventory.clone(),
             model_variants.clone(),
@@ -252,7 +270,7 @@ impl StoreRuntime {
         let hardware = Arc::new(
             HardwareInventory::new(
                 Arc::clone(catalog.inventory()),
-                volumes,
+                volumes.clone(),
                 serving_device.clone(),
                 Arc::clone(&instances) as _,
             )
@@ -262,6 +280,7 @@ impl StoreRuntime {
         Ok(Self {
             inventory,
             model_downloads,
+            model_variants,
             model_services,
             assessments,
             candidates,
@@ -269,6 +288,7 @@ impl StoreRuntime {
             hardware,
             serving_device,
             catalog,
+            volumes,
             hugging_face,
             serving,
             measurement_shutdown_tx,
@@ -277,15 +297,20 @@ impl StoreRuntime {
         })
     }
 
-    async fn shutdown(&self) {
-        if let Some(task) = self
+    /// Stops compute-bound subsystems (assessments, candidates, residency, measurement, and
+    /// device-bound kernel optimizations) while leaving the model store and active file downloads
+    /// running for handoff to a replacement compute runtime during `set_devices`.
+    async fn shutdown_compute(&self) {
+        let resume_task = self
             .resume_task
             .lock()
             .expect("resume task lock poisoned")
-            .take()
-        {
+            .take();
+        if let Some(task) = resume_task {
             task.abort();
+            task.ended().await;
         }
+        self.model_downloads.pause_optimizations().await;
         self.assessments.shutdown();
         self.candidates.shutdown();
         self.instances.shutdown();
@@ -293,6 +318,14 @@ impl StoreRuntime {
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
         }
+    }
+
+    /// Full teardown when the store itself is being closed (process exit or `set_root`). Cancels
+    /// any active downloads without discarding partial files or persisted requests so checkpoints
+    /// are flushed and repository locks are released cleanly.
+    async fn shutdown(&self) {
+        self.shutdown_compute().await;
+        self.model_downloads.shutdown().await;
     }
 }
 
@@ -317,7 +350,7 @@ impl SwappableRuntime {
         initial_devices: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
         let served = StoreRuntime::open_store(&config, initial_root, initial_local_models).await?;
-        let runtime = StoreRuntime::start(&config, served, None, initial_devices).await?;
+        let runtime = StoreRuntime::start(&config, served, None, 0, None, initial_devices).await?;
         let (generation_tx, _) = watch::channel(0u64);
         Ok(Self(Arc::new(SwappableRuntimeInner {
             config,
@@ -542,9 +575,15 @@ impl ModelStoreController for SwappableRuntime {
             );
             old.shutdown().await;
 
-            let next =
-                StoreRuntime::start(&runtime.0.config, served, hub_token, device_preference)
-                    .await
+            let next = StoreRuntime::start(
+                &runtime.0.config,
+                served,
+                None,
+                0,
+                hub_token,
+                device_preference,
+            )
+            .await
                     .map_err(|error| {
                         InventoryError::Internal(format!(
                             "Failed to start inference runtime on {}: {error}",
@@ -631,33 +670,34 @@ impl HardwareDeviceController for SwappableRuntime {
                 }
             }
 
-            let root = old.inventory.root().to_path_buf();
-            let local_models = old.model_services.local.configuration().await?;
-            let hub_token = old.inventory.hub_token();
-
-            let served = StoreRuntime::open_store(&runtime.0.config, root.clone(), local_models)
-                .await
-                .map_err(|error| {
-                    InventoryError::Io(format!(
-                        "Could not reopen model storage at {}: {error}",
-                        root.display()
-                    ))
-                })?;
+            // The model store root is unchanged across a GPU selection swap: reuse the open store
+            // and single download owner so in-flight downloads continue streaming uninterrupted
+            // with live progress and zero repository-lock contention.
+            let served = old.served_store();
+            let downloads = Arc::clone(&old.model_downloads);
+            let next_local_generation = old.model_variants.local_generation().saturating_add(1);
 
             tracing::info!(
                 mode = ?request.mode,
                 devices = ?candidate.as_contract().device_ids,
                 "switching active GPU selection live"
             );
-            old.shutdown().await;
+            old.shutdown_compute().await;
 
-            let next = StoreRuntime::start(&runtime.0.config, served, hub_token, Some(request))
-                .await
-                .map_err(|error| {
-                    InventoryError::Internal(format!(
-                        "Failed to restart inference runtime with new GPU selection: {error}"
-                    ))
-                })?;
+            let next = StoreRuntime::start(
+                &runtime.0.config,
+                served,
+                Some(downloads),
+                next_local_generation,
+                None,
+                Some(request),
+            )
+            .await
+            .map_err(|error| {
+                InventoryError::Internal(format!(
+                    "Failed to restart inference runtime with new GPU selection: {error}"
+                ))
+            })?;
             let active_selection = next.serving_device.as_contract();
             *runtime
                 .0

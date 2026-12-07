@@ -465,6 +465,7 @@ mod tests {
                 host_bytes: 0,
                 disk_bytes: 0,
                 lookup_disk_bytes: 0,
+                mesh: None,
             },
             residency: ModelResidency::Resident {
                 performance: ModelPerformance::Estimated {

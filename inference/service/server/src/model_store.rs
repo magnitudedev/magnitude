@@ -13,6 +13,7 @@ use magnitude_service_models::{InventoryConfig, ManagedModelStore, ModelCache};
 use seismic::{Devices, VolumeId};
 
 /// An open model store and the devices discovered with the paths it serves.
+#[derive(Clone)]
 pub struct ServedStore {
     pub store: Arc<ManagedModelStore>,
     pub devices: Arc<Devices>,
@@ -21,6 +22,7 @@ pub struct ServedStore {
 
 /// The volumes the service keeps its paths on: the reserve of each, which downloads' space and
 /// the hardware report read, and what the service keeps on each.
+#[derive(Clone)]
 pub struct ServedVolumes {
     pub reserves: Arc<VolumeReserves>,
     roles: BTreeMap<VolumeId, Vec<HardwareVolumeRole>>,

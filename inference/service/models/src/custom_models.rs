@@ -220,14 +220,18 @@ pub(crate) struct LocalModelsContext {
 }
 
 impl LocalModelsContext {
-    pub(crate) fn new() -> Self {
-        let (changes, _) = tokio::sync::watch::channel(0);
+    pub(crate) fn with_initial_generation(initial_generation: u64) -> Self {
+        let (changes, _) = tokio::sync::watch::channel(initial_generation);
         Self {
             enrichment: RwLock::new(Arc::new(NoEnrichment)),
-            generation: AtomicU64::new(0),
+            generation: AtomicU64::new(initial_generation),
             configuration_generation: AtomicU64::new(0),
             changes,
         }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
