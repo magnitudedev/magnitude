@@ -6502,6 +6502,7 @@ mod tests {
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 1_400_000_000,
+            step_sharded_weight_bytes: None,
             total_sharded_state_bytes: 67_000_000,
             total_state_flops_per_row: 31 * 2 * 32 * 128 * 128,
         });
@@ -6559,6 +6560,7 @@ mod tests {
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 1_200_000_000,
+            step_sharded_weight_bytes: None,
             total_sharded_state_bytes: 115_000_000,
             total_state_flops_per_row: 36 * 2 * 48 * 128 * 128,
         });
