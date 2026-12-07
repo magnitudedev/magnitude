@@ -422,20 +422,24 @@ struct Scaled {
         void store(uint n, float value) const { row.store(n, value * first); }
         void store8(uint n, float4 even, float4 odd) const { row.store8(n, even * first, odd * first); }
     };
-    auto row(uint m) const { return Row<decltype(row_of(out, m))>{row_of(out, m), first}; }
+    template <typename Inner>
+    static Row<Inner> make_row(Inner row, float first) { return Row<Inner>{row, first}; }
+    auto row(uint m) const { return make_row(row_of(out, m), first); }
 };
 
 template <typename Out>
 struct EpilogueRound<Scaled<Out>> {
     static constant constexpr bool CONDITIONAL = EpilogueRound<Out>::CONDITIONAL;
     static bool is_unrounded(thread const Scaled<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
+    template <typename Inner>
+    static Scaled<Inner> rewrap(Inner inner, thread const Scaled<Out> &s) {
+        return Scaled<Inner>{inner, s.first, s.second};
+    }
     static auto static_rounded(thread const Scaled<Out> &s) {
-        auto inner = EpilogueRound<Out>::static_rounded(s.out);
-        return Scaled<decltype(inner)>{inner, s.first, s.second};
+        return rewrap(EpilogueRound<Out>::static_rounded(s.out), s);
     }
     static auto unrounded(thread const Scaled<Out> &s) {
-        auto inner = EpilogueRound<Out>::unrounded(s.out);
-        return Scaled<decltype(inner)>{inner, s.first, s.second};
+        return rewrap(EpilogueRound<Out>::unrounded(s.out), s);
     }
 };
 
@@ -842,6 +846,12 @@ struct early<Mix<N>> {
         out.store(m, n, value, e);
     }
 };
+
+template <typename Out>
+inline void early_store(thread const Out &out, uint m, uint n, float value,
+    thread const typename early<Out>::values &e) {
+    early<Out>::store(out, m, n, value, e);
+}
 
 // The epilogue call of every projection body: plain epilogues store one
 // sum; paired epilogues combine gate and up.
@@ -1514,13 +1524,15 @@ template <typename Out>
 struct EpilogueRound<gemm_store<Out>> {
     static constant constexpr bool CONDITIONAL = EpilogueRound<Out>::CONDITIONAL;
     static bool is_unrounded(thread const gemm_store<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
+    template <typename Inner>
+    static gemm_store<Inner> rewrap(Inner inner, thread const gemm_store<Out> &s) {
+        return gemm_store<Inner>{inner, s.m0, s.m_rows, s.first, s.rows};
+    }
     static auto static_rounded(thread const gemm_store<Out> &s) {
-        auto inner = EpilogueRound<Out>::static_rounded(s.out);
-        return gemm_store<decltype(inner)>{inner, s.m0, s.m_rows, s.first, s.rows};
+        return rewrap(EpilogueRound<Out>::static_rounded(s.out), s);
     }
     static auto unrounded(thread const gemm_store<Out> &s) {
-        auto inner = EpilogueRound<Out>::unrounded(s.out);
-        return gemm_store<decltype(inner)>{inner, s.m0, s.m_rows, s.first, s.rows};
+        return rewrap(EpilogueRound<Out>::unrounded(s.out), s);
     }
 };
 
