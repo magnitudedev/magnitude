@@ -79,8 +79,8 @@ export const makeUnixOwnedChildSpawner = Effect.gen(function* () {
             stdio: ["pipe", "pipe", "pipe", "pipe"],
             env: command.environment,
           })
-          child.stderr!.on("data", append)
-          child.stdout!.on("data", append)
+          child.stderr?.on("data", append)
+          child.stdout?.on("data", append)
           child.once("exit", code => publishExit(code ?? 1))
           child.once("spawn", () => resume(Effect.succeed(child)))
           child.once("error", error => {
@@ -88,7 +88,7 @@ export const makeUnixOwnedChildSpawner = Effect.gen(function* () {
             resume(Effect.fail(new OwnedChildSpawnFailed({ executable: command.executable, message: error.message })))
           })
           // A child may exit before any lifetime writes. Never turn EPIPE into an uncaught exception.
-          child.stdin!.on("error", () => {})
+          child.stdin?.on("error", () => {})
           child.stdio[3]?.on("error", () => {})
         }),
         child => Effect.sync(() => {
