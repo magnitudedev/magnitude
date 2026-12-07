@@ -209,11 +209,31 @@ impl AssessmentStructure {
                 }
             }
         }
+        let mut updated_selected = self.selected.clone();
+        if let Some(first) = updated_devices.first() {
+            if first.graph_cost != updated_selected.graph_cost {
+                updated_selected.graph_cost = first.graph_cost;
+                changed = true;
+            }
+        } else {
+            match platform::graph_pricing(&self.topology, &updated_selected.info, Some(kernels)) {
+                Ok(pricing) => {
+                    if pricing != updated_selected.graph_cost {
+                        updated_selected.graph_cost = pricing;
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    return AssessmentSetup {
+                        structure: Arc::clone(self),
+                        measurements: Measurements::Unavailable {
+                            reason: format!("the graph memory records: {error}"),
+                        },
+                    };
+                }
+            }
+        }
         let structure = if changed {
-            let updated_selected = updated_devices
-                .first()
-                .cloned()
-                .unwrap_or_else(|| self.selected.clone());
             Arc::new(Self {
                 topology: Arc::clone(&self.topology),
                 status: self.status.clone(),

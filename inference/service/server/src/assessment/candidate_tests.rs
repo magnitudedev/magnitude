@@ -1384,10 +1384,9 @@ async fn inspection_groups_versions_and_preserves_presentation_and_engine_verdic
         matches!(drafter("llama-Q4_K_M.gguf"), DrafterVerdict::Bound { .. }),
         "the recommended version is composed with its preselected drafter, as it installs"
     );
-    assert_eq!(
-        drafter("llama-Q8_0.gguf"),
-        DrafterVerdict::None,
-        "another version keeps its plain verdict; its drafters come with its own drafter list"
+    assert!(
+        matches!(drafter("llama-Q8_0.gguf"), DrafterVerdict::Bound { .. }),
+        "other fitting versions sharing the recommended model's fingerprint are composed with the same preselected drafter for like-for-like speed comparison"
     );
     assert_eq!(version(&inspection, "llama-Q4_K_M.gguf").label, "Q4_K_M");
     assert_eq!(

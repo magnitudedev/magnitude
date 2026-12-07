@@ -303,7 +303,7 @@ fn a_verification_row_scores_its_history_as_plain_decode_does() {
     assert!(failures.is_empty(), "verification rows that do not score as plain decode:\n{}", failures.join("\n"));
 }
 
-/// On Metal and on the CPU, a load streaming its experts through a bank
+/// On every backend experts stream on, a load streaming its experts through a bank
 /// (some layers' experts partly held, some held whole as the bank fills):
 /// a prompt chunk, then two decode steps of the device's selected tokens,
 /// each step's routing record written at every streamed layer the watcher
@@ -314,8 +314,7 @@ fn a_streamed_decoder_steps_twice_through_its_bank() {
     let (directory, definition, package) = fixture_of("streamed-steps", streamed_experts_manifest);
     let _placement = crate::test_support::process_placement();
     let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-    let backends = [seismic::BackendName::Metal, seismic::BackendName::Cpu];
-    for backend in backends.into_iter().filter(|&backend| available(&catalog, backend)) {
+    for backend in STREAMING_BACKENDS.into_iter().filter(|&backend| available(&catalog, backend)) {
         let selections = |banked| {
             let (mut domain, mut bindings, _, _) = load(&catalog, &definition, &package, backend, limits(2, false, 1, 0), banked);
             let request = RequestId(1);
@@ -1179,7 +1178,7 @@ fn selected_token(outcome: &Outcome, backend: seismic::BackendName) -> u32 {
     selected.0
 }
 
-/// On Metal and CPU, a streamed load's prompt groups at the kl's shape (a
+/// On every backend experts stream on, a streamed load's prompt groups at the kl's shape (a
 /// 4096-token context, groups of 7 chunks of 512 rows, two prompts in
 /// turn, the second's experts held in the host tier the first filled) end,
 /// then decode, and select the resident load's tokens.
@@ -1193,8 +1192,7 @@ fn a_streamed_load_runs_its_prompt_groups_then_decodes() {
     let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
     let chunks = (SPLIT_CONTEXT as usize - 2) / SPLIT_CHUNK_ROWS;
     let prompts = Prompts { requests: 2, chunks, rows: SPLIT_CHUNK_ROWS };
-    let backends = [seismic::BackendName::Metal, seismic::BackendName::Cpu];
-    for backend in backends.into_iter().filter(|&backend| available(&catalog, backend)) {
+    for backend in STREAMING_BACKENDS.into_iter().filter(|&backend| available(&catalog, backend)) {
         let selected = |banked| {
             let (steps, _) = chained_prompts(&catalog, &definition, &package, backend, prompts, chunks, banked);
             steps.iter().filter_map(|(bits, _)| bits.last().and_then(|(_, _, selected)| *selected)).collect::<Vec<_>>()
