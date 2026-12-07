@@ -259,6 +259,18 @@ pub struct MoeGeometry {
     /// in VRAM. `ExpertOwned` is resident-only and excluded when `true`.
     #[serde(default)]
     pub streamed_experts: bool,
+    /// When `true` and `streamed_experts == false`, the placement solver
+    /// evaluates BOTH resident and streamed (`ExpertBank`) candidates and picks
+    /// the faster feasible plan, guaranteeing multi-GPU monotonicity whenever
+    /// routed experts can stream from a host tier while still preferring
+    /// resident `ExpertOwned` whenever it fits and wins on price.
+    #[serde(default)]
+    pub allow_streamed_experts: bool,
+    /// Measured host-to-device transfer bandwidth in bytes/sec for pricing
+    /// streamed Tier-0 VRAM misses (`<= 0.0` falls back to
+    /// [`DEFAULT_STREAMED_TRANSFER_BYTES_PER_SEC`]).
+    #[serde(default)]
+    pub streamed_transfer_bytes_per_sec: f64,
     /// Explicit fidelity exclusion for `FeatureSplit` (e.g. `true` for
     /// BF16-published `routed.seismic` kernels where splitting `F` double-rounds
     /// per-expert outputs). When `false`, `ExpertOwned` competes with
@@ -266,6 +278,11 @@ pub struct MoeGeometry {
     #[serde(default)]
     pub feature_split_fidelity_excluded: bool,
 }
+
+/// Default conservative host-to-device transfer bandwidth (bytes/sec) used to
+/// price Tier-0 VRAM misses in streamed MoE placement when no measured host
+/// transfer curve is supplied.
+pub const DEFAULT_STREAMED_TRANSFER_BYTES_PER_SEC: f64 = 16.0e9;
 
 impl MoeGeometry {
     /// Production kernel invariant: `ActivationDType` is exhaustively `F16 | BF16`
@@ -298,8 +315,21 @@ impl MoeGeometry {
             hot_overlap_experts: 0,
             hot_overlap_seconds_saved: 0.0,
             streamed_experts: false,
+            allow_streamed_experts: false,
+            streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: Self::ROUTED_PARTIALS_NARROWED,
         }
+    }
+
+    /// Whether this MoE geometry represents streamed Tier-0 `ExpertBank`
+    /// execution backed by host memory rather than explicit spare-VRAM slot
+    /// candidates (`streamed_experts && candidate_unique_slots == 0`).
+    pub const fn is_bank_streamed(&self) -> bool {
+        self.streamed_experts
+            && self.routed_experts > 0
+            && self.selected_experts > 0
+            && self.expert_bytes > 0
+            && self.candidate_unique_slots == 0
     }
 
     /// Whether this MoE geometry represents resident in-VRAM experts rather than
@@ -762,6 +792,12 @@ pub struct ModelGeometry {
     /// vs head-sharded execution.
     #[serde(default)]
     pub recurrent: Option<RecurrentGeometry>,
+    /// Optional explicit count of dense FFN layers (`None` defaults to `layers`).
+    /// Set on hybrid dense+MoE models (e.g. 3 leading dense layers + 75 routed
+    /// layers) so streamed MoE residency does not charge `layers` copies of the
+    /// dense FFN.
+    #[serde(default)]
+    pub dense_ffn_layers: Option<u64>,
 }
 
 impl ModelGeometry {
@@ -794,7 +830,13 @@ impl ModelGeometry {
             moe: None,
             moe_shared_intermediate: 0,
             recurrent: None,
+            dense_ffn_layers: None,
         }
+    }
+
+    /// Effective number of dense FFN layers (`dense_ffn_layers` if set, else `layers`).
+    pub fn effective_ffn_layers(&self) -> u64 {
+        self.dense_ffn_layers.unwrap_or(self.layers)
     }
 
     /// Effective per-head dimension (`head_dim` if set, else `hidden / q_heads`).
@@ -815,9 +857,11 @@ impl ModelGeometry {
         6.0 * self.hidden as f64
     }
 
-    /// Total stored FFN weight bytes across all layers.
+    /// Total stored FFN weight bytes across all dense FFN layers.
     pub fn total_ffn_bytes(&self) -> u64 {
-        (self.layers as f64 * self.ffn_intermediate as f64 * self.ffn_column_bytes_per_layer())
+        (self.effective_ffn_layers() as f64
+            * self.ffn_intermediate as f64
+            * self.ffn_column_bytes_per_layer())
             .ceil() as u64
     }
 
@@ -879,12 +923,12 @@ impl ModelGeometry {
     }
 
     /// Whether step compute/memory pricing replaces dense FFN with MoE active
-    /// experts (true for resident MoE models and pure-MoE models with
-    /// `ffn_intermediate == 0`).
+    /// experts (true for resident MoE models, bank-streamed MoE models, and
+    /// pure-MoE models with `ffn_intermediate == 0`).
     fn uses_moe_compute(&self) -> bool {
-        self.moe
-            .as_ref()
-            .is_some_and(|m| m.is_resident_moe() || self.ffn_intermediate == 0)
+        self.moe.as_ref().is_some_and(|m| {
+            m.is_resident_moe() || m.is_bank_streamed() || self.ffn_intermediate == 0
+        })
     }
 
     /// Single-owner resident model weight bytes across all layers, LM head, and
@@ -945,7 +989,7 @@ impl ModelGeometry {
                 .total_attention_bytes()
                 .saturating_add(self.lm_head_bytes())
                 .saturating_add(self.embed_bytes())) as f64;
-            let ffn_flops = self.layers as f64
+            let ffn_flops = self.effective_ffn_layers() as f64
                 * self.ffn_intermediate as f64
                 * self.ffn_column_flops_per_layer();
             let non_ffn_f = (self.total_row_flops() - ffn_flops).max(0.0);
@@ -981,7 +1025,9 @@ impl ModelGeometry {
             2.0 * h * (self.q_heads as f64 * hd) + 2.0 * h * (self.kv_heads as f64 * hd);
         let ffn_elems = 3.0 * h * self.ffn_intermediate as f64;
         let lm_elems = self.vocab as f64 * h;
-        2.0 * (self.layers as f64 * (attn_elems + ffn_elems) + lm_elems)
+        2.0 * (self.layers as f64 * attn_elems
+            + self.effective_ffn_layers() as f64 * ffn_elems
+            + lm_elems)
     }
 
     /// Total AllReduce collectives per forward step (`layers * allreduces_per_layer`).
@@ -1699,6 +1745,10 @@ pub struct PlacementPlan {
     /// `shared_owner` consumed directly at load time.
     #[serde(default)]
     pub expert_placement: ExpertPlacement,
+    /// Whether this placement streams routed MoE experts through an
+    /// `ExpertBank` rather than keeping all routed experts resident in VRAM.
+    #[serde(default)]
+    pub streamed_experts: bool,
     /// Unique resident model weight bytes per active rank.
     pub device_weight_bytes: Vec<u64>,
     /// KV cache bytes per active rank.
@@ -1854,13 +1904,16 @@ pub fn break_even(
         multi_prefill_compute + prefill_comm_seconds + exposed_submit_seconds;
 
     // 100% small-model overlap: every GPU holds a full copy of model weights + its KV share.
+    // Structurally impossible when routed MoE experts are bank-streamed (not VRAM-resident).
     let full_copy_weights = model.resident_weight_bytes();
     let kv_per_gpu = target_kv_budget_bytes.div_ceil(ordered_indices.len() as u64);
-    let full_model_overlap_fits = active_caps.iter().all(|d| {
-        full_copy_weights
-            .checked_add(kv_per_gpu)
-            .is_some_and(|need| need <= d.vram_available_bytes)
-    });
+    let streamed_unreplicated = model.moe.as_ref().is_some_and(MoeGeometry::is_bank_streamed);
+    let full_model_overlap_fits = !streamed_unreplicated
+        && active_caps.iter().all(|d| {
+            full_copy_weights
+                .checked_add(kv_per_gpu)
+                .is_some_and(|need| need <= d.vram_available_bytes)
+        });
 
     // Replicated DP prefill splits independent prompts/chunks across GPUs with 0 AllReduces.
     let replicated_prefill_seconds =
@@ -1996,9 +2049,11 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
                 if score < *best_score - 1e-12 {
                     true
                 } else if (score - *best_score).abs() <= 1e-12 {
-                    plan.active_devices.len() < best_plan.active_devices.len()
-                        || (plan.active_devices.len() == best_plan.active_devices.len()
-                            && plan.active_devices < best_plan.active_devices)
+                    (!plan.streamed_experts && best_plan.streamed_experts)
+                        || (plan.streamed_experts == best_plan.streamed_experts
+                            && (plan.active_devices.len() < best_plan.active_devices.len()
+                                || (plan.active_devices.len() == best_plan.active_devices.len()
+                                    && plan.active_devices < best_plan.active_devices)))
                 } else {
                     false
                 }
@@ -2308,11 +2363,132 @@ enum ExpertCandidateMode {
     ExpertOwned { shared_owner: Option<usize> },
 }
 
+/// Price extra `(decode_miss_seconds, prefill_miss_seconds)` incurred when a
+/// bank-streamed MoE candidate (`is_bank_streamed()`) cannot hold all owned
+/// routed experts in Tier-0 VRAM and must stream misses over the host link.
+///
+/// Uses the same `Hypergeometric(E, E_r, K)` decode and `Binomial(M, K / E)`
+/// prefill routing model as [`price_expert_owned`], with single-owner EP
+/// partitioning across ranks for `P >= 2`.
+fn price_streamed_moe_misses(
+    model: &ModelGeometry,
+    moe: &MoeGeometry,
+    spare_vram_per_rank: &[u64],
+    rank_weights: &[u64],
+    workload: &WorkloadPrior,
+) -> (f64, f64) {
+    let p = spare_vram_per_rank.len();
+    if p == 0 || moe.routed_experts == 0 || moe.selected_experts == 0 || moe.expert_bytes == 0 {
+        return (0.0, 0.0);
+    }
+    let transfer_bw = if moe.streamed_transfer_bytes_per_sec.is_finite()
+        && moe.streamed_transfer_bytes_per_sec > 0.0
+    {
+        moe.streamed_transfer_bytes_per_sec
+    } else {
+        DEFAULT_STREAMED_TRANSFER_BYTES_PER_SEC
+    };
+    let e_total_u64 = moe.routed_experts.max(1);
+    let e_total = e_total_u64 as f64;
+    let k = moe.selected_experts.min(e_total_u64);
+    let layers = model.layers as f64;
+    let expert_bytes = moe.expert_bytes as f64;
+    let prefill_rows = workload.prefill_rows.max(1);
+    let p_hit = (k as f64 / e_total).clamp(0.0, 1.0);
+    let prob_touched = binomial_prob_positive(prefill_rows, p_hit);
+
+    let expert_counts: Vec<u64> = if p == 1 {
+        vec![e_total_u64]
+    } else if let Some(ranges) = partition_experts(e_total_u64, rank_weights) {
+        ranges.into_iter().map(IndexRange::len).collect()
+    } else {
+        (0..p)
+            .map(|r| u64::from((r as u64) < e_total_u64))
+            .collect()
+    };
+
+    let miss_frac: Vec<f64> = (0..p)
+        .map(|r| {
+            let owned_bytes = layers * expert_counts[r] as f64 * expert_bytes;
+            if owned_bytes <= 0.0 {
+                0.0
+            } else {
+                let hit = (spare_vram_per_rank[r] as f64 / owned_bytes).clamp(0.0, 1.0);
+                1.0 - hit
+            }
+        })
+        .collect();
+
+    let expected_layer_dec_miss = if p == 1 {
+        miss_frac[0] * (k as f64) * expert_bytes / transfer_bw
+    } else if p == 2 {
+        let e0 = expert_counts[0];
+        let x_min = k.saturating_sub(e_total_u64.saturating_sub(e0));
+        let x_max = k.min(e0);
+        let mut acc = 0.0f64;
+        for x0 in x_min..=x_max {
+            let prob = hypergeometric_pmf(e_total_u64, e0, k, x0);
+            let t0 = miss_frac[0] * (x0 as f64) * expert_bytes / transfer_bw;
+            let t1 = miss_frac[1] * ((k - x0) as f64) * expert_bytes / transfer_bw;
+            acc += prob * t0.max(t1);
+        }
+        acc
+    } else {
+        let mut pmfs: Vec<Vec<f64>> = Vec::with_capacity(p);
+        let mut vals: Vec<Vec<f64>> = Vec::with_capacity(p);
+        let mut levels: Vec<f64> = Vec::with_capacity(p * (k as usize + 1));
+        for (r, &e_r) in expert_counts.iter().enumerate() {
+            let x_min = k.saturating_sub(e_total_u64.saturating_sub(e_r));
+            let x_max = k.min(e_r);
+            let span = (x_max - x_min) as usize + 1;
+            let mut r_pmf = Vec::with_capacity(span);
+            let mut r_val = Vec::with_capacity(span);
+            for x in x_min..=x_max {
+                r_pmf.push(hypergeometric_pmf(e_total_u64, e_r, k, x));
+                let v = miss_frac[r] * (x as f64) * expert_bytes / transfer_bw;
+                r_val.push(v);
+                levels.push(v);
+            }
+            pmfs.push(r_pmf);
+            vals.push(r_val);
+        }
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        let mut ub = levels.first().copied().unwrap_or(0.0);
+        for w in levels.windows(2) {
+            let v_lo = w[0];
+            let v_hi = w[1];
+            let tail_sum: f64 = (0..p)
+                .map(|r| {
+                    vals[r]
+                        .iter()
+                        .zip(pmfs[r].iter())
+                        .filter(|&(&v, _)| v > v_lo)
+                        .map(|(_, &prob)| prob)
+                        .sum::<f64>()
+                })
+                .sum();
+            ub += (v_hi - v_lo) * tail_sum.min(1.0);
+        }
+        ub
+    };
+
+    let layer_pre_miss = (0..p)
+        .map(|r| {
+            let touched_r = expert_counts[r] as f64 * prob_touched;
+            miss_frac[r] * touched_r * expert_bytes / transfer_bw
+        })
+        .fold(0.0f64, f64::max);
+
+    (layers * expected_layer_dec_miss, layers * layer_pre_miss)
+}
+
 /// Build the actual aligned per-rank allocation for one candidate group,
-/// evaluating recurrent sharding (`Replicated` vs `Sharded`) and MoE expert
-/// placement (`ExpertOwned` vs `FeatureSplit` / `Replicated`) against identical
-/// `ref_decode`/`ref_prefill` denominators and per-rank VRAM feasibility.
-/// Returns `None` if ANY rank's mandatory weights + KV exceed its
+/// evaluating recurrent sharding (`Replicated` vs `Sharded`), MoE residency
+/// (resident vs bank-streamed when `allow_streamed_experts` is enabled), and
+/// MoE expert placement (`ExpertOwned` vs `FeatureSplit` / `Replicated`)
+/// against identical `ref_decode`/`ref_prefill` denominators and per-rank VRAM
+/// feasibility. Returns `None` if ANY rank's mandatory weights + KV exceed its
 /// `vram_available_bytes` (never hides a deficit via `saturating_sub`).
 fn evaluate_candidate(
     input: &PlacementInput,
@@ -2323,18 +2499,83 @@ fn evaluate_candidate(
     ref_decode: f64,
     ref_prefill: f64,
 ) -> Option<(f64, PlacementPlan)> {
+    let forced_streamed = input.model.moe.as_ref().is_some_and(|m| m.streamed_experts);
+    let allow_streamed = input
+        .model
+        .moe
+        .as_ref()
+        .is_some_and(|m| m.streamed_experts || m.allow_streamed_experts);
+
+    let resident = if forced_streamed {
+        None
+    } else {
+        evaluate_candidate_for_residency(
+            input,
+            &input.model,
+            active_devices,
+            link,
+            norm_dec,
+            norm_pre,
+            ref_decode,
+            ref_prefill,
+        )
+    };
+    if !allow_streamed {
+        return resident;
+    }
+    let streamed_model = if forced_streamed {
+        std::borrow::Cow::Borrowed(&input.model)
+    } else {
+        let mut m = input.model.clone();
+        if let Some(moe) = m.moe.as_mut() {
+            moe.streamed_experts = true;
+        }
+        std::borrow::Cow::Owned(m)
+    };
+    let streamed = evaluate_candidate_for_residency(
+        input,
+        &streamed_model,
+        active_devices,
+        link,
+        norm_dec,
+        norm_pre,
+        ref_decode,
+        ref_prefill,
+    );
+    match (resident, streamed) {
+        (Some(res), Some(str_)) => {
+            if str_.0 < res.0 - 1e-12 {
+                Some(str_)
+            } else {
+                Some(res)
+            }
+        }
+        (Some(res), None) => Some(res),
+        (None, str_) => str_,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate_for_residency(
+    input: &PlacementInput,
+    model: &ModelGeometry,
+    active_devices: &[usize],
+    link: Option<&LinkCurve>,
+    norm_dec: f64,
+    norm_pre: f64,
+    ref_decode: f64,
+    ref_prefill: f64,
+) -> Option<(f64, PlacementPlan)> {
     let p = active_devices.len();
     let expert_owned_eligible = p >= 2
         && link.is_some()
-        && input
-            .model
+        && model
             .moe
             .as_ref()
             .is_some_and(|m| m.is_resident_moe() && m.routed_experts >= p as u64);
     let recurrent_eligible = p > 1
         && link.is_some()
-        && input
-            .model
+        && model
             .recurrent
             .as_ref()
             .is_some_and(|r| r.uniform && r.layers > 0);
@@ -2342,7 +2583,7 @@ fn evaluate_candidate(
     let eval_for_recurrent = |shard_recurrent: bool| -> Option<(f64, PlacementPlan)> {
         let mut best_eo: Option<(f64, PlacementPlan)> = None;
         if expert_owned_eligible {
-            let owners: Vec<Option<usize>> = if input.model.moe_shared_intermediate > 0 {
+            let owners: Vec<Option<usize>> = if model.moe_shared_intermediate > 0 {
                 (0..p).map(Some).collect()
             } else {
                 vec![None]
@@ -2350,6 +2591,7 @@ fn evaluate_candidate(
             for shared_owner in owners {
                 let cand = evaluate_candidate_with_modes(
                     input,
+                    model,
                     active_devices,
                     link,
                     norm_dec,
@@ -2376,6 +2618,7 @@ fn evaluate_candidate(
         // `evaluate_candidate_with_modes`.
         let default_cand = evaluate_candidate_with_modes(
             input,
+            model,
             active_devices,
             link,
             norm_dec,
@@ -2514,6 +2757,7 @@ fn price_uniform_routed_moe(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate_with_modes(
     input: &PlacementInput,
+    model: &ModelGeometry,
     active_devices: &[usize],
     link: Option<&LinkCurve>,
     norm_dec: f64,
@@ -2529,43 +2773,43 @@ fn evaluate_candidate_with_modes(
         .collect();
     if !active_caps.iter().all(|d| d.is_valid())
         || link.is_some_and(|l| !l.is_valid())
-        || !input.model.weight_bytes_per_elem.is_finite()
-        || input.model.weight_bytes_per_elem <= 0.0
+        || !model.weight_bytes_per_elem.is_finite()
+        || model.weight_bytes_per_elem <= 0.0
     {
         return None;
     }
     let p = active_devices.len();
 
     // 1. Vocab / LM-head placement aligned to lcm(32, k_align).
-    let vocab_placement = solve_vocab(&active_caps, &input.model);
+    let vocab_placement = solve_vocab(&active_caps, model);
 
     // 2. Static FFN baseline & partitions for recurrent mixers and MoE experts.
-    let k_align = input.model.k_align.max(1);
-    let ideal_ffn_cuts_by_m = compute_ideal_ffn_cuts(&active_caps, &input.model, k_align);
+    let k_align = model.k_align.max(1);
+    let ideal_ffn_cuts_by_m = compute_ideal_ffn_cuts(&active_caps, model, k_align);
     let static_ffn_cuts = compute_static_ffn_cuts(
         &active_caps,
-        &input.model,
+        model,
         &ideal_ffn_cuts_by_m,
         input.workload,
         k_align,
     );
-    let static_ffn_ranges = cuts_to_ranges(&static_ffn_cuts, input.model.ffn_intermediate);
+    let static_ffn_ranges = cuts_to_ranges(&static_ffn_cuts, model.ffn_intermediate);
     let workload_weights = workload_rank_weights(&active_caps, norm_dec, norm_pre);
-    let rank_weights: Vec<u64> = if input.model.ffn_intermediate > 0 {
+    let rank_weights: Vec<u64> = if model.ffn_intermediate > 0 {
         static_ffn_ranges.iter().map(|r| r.len().max(1)).collect()
     } else {
         workload_weights.clone()
     };
 
     let recurrent_partitions = if shard_recurrent_mixers {
-        let rec = input.model.recurrent.as_ref()?;
+        let rec = model.recurrent.as_ref()?;
         Some(rec.partition_for_weights(&rank_weights, k_align)?)
     } else {
         None
     };
     let expert_owned_partition = match expert_mode {
         ExpertCandidateMode::ExpertOwned { shared_owner } => {
-            let moe = input.model.moe.as_ref()?;
+            let moe = model.moe.as_ref()?;
             let ranges = partition_experts(moe.routed_experts, &workload_weights)?;
             if let Some(owner) = shared_owner {
                 if owner >= p {
@@ -2577,15 +2821,15 @@ fn evaluate_candidate_with_modes(
         ExpertCandidateMode::DefaultOrFeatureSplit => None,
     };
     let feature_split_partition = if expert_owned_partition.is_none() && p > 1 {
-        input.model.moe.as_ref().and_then(|moe| {
+        model.moe.as_ref().and_then(|moe| {
             let exp_inter = moe.expert_intermediate(
-                input.model.hidden,
-                input.model.weight_bytes_per_elem,
+                model.hidden,
+                model.weight_bytes_per_elem,
             );
             let ranges = partition_aligned_axis(exp_inter, &rank_weights, k_align)?;
-            let shared_ranges = if input.model.moe_shared_intermediate > 0 {
+            let shared_ranges = if model.moe_shared_intermediate > 0 {
                 partition_aligned_axis(
-                    input.model.moe_shared_intermediate,
+                    model.moe_shared_intermediate,
                     &rank_weights,
                     k_align,
                 )
@@ -2598,11 +2842,11 @@ fn evaluate_candidate_with_modes(
     } else {
         None
     };
-    let shared_bytes_all_layers = input.model.layers.checked_mul(
+    let shared_bytes_all_layers = model.layers.checked_mul(
         MoeGeometry::shared_expert_bytes_per_layer(
-            input.model.hidden,
-            input.model.moe_shared_intermediate,
-            input.model.weight_bytes_per_elem,
+            model.hidden,
+            model.moe_shared_intermediate,
+            model.weight_bytes_per_elem,
         ),
     )?;
 
@@ -2614,18 +2858,18 @@ fn evaluate_candidate_with_modes(
     // embedding/output table `Full` on every rank, so every rank must be
     // charged the FULL `lm_head_bytes()` (never undercharged by `1/P`).
     let ffn_col_bytes_all_layers =
-        input.model.layers as f64 * input.model.ffn_column_bytes_per_layer();
-    let embed_per_device = if input.model.tied_embeddings {
-        input.model.lm_head_bytes()
+        model.effective_ffn_layers() as f64 * model.ffn_column_bytes_per_layer();
+    let embed_per_device = if model.tied_embeddings {
+        model.lm_head_bytes()
     } else {
-        input.model.embed_bytes()
+        model.embed_bytes()
     };
     let mut extra_recurrent_per_rank = Vec::with_capacity(p);
     let mut non_attn_base_bytes = Vec::with_capacity(p);
     let mut non_attn_weight_bytes = Vec::with_capacity(p);
     for r in 0..p {
         let extra_recurrent_bytes = if p > 1 {
-            match (&input.model.recurrent, &recurrent_partitions) {
+            match (&model.recurrent, &recurrent_partitions) {
                 (Some(rec), None) => {
                     let total = rec
                         .total_sharded_weight_bytes
@@ -2646,10 +2890,10 @@ fn evaluate_candidate_with_modes(
             0
         };
         let ffn_or_moe_bytes = if let Some((ref ranges, shared_owner)) = expert_owned_partition {
-            let moe = input.model.moe.as_ref()?;
+            let moe = model.moe.as_ref()?;
             let owned_routed = ranges[r]
                 .len()
-                .checked_mul(input.model.layers)?
+                .checked_mul(model.layers)?
                 .checked_mul(moe.expert_bytes)?;
             let owned_shared = if shared_owner == Some(r) {
                 shared_bytes_all_layers
@@ -2657,10 +2901,10 @@ fn evaluate_candidate_with_modes(
                 0
             };
             owned_routed.checked_add(owned_shared)?
-        } else if let Some(moe) = input.model.moe.as_ref().filter(|m| m.is_resident_moe()) {
+        } else if let Some(moe) = model.moe.as_ref().filter(|m| m.is_resident_moe()) {
             let total_routed = moe
                 .routed_experts
-                .checked_mul(input.model.layers)?
+                .checked_mul(model.layers)?
                 .checked_mul(moe.expert_bytes)?;
             let (owned_routed, owned_shared) = if p > 1 {
                 if let Some((exp_inter, ref ranges, ref shared_ranges)) =
@@ -2669,9 +2913,9 @@ fn evaluate_candidate_with_modes(
                     let rank_weight_frac = ranges[r].len() as f64 / (*exp_inter).max(1) as f64;
                     let routed = (total_routed as f64 * rank_weight_frac).ceil() as u64;
                     let shared =
-                        if !shared_ranges.is_empty() && input.model.moe_shared_intermediate > 0 {
+                        if !shared_ranges.is_empty() && model.moe_shared_intermediate > 0 {
                             let shared_frac = shared_ranges[r].len() as f64
-                                / input.model.moe_shared_intermediate as f64;
+                                / model.moe_shared_intermediate as f64;
                             (shared_bytes_all_layers as f64 * shared_frac).ceil() as u64
                         } else {
                             shared_bytes_all_layers
@@ -2687,20 +2931,19 @@ fn evaluate_candidate_with_modes(
         } else {
             let ffn_b =
                 (static_ffn_ranges[r].len() as f64 * ffn_col_bytes_all_layers).ceil() as u64;
-            let owned_shared = if input.model.moe.is_some() && shared_bytes_all_layers > 0 {
+            let owned_shared = if model.moe.is_some() && shared_bytes_all_layers > 0 {
                 if p > 1 {
                     if let Some((_, _, ref shared_ranges)) = feature_split_partition.as_ref().filter(
                         |_| {
-                            !input
-                                .model
+                            !model
                                 .moe
                                 .as_ref()
                                 .is_some_and(|m| m.feature_split_fidelity_excluded)
                         },
                     ) {
-                        if !shared_ranges.is_empty() && input.model.moe_shared_intermediate > 0 {
+                        if !shared_ranges.is_empty() && model.moe_shared_intermediate > 0 {
                             let shared_frac = shared_ranges[r].len() as f64
-                                / input.model.moe_shared_intermediate as f64;
+                                / model.moe_shared_intermediate as f64;
                             (shared_bytes_all_layers as f64 * shared_frac).ceil() as u64
                         } else {
                             shared_bytes_all_layers
@@ -2716,12 +2959,12 @@ fn evaluate_candidate_with_modes(
             };
             ffn_b.checked_add(owned_shared)?
         };
-        let lm_b = if input.model.tied_embeddings {
+        let lm_b = if model.tied_embeddings {
             0
         } else {
             (vocab_placement.ranges[r].len() as f64
-                * input.model.hidden as f64
-                * input.model.weight_bytes_per_elem)
+                * model.hidden as f64
+                * model.weight_bytes_per_elem)
                 .ceil() as u64
         };
         let base_non_attn = ffn_or_moe_bytes
@@ -2734,12 +2977,22 @@ fn evaluate_candidate_with_modes(
 
     let (mut attention_placement, attn_weight_bytes) = solve_attention(
         &active_caps,
-        &input.model,
+        model,
         input.target_kv_budget_bytes,
         &non_attn_weight_bytes,
     )?;
 
     // 3. Per-rank mandatory VRAM feasibility gate (checked_sub: reject on any overflow).
+    //    Bank-streamed MoE also requires room for at least one active top-K expert window.
+    let min_streamed_bank_bytes = model
+        .moe
+        .as_ref()
+        .filter(|m| m.is_bank_streamed())
+        .map_or(0, |moe| {
+            moe.selected_experts
+                .min(moe.routed_experts)
+                .saturating_mul(moe.expert_bytes)
+        });
     let mut base_rank_weight_bytes = Vec::with_capacity(p);
     let mut device_weight_bytes = Vec::with_capacity(p);
     let mut spare_vram_per_rank = Vec::with_capacity(p);
@@ -2748,6 +3001,9 @@ fn evaluate_candidate_with_modes(
         let weight_bytes = non_attn_weight_bytes[r].checked_add(attn_weight_bytes[r])?;
         let mandatory = weight_bytes.checked_add(attention_placement.kv_bytes_per_device[r])?;
         let spare = active_caps[r].vram_available_bytes.checked_sub(mandatory)?;
+        if spare < min_streamed_bank_bytes {
+            return None;
+        }
         base_rank_weight_bytes.push(base_w);
         device_weight_bytes.push(weight_bytes);
         spare_vram_per_rank.push(spare);
@@ -2762,7 +3018,7 @@ fn evaluate_candidate_with_modes(
             break_even_single(
                 &input.devices,
                 active_devices[0],
-                &input.model,
+                model,
                 input.target_kv_budget_bytes,
                 input.workload,
             )
@@ -2771,7 +3027,7 @@ fn evaluate_candidate_with_modes(
             &input.devices,
             active_devices,
             link_curve,
-            &input.model,
+            model,
             input.target_kv_budget_bytes,
             input.workload,
         ),
@@ -2787,7 +3043,7 @@ fn evaluate_candidate_with_modes(
     let (ffn_placement, ffn_overlap_entries) = solve_ffn_with_overlap(
         active_devices,
         &active_caps,
-        &input.model,
+        model,
         input.workload,
         k_align,
         &ideal_ffn_cuts_by_m,
@@ -2807,7 +3063,7 @@ fn evaluate_candidate_with_modes(
     // 5a. MoE unique Tier-0 expert slots & hot-expert shadow overlap (when MoE).
     //     Each expert slot is indivisible and may ONLY be funded on a concrete
     //     rank `r` with `remaining_spare[r] >= slot_bytes`.
-    if let Some(moe) = &input.model.moe {
+    if let Some(moe) = &model.moe {
         if moe.candidate_unique_slots > 0
             && moe.expert_bytes > 0
             && moe.unique_slot_seconds_saved > 0.0
@@ -2882,7 +3138,7 @@ fn evaluate_candidate_with_modes(
     let mut full_model_overlap_funded = false;
     let mut full_kv_replicated_on_decode_rank = p == 1 || attention_placement.kv_replicated;
     if p > 1 && be.full_model_overlap_fits && expert_owned_partition.is_none() {
-        let resident_weights = input.model.resident_weight_bytes();
+        let resident_weights = model.resident_weight_bytes();
         let need_extra_weights: Vec<u64> = (0..p)
             .map(|r| {
                 resident_weights
@@ -2973,7 +3229,7 @@ fn evaluate_candidate_with_modes(
             shared_owner,
         }
     } else if p > 1 && !full_model_overlap_funded {
-        if let Some(moe) = &input.model.moe {
+        if let Some(moe) = &model.moe {
             if moe.is_resident_moe() && moe.feature_split_fidelity_excluded {
                 return None;
             }
@@ -2991,7 +3247,7 @@ fn evaluate_candidate_with_modes(
     } else {
         ExpertPlacement::Replicated
     };
-    if let Some(moe) = &input.model.moe {
+    if let Some(moe) = &model.moe {
         expert_placement
             .validate(moe.routed_experts, p)
             .expect("invariant violated: invalid ExpertPlacement constructed by solver");
@@ -2999,10 +3255,10 @@ fn evaluate_candidate_with_modes(
 
     if shard_recurrent_mixers {
         if let (Some(rec), Some(parts), Some(link_curve)) =
-            (&input.model.recurrent, &recurrent_partitions, link)
+            (&model.recurrent, &recurrent_partitions, link)
         {
             let (dec_delta, pre_delta, dec_ar_s, pre_ar_s) = recurrent_sharding_deltas(
-                &input.model,
+                model,
                 rec,
                 parts,
                 &active_caps,
@@ -3019,11 +3275,11 @@ fn evaluate_candidate_with_modes(
                 !be.single_gpu_fits || be.multi_gpu_prefill_seconds < be.single_gpu_prefill_seconds;
         }
     }
-    if p > 1 && input.model.uses_moe_compute() {
-        if let (Some(moe), Some(link_curve)) = (&input.model.moe, link) {
+    if p > 1 && model.uses_moe_compute() {
+        if let (Some(moe), Some(link_curve)) = (&model.moe, link) {
             let prefill_rows = input.workload.prefill_rows.max(1);
             let (moe_dec_b, moe_dec_f, moe_pre_b, moe_pre_f) =
-                input.model.moe_active_work(prefill_rows);
+                model.moe_active_work(prefill_rows);
             let sum_bw: f64 = active_caps.iter().map(|d| d.bandwidth_bytes_per_sec).sum();
             let sum_flops: f64 = active_caps.iter().map(|d| d.compute_flops_per_sec).sum();
             let base_moe_dec_s = (moe_dec_b / sum_bw).max(moe_dec_f / sum_flops);
@@ -3033,37 +3289,40 @@ fn evaluate_candidate_with_modes(
                 prefill_rows,
                 &active_caps,
             );
-            let base_moe_dec_ar = if input.model.allreduces_per_layer >= 2 {
-                input.model.layers as f64
+            let base_moe_dec_ar = if model.allreduces_per_layer >= 2 {
+                model.layers as f64
                     * link_curve.allreduce_rows_seconds(
                         1,
-                        input.model.hidden,
-                        input.model.activation_bytes_per_elem,
+                        model.hidden,
+                        model.activation_bytes_per_elem,
                     )
             } else {
                 0.0
             };
-            let base_moe_pre_ar = if input.model.allreduces_per_layer >= 2 {
-                input.model.layers as f64
+            let base_moe_pre_ar = if model.allreduces_per_layer >= 2 {
+                model.layers as f64
                     * link_curve.allreduce_rows_seconds(
                         prefill_rows,
-                        input.model.hidden,
-                        input.model.activation_bytes_per_elem,
+                        model.hidden,
+                        model.activation_bytes_per_elem,
                     )
             } else {
                 0.0
             };
 
-            let (actual_dec_s, actual_dec_ar, actual_pre_s, actual_pre_ar) = match &expert_placement {
-                ExpertPlacement::ExpertOwned {
-                    expert_ranges,
-                    shared_owner,
-                } => {
+            let (actual_dec_s, actual_dec_ar, actual_pre_s, actual_pre_ar) = if moe
+                .is_bank_streamed()
+            {
+                // Streamed multi-GPU MoE executes as single-owner streamed EP
+                // (via `MeshShardPlan::apply_streamed_bank`) with rank 0 owning
+                // the shared expert and `1x [M, H]` ExactF32 AllReduce per layer.
+                if let Some(ep_ranges) = partition_experts(moe.routed_experts, &workload_weights) {
+                    let shared_owner = (model.moe_shared_intermediate > 0).then_some(0);
                     let eo = price_expert_owned(
-                        &input.model,
+                        model,
                         moe,
-                        expert_ranges,
-                        *shared_owner,
+                        &ep_ranges,
+                        shared_owner,
                         &active_caps,
                         link_curve,
                         &input.workload,
@@ -3074,48 +3333,15 @@ fn evaluate_candidate_with_modes(
                         eo.prefill_compute_seconds,
                         eo.prefill_allreduce_seconds,
                     )
-                }
-                ExpertPlacement::FeatureSplit {
-                    ranges,
-                    shared_ranges,
-                } => {
-                    let exp_inter = moe
-                        .expert_intermediate(input.model.hidden, input.model.weight_bytes_per_elem)
-                        .max(1) as f64;
-                    let routed_fracs: Vec<f64> =
-                        ranges.iter().map(|r| r.len() as f64 / exp_inter).collect();
-                    let shared_fracs: Vec<f64> = if !shared_ranges.is_empty()
-                        && input.model.moe_shared_intermediate > 0
-                    {
-                        shared_ranges
-                            .iter()
-                            .map(|r| r.len() as f64 / input.model.moe_shared_intermediate as f64)
-                            .collect()
-                    } else if input.model.moe_shared_intermediate > 0 {
-                        vec![1.0; p]
-                    } else {
-                        vec![0.0; p]
-                    };
-                    price_uniform_routed_moe(
-                        &input.model,
-                        moe,
-                        &routed_fracs,
-                        &shared_fracs,
-                        &active_caps,
-                        link_curve,
-                        &input.workload,
-                        true,
-                    )
-                }
-                ExpertPlacement::Replicated => {
+                } else {
                     let ones = vec![1.0; p];
-                    let shared_ones = if input.model.moe_shared_intermediate > 0 {
+                    let shared_ones = if model.moe_shared_intermediate > 0 {
                         vec![1.0; p]
                     } else {
                         vec![0.0; p]
                     };
                     price_uniform_routed_moe(
-                        &input.model,
+                        model,
                         moe,
                         &ones,
                         &shared_ones,
@@ -3124,6 +3350,79 @@ fn evaluate_candidate_with_modes(
                         &input.workload,
                         false,
                     )
+                }
+            } else {
+                match &expert_placement {
+                    ExpertPlacement::ExpertOwned {
+                        expert_ranges,
+                        shared_owner,
+                    } => {
+                        let eo = price_expert_owned(
+                            model,
+                            moe,
+                            expert_ranges,
+                            *shared_owner,
+                            &active_caps,
+                            link_curve,
+                            &input.workload,
+                        );
+                        (
+                            eo.decode_compute_seconds,
+                            eo.decode_allreduce_seconds,
+                            eo.prefill_compute_seconds,
+                            eo.prefill_allreduce_seconds,
+                        )
+                    }
+                    ExpertPlacement::FeatureSplit {
+                        ranges,
+                        shared_ranges,
+                    } => {
+                        let exp_inter = moe
+                            .expert_intermediate(model.hidden, model.weight_bytes_per_elem)
+                            .max(1) as f64;
+                        let routed_fracs: Vec<f64> =
+                            ranges.iter().map(|r| r.len() as f64 / exp_inter).collect();
+                        let shared_fracs: Vec<f64> = if !shared_ranges.is_empty()
+                            && model.moe_shared_intermediate > 0
+                        {
+                            shared_ranges
+                                .iter()
+                                .map(|r| r.len() as f64 / model.moe_shared_intermediate as f64)
+                                .collect()
+                        } else if model.moe_shared_intermediate > 0 {
+                            vec![1.0; p]
+                        } else {
+                            vec![0.0; p]
+                        };
+                        price_uniform_routed_moe(
+                            model,
+                            moe,
+                            &routed_fracs,
+                            &shared_fracs,
+                            &active_caps,
+                            link_curve,
+                            &input.workload,
+                            true,
+                        )
+                    }
+                    ExpertPlacement::Replicated => {
+                        let ones = vec![1.0; p];
+                        let shared_ones = if model.moe_shared_intermediate > 0 {
+                            vec![1.0; p]
+                        } else {
+                            vec![0.0; p]
+                        };
+                        price_uniform_routed_moe(
+                            model,
+                            moe,
+                            &ones,
+                            &shared_ones,
+                            &active_caps,
+                            link_curve,
+                            &input.workload,
+                            false,
+                        )
+                    }
                 }
             };
 
@@ -3135,6 +3434,48 @@ fn evaluate_candidate_with_modes(
             be.multi_gpu_prefill_seconds = (be.multi_gpu_prefill_seconds + pre_delta).max(1e-9);
             be.decode_comm_seconds = (be.decode_comm_seconds + extra_dec_ar).max(0.0);
             be.prefill_comm_seconds = (be.prefill_comm_seconds + extra_pre_ar).max(0.0);
+            be.prefer_multi_gpu_decode =
+                !be.single_gpu_fits || be.multi_gpu_decode_seconds < be.single_gpu_decode_seconds;
+            be.prefer_multi_gpu_prefill =
+                !be.single_gpu_fits || be.multi_gpu_prefill_seconds < be.single_gpu_prefill_seconds;
+        }
+    }
+
+    // Price Tier-0 VRAM miss streaming penalty for bank-streamed MoE candidates
+    // on both P == 1 and P >= 2 so resident, single-GPU streamed, and multi-GPU
+    // streamed EP candidates compete on the same physical step-seconds scale.
+    if let Some(moe) = model.moe.as_ref().filter(|m| m.is_bank_streamed()) {
+        let (dec_miss_s, pre_miss_s) = price_streamed_moe_misses(
+            model,
+            moe,
+            &remaining_spare,
+            &workload_weights,
+            &input.workload,
+        );
+        if p == 1 {
+            be.single_gpu_decode_seconds += dec_miss_s;
+            be.single_gpu_prefill_seconds += pre_miss_s;
+            be.multi_gpu_decode_seconds = be.single_gpu_decode_seconds;
+            be.multi_gpu_prefill_seconds = be.single_gpu_prefill_seconds;
+        } else {
+            be.multi_gpu_decode_seconds += dec_miss_s;
+            be.multi_gpu_prefill_seconds += pre_miss_s;
+            // Price rank-0 single-GPU streaming miss on the same basis so
+            // break_even reflects actual single-GPU streamed cost.
+            let rank0_spare = active_caps[0].vram_available_bytes.saturating_sub(
+                model
+                    .resident_weight_bytes()
+                    .saturating_add(input.target_kv_budget_bytes),
+            );
+            let (s_dec_miss, s_pre_miss) = price_streamed_moe_misses(
+                model,
+                moe,
+                &[rank0_spare],
+                &[1],
+                &input.workload,
+            );
+            be.single_gpu_decode_seconds += s_dec_miss;
+            be.single_gpu_prefill_seconds += s_pre_miss;
             be.prefer_multi_gpu_decode =
                 !be.single_gpu_fits || be.multi_gpu_decode_seconds < be.single_gpu_decode_seconds;
             be.prefer_multi_gpu_prefill =
@@ -3279,6 +3620,7 @@ fn evaluate_candidate_with_modes(
                 None => RecurrentPlacement::Replicated,
             },
             expert_placement,
+            streamed_experts: model.moe.as_ref().is_some_and(|m| m.streamed_experts),
             device_weight_bytes,
             device_kv_bytes,
             device_overlap_bytes,
@@ -3450,8 +3792,9 @@ fn ffn_time_for_cuts(
     rows: u64,
 ) -> f64 {
     let ranges = cuts_to_ranges(cuts, model.ffn_intermediate);
-    let b_col = model.layers as f64 * model.ffn_column_bytes_per_layer();
-    let f_col = model.layers as f64 * model.ffn_column_flops_per_layer();
+    let ffn_layers = model.effective_ffn_layers() as f64;
+    let b_col = ffn_layers * model.ffn_column_bytes_per_layer();
+    let f_col = ffn_layers * model.ffn_column_flops_per_layer();
     ranges
         .iter()
         .enumerate()
@@ -3662,7 +4005,8 @@ fn solve_ffn_with_overlap(
         );
     }
 
-    let col_bytes_all_layers = model.layers as f64 * model.ffn_column_bytes_per_layer();
+    let col_bytes_all_layers =
+        model.effective_ffn_layers() as f64 * model.ffn_column_bytes_per_layer();
 
     // For each internal boundary b between rank b and rank b+1:
     //   min_b = min_M cut_b*(M), max_b = max_M cut_b*(M).
@@ -4619,6 +4963,8 @@ mod tests {
             hot_overlap_experts: 1,
             hot_overlap_seconds_saved: 200e-6,
             streamed_experts: true,
+            allow_streamed_experts: false,
+            streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: false,
         });
 
@@ -4702,6 +5048,8 @@ mod tests {
             hot_overlap_experts: 0,
             hot_overlap_seconds_saved: 0.0,
             streamed_experts: true,
+            allow_streamed_experts: false,
+            streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: false,
         });
 
@@ -5887,5 +6235,200 @@ mod tests {
             .map(|hits| hypergeometric_pmf(1_000_000_000, 500_000_000, 8, hits))
             .sum();
         assert!((sum_prob - 1.0).abs() < 1e-12);
+    }
+
+    /// BUG-034 multi-GPU monotonicity (`P = 1 -> 2 -> 3 -> 4`) on 24 GB RTX 3090s
+    /// (~21 GiB usable VRAM each) for large pure-MoE models that fit streamed on `P = 1`:
+    /// - `qwen4-35b-a3b:gguf:q6` (~31.6 GB weights + 12.2 GB KV, `kv_heads = 2`)
+    /// - `qwen3.8-flash-next:gguf:q2` (~46.5 GB weights + 4.2 GB KV, `kv_heads = 2`)
+    /// - `deepseek-v4.1-flash:gguf:iq2-xxs` (~140 GB weights + 4.0 GB KV, `kv_heads = 8`)
+    ///
+    /// Every `P in 1..=4` must remain feasible (never HTTP 409 `Infeasible`),
+    /// `P = 2` must use both GPUs when 2 GPUs slash Tier-0 VRAM misses, models that
+    /// fit resident at higher `P` must promote cleanly to resident `ExpertOwned`,
+    /// and strict resident-only (`allow_streamed_experts = false`) must still reject
+    /// infeasible resident configs.
+    #[test]
+    fn moe_multigpu_monotonicity_p1_to_p4_qwen4_35b_qwen38_flash_and_deepseek() {
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 12e-6, 14e9, 18e-6);
+        let workload = WorkloadPrior::default();
+        // ~21 GiB usable stable VRAM per 24 GiB RTX 3090 (~22.55 GB).
+        let gpu_3090 = || rtx_3090(21);
+
+        let solve_for_p = |p: usize, model: &ModelGeometry, kv_bytes: u64| {
+            let devices = vec![gpu_3090(); p];
+            let mut group_links = BTreeMap::new();
+            if p >= 2 {
+                group_links.insert((0..p).collect(), link);
+            }
+            solve_placement(&PlacementInput {
+                devices,
+                group_links,
+                model: model.clone(),
+                target_kv_budget_bytes: kv_bytes,
+                workload,
+            })
+        };
+
+        // 1. qwen4-35b-a3b:gguf:q6 (~31.58 GB resident weights, 12.19 GB KV, kv_heads=2).
+        let mut qwen4 = ModelGeometry::dense(2048, 0, 2, 16, 41, 248_320, 0.904, 256);
+        qwen4.head_dim = Some(256);
+        let mut qwen4_moe = MoeGeometry::resident(256, 8, 2048, 512, 0.904);
+        qwen4_moe.allow_streamed_experts = true;
+        qwen4.moe = Some(qwen4_moe);
+        qwen4.moe_shared_intermediate = 512;
+        qwen4.recurrent = Some(RecurrentGeometry {
+            layers: 31,
+            key_heads: 16,
+            value_heads: 32,
+            width: 128,
+            tiled: false,
+            uniform: true,
+            total_sharded_weight_bytes: 1_400_000_000,
+            total_sharded_state_bytes: 67_000_000,
+            total_state_flops_per_row: 31 * 2 * 32 * 128 * 128,
+        });
+        let qwen4_kv = 12_187_440_032u64;
+        // Sanity check weight scale matches reported ~31.58 GB.
+        assert!(
+            qwen4.resident_weight_bytes() > 30_000_000_000
+                && qwen4.resident_weight_bytes() < 33_000_000_000,
+            "qwen4 resident_weight_bytes={}",
+            qwen4.resident_weight_bytes()
+        );
+        for p in 1..=4 {
+            let plan = solve_for_p(p, &qwen4, qwen4_kv)
+                .unwrap_or_else(|e| panic!("qwen4-35b-a3b:gguf:q6 must be feasible at P={p}: {e}"));
+            if plan.streamed_experts {
+                assert!(
+                    !plan.expert_placement.is_expert_owned(),
+                    "streamed P={p} must never emit resident-only ExpertOwned"
+                );
+                assert!(
+                    !plan.full_model_overlap_funded,
+                    "streamed P={p} must never fund FullModelOverlap"
+                );
+            }
+            if p == 2 {
+                assert_eq!(
+                    plan.active_devices,
+                    vec![0, 1],
+                    "qwen4 P=2 should use both GPUs (streamed EP or resident EP)"
+                );
+            }
+            if p == 4 {
+                assert_eq!(plan.active_devices, vec![0, 1, 2, 3]);
+                assert!(
+                    !plan.streamed_experts && plan.expert_placement.is_expert_owned(),
+                    "qwen4 P=4 fits resident ExpertOwned on 4x 21 GiB GPUs: streamed={} placement={:?}",
+                    plan.streamed_experts,
+                    plan.expert_placement
+                );
+            }
+        }
+
+        // 2. qwen3.8-flash-next:gguf:q2 (~46.52 GB resident weights, 4.19 GB KV, kv_heads=2).
+        let mut qwen38 = ModelGeometry::dense(2560, 0, 2, 24, 48, 248_320, 0.376, 256);
+        qwen38.head_dim = Some(256);
+        let mut qwen38_moe = MoeGeometry::resident(512, 10, 2560, 640, 0.376);
+        qwen38_moe.allow_streamed_experts = true;
+        qwen38.moe = Some(qwen38_moe);
+        qwen38.moe_shared_intermediate = 640;
+        qwen38.recurrent = Some(RecurrentGeometry {
+            layers: 36,
+            key_heads: 16,
+            value_heads: 48,
+            width: 128,
+            tiled: false,
+            uniform: true,
+            total_sharded_weight_bytes: 1_200_000_000,
+            total_sharded_state_bytes: 115_000_000,
+            total_state_flops_per_row: 36 * 2 * 48 * 128 * 128,
+        });
+        let qwen38_kv = 4_194_841_552u64;
+        assert!(
+            qwen38.resident_weight_bytes() > 45_000_000_000
+                && qwen38.resident_weight_bytes() < 48_000_000_000,
+            "qwen38 resident_weight_bytes={}",
+            qwen38.resident_weight_bytes()
+        );
+        // Resident-only (PlanForm::Whole) must still fail on P=2 because 46.5 + 4.2 > 42 GiB.
+        let mut qwen38_whole_only = qwen38.clone();
+        qwen38_whole_only.moe.as_mut().unwrap().allow_streamed_experts = false;
+        assert!(
+            matches!(
+                solve_for_p(2, &qwen38_whole_only, qwen38_kv),
+                Err(PlacementError::Infeasible { .. })
+            ),
+            "resident-only qwen3.8-flash-next:gguf:q2 must remain infeasible on 2x 21 GiB GPUs"
+        );
+        let qwen38_p1 = solve_for_p(1, &qwen38, qwen38_kv).expect("qwen38 P=1 must fit streamed");
+        assert!(qwen38_p1.streamed_experts);
+        assert_eq!(qwen38_p1.active_devices, vec![0]);
+
+        let qwen38_p2 = solve_for_p(2, &qwen38, qwen38_kv).expect("qwen38 P=2 must fit streamed");
+        assert!(qwen38_p2.streamed_experts);
+        assert_eq!(qwen38_p2.active_devices, vec![0, 1]);
+        assert!(!qwen38_p2.expert_placement.is_expert_owned());
+        assert!(
+            qwen38_p2.break_even.multi_gpu_decode_seconds
+                < qwen38_p1.break_even.single_gpu_decode_seconds,
+            "P=2 streamed EP must beat P=1 streamed decode via 2x Tier-0 VRAM cache"
+        );
+
+        let qwen38_p3 = solve_for_p(3, &qwen38, qwen38_kv).expect("qwen38 P=3 must fit resident");
+        assert!(!qwen38_p3.streamed_experts);
+        assert!(qwen38_p3.expert_placement.is_expert_owned());
+        assert_eq!(qwen38_p3.active_devices, vec![0, 1, 2]);
+
+        let qwen38_p4 = solve_for_p(4, &qwen38, qwen38_kv).expect("qwen38 P=4 must fit resident");
+        assert!(!qwen38_p4.streamed_experts);
+        assert!(qwen38_p4.expert_placement.is_expert_owned());
+        assert_eq!(qwen38_p4.active_devices, vec![0, 1, 2, 3]);
+
+        // 3. deepseek-v4.1-flash:gguf:iq2-xxs (~140 GB weights + 4 GB KV): exceeds even 4x 24 GB
+        //    resident, so P=1..=4 all succeed streamed with monotonically improving decode time.
+        let mut ds = ModelGeometry::dense(7168, 0, 8, 64, 61, 129_280, 0.28, 256);
+        ds.head_dim = Some(128);
+        let mut ds_moe = MoeGeometry::resident(256, 8, 7168, 2048, 0.28);
+        ds_moe.allow_streamed_experts = true;
+        ds.moe = Some(ds_moe);
+        ds.moe_shared_intermediate = 2048;
+        let ds_kv = 4 * GIB;
+        assert!(ds.resident_weight_bytes() > 130_000_000_000);
+        let mut prev_decode_s = f64::INFINITY;
+        for p in 1..=4 {
+            let plan = solve_for_p(p, &ds, ds_kv)
+                .unwrap_or_else(|e| panic!("deepseek-v4.1-flash must be feasible at P={p}: {e}"));
+            assert!(plan.streamed_experts, "deepseek at P={p} must stream");
+            assert_eq!(plan.active_devices.len(), p, "deepseek must utilize all P={p} GPUs");
+            assert!(!plan.expert_placement.is_expert_owned());
+            let dec_s = if p == 1 {
+                plan.break_even.single_gpu_decode_seconds
+            } else {
+                plan.break_even.multi_gpu_decode_seconds
+            };
+            assert!(
+                dec_s < prev_decode_s,
+                "deepseek streamed decode must strictly improve with P: P={p} dec_s={dec_s} >= prev={prev_decode_s}"
+            );
+            prev_decode_s = dec_s;
+        }
+
+        // 4. Hybrid dense+MoE (`dense_ffn_layers = Some(3)` out of 78 layers) must NOT charge
+        //    78 dense FFN layers when streamed.
+        let mut hybrid = ModelGeometry::dense(5120, 12288, 8, 40, 78, 151_936, 0.5, 256);
+        hybrid.dense_ffn_layers = Some(3);
+        let mut hybrid_moe = MoeGeometry::resident(128, 8, 5120, 1536, 0.5);
+        hybrid_moe.allow_streamed_experts = true;
+        hybrid.moe = Some(hybrid_moe);
+        let hybrid_p2 = solve_for_p(2, &hybrid, 2 * GIB)
+            .expect("hybrid dense+MoE with 3 leading dense layers must fit streamed on 2x 21 GiB");
+        assert!(hybrid_p2.streamed_experts);
+        assert!(
+            hybrid_p2.device_weight_bytes[0] < 4 * GIB,
+            "hybrid streamed non-routed mandatory bytes must charge 3 dense layers, not 78: got {}",
+            hybrid_p2.device_weight_bytes[0]
+        );
     }
 }

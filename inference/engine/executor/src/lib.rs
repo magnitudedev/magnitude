@@ -179,7 +179,7 @@ pub use planning::{
     growth_target,
     ArtifactComponent, ArtifactComponentKind, AssessmentFit, AssessmentFitVerdict,
     AssessmentGraphResourceBounds, AssessmentHeaderBounds, AssessmentMemoryBounds, TargetGraphBounds, UndraftedBounds, VisionGraphBounds,
-    AssessmentMemoryCharge, AssessmentMemoryTerms, AttentionBinding, AttentionShape, StoreDemands, prompt_places_at,
+    AssessmentMemoryCharge, AssessmentMemoryTerms, AttentionBinding, AttentionShape, StoreDemands, device_supports_streamed_experts, prompt_places_at,
     RoundingArgs,
     BackendPlan,
     BankAllocation, BankBinding, BankSubstrate, BankTier, ConveyorCarrier, ExpertBankPlan, Holding, HostTier, StoredPart, StoredStack,

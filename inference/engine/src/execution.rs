@@ -237,7 +237,7 @@ fn cost_model_link_curve(
 /// form (`PostNorm` / `ScaledPostNorm`) not yet supported by
 /// `ShardedMeshExecutor`, so multi-device selection falls back to `P = 1`
 /// before opening peer links or building sharded graphs.
-fn sharded_mesh_unsupported_output_form(
+pub(crate) fn sharded_mesh_unsupported_output_form(
     definition: &magnitude_family_contracts::ModelDefinition,
 ) -> Option<&'static str> {
     for block in &definition.decoder.blocks {
@@ -273,7 +273,7 @@ fn sharded_mesh_unsupported_output_form(
 ///   subsets of size `2..=N` (at most 57 subsets) are included; for `N > 6`,
 ///   all pairs (`C(N, 2)`), all triples (`C(N, 3)`), and prefix groups `0..k`
 ///   (`4..=N`) are included without duplicates.
-fn candidate_mesh_groups(device_count: usize, auto_mesh: bool) -> Vec<Vec<usize>> {
+pub(crate) fn candidate_mesh_groups(device_count: usize, auto_mesh: bool) -> Vec<Vec<usize>> {
     if device_count < 2 {
         return Vec::new();
     }
@@ -906,12 +906,13 @@ fn stage_sharded_mesh_ranks(
     let (expert_k_align, shared_k_align, recurrent_k_align) =
         resolve_mesh_k_aligns(&manifest.definition, package.target());
     let mut shard_plan =
-        magnitude_executor::MeshShardPlan::from_definition_with_k_align(
+        magnitude_executor::MeshShardPlan::from_definition_with_k_align_for_streamed(
             &manifest.definition,
             placement,
             expert_k_align,
             shared_k_align,
             recurrent_k_align,
+            placement.streamed_experts,
         )
         .map_err(internal)?;
 
@@ -919,8 +920,14 @@ fn stage_sharded_mesh_ranks(
     let max_rows = manifest.service.prefill_tokens().max(64) as u64;
     let numerical_profile = numerical_profile(manifest)?;
     let kernel_cache = open_kernel_cache(manifest)?;
-    let needs_bank_planning = manifest.model.weight_bound.is_some()
+    let needs_bank_planning = placement.streamed_experts
+        || manifest.model.weight_bound.is_some()
         || matches!(manifest.plan_form, Some(magnitude_executor::PlanForm::Streamed));
+    let rank_plan_form = manifest.plan_form.or_else(|| {
+        placement
+            .streamed_experts
+            .then_some(magnitude_executor::PlanForm::Streamed)
+    });
 
     // Per-rank unbanked draft preparation (`ExecutionPlanner::prepare`), clamp
     // vocab, slice each rank's `ModelLoadPlan` against `shard_plan` FIRST so
@@ -1055,7 +1062,7 @@ fn stage_sharded_mesh_ranks(
                 &rank_manifest,
                 &selected,
                 sharded_resident_draft,
-                manifest.plan_form,
+                rank_plan_form,
                 &rank_budget,
             )
             .map_err(|e| planning_load_error(e, &selected))?;
@@ -1098,7 +1105,7 @@ fn stage_sharded_mesh_ranks(
         mut sharded_load,
     ) in pre_reconcile
     {
-        if needs_bank_planning && any_banked {
+        if needs_bank_planning && any_banked && !placement.streamed_experts {
             // `reconcile_streamed_bank` switched experts to full-width disjoint
             // streamed EP and pinned shared experts to rank 0; re-slice from the
             // original unbanked draft against the reconciled `shard_plan` and

@@ -49,7 +49,7 @@ pub(crate) use execution_plan::settle_bank_paths;
 pub use budget::{MemoryBudget, MeshBudget, PlanForm, StoreBudget, WholeFit};
 pub use execution_plan::{
     BackendPlan, BankForm, ChargedDraft, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FloorForms, HeldForm, HeldBound, HeldCharge, NoBank, Placed, Unplaced, WeightBound, PlannedDevice,
-    ResolvedPolicy, prompt_places_at,
+    ResolvedPolicy, device_supports_streamed_experts, prompt_places_at,
 };
 pub use programs::{
     BankedFeedForward, ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,

@@ -58,18 +58,37 @@ impl ExecutionManifest {
             let candidates = crate::planning::select_mesh_devices(catalog, manifest)
                 .map_err(|error| PreviewError::from(classify_platform(error)))?;
             if candidates.len() >= 2 {
+                let primary_selected = candidates[0].clone();
                 let (target_kv_budget_bytes, _) =
-                    crate::planning::requested_kv_plan(manifest, &candidates[0])
+                    crate::planning::requested_kv_plan(manifest, &primary_selected)
                         .map_err(|error| internal(error.to_string()))?;
-                let group_links =
-                    crate::planning::topology_group_links(&catalog.topology(), &candidates);
+                let auto_mesh = matches!(
+                    manifest.device_selection,
+                    crate::options::DeviceSelection::AutoMesh { .. }
+                );
+                let group_links = if crate::execution::sharded_mesh_unsupported_output_form(
+                    &manifest.definition,
+                )
+                .is_some()
+                {
+                    std::collections::BTreeMap::new()
+                } else {
+                    crate::planning::topology_group_links_for(
+                        &catalog.topology(),
+                        &candidates,
+                        auto_mesh,
+                    )
+                };
                 let mesh_plan = crate::planning::plan_mesh_execution::<
                     magnitude_executor::AssessmentMemoryCharge,
                 >(manifest, candidates, group_links, target_kv_budget_bytes)
                 .map_err(|error| match error {
-                    ExecutionPlanningError::Plan(error) => {
-                        PreviewError::from(PlanOutcome::Internal(error.to_string()))
-                    }
+                    ExecutionPlanningError::Plan(error) => classify_plan_on(
+                        error,
+                        &primary_selected.reading.topology,
+                        &primary_selected.info,
+                    )
+                    .into(),
                     error => PreviewError::from(PlanOutcome::Internal(error.to_string())),
                 })?;
                 if !mesh_plan.placement.is_single_device() {
@@ -100,7 +119,7 @@ impl ExecutionManifest {
                         let avail = mesh_plan
                             .budget
                             .devices
-                            .get(mesh_plan.placement.active_devices[rank])
+                            .get(rank)
                             .map(|d| d.available)
                             .unwrap_or(0);
                         if rank_req > avail {
@@ -125,13 +144,18 @@ impl ExecutionManifest {
                         .collect();
                     let device = devices[0];
                     let backend = mesh_plan.devices[0].info.backend();
+                    let form = if mesh_plan.placement.streamed_experts {
+                        PlanForm::Streamed
+                    } else {
+                        PlanForm::Whole
+                    };
                     return Ok(LoadPreview {
                         context_tokens: manifest.definition.decoder.context_limit,
                         device,
                         devices,
                         backend,
                         required_bytes: total_required,
-                        form: PlanForm::Whole,
+                        form,
                     });
                 }
             }

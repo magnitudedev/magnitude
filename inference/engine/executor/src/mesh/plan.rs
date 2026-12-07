@@ -843,7 +843,7 @@ impl MeshShardPlan {
             .filter(|&e| e > 0);
         let ffn_intermediate = dense_intermediate
             .or(placement_ffn_end)
-            .or_else(|| routed_dims.map(|(_, f, _)| f))
+            .or_else(|| routed_dims.map(|_| 0))
             .unwrap_or(decoder.hidden.saturating_mul(4));
         let vocab = decoder.vocabulary;
         let mut plan = Self::from_placement(
@@ -937,10 +937,17 @@ impl MeshShardPlan {
                 ExpertPlacement::FeatureSplit { .. },
             ) => {
                 let p = plan.ranks.len();
+                let has_ffn = plan.ranks.iter().any(|r| !r.ffn.exclusive.is_empty());
                 let rank_weights: Vec<u64> = plan
                     .ranks
                     .iter()
-                    .map(|r| r.ffn.exclusive.len().max(1))
+                    .map(|r| {
+                        if has_ffn {
+                            r.ffn.exclusive.len().max(1)
+                        } else {
+                            r.vocab.range.len().max(1)
+                        }
+                    })
                     .collect();
                 let allow_sharding = !plan.is_single() && !plan.full_model_overlap_funded;
                 let expert_ranges = if allow_sharding {
@@ -1117,10 +1124,17 @@ impl MeshShardPlan {
         }
         let p = self.ranks.len();
         if p >= 2 {
+            let has_ffn = self.ranks.iter().any(|r| !r.ffn.exclusive.is_empty());
             let rank_weights: Vec<u64> = self
                 .ranks
                 .iter()
-                .map(|r| r.ffn.exclusive.len().max(1))
+                .map(|r| {
+                    if has_ffn {
+                        r.ffn.exclusive.len().max(1)
+                    } else {
+                        r.vocab.range.len().max(1)
+                    }
+                })
                 .collect();
             let total_experts = self
                 .ranks
