@@ -4297,6 +4297,26 @@ fn device_weight_bytes(load: &ModelLoadPlan, split_host: bool) -> Result<u64, Pl
     load.device_weight_bytes(split_host).map_err(PlanError::ResourcePlanning)
 }
 
+/// Single-owner check for whether `selected` can stream routed experts of
+/// `definition` through an [`ExpertBank`](crate::experts::ExpertBank)
+/// (requires a host tier beside device storage and backend bank kernels for
+/// every routed form in `definition`). Opens no device.
+pub fn device_supports_streamed_experts(
+    selected: &SelectedDevice,
+    definition: &ModelDefinition,
+) -> bool {
+    let host = crate::platform::host_tier(&selected.reading.topology, &selected.info);
+    bank_substrate(
+        selected.info.backend(),
+        selected.info.limits().allocations(),
+        host,
+        selected.info.has_side_queue(),
+        selected.info.is_wddm(),
+        definition,
+    )
+    .is_ok()
+}
+
 /// What a bank of `definition`'s experts streams on, of a device of
 /// `backend` making its allocations as `allocations` and holding its host
 /// tier `host`, or why they cannot stream: the
