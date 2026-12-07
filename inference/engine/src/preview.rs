@@ -61,8 +61,15 @@ impl ExecutionManifest {
                 let (target_kv_budget_bytes, _) =
                     crate::planning::requested_kv_plan(manifest, &candidates[0])
                         .map_err(|error| internal(error.to_string()))?;
-                let group_links =
-                    crate::planning::topology_group_links(&catalog.topology(), &candidates);
+                let auto_mesh = matches!(
+                    manifest.device_selection,
+                    crate::options::DeviceSelection::AutoMesh { .. }
+                );
+                let group_links = crate::planning::topology_group_links_for(
+                    &catalog.topology(),
+                    &candidates,
+                    auto_mesh,
+                );
                 let mesh_plan = crate::planning::plan_mesh_execution::<
                     magnitude_executor::AssessmentMemoryCharge,
                 >(manifest, candidates, group_links, target_kv_budget_bytes)
@@ -100,7 +107,7 @@ impl ExecutionManifest {
                         let avail = mesh_plan
                             .budget
                             .devices
-                            .get(mesh_plan.placement.active_devices[rank])
+                            .get(rank)
                             .map(|d| d.available)
                             .unwrap_or(0);
                         if rank_req > avail {

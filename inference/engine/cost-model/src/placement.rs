@@ -1002,6 +1002,15 @@ pub struct WorkloadPrior {
 }
 
 impl WorkloadPrior {
+    /// Interactive chat/serving workload prior (80% decode latency, 20% prefill).
+    pub const fn interactive(prefill_rows: u64) -> Self {
+        Self {
+            decode_weight: 0.8,
+            prefill_weight: 0.2,
+            prefill_rows,
+        }
+    }
+
     /// Return finite non-negative normalized `(decode_weight, prefill_weight)`
     /// summing to `1.0`, or `None` if weights are non-finite, negative, or sum to `0`.
     pub fn normalized_weights(&self) -> Option<(f64, f64)> {
@@ -1753,6 +1762,89 @@ fn sort_device_indices(devices: &[DeviceCapability]) -> Vec<usize> {
     indices
 }
 
+/// Conservative host-to-device PCIe streaming bandwidth (bytes/sec) used to
+/// price cold Tier-0 routed-expert misses when `MoeGeometry::streamed_experts`
+/// is active without explicit per-slot marginal timings.
+const STREAMED_HOST_PCIE_BYTES_PER_SEC: f64 = 14.0e9;
+
+/// Additional `(decode_seconds, prefill_seconds)` spent streaming cold routed
+/// experts from host memory when `model.moe` is in whole-bank streamed mode
+/// (`streamed_experts && candidate_unique_slots == 0`).
+///
+/// Under disjoint streamed EP across `spare_vram_per_rank.len()` ranks, each
+/// rank caches up to its disjoint expert share within its spare VRAM after
+/// mandatory non-banked weights and KV, so pooling VRAM across `P` GPUs reduces
+/// cold-expert host misses monotonically down to `0` once all experts fit.
+fn streamed_moe_miss_seconds(
+    model: &ModelGeometry,
+    spare_vram_per_rank: &[u64],
+    workload: WorkloadPrior,
+) -> (f64, f64) {
+    let Some(moe) = model.moe.as_ref().filter(|m| {
+        m.streamed_experts
+            && m.candidate_unique_slots == 0
+            && m.routed_experts > 0
+            && m.selected_experts > 0
+            && m.expert_bytes > 0
+    }) else {
+        return (0.0, 0.0);
+    };
+    let p = spare_vram_per_rank.len() as u64;
+    if p == 0 {
+        return (0.0, 0.0);
+    }
+    let total_routed = model
+        .layers
+        .saturating_mul(moe.routed_experts)
+        .saturating_mul(moe.expert_bytes);
+    if total_routed == 0 {
+        return (0.0, 0.0);
+    }
+    let rank_routed = total_routed.div_ceil(p);
+    let total_cached: u64 = spare_vram_per_rank
+        .iter()
+        .map(|&s| s.min(rank_routed))
+        .fold(0u64, u64::saturating_add)
+        .min(total_routed);
+    let miss_frac = (1.0 - (total_cached as f64 / total_routed as f64)).clamp(0.0, 1.0);
+    if miss_frac <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let k = moe.selected_experts.min(moe.routed_experts) as f64;
+    let e_total = moe.routed_experts as f64;
+    let layers = model.layers as f64;
+    let expert_b = moe.expert_bytes as f64;
+    let active_dec_bytes = layers * k * expert_b;
+    let prefill_rows = workload.prefill_rows.max(1);
+    let p_hit = (k / e_total).clamp(0.0, 1.0);
+    let active_pre_bytes =
+        layers * e_total * binomial_prob_positive(prefill_rows, p_hit) * expert_b;
+    (
+        (active_dec_bytes * miss_frac) / STREAMED_HOST_PCIE_BYTES_PER_SEC,
+        (active_pre_bytes * miss_frac) / STREAMED_HOST_PCIE_BYTES_PER_SEC,
+    )
+}
+
+/// Unsharded `(bytes, row_flops)` replicated across every rank under baseline
+/// tensor parallelism before optional recurrent head-sharding (`tied_embeddings`
+/// full output table plus replicated `GatedDelta` recurrent mixers).
+fn replicated_baseline_work(model: &ModelGeometry) -> (f64, f64) {
+    let mut unsharded_bytes = 0.0f64;
+    let mut unsharded_flops = 0.0f64;
+    if model.tied_embeddings {
+        let lm_b = model.lm_head_bytes() as f64;
+        unsharded_bytes += lm_b;
+        unsharded_flops += 2.0 * (model.vocab as f64 * model.hidden as f64);
+    }
+    if let Some(rec) = &model.recurrent {
+        let rec_b = rec.total_sharded_weight_bytes as f64;
+        let rec_params = rec_b / model.weight_bytes_per_elem.max(0.125);
+        unsharded_bytes += rec_b;
+        unsharded_flops += 2.0 * rec_params + rec.total_state_flops_per_row as f64;
+    }
+    (unsharded_bytes, unsharded_flops)
+}
+
 fn break_even_single(
     devices: &[DeviceCapability],
     rank0_idx: usize,
@@ -1768,11 +1860,20 @@ fn break_even_single(
     let single_gpu_fits = vram_weights
         .checked_add(target_kv_budget_bytes)
         .is_some_and(|need| need <= rank0.vram_available_bytes);
+    let single_spare = if single_gpu_fits {
+        rank0
+            .vram_available_bytes
+            .saturating_sub(vram_weights.saturating_add(target_kv_budget_bytes))
+    } else {
+        0
+    };
+    let (miss_dec_s, miss_pre_s) = streamed_moe_miss_seconds(model, &[single_spare], workload);
     let single_gpu_decode_seconds =
-        roofline_seconds(dec_bytes, dec_flops, 1, rank0) + rank0.launch_overhead_seconds;
+        roofline_seconds(dec_bytes, dec_flops, 1, rank0) + rank0.launch_overhead_seconds + miss_dec_s;
     let single_gpu_prefill_seconds =
         roofline_seconds(pre_bytes, pre_flops, prefill_rows, rank0)
-            + rank0.launch_overhead_seconds;
+            + rank0.launch_overhead_seconds
+            + miss_pre_s;
 
     BreakEvenAnalysis {
         single_gpu_device: rank0_idx,
@@ -1826,6 +1927,16 @@ pub fn break_even(
     let active_caps: Vec<&DeviceCapability> = ordered_indices.iter().map(|&i| &devices[i]).collect();
     let sum_bw: f64 = active_caps.iter().map(|d| d.bandwidth_bytes_per_sec).sum();
     let sum_flops: f64 = active_caps.iter().map(|d| d.compute_flops_per_sec).sum();
+    let min_bw: f64 = active_caps
+        .iter()
+        .map(|d| d.bandwidth_bytes_per_sec)
+        .fold(f64::INFINITY, f64::min)
+        .max(1.0);
+    let min_flops: f64 = active_caps
+        .iter()
+        .map(|d| d.compute_flops_per_sec)
+        .fold(f64::INFINITY, f64::min)
+        .max(1.0);
     let max_launch = active_caps
         .iter()
         .map(|d| d.launch_overhead_seconds)
@@ -1838,18 +1949,41 @@ pub fn break_even(
         * link.allreduce_rows_seconds(prefill_rows, model.hidden, model.activation_bytes_per_elem);
     let exposed_submit_seconds = link.exposed_submit_overhead_seconds;
 
+    // Amdahl's Law: replicated weights (tied output table, replicated recurrent
+    // mixers) execute in full on the critical rank instead of scaling by 1/P.
+    let (base_unsharded_b, base_unsharded_f) = replicated_baseline_work(model);
+    let unsharded_dec_b = base_unsharded_b.min(dec_bytes);
+    let sharded_dec_b = (dec_bytes - unsharded_dec_b).max(0.0);
+    let unsharded_dec_f = base_unsharded_f.min(dec_flops);
+    let sharded_dec_f = (dec_flops - unsharded_dec_f).max(0.0);
+
     // Optimal bandwidth-weighted decode compute time across P devices.
-    let multi_decode_compute = (dec_bytes / sum_bw).max(dec_flops / sum_flops) + max_launch;
+    let multi_decode_compute = (unsharded_dec_b / min_bw + sharded_dec_b / sum_bw)
+        .max(unsharded_dec_f / min_flops + sharded_dec_f / sum_flops)
+        + max_launch;
     let multi_gpu_decode_seconds =
         multi_decode_compute + decode_comm_seconds + exposed_submit_seconds;
 
     // Optimal roofline-weighted prefill compute time across P devices.
+    let unsharded_pre_b = base_unsharded_b.min(pre_bytes);
+    let sharded_pre_b = (pre_bytes - unsharded_pre_b).max(0.0);
+    let unsharded_pre_f = base_unsharded_f.min(pre_flops);
+    let sharded_pre_f = (pre_flops - unsharded_pre_f).max(0.0);
+    let unsharded_pre_s = if unsharded_pre_b > 0.0 || unsharded_pre_f > 0.0 {
+        active_caps
+            .iter()
+            .map(|d| roofline_seconds(unsharded_pre_b, unsharded_pre_f, prefill_rows, d))
+            .fold(0.0f64, f64::max)
+    } else {
+        0.0
+    };
     let multi_prefill_compute = multi_device_roofline_seconds(
-        pre_bytes,
-        pre_flops,
+        sharded_pre_b,
+        sharded_pre_f,
         prefill_rows,
         &active_caps,
-    ) + max_launch;
+    ) + unsharded_pre_s
+        + max_launch;
     let multi_gpu_prefill_seconds =
         multi_prefill_compute + prefill_comm_seconds + exposed_submit_seconds;
 
@@ -1862,19 +1996,14 @@ pub fn break_even(
             .is_some_and(|need| need <= d.vram_available_bytes)
     });
 
-    // Replicated DP prefill splits independent prompts/chunks across GPUs with 0 AllReduces.
-    let replicated_prefill_seconds =
-        full_model_overlap_fits.then_some(multi_prefill_compute + exposed_submit_seconds);
-
-    let best_multi_prefill = replicated_prefill_seconds
-        .map_or(multi_gpu_prefill_seconds, |rep| {
-            rep.min(multi_gpu_prefill_seconds)
-        });
+    // Single-prompt prefill always executes tensor-parallel collectives across
+    // ranks; do not credit unimplemented 0-AllReduce replicated DP prefill.
+    let replicated_prefill_seconds = None;
 
     let prefer_multi_gpu_decode = !single_gpu_fits
         || multi_gpu_decode_seconds < single_gpu_decode_seconds;
     let prefer_multi_gpu_prefill = !single_gpu_fits
-        || best_multi_prefill < single_gpu_prefill_seconds;
+        || multi_gpu_prefill_seconds < single_gpu_prefill_seconds;
 
     BreakEvenAnalysis {
         single_gpu_device: rank0_idx,
@@ -2767,14 +2896,27 @@ fn evaluate_candidate_with_modes(
                 input.workload,
             )
         }
-        Some(link_curve) => break_even(
-            &input.devices,
-            active_devices,
-            link_curve,
-            &input.model,
-            input.target_kv_budget_bytes,
-            input.workload,
-        ),
+        Some(link_curve) => {
+            let mut multi_be = break_even(
+                &input.devices,
+                active_devices,
+                link_curve,
+                &input.model,
+                input.target_kv_budget_bytes,
+                input.workload,
+            );
+            let (miss_dec_s, miss_pre_s) =
+                streamed_moe_miss_seconds(&input.model, &spare_vram_per_rank, input.workload);
+            if miss_dec_s > 0.0 || miss_pre_s > 0.0 {
+                multi_be.multi_gpu_decode_seconds += miss_dec_s;
+                multi_be.multi_gpu_prefill_seconds += miss_pre_s;
+                multi_be.prefer_multi_gpu_decode = !multi_be.single_gpu_fits
+                    || multi_be.multi_gpu_decode_seconds < multi_be.single_gpu_decode_seconds;
+                multi_be.prefer_multi_gpu_prefill = !multi_be.single_gpu_fits
+                    || multi_be.multi_gpu_prefill_seconds < multi_be.single_gpu_prefill_seconds;
+            }
+            multi_be
+        }
     };
 
     // Single per-rank spare-VRAM balance shared across ALL optional consumers
@@ -2881,7 +3023,13 @@ fn evaluate_candidate_with_modes(
     //     double-spend bytes already claimed by FFN overlap or funded MoE entries.
     let mut full_model_overlap_funded = false;
     let mut full_kv_replicated_on_decode_rank = p == 1 || attention_placement.kv_replicated;
-    if p > 1 && be.full_model_overlap_fits && expert_owned_partition.is_none() {
+    let allow_full_model_overlap = norm_pre > norm_dec
+        || link.is_some_and(|l| l.interconnect == InterconnectKind::NvLink);
+    if p > 1
+        && be.full_model_overlap_fits
+        && expert_owned_partition.is_none()
+        && allow_full_model_overlap
+    {
         let resident_weights = input.model.resident_weight_bytes();
         let need_extra_weights: Vec<u64> = (0..p)
             .map(|r| {
@@ -4265,9 +4413,12 @@ mod tests {
         assert_eq!(plan.sublayers.attention.q_head_ranges[1].len(), 16);
     }
 
-    /// Small 8B Q4 model on 2x RTX 5090 with realistic HostStaged latency:
-    /// - Decode (M=1): `2L * t_ar + submit_overhead` exceeds bandwidth gain -> 1-GPU decode (0 ARs)
-    /// - Prefill (M=2048): 100%-overlap fits -> 2-GPU prefill wins cleanly!
+    /// Small 8B Q4 model on 2x RTX 5090:
+    /// - Over HostStaged (`24.69 GB/s` prefill): BOTH decode AND real TP prefill
+    ///   (with AllReduces) are slower than 1x 5090 (419 TFLOP/s), so `P = 1` wins!
+    /// - Over a high-bandwidth prefill link (`200 GB/s`) with high decode latency
+    ///   (`22 us`): real TP prefill beats 1 GPU while decode still prefers 1 GPU ->
+    ///   `FullModelOverlap` funds rank-0 decode (0 ARs) + 2-GPU sharded prefill.
     /// - Also verifies two-regime `LinkCurve::seconds` on each side of `128 KiB`.
     #[test]
     fn small_8b_break_even_chooses_single_gpu_decode_and_multi_gpu_prefill() {
@@ -4275,7 +4426,7 @@ mod tests {
         let model = ModelGeometry::dense(4096, 14336, 8, 32, 32, 128256, 0.5625, 256);
         // Decode regime (<= 128 KiB): 22 us/AR -> 64 * 22 us = 1.41 ms > 1.25 ms BW gain on 2x 5090.
         // Prefill regime (> 128 KiB): 25 us + payload / 24.69 GB/s.
-        let link = LinkCurve::two_regime(
+        let host_link = LinkCurve::two_regime(
             InterconnectKind::HostStaged,
             LINK_REGIME_CROSSOVER_BYTES,
             LinkRegime::new(22e-6, 12e9),
@@ -4285,20 +4436,45 @@ mod tests {
 
         // Verify two-regime crossover pricing: M=1 (8 KiB <= 128 KiB) uses decode_regime;
         // M=2048 (16 MiB > 128 KiB) uses prefill_regime.
-        let ar_m1 = link.allreduce_rows_seconds(1, model.hidden, model.activation_bytes_per_elem);
+        let ar_m1 = host_link.allreduce_rows_seconds(1, model.hidden, model.activation_bytes_per_elem);
         let ar_m2048 =
-            link.allreduce_rows_seconds(2048, model.hidden, model.activation_bytes_per_elem);
+            host_link.allreduce_rows_seconds(2048, model.hidden, model.activation_bytes_per_elem);
         assert!((ar_m1 - (22e-6 + 8192.0 / 12e9)).abs() < 1e-12);
         assert!((ar_m2048 - (25e-6 + (2048.0 * 8192.0) / 24.69e9)).abs() < 1e-12);
 
-        let plan = solve_placement(&PlacementInput::two_device(
+        // Over HostStaged 24.69 GB/s, neither decode nor real TP prefill beats 1x 5090 -> P=1.
+        let host_plan = solve_placement(&PlacementInput::two_device(
             [rtx_5090(32), rtx_5090(32)],
-            link,
+            host_link,
             model.clone(),
             2 * GIB,
             WorkloadPrior::default(),
         ))
-        .expect("8B on 2x 5090 should be feasible");
+        .expect("8B on 2x 5090 HostStaged should be feasible");
+        assert!(
+            host_plan.is_single_device(),
+            "8B on 2x 5090 HostStaged must stay P=1 without phantom 0-AR DP prefill, got {:?}",
+            host_plan.active_devices
+        );
+
+        // With high prefill link bandwidth (200 GB/s), real TP prefill strictly beats 1 GPU
+        // while high decode latency (22 us) still prefers 1-GPU decode -> FullModelOverlap funds
+        // rank-0 decode + 2-GPU sharded prefill.
+        let fast_prefill_link = LinkCurve::two_regime(
+            InterconnectKind::NvLink,
+            LINK_REGIME_CROSSOVER_BYTES,
+            LinkRegime::new(22e-6, 12e9),
+            LinkRegime::new(25e-6, 200e9),
+            20e-6,
+        );
+        let plan = solve_placement(&PlacementInput::two_device(
+            [rtx_5090(32), rtx_5090(32)],
+            fast_prefill_link,
+            model.clone(),
+            2 * GIB,
+            WorkloadPrior::default(),
+        ))
+        .expect("8B on 2x 5090 fast-prefill should be feasible");
 
         assert!(plan.break_even.single_gpu_fits);
         assert!(plan.break_even.full_model_overlap_fits);
@@ -4504,9 +4680,9 @@ mod tests {
             link.exposed_submit_overhead_seconds
         );
 
-        // Case B: Full weights fit on both GPUs (`full_model_overlap_funded == true`),
-        // but rank 0 only has VRAM for full weights + HALF KV (not 100% KV) ->
-        // still CANNOT drop peer rank on decode!
+        // Case B: Full weights fit on both GPUs, but rank 0 only has VRAM for
+        // full weights + HALF KV (not 100% KV) -> cannot drop peer rank on decode
+        // and must NOT waste VRAM funding FullModelOverlap with zero realized savings!
         let gpu_weights_plus_half_kv = DeviceCapability {
             vram_available_bytes: model.total_weight_bytes() + GIB + 64 * 1024 * 1024,
             ..rtx_5090(32)
@@ -4521,7 +4697,7 @@ mod tests {
         .expect("replicated-weights / sharded-KV plan should be feasible");
 
         assert_eq!(partial_kv_plan.active_devices.len(), 2);
-        assert!(partial_kv_plan.full_model_overlap_funded);
+        assert!(!partial_kv_plan.full_model_overlap_funded);
         assert_eq!(
             partial_kv_plan.decode_active_devices,
             partial_kv_plan.active_devices,
@@ -4718,17 +4894,12 @@ mod tests {
             prefill_rows: 2048,
         };
 
-        // Give each GPU enough VRAM for full weights + 2 GiB KV + 256 MiB slack:
-        // - Pre-debit spare per rank is ~3.5 GiB (enough for full-model replication if MoE didn't exist)
-        // - MoE claims 2 * 512 MiB = 1 GiB per rank FIRST, leaving only ~2.5 GiB
-        // - Remaining spare is NOT enough for both full weight replication (~2.3 GiB) AND rank-0 extra KV (1 GiB),
-        //   nor for full weight replication if we tighten VRAM to `total_weights + 1 GiB (sharded KV) + 512 MiB`!
-        let total_weights = model.total_weight_bytes();
         // Each GPU has `total_weights + 1 GiB (its half of 2 GiB KV) + 256 MiB`:
         // - Mandatory per rank: ~half_weights + 1 GiB KV
         // - Pre-debit spare per rank: ~half_weights + 256 MiB (would fit full weights if MoE weren't debited!)
         // - After MoE debits 2 * 512 MiB = 1 GiB per rank, remaining spare is ~half_weights - 768 MiB < half_weights!
         // - Therefore FullModelOverlap MUST NOT be funded (no double-spending)!
+        let total_weights = model.total_weight_bytes();
         let tight_vram = total_weights + GIB + 256 * MIB;
         let gpu = DeviceCapability {
             vram_available_bytes: tight_vram,
@@ -4759,14 +4930,15 @@ mod tests {
             !plan.full_model_overlap_funded,
             "FullModelOverlap must NOT double-spend spare VRAM already debited by funded MoE entries"
         );
-        let full_overlap_entry = plan
+        for entry in plan
             .spare_vram
             .entries()
             .iter()
-            .find(|e| e.kind == SpareVramKind::FullModelOverlap)
-            .expect("FullModelOverlap candidate should be recorded as unfunded");
-        assert!(!full_overlap_entry.funded);
-        assert!(full_overlap_entry.per_rank_bytes.is_empty());
+            .filter(|e| e.kind == SpareVramKind::FullModelOverlap)
+        {
+            assert!(!entry.funded);
+            assert!(entry.per_rank_bytes.is_empty());
+        }
 
         // Per-rank total (mandatory weights + mandatory KV + funded spare debits) <= physical VRAM.
         for r in 0..2 {
@@ -4857,7 +5029,7 @@ mod tests {
             InterconnectKind::NvLink,
             LINK_REGIME_CROSSOVER_BYTES,
             LinkRegime::new(22e-6, 12e9),
-            LinkRegime::new(25e-6, 24.69e9),
+            LinkRegime::new(25e-6, 200e9),
             20e-6,
         );
 
@@ -5696,8 +5868,10 @@ mod tests {
         );
         assert_eq!(plan_no_room.decode_active_devices.len(), 2);
 
-        // Once each GPU has >= resident_total + 2 GiB KV, FullModelOverlap CAN be funded
-        // and charges full MoE replication.
+        // Once each GPU has >= resident_total + 2 GiB KV, `full_model_overlap_fits`
+        // holds against the true resident MoE footprint (never against tiny placeholder
+        // dense `total_weight_bytes()`), and ExpertOwned / sharded prefill still wins
+        // cleanly without phantom 0-AR replicated prefill!
         let roomy = solve_placement(&PlacementInput::two_device(
             [rtx_5090(24), rtx_5090(24)],
             link,
@@ -5707,10 +5881,10 @@ mod tests {
         ))
         .expect("2x 24 GiB fits full MoE replication");
         assert!(roomy.break_even.full_model_overlap_fits);
-        assert!(roomy.full_model_overlap_funded);
-        assert_eq!(
-            roomy.device_weight_bytes[0] + roomy.device_overlap_bytes[0],
-            resident_total
+        assert_eq!(roomy.active_devices.len(), 2);
+        assert!(
+            roomy.device_weight_bytes[0] + roomy.device_overlap_bytes[0] <= resident_total,
+            "per-rank weights + overlap must stay within resident MoE total"
         );
     }
 
@@ -5887,5 +6061,301 @@ mod tests {
             .map(|hits| hypergeometric_pmf(1_000_000_000, 500_000_000, 8, hits))
             .sum();
         assert!((sum_prob - 1.0).abs() < 1e-12);
+    }
+
+    fn four_gpu_links(kind: InterconnectKind) -> BTreeMap<Vec<usize>, LinkCurve> {
+        let curve_for = |p: usize| -> LinkCurve {
+            let pf = p as f64;
+            let ring_eff = pf / (2.0 * (pf - 1.0));
+            match kind {
+                InterconnectKind::NvLink => LinkCurve::single_regime(
+                    InterconnectKind::NvLink,
+                    4e-6 * (1.0 + 0.5 * (pf - 2.0)),
+                    200e9 * ring_eff,
+                    8e-6 * (1.0 + 0.25 * (pf - 2.0)),
+                ),
+                InterconnectKind::PcieP2p => LinkCurve::two_regime(
+                    InterconnectKind::PcieP2p,
+                    LINK_REGIME_CROSSOVER_BYTES,
+                    LinkRegime::new(14e-6 * (pf - 1.0), 20e9 * ring_eff),
+                    LinkRegime::new(18e-6 * (pf - 1.0), 24e9 * ring_eff),
+                    15e-6 * (pf / 2.0),
+                ),
+                InterconnectKind::HostStaged => LinkCurve::two_regime(
+                    InterconnectKind::HostStaged,
+                    LINK_REGIME_CROSSOVER_BYTES,
+                    LinkRegime::new(20e-6 * (pf - 1.0), 12e9 * (2.0 / pf)),
+                    LinkRegime::new(24e-6 * (pf - 1.0), 14e9 * (2.0 / pf)),
+                    18e-6 * (pf / 2.0),
+                ),
+            }
+        };
+        let mut links = BTreeMap::new();
+        for group in [
+            vec![0, 1],
+            vec![0, 2],
+            vec![0, 3],
+            vec![1, 2],
+            vec![1, 3],
+            vec![2, 3],
+            vec![0, 1, 2],
+            vec![0, 1, 3],
+            vec![0, 2, 3],
+            vec![1, 2, 3],
+            vec![0, 1, 2, 3],
+        ] {
+            let p = group.len();
+            links.insert(group, curve_for(p));
+        }
+        links
+    }
+
+    /// BUG-049 (Half A): Small dense models (e.g. Qwen3.5-4B ~3.7 GB) on 4x24 GiB
+    /// PCIe GPUs MUST select P=1 (single GPU), never over-sharding across all 4
+    /// PCIe GPUs via phantom 0-AllReduce replicated prefill.
+    #[test]
+    fn automesh_4x_24gb_pcie_small_dense_4b_selects_single_gpu() {
+        let devs = vec![rtx_3090(24), rtx_3090(24), rtx_3090(24), rtx_3090(24)];
+
+        // Qwen3.5-4B hybrid geometry (~3.67 GB total, 32 layers: 24 GatedDelta + 8 Attn, tied embeddings).
+        let mut qwen4b = ModelGeometry::dense(2560, 9216, 4, 16, 32, 248_320, 0.90, 256);
+        qwen4b.head_dim = Some(256);
+        qwen4b.tied_embeddings = true;
+        qwen4b.recurrent = Some(RecurrentGeometry {
+            layers: 24,
+            key_heads: 16,
+            value_heads: 32,
+            width: 128,
+            tiled: true,
+            uniform: true,
+            total_sharded_weight_bytes: 24 * 32 * 1024 * 1024,
+            total_sharded_state_bytes: 24 * 2 * 1024 * 1024,
+            total_state_flops_per_row: 24 * 2 * 32 * 128 * 128,
+        });
+
+        let plan_host = solve_placement(&PlacementInput {
+            devices: devs.clone(),
+            group_links: four_gpu_links(InterconnectKind::HostStaged),
+            model: qwen4b.clone(),
+            target_kv_budget_bytes: 512 * 1024 * 1024,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("qwen3.5-4b on 4x3090 HostStaged should succeed");
+        assert!(
+            plan_host.is_single_device(),
+            "qwen3.5-4b (~3.7 GB) on 4x24GB PCIe HostStaged MUST select P=1, got active={:?}",
+            plan_host.active_devices
+        );
+        assert_eq!(plan_host.active_devices, vec![0]);
+
+        // Even on pure dense 4B (~2.1 GB Q4_K, tied embeddings), HostStaged P=4 must never win;
+        // and P=1 wins cleanly when decode & prefill collectives outweigh sharding gain.
+        let mut pure_4b = ModelGeometry::dense(2560, 9216, 4, 16, 32, 248_320, 0.5625, 256);
+        pure_4b.head_dim = Some(256);
+        pure_4b.tied_embeddings = true;
+        let plan_pure = solve_placement(&PlacementInput {
+            devices: devs.clone(),
+            group_links: four_gpu_links(InterconnectKind::HostStaged),
+            model: pure_4b,
+            target_kv_budget_bytes: 512 * 1024 * 1024,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("pure 4B on 4x3090 HostStaged should succeed");
+        assert!(
+            plan_pure.is_single_device(),
+            "pure 4B on 4x24GB HostStaged must select P=1, got active={:?}",
+            plan_pure.active_devices
+        );
+
+        // Contrast: on 4x NVLink (200 GB/s, 4 us), multi-GPU genuinely beats P=1.
+        let plan_nvlink = solve_placement(&PlacementInput {
+            devices: devs,
+            group_links: four_gpu_links(InterconnectKind::NvLink),
+            model: qwen4b,
+            target_kv_budget_bytes: 512 * 1024 * 1024,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("qwen3.5-4b on 4x NVLink should succeed");
+        assert!(
+            plan_nvlink.active_devices.len() >= 2,
+            "qwen3.5-4b on 4x NVLink should utilize multi-GPU, got {:?}",
+            plan_nvlink.active_devices
+        );
+    }
+
+    /// BUG-049: Medium dense model (Qwen3.8-27B ~18.5 GB) on 4x24 GiB PCIe
+    /// evaluates P=1..4 subsets and picks the economically optimal subset (not
+    /// blindly forcing P=4 when 4-GPU PCIe latency degrades decode).
+    #[test]
+    fn automesh_4x_24gb_pcie_medium_dense_27b_selects_economical_subset() {
+        let devs = vec![rtx_3090(24), rtx_3090(24), rtx_3090(24), rtx_3090(24)];
+        let mut qwen27b = ModelGeometry::dense(5120, 17408, 4, 24, 64, 248_320, 0.5625, 256);
+        qwen27b.head_dim = Some(256);
+        qwen27b.recurrent = Some(RecurrentGeometry {
+            layers: 48,
+            key_heads: 16,
+            value_heads: 64,
+            width: 128,
+            tiled: true,
+            uniform: true,
+            total_sharded_weight_bytes: 48 * 60 * 1024 * 1024,
+            total_sharded_state_bytes: 48 * 3 * 1024 * 1024,
+            total_state_flops_per_row: 48 * 2 * 64 * 128 * 128,
+        });
+
+        let plan_pcie = solve_placement(&PlacementInput {
+            devices: devs.clone(),
+            group_links: four_gpu_links(InterconnectKind::HostStaged),
+            model: qwen27b.clone(),
+            target_kv_budget_bytes: 4 * GIB,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("qwen3.8-27b on 4x3090 HostStaged should succeed");
+        assert!(
+            (2..=3).contains(&plan_pcie.active_devices.len()),
+            "qwen3.8-27b on 4x24GB PCIe HostStaged should pick P=2 or P=3 (not over-sharded P=4), got {:?}",
+            plan_pcie.active_devices
+        );
+
+        let plan_nvlink = solve_placement(&PlacementInput {
+            devices: devs,
+            group_links: four_gpu_links(InterconnectKind::NvLink),
+            model: qwen27b,
+            target_kv_budget_bytes: 4 * GIB,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("qwen3.8-27b on 4x NVLink should succeed");
+        assert_eq!(
+            plan_nvlink.active_devices.len(),
+            4,
+            "qwen3.8-27b on 4x NVLink should scale to P=4"
+        );
+    }
+
+    /// BUG-049 (Half B): Large MoEs on 4x24 GiB (96 GiB pooled VRAM) MUST pool
+    /// all 4 GPUs:
+    /// - 67.3 GB & 84.5 GB MoE (qwen3.8-flash-next q2/iq3) -> P=4 ExpertOwned Resident
+    /// - 103 GB & 250 GB MoE (glm-5.3-flash / deepseek-v4.1-flash, streamed) -> P=4 Streamed
+    /// - Tiny streamed MoE fitting completely in 1 GPU's spare VRAM -> P=1 (no artificial bias)
+    #[test]
+    fn automesh_4x_24gb_pcie_large_moe_pools_resident_and_streamed_vram() {
+        let devs = vec![rtx_3090(24), rtx_3090(24), rtx_3090(24), rtx_3090(24)];
+        let links = four_gpu_links(InterconnectKind::HostStaged);
+
+        // 1. qwen3.8-flash-next:q2 (~67.3 GB, 48 layers, H=2560, 512 experts, top_k=10)
+        //    With realistic 22 GiB net VRAM per 24 GiB GPU after runtime overhead,
+        //    67.3 GB + 2 GiB KV exceeds 3x22 GiB -> pools all 4 GPUs as ExpertOwned Resident!
+        let devs_net = vec![rtx_3090(22), rtx_3090(22), rtx_3090(22), rtx_3090(22)];
+        let mut qwen_q2 = ModelGeometry::dense(2560, 0, 2, 24, 48, 248_320, 0.34, 256);
+        qwen_q2.head_dim = Some(256);
+        qwen_q2.moe = Some(MoeGeometry::resident(512, 10, 2560, 1024, 0.34));
+        qwen_q2.moe_shared_intermediate = 1024;
+        assert!(
+            qwen_q2.resident_weight_bytes() > 55 * GIB && qwen_q2.resident_weight_bytes() < 75 * GIB,
+            "unexpected qwen_q2 size: {}",
+            qwen_q2.resident_weight_bytes()
+        );
+        let plan_q2 = solve_placement(&PlacementInput {
+            devices: devs_net.clone(),
+            group_links: links.clone(),
+            model: qwen_q2,
+            target_kv_budget_bytes: 2 * GIB,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("67 GB MoE must fit resident across 4x24GB GPUs");
+        assert!(
+            plan_q2.active_devices.len() >= 3,
+            "67 GB MoE must pool multi-GPU VRAM (P=3 or P=4), got {:?}",
+            plan_q2.active_devices
+        );
+        assert!(
+            plan_q2.expert_placement.is_expert_owned(),
+            "67 GB MoE must use ExpertOwned across pooled GPUs, got {:?}",
+            plan_q2.expert_placement
+        );
+
+        // 2. qwen3.8-flash-next:iq3 (~84.5 GB) -> P=4 ExpertOwned Resident
+        let mut qwen_iq3 = ModelGeometry::dense(2560, 0, 2, 24, 48, 248_320, 0.43, 256);
+        qwen_iq3.head_dim = Some(256);
+        qwen_iq3.moe = Some(MoeGeometry::resident(512, 10, 2560, 1024, 0.43));
+        qwen_iq3.moe_shared_intermediate = 1024;
+        let plan_iq3 = solve_placement(&PlacementInput {
+            devices: devs.clone(),
+            group_links: links.clone(),
+            model: qwen_iq3,
+            target_kv_budget_bytes: 2 * GIB,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("84.5 GB MoE must fit resident across 4x24GB GPUs");
+        assert_eq!(plan_iq3.active_devices.len(), 4);
+        assert!(plan_iq3.expert_placement.is_expert_owned());
+
+        // 3. glm-5.3-flash:iq2 (~103 GB > 96 GiB) -> streamed_experts = true pools all 4 GPUs!
+        let mut glm_iq2 = ModelGeometry::dense(4096, 0, 1, 64, 45, 154_880, 0.35, 256);
+        glm_iq2.head_dim = Some(128);
+        let mut glm_moe = MoeGeometry::resident(288, 8, 4096, 1536, 0.35);
+        glm_moe.streamed_experts = true;
+        glm_iq2.moe = Some(glm_moe);
+        glm_iq2.moe_shared_intermediate = 1536;
+        let plan_glm = solve_placement(&PlacementInput {
+            devices: devs.clone(),
+            group_links: links.clone(),
+            model: glm_iq2,
+            target_kv_budget_bytes: 2 * GIB,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("103 GB streamed MoE must succeed across 4x24GB GPUs");
+        assert_eq!(
+            plan_glm.active_devices.len(),
+            4,
+            "103 GB streamed MoE must pool all 4 GPUs' VRAM instead of 1-GPU streamed, got {:?}",
+            plan_glm.active_devices
+        );
+        assert!(plan_glm.break_even.prefer_multi_gpu_decode);
+
+        // 4. deepseek-v4.1-flash:iq2-xxs (~250 GB > 96 GiB) -> streamed_experts = true pools all 4 GPUs!
+        let mut ds_iq2 = ModelGeometry::dense(5120, 0, 1, 64, 40, 129_280, 0.28, 256);
+        ds_iq2.head_dim = Some(128);
+        let mut ds_moe = MoeGeometry::resident(384, 8, 5120, 3584, 0.28);
+        ds_moe.streamed_experts = true;
+        ds_iq2.moe = Some(ds_moe);
+        ds_iq2.moe_shared_intermediate = 2048;
+        let plan_ds = solve_placement(&PlacementInput {
+            devices: devs.clone(),
+            group_links: links.clone(),
+            model: ds_iq2,
+            target_kv_budget_bytes: 2 * GIB,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("250 GB streamed MoE must succeed across 4x24GB GPUs");
+        assert_eq!(
+            plan_ds.active_devices.len(),
+            4,
+            "250 GB streamed MoE must pool all 4 GPUs' VRAM instead of 1-GPU streamed, got {:?}",
+            plan_ds.active_devices
+        );
+        assert!(plan_ds.break_even.prefer_multi_gpu_decode);
+
+        // 5. Small streamed MoE whose routed experts (~4 GiB) already fit 100% in 1 GPU's
+        //    spare VRAM must NOT be artificially forced onto 4 PCIe GPUs.
+        let mut tiny_streamed = ModelGeometry::dense(2048, 0, 2, 16, 24, 65_536, 0.5625, 256);
+        tiny_streamed.head_dim = Some(128);
+        tiny_streamed.tied_embeddings = true;
+        let mut tiny_moe = MoeGeometry::resident(32, 4, 2048, 512, 0.5625);
+        tiny_moe.streamed_experts = true;
+        tiny_streamed.moe = Some(tiny_moe);
+        let plan_tiny = solve_placement(&PlacementInput {
+            devices: devs,
+            group_links: links,
+            model: tiny_streamed,
+            target_kv_budget_bytes: 512 * 1024 * 1024,
+            workload: WorkloadPrior::default(),
+        })
+        .expect("small streamed MoE should succeed");
+        assert!(
+            plan_tiny.is_single_device(),
+            "small streamed MoE fitting in 1 GPU's spare VRAM should pick P=1, got {:?}",
+            plan_tiny.active_devices
+        );
     }
 }

@@ -261,61 +261,7 @@ fn sharded_mesh_unsupported_output_form(
     None
 }
 
-/// Ordered candidate device-index groups (`size >= 2`) to probe for
-/// multi-device link curves.
-///
-/// - Explicit `Mesh` (`auto_mesh == false`) probes only the exact ordered
-///   group `[0, 1, ..., device_count - 1]`.
-/// - `AutoMesh` (`auto_mesh == true`) enumerates viable `k`-of-`N` ordered
-///   subsets so e.g. a 3-device host where only 2 devices have viable links,
-///   or a 5-device host where `[1, 2, 3]` is the viable triple, still exposes
-///   that subset to `solve_placement`. For `N <= 6`, all strictly ascending
-///   subsets of size `2..=N` (at most 57 subsets) are included; for `N > 6`,
-///   all pairs (`C(N, 2)`), all triples (`C(N, 3)`), and prefix groups `0..k`
-///   (`4..=N`) are included without duplicates.
-fn candidate_mesh_groups(device_count: usize, auto_mesh: bool) -> Vec<Vec<usize>> {
-    if device_count < 2 {
-        return Vec::new();
-    }
-    if !auto_mesh || device_count == 2 {
-        return vec![(0..device_count).collect()];
-    }
-    fn push_subsets(
-        start: usize,
-        n: usize,
-        target_len: usize,
-        cur: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-    ) {
-        if cur.len() == target_len {
-            out.push(cur.clone());
-            return;
-        }
-        let remaining = target_len - cur.len();
-        if start + remaining > n {
-            return;
-        }
-        for idx in start..=(n - remaining) {
-            cur.push(idx);
-            push_subsets(idx + 1, n, target_len, cur, out);
-            cur.pop();
-        }
-    }
-    let mut groups = Vec::new();
-    let mut cur = Vec::with_capacity(device_count);
-    if device_count <= 6 {
-        for len in 2..=device_count {
-            push_subsets(0, device_count, len, &mut cur, &mut groups);
-        }
-    } else {
-        push_subsets(0, device_count, 2, &mut cur, &mut groups);
-        push_subsets(0, device_count, 3, &mut cur, &mut groups);
-        for len in 4..=device_count {
-            groups.push((0..len).collect());
-        }
-    }
-    groups
-}
+use crate::planning::candidate_mesh_groups;
 
 /// Measure candidate ordered groups and install every actually measured group
 /// key into `group_links`. Under `auto_mesh`, a failed probe on one subset
