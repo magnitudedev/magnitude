@@ -1554,7 +1554,7 @@ impl ShardedDrafterRuntime {
         domain: crate::ResourceDomainId,
         method: PlannedMethod,
         limits: ResourceLimits,
-        max_seq_len: usize,
+        _max_seq_len: usize,
     ) -> Result<Self, String> {
         let graphs = attested
             .drafter_graphs()
@@ -1566,8 +1566,8 @@ impl ShardedDrafterRuntime {
             );
         }
         let charges = Charges::tally(device);
-        let (head_store, head_bindings) =
-            build_state_store_from_plan(device, head_state_plan, max_seq_len)?;
+        let head_bindings = build_state_store_from_plan(device, head_state_plan)?;
+        let head_store = Rc::clone(&head_bindings);
         let pool = crate::NativeGraphPool::single_tallied(
             domain.clone(),
             graphs.family(),
@@ -1992,7 +1992,6 @@ pub struct ShardedRank {
     streamed_bank_ep: bool,
     own_route_kernel: Option<seismic::NativeKernel<magnitude_kernels::routed_own_routes::Entry>>,
     recurrent_sharded: bool,
-    kv_logical_rows: u64,
     /// Keyed by `(rows, segments_bucket)` so contiguous single-sequence decode
     /// stays at `segments = 1` while multi-sequence fragmented KV histories
     /// automatically use exact multi-span `visible_buf` shapes.
@@ -2922,41 +2921,36 @@ fn bind_weight_port(resident: &ResidentTarget, port: &WeightPort) -> Result<Tens
 fn build_state_store_from_plan(
     device: &Device,
     store_plan: &crate::StateStorePlan,
-    max_seq_len: usize,
-) -> Result<(Rc<StateStore>, magnitude_state::StoreBindings), String> {
+) -> Result<magnitude_state::StoreBindings, String> {
     let charges = Charges::tally(device);
     let pool_charges = PoolCharges::one(&charges);
-    // Use the exact planned `store_plan.granule` so `StateStore`'s per-domain
-    // `slab_rows` matches the `history.slab_rows` compiled into attention
-    // graphs; clamping the granule upward would enlarge `slab_rows` in the
-    // store while kernels still divide by the planned `slab_rows`, indexing
-    // unbacked slab table entries on rows >= planned `slab_rows`.
+    let allocations = device.native_allocations();
+    // Single-owner materialization of `store_plan`: open each pool at the
+    // planned granule and the device's native block size (matching `P = 1`
+    // `DeviceLedgers::open_state_pools_at`), then delegate `StateStore::new`
+    // and full allocation-trace verification to `StateStorePlan::allocate`.
+    // Because `store_plan` owns `context_rows`, `max_advance`, `history`
+    // (including `Shared` at 0 logical rows), `domains`, and `granule`,
+    // `page_bytes <= granule`, `slab_rows`, and `history.rows` match by
+    // construction across every domain kind and KV codec.
     let granule = store_plan.granule;
-    let total_logical_rows = max_seq_len.max(1);
-    let mut sized_domains = Vec::with_capacity(store_plan.history.len());
-    for mut dom in store_plan.history.clone() {
-        dom.logical_rows = total_logical_rows;
-        sized_domains.push(dom);
-    }
-    let required_history_bytes: u64 = store_plan
-        .domains
-        .iter()
-        .map(|d| d.row_bytes.saturating_mul(total_logical_rows as u64))
-        .fold(0u64, u64::saturating_add);
-    let rounded_required = required_history_bytes
-        .saturating_add(granule.saturating_sub(1))
-        .checked_div(granule)
-        .unwrap_or(1)
-        .saturating_mul(granule)
-        .saturating_add(granule.saturating_mul(2));
-    let max_pool_bytes = granule.saturating_mul(64).max(rounded_required);
-    let history_pool = Pool::open(&pool_charges, Contract::DeviceOnly, granule, max_pool_bytes)
-        .map_err(|e| format!("open KV pool: {e}"))?;
+    let history_block = seismic::block_bytes(seismic::BlockSizing {
+        granule,
+        allocations,
+    })
+    .map_err(|e| format!("size KV pool block: {e:?}"))?;
+    let history_pool =
+        Pool::open(&pool_charges, Contract::DeviceOnly, granule, history_block.bytes)
+            .map_err(|e| format!("open KV pool: {e}"))?;
     let recurrent_pool = match store_plan.recurrent_granule {
         Some(rec_granule) => {
-            let rec_max = rec_granule.saturating_mul(16);
+            let rec_block = seismic::block_bytes(seismic::BlockSizing {
+                granule: rec_granule,
+                allocations,
+            })
+            .map_err(|e| format!("size recurrent pool block: {e:?}"))?;
             Some(
-                Pool::open(&pool_charges, Contract::DeviceOnly, rec_granule, rec_max)
+                Pool::open(&pool_charges, Contract::DeviceOnly, rec_granule, rec_block.bytes)
                     .map_err(|e| format!("open recurrent pool: {e}"))?,
             )
         }
@@ -2966,16 +2960,9 @@ fn build_state_store_from_plan(
         history: history_pool,
         recurrent: recurrent_pool,
     };
-    StateStore::new(
-        &charges,
-        pools,
-        total_logical_rows,
-        total_logical_rows,
-        sized_domains,
-        store_plan.recurrent_components.clone(),
-        store_plan.bank_capacity,
-    )
-    .map_err(|e| format!("create StateStore: {e}"))
+    store_plan
+        .allocate(&charges, pools)
+        .map_err(|e| format!("create StateStore: {e}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3045,14 +3032,63 @@ fn clamp_sharded_rank_bank_capacities(rank_inits: &mut [ShardedRankInit]) -> Res
     clamp_state_plan_bank_capacities(plans)
 }
 
+/// Clamp every rank's `target_state` stored history domain capacities down to
+/// the element-wise cross-rank minimum so asymmetric KV-head splits,
+/// heterogeneous per-rank KV budgets, and rank-0 drafter/vision heads satisfy
+/// `MeshStateStore::new`'s cross-rank logical-capacity equality invariant.
+fn clamp_state_plan_history_rows(
+    mut plans: Vec<(usize, &mut StateResourcePlan)>,
+) -> Result<(), String> {
+    let Some((_, first)) = plans.first() else {
+        return Ok(());
+    };
+    let domain_count = first.target_state().domains.len();
+    let mut min_rows: Vec<usize> = first
+        .target_state()
+        .domains
+        .iter()
+        .map(|d| d.rows)
+        .collect();
+    for (rank, plan) in plans.iter().skip(1) {
+        let domains = &plan.target_state().domains;
+        if domains.len() != domain_count {
+            return Err(format!(
+                "rank {rank} has {} stored history domains where rank 0 has {domain_count}",
+                domains.len(),
+            ));
+        }
+        for (min_slot, domain) in min_rows.iter_mut().zip(domains) {
+            *min_slot = (*min_slot).min(domain.rows);
+        }
+    }
+    for (rank, plan) in plans.iter_mut() {
+        let before: Vec<usize> = plan.target_state().domains.iter().map(|d| d.rows).collect();
+        plan.clamp_history_rows(&min_rows)?;
+        if before != min_rows {
+            tracing::info!(
+                rank = *rank,
+                ?before,
+                after = ?min_rows,
+                "clamped sharded rank history domain logical rows to cross-rank minimum"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn clamp_sharded_rank_history_rows(rank_inits: &mut [ShardedRankInit]) -> Result<(), String> {
+    let plans = rank_inits
+        .iter_mut()
+        .map(|init| (init.rank, &mut init.state_plan))
+        .collect();
+    clamp_state_plan_history_rows(plans)
+}
+
 fn build_state_store_for_rank(
     device: &Device,
     state_plan: &StateResourcePlan,
-    max_seq_len: usize,
 ) -> Result<magnitude_state::StoreBindings, String> {
-    let (_store, bindings) =
-        build_state_store_from_plan(device, state_plan.target_state(), max_seq_len)?;
-    Ok(bindings)
+    build_state_store_from_plan(device, state_plan.target_state())
 }
 
 fn pick_head_kernel(
@@ -3336,7 +3372,6 @@ impl ShardedRank {
         init: Box<ShardedRankInit>,
         shard_plan: &MeshShardPlan,
         readout_vocab: RankReadoutVocab,
-        kv_logical_rows: u64,
     ) -> Result<Self, String> {
         let ShardedRankInit {
             rank,
@@ -3438,7 +3473,6 @@ impl ShardedRank {
             streamed_bank_ep,
             own_route_kernel,
             recurrent_sharded,
-            kv_logical_rows,
             graphs: BTreeMap::new(),
             graph_use_epoch: 0,
             max_retained_row_classes: MAX_RETAINED_ROW_CLASSES,
@@ -5428,7 +5462,8 @@ impl ShardedRank {
                     let (attn_topo, attn_nums) = attention_split(&AttentionSite {
                         rows,
                         segments,
-                        history_rows: self.kv_logical_rows,
+                        history_rows: u64::try_from(history.rows)
+                            .map_err(|_| "history rows exceed u64")?,
                         slab_rows: history.slab_rows,
                         history_tiles: 0,
                         shape: attn_shape,
@@ -8565,8 +8600,6 @@ fn validate_sharded_rank_inits(rank_inits: &[ShardedRankInit]) -> Result<(u64, u
 fn load_sharded_ranks(
     rank_inits: Vec<ShardedRankInit>,
     shard_plan: &MeshShardPlan,
-    max_seq_len: usize,
-    kv_logical_rows: u64,
 ) -> Result<(Vec<magnitude_state::StoreBindings>, Vec<ShardedRank>), String> {
     let p = rank_inits.len();
     let mut store_bindings = Vec::with_capacity(p);
@@ -8574,14 +8607,9 @@ fn load_sharded_ranks(
     for init in rank_inits {
         let init = Box::new(init);
         let readout_vocab = init.readout_vocab;
-        let bindings = build_state_store_for_rank(&init.device, &init.state_plan, max_seq_len)?;
+        let bindings = build_state_store_for_rank(&init.device, &init.state_plan)?;
         store_bindings.push(bindings);
-        ranks.push(ShardedRank::load(
-            init,
-            shard_plan,
-            readout_vocab,
-            kv_logical_rows,
-        )?);
+        ranks.push(ShardedRank::load(init, shard_plan, readout_vocab)?);
     }
     Ok((store_bindings, ranks))
 }
@@ -10756,10 +10784,12 @@ impl ShardedMeshExecutor {
         let (hidden, vocab) = validate_sharded_rank_inits(&rank_inits)?;
         shard_plan.clamp_vocab(vocab);
         clamp_sharded_rank_bank_capacities(&mut rank_inits)?;
+        clamp_sharded_rank_history_rows(&mut rank_inits)?;
 
-        let kv_logical_rows = max_seq_len.max(64) as u64;
-        let (store_bindings, ranks) =
-            load_sharded_ranks(rank_inits, &shard_plan, max_seq_len, kv_logical_rows)?;
+        let store_context_rows = rank_inits[0].state_plan.target_state().context_rows;
+        let effective_max_seq_len = max_seq_len.max(1).min(store_context_rows);
+
+        let (store_bindings, ranks) = load_sharded_ranks(rank_inits, &shard_plan)?;
         let mesh_state =
             MeshStateStore::new(store_bindings).map_err(|e| format!("create MeshStateStore: {e}"))?;
         let ngram_max_context = crate::operators::row_rules(&ranks[0].definition.decoder)
@@ -10808,7 +10838,7 @@ impl ShardedMeshExecutor {
             launch_pool: RankLaunchPool::try_new(p),
             hidden,
             vocab,
-            max_seq_len,
+            max_seq_len: effective_max_seq_len,
             quarantined: false,
             fail_next_launch: None,
             fail_next_direct_after_external_ops: None,
@@ -23162,8 +23192,8 @@ mod tests {
         assert_eq!(plan_r0.target_state().bank_capacity, cap_r1);
         assert_eq!(plan_r1.target_state().bank_capacity, cap_r1);
 
-        let b0 = build_state_store_for_rank(&dev0, &plan_r0, 64).expect("rank 0 StateStore");
-        let b1 = build_state_store_for_rank(&dev1, &plan_r1, 64).expect("rank 1 StateStore");
+        let b0 = build_state_store_for_rank(&dev0, &plan_r0).expect("rank 0 StateStore");
+        let b1 = build_state_store_for_rank(&dev1, &plan_r1).expect("rank 1 StateStore");
         MeshStateStore::new(vec![b0, b1]).expect("clamped ranks satisfy MeshStateStore invariant");
     }
 
@@ -23218,5 +23248,533 @@ mod tests {
             ),
             WholePrefillCacheDecision::AllHit
         );
+    }
+
+    fn hybrid_gated_delta_attention_def(
+        attn_layers: usize,
+        delta_layers: usize,
+        kv_heads: u64,
+        q_heads: u64,
+        head_width: u64,
+        context_limit: u64,
+    ) -> ModelDefinition {
+        use magnitude_family_contracts::{
+            Attention, AttentionGate, AttentionSinks, Block, GateFunction, GateProjection,
+            GatedDelta, HeadNorm, HistoryRows, HistorySource, InputNorm, MediaRowAttention,
+            Operator, OutputForm, OutputProjection, ProjectedRows, QueryKeys, QueryProjection,
+            RecurrentDecay, RecurrentGate, RecurrentHeadMapping, RmsNorm, Rotary, RowProducer,
+            RowRounding, Sublayer, TokenDomain, ValueNorm, ValueSource, WeightDescriptor,
+        };
+        let mut def = crate::planning::fixtures::fixture_definition();
+        let hidden = def.decoder.hidden;
+        def.decoder.context_limit = context_limit;
+        let desc = |name: String, shape: &[u64]| WeightDescriptor {
+            name,
+            shape: shape.to_vec(),
+            transforms: Vec::new(),
+        };
+        let rms = |name: String, w: u64| RmsNorm {
+            weight: desc(name, &[w]),
+            epsilon: 1e-6,
+        };
+        let ffn_template = def.decoder.blocks[0].sublayers[1].clone();
+        let mut blocks = Vec::with_capacity(attn_layers + delta_layers);
+        let state = 64u64;
+        let (rec_k, rec_v) = (1u64, 4u64);
+        let rec_channels = (2 * rec_k + rec_v) * state;
+        for idx in 0..(attn_layers + delta_layers) {
+            let mixer = if idx < delta_layers {
+                Operator::GatedDelta(Box::new(GatedDelta {
+                    convolution_width: 4,
+                    key_heads: rec_k,
+                    value_heads: rec_v,
+                    width: state,
+                    head_mapping: RecurrentHeadMapping::Tiled,
+                    query_key_value: desc(format!("blk.{idx}.attn_qkv"), &[rec_channels, hidden]),
+                    beta: desc(format!("blk.{idx}.ssm_beta"), &[rec_v, hidden]),
+                    convolution: desc(format!("blk.{idx}.ssm_conv1d"), &[rec_channels, 4]),
+                    decay: RecurrentDecay::PerHead {
+                        alpha: desc(format!("blk.{idx}.ssm_alpha"), &[rec_v, hidden]),
+                        time_bias: desc(format!("blk.{idx}.ssm_dt"), &[rec_v]),
+                        decay: desc(format!("blk.{idx}.ssm_a"), &[rec_v]),
+                    },
+                    key_norm_epsilon: 1e-6 * state as f64,
+                    norm: rms(format!("blk.{idx}.ssm_norm"), state),
+                    output_gate: RecurrentGate {
+                        projection: GateProjection::Full(desc(
+                            format!("blk.{idx}.attn_gate"),
+                            &[rec_v * state, hidden],
+                        )),
+                        function: GateFunction::Sigmoid,
+                    },
+                    output: desc(format!("blk.{idx}.ssm_out"), &[hidden, rec_v * state]),
+                }))
+            } else {
+                Operator::Attention(Box::new(Attention {
+                    heads: q_heads,
+                    kv_heads,
+                    width: head_width,
+                    query: QueryProjection::Full(desc(
+                        format!("blk.{idx}.attn_q"),
+                        &[2 * q_heads * head_width, hidden],
+                    )),
+                    query_keys: QueryKeys::Direct,
+                    gate: AttentionGate::Interleaved {
+                        function: GateFunction::Sigmoid,
+                    },
+                    query_norm: HeadNorm::Rms(rms(format!("blk.{idx}.attn_q_norm"), head_width)),
+                    history: vec![HistorySource::visible(HistoryRows::Own(
+                        RowProducer::Projected(ProjectedRows {
+                            key: desc(
+                                format!("blk.{idx}.attn_k"),
+                                &[kv_heads * head_width, hidden],
+                            ),
+                            value: ValueSource::Projected(desc(
+                                format!("blk.{idx}.attn_v"),
+                                &[kv_heads * head_width, hidden],
+                            )),
+                            key_norm: HeadNorm::Rms(rms(
+                                format!("blk.{idx}.attn_k_norm"),
+                                head_width,
+                            )),
+                            value_norm: ValueNorm::None,
+                            key_conv: None,
+                            value_conv: None,
+                            domain: TokenDomain::Token,
+                            rounding: RowRounding::None,
+                        }),
+                    ))],
+                    rotary: Rotary::Interleaved {
+                        width: head_width / 2,
+                        base: 10_000.0,
+                        sections: vec![head_width / 4],
+                        axis_pattern: vec![0],
+                    },
+                    relative_bias: None,
+                    scale: 1.0 / (head_width as f64).sqrt(),
+                    log_scale: None,
+                    media_rows: MediaRowAttention::Causal,
+                    sinks: AttentionSinks::None,
+                    output: OutputProjection::Full(desc(
+                        format!("blk.{idx}.attn_output"),
+                        &[hidden, q_heads * head_width],
+                    )),
+                }))
+            };
+            blocks.push(Block {
+                transition: None,
+                sublayers: vec![
+                    Sublayer {
+                        input: InputNorm::Rms(rms(format!("blk.{idx}.attn_norm"), hidden)),
+                        op: mixer,
+                        post_conv: None,
+                        output: OutputForm::Residual,
+                    },
+                    ffn_template.clone(),
+                ],
+            });
+        }
+        def.decoder.blocks = blocks;
+        def
+    }
+
+    #[test]
+    fn sharded_state_store_qwen35_4b_and_qwen38_27b_contexts_and_ranks() {
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let devices: Vec<Device> = (0..4)
+            .map(|_| {
+                crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+                    .expect("open CPU rank")
+            })
+            .collect();
+
+        // Model shapes mirroring Qwen3.5-4B (8 full attn + 24 GatedDelta, 4 KV heads,
+        // head_dim=256) and Qwen3.8-27B (16 full attn + 48 GatedDelta, 4 KV heads,
+        // head_dim=256) across 32K, 64K, and 262K context, both compressed
+        // (`AffineK8V4`, where `causal_rows_use_cache() == true` previously doubled
+        // `page_rows` past `store_plan.granule`) and `Dense`, across P = 2, 3, 4.
+        let model_specs: &[(&str, usize, usize, u64)] = &[
+            ("qwen3.5-4b", 8, 24, 16),
+            ("qwen3.8-27b", 16, 48, 24),
+        ];
+        let contexts: &[u64] = &[32_768, 65_536, 262_144];
+        let codecs: &[KvCodec] = &[KvCodec::AffineK8V4, KvCodec::Dense];
+        let max_rows = 2048u64;
+
+        for &(label, attn_layers, delta_layers, total_q_heads) in model_specs {
+            for &context_limit in contexts {
+                for &codec in codecs {
+                    for p in [2usize, 3, 4] {
+                        // Partition 4 KV heads across P ranks (asymmetric 2+1+1 for P=3)
+                        // and give heterogeneous per-rank KV budgets so cross-rank
+                        // history-row + bank-capacity reconciliation is exercised too.
+                        let kv_splits: Vec<u64> = match p {
+                            2 => vec![2, 2],
+                            3 => vec![2, 1, 1],
+                            4 => vec![1, 1, 1, 1],
+                            _ => unreachable!(),
+                        };
+                        let mut plans = Vec::with_capacity(p);
+                        for (rank, &rank_kv_heads) in kv_splits.iter().enumerate() {
+                            let rank_q_heads =
+                                ((total_q_heads / 4) * rank_kv_heads).max(rank_kv_heads);
+                            let sharded_def = hybrid_gated_delta_attention_def(
+                                attn_layers,
+                                delta_layers,
+                                rank_kv_heads,
+                                rank_q_heads,
+                                256,
+                                context_limit,
+                            );
+                            let manifest =
+                                crate::planning::fixtures::fixture_manifest(&sharded_def);
+                            let load = ModelLoadPlan::derive(
+                                &manifest,
+                                &sharded_def,
+                                crate::ComponentSelection {
+                                    head: false,
+                                    vision: false,
+                                },
+                                crate::resident_layout(
+                                    crate::ExecutionPath::Native,
+                                    seismic::BackendName::Cpu,
+                                ),
+                                PlannedMethod::Plain,
+                                default_sharded_limits(max_rows),
+                            )
+                            .expect("derive sharded load plan");
+                            // Heterogeneous per-rank KV budgets (8 GiB + rank * 4 GiB).
+                            let domain_bytes = (8u64 + (rank as u64) * 4) << 30;
+                            let plan = plan_sharded_state_with_method(
+                                &sharded_def,
+                                &load,
+                                PlannedMethod::Plain,
+                                codec,
+                                max_rows,
+                                domain_bytes,
+                            )
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "{label} ctx={context_limit} {codec:?} P={p} r={rank} plan failed: {e}"
+                                )
+                            });
+                            plans.push(plan);
+                        }
+
+                        {
+                            let bank_refs: Vec<(usize, &mut StateResourcePlan)> =
+                                plans.iter_mut().enumerate().collect();
+                            clamp_state_plan_bank_capacities(bank_refs)
+                                .expect("clamp bank capacities");
+                        }
+                        {
+                            let hist_refs: Vec<(usize, &mut StateResourcePlan)> =
+                                plans.iter_mut().enumerate().collect();
+                            clamp_state_plan_history_rows(hist_refs)
+                                .expect("clamp history rows");
+                        }
+
+                        let mut rank_bindings = Vec::with_capacity(p);
+                        for (rank, plan) in plans.iter().enumerate() {
+                            let target_state = plan.target_state();
+                            assert_eq!(target_state.context_rows, context_limit as usize);
+                            assert_eq!(target_state.max_advance, max_rows as usize);
+                            for dom in &target_state.domains {
+                                let page_bytes = dom.row_bytes * u64::from(dom.page_rows);
+                                assert!(
+                                    page_bytes <= target_state.granule,
+                                    "{label} ctx={context_limit} {codec:?} P={p} r={rank}: \
+                                     page_bytes {page_bytes} exceeds granule {}",
+                                    target_state.granule
+                                );
+                            }
+                            let bindings = build_state_store_for_rank(&devices[rank], plan)
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{label} ctx={context_limit} {codec:?} P={p} r={rank} \
+                                         StateStore build failed: {e}"
+                                    )
+                                });
+                            // Bounded startup KV memory: committed bytes must equal the
+                            // exact single-slab startup projection, never 64x granule or
+                            // full-context pre-allocation.
+                            let expected_committed = target_state
+                                .initial_committed_bytes()
+                                .expect("initial_committed_bytes");
+                            assert_eq!(
+                                bindings.committed_bytes(),
+                                expected_committed,
+                                "{label} ctx={context_limit} {codec:?} P={p} r={rank}: \
+                                 startup committed bytes must stay bounded to initial projection"
+                            );
+                            rank_bindings.push(bindings);
+                        }
+
+                        let mesh_store = MeshStateStore::new(rank_bindings).unwrap_or_else(|e| {
+                            panic!(
+                                "{label} ctx={context_limit} {codec:?} P={p} MeshStateStore failed: {e}"
+                            )
+                        });
+                        let mesh_seq = mesh_store.create().expect("MeshStateStore::create");
+                        drop(mesh_seq);
+                        drop(mesh_store);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_state_store_1m_context_elastic_growth_bounded_startup_memory() {
+        // Mirrors T5 2x RTX 5090 failure (`Qwen4-35B-A3B` at 1M context, P=2):
+        // full 1M-context KV exceeds per-rank free VRAM (~11.9 GiB), so eager
+        // `64 * granule` or `full_context` Pool::open block sizing OOMs with a
+        // ~20.7 GiB single allocation at startup. With single-owner
+        // `StateStorePlan::allocate` + native `seismic::block_bytes`, startup
+        // commits only one granule per domain and grows elastically on demand.
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let dev0 = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("open CPU rank 0");
+        let dev1 = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("open CPU rank 1");
+
+        let context_limit = 1_048_576u64;
+        let max_rows = 2048u64;
+        // 8 full attention layers + 24 GatedDelta layers, 2 KV heads per rank,
+        // head_dim=256. At 1M context in Dense BF16, full KV is 16 GiB/rank,
+        // exceeding our 8 GiB per-rank `domain_bytes`.
+        let sharded_def = hybrid_gated_delta_attention_def(8, 24, 2, 12, 256, context_limit);
+        let manifest = crate::planning::fixtures::fixture_manifest(&sharded_def);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &sharded_def,
+            crate::ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cpu),
+            PlannedMethod::Plain,
+            default_sharded_limits(max_rows),
+        )
+        .expect("derive 1M-context sharded load plan");
+
+        for codec in [KvCodec::AffineK8V4, KvCodec::Dense] {
+            let mut plan_r0 = plan_sharded_state_with_method(
+                &sharded_def,
+                &load,
+                PlannedMethod::Plain,
+                codec,
+                max_rows,
+                8u64 << 30,
+            )
+            .expect("plan rank 0 1M-context state");
+            let mut plan_r1 = plan_sharded_state_with_method(
+                &sharded_def,
+                &load,
+                PlannedMethod::Plain,
+                codec,
+                max_rows,
+                8u64 << 30,
+            )
+            .expect("plan rank 1 1M-context state");
+
+            clamp_state_plan_bank_capacities(vec![(0, &mut plan_r0), (1, &mut plan_r1)])
+                .expect("clamp bank capacities");
+            clamp_state_plan_history_rows(vec![(0, &mut plan_r0), (1, &mut plan_r1)])
+                .expect("clamp history rows");
+
+            let target = plan_r0.target_state();
+            assert_eq!(target.context_rows, context_limit as usize);
+            assert_eq!(target.max_advance, max_rows as usize);
+            for dom in &target.domains {
+                let page_bytes = dom.row_bytes * u64::from(dom.page_rows);
+                assert!(
+                    page_bytes <= target.granule,
+                    "1M-ctx {codec:?}: page_bytes {page_bytes} exceeds granule {}",
+                    target.granule
+                );
+            }
+            let full_context_kv_bytes: u64 = target
+                .domains
+                .iter()
+                .map(|d| d.row_bytes.saturating_mul(context_limit))
+                .sum();
+            let startup_expected = target
+                .initial_committed_bytes()
+                .expect("initial_committed_bytes");
+            assert!(
+                startup_expected < full_context_kv_bytes / 16,
+                "1M-ctx {codec:?}: startup committed bytes ({startup_expected}) must be a \
+                 small elastic fraction of full 1M-ctx KV ({full_context_kv_bytes})"
+            );
+            assert!(
+                startup_expected < target.granule.saturating_mul(4),
+                "1M-ctx {codec:?}: startup committed bytes ({startup_expected}) must not \
+                 pre-allocate 64x granule ({})",
+                target.granule.saturating_mul(64)
+            );
+
+            let b0 = build_state_store_for_rank(&dev0, &plan_r0).expect("rank 0 1M store");
+            let b1 = build_state_store_for_rank(&dev1, &plan_r1).expect("rank 1 1M store");
+            assert_eq!(b0.committed_bytes(), startup_expected);
+            assert_eq!(b1.committed_bytes(), startup_expected);
+
+            let mut mesh_store =
+                MeshStateStore::new(vec![b0, b1]).expect("MeshStateStore 1M-context");
+            let mut seq = mesh_store.create().expect("MeshStateStore::create 1M-ctx");
+
+            // Exercise elastic on-demand growth across > 1 slab boundary (without
+            // eager 20+ GiB pool block allocation).
+            let slab_rows = target.domains[0].slab_rows as usize;
+            let step_rows = 2048usize;
+            let steps = (slab_rows / step_rows) + 2;
+            for _ in 0..steps {
+                let demands = seq.demands(step_rows);
+                mesh_store
+                    .provision(&demands, 1)
+                    .expect("elastic provision across slab boundary");
+                let adv = mesh_store
+                    .prepare_advance(seq, step_rows)
+                    .map_err(|(_, e)| e)
+                    .expect("prepare_advance");
+                seq = match mesh_store.commit_all(adv) {
+                    Ok(magnitude_state::MeshAdvanceResolution::Committed(next)) => next,
+                    Ok(magnitude_state::MeshAdvanceResolution::Aborted(_)) => {
+                        panic!("unexpected abort")
+                    }
+                    Err((_, e)) => panic!("commit_all failed: {e}"),
+                };
+            }
+            assert_eq!(seq.position(), steps * step_rows);
+            drop(seq);
+        }
+    }
+
+    #[test]
+    fn sharded_state_store_preserves_shared_window_and_drafter_head_domains() {
+        use magnitude_family_contracts::{
+            HistoryRows, HistorySource, Operator, SublayerIndex, TokenDomain,
+        };
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let dev0 = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("open CPU rank 0");
+        let dev1 = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("open CPU rank 1");
+
+        // Build a 3-layer hybrid decoder with Token (block 0), Window(4096) (block 1),
+        // and Shared(block 0) (block 2) at 64K context + MTP drafter head on rank 0.
+        let mut base = crate::planning::fixtures::fixture_definition();
+        base.decoder.context_limit = 65_536;
+        let b0 = base.decoder.blocks[0].clone();
+        let mut b1 = b0.clone();
+        if let Operator::Attention(attn) = &mut b1.sublayers[0].op {
+            if let HistoryRows::Own(magnitude_family_contracts::RowProducer::Projected(p)) =
+                &mut attn.history[0].rows
+            {
+                p.domain = TokenDomain::Window { tokens: 4096 };
+            }
+        }
+        let mut b2 = b0.clone();
+        if let Operator::Attention(attn) = &mut b2.sublayers[0].op {
+            attn.history = vec![HistorySource::visible(HistoryRows::Shared {
+                source: SublayerIndex {
+                    block: 0,
+                    sublayer: 0,
+                },
+                part: 0,
+            })];
+        }
+        base.decoder.blocks = vec![b0, b1, b2];
+
+        let max_rows = 1024u64;
+        for codec in [KvCodec::AffineK8V4, KvCodec::Dense] {
+            let def_r0 = crate::planning::fixtures::with_mtp_head(base.clone());
+            let def_r1 = base.clone();
+            let man_r0 = crate::planning::fixtures::fixture_manifest(&def_r0);
+            let man_r1 = crate::planning::fixtures::fixture_manifest(&def_r1);
+
+            let method_r0 = PlannedMethod::Mtp {
+                greedy_proposals: 2,
+                sampled_proposals: 2,
+                widths: crate::DraftWidths::Adaptive,
+            };
+            let load_r0 = ModelLoadPlan::derive(
+                &man_r0,
+                &def_r0,
+                crate::ComponentSelection {
+                    head: true,
+                    vision: false,
+                },
+                crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cpu),
+                method_r0,
+                default_sharded_limits_for_method(max_rows, method_r0),
+            )
+            .expect("derive rank 0 MTP load plan");
+            let load_r1 = ModelLoadPlan::derive(
+                &man_r1,
+                &def_r1,
+                crate::ComponentSelection {
+                    head: false,
+                    vision: false,
+                },
+                crate::resident_layout(crate::ExecutionPath::Native, seismic::BackendName::Cpu),
+                PlannedMethod::Plain,
+                default_sharded_limits(max_rows),
+            )
+            .expect("derive rank 1 Plain load plan");
+
+            let mut plan_r0 = plan_sharded_state_with_method(
+                &def_r0,
+                &load_r0,
+                method_r0,
+                codec,
+                max_rows,
+                2 << 30,
+            )
+            .expect("plan rank 0 state with MTP head");
+            let mut plan_r1 = plan_sharded_state_with_method(
+                &def_r1,
+                &load_r1,
+                PlannedMethod::Plain,
+                codec,
+                max_rows,
+                4 << 30,
+            )
+            .expect("plan rank 1 state");
+
+            // Verify Shared domain retains 0 logical rows while Token and Window are stored.
+            assert!(
+                plan_r0.target_state().history.iter().any(|h| matches!(
+                    h.layout,
+                    magnitude_state::HistoryDomainLayout::Shared { .. }
+                ) && h.logical_rows == 0),
+                "Shared domain must remain at 0 logical_rows"
+            );
+
+            clamp_state_plan_bank_capacities(vec![(0, &mut plan_r0), (1, &mut plan_r1)])
+                .expect("clamp bank capacities");
+            clamp_state_plan_history_rows(vec![(0, &mut plan_r0), (1, &mut plan_r1)])
+                .expect("clamp history rows");
+
+            // Target stores across both ranks (Token + Window + Shared).
+            let b0 = build_state_store_for_rank(&dev0, &plan_r0).expect("rank 0 target store");
+            let b1 = build_state_store_for_rank(&dev1, &plan_r1).expect("rank 1 target store");
+            let mesh_store =
+                MeshStateStore::new(vec![b0, b1]).expect("MeshStateStore with Shared+Window+MTP");
+            let _seq = mesh_store.create().expect("create mesh seq");
+
+            // Rank 0 drafter head store (`LayerRef::Head(_)` always carries
+            // `prepared_appended_rows == max_advance`).
+            let head_plan = plan_r0.head_state().expect("rank 0 head_state present");
+            for dom in &head_plan.domains {
+                assert!(
+                    dom.row_bytes * u64::from(dom.page_rows) <= head_plan.granule,
+                    "head page_bytes must not exceed head granule"
+                );
+            }
+            let head_bindings = build_state_store_from_plan(&dev0, head_plan)
+                .expect("rank 0 drafter head StateStore");
+            let _head_seq = head_bindings.create().expect("create drafter head seq");
+        }
     }
 }
