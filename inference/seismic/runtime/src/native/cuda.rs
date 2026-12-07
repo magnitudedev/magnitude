@@ -1039,7 +1039,16 @@ fn record_whole_sequence(
     encoded: &[Vec<bool>],
 ) -> Result<DirectGraph, ExecutionError> {
     assert!(device.idle()?, "a graph is recorded only with no device work queued");
-    let mut builder = DirectGraphBuilder::new(device)?;
+    let host_gated = (0..=list.count()).any(|boundary| {
+        list.cuda_external_ops(boundary)
+            .iter()
+            .any(seismic_cuda::DirectExternalOp::is_host_gated)
+    });
+    let mut builder = if host_gated {
+        DirectGraphBuilder::new_host_gated(device)?
+    } else {
+        DirectGraphBuilder::new(device)?
+    };
     let mut dag = super::hazard::DagOrder::default();
     let mut buffers = Vec::new();
     let mut reaches = Vec::new();
@@ -1619,7 +1628,14 @@ fn record<L: DispatchList>(
     upload_placeholder_device: Option<u64>,
 ) -> Result<DirectGraph, ExecutionError> {
     let encoded = lists[0].encoded();
-    let mut builder = DirectGraphBuilder::new(device)?;
+    let host_gated = timelines
+        .iter()
+        .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
+    let mut builder = if host_gated {
+        DirectGraphBuilder::new_host_gated(device)?
+    } else {
+        DirectGraphBuilder::new(device)?
+    };
     if let Some(dst_device) = upload_placeholder_device {
         builder.upload(dst_device, placeholder.host_pointer(), 4)?;
     }
