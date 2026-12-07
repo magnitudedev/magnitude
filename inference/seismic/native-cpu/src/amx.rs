@@ -462,8 +462,8 @@ unsafe fn transpose_16x16_u32_avx512(src: *const u32, src_stride: usize, dst: *m
 
     // Load 16 rows of 16 u32s.
     let r = [
-        unsafe { _mm512_loadu_si512(src.add(0 * src_stride).cast()) },
-        unsafe { _mm512_loadu_si512(src.add(1 * src_stride).cast()) },
+        unsafe { _mm512_loadu_si512(src.cast()) },
+        unsafe { _mm512_loadu_si512(src.add(src_stride).cast()) },
         unsafe { _mm512_loadu_si512(src.add(2 * src_stride).cast()) },
         unsafe { _mm512_loadu_si512(src.add(3 * src_stride).cast()) },
         unsafe { _mm512_loadu_si512(src.add(4 * src_stride).cast()) },
@@ -4496,15 +4496,16 @@ mod tests {
         let (m, n, k) = (64usize, 16usize, 512usize);
         assert!(use_int8(m, k));
         let mut x = vec![0.5f32; m * k];
+        let row_col = |row: usize, col: usize| row * k + col;
         // Row 0: single +Inf at col 17.
-        x[0 * k + 17] = f32::INFINITY;
+        x[row_col(0, 17)] = f32::INFINITY;
         // Row 1: single -Inf at col 17.
-        x[1 * k + 17] = f32::NEG_INFINITY;
+        x[row_col(1, 17)] = f32::NEG_INFINITY;
         // Row 2: NaN at col 17.
-        x[2 * k + 17] = f32::NAN;
+        x[row_col(2, 17)] = f32::NAN;
         // Row 3: two +Inf activations in the same subgroup (cols 17 and 18).
-        x[3 * k + 17] = f32::INFINITY;
-        x[3 * k + 18] = f32::INFINITY;
+        x[row_col(3, 17)] = f32::INFINITY;
+        x[row_col(3, 18)] = f32::INFINITY;
 
         let mut a_buf = vec![0xAAu8; a_tiles_bytes(m, k)];
         for row in 0..m {
@@ -4522,17 +4523,17 @@ mod tests {
         // Col 6: cols (17, 18) = (-1.0, -2.0) -> -Inf
         let mut w = vec![1.0f32; n * k];
         for c in 0..k {
-            w[1 * k + c] = -1.0;
-            w[2 * k + c] = if c == 17 { 0.0 } else { 1.0 };
+            w[row_col(1, c)] = -1.0;
+            w[row_col(2, c)] = if c == 17 { 0.0 } else { 1.0 };
         }
-        w[3 * k + 17] = 1.0;
-        w[3 * k + 18] = -2.0;
-        w[4 * k + 17] = 1.0;
-        w[4 * k + 18] = 0.0;
-        w[5 * k + 17] = 1.0;
-        w[5 * k + 18] = 2.0;
-        w[6 * k + 17] = -1.0;
-        w[6 * k + 18] = -2.0;
+        w[row_col(3, 17)] = 1.0;
+        w[row_col(3, 18)] = -2.0;
+        w[row_col(4, 17)] = 1.0;
+        w[row_col(4, 18)] = 0.0;
+        w[row_col(5, 17)] = 1.0;
+        w[row_col(5, 18)] = 2.0;
+        w[row_col(6, 17)] = -1.0;
+        w[row_col(6, 18)] = -2.0;
 
         let weights = unsafe {
             Weights::from_tensor(
@@ -4548,23 +4549,24 @@ mod tests {
             out[row * n..(row + 1) * n].copy_from_slice(proj);
         });
 
+        let out_at = |row: usize, col: usize| out[row * n + col];
         // Single +Inf: * (+1) = +Inf, * (-1) = -Inf, * 0 = NaN.
-        assert!(out[0 * n + 0].is_infinite() && out[0 * n + 0].is_sign_positive(), "got {}", out[0 * n + 0]);
-        assert!(out[0 * n + 1].is_infinite() && out[0 * n + 1].is_sign_negative(), "got {}", out[0 * n + 1]);
-        assert!(out[0 * n + 2].is_nan(), "expected NaN for +Inf * 0, got {}", out[0 * n + 2]);
+        assert!(out_at(0, 0).is_infinite() && out_at(0, 0).is_sign_positive(), "got {}", out_at(0, 0));
+        assert!(out_at(0, 1).is_infinite() && out_at(0, 1).is_sign_negative(), "got {}", out_at(0, 1));
+        assert!(out_at(0, 2).is_nan(), "expected NaN for +Inf * 0, got {}", out_at(0, 2));
         // Single -Inf: * (+1) = -Inf, * (-1) = +Inf, * 0 = NaN.
-        assert!(out[1 * n + 0].is_infinite() && out[1 * n + 0].is_sign_negative(), "got {}", out[1 * n + 0]);
-        assert!(out[1 * n + 1].is_infinite() && out[1 * n + 1].is_sign_positive(), "got {}", out[1 * n + 1]);
-        assert!(out[1 * n + 2].is_nan(), "expected NaN for -Inf * 0, got {}", out[1 * n + 2]);
+        assert!(out_at(1, 0).is_infinite() && out_at(1, 0).is_sign_negative(), "got {}", out_at(1, 0));
+        assert!(out_at(1, 1).is_infinite() && out_at(1, 1).is_sign_positive(), "got {}", out_at(1, 1));
+        assert!(out_at(1, 2).is_nan(), "expected NaN for -Inf * 0, got {}", out_at(1, 2));
         // NaN * anything = NaN.
-        assert!(out[2 * n + 0].is_nan() && out[2 * n + 1].is_nan());
+        assert!(out_at(2, 0).is_nan() && out_at(2, 1).is_nan());
         // Two +Inf in one subgroup: [+1, -2] -> NaN, [+1, 0] -> NaN, [+1, +2] -> +Inf, [-1, -2] -> -Inf.
-        assert!(out[3 * n + 3].is_nan(), "expected NaN for [+Inf,+Inf].[+1,-2], got {}", out[3 * n + 3]);
-        assert!(out[3 * n + 4].is_nan(), "expected NaN for [+Inf,+Inf].[+1,0], got {}", out[3 * n + 4]);
-        assert!(out[3 * n + 5].is_infinite() && out[3 * n + 5].is_sign_positive(), "got {}", out[3 * n + 5]);
-        assert!(out[3 * n + 6].is_infinite() && out[3 * n + 6].is_sign_negative(), "got {}", out[3 * n + 6]);
+        assert!(out_at(3, 3).is_nan(), "expected NaN for [+Inf,+Inf].[+1,-2], got {}", out_at(3, 3));
+        assert!(out_at(3, 4).is_nan(), "expected NaN for [+Inf,+Inf].[+1,0], got {}", out_at(3, 4));
+        assert!(out_at(3, 5).is_infinite() && out_at(3, 5).is_sign_positive(), "got {}", out_at(3, 5));
+        assert!(out_at(3, 6).is_infinite() && out_at(3, 6).is_sign_negative(), "got {}", out_at(3, 6));
         // Finite rows remain finite and accurate.
-        assert!((out[4 * n + 0] - (0.5 * k as f32)).abs() < 1e-3, "got {}", out[4 * n + 0]);
+        assert!((out_at(4, 0) - (0.5 * k as f32)).abs() < 1e-3, "got {}", out_at(4, 0));
     }
 
     #[test]
