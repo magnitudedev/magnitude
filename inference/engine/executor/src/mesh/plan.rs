@@ -2266,6 +2266,7 @@ mod tests {
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 2 << 30,
+            step_sharded_weight_bytes: None,
             total_sharded_state_bytes: 256 << 20,
             total_state_flops_per_row: 30 * 2 * 32 * 128 * 128,
         });
