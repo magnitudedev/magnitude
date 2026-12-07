@@ -350,6 +350,78 @@ impl DecodeReactor {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err("decode reactor closed after terminal fault".to_string());
         }
+        // On device-addressable backends (CUDA, `land_gate_dev_addr != 0`),
+        // never queue a new host-gated layer graph with concurrent pre-wait
+        // DAG forks while the previous submitted layer still has an unresolved
+        // `WAIT_VALUE_32` gate on `compute_stream`. Waiting for the previous
+        // flight's final gate (`file_gate` for SplitWave, `land_gate` for
+        // SingleWave) guarantees at most one parked host-gated graph on the
+        // compute stream at a time (making CUDA Hyper-Q auxiliary-queue
+        // deadlock against `dma.transfer` mathematically impossible), while
+        // still launching layer `L+1` while layer `L`'s `DecodeBack` executes
+        // on the GPU (zero inter-layer GPU bubble).
+        if self.gates.land_gate_dev_addr != 0 {
+            let (prev_submitted, prev_mask_hits) =
+                self.shared.ring.submitted_with_mask_hits(Ordering::Acquire);
+            if prev_submitted > 0 {
+                let prev_done = self
+                    .gates
+                    .completed_gen
+                    .reached(prev_submitted)
+                    .map_err(|err| {
+                        format!(
+                            "completed_gen query failed while pacing flight behind gen {prev_submitted}: {err}"
+                        )
+                    })?;
+                if !prev_done {
+                    let prev_mode = FlightMode::from_mask_hits_back(prev_mask_hits);
+                    let prev_gate = prev_mode.final_gate(&self.gates);
+                    let started = Instant::now();
+                    let spin_budget = self.shared.spin_budget();
+                    let mut warned = false;
+                    loop {
+                        match prev_gate.signalled(prev_submitted) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(err) => {
+                                return Err(format!(
+                                    "final gate query failed while pacing flight behind gen {prev_submitted}: {err}"
+                                ));
+                            }
+                        }
+                        if self.shared.closed.load(Ordering::Acquire) {
+                            return Err(
+                                "decode reactor closed while waiting for prior flight gate"
+                                    .to_string(),
+                            );
+                        }
+                        if self.shared.transport.is_ended() {
+                            return Err(
+                                "serving ended while waiting for prior flight gate".to_string(),
+                            );
+                        }
+                        let elapsed = started.elapsed();
+                        if elapsed < spin_budget {
+                            std::hint::spin_loop();
+                        } else {
+                            if !warned && elapsed >= Duration::from_secs(5) {
+                                warned = true;
+                                tracing::warn!(
+                                    prev_submitted,
+                                    completed = self.gates.completed_gen.current().unwrap_or(0),
+                                    reactor_phase = self.shared.phase.load(Ordering::Acquire),
+                                    reactor_cursor =
+                                        self.shared.cursor_gen.load(Ordering::Acquire),
+                                    elapsed_s = elapsed.as_secs_f64(),
+                                    "DecodeReactor::prepare_flight stalled >5s waiting for prior flight final gate"
+                                );
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }
+        }
         let mode = FlightMode::from_mask_hits_back(mask_hits_back);
 
         let (gen, slot) = self.shared.ring.allocate_generation();
@@ -445,7 +517,7 @@ impl DecodeReactor {
             .transport
             .mark_unified_decode_sequence(layer, sequence)?;
 
-        self.shared.ring.publish_slot(slot, gen, direct_tier);
+        self.shared.ring.publish_slot(slot, gen, direct_tier, mask_hits_back);
         ready_words.store_u64(READY_RING_READY_GEN as usize, 0);
         ready_words.store_u64(READY_RING_GEN as usize, gen);
         ready_words.store(READY_RING_LAYER as usize, layer as i32);
@@ -879,6 +951,7 @@ fn reactor_loop_with_retire(
     let mut prev_gate_open_at: Option<Instant> = None;
     let mut prev_completed_at: Option<Instant> = None;
     let mut self_gated_start_at: Option<Instant> = None;
+    let mut last_tl_epoch: u64 = 0;
 
     let add_tl = |idx: usize, delta: u64| {
         if delta > 0 {
@@ -889,6 +962,17 @@ fn reactor_loop_with_retire(
     };
 
     loop {
+        if let Some(bank) = shared.bank.get().and_then(Weak::upgrade) {
+            let epoch = bank.decode_timeline_epoch();
+            if epoch != last_tl_epoch {
+                last_tl_epoch = epoch;
+                prev_gen = 0;
+                prev_sig_at = None;
+                prev_gate_open_at = None;
+                prev_completed_at = None;
+                self_gated_start_at = None;
+            }
+        }
         // 1. Check GPU completion cursor (modularly unwrapping 32-bit CUDA
         //    low-word wrap) and retire any completed landings. A timeline query
         //    error is terminal: record it, wake all waiters, and stop.
@@ -1370,7 +1454,7 @@ mod tests {
 
         // Reserve gen 1, then cancel it (simulating bind/attach/flush failure).
         let (gen1, slot1) = reactor.shared.ring.allocate_generation();
-        reactor.shared.ring.publish_slot(slot1, gen1, false);
+        reactor.shared.ring.publish_slot(slot1, gen1, false, false);
         reactor.cancel_flight(gen1);
         assert_eq!(reactor.shared.ring.prev_gen_in_slot(0), 0);
         assert_eq!(reactor.shared.ring.submitted(Ordering::Acquire), 0);

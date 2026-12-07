@@ -923,6 +923,10 @@ impl Shared {
         self.telemetry.engagement().add_decode_timeline(idx, delta);
     }
 
+    pub(in crate::experts) fn decode_timeline_epoch(&self) -> u64 {
+        self.telemetry.engagement().decode_timeline_epoch()
+    }
+
     /// Wake the CPU site's noticing worker immediately when `DecodeFront`
     /// publishes at least one CPU-sited choice (`SOURCE_SITE >= 0`).
     pub(in crate::experts) fn wake_site_noticer(&self) {

@@ -528,6 +528,10 @@ impl ExpertBank {
         self.watcher.shared().add_decode_timeline(idx, delta);
     }
 
+    pub(crate) fn decode_timeline_epoch(&self) -> u64 {
+        self.watcher.shared().decode_timeline_epoch()
+    }
+
     /// Each bank group's device convert takes its `lines` from now on
     /// (`assessment::ConvertCosts`, which the job measured): where the bank
     /// places, what a request's landing adds past its last read.

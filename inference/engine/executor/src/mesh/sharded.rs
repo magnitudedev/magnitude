@@ -17498,12 +17498,22 @@ fn fence_accepted_dma_passes<F>(
     }
 }
 
-#[derive(Default)]
-struct RankSubmitDelta {
-    completions: Vec<NativeGraphCompletion>,
+struct RankSubmitDelta<C = NativeGraphCompletion> {
+    completions: Vec<C>,
     issued_ngrams: Vec<usize>,
     uncertain_ngrams: Vec<usize>,
     any_unfenced: bool,
+}
+
+impl<C> Default for RankSubmitDelta<C> {
+    fn default() -> Self {
+        Self {
+            completions: Vec::new(),
+            issued_ngrams: Vec::new(),
+            uncertain_ngrams: Vec::new(),
+            any_unfenced: false,
+        }
+    }
 }
 
 impl RankSubmitDelta {
@@ -17524,6 +17534,72 @@ impl RankSubmitDelta {
     }
 }
 
+/// Commit-before-issue / fault protocol for submitting one rank's pending
+/// `NativeGraphSequence` (matching single-device `StepSubmitter::submit_sequence_with_unified`):
+/// - Empty / absent sequence: cancel any reserved `flight_gen` and return `Ok(())`.
+/// - Non-empty sequence: publish `flight_gen` BEFORE `submit()` so `DecodeReactor`
+///   is already awake to serve `WAIT_VALUE_32` / `completed_gen` across ranks.
+/// - Partial issue failure (`Ok((comp, true))`): immediately fault/unblock the
+///   reactor through `flight_gen`, retain `comp` in `delta.completions` so the
+///   step-level cleanup fences the issued prefix, mark ngrams uncertain, and
+///   return `Err`.
+/// - Submission error (`Err((disp, e))`): immediately fault/unblock the reactor
+///   through `flight_gen`; if `Uncertain`, mark `delta.any_unfenced = true` and
+///   mark ngrams uncertain; return `Err`.
+fn submit_rank_sequence_with<S, C>(
+    seq_opt: &mut Option<S>,
+    seq_ngrams: &mut Vec<usize>,
+    delta: &mut RankSubmitDelta<C>,
+    flight_gen: Option<u64>,
+    is_empty: impl FnOnce(&S) -> bool,
+    commit_flight: impl FnOnce(u64),
+    cancel_flight: impl FnOnce(u64),
+    fail_flights: impl FnOnce(u64, &str),
+    submit: impl FnOnce(S) -> Result<(C, bool), (FailedRankDisposition, String)>,
+) -> Result<(), String> {
+    let ngrams = std::mem::take(seq_ngrams);
+    let Some(seq) = seq_opt.take() else {
+        if let Some(gen) = flight_gen {
+            cancel_flight(gen);
+        }
+        return Ok(());
+    };
+    if is_empty(&seq) {
+        if let Some(gen) = flight_gen {
+            cancel_flight(gen);
+        }
+        return Ok(());
+    }
+    if let Some(gen) = flight_gen {
+        commit_flight(gen);
+    }
+    match submit(seq) {
+        Ok((comp, true)) => {
+            if let Some(gen) = flight_gen {
+                fail_flights(gen, "GPU compute sequence issue failed partway");
+            }
+            delta.uncertain_ngrams.extend_from_slice(&ngrams);
+            delta.completions.push(comp);
+            Err("submit sequence: partial GPU issue failure".to_string())
+        }
+        Ok((comp, false)) => {
+            delta.issued_ngrams.extend_from_slice(&ngrams);
+            delta.completions.push(comp);
+            Ok(())
+        }
+        Err((disp, e)) => {
+            if let Some(gen) = flight_gen {
+                fail_flights(gen, "GPU compute sequence submission failed");
+            }
+            if matches!(disp, FailedRankDisposition::Uncertain) {
+                delta.any_unfenced = true;
+                delta.uncertain_ngrams.extend_from_slice(&ngrams);
+            }
+            Err(format!("submit sequence: {e}"))
+        }
+    }
+}
+
 fn submit_pending_rank_sequence_delta(
     seq_opt: &mut Option<NativeGraphSequence>,
     seq_ngrams: &mut Vec<usize>,
@@ -17531,43 +17607,35 @@ fn submit_pending_rank_sequence_delta(
     bank: Option<&crate::experts::ExpertBank>,
     flight_gen: Option<u64>,
 ) -> Result<(), String> {
-    let ngrams = std::mem::take(seq_ngrams);
-    let Some(seq) = seq_opt.take() else {
-        if let (Some(bank), Some(gen)) = (bank, flight_gen) {
-            bank.cancel_unified_decode_flight(gen);
-        }
-        return Ok(());
-    };
-    if seq.is_empty() {
-        if let (Some(bank), Some(gen)) = (bank, flight_gen) {
-            bank.cancel_unified_decode_flight(gen);
-        }
-        return Ok(());
-    }
-    match seq.submit() {
-        Ok(comp) => {
-            delta.issued_ngrams.extend_from_slice(&ngrams);
-            delta.completions.push(comp);
-            if let (Some(bank), Some(gen)) = (bank, flight_gen) {
+    submit_rank_sequence_with(
+        seq_opt,
+        seq_ngrams,
+        delta,
+        flight_gen,
+        NativeGraphSequence::is_empty,
+        |gen| {
+            if let Some(bank) = bank {
                 bank.commit_unified_decode_flight(gen);
             }
-            Ok(())
-        }
-        Err(e) => {
-            match classify_launch_error(&e) {
-                FailedRankDisposition::Uncertain => {
-                    delta.any_unfenced = true;
-                    delta.uncertain_ngrams.extend_from_slice(&ngrams);
-                }
-                FailedRankDisposition::NotSubmitted => {
-                    if let (Some(bank), Some(gen)) = (bank, flight_gen) {
-                        bank.cancel_unified_decode_flight(gen);
-                    }
-                }
+        },
+        |gen| {
+            if let Some(bank) = bank {
+                bank.cancel_unified_decode_flight(gen);
             }
-            Err(format!("submit sequence: {e}"))
-        }
-    }
+        },
+        |gen, reason| {
+            if let Some(bank) = bank {
+                bank.fail_unified_decode_flights(gen, reason);
+            }
+        },
+        |seq| match seq.submit() {
+            Ok(comp) => {
+                let issue_failed = comp.has_issue_failure();
+                Ok((comp, issue_failed))
+            }
+            Err(e) => Err((classify_launch_error(&e), e.to_string())),
+        },
+    )
 }
 
 fn submit_pending_rank_sequence(
@@ -24972,5 +25040,156 @@ mod tests {
             &fixed_r1.target_state().recurrent_components,
         )
         .expect("matching speculative recurrent tape across ranks must pass");
+    }
+
+    /// Regression test: sharded rank submission must commit any reserved
+    /// unified decode flight BEFORE `seq.submit()`, reject `Ok(comp)` with
+    /// `has_issue_failure() == true`, and fault/unblock the reactor on both
+    /// partial issue failure and post-launch `Uncertain` errors so parked
+    /// native timeline graphs cannot deadlock across ranks.
+    #[test]
+    fn sharded_submit_commits_flight_before_issue_and_faults_on_post_launch_error() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Commit(u64),
+            Cancel(u64),
+            Fail(u64),
+            Submit,
+        }
+
+        // 1. Happy path: commit runs strictly BEFORE submit.
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut seq = Some(false);
+        let mut ngrams = vec![10, 11];
+        let mut delta = RankSubmitDelta::<&'static str>::default();
+        submit_rank_sequence_with(
+            &mut seq,
+            &mut ngrams,
+            &mut delta,
+            Some(7),
+            |&empty| empty,
+            |gen| events.borrow_mut().push(Event::Commit(gen)),
+            |gen| events.borrow_mut().push(Event::Cancel(gen)),
+            |gen, _| events.borrow_mut().push(Event::Fail(gen)),
+            |_| {
+                assert_eq!(
+                    *events.borrow(),
+                    vec![Event::Commit(7)],
+                    "flight generation must be published before seq.submit()"
+                );
+                events.borrow_mut().push(Event::Submit);
+                Ok(("comp-ok", false))
+            },
+        )
+        .expect("clean submit succeeds");
+        assert_eq!(*events.borrow(), vec![Event::Commit(7), Event::Submit]);
+        assert_eq!(delta.completions, vec!["comp-ok"]);
+        assert_eq!(delta.issued_ngrams, vec![10, 11]);
+        assert!(delta.uncertain_ngrams.is_empty());
+        assert!(!delta.any_unfenced);
+
+        // 2. Partial issue failure (`Ok((comp, has_issue_failure = true))`):
+        //    commits before submit, faults reactor, retains completion for
+        //    fencing, marks ngrams uncertain, and returns Err.
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut seq = Some(false);
+        let mut ngrams = vec![20];
+        let mut delta = RankSubmitDelta::<&'static str>::default();
+        let err = submit_rank_sequence_with(
+            &mut seq,
+            &mut ngrams,
+            &mut delta,
+            Some(8),
+            |&empty| empty,
+            |gen| events.borrow_mut().push(Event::Commit(gen)),
+            |gen| events.borrow_mut().push(Event::Cancel(gen)),
+            |gen, _| events.borrow_mut().push(Event::Fail(gen)),
+            |_| {
+                events.borrow_mut().push(Event::Submit);
+                Ok(("comp-partial", true))
+            },
+        )
+        .expect_err("partial issue failure must not be accepted as Ok");
+        assert!(err.contains("partial GPU issue failure"), "unexpected err: {err}");
+        assert_eq!(*events.borrow(), vec![Event::Commit(8), Event::Submit, Event::Fail(8)]);
+        assert_eq!(delta.completions, vec!["comp-partial"]);
+        assert!(delta.issued_ngrams.is_empty());
+        assert_eq!(delta.uncertain_ngrams, vec![20]);
+        assert!(!delta.any_unfenced);
+
+        // 3. Post-launch unfenced error (`Err((Uncertain, _))`, e.g. end-event
+        //    recording failure after parked host-gated graph launch): commits
+        //    before submit, faults reactor, sets `any_unfenced`, marks ngrams
+        //    uncertain, and returns Err.
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut seq = Some(false);
+        let mut ngrams = vec![30, 31];
+        let mut delta = RankSubmitDelta::<&'static str>::default();
+        let err = submit_rank_sequence_with(
+            &mut seq,
+            &mut ngrams,
+            &mut delta,
+            Some(9),
+            |&empty| empty,
+            |gen| events.borrow_mut().push(Event::Commit(gen)),
+            |gen| events.borrow_mut().push(Event::Cancel(gen)),
+            |gen, _| events.borrow_mut().push(Event::Fail(gen)),
+            |_| {
+                events.borrow_mut().push(Event::Submit);
+                Err((FailedRankDisposition::Uncertain, "post-launch end-event failed".into()))
+            },
+        )
+        .expect_err("unfenced post-launch error must return Err");
+        assert!(err.contains("post-launch end-event failed"), "unexpected err: {err}");
+        assert_eq!(*events.borrow(), vec![Event::Commit(9), Event::Submit, Event::Fail(9)]);
+        assert!(delta.completions.is_empty());
+        assert!(delta.issued_ngrams.is_empty());
+        assert_eq!(delta.uncertain_ngrams, vec![30, 31]);
+        assert!(delta.any_unfenced);
+
+        // 4. Pre-launch error (`Err((NotSubmitted, _))`): generation was already
+        //    committed before submit, so reactor is faulted (not silently left
+        //    unsettled) while `any_unfenced` stays false.
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut seq = Some(false);
+        let mut ngrams = vec![40];
+        let mut delta = RankSubmitDelta::<&'static str>::default();
+        let _ = submit_rank_sequence_with(
+            &mut seq,
+            &mut ngrams,
+            &mut delta,
+            Some(10),
+            |&empty| empty,
+            |gen| events.borrow_mut().push(Event::Commit(gen)),
+            |gen| events.borrow_mut().push(Event::Cancel(gen)),
+            |gen, _| events.borrow_mut().push(Event::Fail(gen)),
+            |_| {
+                events.borrow_mut().push(Event::Submit);
+                Err((FailedRankDisposition::NotSubmitted, "pre-launch refusal".into()))
+            },
+        )
+        .expect_err("pre-launch error must return Err");
+        assert_eq!(*events.borrow(), vec![Event::Commit(10), Event::Submit, Event::Fail(10)]);
+        assert!(!delta.any_unfenced);
+        assert!(delta.uncertain_ngrams.is_empty());
+
+        // 5. Empty sequence: cancels reserved flight without committing or faulting.
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut seq = Some(true);
+        let mut ngrams = vec![50];
+        let mut delta = RankSubmitDelta::<&'static str>::default();
+        submit_rank_sequence_with(
+            &mut seq,
+            &mut ngrams,
+            &mut delta,
+            Some(11),
+            |&empty| empty,
+            |gen| events.borrow_mut().push(Event::Commit(gen)),
+            |gen| events.borrow_mut().push(Event::Cancel(gen)),
+            |gen, _| events.borrow_mut().push(Event::Fail(gen)),
+            |_| unreachable!("empty sequence must not call submit"),
+        )
+        .expect("empty sequence returns Ok");
+        assert_eq!(*events.borrow(), vec![Event::Cancel(11)]);
     }
 }

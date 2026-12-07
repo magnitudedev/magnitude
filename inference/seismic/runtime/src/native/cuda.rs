@@ -167,16 +167,23 @@ pub(super) fn encode(
             .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
     }
     let is_whole_step = work.list.has_cuda_external_ops();
-    match issue(&mut batch, device, replays, budget, native, work) {
+    let issued = issue(&mut batch, device, replays, budget, native, work);
+    // Any batch that issued host-gated work (whole-step external ops OR native
+    // `TimelineNode::Wait` / `TimelineNode::Park` graphs/waits) MUST use
+    // `commit_no_sync` / `abandon_no_sync` so an end-event recording failure
+    // after launching a parked graph NEVER synchronously blocks on the parked
+    // stream.
+    let no_sync = is_whole_step || batch.is_host_gated();
+    match issued {
         Ok(()) => {
-            if is_whole_step {
+            if no_sync {
                 batch
                     .commit_no_sync()
                     .map(Committed::Cuda)
                     .map_err(|fence| {
-                        // GPU work may already be in flight and parked at
-                        // `start_gate`; retain backings across Drop and return
-                        // `Unfenced` immediately without deadlocking on sync.
+                        // GPU work may already be in flight and parked on a
+                        // host gate/timeline; retain backings across Drop and
+                        // return `Unfenced` immediately without deadlocking on sync.
                         std::mem::forget(Arc::clone(work.retained));
                         EncodeFailure::uncommitted(CallError::Unfenced {
                             issue: Box::new(CallError::Execution(fence.clone())),
@@ -188,7 +195,7 @@ pub(super) fn encode(
             }
         }
         Err(error) => {
-            let abandoned = if is_whole_step {
+            let abandoned = if no_sync {
                 batch.abandon_no_sync()
             } else {
                 batch.abandon()
@@ -216,9 +223,9 @@ pub(super) fn encode(
                     committed: fenced.map(Committed::Cuda),
                 },
                 // The stream was waited for (or skipped sync for host-gated
-                // whole-step): retain backings if whole-step and report Unfenced.
+                // work): retain backings if host-gated and report Unfenced.
                 Err(fence) => {
-                    if is_whole_step {
+                    if no_sync {
                         std::mem::forget(Arc::clone(work.retained));
                     }
                     EncodeFailure::uncommitted(CallError::Unfenced {
@@ -419,6 +426,18 @@ fn issue(
     // holds them now: a graph records every launch a call can make, and
     // runs those encoded.
     let encoded = list.encoded();
+    if (list.has_cuda_external_ops() || timed)
+        && list
+            .runs()
+            .is_some_and(|runs| runs.iter().any(|run| segment_is_host_gated(run, &run.calls)))
+    {
+        // Classify native `Park` / `Wait` runs BEFORE routing into
+        // `issue_whole_sequence` (which falls back to `launch_direct_whole_sequence`
+        // for sequences carrying native timelines) or the timed fallback, so
+        // `batch.mark_host_gated()` preserves WDDM driver-memory exclusion even
+        // when accompanying external ops are ungated copies.
+        batch.mark_host_gated();
+    }
     if list.has_cuda_external_ops() {
         return issue_whole_sequence(
             batch,
@@ -1039,16 +1058,7 @@ fn record_whole_sequence(
     encoded: &[Vec<bool>],
 ) -> Result<DirectGraph, ExecutionError> {
     assert!(device.idle()?, "a graph is recorded only with no device work queued");
-    let host_gated = (0..=list.count()).any(|boundary| {
-        list.cuda_external_ops(boundary)
-            .iter()
-            .any(seismic_cuda::DirectExternalOp::is_host_gated)
-    });
-    let mut builder = if host_gated {
-        DirectGraphBuilder::new_host_gated(device)?
-    } else {
-        DirectGraphBuilder::new(device)?
-    };
+    let mut builder = DirectGraphBuilder::new(device)?;
     let mut dag = super::hazard::DagOrder::default();
     let mut buffers = Vec::new();
     let mut reaches = Vec::new();
@@ -1213,6 +1223,18 @@ fn launch_direct_whole_sequence(
     Ok(())
 }
 
+/// Whether `calls` within `run` contains any host-gated timeline node
+/// (`TimelineNode::Wait` or `TimelineNode::Park`), including a first-call
+/// `Park` (`at == calls.start`) and independent of `run.holds_timelines`
+/// (which is false for direct launched segments).
+fn segment_is_host_gated(run: &super::PlanRun, calls: &Range<usize>) -> bool {
+    let start = run.calls.start;
+    run.timelines.iter().any(|&(position, node)| {
+        let at = start + position;
+        matches!(node, TimelineNode::Wait | TimelineNode::Park) && calls.contains(&at)
+    })
+}
+
 /// Classify each segment of a sealed-plan submission once, record any missing
 /// layout graphs, and bind every graphed segment to its resolved graph
 /// identity.
@@ -1250,18 +1272,13 @@ fn plan_segments<'l, 'r>(
                 !keys.run(&calls).holds_timelines,
                 "a direct (launched) run must not hold timelines inside an unsplit segment"
             );
-            let host_gated = keys
-                .run(&calls)
-                .held_timelines(&calls)
-                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
+            let host_gated = segment_is_host_gated(keys.run(&calls), &calls);
             Pending::Direct { calls, host_gated }
         } else {
             let run = keys.run(&calls);
             assert_eq!(calls, run.calls, "a graphed run is one graph");
             let words = held_operations(list, keys, &calls);
-            let host_gated = run
-                .held_timelines(&calls)
-                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
+            let host_gated = segment_is_host_gated(run, &calls);
             shaped_graphs.push(shaped(list, keys, &calls, encoded, &words));
             graphed_layouts.push(&run.graph);
             Pending::Graphed { calls, words, host_gated }
@@ -1628,14 +1645,7 @@ fn record<L: DispatchList>(
     upload_placeholder_device: Option<u64>,
 ) -> Result<DirectGraph, ExecutionError> {
     let encoded = lists[0].encoded();
-    let host_gated = timelines
-        .iter()
-        .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
-    let mut builder = if host_gated {
-        DirectGraphBuilder::new_host_gated(device)?
-    } else {
-        DirectGraphBuilder::new(device)?
-    };
+    let mut builder = DirectGraphBuilder::new(device)?;
     if let Some(dst_device) = upload_placeholder_device {
         builder.upload(dst_device, placeholder.host_pointer(), 4)?;
     }
@@ -1668,7 +1678,8 @@ fn record<L: DispatchList>(
                     // DAG (`alone = true`) so it never shares the GPU with
                     // concurrent kernels, and mark the graph host-gated so
                     // `DirectBatch::replay` guards WDDM/driver memory ops and
-                    // flushes immediately.
+                    // flushes immediately, and post-park launches linearize on
+                    // a single hardware queue.
                     parked_call = true;
                     builder.mark_host_gated();
                 }
@@ -1743,7 +1754,15 @@ pub(super) fn record_run<L: DispatchList>(
     let calls = 0..list.count();
     let key = run_key(lists);
     let marks = keys.marks(&calls).collect::<Vec<_>>();
-    let timelines = keys.run(&calls).held_timelines(&calls).collect::<Vec<_>>();
+    let mut timelines: Vec<_> = keys.run(&calls).held_timelines(&calls).collect();
+    if keys
+        .run(&calls)
+        .timelines
+        .iter()
+        .any(|&(pos, node)| pos == 0 && node == TimelineNode::Park)
+    {
+        timelines.insert(0, (calls.start, TimelineNode::Park));
+    }
     let upload_placeholder_device = (mirrors_upload && !calls.is_empty())
         .then(|| typed_buffer::<Cuda, Executor>(placeholder).pointer());
     let graph = record(

@@ -1062,37 +1062,17 @@ impl WordKind {
 
 impl DirectGraphBuilder {
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
-        Self::with_host_gated(device, false)
-    }
-
-    /// Create a builder for a host-gated graph (one containing `wait_word`,
-    /// an in-kernel spinning `Park`, or a host-gated external op). Linearizes
-    /// the graph onto a single chain (`frontier.len() <= 1`, preserving
-    /// `Edge::Programmatic` between consecutive kernels) so queued host-gated
-    /// graphs never allocate auxiliary CUDA hardware compute queues or
-    /// deadlock separate transfer streams.
-    pub fn new_host_gated(device: &Device) -> Result<Self, ExecutionError> {
-        Self::with_host_gated(device, true)
-    }
-
-    fn with_host_gated(device: &Device, host_gated: bool) -> Result<Self, ExecutionError> {
-        let graph = if host_gated {
-            driver::Graph::new_linear(device.context())
-        } else {
-            driver::Graph::new(device.context())
-        }
-        .map_err(submission)?;
         Ok(Self {
             builder_id: NEXT_DAG_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
             device: device.clone(),
-            graph,
+            graph: driver::Graph::new(device.context()).map_err(submission)?,
             uploads: Vec::new(),
             nodes: Vec::new(),
             rest: None,
             words: Vec::new(),
             external_ops: Vec::new(),
             retained_owners: Vec::new(),
-            host_gated,
+            host_gated: false,
             launches: GraphCensus::default(),
         })
     }
@@ -1223,7 +1203,7 @@ impl DirectGraphBuilder {
             .map(|&(kind, addr, val)| kind.to_raw(addr, val))
             .collect();
         if ops.iter().any(|&(kind, _, _)| kind.is_wait()) {
-            self.host_gated = true;
+            self.mark_host_gated();
         }
         let id = self
             .graph
@@ -1257,7 +1237,7 @@ impl DirectGraphBuilder {
         };
         let dep_ids = self.resolve_deps(deps)?;
         if *host_gated {
-            self.host_gated = true;
+            self.mark_host_gated();
         }
         let id = DirectExternalOp::with_kernel_params(
             *function,
@@ -1351,9 +1331,12 @@ impl DirectGraphBuilder {
 
     /// Mark this graph as containing a host-gated wait (such as an in-kernel
     /// spinning park) so [`DirectBatch::replay`] acquires a host-gated flight
-    /// permit and flushes the stream before driver memory operations can race.
+    /// permit and flushes the stream before driver memory operations can race,
+    /// and subsequent kernel nodes linearize onto a single hardware compute
+    /// queue.
     pub fn mark_host_gated(&mut self) {
         self.host_gated = true;
+        self.graph.mark_wait_barrier();
     }
 
     /// Add a gate after the nodes added so far: the graph's later nodes run
@@ -2097,6 +2080,12 @@ pub struct DirectBatch {
     /// launches that park on a host signal in this batch; deferred onto the
     /// batch's end event on [`Self::end`].
     host_gated: Option<driver::HostGatedFlightGuard>,
+    /// True once this batch has issued or been marked for any host-gated work
+    /// (direct `wait_word`, `mark_host_gated`, or replayed `graph.is_host_gated()`),
+    /// persisting even after per-op/per-replay `self.host_gated` guards are
+    /// deferred onto stream events so commit/abandon never calls
+    /// `stream.synchronize()` behind a parked graph.
+    has_host_gated_work: bool,
 }
 
 impl DirectBatch {
@@ -2117,6 +2106,7 @@ impl DirectBatch {
             marks: None,
             replayed: Vec::new(),
             host_gated: None,
+            has_host_gated_work: false,
         })
     }
 
@@ -2133,6 +2123,7 @@ impl DirectBatch {
             marks: None,
             replayed: Vec::new(),
             host_gated: None,
+            has_host_gated_work: false,
         })
     }
 
@@ -2149,6 +2140,7 @@ impl DirectBatch {
             marks: None,
             replayed: Vec::new(),
             host_gated: None,
+            has_host_gated_work: false,
         }
     }
 
@@ -2163,9 +2155,18 @@ impl DirectBatch {
     /// stream-ordered work that waits on a host signal (such as an in-kernel
     /// spinning park).
     pub fn mark_host_gated(&mut self) {
+        self.has_host_gated_work = true;
         if self.host_gated.is_none() {
             self.host_gated = Some(self.device.begin_host_gated_flight());
         }
+    }
+
+    /// Whether this batch has issued or been marked for any host-gated work
+    /// (direct `wait_word`, `mark_host_gated`, or replayed `DirectGraph` with
+    /// `is_host_gated() == true`). Callers MUST use `commit_no_sync` /
+    /// `abandon_no_sync` when this returns `true`.
+    pub fn is_host_gated(&self) -> bool {
+        self.has_host_gated_work
     }
     /// Record `self.start` on `self.stream` immediately before the batch's
     /// first work-issuing call, so upstream `follow` / `follow_event` waits
@@ -2378,6 +2379,7 @@ impl DirectBatch {
             }
             return Err(err);
         }
+        self.has_host_gated_work = true;
         if let Some(unblocked) = acquired_host_gated {
             unblocked.record(&self.stream).map_err(submission)?;
             self.stream.flush_submission().map_err(submission)?;
@@ -2573,6 +2575,9 @@ impl DirectBatch {
             }
             return Err(submission(err));
         }
+        if is_host_gated {
+            self.has_host_gated_work = true;
+        }
         if !self
             .replayed
             .iter()
@@ -2750,6 +2755,7 @@ impl DirectBatch {
             marks,
             replayed,
             host_gated,
+            has_host_gated_work: _,
         } = self;
         let end_timed = start.is_some();
         let pool = device.event_pool().clone();
@@ -3639,7 +3645,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         let mut graphs = Vec::with_capacity(GRAPHS);
         for gi in 0..GRAPHS {
             let base = gi * SLOTS_PER_GRAPH;
-            let mut builder = DirectGraphBuilder::new_host_gated(&device).unwrap();
+            let mut builder = DirectGraphBuilder::new(&device).unwrap();
             builder.upload(upload_dst.pointer(), land_gate.host_pointer(), 4).unwrap();
             // Root kernel followed by a 4-way pre-wait fan-out + join (mirrors
             // Ergo's routed_select -> [site_req, stage_host, shared, hits] -> join).
@@ -3799,5 +3805,350 @@ extern "C" __global__ void write_through_table(
             );
             drop(table);
         }
+    }
+
+    /// Stress test mirroring Amazon Ergo's 63-layer `SplitWave` decode: 64
+    /// distinct host-gated `DirectGraph`s, each with a 4-way pre-wait kernel
+    /// fork joining directly at `WAIT_VALUE_32(land_gate)` + `DecodeBack_Host`
+    /// + `WRITE_VALUE_32(host_done)` + `WAIT_VALUE_32(file_gate)` + independent
+    /// post-wait launches, replayed onto `NativeStream::Compute` while a
+    /// concurrent reactor thread executes kernels and gate writes on a
+    /// high-priority `TransferQueue`. Single-kernel-root anchoring
+    /// (`segment_root`) prevents direct non-kernel barrier fan-out deadlocks
+    /// while preserving full pre-wait kernel DAG concurrency.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn queued_64_host_gated_graphs_with_pre_wait_forks_do_not_deadlock_transfer_kernel() {
+        let Some((
+            _exclusive,
+            crate::OpenedCuda {
+                service: device,
+                device: description,
+            },
+        )) = crate::test_device()
+        else {
+            return;
+        };
+        const NOOP_SOURCE: &str = r#"
+struct Words { unsigned long long tag; };
+extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* scalars) {
+    out[words.tag] = (unsigned int)(words.tag + 1);
+}
+"#;
+        let capability = description.device_info().compute_capability;
+        let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+        let cubin =
+            crate::nvrtc::compile_cubin_named(NOOP_SOURCE, "stress_64_dag.cu", architecture, &["touch"])
+                .unwrap();
+        let module = std::sync::Arc::new(
+            DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap(),
+        );
+        let entry = crate::test_entry();
+        const GRAPHS: usize = 64;
+        const SLOTS_PER_GRAPH: usize = 8;
+        let total_slots = GRAPHS * SLOTS_PER_GRAPH + GRAPHS;
+        let out = std::sync::Arc::new(device.allocate_mapped(total_slots as u64 * 4, &entry).unwrap());
+        let scalars = std::sync::Arc::new(device.allocate_mapped(4, &entry).unwrap());
+        let upload_dst = device.allocate_device(64, 4, &entry).unwrap();
+        let out_ptr = out.host_address().unwrap().cast::<u32>().as_ptr();
+        // SAFETY: `out` is unused until graphs launch.
+        unsafe { out_ptr.write_bytes(0, total_slots) };
+        let land_gate = std::sync::Arc::new(HostWord::new(&device).unwrap());
+        let host_done = std::sync::Arc::new(HostWord::new(&device).unwrap());
+        let file_gate = std::sync::Arc::new(HostWord::new(&device).unwrap());
+        let bufs = [(out.as_ref(), 0u64)];
+        let word_table: Vec<[u8; 8]> = (0..total_slots)
+            .map(|slot| (slot as u64).to_le_bytes())
+            .collect();
+        let make_launch = |slot: usize| DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &bufs,
+            words: &word_table[slot],
+            scalar_results: Some((scalars.as_ref(), 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+
+        let mut graphs = Vec::with_capacity(GRAPHS);
+        for gi in 0..GRAPHS {
+            let base = gi * SLOTS_PER_GRAPH;
+            let mut builder = DirectGraphBuilder::new(&device).unwrap();
+            builder.upload(upload_dst.pointer(), land_gate.host_pointer(), 4).unwrap();
+            // Root kernel + 4-way pre-wait fork joining directly at `WAIT(land_gate)`.
+            builder.launch(&make_launch(base), &[], true).unwrap();
+            builder.launch(&make_launch(base + 1), &[0], true).unwrap();
+            builder.launch(&make_launch(base + 2), &[0], true).unwrap();
+            builder.launch(&make_launch(base + 3), &[0], true).unwrap();
+            builder.launch(&make_launch(base + 4), &[0], true).unwrap();
+            let gen = (gi + 1) as u32;
+            builder.wait_word(&land_gate, gen).unwrap();
+            builder.launch(&make_launch(base + 5), &[], true).unwrap();
+            builder.write_word(&host_done, gen).unwrap();
+            builder.wait_word(&file_gate, gen).unwrap();
+            builder.launch(&make_launch(base + 6), &[], true).unwrap();
+            builder.launch(&make_launch(base + 7), &[], true).unwrap();
+            graphs.push(builder.instantiate().unwrap());
+        }
+
+        let transfer = crate::transfer::TransferQueue::new_high_priority(&device).unwrap();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_t = std::sync::Arc::clone(&ready);
+        let lg = std::sync::Arc::clone(&land_gate);
+        let hd = std::sync::Arc::clone(&host_done);
+        let fg = std::sync::Arc::clone(&file_gate);
+        let out_t = std::sync::Arc::clone(&out);
+        let scalars_t = std::sync::Arc::clone(&scalars);
+        let module_t = std::sync::Arc::clone(&module);
+        let wt_t = word_table.clone();
+
+        let reactor = std::thread::spawn(move || -> Result<(), String> {
+            struct ReleaseGates {
+                land: std::sync::Arc<HostWord>,
+                file: std::sync::Arc<HostWord>,
+                final_gen: u32,
+            }
+            impl Drop for ReleaseGates {
+                fn drop(&mut self) {
+                    self.land.store(self.final_gen);
+                    self.file.store(self.final_gen);
+                }
+            }
+            let _release = ReleaseGates {
+                land: std::sync::Arc::clone(&lg),
+                file: std::sync::Arc::clone(&fg),
+                final_gen: GRAPHS as u32,
+            };
+            while !ready_t.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let bufs_t = [(out_t.as_ref(), 0u64)];
+            for gi in 0..GRAPHS {
+                let gen = (gi + 1) as u32;
+                transfer
+                    .write_word(lg.device_address(), gen)
+                    .map_err(|e| format!("write land_gate {gen}: {e}"))?;
+                if !hd.wait(|v| v >= gen, std::time::Duration::from_secs(5)) {
+                    return Err(format!("compute stream stalled before host_done={gen}"));
+                }
+                let xfer_slot = GRAPHS * SLOTS_PER_GRAPH + gi;
+                let launch = DirectLaunch {
+                    module: &module_t,
+                    function: 0,
+                    buffers: &bufs_t,
+                    words: &wt_t[xfer_slot],
+                    scalar_results: Some((scalars_t.as_ref(), 0)),
+                    grid: [1, 1, 1],
+                    block: [1, 1, 1],
+                    shared_bytes: 0,
+                };
+                transfer
+                    .with_direct_batch_signaled(gen, &[], false, |tb| tb.launch(&launch))
+                    .map_err(|e| format!("transfer launch {gen}: {e:?}"))?;
+                transfer
+                    .write_word(fg.device_address(), gen)
+                    .map_err(|e| format!("write file_gate {gen}: {e}"))?;
+                if !transfer
+                    .wait(gen, std::time::Duration::from_secs(5))
+                    .map_err(|e| format!("transfer wait {gen}: {e}"))?
+                {
+                    return Err(format!(
+                        "transfer kernel deadlocked behind 64 queued host-gated graphs at gen={gen}"
+                    ));
+                }
+            }
+            Ok(())
+        });
+
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        // Producer-side RAII guard declared AFTER `batch` so it drops BEFORE
+        // `batch`'s `BatchFence::drop`: if any replay panics before `gi == 16`
+        // sets `ready`, unwinding releases both gates and signals `ready` so
+        // `BatchFence::drop`'s stream sync cannot deadlock against the reactor.
+        struct ReleaseProducer {
+            ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            land: std::sync::Arc<HostWord>,
+            file: std::sync::Arc<HostWord>,
+            final_gen: u32,
+            armed: bool,
+        }
+        impl Drop for ReleaseProducer {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.land.store(self.final_gen);
+                    self.file.store(self.final_gen);
+                    self.ready.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        let mut producer_guard = ReleaseProducer {
+            ready: std::sync::Arc::clone(&ready),
+            land: std::sync::Arc::clone(&land_gate),
+            file: std::sync::Arc::clone(&file_gate),
+            final_gen: GRAPHS as u32,
+            armed: true,
+        };
+        for (gi, g) in graphs.iter().enumerate() {
+            if gi == 16 {
+                // Ensure >= 16 distinct host-gated graphs are queued before the
+                // reactor opens layer 0, then continue queuing all 64 layers.
+                ready.store(true, std::sync::atomic::Ordering::Release);
+            }
+            batch.replay(g).unwrap();
+        }
+        let submission = batch.commit().unwrap();
+        producer_guard.armed = false;
+        match reactor.join() {
+            Ok(Ok(())) => submission.finish().unwrap(),
+            Ok(Err(err)) => {
+                let _ = submission.finish();
+                panic!("{err}");
+            }
+            Err(payload) => {
+                let _ = submission.finish();
+                std::panic::resume_unwind(payload);
+            }
+        }
+        for slot in 0..total_slots {
+            let got = unsafe { out_ptr.add(slot).read_volatile() };
+            assert_eq!(got, (slot + 1) as u32, "slot {slot} mismatch");
+        }
+    }
+
+    /// Regression test: replaying a native timeline `DirectGraph` (with
+    /// `wait_word` and NO external CUDA ops) must keep `DirectBatch::is_host_gated()`
+    /// true even after `replay()` defers its flight permit onto a stream event,
+    /// so `cuda::encode` selects `commit_no_sync` / `abandon_no_sync` and never
+    /// synchronously blocks on a parked stream.
+    #[test]
+    fn replayed_native_timeline_graph_marks_batch_host_gated_for_no_sync_commit() {
+        let Some((
+            _exclusive,
+            crate::OpenedCuda {
+                service: device,
+                ..
+            },
+        )) = crate::test_device()
+        else {
+            return;
+        };
+        let gate = std::sync::Arc::new(HostWord::new(&device).expect("gate word"));
+        let done = std::sync::Arc::new(HostWord::new(&device).expect("done word"));
+
+        let mut builder = DirectGraphBuilder::new(&device).expect("graph builder");
+        builder.wait_word(&gate, 1).expect("wait_word");
+        builder.write_word(&done, 1).expect("write_word");
+        let graph = builder.instantiate().expect("instantiate timeline graph");
+        assert!(graph.is_host_gated(), "timeline wait graph must be host-gated");
+
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute)
+            .expect("unobserved batch");
+        assert!(!batch.is_host_gated(), "fresh batch starts non-host-gated");
+        struct ReleaseGate(std::sync::Arc<HostWord>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                self.0.store(1);
+            }
+        }
+        let _release = ReleaseGate(std::sync::Arc::clone(&gate));
+        batch.replay(&graph).expect("replay parked timeline graph");
+        assert!(
+            batch.is_host_gated(),
+            "batch must remain is_host_gated() after replaying a native timeline graph"
+        );
+        // Commit without sync while gate is still closed (0 < 1), then release
+        // gate and verify completion finishes cleanly.
+        let submission = batch.commit_no_sync().expect("commit_no_sync while parked");
+        gate.store(1);
+        submission.finish().expect("finish after gate release");
+        assert_eq!(done.load(), 1);
+    }
+
+    /// Regression test: in explicit-DAG mode (`push_batch_mem_op_deps`), a
+    /// `WaitEq` start gate followed by sibling `WAIT(flag)` and `WRITE(flag=1)`
+    /// nodes (each depending only on the start gate) must preserve caller-declared
+    /// cross-lane edges and NEVER chain `WAIT -> WRITE` via global `GraphFrontier`.
+    #[test]
+    fn explicit_dag_sibling_wait_and_write_after_start_gate_do_not_serialize() {
+        let Some((
+            _exclusive,
+            crate::OpenedCuda {
+                service: device,
+                ..
+            },
+        )) = crate::test_device()
+        else {
+            return;
+        };
+        let start_gate = std::sync::Arc::new(HostWord::new(&device).expect("start_gate"));
+        let flag = std::sync::Arc::new(HostWord::new(&device).expect("flag"));
+        let done = std::sync::Arc::new(HostWord::new(&device).expect("done"));
+
+        let mut builder = DirectGraphBuilder::new(&device).expect("graph builder");
+        let entry = builder
+            .push_batch_mem_op_deps(
+                &[(BatchOpKind::WaitEq, start_gate.device_address(), 1)],
+                &[],
+            )
+            .expect("start gate WaitEq");
+        let wait_flag = builder
+            .push_batch_mem_op_deps(
+                &[(BatchOpKind::WaitEq, flag.device_address(), 1)],
+                &[entry],
+            )
+            .expect("sibling WAIT(flag)");
+        let write_flag = builder
+            .push_batch_mem_op_deps(
+                &[(BatchOpKind::Write, flag.device_address(), 1)],
+                &[entry],
+            )
+            .expect("sibling WRITE(flag=1)");
+        let _finish = builder
+            .push_batch_mem_op_deps(
+                &[(BatchOpKind::Write, done.device_address(), 1)],
+                &[wait_flag, write_flag],
+            )
+            .expect("join WRITE(done=1)");
+        let graph = builder.instantiate().expect("instantiate explicit DAG graph");
+
+        struct ReleaseGates {
+            start_gate: std::sync::Arc<HostWord>,
+            flag: std::sync::Arc<HostWord>,
+            armed: bool,
+        }
+        impl Drop for ReleaseGates {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.start_gate.store(1);
+                    self.flag.store(1);
+                }
+            }
+        }
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute)
+            .expect("unobserved batch");
+        let mut batch_guard = ReleaseGates {
+            start_gate: std::sync::Arc::clone(&start_gate),
+            flag: std::sync::Arc::clone(&flag),
+            armed: true,
+        };
+        batch.replay(&graph).expect("replay explicit DAG graph");
+        let submission = batch.commit_no_sync().expect("commit_no_sync");
+        batch_guard.armed = false;
+        // Declared AFTER `submission` so LIFO drop opens BOTH `start_gate` and
+        // `flag` before `submission` drops / synchronizes on timeout panic.
+        let _sub_guard = ReleaseGates {
+            start_gate: std::sync::Arc::clone(&start_gate),
+            flag: std::sync::Arc::clone(&flag),
+            armed: true,
+        };
+        start_gate.store(1);
+        assert!(
+            done.wait(|v| v == 1, std::time::Duration::from_secs(5)),
+            "sibling WAIT(flag) and WRITE(flag=1) deadlocked — explicit DAG edges were serialized"
+        );
+        submission.finish().expect("finish explicit DAG graph");
+        assert_eq!(flag.load(), 1);
+        assert_eq!(done.load(), 1);
     }
 }

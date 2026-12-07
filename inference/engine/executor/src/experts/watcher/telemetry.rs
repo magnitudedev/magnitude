@@ -1713,6 +1713,11 @@ pub(super) struct DriveEngagement {
     /// `[ce_tail_file_ns, ce_tail_ram_ns, decode_back_ns, pre_ready_ns, self_gated_ns, inter_round_ns, reactor_file_cnt, reactor_ram_cnt, self_gated_cnt, self_gated_experts]`.
     decode_timeline: [AtomicU64; 10],
     decode_timeline_last: Mutex<[u64; 10]>,
+    /// Monotonic epoch bumped whenever `take_decode_timeline_line()` seals a
+    /// request's decode telemetry so `DecodeReactor` drops stale inter-round /
+    /// self-gated timestamps across request boundaries (never leaking idle or
+    /// prefill time into the next request's decode timeline).
+    decode_timeline_epoch: AtomicU64,
     growth_refusals: AtomicU64,
 }
 
@@ -1744,6 +1749,7 @@ impl Default for DriveEngagement {
             dma_phase_last: Mutex::new([0; 5]),
             decode_timeline: std::array::from_fn(|_| AtomicU64::new(0)),
             decode_timeline_last: Mutex::new([0; 10]),
+            decode_timeline_epoch: AtomicU64::new(0),
             growth_refusals: AtomicU64::new(0),
         }
     }
@@ -1981,8 +1987,14 @@ impl DriveEngagement {
         }
     }
 
+    /// Current request-boundary epoch for `decode_timeline`.
+    pub(super) fn decode_timeline_epoch(&self) -> u64 {
+        self.decode_timeline_epoch.load(Ordering::Acquire)
+    }
+
     /// Per-request delta of `decode_timeline`, formatted for diagnostic logging.
     pub(super) fn take_decode_timeline_line(&self) -> Option<String> {
+        self.decode_timeline_epoch.fetch_add(1, Ordering::Release);
         let cur: [u64; 10] = std::array::from_fn(|i| self.decode_timeline[i].load(Ordering::Relaxed));
         let mut prev = self.decode_timeline_last.lock().expect("decode timeline baseline");
         let d: [u64; 10] = std::array::from_fn(|i| cur[i].saturating_sub(prev[i]));
