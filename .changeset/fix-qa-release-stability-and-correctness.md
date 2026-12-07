@@ -1,0 +1,13 @@
+---
+"@magnitudedev/cli": patch
+---
+
+Fix cross-backend inference stability, speculative decoding, multi-GPU, memory admission, and desktop/CLI bugs across CUDA, Metal, Vulkan, and CPU:
+- Restore DFlash2 speculative decoding acceptance on Qwen4 and low-rank multi-stream models by tapping mixed sublayer inputs at `completed + 1` layers (`qwen4exp`), canonicalizing DFlash confidence head weight shapes, and fixing `P >= 2` sharded DFlash2/MTP vocabulary, `head_seq`, and output-slot sizing.
+- Eliminate streamed-vs-resident logit corruption on discrete GPUs by clamping mid-step `DeviceTableMirror` bank reclamation and reading live `tier_map` on VRAM misses only, and break Phase B `FILE_ANSWER` deadlocks in GPU-repack staging (`StagingPool`/`HostTier` recycling) and boundary-parked Vulkan unified decode (`Parks` visibility).
+- Fix multi-GPU (`P >= 2`) stability and placement across PCIe and NVLink: fix inverted `AutoMesh` subset selection on PCIe hosts, admit streamed MoE placement monotonically across `P = 1..N`, deduplicate physical weight layers for looped-core models (`Inkling-2-Mini`), fix `BatchMemOp` teardown `SIGSEGV`, odd/non-divisor sharding, `StateStore` granule mismatches, and `P = 2` rank-0 NVFP4 `NaN`s.
+- Harden CUDA kernel correctness and 8 GB GPU memory admission: enforce `__launch_bounds__` on `> 256`-thread CUDA kernels (fixing RTX 3060 `shape_rows_select` load failures), bound one-row GEMV dynamic shared memory and `form_packed_row` register paths, widen dense F16-accumulate MMA per k-block to prevent `NaN`, align startup target-import and elastic prefill VRAM claims on 8 GB CUDA, fix CUDA 700 repack/import illegal memory accesses (`SmallTransferStaging`), and shed Auto drafters cleanly when explicit fixed context overrides exhaust VRAM.
+- Fix Windows and Linux Vulkan stability: eliminate AMD RDNA2/RDNA3 subgroup-uniformity GPU hangs/TDRs in `gemm.glsl` and `prefill.glsl`, fix RADV `NaN` route tie-breaking, enforce Windows WDDM Vulkan `bank_budget` shrink and VRAM eviction detection, fix Pascal/discrete Vulkan `TierCopy` remeasurement and write-back link panics, and bound Windows integrated UMA APU (e.g. Radeon 780M / Strix Halo) bank admission and 2-heap Vulkan `reconcile()` `submit_reserve` (#393).
+- Fix shortlist quantization hangs on IQ2/IQ3/IQ4/Q4_0 GGUFs, unified-memory resident host-byte admission on macOS, `seismic-memory` parallel mmap races, CPU `causal_short_conv`/`routed` parity and Gated DeltaNet stack overflow, and CLI/Desktop UX issues (`models context` rung projection, live GPU swap download progress, `SwappableRuntime` cancellation safety, and Windows PE resource compiler selection).
+
+author: @thrgreenwald
