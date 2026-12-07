@@ -1609,6 +1609,7 @@ mod tests {
             reclaim_band: 128 << 20,
             counted: seismic::Counted { at, lag: Duration::ZERO },
             cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
             own_reclaimed: None,
             wired: None,
             harm: None,

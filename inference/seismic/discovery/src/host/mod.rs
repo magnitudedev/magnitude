@@ -165,6 +165,18 @@ pub struct HostSample {
     /// Cold anonymous pages machine-wide and, where the OS isolates it
     /// (Linux solo cgroup v2), this process's own share. A counter ([`Counted`]).
     pub cold: ColdPages,
+    /// Physical RAM bytes currently freed by OS anonymous reclamation
+    /// (compression and swap-out of anonymous pages out of RAM):
+    /// - macOS: `max(total_uncompressed_pages_in_compressor - compressor_page_count, swap_used)`
+    ///   (physical RAM savings from compressing pages into the compressor plus
+    ///   swapped-out compressor segments).
+    /// - Linux: `SwapTotal - SwapFree`.
+    /// - Windows: `0`.
+    ///
+    /// Used by the memory ledger's boundary and live headroom guards so free
+    /// pages manufactured by OS compression/swap-out are never mistaken for an
+    /// exogenous app exit freeing RAM.
+    pub evicted_anon: u64,
     /// This process's own anonymous memory the OS holds outside RAM at the
     /// sample, compressed or swapped ([`OwnReclaimed`]): what of the
     /// process's allocations `total − supply` no longer shows. Read live

@@ -23,6 +23,7 @@ pub fn m4_pro() -> HostSample {
         reclaim_band: (50_000 - 12_288) * 16_384,
         counted: Counted { at, lag: Duration::from_secs(1) },
         cold: ColdPages { machine: 0, own: None },
+        evicted_anon: 0,
         own_reclaimed: Some(OwnReclaimed::NONE),
         wired: Some(WiredFigures { limit: WiredLimit::OsDefault, wire_count: 1_795_801_088, at }),
         harm: Some(Harm { machine: 15_802_606, own: 0 }),

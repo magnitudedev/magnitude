@@ -159,30 +159,43 @@ pub(super) struct Snapshot {
     pub(super) file_floor: u64,
 }
 
-/// The non-speculative file pages the OS keeps while it compresses others'
-/// memory under pressure, as the snapshot `statistics` after `before` shows
-/// them: when macOS reports `PressureLevel::Normal` (no VM pressure), XNU's
-/// pageout daemon still compresses idle background anonymous pages
-/// opportunistically alongside clean file-cache eviction, so a Normal reading
-/// never latches a file floor. When under pressure (or where pressure is
-/// unreported), where the OS compressed more pages between the two than both
-/// the free margin above `free_target` and a full `free_target` refill
-/// (`free_count` excludes `speculative_count` as `vm.page_free_count` does),
-/// non-speculative file pages did not grow across the span, and compressions
-/// exceeded file-cache evictions (`compressed > evicted`, proving XNU did not
-/// simply drain clean file cache to meet the allocation burst), it chose
-/// compressing over the remaining non-speculative file pages, so those are its
-/// floor (mapped libraries or binaries in use); otherwise the floor `before`
-/// showed, clamped to current non-speculative external file pages.
+/// The non-speculative file pages the OS keeps while it compresses or swaps
+/// others' memory instead of evicting file cache, as the snapshot `statistics`
+/// after `before` shows them:
+/// - Under non-`Normal` pressure (`Warn`/`Critical`) or unreported pressure:
+///   - latches `non_spec` when `compressions + swapouts` exceeded both the free
+///     margin above `free_target` and a full `free_target` refill, `non_spec`
+///     did not surge past minor jitter (`<= prev_non_spec + free_target`), and
+///     reclamation outpaced file-cache eviction (`reclaimed_out > evicted`);
+///   - or, under standing `Warn`/`Critical` pressure with low free memory
+///     (`free <= background_target.max(free_target)`), an occupied compressor
+///     (`compressor_page_count > 0`), and little/no file eviction
+///     (`evicted <= free_target`), latches `non_spec` even if the compression
+///     burst already completed in an earlier snapshot.
+/// - Under `Normal` pressure: opportunistic background compression alongside
+///   active file-cache eviction (clean GGUF downloads or eviction drains) never
+///   latches `file_floor`; however, once XNU's compressor holds a substantial
+///   compressed store (`compressor_page_count > free_target`) or swaps out
+///   pages while `free` sits inside the background reclaim band
+///   (`free <= background_target.max(free_target)`) and anonymous reclamation
+///   exceeds both `free_target` and `2 * evicted` with flat `non_spec`, XNU has
+///   hit its protected mapped-binary/framework floor even if
+///   `kern.memorystatus_vm_pressure_level` still reads `Normal`, so `non_spec`
+///   latches as the floor.
+/// - Otherwise preserves `before.file_floor`, clamped to current `non_spec`.
 pub(super) fn file_floor(
     before: Option<&Snapshot>,
     statistics: &libc::vm_statistics64,
     free_target: u64,
+    background_target: u64,
     pressure: Option<PressureLevel>,
 ) -> u64 {
     let Some(before) = before else { return 0 };
     let compressed =
         u64::from(statistics.compressions).saturating_sub(u64::from(before.statistics.compressions));
+    let swapouts =
+        u64::from(statistics.swapouts).saturating_sub(u64::from(before.statistics.swapouts));
+    let reclaimed_out = compressed.saturating_add(swapouts);
     let non_spec = u64::from(statistics.external_page_count)
         .saturating_sub(u64::from(statistics.speculative_count));
     let prev_non_spec = u64::from(before.statistics.external_page_count)
@@ -190,15 +203,31 @@ pub(super) fn file_floor(
     let evicted = prev_non_spec.saturating_sub(non_spec);
     let free = u64::from(statistics.free_count).saturating_sub(u64::from(statistics.speculative_count))
         + u64::from(statistics.purgeable_count);
-    let floor = if !matches!(pressure, Some(PressureLevel::Normal))
-        && compressed > free.saturating_sub(free_target).max(free_target)
-        && non_spec <= prev_non_spec
-        && compressed > evicted
-    {
-        non_spec
-    } else {
-        before.file_floor
+    let low_free_band = background_target.max(free_target);
+    let not_bulk_file_growth = non_spec <= prev_non_spec.saturating_add(free_target);
+    let heavy_reclaim = reclaimed_out > free.saturating_sub(free_target).max(free_target);
+    let latched = match pressure {
+        Some(PressureLevel::Normal) => {
+            let compressor_occupied =
+                u64::from(statistics.compressor_page_count) > free_target || swapouts > 0;
+            compressor_occupied
+                && free <= low_free_band
+                && heavy_reclaim
+                && not_bulk_file_growth
+                && reclaimed_out > evicted.saturating_mul(2)
+        }
+        Some(PressureLevel::Warn | PressureLevel::Critical) => {
+            let active_compression =
+                heavy_reclaim && not_bulk_file_growth && reclaimed_out > evicted;
+            let standing_pressure_floor = free <= low_free_band
+                && not_bulk_file_growth
+                && evicted <= free_target
+                && (statistics.compressor_page_count > 0 || swapouts > 0);
+            active_compression || standing_pressure_floor
+        }
+        None => heavy_reclaim && not_bulk_file_growth && reclaimed_out > evicted,
     };
+    let floor = if latched { non_spec } else { before.file_floor };
     floor.min(non_spec)
 }
 
@@ -236,6 +265,7 @@ fn snapshot(
     began: Instant,
     page: u64,
     free_target: u64,
+    background_target: u64,
     pressure: Option<PressureLevel>,
 ) -> (Snapshot, TaskVm) {
     // A holder that panicked left the last snapshot whole: it is replaced
@@ -254,6 +284,7 @@ fn snapshot(
         Instant::now(),
         own_paging(&task, page),
         free_target,
+        background_target,
         pressure,
     );
     *served = Some(Served { snapshot, began });
@@ -262,13 +293,15 @@ fn snapshot(
 
 /// The snapshot `statistics`, served at `at` beside this process's paging
 /// `own`, after the sample `before` ([`snapshot`]), its file floor judged
-/// against the free-page target `free_target` ([`file_floor`]).
+/// against the free-page target `free_target` and `background_target`
+/// ([`file_floor`]).
 pub(super) fn paired(
     before: Option<Served>,
     statistics: libc::vm_statistics64,
     at: Instant,
     own: u64,
     free_target: u64,
+    background_target: u64,
     pressure: Option<PressureLevel>,
 ) -> Snapshot {
     match before {
@@ -295,6 +328,7 @@ pub(super) fn paired(
                 before.as_ref().map(|before| &before.snapshot),
                 &statistics,
                 free_target,
+                background_target,
                 pressure,
             );
             Snapshot {
@@ -328,11 +362,11 @@ fn own_paging(vm: &TaskVm, page: u64) -> u64 {
     OWN_DECOMPRESSIONS.of(vm.decompressions as u32) + swapins / page
 }
 
-/// Free swap (`vm.swapusage`'s `xsu_avail`); none where it is not reported.
+/// Swap `(avail, used)` bytes from `vm.swapusage`; `(0, 0)` where unreported.
 ///
 /// # Panics
 /// Where it reports another size than its structure's.
-pub(super) fn swap_free(sys: &impl Sys) -> u64 {
+pub(super) fn swap_usage(sys: &impl Sys) -> (u64, u64) {
     resolve(
         &[((), &|| {
             let bytes = sys.sysctl("vm.swapusage")?;
@@ -344,12 +378,18 @@ pub(super) fn swap_free(sys: &impl Sys) -> u64 {
             );
             // SAFETY: the structure's bytes, as the OS wrote them.
             let usage: libc::xsw_usage = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
-            Some(usage.xsu_avail)
+            Some((usage.xsu_avail, usage.xsu_used))
         })],
         (),
-        || 0,
+        || (0, 0),
     )
     .0
+}
+
+/// Free swap (`vm.swapusage`'s `xsu_avail`); none where it is not reported.
+#[cfg(test)]
+pub(super) fn swap_free(sys: &impl Sys) -> u64 {
+    swap_usage(sys).0
 }
 
 /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical;
@@ -480,7 +520,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let reclaim_band = pages(background_target.saturating_sub(free_target));
     let external_live = sysctl_count(sys, "vm.page_pageable_external_count");
     let wired_limit = wired_limit(sys);
-    let swap = swap_free(sys);
+    let (swap, swap_used) = swap_usage(sys);
     let pressure = pressure_level(sys);
     let (
         Snapshot {
@@ -490,7 +530,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             file_floor,
         },
         task,
-    ) = snapshot(sys, at, page, free_target_raw, pressure);
+    ) = snapshot(sys, at, page, free_target_raw, background_target, pressure);
     // Free and volatile purgeable pages (purged at no one's cost) less the
     // free-page target, which the pageout daemon refills by compressing,
     // swapping and evicting other pages: pages taken below it are never free
@@ -529,6 +569,13 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let cold_reclaimable = cold
         .min(compressed_saving(cold, stored, logical).saturating_add(swap))
         .min(total.saturating_sub(immediate));
+    // Physical RAM freed by XNU compressing anonymous pages into the compressor
+    // and swapping compressed segments out to disk: `logical - stored` already
+    // includes both in-core compression savings and swapped-out segments (whose
+    // pages leave `compressor_page_count` while remaining in
+    // `total_uncompressed_pages_in_compressor`); taking `.max(swap_used)` also
+    // reflects live swap-file growth inside the 1 s `host_statistics64` window.
+    let evicted_anon = logical.saturating_sub(stored).max(swap_used);
     HostSample {
         at,
         page_bytes: page,
@@ -544,6 +591,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             machine: cold,
             own: None,
         },
+        evicted_anon,
         own_reclaimed: Some(OwnReclaimed {
             bytes: task.compressed,
             stored: compressed_stored(task.compressed, stored, logical),
@@ -555,10 +603,23 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             // `counted.at`) so XNU kernel wired pages are not double-charged
             // against the IOGPU wired ceiling and the ledger reconciles
             // `wire_count` against the process's wired bytes at the matching
-            // timestamp.
-            let (wire_count, wired_at) = match sys.iogpu_in_use_memory() {
-                Some(bytes) => (bytes, at),
-                None => (pages(u64::from(statistics.wire_count)), counted.at),
+            // timestamp. Also bound the effective GPU ceiling so IOGPU plus
+            // non-GPU kernel wired pages cannot exceed physical RAM minus the
+            // OS reclaim band.
+            let vm_wired = pages(u64::from(statistics.wire_count));
+            let (wire_count, wired_at, non_gpu_wired) = match sys.iogpu_in_use_memory() {
+                Some(bytes) => (bytes, at, vm_wired.saturating_sub(bytes)),
+                None => (vm_wired, counted.at, 0),
+            };
+            let phys_gpu_cap = total
+                .saturating_sub(non_gpu_wired)
+                .saturating_sub(reclaim_band);
+            let limit = match limit {
+                WiredLimit::Set(bytes) => WiredLimit::Set(bytes.min(phys_gpu_cap)),
+                WiredLimit::OsDefault if phys_gpu_cap < total.saturating_sub(total / 5) => {
+                    WiredLimit::Set(phys_gpu_cap)
+                }
+                WiredLimit::OsDefault => WiredLimit::OsDefault,
             };
             WiredFigures {
                 limit,

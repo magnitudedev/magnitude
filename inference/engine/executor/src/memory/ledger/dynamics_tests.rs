@@ -235,6 +235,7 @@ impl Os {
                     None => Some(0),
                 },
             },
+            evicted_anon: 0,
             own_reclaimed: self.reports_reclaimed.then_some(seismic::OwnReclaimed {
                 bytes: self.swapped - self.unreported,
                 stored: if self.reports_stored { self.own_stored } else { 0 },

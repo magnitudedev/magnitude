@@ -1769,19 +1769,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let tier = bank.holding_storage(holding)?;
         match &finished {
             super::BankResized::GrowthRefused { .. }
-            | super::BankResized::Grown { refused: Some(_), .. } => {
+            | super::BankResized::Grown { refused: Some(_), .. }
+            | super::BankResized::Stopped { .. } => {
                 let est = self.resources.ledgers().of(tier).estimate();
+                let pinned_or_wired = tier == crate::planning::BankTier::Host || est.wired_limit().is_some();
+                let (free, budget) = if pinned_or_wired {
+                    (est.pinned_free(), est.pinned_budget())
+                } else {
+                    (est.free(), est.budget())
+                };
                 self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
                     allocated: est.allocated(),
-                    free: est.free(),
-                    budget: est.budget(),
+                    free,
+                    budget,
                 });
             }
             super::BankResized::Shrunk { .. }
             | super::BankResized::Grown { refused: None, .. } => {
                 self.growth_refused[tier.index()] = None;
             }
-            super::BankResized::Stopped { .. } => {}
         }
         let held = self.resize_held.finish(started, tier, holding);
         Ok(Some((finished, held)))

@@ -1032,21 +1032,21 @@ impl ExpertBank {
                 }
                 fits
             };
-            // For `BankTier::Bank` on unwired unified GPU host stores (e.g.
-            // Linux CUDA/Vulkan UMA), `cuMemAlloc` / `DEVICE_LOCAL` slabs draw
-            // unswappable physical pages from the shared host RAM pool. Check
-            // live `immediate_supply` headroom before each new OS block while
-            // preserving the OS compaction reserve, one `unit` cushion,
-            // `guarantee`, and any unallocated `prefill_idle_class_bytes`
-            // working set (`prefill_idle_class_bytes - cache_of(GraphSlots)`)
-            // so pre-warmup or idle bank growth cannot consume the RAM that
-            // opening the settled `pass=P` prompt group requires.
+            // For `BankTier::Bank` on unified GPU host stores — both unwired
+            // Linux/Windows UMA (`is_unwired_unified_host`) and wired Apple
+            // Silicon Metal (`wired_limit().is_some()`) — bank slabs draw
+            // unswappable physical pages from shared host RAM. Check live
+            // headroom and OS pressure before each new OS block so background
+            // growth stops cleanly instead of driving the host into compression
+            // storms, swap, or the wired ceiling.
             let uma_bank_guard = |at: u64| {
                 let Some(ledger) = tier_ledger.as_ref() else {
                     return true;
                 };
                 let estimate = ledger.estimate();
-                if !estimate.is_unwired_unified_host() {
+                let unwired_uma = estimate.is_unwired_unified_host();
+                let wired_uma = !unwired_uma && estimate.wired_limit().is_some();
+                if !unwired_uma && !wired_uma {
                     return true;
                 }
                 let delta = counts.resident_charge(at).saturating_sub(stores.charged());
@@ -1057,21 +1057,28 @@ impl ExpertBank {
                     .resident_charge(to)
                     .saturating_sub(stores.charged().max(counts.resident_charge(from)));
                 let sample = seismic::host_sample();
-                let headroom = estimate.live_uma_bank_headroom(
-                    &sample,
-                    prefill_idle_class_bytes,
-                    0,
-                    self_reserved_unbacked,
-                );
+                let headroom = if unwired_uma {
+                    estimate.live_uma_bank_headroom(
+                        &sample,
+                        prefill_idle_class_bytes,
+                        0,
+                        self_reserved_unbacked,
+                    )
+                } else {
+                    estimate.live_wired_bank_headroom(&sample, self_reserved_unbacked)
+                };
                 let fits = headroom >= delta;
                 if !fits {
                     tracing::warn!(
-                        "unwired UMA bank growth stopped before slot {at} of {to}: live UMA headroom \
+                        "{} UMA bank growth stopped before slot {at} of {to}: live UMA headroom \
                          ({headroom} bytes; free_beyond_target={} bytes, clean_cache={} bytes, \
-                         pressure={:?}, cache_reserve={} bytes, planned_prefill={prefill_idle_class_bytes} bytes, \
-                         guarantee={} bytes) cannot back {delta} more bytes",
+                         evicted_anon={} bytes, pressure={:?}, cache_reserve={} bytes, \
+                         planned_prefill={prefill_idle_class_bytes} bytes, guarantee={} bytes) \
+                         cannot back {delta} more bytes",
+                        if unwired_uma { "unwired" } else { "wired" },
                         sample.supply.free_beyond_target,
                         sample.supply.clean_cache,
+                        sample.evicted_anon,
                         sample.pressure,
                         estimate.cache_reserve(),
                         estimate.guarantee(),
@@ -1897,6 +1904,7 @@ mod rise_gate_tests {
                 reclaim_band: RECLAIM_BAND,
                 counted: seismic::Counted { at, lag: Duration::ZERO },
                 cold: seismic::ColdPages { machine: cold_reclaimable, own: None },
+                evicted_anon: 0,
                 own_reclaimed: None,
                 wired: None,
                 harm: monitored.then_some(seismic::Harm { machine: 0, own: 0 }),
@@ -1963,5 +1971,94 @@ mod rise_gate_tests {
             "guarantee ({} B) + reserve ({RESERVE} B) must both be preserved",
             est1.guarantee()
         );
+    }
+
+    /// Issue #383 per-block live guard for wired Apple Silicon Metal bank
+    /// growth: stops growth immediately under `Warn`/`Critical` pressure,
+    /// subtracts mid-growth OS compression/swap-out savings (`evicted_anon`),
+    /// and respects both immediate host headroom and the live wired ceiling,
+    /// while admitting full growth on a clean unpressured Mac.
+    #[test]
+    fn live_wired_bank_headroom_stops_growth_on_pressure_compression_or_wired_ceiling() {
+        use crate::memory::ledger::{Ledgers, LoadShape, PoolClass};
+        use crate::memory::supply::Reading;
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const TOTAL: u64 = 64 * GIB;
+        const WORKING_SET: u64 = 48 * GIB;
+        const RECLAIM_BAND: u64 = 512 * MIB;
+        const SLOT: u64 = 256 * MIB;
+        const RESERVE: u64 = RECLAIM_BAND + SLOT;
+
+        let t0 = Instant::now();
+        let sample_at = |at: Instant,
+                         free: i64,
+                         evicted_anon: u64,
+                         wire_count: u64,
+                         pressure: seismic::PressureLevel| seismic::HostSample {
+            at,
+            page_bytes: 16_384,
+            total: TOTAL,
+            supply: seismic::Supply {
+                free_beyond_target: free,
+                clean_cache: 0,
+                cold_reclaimable: 16 * GIB,
+            },
+            reclaim_band: RECLAIM_BAND,
+            counted: seismic::Counted { at, lag: Duration::from_secs(1) },
+            cold: seismic::ColdPages { machine: 16 * GIB, own: None },
+            evicted_anon,
+            own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+            wired: Some(seismic::WiredFigures {
+                limit: seismic::WiredLimit::OsDefault,
+                wire_count,
+                at,
+            }),
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(pressure),
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        };
+
+        let ledgers = Ledgers::scripted(move || t0);
+        let ledger = ledgers.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        );
+        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
+        let s0 = sample_at(t0, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
+        ledger.read(ledger.sampled(t0), Reading::unified(&s0, WORKING_SET));
+        let t1 = t0 + Duration::from_secs(1);
+        let s1 = sample_at(t1, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
+        ledger.read(ledger.sampled(t1), Reading::unified(&s1, WORKING_SET));
+        let est = ledger.estimate();
+
+        // 1. Clean unpressured Mac: full immediate headroom (20 GiB - RESERVE) admitted.
+        assert_eq!(est.live_wired_bank_headroom(&s1, 0), 20 * GIB - RESERVE);
+
+        // 2. macOS Warn or Critical pressure immediately vetoes optional wired growth.
+        let warn = sample_at(t1, (10 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Warn);
+        assert_eq!(est.live_wired_bank_headroom(&warn, 0), 0);
+        let crit = sample_at(t1, (10 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Critical);
+        assert_eq!(est.live_wired_bank_headroom(&crit, 0), 0);
+
+        // 3. Mid-growth XNU compression refill (`free` sits at 2 GiB, but `evicted_anon`
+        //    grew by +2 GiB since the reading): newly_evicted cancels the phantom refill -> 0.
+        let compressed = sample_at(t1, (2 * GIB) as i64, 2 * GIB, 22 * GIB, seismic::PressureLevel::Normal);
+        assert_eq!(est.live_wired_bank_headroom(&compressed, 0), 0);
+
+        // 4. Approaching live wired ceiling (`wire_count` within RESERVE + SLOT of WORKING_SET):
+        //    wired ceiling bounds headroom cleanly to `SLOT`.
+        let near_wired = sample_at(
+            t1,
+            (20 * GIB) as i64,
+            0,
+            WORKING_SET - RECLAIM_BAND - 2 * SLOT,
+            seismic::PressureLevel::Normal,
+        );
+        assert_eq!(est.live_wired_bank_headroom(&near_wired, 0), SLOT);
     }
 }

@@ -122,6 +122,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             machine: 0,
             own: None,
         },
+        evicted_anon: 0,
         // Windows has no per-process counter that separates trimmed host RAM
         // pages from WDDM's system-memory backing commit for `cuMemAlloc` VRAM
         // or unfaulted private commit (`PagefileUsage - PrivateWorkingSetSize`

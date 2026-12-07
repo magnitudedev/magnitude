@@ -107,7 +107,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         ..unsafe { std::mem::zeroed() }
     };
     let start = Instant::now();
-    let first = paired(None, statistics(10), start, 3, 0, None);
+    let first = paired(None, statistics(10), start, 3, 0, 0, None);
     assert_eq!(
         (first.counted, first.own),
         (
@@ -126,6 +126,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         statistics(10),
         start + Duration::from_millis(40),
         5,
+        0,
         0,
         None,
     );
@@ -149,6 +150,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         start + Duration::from_millis(70),
         6,
         0,
+        0,
         None,
     );
     assert_eq!(
@@ -169,6 +171,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         statistics(13),
         start + Duration::from_secs(5),
         7,
+        0,
         0,
         None,
     );
@@ -204,23 +207,64 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
         file_floor,
     };
     let target = 4000;
-    assert_eq!(file_floor(None, &statistics(0, 100_000, 120_000), target, None), 0);
+    let bg = 50_000;
+    assert_eq!(file_floor(None, &statistics(0, 100_000, 120_000), target, bg, None), 0);
     let rest = snapshot(statistics(10, 100_000, 120_000), 0);
     assert_eq!(
-        file_floor(Some(&rest), &statistics(5_000, 100_000, 120_000), target, None),
+        file_floor(Some(&rest), &statistics(5_000, 100_000, 120_000), target, bg, None),
         0
     );
     let pressed = statistics(30_000, 4_500, 95_000);
-    assert_eq!(file_floor(Some(&rest), &pressed, target, None), 95_000);
+    assert_eq!(file_floor(Some(&rest), &pressed, target, bg, None), 95_000);
     assert_eq!(
-        file_floor(Some(&rest), &pressed, target, Some(PressureLevel::Warn)),
+        file_floor(Some(&rest), &pressed, target, bg, Some(PressureLevel::Warn)),
         95_000,
         "under Warn pressure, genuine compression exceeding eviction latches the floor"
     );
     assert_eq!(
-        file_floor(Some(&rest), &pressed, target, Some(PressureLevel::Normal)),
+        file_floor(Some(&rest), &pressed, target, bg, Some(PressureLevel::Normal)),
         0,
         "at PressureLevel::Normal, opportunistic background compression must not latch clean file cache"
+    );
+    // Under PressureLevel::Normal when XNU's compressor is already occupied and
+    // active compression overwhelms file eviction (> 2x evicted) inside the
+    // background reclaim band (e.g. macOS 26/27 compressing GBs while pressure
+    // still reads Normal), latch the un-evictable mapped-binary floor.
+    let active_comp_before = snapshot(
+        libc::vm_statistics64 {
+            compressions: 100_000,
+            free_count: 10_000,
+            external_page_count: 200_000,
+            compressor_page_count: 200_000,
+            ..unsafe { std::mem::zeroed() }
+        },
+        0,
+    );
+    let active_comp_after = libc::vm_statistics64 {
+        compressions: 160_000,
+        free_count: 8_000,
+        external_page_count: 199_500,
+        compressor_page_count: 220_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    assert_eq!(
+        file_floor(Some(&active_comp_before), &active_comp_after, target, bg, Some(PressureLevel::Normal)),
+        199_500,
+        "heavy Normal-pressure compression past file floor with occupied compressor latches floor"
+    );
+    // Standing Warn with low free RAM and occupied compressor latches the file
+    // floor even when the compression burst already happened in an earlier tick.
+    let warn_steady = libc::vm_statistics64 {
+        compressions: 100_000,
+        free_count: 10_000,
+        external_page_count: 200_000,
+        compressor_page_count: 200_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    assert_eq!(
+        file_floor(Some(&active_comp_before), &warn_steady, target, bg, Some(PressureLevel::Warn)),
+        200_000,
+        "standing Warn with low free and occupied compressor latches floor"
     );
     // When XNU actively drains gigabytes of clean file cache during a large
     // allocation burst (`evicted >= compressed`), clean cache is still being
@@ -228,7 +272,7 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
     let pre_load = snapshot(statistics(100, 15_000, 611_000), 0);
     let during_load = statistics(12_000, 1_000, 500_000);
     assert_eq!(
-        file_floor(Some(&pre_load), &during_load, target, Some(PressureLevel::Warn)),
+        file_floor(Some(&pre_load), &during_load, target, bg, Some(PressureLevel::Warn)),
         0,
         "active file-cache eviction exceeding compressions must not latch file_floor"
     );
@@ -236,19 +280,19 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
     // Without new compressions: floor stays standing (even when free recovers
     // above 4x target after our own shrink), clamped to current external pages.
     assert_eq!(
-        file_floor(Some(&kept), &statistics(30_000, 7_000, 140_000), target, None),
+        file_floor(Some(&kept), &statistics(30_000, 7_000, 140_000), target, bg, None),
         95_000
     );
     assert_eq!(
-        file_floor(Some(&kept), &statistics(30_000, 7_000, 80_000), target, None),
+        file_floor(Some(&kept), &statistics(30_000, 7_000, 80_000), target, bg, None),
         80_000
     );
     assert_eq!(
-        file_floor(Some(&kept), &statistics(30_000, 60_000, 140_000), target, None),
+        file_floor(Some(&kept), &statistics(30_000, 60_000, 140_000), target, bg, None),
         95_000
     );
     assert_eq!(
-        file_floor(Some(&kept), &statistics(60_000, 4_200, 88_000), target, None),
+        file_floor(Some(&kept), &statistics(60_000, 4_200, 88_000), target, bg, None),
         88_000
     );
     // Bulk file-cache writes (e.g. downloading a GGUF) growing `external`
@@ -258,14 +302,14 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
     let pre_download = snapshot(statistics(100, 80_000, 90_000), 0);
     let during_download = statistics(12_000, 2_000, 640_679);
     assert_eq!(
-        file_floor(Some(&pre_download), &during_download, target, None),
+        file_floor(Some(&pre_download), &during_download, target, bg, None),
         0,
         "growing file cache during download must not latch file_floor"
     );
     let post_download = snapshot(during_download, 0);
     let stray_bg_compression = statistics(12_000 + target, 2_000, 640_679);
     assert_eq!(
-        file_floor(Some(&post_download), &stray_bg_compression, target, None),
+        file_floor(Some(&post_download), &stray_bg_compression, target, bg, None),
         0,
         "background compressions within free_target must not latch file_floor"
     );
@@ -273,7 +317,7 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
     let mut with_spec = statistics(60_000, 4_200, 120_000);
     with_spec.speculative_count = 40_000;
     assert_eq!(
-        file_floor(Some(&kept), &with_spec, target, None),
+        file_floor(Some(&kept), &with_spec, target, bg, None),
         80_000,
         "speculative file pages are excluded from file_floor"
     );
@@ -642,4 +686,35 @@ fn reclaim_band_is_background_target_above_free_target() {
     let with_bg = base.count("vm.vm_page_background_target", 50_000);
     let s = sample(&with_bg);
     assert_eq!(s.reclaim_band, (50_000 - 12_288) * page);
+}
+
+/// On Apple Silicon, high non-GPU kernel wired pages clamp the effective GPU
+/// wired ceiling against physical RAM minus `reclaim_band`, while normal clean
+/// Macs retain `WiredLimit::OsDefault`.
+#[test]
+fn high_non_gpu_wired_clamps_wired_ceiling_against_physical_ram() {
+    let page = 16 << 10;
+    let total = 64 * GB;
+    let base = Mac::new().counts(&[
+        ("hw.memsize", total),
+        ("vm.page_free_count", 100_000),
+        ("vm.vm_page_free_target", 4_000),
+        ("vm.vm_page_background_target", 50_000),
+        ("iogpu.wired_limit_mb", 0),
+    ]);
+    // 18 GiB total vm_wired with only 2 GiB in IOGPU -> 16 GiB non-GPU kernel
+    // wired -> physical cap ~47.4 GiB (< 80% of 64 GiB) clamps OsDefault.
+    let heavy_kernel = Mac {
+        vm_wire_count: ((18 * GB) / page) as u32,
+        iogpu_in_use: Some(2 * GB),
+        ..base
+    };
+    let s = sample(&heavy_kernel);
+    let wired = s.wired.expect("wired figures reported");
+    assert_eq!(wired.wire_count, 2 * GB);
+    assert_eq!(
+        wired.limit,
+        WiredLimit::Set(total - 16 * GB - s.reclaim_band),
+        "high non-GPU kernel wired pages must bound effective GPU wired limit below physical RAM"
+    );
 }

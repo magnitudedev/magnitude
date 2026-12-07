@@ -390,6 +390,9 @@ pub(crate) struct Paging {
     /// The process's own cold bytes, where the OS counts them: what the
     /// ledger leaves out of cold supply (`memory::ledger`).
     pub(crate) own_cold: Option<u64>,
+    /// Physical RAM bytes currently freed by OS anonymous compression/swap-out
+    /// (`seismic::HostSample::evicted_anon`).
+    pub(crate) evicted_anon: u64,
     pub(crate) pressure: Option<seismic::PressureLevel>,
     pub(crate) counted: seismic::Counted,
 }
@@ -414,6 +417,7 @@ impl Reading {
                 page_bytes: sample.page_bytes,
                 cold: others_cold(sample),
                 own_cold: sample.cold.own,
+                evicted_anon: sample.evicted_anon,
                 pressure: sample.pressure,
                 counted: sample.counted,
             }),
@@ -695,6 +699,9 @@ pub(crate) struct Boundary {
     harmed: Option<u64>,
     /// The OS's pressure level at the latest reading, where it is set.
     level: Option<seismic::PressureLevel>,
+    /// Whether immediate free supply sat at or below the scarcity threshold
+    /// at the latest reading.
+    scarce: bool,
     /// When standing pressure began (or last stepped `cap` downward).
     pressure_at: Option<Instant>,
     /// The level when a pressure event or standing dwell step triggered at this reading.
@@ -715,6 +722,9 @@ pub(crate) struct Boundary {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Observed {
     pub(crate) paging: Paging,
+    /// The live sample timestamp (distinct from `paging.counted.at`, which on
+    /// macOS stays cached for up to 1 s inside `host_statistics64`).
+    pub(crate) live_at: Instant,
     /// The OS's active reclaim band above the floor already subtracted from
     /// `free_beyond_target`.
     pub(crate) reclaim_band: u64,
@@ -723,6 +733,10 @@ pub(crate) struct Observed {
     /// What the process had physically allocated as the counters show it (at
     /// `paging.counted.at`): what physical growth steps are judged against.
     pub(crate) allocated: u64,
+    /// What the process has physically allocated live at `live_at`: opens a
+    /// growth step immediately even while `paging.counted.at` sits inside a
+    /// stale 1 s counter cache window.
+    pub(crate) live_allocated: u64,
     /// What the process holds in the ledger (`committed + cache + shed`):
     /// the unit that `cap` bounds across `import_room`, admission, and shortage.
     pub(crate) held: u64,
@@ -750,9 +764,11 @@ struct Point {
     machine: u64,
     own: u64,
     allocated: u64,
+    live_allocated: u64,
     held: u64,
     free: u64,
     room: u64,
+    evicted_anon: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -768,8 +784,10 @@ struct Step {
     from: u64,
     /// The reading that last saw it grow.
     grown: Instant,
-    /// Whether this growth step triggered `Harm` before closing.
+    /// Whether this growth step triggered `Harm` or compression harm before closing.
     harmed: bool,
+    /// OS-evicted anonymous bytes (compression/swap-out savings) when the step began.
+    evicted_anon: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -784,39 +802,70 @@ struct Cap {
     /// inactive page re-aging never self-lifts B).
     free: u64,
     anchor: u64,
+    /// OS-evicted anonymous bytes baseline captured with `anchor` (tracking the
+    /// trough as apps decompress/exit) so free pages manufactured by OS
+    /// compression or swap-out (`Δfree == Δevicted_anon`) never masquerade as
+    /// genuine exogenous app releases.
+    evicted_anon: u64,
     /// When the current uninterrupted calm stretch under this cap began.
     calm_since: Option<Instant>,
-    /// Consecutive times a probe past this wall re-triggered Harm; doubles the
-    /// calm dwell before the next probe (up to `1 << CALM_PROBE_MAX_SHIFT`) and
-    /// resets on a calm completed growth step or exogenous free release.
+    /// Consecutive times a probe past this wall re-triggered Harm or pressure;
+    /// doubles the calm dwell before the next probe (up to
+    /// `1 << CALM_PROBE_MAX_SHIFT`) and resets on a calm completed growth step
+    /// or exogenous free release.
     strikes: u32,
 }
 
 impl Boundary {
     /// Fold in one reading.
     pub(crate) fn observe(&mut self, now: Observed) {
-        let Observed { paging, reclaim_band, others_step, allocated, held, room, free, unit, events, committed } = now;
+        let Observed {
+            paging,
+            live_at,
+            reclaim_band,
+            others_step,
+            allocated,
+            live_allocated,
+            held,
+            room,
+            free,
+            unit,
+            events,
+            committed,
+        } = now;
         self.committed = committed;
         let seismic::Counted { at, lag } = paging.counted;
+        let evicted_anon = paging.evicted_anon;
         self.harmed = None;
         let threshold = scarcity_threshold(reclaim_band, unit, others_step);
-        // Track the trough of immediate `free` and `held + free` while `cap`
-        // stands: our own shrinks preserve `held + free` (`-Δheld + Δfree == 0`)
-        // and other apps' pages cycling `active <-> inactive` never enter `free`,
-        // so measuring scarcity against `cap.free + (held + free - cap.anchor)`
-        // keeps scarcity invariant under our own shrinks while lifting as soon
-        // as genuine exogenous free supply exceeds `threshold`.
+        // Track the trough of immediate `free`, `held + free`, and `evicted_anon`
+        // while `cap` stands: our own shrinks preserve `held + free`
+        // (`-Δheld + Δfree == 0`), OS compression/swap-out refills preserve
+        // `(held + free) - evicted_anon`, and other apps' pages cycling
+        // `active <-> inactive` never enter `free`, so measuring scarcity
+        // against `cap.free + max(0, (held + free - cap.anchor) - (evicted_anon - cap.evicted_anon))`
+        // keeps scarcity invariant under both our own shrinks and XNU/swap
+        // compression refills while lifting immediately when another app
+        // genuinely exits and frees RAM.
         let effective_free = match self.cap.as_mut() {
             Some(cap) => {
                 cap.free = cap.free.min(free);
                 cap.anchor = cap.anchor.min(held.saturating_add(free));
-                cap.free.saturating_add(held.saturating_add(free).saturating_sub(cap.anchor))
+                cap.evicted_anon = cap.evicted_anon.min(evicted_anon);
+                let evicted_delta = evicted_anon.saturating_sub(cap.evicted_anon);
+                let exogenous_gain = held
+                    .saturating_add(free)
+                    .saturating_sub(cap.anchor)
+                    .saturating_sub(evicted_delta);
+                cap.free.saturating_add(exogenous_gain)
             }
             None => free,
         };
         let scarce_free = effective_free <= threshold;
+        self.scarce = scarce_free;
         let prev_level = self.level;
         self.level = paging.pressure.filter(|level| *level != seismic::PressureLevel::Normal);
+        let evicted_anon_grew = self.last.is_some_and(|last| evicted_anon > last.evicted_anon);
         // Immediate free + clean cache above `scarcity_threshold` means the host
         // can satisfy allocations without swapping/compressing anonymous pages
         // (e.g. Linux PSI firing on clean page-cache reclaim or compaction with
@@ -828,7 +877,9 @@ impl Boundary {
             Some(level) => {
                 let standing_dwell = match level {
                     seismic::PressureLevel::Critical if scarce_free => Some(STANDING_CRITICAL_DWELL),
-                    seismic::PressureLevel::Warn if scarce_free && paging.harm.is_none() => Some(STANDING_WARN_DWELL),
+                    seismic::PressureLevel::Warn if scarce_free && (paging.harm.is_none() || evicted_anon_grew) => {
+                        Some(STANDING_WARN_DWELL)
+                    }
                     _ => None,
                 };
                 match standing_dwell {
@@ -864,10 +915,19 @@ impl Boundary {
                         bytes: next,
                         step: cap.step.saturating_add(lowered),
                         calm_since: None,
+                        strikes: cap.strikes.saturating_add(1),
                         ..cap
                     }
                 }
-                None => Cap { bytes, step: blocks, free, anchor, calm_since: None, strikes: 0 },
+                None => Cap {
+                    bytes,
+                    step: blocks,
+                    free,
+                    anchor,
+                    evicted_anon,
+                    calm_since: None,
+                    strikes: 0,
+                },
             };
             self.cap = Some(cap);
         }
@@ -877,14 +937,47 @@ impl Boundary {
             // growth or a step; B, where pressure set it, lifts on others' release.
             self.unjudged = true;
             if pressure_calm {
-                self.raise_on_exogenous_release(held, free, room, unit, threshold, at);
+                self.raise_on_exogenous_release(held, free, room, evicted_anon, unit, threshold, at);
             } else if let Some(cap) = self.cap.as_mut() {
                 cap.calm_since = None;
             }
             return;
         };
         self.unjudged = false;
-        let point = Point { at, machine: harm.machine, own: harm.own, allocated, held, free, room };
+        let point = Point {
+            at,
+            machine: harm.machine,
+            own: harm.own,
+            allocated,
+            live_allocated,
+            held,
+            free,
+            room,
+            evicted_anon,
+        };
+        // Open a growth step immediately on live physical allocation growth even
+        // while `paging.counted.at` sits inside a stale counter cache window
+        // (e.g. macOS `host_statistics64` 1 s window), so a second growth can
+        // never pile onto an unjudged growth before the OS counters show its
+        // compression or paging effect.
+        if self.judged {
+            if let Some(last) = self.last {
+                if live_allocated > last.live_allocated {
+                    let (from, harmed, step_evicted) = self
+                        .step
+                        .map_or((last.held, false, last.evicted_anon), |step| {
+                            (step.from, step.harmed, step.evicted_anon)
+                        });
+                    self.step = Some(Step {
+                        from,
+                        grown: live_at,
+                        harmed,
+                        evicted_anon: step_evicted,
+                    });
+                    self.quiet_since = None;
+                }
+            }
+        }
         // Harm is judged only over spans of at least the counters' lag: a
         // share of the process's own a fold shows late is then shown.
         let Some(last) = self.last.filter(|last| last.at < at && at.duration_since(last.at) >= lag) else {
@@ -902,7 +995,8 @@ impl Boundary {
         let rate_bps = harmed_bytes as f64 / span;
         let scarce = scarce_free;
         let relief_tol = exogenous_relief_tolerance(unit, threshold);
-        let no_exogenous_relief = free <= last.free.saturating_add(relief_tol)
+        let evicted_step_gain = evicted_anon.saturating_sub(last.evicted_anon);
+        let no_exogenous_relief = free.saturating_sub(evicted_step_gain) <= last.free.saturating_add(relief_tol)
             && room <= last.room.saturating_add(relief_tol);
         let thrash_bps = thrash_rate_bps(self.volume_bps, paging.page_bytes);
         let excess_span = ((rate_bps - thrash_bps).max(0.0) * span).round() as u64;
@@ -926,15 +1020,30 @@ impl Boundary {
             None
         };
         if allocated > last.allocated {
-            let (from, harmed) = self.step.map_or((last.held, false), |step| (step.from, step.harmed));
-            self.step = Some(Step { from, grown: at, harmed });
+            let (from, harmed, step_evicted) = self
+                .step
+                .map_or((last.held, false, last.evicted_anon), |step| {
+                    (step.from, step.harmed, step.evicted_anon)
+                });
+            self.step = Some(Step {
+                from,
+                grown: at.max(live_at),
+                harmed,
+                evicted_anon: step_evicted,
+            });
             self.quiet_since = None;
         }
         let thrashing = confirmed_excess.is_some();
+        let step_compression_harm = self.step.is_some_and(|step| {
+            unit > 0
+                && (scarce_free || self.level.is_some())
+                && evicted_anon.saturating_sub(step.evicted_anon) >= unit.max(threshold / 2)
+        });
         match self.step {
-            Some(step) if thrashing => {
-                // Sustained thrashing within our growth step's window: return
-                // B to the holding before the step began, never below committed.
+            Some(step) if thrashing || step_compression_harm => {
+                // Sustained thrashing or substantial OS compression/swap-out
+                // caused within our growth step's window: return B to the
+                // holding before the step began, never below committed.
                 self.step = Some(Step { harmed: true, ..step });
                 let floor_from = step.from.max(self.committed);
                 let delta = held.saturating_sub(floor_from).max(unit).max(paging.page_bytes);
@@ -943,14 +1052,15 @@ impl Boundary {
                     step: delta,
                     free,
                     anchor: held.saturating_add(free),
+                    evicted_anon,
                     calm_since: None,
                     strikes: 0,
                 });
             }
-            Some(step) if allocated <= last.allocated && last.at >= step.grown + window => {
+            Some(step) if allocated <= last.allocated && live_allocated <= last.live_allocated && last.at >= step.grown + window => {
                 self.step = None;
                 self.judged = true;
-                if !step.harmed {
+                if !step.harmed && evicted_anon <= step.evicted_anon.saturating_add(unit / 4) {
                     if let Some(cap) = self.cap.as_mut() {
                         cap.strikes = 0;
                     }
@@ -973,6 +1083,7 @@ impl Boundary {
                                 bytes: next,
                                 step: cap.step.saturating_add(lowered),
                                 calm_since: None,
+                                strikes: cap.strikes.saturating_add(1),
                                 ..cap
                             }
                         }
@@ -981,6 +1092,7 @@ impl Boundary {
                             step: excess.max(unit).max(paging.page_bytes),
                             free,
                             anchor,
+                            evicted_anon,
                             calm_since: None,
                             strikes: 0,
                         },
@@ -992,9 +1104,9 @@ impl Boundary {
                 }
             }
         }
-        let calm = !thrashing && self.thrash.is_none() && self.step.is_none() && pressure_calm;
+        let calm = !thrashing && !step_compression_harm && self.thrash.is_none() && self.step.is_none() && pressure_calm;
         if calm {
-            if !self.raise_on_exogenous_release(held, free, room, unit, threshold, at) {
+            if !self.raise_on_exogenous_release(held, free, room, evicted_anon, unit, threshold, at) {
                 self.probe_after_calm(held, room, unit, threshold, lag, at);
             }
         } else if let Some(cap) = self.cap.as_mut() {
@@ -1003,18 +1115,31 @@ impl Boundary {
     }
 
     /// Raise (or clear) a standing cap when genuine exogenous free supply
-    /// (`held + free`, excluding `cold_reclaimable`) rises above `cap.anchor`
-    /// by at least `min_gain`. Clears `cap` to `None` only when no unverified
-    /// `cold` overhang remains above the raised ceiling (`raised >= room` or
-    /// `room <= held + free + unit`), so an exogenous release never triggers an
-    /// unbounded leap into a known `Harm` wall. Returns whether `cap` moved.
-    fn raise_on_exogenous_release(&mut self, held: u64, free: u64, room: u64, unit: u64, threshold: u64, at: Instant) -> bool {
+    /// (`(held + free) - evicted_anon`, excluding `cold_reclaimable` and any
+    /// free pages manufactured by OS compression/swap-out) rises above
+    /// `cap.anchor - cap.evicted_anon` by at least `min_gain`. Clears `cap` to
+    /// `None` only when no unverified `cold` overhang remains above the raised
+    /// ceiling (`raised >= room` or `room <= held + free + unit`), so an
+    /// exogenous release never triggers an unbounded leap into a known `Harm`
+    /// wall. Returns whether `cap` moved.
+    #[allow(clippy::too_many_arguments)]
+    fn raise_on_exogenous_release(
+        &mut self,
+        held: u64,
+        free: u64,
+        room: u64,
+        evicted_anon: u64,
+        unit: u64,
+        threshold: u64,
+        at: Instant,
+    ) -> bool {
         let Some(cap) = self.cap else { return false };
         let max_lift_gain = threshold.max(unit);
         let min_gain = cap.step.min(max_lift_gain).max(unit);
+        let evicted_delta = evicted_anon.saturating_sub(cap.evicted_anon);
         let held_plus_free = held.saturating_add(free);
-        let gain = held_plus_free.saturating_sub(cap.anchor);
-        let free_gain = free.saturating_sub(cap.free);
+        let gain = held_plus_free.saturating_sub(cap.anchor).saturating_sub(evicted_delta);
+        let free_gain = free.saturating_sub(cap.free).saturating_sub(evicted_delta);
         if gain < min_gain || free_gain < min_gain {
             return false;
         }
@@ -1027,6 +1152,7 @@ impl Boundary {
                 bytes: raised,
                 free,
                 anchor: held_plus_free,
+                evicted_anon,
                 calm_since: Some(at),
                 strikes: 0,
                 ..cap
@@ -1035,10 +1161,14 @@ impl Boundary {
         true
     }
 
-    /// After sustained uninterrupted calm under a standing cap on a judged OS,
-    /// raise `cap.bytes` by one bounded probe increment (never clearing to
-    /// `None`) with exponential backoff across consecutive wall-hit strikes.
+    /// After sustained uninterrupted calm under a standing cap on a judged OS
+    /// (never while standing OS pressure `Warn`/`Critical` is active), raise
+    /// `cap.bytes` by one bounded probe increment (never clearing to `None`)
+    /// with exponential backoff across consecutive wall-hit strikes.
     fn probe_after_calm(&mut self, held: u64, room: u64, unit: u64, threshold: u64, lag: Duration, at: Instant) {
+        if self.level.is_some() {
+            return;
+        }
         let Some(cap) = self.cap.as_mut() else { return };
         if unit == 0 {
             return;
@@ -1085,11 +1215,14 @@ impl Boundary {
         self.cap.map(|cap| cap.bytes.max(self.committed))
     }
 
-    /// Whether growth is admissible: at least one quiet lag window has settled
-    /// and no growth step's window is open, so a step's effect is told from
-    /// the next's; or the OS counts no share of the process's, where supply
-    /// and OS pressure bound growth.
+    /// Whether growth is admissible: no active OS pressure under scarcity, and
+    /// either at least one quiet lag window has settled with no growth step's
+    /// window open, or the OS counts no share of the process's (where supply
+    /// and OS pressure bound growth).
     pub(crate) fn admits_growth(&self) -> bool {
+        if self.level.is_some() && self.scarce {
+            return false;
+        }
         self.unjudged || (self.judged && self.step.is_none())
     }
 
@@ -1171,10 +1304,11 @@ mod tests {
             page_bytes: 16 * 1024,
             cold: 0,
             own_cold: None,
+            evicted_anon: 0,
             pressure: Some(pressure),
             counted: seismic::Counted { at, lag: LAG },
         };
-        Observed { paging, reclaim_band, others_step: 0, allocated: held, held, room: held + free, free, unit, events, committed: 20 * GB }
+        Observed { paging, live_at: at, reclaim_band, others_step: 0, allocated: held, live_allocated: held, held, room: held + free, free, unit, events, committed: 20 * GB }
     }
 
     /// Normal OS compression/wakeup activity (e.g. a few MB/s of lazy
@@ -1465,12 +1599,15 @@ mod tests {
                 page_bytes: page,
                 cold,
                 own_cold: None,
+                evicted_anon: 0,
                 pressure: Some(seismic::PressureLevel::Normal),
                 counted: seismic::Counted { at, lag: LAG },
             },
+            live_at: at,
             reclaim_band: MACOS_64G_BAND,
             others_step: 0,
             allocated: held,
+            live_allocated: held,
             held,
             room: held + free + cold,
             free,
@@ -1704,5 +1841,112 @@ Node 0, zone   Normal
         // Bounded by `limit` even if `reclaim_band` exceeds a tiny working set.
         let tiny = Reading::unified(&m4_sample, 256 * MIB);
         assert_eq!(tiny.ceiling().unwrap().execution_reserve(), 256 * MIB);
+    }
+
+    /// Reproduces Issue #383 on Apple Silicon macOS:
+    /// 1. A live allocation growth inside the 1 s `host_statistics64` cache
+    ///    window immediately opens `self.step` and blocks further growth until
+    ///    the OS counters settle (preventing 14x/sec back-to-back ratchets).
+    /// 2. Growth that forces OS compression/swap-out (`evicted_anon` rising)
+    ///    under scarcity settles `cap` back at `step.from`.
+    /// 3. Free pages manufactured by XNU compression/swap-out refills
+    ///    (`Δfree == Δevicted_anon`) never lift or clear `cap` (unlike a real
+    ///    app exit where `free` rises while `evicted_anon` stays flat/drops).
+    /// 4. Standing `Warn` under scarcity blocks growth (`!admits_growth()`) and
+    ///    steps `cap` down while `evicted_anon` is actively growing; repeated
+    ///    `Warn` / post-step `Harm` increments backoff `strikes`.
+    #[test]
+    fn issue_383_compression_refills_never_lift_cap_and_stale_window_gates_growth() {
+        let mut boundary = Boundary::default();
+        let start = Instant::now();
+        let band = MACOS_64G_BAND;
+        let unit = 256 * MB;
+        let page = 16 * 1024;
+        let mac_lag = Duration::from_secs(1);
+
+        let make_obs = |counted_at: Instant,
+                        live_at: Instant,
+                        held: u64,
+                        allocated: u64,
+                        live_allocated: u64,
+                        free: u64,
+                        evicted_anon: u64,
+                        pressure: seismic::PressureLevel| Observed {
+            paging: Paging {
+                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                page_bytes: page,
+                cold: 0,
+                own_cold: None,
+                evicted_anon,
+                pressure: Some(pressure),
+                counted: seismic::Counted { at: counted_at, lag: mac_lag },
+            },
+            live_at,
+            reclaim_band: band,
+            others_step: 0,
+            allocated,
+            live_allocated,
+            held,
+            room: held + free,
+            free,
+            unit,
+            events: 0,
+            committed: 16 * GB,
+        };
+
+        // Calm baseline: judged after 1 s lag window.
+        let base = 36 * GB;
+        boundary.observe(make_obs(start, start, base, base, base, 2 * GB, 0, seismic::PressureLevel::Normal));
+        let t1 = start + Duration::from_secs(1);
+        boundary.observe(make_obs(t1, t1, base, base, base, 2 * GB, 0, seismic::PressureLevel::Normal));
+        assert!(boundary.judges());
+        assert!(boundary.admits_growth());
+
+        // 1. Live allocation grows +1 GB while `host_statistics64` is still
+        //    serving the stale t1 snapshot: `admits_growth()` flips false at once!
+        let grown = base + GB;
+        let t1_1 = t1 + Duration::from_millis(100);
+        boundary.observe(make_obs(t1, t1_1, grown, base, grown, 500 * MB, 0, seismic::PressureLevel::Normal));
+        assert!(
+            !boundary.admits_growth(),
+            "unjudged live allocation inside 1 s counter cache window must immediately gate further growth"
+        );
+
+        // 2. Next fresh snapshot at t2 shows XNU compressed +1.5 GB of other
+        //    apps (`evicted_anon` rose +1.5 GB) under scarcity -> settles cap at `base`.
+        let t2 = start + Duration::from_secs(2);
+        boundary.observe(make_obs(t2, t2, grown, grown, grown, 200 * MB, 1500 * MB, seismic::PressureLevel::Normal));
+        assert_eq!(boundary.cap(), Some(base), "growth-induced compression must cap at pre-step holding");
+
+        // 3. Bank shrinks back to `base`, and XNU compresses/swaps another +2 GB
+        //    of apps to refill `free` by +2 GB (`Δfree == Δevicted_anon`):
+        //    `cap` MUST NOT lift or clear!
+        let t3 = start + Duration::from_secs(3);
+        boundary.observe(make_obs(t3, t3, base, base, base, 3200 * MB, 3500 * MB, seismic::PressureLevel::Normal));
+        let t4 = start + Duration::from_secs(4);
+        boundary.observe(make_obs(t4, t4, base, base, base, 3200 * MB, 3500 * MB, seismic::PressureLevel::Normal));
+        assert_eq!(
+            boundary.cap(),
+            Some(base),
+            "XNU compression/swap-out refill must never be mistaken for an exogenous app exit"
+        );
+
+        // 4. Standing Warn under scarcity blocks growth and steps cap down while
+        //    compression (`evicted_anon`) keeps rising.
+        let t5 = start + Duration::from_secs(5);
+        boundary.observe(make_obs(t5, t5, base, base, base, 100 * MB, 3500 * MB, seismic::PressureLevel::Warn));
+        assert!(!boundary.admits_growth(), "standing Warn under scarcity must block growth");
+        let t6 = start + Duration::from_secs(6);
+        boundary.observe(make_obs(t6, t6, base, base, base, 100 * MB, 4000 * MB, seismic::PressureLevel::Warn));
+        let t7 = start + Duration::from_secs(7);
+        boundary.observe(make_obs(t7, t7, base, base, base, 100 * MB, 4500 * MB, seismic::PressureLevel::Warn));
+        assert_eq!(boundary.pressed(), Some(seismic::PressureLevel::Warn));
+        assert_eq!(boundary.cap(), Some(base - unit));
+
+        // 5. Real app exits: `free` jumps +6 GB while `evicted_anon` stays flat
+        //    (or drops) and pressure returns to Normal -> cap lifts cleanly!
+        let t8 = start + Duration::from_secs(8);
+        boundary.observe(make_obs(t8, t8, base - unit, base - unit, base - unit, 6 * GB, 3000 * MB, seismic::PressureLevel::Normal));
+        assert_eq!(boundary.cap(), None, "genuine app exit freeing RAM lifts cap cleanly");
     }
 }

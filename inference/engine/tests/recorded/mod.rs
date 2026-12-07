@@ -78,6 +78,7 @@ fn recorded_setup(
         reclaim_band: 0,
         counted: seismic::Counted { at, lag: at_once },
         cold: seismic::ColdPages::default(),
+        evicted_anon: 0,
         own_reclaimed: Some(seismic::OwnReclaimed::NONE),
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),

@@ -96,7 +96,9 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let immediate = u64::try_from(free_beyond_target.max(0))
         .unwrap_or(0)
         .saturating_add(clean_cache);
+    let swap_total = field("SwapTotal:").unwrap_or(0);
     let swap_free = resolve(&[((), &|| field("SwapFree:"))], (), || 0).0;
+    let evicted_anon = swap_total.saturating_sub(swap_free);
     let cold_reclaimable = cold_machine.min(swap_free).min(total.saturating_sub(immediate));
     let pressure = pressure(sys, &cgroups);
     let machine = sys
@@ -156,6 +158,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             machine: cold_machine,
             own: cold_own,
         },
+        evicted_anon,
         own_reclaimed,
         wired: None,
         harm,

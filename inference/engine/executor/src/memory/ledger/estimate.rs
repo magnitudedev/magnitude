@@ -168,6 +168,8 @@ pub(super) struct Read {
     shown: bool,
     /// OS memory pressure level at the reading, if reported.
     pressure: Option<seismic::PressureLevel>,
+    /// OS-evicted anonymous bytes (compression/swap-out savings) at the reading.
+    evicted_anon: u64,
     /// The boundary B the reading left standing (`memory::supply`).
     cap: Option<u64>,
     /// Growth is admissible at the reading: the store reads no paging
@@ -451,6 +453,11 @@ impl Estimate {
     /// The boundary B: the most the process may hold, where it stands.
     pub fn cap(&self) -> Option<u64> {
         self.read.cap
+    }
+
+    /// OS memory pressure level at the latest reading, if reported.
+    pub fn pressure(&self) -> Option<seismic::PressureLevel> {
+        self.read.pressure
     }
 
     /// Whether a change of the process's is not yet shown by the reading.
@@ -804,6 +811,64 @@ impl Estimate {
         )
     }
 
+    /// Live incremental headroom for `BankTier::Bank` growth on a wired unified
+    /// GPU host store (Apple Silicon Metal `HostGrant::Wired`), evaluated
+    /// against a fresh `sample` taken before each OS block on the resize
+    /// thread:
+    /// - vetoes optional growth when `!self.read.grows` or while macOS reports
+    ///   `Warn` / `Critical` memory pressure;
+    /// - preserves immediate host headroom (`pinned_headroom`, subtracting any
+    ///   new OS compression/swap-out savings `sample.evicted_anon -
+    ///   self.read.evicted_anon` so XNU compressor refills during growth never
+    ///   create phantom room) and competing unbacked ledger commitments;
+    /// - bounds by both the live wired ceiling (`limit - wire_count -
+    ///   execution_reserve - unit`) and any standing boundary `cap`.
+    pub fn live_wired_bank_headroom(
+        &self,
+        sample: &seismic::HostSample,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        if !self.read.grows {
+            return 0;
+        }
+        if matches!(
+            sample.pressure,
+            Some(seismic::PressureLevel::Warn | seismic::PressureLevel::Critical)
+        ) {
+            return 0;
+        }
+        let competing_unbacked = self
+            .held_now()
+            .saturating_sub(self.allocated)
+            .saturating_sub(self_reserved_unbacked);
+        let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
+        let mut live = Reading::host(sample)
+            .pinned_headroom(self.guarantee(), self.read.unit)
+            .saturating_sub(newly_evicted)
+            .saturating_sub(competing_unbacked);
+        if let (Some(ceiling), Some(wired)) = (self.read.ceiling, sample.wired) {
+            let effective_limit = match wired.limit {
+                seismic::WiredLimit::OsDefault => ceiling.limit,
+                seismic::WiredLimit::Set(bytes) => bytes.min(ceiling.limit),
+            };
+            let wired_room = effective_limit
+                .saturating_sub(wired.wire_count)
+                .saturating_sub(ceiling.execution_reserve())
+                .saturating_sub(self.read.unit)
+                .saturating_sub(competing_unbacked);
+            live = live.min(wired_room);
+        }
+        if let Some(cap) = self.read.cap {
+            let cap_room = cap.saturating_sub(
+                self.allocated
+                    .saturating_add(self.read.credited)
+                    .saturating_add(competing_unbacked),
+            );
+            live = live.min(cap_room);
+        }
+        live
+    }
+
     /// Highest live per-byte [`Value`] of held `CacheKind::Bank` entries
     /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
     pub fn bank_value(&self) -> Value {
@@ -1142,9 +1207,11 @@ impl State {
             let held = self.committed.saturating_add(self.cache).saturating_add(self.releasing - self.taken);
             self.boundary.observe(Observed {
                 paging,
+                live_at: at.at(),
                 reclaim_band: reading.reclaim_band(),
                 others_step: observed_rise,
                 allocated: counted.allocated,
+                live_allocated: own.allocated,
                 held,
                 room,
                 free,
@@ -1273,6 +1340,7 @@ impl State {
             lag,
             shown,
             pressure: reading.paging().and_then(|p| p.pressure),
+            evicted_anon: reading.paging().map_or(0, |p| p.evicted_anon),
             cap,
             grows,
         };

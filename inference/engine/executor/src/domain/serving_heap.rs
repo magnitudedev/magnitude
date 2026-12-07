@@ -739,17 +739,33 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // OS page pool, which near memory capacity triggers multi-second Linux
         // direct page reclaim and freezes active GPU decode launches (e.g.
         // 3.76 s mid-decode stalls on DGX Spark). Defer CUDA UMA bank growth
-        // until no requests are active (load time and idle gaps); Metal UMA
-        // (e.g. Apple M5 Pro) must reclaim freed prefill arena immediately
-        // during decode, and shrinks always run immediately under pressure.
+        // until no requests are active (load time and idle gaps); on Metal UMA
+        // (e.g. Apple Silicon), allow immediate mid-decode reclaim of freed
+        // prefill arena while unpressured, but defer mid-decode growth whenever
+        // a boundary cap stands or macOS reports memory pressure (`Warn` /
+        // `Critical`) so `Mapping::back()` + `MTLResidencySet::commit()` never
+        // stalls active decode or `expert-exchange-pulse` near the wired wall.
+        // Shrinks always run immediately under pressure.
         if holding == BankHolding::Experts
             && !self.requests.is_empty()
-            && self.execution_backend() == seismic::BackendName::Cuda
             && self
                 .expert_bank_plan()
                 .is_some_and(|plan| plan.placer() == crate::planning::Placer::Bank)
         {
-            return Ok(BankStep::Deferred);
+            let backend = self.execution_backend();
+            if backend == seismic::BackendName::Cuda {
+                return Ok(BankStep::Deferred);
+            }
+            if backend == seismic::BackendName::Metal {
+                let est = self.resources.ledgers().of(crate::planning::BankTier::Bank).estimate();
+                let pressured = matches!(
+                    est.pressure(),
+                    Some(seismic::PressureLevel::Warn | seismic::PressureLevel::Critical)
+                );
+                if est.cap().is_some() || pressured {
+                    return Ok(BankStep::Deferred);
+                }
+            }
         }
         let bank = self.family.expert_bank().expect("invariant violated: a growth of a load without a bank");
         // If the ledger derived this bank/host growth by pricing
@@ -782,6 +798,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .map_or(0, |t| (t.charge)(to).saturating_sub((t.charge)(t.at)));
             let free_headroom = match tier {
                 crate::planning::BankTier::Host => est.pinned_free(),
+                crate::planning::BankTier::Bank if est.wired_limit().is_some() => est.pinned_free(),
                 crate::planning::BankTier::Bank => est.free(),
             }
             .saturating_sub(est.guarantee())
@@ -1811,9 +1828,15 @@ fn allow_bank_grow(
     }
     if let Some(refusal) = growth_refused {
         let unit = target.shape.block_bytes().max(1);
+        let pinned_or_wired = target.tier == crate::planning::BankTier::Host || est.wired_limit().is_some();
+        let (free_now, budget_now) = if pinned_or_wired {
+            (est.pinned_free(), est.pinned_budget())
+        } else {
+            (est.free(), est.budget())
+        };
         let released = refusal.allocated.saturating_sub(est.allocated()) >= unit;
-        let free_grew = est.free().saturating_sub(refusal.free) >= unit;
-        let budget_grew = est.budget().saturating_sub(refusal.budget) >= unit;
+        let free_grew = free_now.saturating_sub(refusal.free) >= unit;
+        let budget_grew = budget_now.saturating_sub(refusal.budget) >= unit;
         if !released && !free_grew && !budget_grew {
             return false;
         }
