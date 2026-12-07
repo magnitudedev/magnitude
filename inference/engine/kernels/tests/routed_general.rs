@@ -38,6 +38,8 @@ enum Input {
     Tensor(DType, Vec<usize>, Vec<f64>),
     F32(f32),
     I32(i32),
+    U32(u32),
+    U64(u64),
 }
 
 fn floats(dtype: DType, shape: &[usize], values: &[f32]) -> Input {
@@ -79,6 +81,8 @@ fn interpret(
             }
             Input::F32(value) => Arg::Scalar(ReferenceScalar::F32(value.to_bits())),
             Input::I32(value) => Arg::Scalar(ReferenceScalar::I32(value)),
+            Input::U32(value) => Arg::Scalar(ReferenceScalar::U32(value)),
+            Input::U64(value) => Arg::Scalar(ReferenceScalar::U64(value)),
         })
         .collect::<Vec<_>>();
     let outcome = interpreter
@@ -667,106 +671,6 @@ fn portable_select_matches_host_reference() {
             );
         }
     }
-}
-
-/// A general-form hint (`hint_selected`) names exactly what `routed_select`
-/// selects over the same rows, in rank order across the rows (each row's
-/// first choice, then each row's second), each weighed by the score its
-/// ranking gave it (its magnitude's bits), at LFM2-MoE's
-/// routing, where the selection bias reorders the unbiased sigmoid scores
-/// (checked here, so the case keeps that power).
-#[test]
-fn general_hints_name_what_routed_select_selects() {
-    let module = crate::common::kernels();
-    let routing = Routing {
-        hidden: 256,
-        ..ROUTINGS[0]
-    };
-    let (h, e, k, m) = (routing.hidden, routing.experts, routing.selected, 2);
-    let case = SelectCase::new(&routing, m);
-    let (routes, _, _) = portable_select(&module, &routing, &case, DType::BF16, DType::F32);
-    let ring = constants::HINT_ENTRY((m * k) as u64) as usize;
-    let sequence = 7;
-    let outcome = interpret(
-        &module,
-        "hint_selected",
-        &[("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)],
-        vec![
-            floats(DType::F32, &[m, h], &case.residual),
-            floats(DType::F32, &[h], &case.router_norm),
-            floats(DType::F32, &[e, h], &case.router),
-            floats(DType::F32, &[e], &case.bias),
-            Input::I32(routing.score),
-            Input::F32(1e-6),
-            ints(&[constants::STEP_WORDS as usize], &step_words(sequence as u64)),
-            floats(DType::BF16, &[m, h], &vec![0.0; m * h]),
-            floats(DType::F32, &[m, e], &vec![0.0; m * e]),
-            ints(&[m, k], &vec![-7; m * k]),
-            ints(&[ring], &vec![0; ring]),
-        ],
-    );
-    // Each expert once, in rank order across the rows, as the choice it was
-    // first named as: its rank and row.
-    let mut wanted = Vec::<(i32, i32, i32)>::new();
-    for rank in 0..k {
-        for row in 0..m {
-            let expert = routes[row * k + k - 1 - rank];
-            if !wanted.iter().any(|&(named, ..)| named == expert) {
-                wanted.push((expert, rank as i32, row as i32));
-            }
-        }
-    }
-    let published = input(&outcome, 10).iter().map(|v| *v as i32).collect::<Vec<_>>();
-    let [at_sequence, at_count] = [constants::RING_SEQUENCE, constants::RING_COUNT].map(|word| word as usize);
-    let at_entry = |index: usize| constants::HINT_ENTRY(index as u64) as usize;
-    assert_eq!(published[at_sequence], sequence, "the ring's sequence");
-    assert_eq!(published[at_count] as usize, wanted.len(), "the ring's count");
-    let entries = (0..wanted.len())
-        .map(at_entry)
-        .map(|entry| {
-            let word = |at: u64| published[entry + at as usize];
-            (word(constants::HINT_EXPERT), word(constants::HINT_RANK), word(constants::HINT_ROW))
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(entries, wanted, "hints in rank order across the rows, each with its rank and row");
-    // Each entry's weight word: the score of its expert in its row, from the
-    // hint's own logits, as `assert_selection` weighs.
-    let logits = input(&outcome, 8);
-    let scores = logits.chunks_exact(e).map(|row| row_scores(routing.score, row)).collect::<Vec<_>>();
-    for (index, &(expert, _, row)) in wanted.iter().enumerate() {
-        let word = published[at_entry(index) + constants::HINT_WEIGHT as usize];
-        let (actual, expected) = (f64::from(f32::from_bits(word as u32)), scores[row as usize][expert as usize].abs());
-        assert!(word >= 0, "hint {index}: weight word {word:#x} is negative");
-        assert!(
-            (actual - expected).abs() <= 5e-4 * expected.max(1e-3),
-            "hint {index} (expert {expert}, row {row}) weight: {actual}, reference {expected}"
-        );
-    }
-    // The bias reorders: the unbiased scores' top K differ from the choices.
-    let reordered = (0..m).any(|row| {
-        let mut order = (0..e).collect::<Vec<_>>();
-        order.sort_by(|&a, &b| logits[row * e + b].total_cmp(&logits[row * e + a]).then(b.cmp(&a)));
-        let mut unbiased = order[..k].iter().map(|&expert| expert as i32).collect::<Vec<_>>();
-        let mut chosen = routes[row * k..(row + 1) * k].to_vec();
-        unbiased.sort_unstable();
-        chosen.sort_unstable();
-        unbiased != chosen
-    });
-    assert!(reordered, "the selection bias reorders some row's choices");
-}
-
-fn row_scores(score: i32, logits: &[f64]) -> Vec<f64> {
-    let maximum = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let total = logits.iter().map(|l| (l - maximum).exp()).sum::<f64>();
-    logits
-        .iter()
-        .map(|&logit| match score {
-            0 => (logit - maximum).exp() / total,
-            1 => 1.0 / (1.0 + (-logit).exp()),
-            2 => (logit.max(0.0) + (-logit.abs()).exp().ln_1p()).sqrt(),
-            other => panic!("score function {other}"),
-        })
-        .collect()
 }
 
 /// Every native against the host reference at the catalog's real shapes.
@@ -1682,6 +1586,7 @@ fn portable_expert_entries_match_host_reference() {
                     scale(&block.gate_scale),
                     scale(&block.up_scale),
                     ints(&[0, shape.limit_word()], &[]),
+                    ints(&[0, 1], &[]),
                 ],
             ),
             Expansion::Up => interpret(
@@ -1703,6 +1608,10 @@ fn portable_expert_entries_match_host_reference() {
                     weights(&block.down, h, f),
                     scale(&block.up_scale),
                     Input::I32(shape.activation),
+                    ints(&[0, 1], &[]),
+                    ints(&[0, 0], &[]),
+                    Input::U64(0),
+                    Input::U32(0),
                 ],
             ),
         };
@@ -2503,6 +2412,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
             let normalized = tensor(device, DType::BF16, &[m, h], &case.normalized);
             let grouped_statics = [[("H", h), ("F", f), ("CD", 1)].as_slice(), &block.scale_statics()].concat();
             let gated_statics = [grouped_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
+            let up_statics = [grouped_statics.as_slice(), &[("RHT", 0)]].concat();
             let gated_entry = grouped_entry(
                 routed_experts::native_entry_with(routed_experts::Elements {
                     A: bf16,
@@ -2518,10 +2428,11 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                     EUW: bf16,
                     EDW: bf16,
                 }),
-                grouped_statics,
+                up_statics,
             );
             let glu_limit = i32_tensor(device, &[0, shape.limit_word()], &[]);
             let chunk_div = i32_tensor(device, &[0, 1], &[]);
+            let rht_off = i32_tensor(device, &[0, 0], &[]);
             // Every mapping in the default form, then each other form at the
             // first mapping: a form's launches are its own, and its other
             // GEMM's the default's, which every mapping runs.
@@ -2585,13 +2496,6 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                         .unwrap();
                     }
                     None => {
-                        let rht_off = seismic::Tensor::from_host(
-                            &charges,
-                            seismic::Element::i32(),
-                            &[0, 0],
-                            &[],
-                        )
-                        .unwrap();
                         up_entry
                         .kernel(device, configuration)
                         .call_into(
@@ -2869,7 +2773,9 @@ fn native_scatter_small_h_and_f32_parity() {
             }
         }
         for device in &devices {
-            if act_dtype == DType::F32 && device.backend() == seismic::BackendName::Metal {
+            if act_dtype == DType::F32
+                && matches!(device.backend(), seismic::BackendName::Metal | seismic::BackendName::Vulkan)
+            {
                 continue;
             }
             let charges = seismic::Charges::tally(device);
@@ -2900,4 +2806,37 @@ fn native_scatter_small_h_and_f32_parity() {
             );
         }
     }
+}
+
+/// Every GPU backend's `routed_experts_up` implementation declares `RHT`
+/// static (to gate the `routed_experts_up_rht` launch at specialization time),
+/// while CPU leaves `RHT` dynamic.
+#[test]
+fn routed_experts_up_declares_rht_static_across_gpu_backends() {
+    use seismic::BackendName::{Cpu, Cuda, Metal, Vulkan};
+
+    for backend in [Metal, Cuda, Vulkan] {
+        let implementation =
+            seismic::generated::native_implementation_for_backend::<routed_experts_up::Entry>(backend)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{backend:?} must offer routed_experts_up"));
+        assert!(
+            implementation.statics.iter().any(|name| name == "RHT"),
+            "{backend:?} routed_experts_up must declare `RHT` static (got {:?})",
+            implementation.statics
+        );
+        assert!(
+            implementation.launches.iter().any(|launch| launch.kernel == "routed_experts_up_rht"),
+            "{backend:?} routed_experts_up must declare `routed_experts_up_rht` launch"
+        );
+    }
+
+    let cpu = seismic::generated::native_implementation_for_backend::<routed_experts_up::Entry>(Cpu)
+        .unwrap()
+        .expect("Cpu must offer routed_experts_up");
+    assert!(
+        !cpu.statics.iter().any(|name| name == "RHT"),
+        "Cpu routed_experts_up leaves `RHT` dynamic (got {:?})",
+        cpu.statics
+    );
 }

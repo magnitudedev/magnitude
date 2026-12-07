@@ -434,6 +434,7 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         ("M", 512),
         ("B", b),
         ("T", 64),
+        ("CD", 1),
     ];
     let elements = [
         ("A", bf16),
@@ -447,7 +448,7 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
             Some(&cuda_dev),
             elems,
             &dims,
-            &[("INT8", 0), ("OPERAND", 0), ("BM", bm), ("DOWN_BM", down_bm)],
+            &[("INT8", 0), ("K64", 0), ("OPERAND", 0), ("BM", bm), ("DOWN_BM", down_bm)],
         )
         .unwrap();
         // `tiles` is the B * 8 or B * 16 scratch buffer.
@@ -475,6 +476,8 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         ("M", 512),
         ("B", b),
         ("T", 64),
+        ("CD", 1),
+        ("RHT", 0),
     ];
     let up_elements = [("A", bf16), ("EUW", nvfp4), ("EDW", nvfp4)];
     let up_equal = routed_experts_up::Entry::contract_sizing(
@@ -482,7 +485,7 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         Some(&cuda_dev),
         &up_elements,
         &up_dims,
-        &[("INT8", 0), ("OPERAND", 0), ("BM", 64), ("DOWN_BM", 64)],
+        &[("INT8", 0), ("K64", 0), ("OPERAND", 0), ("BM", 64), ("DOWN_BM", 64)],
     )
     .unwrap();
     assert!(up_equal.scratch.iter().any(|s| s.bytes == b * 8));

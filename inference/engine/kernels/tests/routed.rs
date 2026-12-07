@@ -4016,7 +4016,7 @@ fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
             EUW: up.element(),
             EDW: down.element(),
         }),
-        vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("US", 0)],
+        vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("US", 0), ("RHT", 0)],
         0,
     );
 
@@ -4525,7 +4525,7 @@ fn metal_packed_experts_up_agrees_with_the_default_form_with_q2k_experts() {
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+        [[("H", h), ("F", f), ("T", tile), ("CD", 1), ("RHT", 0)].as_slice(), &block.routed.expansion_statics()].concat(),
         0,
     );
     let mappings = grouped_mappings(&device);
@@ -17548,7 +17548,7 @@ fn vulkan_routed_experts_t96_tm128_poisoned_scratch_matches_uncoalesced() {
     };
     let up_spec_of = |tile: u64, tm: u64, sub_m: u64| {
         specialize(
-            &[[("H", h), ("F", f), ("T", tile), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+            &[[("H", h), ("F", f), ("T", tile), ("CD", 1), ("RHT", 0)].as_slice(), &block.routed.expansion_statics()].concat(),
             &[("TILE_M", tm), ("TILE_N", 128), ("SUB_M", sub_m), ("SUB_N", 32)],
         )
     };
@@ -17904,7 +17904,7 @@ fn vulkan_routed_experts_filters_skipped_experts_and_subtiles() {
     };
     let up_spec_of = |tm: u64| {
         specialize(
-            &[[("H", h), ("F", f), ("T", tile), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+            &[[("H", h), ("F", f), ("T", tile), ("CD", 1), ("RHT", 0)].as_slice(), &block.routed.expansion_statics()].concat(),
             &[("TILE_M", tm), ("TILE_N", 128), ("SUB_M", 32), ("SUB_N", 32)],
         )
     };
