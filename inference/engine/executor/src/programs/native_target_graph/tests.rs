@@ -169,17 +169,25 @@ mod upload_region_tests {
             max_segments: 4,
             region_bytes: 0,
         };
-        let controls = layout.controls(16, 2, 1);
+        let decode_rows = magnitude_kernels::constants::VERIFY_ROWS;
+        let prefill_rows = decode_rows * 2;
+        let controls = layout.controls(prefill_rows, 2, 1);
         let at = |control| {
             controls
                 .iter()
                 .find(|(of, _)| *of == control)
                 .map(|(_, extents)| extents.clone())
         };
-        assert_eq!(at(LaunchControl::Coordinates), Some(vec![16, 4]));
-        assert_eq!(at(LaunchControl::Visible { read: 0 }), Some(vec![16, 2, 2]));
+        assert_eq!(at(LaunchControl::Coordinates), Some(vec![prefill_rows, 4]));
+        assert_eq!(
+            at(LaunchControl::Visible { read: 0 }),
+            Some(vec![prefill_rows, 2, 2])
+        );
         assert_eq!(at(LaunchControl::Padded { read: 0 }), None);
-        assert_eq!(at(LaunchControl::Padded { read: 1 }), Some(vec![16, 4, 2]));
+        assert_eq!(
+            at(LaunchControl::Padded { read: 1 }),
+            Some(vec![prefill_rows, 4, 2])
+        );
         assert_eq!(at(LaunchControl::Segments), Some(vec![2, 2]));
         // Each control once: coordinates, two reads' three and one padded,
         // five slot controls.
@@ -188,7 +196,7 @@ mod upload_region_tests {
             assert_eq!(controls.iter().filter(|(of, _)| of == control).count(), 1);
         }
         // At the most segments, or in a decode launch, nothing pads.
-        for (rows, segments) in [(16, 4), (8, 2)] {
+        for (rows, segments) in [(prefill_rows, 4), (decode_rows, 2)] {
             assert!(
                 layout
                     .controls(rows, segments, 1)
@@ -666,6 +674,9 @@ mod resource_template_tests {
     /// that lists none, with the store's reservation of history rows.
     struct Charged {
         reservation: u64,
+        /// The family's decode-only startup floor workspace (`rows <= VERIFY_ROWS`).
+        decode_floor: u64,
+        /// The family's 1-place prefill floor workspace (`rows > VERIFY_ROWS`).
         family: u64,
         /// The largest workspace of the block's exact 512-row classes.
         largest: u64,
@@ -732,7 +743,7 @@ mod resource_template_tests {
             },
         )
         .unwrap();
-        let certificate = certify_target_family(
+        let certificate = certify_target_family::<seismic::NativeGraphLayout>(
             backend,
             &load,
             &definition.decoder,
@@ -742,10 +753,34 @@ mod resource_template_tests {
             crate::PassLaunches::whole_chain(limits),
         )
         .unwrap();
-        let family = certificate.resources.storage.workspace;
-        // The load's assessment charges the family's workspace, and every
-        // exact 512-row class of the block seals into the layout the family
-        // certified for it and is charged that layout.
+        let decode_floor = certificate.resources.storage.workspace;
+        let family = certificate.prefill_floor_workspace;
+        let all_prefill_max = certificate
+            .blocks
+            .iter()
+            .flat_map(|map| map.iter())
+            .filter(|(&(row_form, .., stage, _), _)| {
+                !row_form.is_decode() || matches!(stage, Stage::Once(_))
+            })
+            .map(|(_, g)| g.layout.storage_bytes().workspace)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            family, all_prefill_max,
+            "the family's prefill floor workspace is its largest prefill class's"
+        );
+        let attention_certified_prefill = certificate.blocks[index]
+            .iter()
+            .filter(|(&(row_form, .., stage, _), _)| {
+                !row_form.is_decode() || matches!(stage, Stage::Once(_))
+            })
+            .map(|(_, g)| g.layout.storage_bytes().workspace)
+            .max()
+            .unwrap_or(0);
+        // The load's assessment charges the family's decode floor workspace and
+        // elastic prefill workspace arena, and every exact 512-row class of the
+        // block seals into the layout the family certified for it and is
+        // charged in the prefill floor.
         let assessed = crate::AssessmentGraphResourceBounds::derive(
             &definition,
             &load,
@@ -756,7 +791,11 @@ mod resource_template_tests {
             backend,
         )
         .unwrap();
-        assert_eq!(assessed.target.charge.workspace_bytes, family);
+        assert_eq!(assessed.target.charge.workspace_bytes, decode_floor);
+        assert_eq!(
+            *assessed.target.prefill_arena.at(crate::PassLaunches::FLOOR),
+            if family > decode_floor { family } else { 0 }
+        );
         let max_segments = state.target_state().span_limit().next_power_of_two() as u64;
         let listings =
             block_listings(&state, backend, plan.target().blocks()[index], index, 512).unwrap();
@@ -825,8 +864,13 @@ mod resource_template_tests {
                     <= context + limits.max_launch_rows as u64 + 4 * u64::from(history.page_rows)
             );
         }
+        assert_eq!(
+            attention_certified_prefill, most,
+            "the attention block's certified prefill workspace is its largest 512-row class's"
+        );
         Charged {
             reservation: history.rows as u64,
+            decode_floor,
             family,
             largest: most,
             listed: listings.tiles.iter().map(|&tiles| class(tiles)).collect(),
@@ -838,9 +882,11 @@ mod resource_template_tests {
     /// reservation of history rows (an address-space ceiling from the
     /// device's bytes) nor the context limit: on Metal over K8/V4 history
     /// every 512-row class that lists tiles is charged at least what the
-    /// class that lists none is, each over the configurations it admits, and
-    /// the family, its largest class's, holds the same bytes with and
-    /// without tensor operations.
+    /// class that lists none is, each over the configurations it admits;
+    /// the attention block's certified prefill workspace equals its largest
+    /// 512-row class's, the family's decode and prefill floors match
+    /// assessment, and all hold the same bytes with and without tensor
+    /// operations.
     #[test]
     fn attention_graph_scratch_follows_neither_the_reservation_nor_the_context() {
         for heads in [(4, 256), (1, 128), (2, 128), (1, 256), (2, 512), (4, 512)] {
@@ -859,7 +905,12 @@ mod resource_template_tests {
                     small.unlisted,
                     small.listed
                 );
-                assert_eq!(small.family, small.largest, "{heads:?} at {context}: the family's workspace is its largest class's");
+                assert!(
+                    small.largest <= small.family,
+                    "{heads:?} at {context}: the attention block's largest 512-row class ({}) exceeds the family's prefill floor ({})",
+                    small.largest,
+                    small.family
+                );
                 for &listed in small
                     .listed
                     .iter()
@@ -869,13 +920,13 @@ mod resource_template_tests {
                     assert!(listed >= small.unlisted, "{heads:?} at {context}: a listing class {listed} below the unlisted {}", small.unlisted);
                 }
                 assert_eq!(
-                    (small.family, small.unlisted),
-                    (large.family, large.unlisted),
+                    (small.decode_floor, small.family, small.largest, small.unlisted),
+                    (large.decode_floor, large.family, large.largest, large.unlisted),
                     "{heads:?} at {context}: graph scratch follows the history reservation"
                 );
                 assert_eq!(
-                    (plain.family, plain.unlisted),
-                    (small.family, small.unlisted)
+                    (plain.decode_floor, plain.family, plain.largest, plain.unlisted),
+                    (small.decode_floor, small.family, small.largest, small.unlisted)
                 );
                 assert_eq!(
                     charged(heads, context, 256 << 30, false).family,
