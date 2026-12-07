@@ -311,6 +311,7 @@ impl<'a> QualificationView<'a> {
             (Some(binding), Some(kernel)) => Some((binding, kernel)),
             _ => None,
         };
+        let target_vocabulary = self.load.target_readout_vocabulary(self.geometry);
         let vocabulary = self
             .load
             .weights()
@@ -321,8 +322,8 @@ impl<'a> QualificationView<'a> {
                         kind: magnitude_family_contracts::WeightKind::Output,
                     }
             })
-            .map_or(self.geometry.active_vocabulary(), |w| {
-                w.shape[0].min(self.geometry.active_vocabulary())
+            .map_or(target_vocabulary, |w| {
+                w.shape[0].min(target_vocabulary)
             });
         qualify_exit_kernels(
             charges,

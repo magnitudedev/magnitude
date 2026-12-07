@@ -233,6 +233,7 @@ impl NativePreparationCache {
         let walks = Walks {
             plan,
             definition: tuning.definition,
+            load,
             limits,
             epsilon: epsilon(tuning.definition)?,
             recipe_states: ReadoutRecipeStates::default(),
@@ -363,6 +364,7 @@ impl NativePreparationCache {
         let walks = Walks {
             plan,
             definition: tuning.definition,
+            load,
             limits,
             epsilon: epsilon(tuning.definition)?,
             recipe_states: ReadoutRecipeStates::default(),
@@ -457,6 +459,7 @@ pub(crate) fn kernel_requests(
     let walks = Walks {
         plan,
         definition,
+        load,
         limits,
         epsilon: epsilon(definition)?,
         recipe_states: ReadoutRecipeStates::default(),
@@ -573,6 +576,7 @@ fn selected_row_classes(bound: usize) -> Vec<u64> {
 struct Walks<'p> {
     plan: &'p ProgramPlan,
     definition: &'p ModelDefinition,
+    load: &'p ModelLoadPlan,
     limits: TuningLimits,
     epsilon: f32,
     recipe_states: ReadoutRecipeStates,
@@ -597,7 +601,8 @@ impl Walks<'_> {
             readout_packed: HashSet::new(),
             epsilon: self.epsilon,
             hidden: self.definition.decoder.hidden,
-            vocabulary: self.definition.decoder.active_vocabulary(),
+            vocabulary: self.load.target_readout_vocabulary(&self.definition.decoder),
+            drafter_vocabulary: self.definition.decoder.active_vocabulary(),
             block_attn_res: matches!(
                 self.definition.decoder.residual,
                 magnitude_family_contracts::ResidualForm::BlockAttention { .. }
@@ -735,8 +740,14 @@ struct Preparation<'a> {
     epsilon: f32,
     /// Model width: the static dimension of the feature readout.
     hidden: u64,
-    /// The target's vocabulary: the static dimension of token selection.
+    /// The target's readout vocabulary: rank-local sharded target readout
+    /// width on `P >= 2`, or the full active vocabulary on `P == 1`.
     vocabulary: u64,
+    /// The drafter's readout vocabulary: always the full unsharded active
+    /// vocabulary (`definition.decoder.active_vocabulary()`), since rank-0
+    /// drafters run unsharded over the complete token space even when target
+    /// readout is vocab-sharded across ranks.
+    drafter_vocabulary: u64,
     block_attn_res: bool,
     target: TargetKernels,
     attention_rel_bias: Option<NativeKernel<attention_rel_bias::Entry>>,
@@ -811,6 +822,7 @@ impl<'a> Preparation<'a> {
         norm_scope: WeightScope,
         norm: Element,
         activation: Element,
+        vocabulary: u64,
         prepared: bool,
         selected_rows: Vec<u64>,
         canonical: Option<ProjectionKernels>,
@@ -870,7 +882,7 @@ impl<'a> Preparation<'a> {
         let recipe = ReadoutRecipe {
             norm,
             activation,
-            vocabulary: stored_vocabulary.min(self.vocabulary),
+            vocabulary: stored_vocabulary.min(vocabulary),
             hidden,
             parts,
             norm_extent,
@@ -1423,6 +1435,7 @@ impl<'a> Preparation<'a> {
             WeightScope::Target,
             b.norm,
             b.activation,
+            self.vocabulary,
             false,
             selected_row_classes(
                 self.selection_limits
@@ -4609,6 +4622,7 @@ impl<'a> Preparation<'a> {
                     head_scope(head_index),
                     b.output_norm,
                     b.activation,
+                    self.drafter_vocabulary,
                     true,
                     selected_row_classes(self.selection_limits.map_or(0, |limits| {
                         limits.max_launch_slots.min(limits.max_launch_rows)
@@ -4712,8 +4726,8 @@ impl<'a> Preparation<'a> {
                 head.logits.insert(b, logits);
             }
         }
-        // Token selection over the draft vocabulary.
-        let vocabulary = self.vocabulary;
+        // Token selection over the full unsharded draft vocabulary.
+        let vocabulary = self.drafter_vocabulary;
         let shape = self
             .spec
             .tuned(&mut self.tuning, &ShapeRowsTuning { vocabulary })?;
@@ -4797,6 +4811,7 @@ impl<'a> Preparation<'a> {
                 head_scope(0),
                 head.output_norm,
                 activation,
+                self.drafter_vocabulary,
                 true,
                 selected_row_classes(self.selection_limits.map_or(0, |limits| {
                     limits
@@ -5047,7 +5062,7 @@ impl<'a> Preparation<'a> {
                                 kind: WeightKind::Output,
                                 weight,
                                 activation: draft_plan.activation(),
-                                rows: Some(this.vocabulary),
+                                rows: Some(this.drafter_vocabulary),
                                 columns: Some(crate::shortlist::SHORTLIST_K),
                                 indexed: true,
                                 softcap: 0.0,
@@ -5061,7 +5076,7 @@ impl<'a> Preparation<'a> {
                         kind: WeightKind::DraftOutput,
                         weight: coarse_weight,
                         activation: draft_plan.activation(),
-                        rows: Some(this.vocabulary),
+                        rows: Some(this.drafter_vocabulary),
                         columns: None,
                         indexed: false,
                         softcap: 0.0,
@@ -5101,7 +5116,7 @@ impl<'a> Preparation<'a> {
                                 weight,
                                 activation: draft_plan.activation(),
                                 epsilon: this.epsilon,
-                                rows: Some(this.vocabulary),
+                                rows: Some(this.drafter_vocabulary),
                             })
                             .map(|kernels| kernels.map(ProjectionKernels::RawPacked)),
                     }
@@ -5117,6 +5132,7 @@ impl<'a> Preparation<'a> {
                             WeightScope::Draft,
                             draft_plan.output_norm(),
                             draft_plan.activation(),
+                            self.drafter_vocabulary,
                             false,
                             Vec::new(),
                             head.clone(),
@@ -5130,13 +5146,13 @@ impl<'a> Preparation<'a> {
         let shape = self.spec.tuned(
             &mut self.tuning,
             &ShapeRowsTuning {
-                vocabulary: self.vocabulary,
+                vocabulary: self.drafter_vocabulary,
             },
         )?;
         let sample = self.spec.tuned(
             &mut self.tuning,
             &SampleRowsTuning {
-                vocabulary: self.vocabulary,
+                vocabulary: self.drafter_vocabulary,
             },
         )?;
         let widen = fixed!(
@@ -5451,7 +5467,7 @@ impl<'a> Preparation<'a> {
             corrector_features,
             bindings,
             corrector_features::Elements { A: activation },
-            statics & [("V", self.vocabulary), ("K", top_k), ("H", width)]
+            statics & [("V", self.drafter_vocabulary), ("K", top_k), ("H", width)]
         );
         let mut rows = HashMap::new();
         let mut complete = true;
@@ -5838,6 +5854,7 @@ mod tests {
         let walks = Walks {
             plan: programs,
             definition,
+            load,
             limits,
             epsilon: epsilon(definition).unwrap(),
             recipe_states: ReadoutRecipeStates::default(),

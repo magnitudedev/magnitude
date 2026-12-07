@@ -1143,7 +1143,6 @@ pub fn search_sharded_mesh(
     let _planning = seismic::PlanningSession::begin();
     let catalog = Rc::new(Devices::discover(&[]).map_err(|e| internal(e.to_string()))?);
     let StagedShardedMesh {
-        shard_plan,
         staged_ranks,
         readout_vocabs,
         numerical_profile,
@@ -1181,26 +1180,13 @@ pub fn search_sharded_mesh(
             );
             break;
         };
+        let sharded_load_for_prepare = (*sharded_load)
+            .clone()
+            .with_target_readout_vocabulary(readout_vocab.vocab_len);
         let draft = Box::new(
             base_draft
-                .with_sharded_load(&sharded_def, (*sharded_load).clone())
+                .with_sharded_load(&sharded_def, sharded_load_for_prepare)
                 .map_err(|e| plan_load_error(e, &selected))?,
-        );
-        let owned_experts = (!shard_plan.ranks[rank].full_model_resident)
-            .then(|| {
-                shard_plan.ranks[rank]
-                    .expert
-                    .as_ref()
-                    .and_then(|e| e.physical_owned_experts().map(|r| r.len()))
-            })
-            .flatten();
-        let prepare_def = Box::new(
-            magnitude_executor::definition_for_readout_prepare_with_owned(
-                &sharded_def,
-                readout_vocab,
-                owned_experts,
-            )
-            .map_err(internal)?,
         );
         let reader = DeviceReader::open(
             Rc::new(MachineReading::new(Rc::clone(&catalog))),
@@ -1228,7 +1214,7 @@ pub fn search_sharded_mesh(
             &draft,
             &charges,
             TuningContext {
-                definition: &prepare_def,
+                definition: &sharded_def,
                 weights: package,
                 observer: &observer,
                 cache: kernel_cache.as_deref(),
@@ -1428,27 +1414,22 @@ fn load_sharded_rank(
         )
         .map_err(internal)?,
     );
+    let sharded_load_for_prepare = (*sharded_load)
+        .clone()
+        .with_target_readout_vocabulary(readout_vocab.vocab_len);
     let draft = Box::new(
         base_draft
-            .with_sharded_load(&sharded_def, (*sharded_load).clone())
+            .with_sharded_load(&sharded_def, sharded_load_for_prepare)
             .map_err(|e| plan_load_error(e, selected))?,
     );
 
     let charges = seismic::Charges::tally(&device);
     let observer = CountingTuningObserver::new();
-    let prepare_def = Box::new(
-        magnitude_executor::definition_for_readout_prepare_with_owned(
-            &sharded_def,
-            readout_vocab,
-            owned_experts,
-        )
-        .map_err(internal)?,
-    );
     let mut attested = match AttestedPrograms::prepare_draft(
         &draft,
         &charges,
         TuningContext {
-            definition: &prepare_def,
+            definition: &sharded_def,
             weights: package.as_ref(),
             observer: &observer,
             cache: kernel_cache,
