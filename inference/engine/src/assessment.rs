@@ -1565,6 +1565,7 @@ fn prepare_model_assessment_with(
     headers: HeaderInput<'_>,
     structure: &AssessmentStructure,
 ) -> Result<PreparedModelAssessment, ModelAssessmentError> {
+    let _planning = seismic::PlanningSession::begin();
     let layout = resident_layout(ExecutionPath::Native, structure.selected.info.backend());
     let source = headers.as_source();
     let draft_prefetch_path = match headers {

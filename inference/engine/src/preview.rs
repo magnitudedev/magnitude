@@ -53,6 +53,7 @@ impl ExecutionManifest {
     /// Preview a load of this manifest on `catalog`. Only the manifest is read, so a host that
     /// shares its host artifacts elsewhere can still preview.
     pub fn preview(&self, catalog: &Devices) -> Result<LoadPreview, PreviewError> {
+        let _planning = seismic::PlanningSession::begin();
         let manifest = self;
         if !manifest.device_selection.is_single() {
             let candidates = crate::planning::select_mesh_devices(catalog, manifest)

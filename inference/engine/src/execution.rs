@@ -1213,6 +1213,7 @@ pub fn search_sharded_mesh(
     placement: &magnitude_cost_model::PlacementPlan,
     devices: Vec<seismic::Device>,
 ) -> Result<(usize, usize), LoadError> {
+    let _planning = seismic::PlanningSession::begin();
     let catalog = Rc::new(Devices::discover(&[]).map_err(|e| internal(e.to_string()))?);
     let StagedShardedMesh {
         shard_plan,
@@ -1364,6 +1365,7 @@ pub(crate) fn load_sharded_mesh_executor_in(
     unprepared: UnpreparedUnits,
     max_seq_len: usize,
 ) -> Result<LoadAttempt<magnitude_executor::ShardedMeshExecutor>, LoadError> {
+    let planning = seismic::PlanningSession::begin();
     let p = devices.len();
     if p < 2 {
         return Err(internal(format!(
@@ -1455,6 +1457,10 @@ pub(crate) fn load_sharded_mesh_executor_in(
         max_seq_len,
     )
     .map_err(internal)?;
+    for dev in &_unstaff.0 {
+        dev.release_formation_cache();
+    }
+    let _ = planning.finish();
     Ok(LoadAttempt::Loaded(Box::new(executor)))
 }
 
@@ -1889,6 +1895,7 @@ pub(crate) fn load_mesh_domain_in(
     unprepared: UnpreparedUnits,
     mut group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
 ) -> Result<LoadAttempt<MeshLoadedDomain>, LoadError> {
+    let planning = seismic::PlanningSession::begin();
     if !prepared_marker_ready(manifest, unprepared)? {
         return Ok(LoadAttempt::Unprepared);
     }
@@ -1962,6 +1969,10 @@ pub(crate) fn load_mesh_domain_in(
         .collect();
 
     if mesh_plan.devices.len() == 1 {
+        // Release the mesh planning session before single-device build so
+        // `build_inner`'s own `PlanningSession::finish()` reclaims decoded
+        // ASTs right after `seal_graphs` and before weight import.
+        let _ = planning.finish();
         // Drop any preopened multi-GPU candidate handles before single-device build,
         // and target the exact collapsed device while preserving `manifest` as the
         // `prepared_key` owner so `search()` and `load()` agree by construction.
@@ -2043,6 +2054,9 @@ pub(crate) fn load_mesh_domain_in(
         LoadAttempt::Loaded(exec) => exec,
         LoadAttempt::Unprepared => return Ok(LoadAttempt::Unprepared),
     };
+    if planning.finish().is_some() {
+        let _ = seismic::return_freed_pages();
+    }
 
     Ok(LoadAttempt::Loaded(Box::new(MeshLoadedDomain {
         runtime: MeshRuntime::Sharded(sharded),

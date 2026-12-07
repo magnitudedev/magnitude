@@ -3280,11 +3280,16 @@ impl CudaCollectiveGroup {
         }
 
         // Probe BatchMemOp live (NEVER gate on deprecated _V1 attribute).
+        // Require context-local peer mappings so peer ranks never run
+        // cross-context `BatchMemOp` against another context's host
+        // registration (which corrupts primary-context teardown on NVIDIA
+        // 595.x drivers).
         let sync_mode = match config.force_sync_mode {
             Some(mode) => mode,
             None => {
                 if contexts[0].supports_graph_batch_mem_op()
                     && contexts[0].supports_stream_mem_op()
+                    && epoch_flags.has_local_peer_mapping()
                 {
                     let flag0 = epoch_flags_dev_ptrs[0];
                     let probe = contexts[0]
