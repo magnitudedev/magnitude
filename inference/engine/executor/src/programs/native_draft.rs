@@ -6794,6 +6794,229 @@ mod composition_tests {
     }
 
     #[test]
+    fn low_rank_streams_tapped_target_skips_stream_collapse_and_certifies_all_backends() {
+        use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
+        use magnitude_artifacts::{ArtifactIdentity, ComponentFile, ComponentManifest, PackageManifest};
+        use magnitude_family_contracts::{
+            BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftMethod,
+            ResidualForm, RmsNorm, SublayerIndex, TapPoint, TokenId, WeightDescriptor, WeightKind,
+            WeightRole, WeightScope,
+        };
+
+        // Start from the low-rank gated hyper-connection fixture (Qwen4-style 4 streams)
+        // and duplicate its block into a 2-block target with entry + exit taps.
+        let mut definition = crate::planning::fixtures::hyper_connection_fixture_definition();
+        let hidden = definition.decoder.hidden;
+        let vocab = definition.decoder.active_vocabulary();
+        let mut block1 = definition.decoder.blocks[0].clone();
+        // Give block 1 distinct tensor names so the manifest has no duplicate names.
+        for sublayer in &mut block1.sublayers {
+            if let magnitude_family_contracts::InputNorm::HyperConnectionMix(hc) = &mut sublayer.input {
+                if let magnitude_family_contracts::HyperConnectionWeights::LowRankGated(site) = &mut hc.site {
+                    site.norm.weight.name = format!("b1_{}", site.norm.weight.name);
+                    site.down.name = format!("b1_{}", site.down.name);
+                    site.up.name = format!("b1_{}", site.up.name);
+                    if let Some(inject) = &mut site.inject {
+                        inject.name = format!("b1_{}", inject.name);
+                    }
+                }
+            }
+            if let magnitude_family_contracts::Operator::Attention(attn) = &mut sublayer.op {
+                if let magnitude_family_contracts::QueryProjection::Full(w) = &mut attn.query {
+                    w.name = format!("b1_{}", w.name);
+                }
+                if let magnitude_family_contracts::HeadNorm::Rms(n) = &mut attn.query_norm {
+                    n.weight.name = format!("b1_{}", n.weight.name);
+                }
+                for source in &mut attn.history {
+                    if let magnitude_family_contracts::HistoryRows::Own(
+                        magnitude_family_contracts::RowProducer::Projected(p),
+                    ) = &mut source.rows
+                    {
+                        p.key.name = format!("b1_{}", p.key.name);
+                        if let magnitude_family_contracts::ValueSource::Projected(v) = &mut p.value {
+                            v.name = format!("b1_{}", v.name);
+                        }
+                        if let magnitude_family_contracts::HeadNorm::Rms(n) = &mut p.key_norm {
+                            n.weight.name = format!("b1_{}", n.weight.name);
+                        }
+                    }
+                }
+                if let magnitude_family_contracts::OutputProjection::Full(w) = &mut attn.output {
+                    w.name = format!("b1_{}", w.name);
+                }
+            }
+        }
+        definition.decoder.blocks.push(block1);
+
+        let (draft_ref, _) = multi_layer_dflash2_fixture(1);
+        let mut draft_block = draft_ref.draft.as_ref().unwrap().blocks[0].clone();
+        // Resize the single-layer draft fixture block to match the hyper-connection hidden width.
+        let mut draft_def = DraftDefinition {
+            method: DraftMethod::DFlash,
+            taps: vec![
+                TapPoint::Sublayer(SublayerIndex { block: 1, sublayer: 0 }),
+                TapPoint::Exit,
+            ],
+            fusion: magnitude_family_contracts::DraftFusion::Linear {
+                projection: WeightDescriptor::stored("fc.weight", &[hidden, 2 * hidden]),
+                norm: RmsNorm {
+                    weight: WeightDescriptor::stored("enc.output_norm.weight", &[hidden]),
+                    epsilon: 1e-6,
+                },
+            },
+            embedding: DraftEmbedding::Target,
+            output: None,
+            embedding_scale: 1.0,
+            residual: ResidualForm::Single,
+            blocks: Vec::new(),
+            context_projections: None,
+            block_attention: vec![BlockAttention::Causal],
+            convolutions: None,
+            output_norm: RmsNorm {
+                weight: WeightDescriptor::stored("draft_output_norm.weight", &[hidden]),
+                epsilon: 1e-6,
+            },
+            logit_softcap: None,
+            block_size: 8,
+            mask: magnitude_family_contracts::DraftMask::Token(TokenId(vocab as u32 - 1)),
+            layout: BlockLayout::MaskSlots,
+        };
+        if let magnitude_family_contracts::InputNorm::Rms(n) = &mut draft_block.sublayers[0].input {
+            n.weight = WeightDescriptor::stored("draft_b0_attn_norm", &[hidden]);
+        }
+        if let magnitude_family_contracts::Operator::Attention(attn) = &mut draft_block.sublayers[0].op {
+            let q_rows = attn.heads * attn.width;
+            let kv_rows = attn.kv_heads * attn.width;
+            attn.query = magnitude_family_contracts::QueryProjection::Full(
+                WeightDescriptor::stored("draft_b0_q", &[q_rows, hidden]),
+            );
+            for source in &mut attn.history {
+                if let magnitude_family_contracts::HistoryRows::Own(
+                    magnitude_family_contracts::RowProducer::Projected(p),
+                ) = &mut source.rows
+                {
+                    p.key = WeightDescriptor::stored("draft_b0_k", &[kv_rows, hidden]);
+                    p.value = magnitude_family_contracts::ValueSource::Projected(
+                        WeightDescriptor::stored("draft_b0_v", &[kv_rows, hidden]),
+                    );
+                }
+            }
+            attn.output = magnitude_family_contracts::OutputProjection::Full(
+                WeightDescriptor::stored("draft_b0_o", &[hidden, q_rows]),
+            );
+        }
+        if let magnitude_family_contracts::InputNorm::Rms(n) = &mut draft_block.sublayers[1].input {
+            n.weight = WeightDescriptor::stored("draft_b0_ffn_norm", &[hidden]);
+        }
+        if let magnitude_family_contracts::Operator::DenseFfn(ffn) = &mut draft_block.sublayers[1].op {
+            let inter = ffn.intermediate;
+            if let magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } = &mut ffn.up {
+                *gate = WeightDescriptor::stored("draft_b0_gate", &[inter, hidden]);
+                *up = WeightDescriptor::stored("draft_b0_up", &[inter, hidden]);
+            }
+            ffn.down = WeightDescriptor::stored("draft_b0_down", &[hidden, inter]);
+        }
+        draft_def.blocks.push(draft_block);
+        definition.draft = Some(draft_def);
+        definition.validate().unwrap();
+        crate::operators::draft::admit(&definition).unwrap();
+
+        let make_manifest = |weights: Vec<(WeightRole, &WeightDescriptor)>,
+                             path: &str,
+                             id: u8|
+         -> ComponentManifest {
+            let mut offset = 0u64;
+            let mut seen = std::collections::HashSet::new();
+            let tensors = weights
+                .into_iter()
+                .filter(|(_, d)| seen.insert(d.name.clone()))
+                .map(|(_, d)| {
+                    let encoding = Encoding::F16;
+                    let nbytes = d.shape.iter().product::<u64>() * 2;
+                    let tensor = TensorDescriptor {
+                        name: d.name.clone(),
+                        shape: d.shape.clone(),
+                        encoding,
+                        offset,
+                        nbytes,
+                    };
+                    offset += nbytes;
+                    tensor
+                })
+                .collect();
+            ComponentManifest {
+                files: vec![ComponentFile { path: path.into(), size: offset }],
+                identity: ArtifactIdentity([id; 32]),
+                tensors,
+            }
+        };
+
+        let mut target_weights = vec![
+            (
+                WeightRole { scope: WeightScope::Target, kind: WeightKind::Embedding },
+                &definition.decoder.entry.embedding,
+            ),
+            (
+                WeightRole { scope: WeightScope::Target, kind: WeightKind::Output },
+                &definition.decoder.exit.output,
+            ),
+        ];
+        target_weights.extend(crate::operators::exit_weights(&definition.decoder));
+        target_weights.extend(crate::operators::decoder_weights(&definition.decoder));
+        let draft = definition.draft.as_ref().unwrap();
+        let draft_weights: Vec<_> = crate::operators::draft::fusion_weights(draft)
+            .into_iter()
+            .chain(crate::operators::draft::draft_weights(draft).unwrap())
+            .collect();
+        let manifest = PackageManifest {
+            identity: definition.artifact_identity.clone(),
+            target: make_manifest(target_weights, "qwen4-target.gguf", 51),
+            projector: None,
+            draft: Some(make_manifest(draft_weights, "qwen4-dflash.gguf", 52)),
+        };
+
+        let (load, state, _) = setup_draft_fixture(&definition, &manifest, 8);
+        let plan = load
+            .program_plan(&definition, magnitude_state::KvCodec::Dense)
+            .unwrap();
+        // Low-rank gated hyper-connections tap each sublayer's mixed `[M, H]` input
+        // directly without `stream_collapse` (`P = 0`).
+        assert_eq!(plan.target().taps().unwrap().streams, None);
+
+        let limits = ResourceLimits {
+            max_launch_rows: 256,
+            max_prefill_rows: 256,
+            max_launch_slots: 16,
+            max_selected_rows: 16,
+            max_drafting_slots: 16,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        for backend in [
+            BackendName::Cpu,
+            BackendName::Cuda,
+            BackendName::Metal,
+            BackendName::Vulkan,
+        ] {
+            crate::programs::native_target_graph::checked_target_family(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("tapped 4-stream low-rank target failed on {backend:?}: {e}"));
+        }
+    }
+
+    #[test]
     fn deepseek41_dspark_banked_streams_draft_experts_with_per_layer_vram_slots_and_full_host_tier() {
         let (definition, manifest) = deepseek41_dspark_fixture_with_experts(3, 32);
         let (resident_load, state, _) = setup_draft_fixture(&definition, &manifest, 6);

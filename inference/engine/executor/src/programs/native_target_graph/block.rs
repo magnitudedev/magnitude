@@ -993,13 +993,18 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         return Err("a block reads a carried operand of residual streams".into());
     }
     let mut operand_in = None;
+    // Under low-rank gated hyper-connections (e.g. Qwen4), a sublayer's draft
+    // tap captures the `[M, H]` mixed input produced by that sublayer's mix site
+    // (`hc_attn.mix` / `hc_ffn.mix`), not the unweighted mean of the raw streams.
+    // Sinkhorn hyper-connections tap the unweighted stream mean (`tap_streams`).
+    let low_rank_streams = streams.is_some_and(|s| s.low_rank().is_some());
     // A back reads the carry its front's mixer left, if needed.
     let (mixed, mut state_ports) = match stage {
         RunStage::Combine => (hidden, BlockState::default()),
         RunStage::Whole | RunStage::Resident | RunStage::Front => {
             let hidden_ports = hidden_ports.ok_or("a block graph of no input rows")?;
             let hidden = hidden.expect("hidden ports imply hidden carry");
-            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry) {
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry && !low_rank_streams) {
                 taps.ports.entry = Some(if streams.is_some() && !shape.first {
                     taps.tap_streams(graph, &hidden.rows, constants)?
                 } else {
@@ -1013,8 +1018,17 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 }
                 _ => hidden,
             };
-            let (mixed, state_ports) =
-                sublayers.mixer(graph, mixer_entries, streams_entries, &hidden, weights, constants)?;
+            let block::MixerOutput {
+                carry: mixed,
+                state: state_ports,
+                mixed_input: mixer_input,
+            } = sublayers.mixer(graph, mixer_entries, streams_entries, &hidden, weights, constants)?;
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry && low_rank_streams) {
+                let input = mixer_input
+                    .as_ref()
+                    .ok_or("low-rank streams mixer produced no mixed tap input")?;
+                taps.ports.entry = Some(taps.tap(graph, input)?);
+            }
             // The mixer's projection reads the operand the block before
             // formed under this block's input norm, the port it bound.
             if let Some(side) = carries.carry_in {
@@ -1028,7 +1042,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 graph.carry_in(hidden_ports.rows, &carry, side.reader, &port, side.epsilon())?;
                 operand_in = Some(CarryPorts { carry, forms: side.reader, norm });
             }
-            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle) {
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle && !low_rank_streams) {
                 if shape.sublayers.feed_forward.is_none() {
                     return Err("a draft taps the feed-forward of a lone mixer block".into());
                 }
@@ -1052,7 +1066,11 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             Ok::<_, GraphError>((side, CarryPorts { carry, forms: side.reader, norm }, port))
         })
         .transpose()?;
-    let (output, step_inputs) = sublayers.feed_forward(
+    let block::FeedForwardOutput {
+        carry: output,
+        step_inputs,
+        mixed_input: ffn_input,
+    } = sublayers.feed_forward(
         graph,
         feed_forward,
         streams_entries,
@@ -1067,6 +1085,15 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             epsilon: side.epsilon(),
         }),
     )?;
+    if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle && low_rank_streams) {
+        if shape.sublayers.feed_forward.is_none() {
+            return Err("a draft taps the feed-forward of a lone mixer block".into());
+        }
+        let input = ffn_input
+            .as_ref()
+            .ok_or("low-rank streams feed-forward produced no mixed tap input")?;
+        taps.ports.middle = Some(taps.tap(graph, input)?);
+    }
     let operand = operand.map(|(_, ports, _)| ports);
     let ports = StagePorts::Run(split.map(SplitBuild::into_ports));
     // A front ends before post-FFN sublayers: its output is the residual carry it mixed.
@@ -1229,6 +1256,7 @@ fn checked_block_graph<G: ElementBoundDraft + 'static>(
                     .sublayers
                     .streams
                     .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
                     .map(|streams| (streams.streams, G::bind(&[][..]))),
                 positions,
             }),
@@ -1589,6 +1617,7 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
                     .sublayers
                     .streams
                     .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
                     .map(|streams| (streams.streams, &[][..])),
                 positions,
             }),

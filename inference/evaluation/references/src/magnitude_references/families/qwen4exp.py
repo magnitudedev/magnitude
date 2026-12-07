@@ -192,20 +192,21 @@ class Qwen4ExpReference(Qwen35Reference):
         streams = w.rows("token_embd.weight", tokens)[..., None, :].expand(-1, -1, self.streams, -1)
         tapped = []
         for layer in range(self.block_count):
-            if layer in taps:
-                tapped.append(self.mix(streams, "output_hc", False)[0])
             p = f"blk.{layer}."
             if layer in self.ngram_layers:
                 streams = streams + self.ngram(layer, streams, tokens)
             h, coefficients = self.mix(streams, p + "hc_attn", True)
+            if layer in taps:
+                tapped.append(h)
             out = (self.selected_attention(layer, h, rotary, positions, visible) if self.is_attention(layer)
                    else self.delta_net(layer, h))
             streams = self.scatter(streams, out, coefficients)
             h, coefficients = self.mix(streams, p + "hc_ffn", True)
             streams = self.scatter(streams, self.feed_forward(layer, h), coefficients)
+        exit_hidden = self.mix(streams, "output_hc", False)[0]
         if self.block_count in taps:
-            tapped.append(self.mix(streams, "output_hc", False)[0])
-        return self.mix(streams, "output_hc", False)[0], tapped
+            tapped.append(exit_hidden)
+        return exit_hidden, tapped
 
     # transformers has no qwen4_exp and its released code is mlx_vlm alone, so it has no released-code check (checks.py)
     released = "mlx_vlm"
