@@ -98,6 +98,32 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Returns `Some(label)` when `output` is a decoder sublayer output form not
+/// yet supported by [`ShardedMeshExecutor`].
+pub const fn sharded_mesh_unsupported_output_form_for(output: &OutputForm) -> Option<&'static str> {
+    match output {
+        OutputForm::Residual | OutputForm::Scatter | OutputForm::BlockCommit => None,
+        OutputForm::PostNorm(_) => Some("PostNorm"),
+        OutputForm::ScaledPostNorm { .. } => Some("ScaledPostNorm"),
+        OutputForm::GatedPostNorm { .. } => Some("GatedPostNorm"),
+    }
+}
+
+/// Returns `Some(label)` when `definition` contains a decoder sublayer output
+/// form (`PostNorm` / `ScaledPostNorm` / `GatedPostNorm`) not yet supported by
+/// [`ShardedMeshExecutor`], so multi-device assessment, planning, preview, and
+/// execution all collapse to `P = 1`.
+pub fn sharded_mesh_unsupported_output_form(definition: &ModelDefinition) -> Option<&'static str> {
+    for block in &definition.decoder.blocks {
+        for sublayer in &block.sublayers {
+            if let Some(label) = sharded_mesh_unsupported_output_form_for(&sublayer.output) {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
 /// Derive rank `rank`'s sharded [`ModelDefinition`] from `definition` and
 /// `shard_plan`.
 ///
@@ -5430,12 +5456,11 @@ impl ShardedRank {
                 block: block_u32,
                 sublayer: 0,
             });
-            if !matches!(
-                paired.mixer_output,
-                OutputForm::Residual | OutputForm::Scatter | OutputForm::BlockCommit
-            ) {
+            if let Some(unsupported) =
+                sharded_mesh_unsupported_output_form_for(&paired.mixer_output)
+            {
                 return Err(format!(
-                    "block {block_idx}: PostNorm mixer sublayer not yet supported in ShardedMeshExecutor"
+                    "block {block_idx}: {unsupported} mixer sublayer not yet supported in ShardedMeshExecutor"
                 ));
             }
             let mixer = match (&paired.mixer, &block_handle.mixer) {
@@ -5847,12 +5872,11 @@ impl ShardedRank {
             let ffn = match (&paired.feed_forward, &block_handle.feed_forward) {
                 (None, None) => None,
                 (Some(ffn_sub), Some(ffn_kernels)) => {
-                    if !matches!(
-                        ffn_sub.output,
-                        OutputForm::Residual | OutputForm::Scatter | OutputForm::BlockCommit
-                    ) {
+                    if let Some(unsupported) =
+                        sharded_mesh_unsupported_output_form_for(&ffn_sub.output)
+                    {
                         return Err(format!(
-                            "block {block_idx}: PostNorm FFN sublayer not yet supported in ShardedMeshExecutor"
+                            "block {block_idx}: {unsupported} FFN sublayer not yet supported in ShardedMeshExecutor"
                         ));
                     }
                     let ffn_scope = WeightScope::TargetSublayer(SublayerIndex {

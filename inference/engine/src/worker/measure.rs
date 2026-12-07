@@ -397,7 +397,8 @@ pub struct MeasureEnd {
 pub struct InProcessJobs {
     request: MeasureRequest,
     topology: Arc<seismic::DeviceTopology>,
-    executor: seismic::Executor,
+    /// Distinct-model active executors in priority order (index 0 is primary).
+    executors: Vec<seismic::Executor>,
     /// Whether the jobs take the machine's line alone ([`Self::of_line`]).
     #[cfg(feature = "machine-line")]
     line: bool,
@@ -447,18 +448,37 @@ impl InProcessJobs {
     /// nothing measured reaches a load.
     pub fn of_load(catalog: &Devices, paths: Vec<PathBuf>, manifest: &crate::options::ExecutionManifest) -> Result<Option<Self>, String> {
         let Some(kernels) = manifest.kernel_cache.clone() else { return Ok(None) };
-        let selected = crate::planning::select_load_device(catalog, manifest).map_err(|error| error.to_string())?;
+        let candidates = if manifest.device_selection.is_single() {
+            vec![crate::planning::select_load_device(catalog, manifest).map_err(|error| error.to_string())?]
+        } else {
+            crate::planning::select_mesh_devices(catalog, manifest).map_err(|error| error.to_string())?
+        };
+        let topology = catalog.topology();
+        let mut executors: Vec<seismic::Executor> = Vec::with_capacity(candidates.len());
+        for dev in candidates {
+            let unified = topology.shared_ranges_lie_in_device_memory(&dev.info);
+            let duplicate = executors.iter().any(|prev| {
+                crate::planning::same_device_model(prev, &dev.info)
+                    && topology.shared_ranges_lie_in_device_memory(prev) == unified
+            });
+            if !duplicate {
+                executors.push(dev.info);
+            }
+        }
+        let primary = executors
+            .first()
+            .ok_or("no executor selected for in-process measurement")?;
         Ok(Some(Self {
             request: MeasureRequest {
                 paths,
                 kernels,
                 storage: manifest.store().to_path_buf(),
-                executor: selected.info.selector(),
+                executor: primary.selector(),
                 job: MeasureJob(0),
                 time: job_time(),
             },
-            topology: catalog.topology(),
-            executor: selected.info,
+            topology,
+            executors,
             #[cfg(feature = "machine-line")]
             line: false,
         }))
@@ -480,28 +500,61 @@ impl InProcessJobs {
                 time: job_time(),
             },
             topology: catalog.topology(),
-            executor,
+            executors: vec![executor],
             line: true,
         }
+    }
+
+    fn outstanding_for(
+        &self,
+        executor: &seismic::Executor,
+    ) -> Result<magnitude_executor::assessment::Outstanding, String> {
+        let records = KernelCache::measurement_records(&self.request.kernels);
+        let costs = StoredCosts::outstanding_of(&ExecutorCosts::stored(&self.topology, executor, &records));
+        #[cfg(feature = "machine-line")]
+        if self.line {
+            use magnitude_executor::assessment::line_outstanding;
+            return Ok(line_outstanding(&self.topology, executor, &records, costs));
+        }
+        PointRequests::new(&self.request.kernels).outstanding(&self.topology, executor, &self.request.storage, &records, costs)
+    }
+
+    /// The executor and outstanding requests the next job should measure: the
+    /// first distinct-model executor with remaining work, or rank 0 when all
+    /// are settled.
+    fn next_target(
+        &self,
+    ) -> Result<(seismic::ExecutorSelector, magnitude_executor::assessment::Outstanding), String> {
+        let mut last = None;
+        for executor in &self.executors {
+            let outstanding = self.outstanding_for(executor)?;
+            if !outstanding.is_empty() {
+                return Ok((executor.selector(), outstanding));
+            }
+            last = Some((executor.selector(), outstanding));
+        }
+        Ok(last.unwrap_or_else(|| {
+            (
+                self.request.executor,
+                magnitude_executor::assessment::Outstanding {
+                    standing: Vec::new(),
+                    loads: Vec::new(),
+                },
+            )
+        }))
     }
 
     /// The requests a job has points of left to measure, in its order
     /// ([`PointRequests::outstanding`]).
     pub fn outstanding(&self) -> Result<magnitude_executor::assessment::Outstanding, String> {
-        let records = KernelCache::measurement_records(&self.request.kernels);
-        let costs = StoredCosts::outstanding_of(&ExecutorCosts::stored(&self.topology, &self.executor, &records));
-        #[cfg(feature = "machine-line")]
-        if self.line {
-            use magnitude_executor::assessment::line_outstanding;
-            return Ok(line_outstanding(&self.topology, &self.executor, &records, costs));
-        }
-        PointRequests::new(&self.request.kernels).outstanding(&self.topology, &self.executor, &self.request.storage, &records, costs)
+        self.next_target().map(|(_, outstanding)| outstanding)
     }
 
     /// Run a job to its end, releasing what it held: what it left
     /// outstanding, or that it measured nothing.
     pub fn run(&mut self) -> Result<JobRun, JobsStopped> {
-        let before = self.outstanding().map_err(JobsStopped::Requests)?;
+        let (target_selector, before) = self.next_target().map_err(JobsStopped::Requests)?;
+        self.request.executor = target_selector;
         self.request.job = MeasureJob(self.request.job.0 + 1);
         let mut recorded = false;
         let mut report = |event: MeasureEvent| recorded |= matches!(event, MeasureEvent::Recorded(..));
@@ -513,8 +566,8 @@ impl InProcessJobs {
         #[cfg(not(feature = "machine-line"))]
         let end = measure_machine(&self.request, &mut report);
         drop(end.held);
-        let outstanding = self.outstanding().map_err(JobsStopped::Requests)?;
-        match recorded || outstanding != before {
+        let (next_selector, outstanding) = self.next_target().map_err(JobsStopped::Requests)?;
+        match recorded || next_selector != target_selector || outstanding != before {
             true => Ok(JobRun { outstanding, failures: end.failures }),
             false => Err(JobsStopped::Stalled { outstanding, failures: end.failures }),
         }
@@ -1032,7 +1085,7 @@ mod tests {
                 time: std::time::Duration::ZERO,
             },
             topology,
-            executor,
+            executors: vec![executor],
             #[cfg(feature = "machine-line")]
             line: false,
         }

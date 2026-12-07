@@ -18,7 +18,8 @@ pub use readout::{GlobalLogitReduction, LocalLogitSummary, LogitCandidate};
 pub use sharded::{
     default_sharded_limits, default_sharded_limits_for_method, definition_for_readout_prepare,
     definition_for_readout_prepare_with_owned, plan_sharded_state, plan_sharded_state_with_method,
-    resolve_readout_vocab, shard_model_definition, ConditioningOverlay, CopyEnginePrefillSchedule,
+    resolve_readout_vocab, shard_model_definition, sharded_mesh_unsupported_output_form,
+    sharded_mesh_unsupported_output_form_for, ConditioningOverlay, CopyEnginePrefillSchedule,
     LayerRouterCapture, MeshStepOutput, MeshStepTiming, MeshVerifyOutput, PipelinedPrefillFault,
     RankReadoutVocab, RankRouterCapture, RouterForceMask, RouterProbeConfig, ShardedDrafterRuntime,
     ShardedMeshExecutor, ShardedRank, ShardedRankInit, ShardedVisionRuntime,

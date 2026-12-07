@@ -22,6 +22,9 @@ use magnitude_scheduler::ServiceLimits;
 use seismic::Devices;
 use std::fmt;
 
+pub use magnitude_executor::mesh::sharded_mesh_unsupported_output_form;
+pub use magnitude_executor::platform::same_device_model;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExecutionPlanningError {
     /// The service's token allowance needs more rows than one launch class admits.
@@ -1105,15 +1108,33 @@ pub fn single_gpu_fallback_reason(
     placement: &magnitude_cost_model::PlacementPlan,
     interconnect: Option<seismic::InterconnectKind>,
 ) -> Option<String> {
+    single_gpu_fallback_reason_for(candidate_count, placement, interconnect, None)
+}
+
+/// Short explanation when multiple GPUs were available to the load, yet the load
+/// runs on a single GPU — either because the model's decoder output form is not
+/// supported for sharded multi-device execution (`unsupported_output_form`), or
+/// because the placement solver preferred a single GPU.
+pub fn single_gpu_fallback_reason_for(
+    candidate_count: usize,
+    placement: &magnitude_cost_model::PlacementPlan,
+    interconnect: Option<seismic::InterconnectKind>,
+    unsupported_output_form: Option<&'static str>,
+) -> Option<String> {
     if candidate_count < 2 || !placement.is_single_device() {
         return None;
+    }
+    let gpu_num = placement.rank0_device() + 1;
+    if let Some(form) = unsupported_output_form {
+        return Some(format!(
+            "Running on GPU {gpu_num}. Multi-GPU sharding is not supported for {form} models."
+        ));
     }
     let link_name = match interconnect {
         Some(seismic::InterconnectKind::NvLink) => "NVLink",
         Some(seismic::InterconnectKind::PcieP2p) => "PCIe P2P",
         Some(seismic::InterconnectKind::HostStaged) | None => "PCIe",
     };
-    let gpu_num = placement.rank0_device() + 1;
     if placement.break_even.single_gpu_fits {
         Some(format!(
             "Fits on GPU {gpu_num}. Splitting over {link_name} would be slower."
@@ -1376,15 +1397,6 @@ pub fn model_geometry_from_manifest(
     model_geometry_from_definition(definition, weight_bytes_per_elem)
 }
 
-/// Whether two executors represent the same hardware GPU/CPU model so stored
-/// per-device measurements taken on one peer apply identically to the other.
-pub fn same_device_model(a: &seismic::Executor, b: &seismic::Executor) -> bool {
-    a.backend() == b.backend()
-        && a.kind() == b.kind()
-        && a.name() == b.name()
-        && a.properties() == b.properties()
-}
-
 /// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from optional
 /// measured [`ExecutorCosts`] or proportional discovered hardware properties.
 pub fn device_capability_for_device(
@@ -1633,13 +1645,19 @@ fn resident_ep_fits_per_rank(
 pub fn plan_mesh_execution<C: HeldCharge>(
     manifest: &ExecutionManifest,
     selected: Vec<SelectedDevice>,
-    group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+    mut group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
     target_kv_budget_bytes: u64,
 ) -> Result<MeshExecutionPlan<C>, ExecutionPlanningError> {
     if selected.is_empty() {
         return Err(ExecutionPlanningError::Plan(PlanError::ResourcePlanning(
             "mesh execution requires at least one selected device".into(),
         )));
+    }
+    // Single-owner eligibility gate: models with unsupported decoder output forms
+    // (`PostNorm`, `ScaledPostNorm`, `GatedPostNorm`) cannot run on
+    // `ShardedMeshExecutor`, so force single-device placement by construction.
+    if sharded_mesh_unsupported_output_form(&manifest.definition).is_some() {
+        group_links.clear();
     }
     let per_rank_budgets: Vec<MemoryBudget> = selected
         .iter()
@@ -1784,24 +1802,117 @@ pub fn plan_mesh_execution<C: HeldCharge>(
             manifest.service.prefill_tokens() as u64,
         ),
     };
-    let placement = magnitude_cost_model::solve_placement(&input)
-        .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string())))?;
+    let single_device_placement_for =
+        |idx: usize,
+         draft: &ChargedDraft<C>,
+         base_input: &magnitude_cost_model::PlacementInput|
+         -> Result<magnitude_cost_model::PlacementPlan, ExecutionPlanningError> {
+            let mut fallback_input = base_input.clone();
+            fallback_input.group_links.clear();
+            if draft.draft().load().expert_bank().is_some() {
+                if let Some(moe) = fallback_input.model.moe.as_mut() {
+                    moe.streamed_experts = true;
+                }
+            }
+            let needed = fallback_input
+                .model
+                .total_weight_bytes()
+                .max(fallback_input.model.resident_weight_bytes())
+                .saturating_add(target_kv_budget_bytes)
+                .saturating_add(1 << 20);
+            for (i, cap) in fallback_input.devices.iter_mut().enumerate() {
+                cap.vram_available_bytes = if i == idx {
+                    cap.vram_available_bytes.max(needed)
+                } else {
+                    0
+                };
+            }
+            magnitude_cost_model::solve_placement(&fallback_input).map_err(|e| {
+                ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e.to_string()))
+            })
+        };
+
+    let try_single_device_candidates =
+        |skip: Option<usize>| -> Result<Option<(usize, ChargedDraft<C>)>, ExecutionPlanningError> {
+            let mut order: Vec<usize> = (0..selected.len())
+                .filter(|&idx| Some(idx) != skip)
+                .collect();
+            order.sort_by(|&a, &b| {
+                initial_budget.devices[b]
+                    .available
+                    .cmp(&initial_budget.devices[a].available)
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut first_err: Option<ExecutionPlanningError> = None;
+            for idx in order {
+                match plan_execution::<C>(manifest, &selected[idx]) {
+                    Ok(draft) => return Ok(Some((idx, draft))),
+                    Err(err @ ExecutionPlanningError::Plan(PlanError::Pending(_))) => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(None),
+            }
+        };
+
+    let (placement, primary_draft) = match magnitude_cost_model::solve_placement(&input) {
+        Ok(placement) if !placement.is_single_device() => (placement, None),
+        Ok(placement) => {
+            let rank0_idx = placement.rank0_device();
+            match plan_execution::<C>(manifest, &selected[rank0_idx]) {
+                Ok(draft) => (placement, Some(draft)),
+                Err(err @ ExecutionPlanningError::Plan(PlanError::Resource(_)))
+                    if selected.len() >= 2 =>
+                {
+                    // Runtime/graph overhead on `rank0_idx` exceeded its live capacity;
+                    // try the remaining candidate GPUs ordered by descending VRAM.
+                    match try_single_device_candidates(Some(rank0_idx)) {
+                        Ok(Some((idx, draft))) => {
+                            let placement = single_device_placement_for(idx, &draft, &input)?;
+                            (placement, Some(draft))
+                        }
+                        Err(pending @ ExecutionPlanningError::Plan(PlanError::Pending(_))) => {
+                            return Err(pending);
+                        }
+                        _ => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(placement_err) => {
+            // When resident placement is infeasible (e.g., a `PostNorm` MoE model whose
+            // unsliced weights exceed one GPU's VRAM and streams via `ExpertBank`, or a
+            // large MoE exceeding aggregate VRAM), attempt single-device `plan_execution`
+            // on candidate GPUs ordered by descending available VRAM so streamed single-
+            // device plans and `PlanError::Pending` / `InsufficientMemory` surface cleanly.
+            match try_single_device_candidates(None)? {
+                Some((idx, draft)) => {
+                    let placement = single_device_placement_for(idx, &draft, &input)?;
+                    (placement, Some(draft))
+                }
+                None => {
+                    return Err(ExecutionPlanningError::Plan(PlanError::ResourcePlanning(
+                        placement_err.to_string(),
+                    )));
+                }
+            }
+        }
+    };
     let shards = magnitude_executor::MeshShardPlan::from_definition_for_streamed(
         &manifest.definition,
         &placement,
         placement.streamed_experts,
     )
     .map_err(|e| ExecutionPlanningError::Plan(PlanError::ResourcePlanning(e)))?;
-
-    let rank0_idx = placement.rank0_device();
-    // Only run unsliced single-device `plan_execution` for `P == 1`. For `P >= 2`,
-    // each rank loads its own sharded slice so models that fit only in aggregate
-    // across multiple GPUs plan cleanly without failing unsliced rank-0 checks.
-    let primary_draft = if placement.is_single_device() {
-        Some(plan_execution::<C>(manifest, &selected[rank0_idx])?)
-    } else {
-        None
-    };
     let ordered_devices: Vec<SelectedDevice> = placement
         .active_devices
         .iter()
@@ -3163,6 +3274,247 @@ mod tests {
             geom.ffn_intermediate, 0,
             "pure MoE model must not fabricate hidden*4 phantom dense FFN weights"
         );
+    }
+
+    fn fixture_status_for(topology: &seismic::DeviceTopology) -> seismic::Status {
+        let at_once = std::time::Duration::ZERO;
+        let at = std::time::Instant::now();
+        let host = seismic::HostSample {
+            at,
+            page_bytes: 4096,
+            total: topology.host_ram().capacity().value,
+            supply: seismic::Supply {
+                free_beyond_target: 0,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at, lag: at_once },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(seismic::PressureLevel::Normal),
+            lag: seismic::Lag {
+                release: at_once,
+                growth: at_once,
+            },
+        };
+        seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host,
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|e| e.id()).collect(),
+                grants: Vec::new(),
+            },
+            runtime: Default::default(),
+        }
+    }
+
+    fn two_gpu_selected_with_low_gpu0(
+        heterogeneous: bool,
+    ) -> (seismic::DeviceTopology, Vec<SelectedDevice>) {
+        let mut fixture = seismic::fixtures::rtx3090_host();
+        // Give GPU 0 very low usable VRAM so single-device fallback selects GPU 1.
+        let mut gpu0 = seismic::fixtures::rtx3090_granting(seismic::BackendName::Cuda, 1 << 20)
+            .cuda
+            .into_iter()
+            .next()
+            .unwrap();
+        gpu0.uuid = [0x11; 16];
+        let mut gpu1 = seismic::fixtures::rtx3090_cuda([0x22; 16]);
+        if heterogeneous {
+            gpu1.name = "NVIDIA GeForce RTX 4090".into();
+        }
+        fixture.cuda.push(gpu0);
+        fixture.cuda.push(gpu1);
+        let topology = seismic::fixtures::topology(&fixture);
+        let status = fixture_status_for(&topology);
+        let release = platform::ReleaseRate::of_machine(None);
+        let selected: Vec<SelectedDevice> = topology
+            .executors()
+            .iter()
+            .filter(|e| e.backend() == seismic::BackendName::Cuda)
+            .map(|e| {
+                platform::selected(
+                    &topology,
+                    &status,
+                    &release,
+                    e.clone(),
+                    platform::GraphPricing::Bound(seismic::unmeasured_graph_cost(
+                        seismic::BackendName::Cuda,
+                    )),
+                )
+            })
+            .collect();
+        assert_eq!(selected.len(), 2);
+        (topology, selected)
+    }
+
+    #[test]
+    fn plan_mesh_execution_collapses_unsupported_output_forms_and_uses_homogeneous_peer_on_gpu1() {
+        use magnitude_cost_model::{InterconnectKind, LinkCurve};
+        use magnitude_executor::{AssessmentMemoryCharge, ExecutionPath, platform::DeviceRequest};
+        use magnitude_family_contracts::{OutputForm, RmsNorm, WeightDescriptor};
+
+        let cache = tempfile::tempdir().unwrap();
+        let (topology, selected) = two_gpu_selected_with_low_gpu0(false);
+        assert!(same_device_model(&selected[0].info, &selected[1].info));
+
+        // Store standing costs ONLY on GPU 0 (GPU 1 has no records of its own).
+        crate::execution::store_fixed_costs(&topology, &selected[0].info, cache.path());
+
+        let base_def = magnitude_executor::fixtures::tiny_definition();
+        let hidden = base_def.decoder.hidden;
+        let norm = RmsNorm {
+            weight: WeightDescriptor::stored("blk.0.post_attn_norm.weight", vec![hidden]),
+            epsilon: 1e-6,
+        };
+        let cases: [(&str, OutputForm); 3] = [
+            ("PostNorm", OutputForm::PostNorm(norm.clone())),
+            (
+                "ScaledPostNorm",
+                OutputForm::ScaledPostNorm {
+                    norm: norm.clone(),
+                    layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
+                },
+            ),
+            (
+                "GatedPostNorm",
+                OutputForm::GatedPostNorm {
+                    norm,
+                    residual_scale: WeightDescriptor::stored(
+                        "blk.0.residual_scale.weight",
+                        vec![hidden],
+                    ),
+                },
+            ),
+        ];
+
+        for (label, output_form) in cases {
+            let mut def = base_def.clone();
+            def.decoder.blocks[0].sublayers[0].output = output_form;
+            let pkg = magnitude_executor::fixtures::tiny_manifest(&def);
+            let policy = crate::options::ModelPolicy::default().resolve(&def).unwrap();
+            let manifest = ExecutionManifest::new(
+                pkg,
+                def,
+                policy,
+                crate::options::standard_service_limits(),
+                ExecutionPath::Native,
+                DeviceRequest::Selector(selected[0].info.selector()),
+                Some(cache.path().to_owned()),
+                Some(cache.path().to_owned()),
+                platform::ReleaseRate::of_machine(None),
+            )
+            .unwrap()
+            .with_device_selection(crate::options::DeviceSelection::Mesh(vec![
+                selected[0].info.selector(),
+                selected[1].info.selector(),
+            ]));
+
+            // Even if caller passes a fast NvLink group, `plan_mesh_execution` must
+            // enforce `sharded_mesh_unsupported_output_form` and collapse to P == 1 on GPU 1.
+            let mut group_links = std::collections::BTreeMap::new();
+            group_links.insert(
+                vec![0, 1],
+                LinkCurve::single_regime(InterconnectKind::NvLink, 1e-6, 1e12, 1e-6),
+            );
+            let plan = plan_mesh_execution::<AssessmentMemoryCharge>(
+                &manifest,
+                selected.clone(),
+                group_links,
+                0,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{label} single-device fallback on homogeneous GPU 1 must succeed: {e}")
+            });
+            assert!(plan.placement.is_single_device(), "{label} must collapse to P == 1");
+            assert_eq!(plan.placement.active_devices, vec![1], "{label} must pick GPU 1");
+            assert_eq!(plan.devices.len(), 1);
+            assert_eq!(plan.devices[0].info.id(), selected[1].info.id());
+            assert!(plan.primary_draft.is_some());
+            let reason = single_gpu_fallback_reason_for(
+                2,
+                &plan.placement,
+                Some(seismic::InterconnectKind::PcieP2p),
+                sharded_mesh_unsupported_output_form(&manifest.definition),
+            )
+            .expect("fallback reason must be present");
+            assert!(
+                reason.contains("GPU 2") && reason.contains(label),
+                "unexpected fallback reason for {label}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mesh_execution_heterogeneous_gpu1_fallback_reports_pending_until_measured() {
+        use magnitude_executor::{AssessmentMemoryCharge, ExecutionPath, platform::DeviceRequest};
+        use magnitude_family_contracts::{OutputForm, RmsNorm, WeightDescriptor};
+
+        let cache = tempfile::tempdir().unwrap();
+        let (topology, selected) = two_gpu_selected_with_low_gpu0(true);
+        assert!(!same_device_model(&selected[0].info, &selected[1].info));
+
+        // Store standing costs ONLY on GPU 0 (RTX 3090); GPU 1 (RTX 4090) is unmeasured.
+        crate::execution::store_fixed_costs(&topology, &selected[0].info, cache.path());
+
+        let mut def = magnitude_executor::fixtures::tiny_definition();
+        let hidden = def.decoder.hidden;
+        def.decoder.blocks[0].sublayers[0].output = OutputForm::PostNorm(RmsNorm {
+            weight: WeightDescriptor::stored("blk.0.post_attn_norm.weight", vec![hidden]),
+            epsilon: 1e-6,
+        });
+        let pkg = magnitude_executor::fixtures::tiny_manifest(&def);
+        let policy = crate::options::ModelPolicy::default().resolve(&def).unwrap();
+        let manifest = ExecutionManifest::new(
+            pkg,
+            def,
+            policy,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Selector(selected[0].info.selector()),
+            Some(cache.path().to_owned()),
+            Some(cache.path().to_owned()),
+            platform::ReleaseRate::of_machine(None),
+        )
+        .unwrap()
+        .with_device_selection(crate::options::DeviceSelection::Mesh(vec![
+            selected[0].info.selector(),
+            selected[1].info.selector(),
+        ]));
+
+        // Before GPU 1 is measured, fallback to heterogeneous GPU 1 must report Pending
+        // (never silently reuse GPU 0's costs).
+        let err = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &manifest,
+            selected.clone(),
+            std::collections::BTreeMap::new(),
+            0,
+        )
+        .err()
+        .expect("unmeasured heterogeneous GPU 1 must return PlanError::Pending");
+        assert!(
+            matches!(err, ExecutionPlanningError::Plan(PlanError::Pending(_))),
+            "expected PlanError::Pending on unmeasured heterogeneous GPU 1, got {err:?}"
+        );
+
+        // Once GPU 1 is measured, fallback to heterogeneous GPU 1 succeeds cleanly.
+        crate::execution::store_fixed_costs(&topology, &selected[1].info, cache.path());
+        let plan = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &manifest,
+            selected.clone(),
+            std::collections::BTreeMap::new(),
+            0,
+        )
+        .expect("measured heterogeneous GPU 1 fallback must succeed");
+        assert!(plan.placement.is_single_device());
+        assert_eq!(plan.placement.active_devices, vec![1]);
+        assert_eq!(plan.devices[0].info.id(), selected[1].info.id());
+        assert!(plan.primary_draft.is_some());
     }
 }
 

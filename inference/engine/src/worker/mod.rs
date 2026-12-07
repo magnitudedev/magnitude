@@ -429,10 +429,11 @@ fn load_mesh_worker(
             plan,
             ..
         } => {
-            let single_gpu_reason = crate::planning::single_gpu_fallback_reason(
+            let single_gpu_reason = crate::planning::single_gpu_fallback_reason_for(
                 loaded.candidate_count,
                 &loaded.placement,
                 loaded.interconnect,
+                crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
             );
             let pricing = loaded
                 .pricing
