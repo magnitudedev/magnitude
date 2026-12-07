@@ -13,6 +13,22 @@ use crate::memory::ledger::{CacheKind, Cached, Claim, CommittedKind, Keeping, Va
 use magnitude_cost_model::WorkloadRates;
 use std::time::Instant;
 
+/// Valuation input for `CacheKind::Prefix` reported by the prefix-cache holder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrefixValuation {
+    /// No retained entries exist; clear any inherited slab value.
+    Empty,
+    /// Retained entries exist but all are held by submitted requests;
+    /// preserve the last applied slab value across transient settlement.
+    AllSubmitted,
+    /// Evictable retained entries exist with expected saved prefill tokens
+    /// per lookup over `opportunities` reuse opportunities.
+    Evictable {
+        expected_tokens: f64,
+        opportunities: u64,
+    },
+}
+
 /// What the form and depth of a decode launch's guessed rows are decided
 /// on ([`ExecutorDomain::two_row_pricing`]): the decode's passes as the
 /// bank's watcher measured them (none before one is timed), the load's
@@ -403,6 +419,10 @@ pub(super) enum OptionalSlot<T: Clone> {
 pub(super) struct Served {
     /// Decode steps: the bank's slots above its floor serve each.
     decode_steps: u64,
+    /// Cumulative prefill tokens served in non-decode rounds.
+    prefill_tokens: u64,
+    /// Cumulative wall-clock seconds across completed prefill rounds.
+    prefill_seconds: f64,
     /// Multi-place prompt groups opened: warm `GraphSlots` save their rebuild.
     pub(super) prompt_groups: u64,
     /// Exposed host wall `(observed_device_bytes, observed_seconds)` spent
@@ -422,6 +442,13 @@ pub(super) struct Served {
 }
 
 impl Served {
+    /// Observed prefill throughput in tokens per second across completed
+    /// non-decode rounds (`None` before any timed prefill completes).
+    pub(super) fn prefill_tokens_per_s(&self) -> Option<f64> {
+        (self.prefill_tokens > 0 && self.prefill_seconds.is_finite() && self.prefill_seconds > 0.0)
+            .then(|| self.prefill_tokens as f64 / self.prefill_seconds)
+    }
+
     /// Record an observed `GraphSlots` detach with its detached device
     /// `IdleClass` byte size (`detached_bytes`) and exposed wall time
     /// (`detach_seconds`).
@@ -883,6 +910,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
+    /// Record a completed prefill round's tokens and elapsed wall seconds so
+    /// prefix-cache valuation prices saved tokens at observed throughput
+    /// (including streamed expert I/O) rather than an all-resident prior.
+    pub fn served_prefill(&mut self, tokens: u64, seconds: f64) {
+        if tokens > 0 && seconds.is_finite() && seconds > 0.0 {
+            self.served.prefill_tokens = self.served.prefill_tokens.saturating_add(tokens);
+            self.served.prefill_seconds += seconds;
+        }
+    }
+
     /// A request arrived, its input encoded by the vision projector where
     /// `vision`: a use of the drafter, and of the projector with images.
     pub fn served_request(&mut self, vision: bool) {
@@ -916,26 +953,33 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// since it was retained (`Value::recompute`), no time decay:
     /// - the bank's slots above its floor: the decode step they save, at
     ///   the decode's price, over the decode steps served (`ElasticBank::value`);
-    /// - the retained prefixes: the prefill of the tokens the entry worth
-    ///   least saves, at the prefill rate the load's step prices, over its
-    ///   hits (at least 1, since a freshly retained prefix has already paid
-    ///   its prefill), `prefix` (its holder's figures: saved tokens and hits);
+    /// - the retained prefixes: the prefill of the expected tokens their
+    ///   evictable entries save (`expected_tokens`), at the prefill rate
+    ///   (observed streamed prefill throughput, falling back to the prior),
+    ///   scaled by `opportunities.max(1)` reuse opportunities, over the actual
+    ///   held `CacheKind::Prefix` bytes on the device ledger; `Empty` clears any
+    ///   inherited slab value while `AllSubmitted` preserves it across transient
+    ///   settlement;
     /// - an idle drafter or projector: the read of its weights a use would
     ///   pay again, along the model store's read line, over its uses.
     /// A kind whose figures are not priced yet keeps the ledger's value of a
     /// new entry.
-    pub fn value_cache(&mut self, prefix: Option<(u64, u64)>) -> Result<(), DomainError> {
+    pub fn value_cache(&mut self, prefix: PrefixValuation) -> Result<(), DomainError> {
         let mut held_step_seconds = None;
         if let Some(bank) = self.family.expert_bank() {
             let device_ledger = self.resources.ledgers().device().clone();
-            // Value the bank over at least the workload prior's expected
-            // decode steps for the prompt groups already admitted, so at
-            // decode start (`decode_steps == 0`, `prompt_groups >= 1`) and
-            // during early drafted decode `CacheKind::Bank` is compared to
-            // `CacheKind::GraphSlots` (`IdleClass`) on a commensurate
-            // per-request horizon instead of `0` uses.
-            let prior_steps = self.served.prompt_groups.saturating_mul(self.prior()?.decode_steps());
-            let bank_uses = self.served.decode_steps.max(prior_steps);
+            // 1-prompt cold-start prior capped to a realistic turn length so
+            // long-context models (e.g. 262k -> prior.decode_steps() = 131,072)
+            // do not permanently assume 131k decode steps per turn, while keeping
+            // decode-start (`decode_steps == 0`, `prompt_groups >= 1`) positive
+            // and blending smoothly into observed `served.decode_steps`.
+            const PRIOR_DECODE_STEPS_CAP: u64 = 512;
+            let prior_per_prompt = self.prior()?.decode_steps().min(PRIOR_DECODE_STEPS_CAP);
+            let bank_uses = if self.served.prompt_groups > 0 {
+                self.served.decode_steps.saturating_add(prior_per_prompt)
+            } else {
+                self.served.decode_steps
+            };
             if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
                 if let Some(held) = self.held_slots()? {
                     let live_steps = bank.live_steps();
@@ -1124,14 +1168,34 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         self.value_idle_class();
-        if let (Some((tokens, hits)), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
-            let rates = match held_step_seconds {
-                Some(seconds) => self.serving_prior_at(Some(seconds))?,
-                None => self.serving_prior()?,
-            };
-            if let Some(rates) = rates {
-                let seconds = tokens as f64 / rates.prefill_tokens_per_s;
-                self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), bytes));
+        match prefix {
+            PrefixValuation::Empty => {
+                self.state_slabs.clear_prefix_value();
+            }
+            PrefixValuation::AllSubmitted => {}
+            PrefixValuation::Evictable { expected_tokens, opportunities } => {
+                // Matches `prefix_total` in `prefix_marginal` above.
+                let held_prefix = self.resources.ledgers().device().estimate().cache_of(CacheKind::Prefix);
+                let prefix_bytes = if held_prefix > 0 { held_prefix } else { self.retained_entry_bytes() };
+                if expected_tokens.is_finite() {
+                    if let Some(bytes) = std::num::NonZeroU64::new(prefix_bytes) {
+                        let prefill_tokens_per_s = match self.served.prefill_tokens_per_s() {
+                            Some(measured) => Some(measured),
+                            None => match held_step_seconds {
+                                Some(seconds) => self.serving_prior_at(Some(seconds))?,
+                                None => self.serving_prior()?,
+                            }
+                            .map(|rates| rates.prefill_tokens_per_s),
+                        };
+                        if let Some(prefill_tokens_per_s) =
+                            prefill_tokens_per_s.filter(|rate| rate.is_finite() && *rate > 0.0)
+                        {
+                            let horizon = opportunities.max(1);
+                            let seconds = expected_tokens.max(0.0) / prefill_tokens_per_s;
+                            self.state_slabs.value_prefix(Value::recompute(seconds, horizon, bytes));
+                        }
+                    }
+                }
             }
         }
         let read = self.expert_measures().and_then(|measures| measures.read.measured().copied());
@@ -1350,6 +1414,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// an evicted prefix's rows gave back is freed.
     pub fn settle_state(&mut self) {
         self.change_state(|_, _| ());
+    }
+
+    /// Drop any inherited `CacheKind::Prefix` ledger valuation once the prefix
+    /// cache becomes empty, so later unrelated retentions do not inherit a
+    /// stale value before the next `value_cache`.
+    pub fn clear_prefix_value(&mut self) {
+        self.state_slabs.clear_prefix_value();
     }
 
     /// Hold bound optional components as cache when unused: the drafter head

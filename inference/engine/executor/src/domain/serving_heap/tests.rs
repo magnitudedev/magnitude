@@ -1,7 +1,7 @@
 //! The bank's derived target on a reservation-backed bank, read from its
 //! device's ledger at each boundary.
 
-use super::Followed;
+use super::{Followed, PrefixValuation};
 use crate::domain::fixtures::{bank_backends, bank_row, banked, NO_LAG};
 use crate::domain::{BankResized, BankStep};
 use crate::memory::ledger::{Ledger, Relief};
@@ -915,7 +915,12 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
 
         // Value caches with a freshly retained prefix (`hits == 0`).
-        domain.value_cache(Some((10_000, 0))).unwrap();
+        domain
+            .value_cache(PrefixValuation::Evictable {
+                expected_tokens: 10_000.0,
+                opportunities: 1,
+            })
+            .unwrap();
 
         // Relief past cheaper cache (Spare/GraphSlots) by half a bank slot must
         // take from the lower-value Bank and leave the zero-hit Prefix untouched.
@@ -1318,7 +1323,7 @@ fn idle_graph_slots_yield_to_bank_at_decode_start_after_prompt_group() {
         domain.idle_class.record_rebuild(0.001, false);
         domain.served.prompt_groups = 1;
 
-        domain.value_cache(None).unwrap();
+        domain.value_cache(PrefixValuation::Empty).unwrap();
         let entries = ledger.entries();
         let bank_vals: Vec<_> = entries
             .iter()
@@ -2092,7 +2097,7 @@ fn idle_drafter_valued_from_measured_import_seconds() {
     use crate::memory::ledger::{CacheKind, Holding, Value};
     let (directory, mut domain, _bindings, ledger) = holding_an_idle_drafter("idle-drafter-import-seconds", false);
     domain.served.drafter_import_seconds = 4.8;
-    domain.value_cache(None).unwrap();
+    domain.value_cache(PrefixValuation::Empty).unwrap();
     let drafter_value = ledger
         .entries()
         .into_iter()
@@ -2169,7 +2174,7 @@ fn idle_graph_slots_do_not_yield_to_bank_across_multiple_prompts() {
         for prompt_groups in [1u64, 2, 4] {
             domain.served.prompt_groups = prompt_groups;
             domain.served.decode_steps = prompt_groups * steps_per_prompt;
-            domain.value_cache(None).unwrap();
+            domain.value_cache(PrefixValuation::Empty).unwrap();
             assert!(
                 !ledger.estimate().graph_slots_yield_to_bank(),
                 "{backend:?}: GraphSlots valuation must scale with prompt_groups={prompt_groups} and never yield to Bank across prompts"
@@ -2236,7 +2241,7 @@ fn idle_graph_slots_surrender_records_full_detached_bytes_across_partial_and_ful
                 .expect("allocate idle graph slots");
             ledger.change(|_| domain.idle_class.idle(Some(places), [claim]));
             domain.idle_class.record_rebuild(0.0001, false);
-            domain.value_cache(None).unwrap();
+            domain.value_cache(PrefixValuation::Empty).unwrap();
             domain.served.record_graph_slots_surrender(0.5, idle_bytes);
             (domain, bindings, ledger)
         };
@@ -2404,5 +2409,213 @@ fn grow_expert_bank_evicting_idle_graph_slots_records_surrender() {
         done_rx.recv_timeout(Duration::from_secs(5)).expect("release worker finishes");
         assert!(domain.advance_slot_release().is_some(), "{backend:?}");
         drop(filler);
+    }
+}
+
+/// Across multiple reuse opportunities (`opportunities = 1, 4, 16, 64`) with
+/// proportional `decode_steps`, an active prefix valued with `opportunities`
+/// horizon alongside `CacheKind::Bank` must stay protected rather than
+/// yielding to cumulative bank decode steps — both when `prompt_groups` grows
+/// and on short unchained follow-ups where `prompt_groups` stays `1`.
+#[test]
+fn active_prefix_does_not_yield_to_bank_across_multiple_prompts() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, Holding, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 1000));
+        let prefix_bytes = 64 * (1 << 20);
+        ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_bytes, prefix_bytes, 0, 0));
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
+
+        let steps_per_prompt = domain.prior().unwrap().decode_steps().max(200);
+        for opportunities in [1u64, 4, 16, 64] {
+            domain.served.prompt_groups = opportunities;
+            domain.served.decode_steps = opportunities * steps_per_prompt;
+            domain
+                .value_cache(PrefixValuation::Evictable {
+                    expected_tokens: 60_000.0,
+                    opportunities,
+                })
+                .unwrap();
+            let bank_val = ledger
+                .entries()
+                .into_iter()
+                .find(|entry| entry.holding == Holding::Cache(CacheKind::Bank))
+                .map(|entry| entry.value)
+                .unwrap_or(Value::NONE);
+            assert!(bank_val > Value::NONE, "{backend:?}: Bank must hold positive value");
+            assert!(
+                !ledger.estimate().prefix_yields_to_bank(),
+                "{backend:?}: active Prefix must stay protected across opportunities={opportunities}"
+            );
+        }
+
+        // Unchained short follow-ups resume without opening a new graph class (`prompt_groups` stays 1)
+        // while `opportunities` and `decode_steps` both advance.
+        domain.served.prompt_groups = 1;
+        for opportunities in [1u64, 4, 16, 64] {
+            domain.served.decode_steps = opportunities * steps_per_prompt;
+            domain
+                .value_cache(PrefixValuation::Evictable {
+                    expected_tokens: 60_000.0,
+                    opportunities,
+                })
+                .unwrap();
+            assert!(
+                !ledger.estimate().prefix_yields_to_bank(),
+                "{backend:?}: unchained follow-up Prefix must stay protected when prompt_groups stays 1 (opportunities={opportunities})"
+            );
+        }
+    }
+}
+
+/// A cold/stale prefix whose expected saved tokens have decayed (`O(1)` total
+/// expected work over `opportunities = 64`) starts warm at `opportunities = 1`
+/// when fresh and still yields to an actively streaming `CacheKind::Bank` once
+/// decayed.
+#[test]
+fn cold_prefix_yields_to_streaming_bank_across_multiple_prompts() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::CacheKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 1000));
+        let prefix_bytes = 64 * (1 << 20);
+        ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_bytes, prefix_bytes, 0, 0));
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
+
+        let steps_per_prompt = domain.prior().unwrap().decode_steps().max(200);
+        domain.served.prompt_groups = 1;
+        domain.served.decode_steps = steps_per_prompt;
+        domain
+            .value_cache(PrefixValuation::Evictable {
+                expected_tokens: 60_000.0,
+                opportunities: 1,
+            })
+            .unwrap();
+        assert!(
+            !ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: fresh Prefix must start warm ahead of streaming Bank"
+        );
+
+        domain.served.prompt_groups = 64;
+        domain.served.decode_steps = 64 * steps_per_prompt;
+        domain
+            .value_cache(PrefixValuation::Evictable {
+                expected_tokens: 100.0 / 64.0,
+                opportunities: 64,
+            })
+            .unwrap();
+        assert!(
+            ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: decayed cold Prefix must still yield to an actively streaming Bank"
+        );
+    }
+}
+
+/// Measured streamed prefill throughput keeps active prefixes well ahead of
+/// the expert bank even across multiple opportunities, newly settled prefix slab
+/// increments preserve `last_value` across `AllSubmitted`, and `Empty` clears
+/// `last_value` so an unrelated prompt's slabs do not inherit stale pricing.
+#[test]
+fn measured_streamed_prefill_rate_and_slab_value_inheritance_preserve_prefix() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, Holding, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 1000));
+        domain.served_prefill(25_000, 75.0);
+        domain.served.prompt_groups = 3;
+        domain.served.decode_steps = 280;
+
+        let prefix_64 = 64 * (1 << 20);
+        ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_64, prefix_64, 0, 0));
+        domain
+            .value_cache(PrefixValuation::Evictable {
+                expected_tokens: 25_000.0,
+                opportunities: 3,
+            })
+            .unwrap();
+        assert!(
+            !ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: active Prefix priced at measured streamed prefill rate must not yield to Bank"
+        );
+
+        // When all entries are temporarily submitted, `AllSubmitted` preserves `last_value`.
+        domain.value_cache(PrefixValuation::AllSubmitted).unwrap();
+        let prefix_96 = 96 * (1 << 20);
+        ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_96, prefix_96, 0, 0));
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_96, "{backend:?}");
+        let prefix_vals: Vec<_> = ledger
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.holding == Holding::Cache(CacheKind::Prefix) && entry.bytes > 0)
+            .map(|entry| entry.value)
+            .collect();
+        assert!(
+            !prefix_vals.is_empty() && prefix_vals.iter().all(|&v| v > Value::NONE),
+            "{backend:?}: newly settled prefix slabs must inherit last_value across AllSubmitted (got {prefix_vals:?})"
+        );
+        assert!(
+            !ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: newly settled prefix slabs must stay protected without waiting for next value_cache()"
+        );
+
+        // Full eviction: drain slabs and report `PrefixValuation::Empty` -> clears `last_value`.
+        ledger.change(|_| domain.state_slabs.settle(&ledger, 0, 0, 0, 0));
+        domain.value_cache(PrefixValuation::Empty).unwrap();
+        ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_64, prefix_64, 0, 0));
+        let fresh_vals: Vec<_> = ledger
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.holding == Holding::Cache(CacheKind::Prefix) && entry.bytes > 0)
+            .map(|entry| entry.value)
+            .collect();
+        assert!(
+            !fresh_vals.is_empty() && fresh_vals.iter().all(|&v| v == Value::NONE),
+            "{backend:?}: slabs settled after PrefixValuation::Empty must start at Value::NONE (got {fresh_vals:?})"
+        );
+
+        // Re-value, then clear directly on full eviction without an intervening
+        // `value_cache(PrefixValuation::Empty)`: new slabs retained before the
+        // next memory step must still start at `Value::NONE`.
+        domain
+            .value_cache(PrefixValuation::Evictable {
+                expected_tokens: 25_000.0,
+                opportunities: 4,
+            })
+            .unwrap();
+        domain.clear_prefix_value();
+        ledger.change(|_| domain.state_slabs.settle(&ledger, 0, 0, 0, 0));
+        ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_64, prefix_64, 0, 0));
+        let post_evict_vals: Vec<_> = ledger
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.holding == Holding::Cache(CacheKind::Prefix) && entry.bytes > 0)
+            .map(|entry| entry.value)
+            .collect();
+        assert!(
+            !post_evict_vals.is_empty() && post_evict_vals.iter().all(|&v| v == Value::NONE),
+            "{backend:?}: slabs settled after clear_prefix_value() must start at Value::NONE (got {post_evict_vals:?})"
+        );
     }
 }

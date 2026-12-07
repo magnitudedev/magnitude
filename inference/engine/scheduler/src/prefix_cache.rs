@@ -452,6 +452,11 @@ impl RetainOutcome {
     }
 }
 
+/// Maximum distinct interior fork positions tracked per cached entry. Beyond
+/// this cap, additional fork positions merge downward so historical hit
+/// credits never overestimate past the actual resume position.
+const MAX_INTERIOR_FORK_BUCKETS: usize = 32;
+
 pub struct CachedPrefix<S> {
     id: u64,
     point: CachePoint,
@@ -470,6 +475,14 @@ pub struct CachedPrefix<S> {
     /// since that hit it: what its hit chance is estimated from.
     lookups_at_retain: u64,
     hits: u64,
+    /// Direct and descendant hits that reached or passed `self.position()`,
+    /// so they always cover all `self.saved_tokens` across fallback changes.
+    full_subtree_hits: u64,
+    /// Direct and descendant interior-fork hits strictly below `self.position()`,
+    /// stored sorted by resume position as `(resume_pos, count)` and bounded to
+    /// [`MAX_INTERIOR_FORK_BUCKETS`] buckets (overflow merges downward so
+    /// credited tokens never overestimate past the actual resume position).
+    interior_forks: Vec<(usize, u64)>,
 }
 
 impl<S> CachedPrefix<S> {
@@ -484,6 +497,39 @@ impl<S> CachedPrefix<S> {
     pub fn position(&self) -> usize {
         self.key.position()
     }
+
+    fn record_hit(&mut self, resume_pos: usize) {
+        if resume_pos >= self.position() {
+            self.full_subtree_hits = self.full_subtree_hits.saturating_add(1);
+            return;
+        }
+        match self.interior_forks.binary_search_by_key(&resume_pos, |&(pos, _)| pos) {
+            Ok(idx) => {
+                self.interior_forks[idx].1 = self.interior_forks[idx].1.saturating_add(1);
+            }
+            Err(idx) => {
+                if self.interior_forks.len() < MAX_INTERIOR_FORK_BUCKETS {
+                    self.interior_forks.insert(idx, (resume_pos, 1));
+                } else if idx > 0 {
+                    self.interior_forks[idx - 1].1 =
+                        self.interior_forks[idx - 1].1.saturating_add(1);
+                } else {
+                    self.interior_forks[0].0 = resume_pos;
+                    self.interior_forks[0].1 = self.interior_forks[0].1.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn credited_tokens(&self) -> u64 {
+        let fallback_pos = self.position().saturating_sub(self.saved_tokens);
+        let full = self.full_subtree_hits.saturating_mul(self.saved_tokens as u64);
+        let interior = self.interior_forks.iter().fold(0u64, |acc, &(pos, count)| {
+            let used = pos.saturating_sub(fallback_pos).min(self.saved_tokens) as u64;
+            acc.saturating_add(used.saturating_mul(count))
+        });
+        full.saturating_add(interior)
+    }
 }
 
 /// Thread-confined prefix cache. States are owned by the cache; a hit only
@@ -496,6 +542,10 @@ pub struct PrefixCache<S> {
     next_id: u64,
     /// Every lookup the cache answered, hit or miss.
     lookups: u64,
+    /// Lookups answered while at least one entry was retained.
+    nonempty_lookups: u64,
+    /// Cumulative hit coverage ratio (`resume_pos / entry_pos`) across lookups.
+    total_hit_fraction: f64,
     entries: Vec<CachedPrefix<S>>,
     /// Cached IDs of [`Self::conversation_checkpoints`] (at most 3),
     /// recomputed only on `push_entry`, `remove_entry`, and `evict_all`.
@@ -515,6 +565,8 @@ impl<S> PrefixCache<S> {
             clock: 0,
             next_id: 1,
             lookups: 0,
+            nonempty_lookups: 0,
+            total_hit_fraction: 0.0,
             entries: Vec::new(),
             checkpoints: [0; 3],
             checkpoints_len: 0,
@@ -541,6 +593,15 @@ impl<S> PrefixCache<S> {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Observed reuse opportunities feeding [`Self::evictable_expected_tokens`].
+    pub fn reuse_opportunities(&self) -> u64 {
+        self.nonempty_lookups.max(1)
+    }
+
     pub fn entry(&self, hit: PrefixHit) -> Result<&CachedPrefix<S>, String> {
         self.entries
             .iter()
@@ -561,19 +622,40 @@ impl<S: PrefixState> PrefixCache<S> {
     /// every hit forks shared claims. Only positions below `bound` qualify:
     /// a resumed request must still compute the row it samples from.
     pub fn lookup(&mut self, path: PrefixPath, bound: usize) -> Result<Option<PrefixHit>, String> {
+        let nonempty = !self.entries.is_empty();
         self.lookups = self
             .lookups
             .checked_add(1)
             .ok_or("prefix cache lookup count exhausted")?;
+        if nonempty {
+            self.nonempty_lookups = self.nonempty_lookups.saturating_add(1);
+        }
         let Some((index, position)) = self.best(path, bound) else {
             return Ok(None);
         };
         let last_use = self.tick()?;
-        let entry = &mut self.entries[index];
-        entry.last_use = last_use;
-        entry.hits += 1;
+        let (entry_id, entry_pos, mut ancestor_id) = {
+            let entry = &mut self.entries[index];
+            let entry_pos = entry.position();
+            entry.last_use = last_use;
+            entry.hits += 1;
+            entry.record_hit(position);
+            (entry.id, entry_pos, entry.fallback_id)
+        };
+        while let Some(id) = ancestor_id {
+            let Some(parent) = self.entries.iter_mut().find(|e| e.id == id) else {
+                break;
+            };
+            parent.record_hit(position);
+            ancestor_id = parent.fallback_id;
+        }
+        self.total_hit_fraction += if entry_pos > 0 {
+            position.min(entry_pos) as f64 / entry_pos as f64
+        } else {
+            0.0
+        };
         Ok(Some(PrefixHit {
-            id: entry.id,
+            id: entry_id,
             position,
         }))
     }
@@ -741,6 +823,8 @@ impl<S> PrefixCache<S> {
             submitted: 0,
             lookups_at_retain: self.lookups,
             hits: 0,
+            full_subtree_hits: 0,
+            interior_forks: Vec::new(),
         });
         while self.entries.len() > self.capacity.max_entries {
             if !self.evict_one_except(id) {
@@ -795,6 +879,34 @@ impl<S> PrefixCache<S> {
     pub fn least_value(&self) -> Option<(u64, u64)> {
         self.victim(|_| true)
             .map(|index| (self.entries[index].saved_tokens as u64, self.entries[index].hits))
+    }
+
+    /// Total expected prefill tokens saved by evictable retained prefixes
+    /// (entries without submitted uses). Summing each entry's non-overlapping
+    /// `saved_tokens` beyond its fallback avoids double-counting shared path
+    /// prefixes and prevents a short terminal checkpoint layered over a deep
+    /// prompt boundary from poisoning the entire `CacheKind::Prefix` ledger
+    /// bucket, while weighting each entry by its dynamic Bayesian hit
+    /// expectation `(entry.credited_tokens() + saved * workload_rate) / (entry_lookups + 1)`
+    /// keeps active multi-turn roots and leaves near full value across fallback
+    /// insertions/evictions and decays stale or 1-shot workloads. Returns
+    /// `None` when no evictable entry exists.
+    pub fn evictable_expected_tokens(&self) -> Option<f64> {
+        let workload_rate = (self.total_hit_fraction + 1.0) / (self.nonempty_lookups as f64 + 1.0);
+        let mut any = false;
+        let mut total = 0.0f64;
+        for entry in &self.entries {
+            if entry.submitted != 0 {
+                continue;
+            }
+            any = true;
+            let entry_lookups = self.lookups.saturating_sub(entry.lookups_at_retain);
+            let max_hit_tokens = entry_lookups.saturating_mul(entry.saved_tokens as u64);
+            let credited_tokens = entry.credited_tokens().min(max_hit_tokens) as f64;
+            total += (credited_tokens + entry.saved_tokens as f64 * workload_rate)
+                / (entry_lookups as f64 + 1.0);
+        }
+        any.then_some(total)
     }
 
     /// The ledger took the retained prefixes' cache: drop the entry worth
@@ -2577,6 +2689,495 @@ mod tests {
 
         cache.evict_all();
         assert_eq!(mesh.referenced_bytes(), 0);
+    }
+
+    #[test]
+    fn evictable_expected_tokens_sums_unique_tokens_and_ignores_submitted() {
+        let mut cache = PrefixCache::new(capacity(8));
+        assert_eq!(cache.evictable_expected_tokens(), None);
+
+        let path_owned = text(200, "poison");
+        assert!(cache
+            .retain(
+                path_owned.path(),
+                160,
+                CachePoint::PromptBoundary,
+                rows(0..1),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        assert!(cache
+            .retain(
+                path_owned.path(),
+                180,
+                CachePoint::Terminal,
+                rows(1..2),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+
+        // `least_value()` sees only the 20-token delta between PromptBoundary and Terminal,
+        // whereas `evictable_expected_tokens()` sums non-overlapping tree deltas cleanly.
+        assert_eq!(cache.least_value(), Some((20, 0)));
+        assert_eq!(cache.evictable_expected_tokens(), Some(180.0));
+
+        let term_id = cache.entries[1].id;
+        let prompt_id = cache.entries[0].id;
+        cache.begin_submitted(term_id).unwrap();
+        assert_eq!(cache.evictable_expected_tokens(), Some(160.0));
+        cache.begin_submitted(prompt_id).unwrap();
+        assert_eq!(cache.evictable_expected_tokens(), None);
+        cache.end_submitted(term_id).unwrap();
+        cache.end_submitted(prompt_id).unwrap();
+        assert_eq!(cache.evictable_expected_tokens(), Some(180.0));
+    }
+
+    #[test]
+    fn evictable_expected_tokens_preserves_multiturn_and_decays_cold_and_stateless() {
+        // 1. Multi-turn hit workload keeps fresh leaves near full token weight.
+        let mut multi = PrefixCache::new(capacity(8));
+        let turn1 = chat(160, 1, 200);
+        assert!(multi
+            .retain(
+                turn1.path(),
+                160,
+                CachePoint::Terminal,
+                rows(0..1),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        let turn2 = chat(160, 1, 360);
+        assert!(multi
+            .lookup(turn2.path(), turn2.prompt.len())
+            .unwrap()
+            .is_some());
+        assert!(multi
+            .retain(
+                turn2.path(),
+                320,
+                CachePoint::Terminal,
+                rows(1..2),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        let active_expected = multi
+            .evictable_expected_tokens()
+            .expect("active multi-turn entries valued");
+        assert!(
+            (active_expected - 320.0).abs() < 1e-9,
+            "expected full 320.0 tokens on multi-turn hit workload, got {active_expected}"
+        );
+
+        // 2. Cold stale entry missed across many lookups decays proportionally.
+        let mut cold = PrefixCache::new(capacity(8));
+        let stale = text(160, "stale");
+        let probe = text(160, "miss");
+        assert!(cold
+            .retain(
+                stale.path(),
+                160,
+                CachePoint::Terminal,
+                rows(2..3),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..19 {
+            assert!(cold.lookup(probe.path(), probe.prompt.len()).unwrap().is_none());
+        }
+        let cold_expected = cold
+            .evictable_expected_tokens()
+            .expect("stale entry still valued");
+        let expected_decayed = 160.0 * (1.0 / 20.0) / 20.0;
+        assert!(
+            (cold_expected - expected_decayed).abs() < 1e-9,
+            "expected stale entry decayed to {expected_decayed}, got {cold_expected}"
+        );
+
+        // 3. Stateless 1-shot workload (many misses, 0 hits) damps fresh entries by workload_rate
+        //    so `expected_tokens * prompt_groups` stays O(1).
+        let mut stateless = PrefixCache::new(capacity(1));
+        let one_shot_a = text(200, "a");
+        let one_shot_miss = text(200, "z");
+        let one_shot_b = text(200, "b");
+        assert!(stateless
+            .retain(
+                one_shot_a.path(),
+                200,
+                CachePoint::Terminal,
+                rows(3..4),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..49 {
+            assert!(stateless
+                .lookup(one_shot_miss.path(), one_shot_miss.prompt.len())
+                .unwrap()
+                .is_none());
+        }
+        assert!(stateless
+            .retain(
+                one_shot_b.path(),
+                200,
+                CachePoint::Terminal,
+                rows(4..5),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        let damped = stateless
+            .evictable_expected_tokens()
+            .expect("fresh entry valued");
+        let expected_damped = 200.0 * (1.0 / 50.0);
+        assert!(
+            (damped - expected_damped).abs() < 1e-9,
+            "expected stateless fresh entry damped to {expected_damped}, got {damped}"
+        );
+    }
+
+    #[test]
+    fn evictable_expected_tokens_keeps_deep_ancestors_hot_across_long_conversation() {
+        let mut cache = PrefixCache::new(capacity(64));
+        let conv = text(600, "conv");
+        let retain_pair = |cache: &mut PrefixCache<Rows>, end_pos: usize| {
+            let pb = end_pos - 10;
+            assert!(cache
+                .retain(conv.path(), pb, CachePoint::PromptBoundary, rows(0..1), MethodCheckpoint::Plain)
+                .unwrap()
+                .inserted());
+            assert!(cache
+                .retain(conv.path(), end_pos, CachePoint::Terminal, rows(1..2), MethodCheckpoint::Plain)
+                .unwrap()
+                .inserted());
+        };
+
+        // Turn 1 misses empty cache, then retains PromptBoundary (150) and Terminal (160).
+        assert!(cache.lookup(conv.path(), 160).unwrap().is_none());
+        retain_pair(&mut cache, 160);
+
+        // Turns 2..=20 each extend by +20 tokens, hitting the prior Terminal leaf.
+        for turn in 2..=20usize {
+            let end_pos = 160 + (turn - 1) * 20;
+            let hit = cache
+                .lookup(conv.path(), end_pos)
+                .unwrap()
+                .expect("linear follow-up must hit previous terminal entry");
+            assert_eq!(hit.position(), end_pos - 20);
+            retain_pair(&mut cache, end_pos);
+        }
+
+        let expected = cache
+            .evictable_expected_tokens()
+            .expect("long conversation prefix entries valued");
+        assert!(
+            (expected - 540.0).abs() < 1e-9,
+            "expected full 540.0 tokens with ancestor subtree hits, got {expected}"
+        );
+    }
+
+    #[test]
+    fn evictable_expected_tokens_credits_interior_forks_only_to_resume_position() {
+        // Case A: Single deep checkpoint (100_000 tokens) repeatedly forked at 512.
+        let deep = tokens((0..100_500).collect());
+        let mut fork = tokens((0..600).collect());
+        fork.prompt[512] = TokenId(999_999);
+
+        let mut single: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(single
+            .retain(
+                deep.path(),
+                100_000,
+                CachePoint::Terminal,
+                ForkableRows {
+                    rows: rows(0..100),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..100 {
+            let hit = single
+                .lookup(fork.path(), fork.prompt.len())
+                .unwrap()
+                .expect("interior Plain fork hits at 512");
+            assert_eq!(hit.position(), 512);
+        }
+        let expected_single = single.evictable_expected_tokens().expect("evictable entry");
+        assert!(
+            expected_single < 1_000.0,
+            "repeated 512-token interior forks must credit ~512 tokens, not 100k suffix (got {expected_single})"
+        );
+
+        // Case B: Parent checkpoint at 2_000 + child at 100_000 forked 100 times at 512.
+        let mut chained: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(chained
+            .retain(
+                deep.path(),
+                2_000,
+                CachePoint::PromptBoundary,
+                ForkableRows {
+                    rows: rows(0..20),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        assert!(chained
+            .retain(
+                deep.path(),
+                100_000,
+                CachePoint::Terminal,
+                ForkableRows {
+                    rows: rows(20..100),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..100 {
+            let hit = chained
+                .lookup(fork.path(), fork.prompt.len())
+                .unwrap()
+                .expect("chained interior fork hits parent at 512");
+            assert_eq!(hit.position(), 512);
+        }
+        let expected_chained = chained.evictable_expected_tokens().expect("evictable chain");
+        assert!(
+            expected_chained < 1_000.0,
+            "chained interior forks at 512 must credit ~512 tokens, not parent/child suffixes (got {expected_chained})"
+        );
+    }
+
+    #[test]
+    fn evictable_expected_tokens_recomputes_credits_on_fallback_changes() {
+        let deep = tokens((0..100_500).collect());
+
+        // 1. Evicting a 99_000 fallback after 1_000 full hits on a 100_000 child
+        //    must immediately re-value the child across its full 100_000 range.
+        let mut evict_full: PrefixCache<Rows> = PrefixCache::new(capacity(4));
+        assert!(evict_full
+            .retain(
+                deep.path(),
+                99_000,
+                CachePoint::PromptBoundary,
+                rows(0..99),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        assert!(evict_full
+            .retain(
+                deep.path(),
+                100_000,
+                CachePoint::Terminal,
+                rows(99..100),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..1_000 {
+            let hit = evict_full
+                .lookup(deep.path(), 100_001)
+                .unwrap()
+                .expect("full hit at 100_000");
+            assert_eq!(hit.position(), 100_000);
+        }
+        let before_evict = evict_full
+            .evictable_expected_tokens()
+            .expect("chain valued before fallback eviction");
+        assert!(
+            (before_evict - 100_000.0).abs() < 1e-6,
+            "expected full 100_000.0 tokens before eviction, got {before_evict}"
+        );
+        assert!(evict_full.evict_one(&BTreeSet::new()));
+        assert_eq!(evict_full.len(), 1);
+        let after_evict = evict_full
+            .evictable_expected_tokens()
+            .expect("surviving child valued");
+        assert!(
+            (after_evict - 100_000.0).abs() < 1e-6,
+            "evicting 99_000 fallback must leave surviving 100_000 child at 100_000.0 tokens, got {after_evict}"
+        );
+
+        // 2a. Inserting a 2_000 fallback deeper than 100 historical interior forks
+        //     at 512 must not leak those historical credits into the unused suffix.
+        let mut fork512 = tokens((0..600).collect());
+        fork512.prompt[512] = TokenId(999_999);
+        let mut insert_deeper: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(insert_deeper
+            .retain(
+                deep.path(),
+                100_000,
+                CachePoint::Terminal,
+                ForkableRows {
+                    rows: rows(0..100),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..100 {
+            let hit = insert_deeper
+                .lookup(fork512.path(), fork512.prompt.len())
+                .unwrap()
+                .expect("interior fork at 512");
+            assert_eq!(hit.position(), 512);
+        }
+        assert!(insert_deeper
+            .retain(
+                deep.path(),
+                2_000,
+                CachePoint::PromptBoundary,
+                ForkableRows {
+                    rows: rows(100..102),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        let expected_deeper = insert_deeper
+            .evictable_expected_tokens()
+            .expect("cache valued after deeper fallback insertion");
+        assert!(
+            expected_deeper < 100.0,
+            "inserting 2_000 fallback after 512 forks must not credit unused (2_000, 100_000] suffix (got {expected_deeper})"
+        );
+
+        // 2b. Inserting a 2_000 fallback shallower than 100 historical interior
+        //     forks at 5_000 must credit the child only for the (2_000, 5_000] band.
+        let mut fork5k = tokens((0..5_100).collect());
+        fork5k.prompt[5_000] = TokenId(999_999);
+        let mut insert_shallower: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(insert_shallower
+            .retain(
+                deep.path(),
+                100_000,
+                CachePoint::Terminal,
+                ForkableRows {
+                    rows: rows(0..100),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..100 {
+            let hit = insert_shallower
+                .lookup(fork5k.path(), fork5k.prompt.len())
+                .unwrap()
+                .expect("interior fork at 5_000");
+            assert_eq!(hit.position(), 5_000);
+        }
+        assert!(insert_shallower
+            .retain(
+                deep.path(),
+                2_000,
+                CachePoint::PromptBoundary,
+                ForkableRows {
+                    rows: rows(100..102),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        let expected_shallower = insert_shallower
+            .evictable_expected_tokens()
+            .expect("cache valued after shallower fallback insertion");
+        assert!(
+            expected_shallower > 2_900.0 && expected_shallower < 3_500.0,
+            "inserting 2_000 fallback below 5_000 forks must credit ~(2_000, 5_000] band (~3_000 tokens, got {expected_shallower})"
+        );
+
+        // 3. Evicting a 2_000 fallback after 100 interior forks at 512 on a chain
+        //    must preserve the continuous ~512-token interior credit.
+        let mut evict_chain: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(evict_chain
+            .retain(
+                deep.path(),
+                2_000,
+                CachePoint::PromptBoundary,
+                ForkableRows {
+                    rows: rows(0..20),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        assert!(evict_chain
+            .retain(
+                deep.path(),
+                100_000,
+                CachePoint::Terminal,
+                ForkableRows {
+                    rows: rows(20..100),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for _ in 0..100 {
+            let hit = evict_chain
+                .lookup(fork512.path(), fork512.prompt.len())
+                .unwrap()
+                .expect("chained interior fork at 512");
+            assert_eq!(hit.position(), 512);
+        }
+        assert!(evict_chain.evict_one(&BTreeSet::new()));
+        assert_eq!(evict_chain.len(), 1);
+        let after_chain_evict = evict_chain
+            .evictable_expected_tokens()
+            .expect("surviving child valued");
+        assert!(
+            after_chain_evict > 450.0 && after_chain_evict < 1_000.0,
+            "evicting 2_000 fallback after 512 interior forks must keep ~512 valuation (got {after_chain_evict})"
+        );
+
+        // 4. Overflowing MAX_INTERIOR_FORK_BUCKETS merges downward conservatively
+        //    so historical credits never exceed the true resume positions.
+        let mut capped: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(capped
+            .retain(
+                deep.path(),
+                100_000,
+                CachePoint::Terminal,
+                ForkableRows {
+                    rows: rows(0..100),
+                    min_forkable: 0,
+                },
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        for i in 0..(MAX_INTERIOR_FORK_BUCKETS + 10) {
+            let fork_pos = 512 + i * 16;
+            let mut prompt = tokens((0..(fork_pos as u32 + 16)).collect());
+            prompt.prompt[fork_pos] = TokenId(999_999);
+            let hit = capped
+                .lookup(prompt.path(), prompt.prompt.len())
+                .unwrap()
+                .expect("distinct interior fork hits");
+            assert_eq!(hit.position(), fork_pos);
+        }
+        let expected_capped = capped
+            .evictable_expected_tokens()
+            .expect("capped buckets remain valued");
+        assert!(
+            expected_capped > 500.0 && expected_capped < 950.0,
+            "capped interior buckets must stay bounded conservatively near mean fork position (got {expected_capped})"
+        );
     }
 }
 

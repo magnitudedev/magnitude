@@ -31,7 +31,7 @@ use super::{
 };
 use magnitude_executor::{
     BankResize, BankResized, BankStep, BankTier, DomainError, Followed, LoadMeasures, InvariantError,
-    MemoryReading, StateBytes, StoreAllocation, NativeFamily, SizingTerm, SizingTerms,
+    MemoryReading, PrefixValuation, StateBytes, StoreAllocation, NativeFamily, SizingTerm, SizingTerms,
     Operation, Outcome, PendingOperationOutcome, PhysicalDecision,
     ProgramFamily, RequestId, ResourceKind, ResourcePlan, StateBindings, SubmitError,
     BuiltForm, FrontGrant, FrontPass, GuessKind, SubmitFailure, WorkKind, Yielded,
@@ -45,12 +45,20 @@ use magnitude_generation::{
 
 /// Idle cache kinds protected from relief while opening a request in
 /// `Service::make_resident`.
-fn make_resident_excluded(uses_drafter: bool, needs_vision: bool) -> &'static [CacheKind] {
-    match (uses_drafter, needs_vision) {
-        (true, true) => &[CacheKind::Drafter, CacheKind::Vision],
-        (true, false) => &[CacheKind::Drafter],
-        (false, true) => &[CacheKind::Vision],
-        (false, false) => &[],
+fn make_resident_excluded(
+    uses_drafter: bool,
+    needs_vision: bool,
+    protects_prefix: bool,
+) -> &'static [CacheKind] {
+    match (uses_drafter, needs_vision, protects_prefix) {
+        (true, true, true) => &[CacheKind::Drafter, CacheKind::Vision, CacheKind::Prefix],
+        (true, true, false) => &[CacheKind::Drafter, CacheKind::Vision],
+        (true, false, true) => &[CacheKind::Drafter, CacheKind::Prefix],
+        (true, false, false) => &[CacheKind::Drafter],
+        (false, true, true) => &[CacheKind::Vision, CacheKind::Prefix],
+        (false, true, false) => &[CacheKind::Vision],
+        (false, false, true) => &[CacheKind::Prefix],
+        (false, false, false) => &[],
     }
 }
 
@@ -1309,6 +1317,11 @@ struct ActiveGroup<F: ProgramFamily> {
 struct Round {
     selection: Selection,
     started: u64,
+    /// Cumulative prefill tokens reconciled in non-decode flights of this round.
+    prefill_tokens: u64,
+    /// Whether this round reconciled any `Operation::Encode` vision flight so
+    /// mixed vision+text elapsed time does not depress text prefill throughput.
+    had_vision: bool,
     /// The requests whose work is in this round, moved out of the map.
     members: BTreeMap<RequestId, Member>,
     /// Groups not yet submitted, in order; reconciliation appends follow-ups.
@@ -1589,10 +1602,10 @@ pub trait MemoryHost {
     fn evict_one_prefix(&mut self) -> bool {
         false
     }
-    /// The retained prefix worth least: the prefill tokens it saves and its
-    /// hits since it was retained, which value the prefixes' cache
-    /// (`ExecutorDomain::value_cache`); none without one.
-    fn prefix_value(&self) -> Option<(u64, u64)>;
+    /// Valuation input for the prefixes' cache (`ExecutorDomain::value_cache`):
+    /// clears inherited slab prices on `Empty`, preserves them across `AllSubmitted`,
+    /// and otherwise supplies expected saved tokens plus reuse opportunities.
+    fn prefix_value(&self) -> PrefixValuation;
     /// The requests the host can evict now: the only ones a real
     /// shortage's relief names ([`Self::preempt`]).
     fn evictable(&self) -> BTreeSet<RequestId>;
@@ -3229,6 +3242,8 @@ impl<F: ProgramFamily> Service<F> {
         Ok(Selected::Round(Round {
             selection,
             started: self.now,
+            prefill_tokens: 0,
+            had_vision: false,
             members: launch.members,
             groups: group(&self.domain, launch.operations).into_iter().collect(),
         }))
@@ -3383,6 +3398,13 @@ impl<F: ProgramFamily> Service<F> {
         // Re-evaluated on each relief iteration because an earlier eviction can
         // drop the prefix cache entry that previously covered an image span.
         let uses_drafter = generation.method_choice() != MethodChoice::Plain;
+        let has_prefix_hit = |this: &Self| -> bool {
+            prefix
+                && this
+                    .prefix_cache
+                    .peek(PrefixPath::of(&generation), generation.resume_bound())
+                    .is_some()
+        };
         let needs_vision = |this: &Self| -> bool {
             let from = prefix
                 .then(|| {
@@ -3398,21 +3420,37 @@ impl<F: ProgramFamily> Service<F> {
                 bindings,
                 first,
                 false,
-                |this| make_resident_excluded(uses_drafter, needs_vision(this)),
+                |this| make_resident_excluded(uses_drafter, needs_vision(this), has_prefix_hit(this)),
                 open,
             )
             .map_err(fatal)?;
         // Tight-VRAM / long-context fallback: if protecting the optional idle
         // drafter still left the request short of capacity (with no pending
         // async relief), retry allowing `CacheKind::Drafter` eviction while
-        // continuing to protect `CacheKind::Vision` whenever encoding is needed.
+        // continuing to protect `CacheKind::Vision` (when needed) and any
+        // matching `CacheKind::Prefix` entry.
         if uses_drafter && !relieved.pending && matches!(relieved.current, Err(DomainError::Capacity(_))) {
             relieved = self
                 .relieve_excluding(
                     bindings,
                     relieved.current,
                     false,
-                    |this| make_resident_excluded(false, needs_vision(this)),
+                    |this| make_resident_excluded(false, needs_vision(this), has_prefix_hit(this)),
+                    open,
+                )
+                .map_err(fatal)?;
+        }
+        // Last-resort fallback: if shrinking non-protected caches (including
+        // `CacheKind::Bank`) still could not fit this request while sparing its
+        // matching `CacheKind::Prefix`, retry allowing `CacheKind::Prefix`
+        // eviction rather than failing admission prematurely.
+        if has_prefix_hit(self) && !relieved.pending && matches!(relieved.current, Err(DomainError::Capacity(_))) {
+            relieved = self
+                .relieve_excluding(
+                    bindings,
+                    relieved.current,
+                    false,
+                    |this| make_resident_excluded(false, needs_vision(this), false),
                     open,
                 )
                 .map_err(fatal)?;
@@ -4004,6 +4042,9 @@ impl<F: ProgramFamily> Service<F> {
         let mut followups = Vec::new();
         let sequences = pending.len();
         let rows = operations.iter().map(Operation::row_count).sum::<usize>();
+        if round.selection.phase() != Phase::Decode {
+            round.prefill_tokens = round.prefill_tokens.saturating_add(rows as u64);
+        }
         for item in pending {
             let request = item.request();
             if !matches!(expected[&request], Operation::Forward { .. }) {
@@ -4167,6 +4208,7 @@ impl<F: ProgramFamily> Service<F> {
         item: PendingOperationOutcome,
         operations: &[Operation],
     ) -> Result<(), RequestError> {
+        round.had_vision = true;
         let request = item.request();
         let valid = matches!(operations,
             [Operation::Encode { request: expected, .. }] if *expected == request)
@@ -4212,11 +4254,16 @@ impl<F: ProgramFamily> Service<F> {
         let Round {
             selection,
             started,
+            prefill_tokens,
+            had_vision,
             members,
             ..
         } = round;
         let elapsed = self.now.saturating_sub(started);
         self.domain.served_round(selection.phase() == Phase::Decode);
+        if selection.phase() != Phase::Decode && !had_vision && prefill_tokens > 0 && elapsed > 0 {
+            self.domain.served_prefill(prefill_tokens, elapsed as f64 * 1e-9);
+        }
         let count = selection.requests().len() as u64;
         let base = elapsed / count;
         let remainder = elapsed % count;
@@ -4686,6 +4733,9 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         let held = self.held_entries(None);
         let mut evicted = false;
         while self.domain.prefix_owed() > 0 && self.prefix_cache.evict_one(&held) {
+            if self.prefix_cache.is_empty() {
+                self.domain.clear_prefix_value();
+            }
             self.domain.settle_state();
             evicted = true;
         }
@@ -4695,6 +4745,9 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
     fn evict_one_prefix(&mut self) -> bool {
         let held = self.held_entries(None);
         if self.prefix_cache.evict_one(&held) {
+            if self.prefix_cache.is_empty() {
+                self.domain.clear_prefix_value();
+            }
             self.domain.settle_state();
             true
         } else {
@@ -4702,8 +4755,17 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         }
     }
 
-    fn prefix_value(&self) -> Option<(u64, u64)> {
-        self.prefix_cache.least_value()
+    fn prefix_value(&self) -> PrefixValuation {
+        if self.prefix_cache.is_empty() {
+            PrefixValuation::Empty
+        } else if let Some(expected_tokens) = self.prefix_cache.evictable_expected_tokens() {
+            PrefixValuation::Evictable {
+                expected_tokens,
+                opportunities: self.prefix_cache.reuse_opportunities(),
+            }
+        } else {
+            PrefixValuation::AllSubmitted
+        }
     }
 
     /// Those that can be evicted now ([`Self::can_evict`]); a chain's
@@ -5708,6 +5770,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let mut round = Round {
             selection,
             started: 0,
+            prefill_tokens: 0,
+            had_vision: false,
             members: BTreeMap::from([
                 (peer, Member { record: peer_record, state: Membership::Generation(peer_gen) }),
                 (grower, Member { record: grower_record, state: Membership::Started(grower_round) }),
@@ -6302,6 +6366,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let mut round = Round {
             selection,
             started: now,
+            prefill_tokens: 0,
+            had_vision: false,
             members: BTreeMap::from([(
                 turn2,
                 Member {
@@ -6430,6 +6496,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let mut round = Round {
             selection,
             started: now,
+            prefill_tokens: 0,
+            had_vision: false,
             members: BTreeMap::from([(
                 turn2,
                 Member {
@@ -6665,6 +6733,152 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             "Estimate::free() must not lose headroom permanently ({} < {free_before})",
             ledger.estimate().free()
         );
+    }
+
+    /// When a continuation request arrives whose prompt matches a retained
+    /// `CacheKind::Prefix` entry while a whole expert bank leaves too little
+    /// free headroom to open the delta slabs, `make_resident` must shrink
+    /// `CacheKind::Bank` FIRST while sparing the matching `CacheKind::Prefix`,
+    /// achieving a prefix cache hit instead of self-cannibalizing Turn 1's cache.
+    #[test]
+    fn make_resident_preserves_matching_prefix_by_shrinking_bank_first() {
+        use magnitude_executor::memory::ledger::{CacheKind, PoolClass};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 4096;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            2,
+        );
+        let (domain, bindings) = fixtures::banked_of(base, backend, 16, 16);
+        let bank_before = domain.expert_residency().unwrap().unwrap().slots;
+        assert_eq!(bank_before, 16, "expert bank must start whole at 16/16 slots");
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        // Turn 1: prefill 1024 tokens, retain `CachePoint::Terminal`, and close Turn 1.
+        let turn1 = RequestId::admitted();
+        service
+            .domain
+            .install_input(turn1, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, turn1, None, 1024).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn1, 1024);
+        let resume = service.domain.resume_state(turn1).expect("turn1 resume state");
+        service.domain.close(turn1).unwrap();
+        let turn1_gen = make_gen_for(vocabulary, 1024, 16);
+        service
+            .prefix_cache
+            .retain(
+                PrefixPath::of(&turn1_gen),
+                1024,
+                CachePoint::Terminal,
+                resume,
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain turn1 prefix");
+        service.domain.settle_state();
+
+        let ledger = fixtures::device_ledger(&service.domain);
+        assert!(ledger.estimate().cache_of(CacheKind::Prefix) > 0);
+        assert!(ledger.estimate().cache_of(CacheKind::Bank) > 0);
+        assert_eq!(service.prefix_cache.len(), 1);
+
+        // Exhaust non-bank free room so opening Turn 2 requires reclaiming cache.
+        let _room = fixtures::take_non_bank_room(&service.domain);
+        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+
+        // Turn 2: continuation matching all 1024 tokens of Turn 1 followed by
+        // 1024 new tokens.
+        let mut turn2_tokens = vec![TokenId(1); 1024];
+        turn2_tokens.extend(std::iter::repeat_n(TokenId(2), 1024));
+        let turn2_gen = Generation::new_with_method(
+            turn2_tokens,
+            InputLayout::new(2048, vec![]).unwrap(),
+            Options {
+                max_tokens: 1024,
+                output_capacity: 1024,
+                context_limit: 4096,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            },
+            None,
+            Arc::new(magnitude_generation::Plain),
+        )
+        .unwrap();
+        let mut owner = Owner { service, pipeline: Pipeline::Idle(bindings) };
+        let (turn2, _rx2) = owner
+            .admit(
+                turn2_gen,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                4,
+                1,
+            )
+            .unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+        assert_eq!(
+            residency(&mut service, &mut bindings, turn2),
+            Some(true),
+            "Turn 2 must become resident by shrinking Bank while sparing matching Prefix"
+        );
+        let bank_after = service.domain.expert_residency().unwrap().unwrap().slots;
+        assert!(
+            bank_after < bank_before,
+            "expert bank must shrink first to preserve Turn 1's matching Prefix ({bank_before} -> {bank_after})"
+        );
+        assert_eq!(
+            service.prefix_cache.len(),
+            1,
+            "Turn 1's matching prefix entry must remain cached instead of self-evicting"
+        );
+        let req2 = &service.requests[&turn2];
+        assert_eq!(
+            req2.state.generation().resident_position(),
+            1024,
+            "Turn 2 must resume at Turn 1's 1024-token prefix boundary"
+        );
+        assert!(
+            req2.record.prefix.as_ref().is_some_and(|p| p.source.is_some()),
+            "Turn 2 must record a prefix cache hit"
+        );
+        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.estimate().releasing(), 0);
     }
 
     /// Build a small banked CPU owner for mid-submit capacity-refusal tests.
@@ -7396,16 +7610,25 @@ mod front_rows_tests {
     fn make_resident_excluded_protects_only_used_drafter_and_uncached_vision() {
         use magnitude_executor::memory::ledger::CacheKind;
 
-        // Plain request with no vision encode protects neither Drafter nor Vision.
-        assert_eq!(super::make_resident_excluded(false, false), &[]);
-        // Plain request with uncached image span protects Vision only (Drafter evictable).
-        assert_eq!(super::make_resident_excluded(false, true), &[CacheKind::Vision]);
-        // Drafting request with cached/no image spans protects Drafter only (Vision evictable).
-        assert_eq!(super::make_resident_excluded(true, false), &[CacheKind::Drafter]);
-        // Drafting request with uncached image span protects both Drafter and Vision.
+        assert_eq!(super::make_resident_excluded(false, false, false), &[]);
+        assert_eq!(super::make_resident_excluded(false, false, true), &[CacheKind::Prefix]);
+        assert_eq!(super::make_resident_excluded(false, true, false), &[CacheKind::Vision]);
         assert_eq!(
-            super::make_resident_excluded(true, true),
+            super::make_resident_excluded(false, true, true),
+            &[CacheKind::Vision, CacheKind::Prefix]
+        );
+        assert_eq!(super::make_resident_excluded(true, false, false), &[CacheKind::Drafter]);
+        assert_eq!(
+            super::make_resident_excluded(true, false, true),
+            &[CacheKind::Drafter, CacheKind::Prefix]
+        );
+        assert_eq!(
+            super::make_resident_excluded(true, true, false),
             &[CacheKind::Drafter, CacheKind::Vision]
+        );
+        assert_eq!(
+            super::make_resident_excluded(true, true, true),
+            &[CacheKind::Drafter, CacheKind::Vision, CacheKind::Prefix]
         );
     }
 }

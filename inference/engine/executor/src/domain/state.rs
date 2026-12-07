@@ -2155,11 +2155,14 @@ struct SlabCache {
     settled: u64,
     /// What yields took that the slabs still hold.
     owed: u64,
+    /// Most recent `Value` applied to this cache kind so freshly settled
+    /// chunks inherit it immediately instead of starting at `Value::NONE`.
+    last_value: Option<crate::memory::ledger::Value>,
 }
 
 impl SlabCache {
     fn new(kind: crate::memory::ledger::CacheKind) -> Self {
-        Self { kind, held: Vec::new(), settled: 0, owed: 0 }
+        Self { kind, held: Vec::new(), settled: 0, owed: 0, last_value: None }
     }
 
     fn held(&self) -> u64 {
@@ -2196,7 +2199,12 @@ impl SlabCache {
                 crate::memory::ledger::CacheKind::Spare => crate::memory::ledger::Reclaim::Unbacked,
                 _ => crate::memory::ledger::Reclaim::Deferred,
             };
-            self.held.extend(ledger.cache(self.kind, bytes - held, reclaim).ok());
+            if let Ok(cached) = ledger.cache(self.kind, bytes - held, reclaim) {
+                if let Some(value) = self.last_value {
+                    cached.value(value);
+                }
+                self.held.push(cached);
+            }
         }
         self.held.retain(|cached| cached.bytes() > 0);
         self.settled = self.held();
@@ -2240,7 +2248,13 @@ impl StateSlabs {
     /// Value the retained prefixes' cache (`Cached::value`): what the entry
     /// their holder evicts first saves ([`ExecutorDomain::value_cache`]).
     pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
+        self.prefix.last_value = Some(value);
         self.prefix.held.iter().for_each(|cached| cached.value(value));
+    }
+
+    /// Clear the inherited slab value when the prefix cache becomes empty.
+    pub(super) fn clear_prefix_value(&mut self) {
+        self.prefix.last_value = None;
     }
 
     /// What yields took of the spare slabs that the stores still hold:

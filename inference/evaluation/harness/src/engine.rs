@@ -281,8 +281,8 @@ impl<F: ProgramFamily> MemoryHost for Unrequested<'_, F> {
         false
     }
 
-    fn prefix_value(&self) -> Option<(u64, u64)> {
-        None
+    fn prefix_value(&self) -> magnitude_executor::PrefixValuation {
+        magnitude_executor::PrefixValuation::Empty
     }
 
     /// The run's sequences are its own: none is evicted, so no relief
