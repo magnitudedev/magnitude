@@ -16,7 +16,7 @@ pub mod value;
 
 #[cfg(test)]
 pub(crate) use oracle::packet_forms;
-pub use tensor::{TensorData, round_to};
+pub use tensor::{TensorData, decode_values, round_to};
 pub use value::Value;
 
 /// Host reference of a registered representation conversion: the canonical
