@@ -225,7 +225,7 @@ class Qwen35Reference(Reference):
         routed = mixture(rows, selected, weights, expert)
         shared = linear(silu(linear(rows, w(p + "ffn_gate_shexp.weight"))) * linear(rows, w(p + "ffn_up_shexp.weight")),
                         w(p + "ffn_down_shexp.weight"))
-        shared = shared * sigmoid(linear(rows, w(p + "ffn_gate_inp_shexp.weight")[None]))
+        shared = shared * sigmoid(linear(rows, w(p + "ffn_gate_inp_shexp.weight").reshape(1, -1)))
         return (routed + shared).reshape(x.shape)
 
     def hidden(self, tokens: torch.Tensor, taps: tuple[int, ...] = ()) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -310,6 +310,6 @@ class Qwen35Reference(Reference):
                 m + "shared_expert.gate_proj.weight": w(p + "ffn_gate_shexp.weight"),
                 m + "shared_expert.up_proj.weight": w(p + "ffn_up_shexp.weight"),
                 m + "shared_expert.down_proj.weight": w(p + "ffn_down_shexp.weight"),
-                m + "shared_expert_gate.weight": w(p + "ffn_gate_inp_shexp.weight")[None, :],
+                m + "shared_expert_gate.weight": w(p + "ffn_gate_inp_shexp.weight").reshape(1, -1),
             }
         return parameters
