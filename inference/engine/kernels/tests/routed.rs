@@ -1472,6 +1472,8 @@ impl Block {
                 floats(&[self.up_scale.len()], &self.up_scale),
                 // No clamp.
                 ints(&[0, 0], &[]),
+                // Single chunk division (`CD = 1`).
+                ints(&[0, 1], &[]),
             ],
         );
         let combined = interpret(
@@ -7777,7 +7779,7 @@ fn down_project_in_two_passes_and_unsited_join_match_one_pass() {
                 );
                 let mut empty_site_mut = empty_site.clone();
                 let joined = sited_join
-                    .call(&charges, routed_down_sited::Args {
+                    .call_answered(&charges, routed_down_sited::Args {
                         base: &base,
                         published: &split_pub,
                         sources: &full,
@@ -8620,7 +8622,7 @@ fn streaming_landing_entries_build_at_35b_record_forms() {
         for layout in RESIDENT_LAYOUTS {
             let [gate, up, down] = StreamedKind::qwen35b_in(layout);
             let bind = |name: &str, element: seismic::Element| (name.to_string(), registry::representation(element.name()).unwrap());
-            let bindings = [
+            let mut bindings = [
                 bind("SG", gate.source),
                 bind("SU", up.source),
                 bind("SD", down.source),
@@ -8630,6 +8632,9 @@ fn streaming_landing_entries_build_at_35b_record_forms() {
             ]
             .into_iter()
             .fold(ElementBindings::new(), |bindings, (name, representation)| bindings.bind(&name, representation));
+            if name == "routed_land" {
+                bindings = bindings.bind("A", registry::representation(seismic::Element::bf16().name()).unwrap());
+            }
             module.entry(entry, &bindings).unwrap_or_else(|error| panic!("{name} at {layout:?}: {error}"));
         }
     }
@@ -10531,10 +10536,11 @@ fn portable_assign_splits_the_misses_by_the_policy_lines() {
             ints(&[m, k], &routes),
             ints(&[constants::POLICY_WORDS as usize], &policy),
             Input::I32(front),
+            Input::I32(m as i32),
             ints(&[constants::SOURCE_ROWS as usize, m, k], &magnitude_kernels::source_words(&records, &vec![-1; records.len()])),
         ];
         let outcome = interpret(&module, "assign", &[], inputs);
-        let sources = as_i32(input(&outcome, 3));
+        let sources = as_i32(input(&outcome, 4));
         let count = routes.len();
         assert_eq!(
             sources,
@@ -10549,9 +10555,10 @@ fn portable_assign_splits_the_misses_by_the_policy_lines() {
                 ints(&[1, k], &routes[at..at + k]),
                 ints(&[constants::POLICY_WORDS as usize], &policy),
                 Input::I32(0),
+                Input::I32(1),
                 ints(&[constants::SOURCE_ROWS as usize, 1, k], &magnitude_kernels::source_words(&records[at..at + k], &vec![-1; k])),
             ];
-            let alone = as_i32(input(&interpret(&module, "assign", &[], alone), 3));
+            let alone = as_i32(input(&interpret(&module, "assign", &[], alone), 4));
             assert_eq!(alone[..k], sources[at..at + k], "{case}: the exact row's records as at one row");
             assert_eq!(alone[k..2 * k], sources[count + at..count + at + k], "{case}: the exact row's sites as at one row");
         }

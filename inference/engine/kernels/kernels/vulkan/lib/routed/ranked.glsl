@@ -23,8 +23,12 @@ float selection_ranked(float value) {
     return (floatBitsToUint(value) & 0x7fffffffu) > 0x7f800000u ? -uintBitsToFloat(0x7f800000u) : value;
 }
 
-bool selection_precedes(float value, int expert, float best, int best_expert) {
-    return value > best || (value == best && expert > best_expert);
+// `candidate` and `best_candidate` are 1-based unsigned expert indices (0u for
+// none/excluded, expert + 1u for a live expert). Pure unsigned comparison
+// avoids a Mesa 23.2.1 RADV/NIR miscompilation where signed `int(lane) > -1`
+// on `gl_SubgroupInvocationID` evaluates to false.
+bool selection_precedes(float value, uint candidate, float best, uint best_candidate) {
+    return value > best || (value == best && candidate > best_candidate);
 }
 
 // Where a selection's keys go (`SELECTION_KEY(row, expert, key)`, each held
@@ -35,15 +39,15 @@ bool selection_precedes(float value, int expert, float best, int best_expert) {
 #define SELECTION_KEY(row, expert, key)
 #endif
 
+#define ROUTE_EXCLUDED uintBitsToFloat(0x7fc00000u)
+
 #define ROUTE_DEFINE_RANK_AT \
 void route_rank_at(uint64_t logits_base, uint64_t row, out float chosen[ROUTE_K], out int winners[ROUTE_K]) { \
     const uint lane = SEISMIC_LANE; \
     const uint held = selection_candidates(ROUTE_E, lane); \
     float probability[ROUTE_PER_LANE]; \
-    int expert[ROUTE_PER_LANE]; \
     float maximum = -uintBitsToFloat(0x7f800000u); \
     [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
-        expert[i] = i < held ? int(lane + 32u * i) : -1; \
         probability[i] = i < held \
             ? element_f32_at(logits_base + (row * uint64_t(ROUTE_STRIDE) + uint64_t(lane + 32u * i)) * 4ul) \
             : -uintBitsToFloat(0x7f800000u); \
@@ -59,29 +63,37 @@ void route_rank_at(uint64_t logits_base, uint64_t row, out float chosen[ROUTE_K]
     } \
     total = seismic_subgroup_sum_f32(total); \
     [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) \
-        if (i < held) \
-            probability[i] = selection_ranked(seismic_div_rn(probability[i], total)); \
+        probability[i] = i < held ? selection_ranked(seismic_div_rn(probability[i], total)) : ROUTE_EXCLUDED; \
     [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) \
         if (i < held) \
-            SELECTION_KEY(row, uint(expert[i]), probability[i]); \
-    for (uint rank = 0u; rank < ROUTE_K; ++rank) { \
-        float best = -uintBitsToFloat(0x7f800000u); \
-        int best_expert = -1; \
-        [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
-            if (selection_precedes(probability[i], expert[i], best, best_expert)) { \
-                best = probability[i]; \
-                best_expert = expert[i]; \
-            } \
+            SELECTION_KEY(row, lane + 32u * i, probability[i]); \
+    float best = -uintBitsToFloat(0x7f800000u); \
+    uint best_candidate = 0u; \
+    [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
+        const uint c = lane + 32u * i + 1u; \
+        if (selection_precedes(probability[i], c, best, best_candidate)) { \
+            best = probability[i]; \
+            best_candidate = c; \
         } \
+    } \
+    [[unroll]] for (uint rank = 0u; rank < ROUTE_K; ++rank) { \
         float winner_probability; \
-        const int winner = reduce_argmax(best, best_expert, REDUCE_HIGHER_INDEX, winner_probability); \
-        [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
-            if (winner == expert[i]) { \
-                probability[i] = -uintBitsToFloat(0x7f800000u); \
-                expert[i] = -1; \
-            } \
-        } \
+        const int winner = reduce_argmax(best, int(best_candidate) - 1, REDUCE_HIGHER_INDEX, winner_probability); \
+        const uint winner_c = uint(winner + 1); \
         chosen[rank] = winner_probability; \
         winners[rank] = winner; \
+        if (rank + 1u < ROUTE_K && best_candidate == winner_c) { \
+            best = -uintBitsToFloat(0x7f800000u); \
+            best_candidate = 0u; \
+            [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
+                const uint c = lane + 32u * i + 1u; \
+                if (c == winner_c) \
+                    probability[i] = ROUTE_EXCLUDED; \
+                else if (selection_precedes(probability[i], c, best, best_candidate)) { \
+                    best = probability[i]; \
+                    best_candidate = c; \
+                } \
+            } \
+        } \
     } \
 }

@@ -134,18 +134,22 @@ uint projection_gemm_row_word(uint row, uint word) { return row * (PROJECTION_GE
 // are issued.
 void projection_gemm_scan_rows(projection_prologue in_, uint m0, uint m_rows) {
     const uint pieces = (in_.columns + 7u) / 8u;
-    for (uint row = SEISMIC_SUBGROUP; row < PROJECTION_TM; row += PROJECTION_GEMM_SUBGROUPS) {
+    for (uint row_base = 0u; row_base < PROJECTION_TM; row_base += PROJECTION_GEMM_SUBGROUPS) {
+        const uint row = row_base + SEISMIC_SUBGROUP;
         float local_max = 0.0;
-        if (m0 + row < m_rows) {
-            for (uint p = SEISMIC_LANE; p < pieces; p += 32u) {
-                vec4 even, odd;
-                projection_load8(in_, m0 + row, 8u * p, 0.0, even, odd);
-                const vec4 largest = max(abs(even), abs(odd));
-                local_max = max(local_max, max(max(largest.x, largest.y), max(largest.z, largest.w)));
+        bool live_row;
+        if (seismic_steer(live_row, row < PROJECTION_TM && m0 + row < m_rows)) {
+            seismic_strided(uint, p, SEISMIC_LANE, pieces, 32u) {
+                if (live_row) {
+                    vec4 even, odd;
+                    projection_load8(in_, m0 + row, 8u * p, 0.0, even, odd);
+                    const vec4 largest = max(abs(even), abs(odd));
+                    local_max = max(local_max, max(max(largest.x, largest.y), max(largest.z, largest.w)));
+                }
             }
         }
         const float row_max = seismic_subgroup_max(local_max);
-        if (SEISMIC_LANE == 0u) {
+        if (row < PROJECTION_TM && SEISMIC_LANE == 0u) {
             const int e = staging_f16_exponent(row_max);
             seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_SCALE)] = floatBitsToUint(ldexp(1.0, e));
             seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_INV_SCALE)] = floatBitsToUint(ldexp(1.0, -e));
@@ -593,24 +597,25 @@ void projection_gemm(const int wk, projection_prologue in_, projection_epilogue 
     const uint m0 = tm_index * PROJECTION_TM;
     projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, m0, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, live_rows);
-    if (m0 + projection_gemm_row0() >= m_rows)
+    bool live_epilogue;
+    if (!seismic_steer(live_epilogue, m0 + projection_gemm_row0() < m_rows))
         return;
     if (!out_.unrounded) {
         PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
             const uint m = m0 + pr;
             const uint n = first + pc;
-            if (m < m_rows && n < rows)
+            if (live_epilogue && m < m_rows && n < rows)
                 projection_put_as(out_, false, m, n, c.x);
-            if (m < m_rows && n + 1u < rows)
+            if (live_epilogue && m < m_rows && n + 1u < rows)
                 projection_put_as(out_, false, m, n + 1u, c.y);
         });
     } else {
         PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
             const uint m = m0 + pr;
             const uint n = first + pc;
-            if (m < m_rows && n < rows)
+            if (live_epilogue && m < m_rows && n < rows)
                 projection_put_as(out_, true, m, n, c.x);
-            if (m < m_rows && n + 1u < rows)
+            if (live_epilogue && m < m_rows && n + 1u < rows)
                 projection_put_as(out_, true, m, n + 1u, c.y);
         });
     }
@@ -661,12 +666,13 @@ void projection_gemm_paired(const int gk, const int uk, projection_prologue in_,
     const uint m0 = tm_index * PROJECTION_TM;
     projection_gemm_accumulate(gk, uk, true, in_, gate, up, first, rows, m0, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, live_rows);
-    if (m0 + projection_gemm_row0() >= m_rows)
+    bool live_epilogue;
+    if (!seismic_steer(live_epilogue, m0 + projection_gemm_row0() < m_rows))
         return;
     PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
         const uint m = m0 + pr;
         const uint n = first + pc / 2u;
-        if (m < m_rows && n < rows)
+        if (live_epilogue && m < m_rows && n < rows)
             projection_put_pair(out_, m, n, c.x, c.y);
     });
 }

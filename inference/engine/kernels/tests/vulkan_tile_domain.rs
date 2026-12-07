@@ -120,8 +120,11 @@ fn vulkan_routed_experts_default_sub_m_respects_128_thread_matrix_device() {
     ];
 
     for (label, overrides, expected_sub_m) in [
-        ("128-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 128u64)][..], 32u64),
-        ("256-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 256u64)][..], 16u64),
+        ("128-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 128u64)][..], 64u64),
+        ("256-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 256u64)][..], 32u64),
+        ("512-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 512u64)][..], 16u64),
+        ("1024-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 1024u64)][..], 16u64),
+        ("128-thread non-matrix device", &[("matrix", 0u64), ("max_group_threads", 128u64)][..], 64u64),
         ("1024-thread non-matrix device", &[("matrix", 0u64), ("max_group_threads", 1024u64)][..], 32u64),
     ] {
         let dev = OverrideDevice { overrides };

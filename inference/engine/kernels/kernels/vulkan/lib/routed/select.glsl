@@ -50,18 +50,18 @@ void SELECT_FN(select_scores)(const int function, inout float values[SELECT_P], 
 
 #define SELECT_DEFINE_LANE_MAX \
 void SELECT_FN(select_lane_max)(inout float ranked[SELECT_P], const float score[SELECT_P], \
-    const uint lane, const int erase, out float head_r, out float head_s, out int head_e) { \
+    const uint lane, const uint erase, out float head_r, out float head_s, out uint head_c) { \
     head_r = -uintBitsToFloat(0x7f800000u); \
     head_s = 0.0; \
-    head_e = -1; \
+    head_c = 0u; \
     [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) { \
-        const int e = int(lane + 32u * i); \
-        if (erase >= 0 && e == erase) \
+        const uint c = lane + 32u * i + 1u; \
+        if (erase != 0u && c == erase) \
             ranked[i] = SELECT_EXCLUDED; \
-        else if (selection_precedes(ranked[i], e, head_r, head_e)) { \
+        else if (selection_precedes(ranked[i], c, head_r, head_c)) { \
             head_r = ranked[i]; \
             head_s = score[i]; \
-            head_e = e; \
+            head_c = c; \
         } \
     } \
 }
@@ -96,14 +96,15 @@ void SELECT_FN(select_rank_at)(uint64_t logits_base, uint64_t bias_base, uint64_
         if (i < held) \
             SELECTION_KEY(row, lane + 32u * i, ranked[i]); \
     float head_r, head_s; \
-    int head_e; \
-    SELECT_FN(select_lane_max)(ranked, score, lane, -1, head_r, head_s, head_e); \
+    uint head_c; \
+    SELECT_FN(select_lane_max)(ranked, score, lane, 0u, head_r, head_s, head_c); \
     [[unroll]] for (uint rank = 0u; rank < SELECT_K; ++rank) { \
         float best; \
-        const int winner = reduce_argmax(head_r, head_e, REDUCE_HIGHER_INDEX, best); \
+        const int winner = reduce_argmax(head_r, int(head_c) - 1, REDUCE_HIGHER_INDEX, best); \
+        const uint winner_c = uint(winner + 1); \
         const float winner_score = seismic_shuffle(head_s, uint(winner) % 32u); \
-        if (rank + 1u < SELECT_K && head_e == winner) \
-            SELECT_FN(select_lane_max)(ranked, score, lane, winner, head_r, head_s, head_e); \
+        if (rank + 1u < SELECT_K && head_c == winner_c) \
+            SELECT_FN(select_lane_max)(ranked, score, lane, winner_c, head_r, head_s, head_c); \
         chosen[SELECT_K - 1u - rank] = winner_score; \
         winners[SELECT_K - 1u - rank] = winner; \
     } \
