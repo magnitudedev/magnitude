@@ -1279,18 +1279,7 @@ impl Element {
             .iter()
             .map(|extent| usize::try_from(*extent).ok())
             .collect::<Option<Vec<_>>>()?;
-        let data = match &seismic_lang::registry::representation_info(self.0).kind {
-            seismic_lang::registry::RepresentationKind::Dense(dtype) => {
-                seismic_lang::interp::TensorData::dense_from_bytes(*dtype, shape, bytes.to_vec())
-            }
-            seismic_lang::registry::RepresentationKind::Packed(_)
-            | seismic_lang::registry::RepresentationKind::PackedRows(_) => {
-                seismic_lang::interp::TensorData::encoded(self.0, shape, bytes.to_vec())
-            }
-            seismic_lang::registry::RepresentationKind::External(_) => return None,
-        }
-        .ok()?;
-        data.values().ok()
+        seismic_lang::interp::decode_values(self.0, &shape, bytes).ok()
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer

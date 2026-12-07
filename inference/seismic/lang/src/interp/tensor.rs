@@ -180,8 +180,39 @@ impl TensorData {
     /// Decode the logical contents through the representation's registered
     /// reference recipe, in row-major order.
     pub fn values(&self) -> Result<Vec<f64>, String> {
-        let count = self.shape().iter().product();
-        Ok((0..count).map(|index| self.read(index)).collect())
+        match self {
+            Self::Dense {
+                representation,
+                shape,
+                bytes,
+                initialized,
+            } => {
+                let RepresentationKind::Dense(dtype) =
+                    registry::representation_info(*representation).kind
+                else {
+                    unreachable!("dense oracle storage has a non-dense representation")
+                };
+                let count = element_count(shape)?;
+                let width = dtype.bytes() as usize;
+                let mut out = Vec::with_capacity(count);
+                for flat in 0..count {
+                    match initialized.get(flat) {
+                        Some(true) => {}
+                        Some(false) => {
+                            unreachable!("checked source reads an uninitialized tensor element")
+                        }
+                        None => unreachable!("checked read lies outside its tensor"),
+                    }
+                    out.push(read_dense(dtype, &bytes[flat * width..(flat + 1) * width]).to_f64());
+                }
+                Ok(out)
+            }
+            Self::Encoded {
+                representation,
+                shape,
+                bytes,
+            } => decode_encoded(*representation, shape, bytes, None),
+        }
     }
 
     /// One registry decode component of every element, in row-major order.
@@ -194,21 +225,7 @@ impl TensorData {
         else {
             return Err("decode components exist only for packed representations".into());
         };
-        let recipe = registry::decode_recipe(
-            *representation,
-            registry::representation_info(*representation).decoded,
-        )
-        .ok_or("the representation has no decode recipe")?;
-        if recipe.component(role).is_none() {
-            return Err(format!(
-                "the representation has no `{}` component",
-                role.name()
-            ));
-        }
-        let count: usize = shape.iter().product();
-        Ok((0..count)
-            .map(|flat| decode(*representation, shape, bytes, flat, Some(role)).to_f64())
-            .collect())
+        decode_encoded(*representation, shape, bytes, Some(role))
     }
 
     pub(super) fn read(&self, flat: usize) -> f64 {
@@ -341,23 +358,106 @@ pub(super) fn encoded_bytes(
     usize::try_from(bytes).map_err(|_| "tensor is not host-addressable".to_owned())
 }
 
-fn decode(
+/// Host reference decode of canonical dense or packed bytes of a tensor of
+/// `shape` into logical values in row-major order without copying `bytes`.
+/// Returns `Err` for external storage or a mismatched byte count.
+pub fn decode_values(
     representation: RepresentationId,
     shape: &[usize],
     bytes: &[u8],
-    flat: usize,
+) -> Result<Vec<f64>, String> {
+    match &registry::representation_info(representation).kind {
+        RepresentationKind::Dense(dtype) => {
+            let count = element_count(shape)?;
+            let width = dtype.bytes() as usize;
+            let expected = count.checked_mul(width).ok_or("tensor size overflow")?;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "dense tensor has {} bytes; canonical layout requires {expected}",
+                    bytes.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(count);
+            for chunk in bytes.chunks_exact(width) {
+                out.push(read_dense(*dtype, chunk).to_f64());
+            }
+            Ok(out)
+        }
+        RepresentationKind::Packed(_) | RepresentationKind::PackedRows(_) => {
+            let expected = encoded_bytes(representation, shape)?;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "encoded tensor has {} bytes; canonical layout requires {expected}",
+                    bytes.len()
+                ));
+            }
+            decode_encoded(representation, shape, bytes, None)
+        }
+        RepresentationKind::External(_) => {
+            Err("external storage does not decode directly on the host".into())
+        }
+    }
+}
+
+/// Decode every logical element (or one `component` of it) of canonical
+/// packed `bytes`, resolving the representation's decode recipe and plane
+/// storage once outside the element loop.
+fn decode_encoded(
+    representation: RepresentationId,
+    shape: &[usize],
+    bytes: &[u8],
     component: Option<registry::QuantizedComponent>,
-) -> ReferenceScalar {
+) -> Result<Vec<f64>, String> {
     let info = registry::representation_info(representation);
     let recipe = registry::decode_recipe(representation, info.decoded)
-        .unwrap_or_else(|| unreachable!("registered packed representation has no decode recipe"));
-    let target = recipe
-        .target(component)
-        .expect("checked representation supports role");
-    if let registry::DecodeComponent::Constant(value) = target {
-        return value;
+        .ok_or("the representation has no decode recipe")?;
+    let target = match component {
+        Some(role) => recipe
+            .target(Some(role))
+            .ok_or_else(|| format!("the representation has no `{}` component", role.name()))?,
+        None => recipe
+            .target(None)
+            .expect("checked representation supports decoded value"),
+    };
+    let count = element_count(shape)?;
+    if count == 0 {
+        return Ok(Vec::new());
     }
-    let storage = match &info.kind {
+    if let registry::DecodeComponent::Constant(value) = target {
+        return Ok(vec![value.to_f64(); count]);
+    }
+    let storage = plane_storage(info, shape);
+    let width = *shape
+        .last()
+        .unwrap_or_else(|| unreachable!("packed storage has rank zero"));
+    let rows = count / width;
+    let group = storage.packet().group as usize;
+    let mut scratch = Vec::with_capacity(recipe.steps().len());
+    let mut out = Vec::with_capacity(count);
+    for row in 0..rows {
+        for column in 0..width {
+            let Ok(value) = recipe.decode_with_scratch(
+                &mut ReferenceDecode {
+                    storage: &storage,
+                    bytes,
+                    row,
+                    packet: column / group,
+                    local: (column % group) as u64,
+                },
+                target,
+                &mut scratch,
+            );
+            out.push(value.to_f64());
+        }
+    }
+    Ok(out)
+}
+
+fn plane_storage<'a>(
+    info: &'a registry::RepresentationInfo,
+    shape: &[usize],
+) -> PlaneStorage<'a> {
+    match &info.kind {
         RepresentationKind::Packed(layout) => PlaneStorage::Packet {
             layout,
             packets_per_row: shape
@@ -385,7 +485,26 @@ fn decode(
         RepresentationKind::Dense(_) | RepresentationKind::External(_) => {
             unreachable!("checked source decodes a conversion-only external representation")
         }
-    };
+    }
+}
+
+fn decode(
+    representation: RepresentationId,
+    shape: &[usize],
+    bytes: &[u8],
+    flat: usize,
+    component: Option<registry::QuantizedComponent>,
+) -> ReferenceScalar {
+    let info = registry::representation_info(representation);
+    let recipe = registry::decode_recipe(representation, info.decoded)
+        .unwrap_or_else(|| unreachable!("registered packed representation has no decode recipe"));
+    let target = recipe
+        .target(component)
+        .expect("checked representation supports role");
+    if let registry::DecodeComponent::Constant(value) = target {
+        return value;
+    }
+    let storage = plane_storage(info, shape);
     let width = *shape
         .last()
         .unwrap_or_else(|| unreachable!("packed storage has rank zero"));

@@ -2332,6 +2332,7 @@ dependencies = [
  "magnitude-family-qwen35",
  "magnitude-family-qwen4exp",
  "magnitude-family-registry",
+ "magnitude-ggml",
  "magnitude-kernels",
  "magnitude-line-kernels",
  "magnitude-source-identity",
