@@ -90,6 +90,17 @@ pub struct MemoryBudget {
     /// compressed/swapped pages (`cold_reclaimable`) when it can stream cleanly
     /// within immediate supply. `None` on static budgets and non-wired stores.
     wired_immediate_available: Option<u64>,
+    /// Worker process's already-resident untracked host footprint
+    /// (`phys_footprint - ledger_allocated`) at the reading, bounded per
+    /// charge to the subset of `host_process` that can already be resident
+    /// (`runtime + vocabulary`, plus `programs` once [`Self::programs_prepared`])
+    /// so post-open allocations (`programs`, sealed/bound graphs, host tables)
+    /// are never erased and phantom headroom is never fabricated.
+    own_host_credit: u64,
+    /// Whether `prepare_programs` has already loaded native kernels into this
+    /// process, allowing [`Self::own_host_credit`] to overlap with
+    /// `HostProcessBytes::programs`.
+    programs_prepared: bool,
     /// Maximum size of a single device allocation (`executor.limits().max_allocation`).
     /// Every single allocation (workspace arena, prefill arena, weight tensor,
     /// state slab, graph slot buffer, upload staging) must fit within this ceiling.
@@ -205,6 +216,8 @@ impl MemoryBudget {
             host,
             unified_host_ram,
             wired_immediate_available,
+            own_host_credit: 0,
+            programs_prepared: false,
             max_allocation_bytes,
         }
     }
@@ -227,6 +240,8 @@ impl MemoryBudget {
             }),
             unified_host_ram: None,
             wired_immediate_available: None,
+            own_host_credit: 0,
+            programs_prepared: false,
             max_allocation_bytes: device,
         }
     }
@@ -251,11 +266,17 @@ impl MemoryBudget {
 
     /// Credit the worker process's already-resident untracked host footprint
     /// (`phys_footprint - ledger_allocated`) back onto the host-RAM budget
-    /// (clamped to `capacity`). At live load (`device opened`), OS `supply`
-    /// already excludes the worker's own resident host memory, while
-    /// `AssessmentMemoryCharge::host_bytes()` accounts for the worker's total
-    /// host memory rather than only its post-open delta.
+    /// (clamped to `capacity` and bounded per charge to the subset of
+    /// `host_process` that can already be resident at this phase). At live
+    /// load (`device opened`), OS `supply` already excludes the worker's own
+    /// resident host memory, while `AssessmentMemoryCharge::host_bytes()`
+    /// accounts for the worker's total host memory rather than only its
+    /// post-open delta.
     ///
+    /// - Before `prepare_programs`, caps the credit at
+    ///   `host_process.runtime + host_process.vocabulary` so not-yet-allocated
+    ///   `host_process.programs`, sealed/bound graphs, and host tables are
+    ///   never erased, and excess process RSS never fabricates headroom.
     /// - On wired-ceiling unified Metal (`self.unified_host_ram.is_some()`),
     ///   credits `unified_host_ram.available` without altering the Metal wired
     ///   ceiling (`self.device`).
@@ -265,19 +286,49 @@ impl MemoryBudget {
     /// - On split discrete GPUs (`self.host.is_some()`), leaves `self.device`
     ///   (VRAM) untouched.
     pub fn credit_own_host_footprint(mut self, own_untracked: u64) -> Self {
-        if let Some(ram) = self.unified_host_ram.as_mut() {
-            ram.available = ram
-                .available
-                .saturating_add(own_untracked)
-                .min(ram.capacity);
-        } else if self.host.is_none() {
-            self.device.available = self
-                .device
-                .available
-                .saturating_add(own_untracked)
-                .min(self.device.capacity);
+        if self.unified_host_ram.is_some() || self.host.is_none() {
+            self.own_host_credit = own_untracked;
         }
         self
+    }
+
+    /// [`Self::credit_own_host_footprint`] after `prepare_programs` has
+    /// already loaded native kernels into this process, so `own_untracked`
+    /// may also overlap with `HostProcessBytes::programs` (while still never
+    /// erasing not-yet-allocated sealed/bound graphs or host tables).
+    pub fn credit_prepared_host_footprint(mut self, own_untracked: u64) -> Self {
+        self.programs_prepared = true;
+        self.credit_own_host_footprint(own_untracked)
+    }
+
+    fn effective_host_credit(&self, charge: &AssessmentMemoryCharge) -> u64 {
+        if self.own_host_credit == 0 {
+            return 0;
+        }
+        let process = charge.bounds.host_process;
+        let resident_baseline = process
+            .runtime
+            .saturating_add(process.vocabulary)
+            .saturating_add(if self.programs_prepared { process.programs } else { 0 });
+        self.own_host_credit.min(resident_baseline)
+    }
+
+    fn credited_for(&self, charge: &AssessmentMemoryCharge) -> Self {
+        let credit = self.effective_host_credit(charge);
+        if credit == 0 {
+            return *self;
+        }
+        let mut credited = *self;
+        if let Some(ram) = credited.unified_host_ram.as_mut() {
+            ram.available = ram.available.saturating_add(credit).min(ram.capacity);
+        } else if credited.host.is_none() {
+            credited.device.available = credited
+                .device
+                .available
+                .saturating_add(credit)
+                .min(credited.device.capacity);
+        }
+        credited
     }
 
     /// Structural capacity of the device allocation store.
@@ -402,6 +453,8 @@ impl MemoryBudget {
             host,
             unified_host_ram,
             wired_immediate_available,
+            own_host_credit: 0,
+            programs_prepared: false,
             max_allocation_bytes,
         })
     }
@@ -409,18 +462,32 @@ impl MemoryBudget {
     /// Budget for deciding whether a streamable MoE should lock all experts
     /// permanently as `PlanForm::Whole` instead of streaming (`PlanForm::Streamed`).
     ///
-    /// On live wired-ceiling unified Metal (`HostGrant::Wired`), bounds wired
-    /// device headroom to immediate host supply minus XNU's active reclaim band
-    /// (`wired_immediate_available`, excluding `cold_reclaimable`) so a
-    /// streamable MoE falls back to `PlanForm::Streamed` rather than wiring
-    /// permanently into other apps' compressed/swapped pages with no elastic
-    /// bank to shed. Unchanged on static budgets and non-wired stores.
+    /// On unified-memory Metal (`unified_host_ram.is_some()`):
+    /// - On live wired-ceiling Metal (`HostGrant::Wired`), bounds
+    ///   `device.available` to immediate host supply minus XNU's active
+    ///   reclaim band (`wired_immediate_available`, excluding
+    ///   `cold_reclaimable`) so a streamable MoE never wires permanently into
+    ///   other apps' compressed/swapped pages.
+    /// - Enforces the combined unified footprint (`device + host`, including
+    ///   post-open compiled Metal programs, sealed/bound graphs, and host
+    ///   tables) against `device.available` by collapsing `unified_host_ram`
+    ///   (without crediting unwired `own_host_credit` onto the Metal wired
+    ///   ceiling), so a streamable MoE whose `device` alone fits by only a few
+    ///   MiB while `device + host` exceeds `device.available` cleanly rejects
+    ///   `Resident` (`resident_short = Some(...)`) and selects `Streamed`
+    ///   instead of failing `target import in host-ram`.
+    ///
+    /// Unchanged on split discrete GPUs (`host.is_some()`) and unwired unified
+    /// stores (which already enforce `device + host <= device.available`).
     pub fn for_streamable_whole(&self) -> Self {
-        let Some(imm) = self.wired_immediate_available else {
-            return *self;
-        };
         let mut bounded = *self;
-        bounded.device.available = bounded.device.available.min(imm);
+        if let Some(imm) = self.wired_immediate_available {
+            bounded.device.available = bounded.device.available.min(imm);
+        }
+        if bounded.unified_host_ram.is_some() {
+            bounded.unified_host_ram = None;
+            bounded.own_host_credit = 0;
+        }
         bounded
     }
 
@@ -460,6 +527,7 @@ impl MemoryBudget {
         charge: &AssessmentMemoryCharge,
         demands: StoreDemands,
     ) -> Result<AssessmentFit, PlanError> {
+        let budget = self.credited_for(charge);
         let domain_fit = |budget: StoreBudget, store: StoreId, required: u64| -> Result<DomainFit, PlanError> {
             let remaining_bytes = if required <= budget.available {
                 i64::try_from(budget.available - required)
@@ -479,23 +547,23 @@ impl MemoryBudget {
         let host_ram = topology.host_ram().id();
         let domains = match demands {
             StoreDemands::Unified { device, host } => {
-                let store = self.device.store.unwrap_or(host_ram);
+                let store = budget.device.store.unwrap_or(host_ram);
                 let total = device.saturating_add(host);
-                match self.unified_host_ram {
+                match budget.unified_host_ram {
                     Some(ram) => {
-                        let wired_margin = i128::from(self.device.available) - i128::from(device);
+                        let wired_margin = i128::from(budget.device.available) - i128::from(device);
                         let ram_margin = i128::from(ram.available) - i128::from(total);
                         if wired_margin <= ram_margin {
-                            vec![domain_fit(self.device, store, device)?]
+                            vec![domain_fit(budget.device, store, device)?]
                         } else {
                             vec![domain_fit(ram, store, total)?]
                         }
                     }
-                    None => vec![domain_fit(self.device, store, total)?],
+                    None => vec![domain_fit(budget.device, store, total)?],
                 }
             }
             StoreDemands::Split { device, host } => {
-                let device_store = match self.device.store {
+                let device_store = match budget.device.store {
                     Some(store) => store,
                     None => executor
                         .paths(Contract::DeviceOnly)
@@ -506,8 +574,8 @@ impl MemoryBudget {
                             PlanError::ResourcePlanning("executor has no device storage path".into())
                         })?,
                 };
-                let mut domains = vec![domain_fit(self.device, device_store, device)?];
-                if let Some(host_budget) = self.host {
+                let mut domains = vec![domain_fit(budget.device, device_store, device)?];
+                if let Some(host_budget) = budget.host {
                     let host_store = host_budget.store.unwrap_or(host_ram);
                     domains.push(domain_fit(host_budget, host_store, host)?);
                 }
@@ -554,19 +622,20 @@ impl MemoryBudget {
         draft: &ExecutionPlanDraft,
         mandatory: &AssessmentMemoryCharge,
     ) -> Result<u64, PlanError> {
+        let budget = self.credited_for(mandatory);
         let demands = mandatory
             .store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
         Ok(match demands {
-            StoreDemands::Unified { device, host } => match self.unified_host_ram {
-                Some(ram) => self
+            StoreDemands::Unified { device, host } => match budget.unified_host_ram {
+                Some(ram) => budget
                     .device
                     .available
                     .saturating_sub(device)
                     .min(ram.available.saturating_sub(device.saturating_add(host))),
-                None => self.device.available.saturating_sub(device.saturating_add(host)),
+                None => budget.device.available.saturating_sub(device.saturating_add(host)),
             },
-            StoreDemands::Split { device, .. } => self.device.available.saturating_sub(device),
+            StoreDemands::Split { device, .. } => budget.device.available.saturating_sub(device),
         })
     }
 
@@ -669,7 +738,7 @@ impl MemoryBudget {
         let demands = charge
             .store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(self.with_single_allocation_cap(self.fit_demands(demands), charge))
+        Ok(self.with_single_allocation_cap(self.credited_for(charge).fit_demands(demands), charge))
     }
 
     /// Fit of a whole-resident plan against this budget using
@@ -685,7 +754,7 @@ impl MemoryBudget {
         let demands = charge
             .resident_store_demands(draft.device().topology(), draft.device().executor(), true)
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(self.with_single_allocation_cap(self.fit_demands(demands), charge))
+        Ok(self.with_single_allocation_cap(self.credited_for(charge).fit_demands(demands), charge))
     }
 
     /// Fit of `draft`'s actual startup peak (`AssessmentMemoryCharge::startup_store_demands`,
@@ -699,7 +768,7 @@ impl MemoryBudget {
         let demands = charge
             .startup_store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(self.with_single_allocation_cap(self.fit_demands(demands), charge))
+        Ok(self.with_single_allocation_cap(self.credited_for(charge).fit_demands(demands), charge))
     }
 
     pub(crate) fn fit_demands(&self, demands: StoreDemands) -> WholeFit {
@@ -849,6 +918,10 @@ pub struct MeshBudget {
     pub unified_host_ram: Option<StoreBudget>,
     /// Live immediate-supply wired headroom on unified Metal (`P == 1` only).
     wired_immediate_available: Option<u64>,
+    /// Own untracked host footprint credit (`P == 1` only).
+    own_host_credit: u64,
+    /// Whether `prepare_programs` has completed (`P == 1` only).
+    programs_prepared: bool,
     /// Per-rank maximum single device allocation bytes (`len == devices.len()`).
     pub max_allocation_bytes: Vec<u64>,
 }
@@ -862,6 +935,8 @@ impl MeshBudget {
             host: budget.host,
             unified_host_ram: budget.unified_host_ram,
             wired_immediate_available: budget.wired_immediate_available,
+            own_host_credit: budget.own_host_credit,
+            programs_prepared: budget.programs_prepared,
             max_allocation_bytes: vec![budget.max_allocation_bytes],
         }
     }
@@ -894,11 +969,18 @@ impl MeshBudget {
         } else {
             None
         };
+        let (own_host_credit, programs_prepared) = if budgets.len() == 1 {
+            (budgets[0].own_host_credit, budgets[0].programs_prepared)
+        } else {
+            (0, false)
+        };
         Ok(Self {
             devices,
             host,
             unified_host_ram,
             wired_immediate_available,
+            own_host_credit,
+            programs_prepared,
             max_allocation_bytes,
         })
     }
@@ -930,6 +1012,8 @@ impl MeshBudget {
             }),
             unified_host_ram: None,
             wired_immediate_available: None,
+            own_host_credit: 0,
+            programs_prepared: false,
             max_allocation_bytes,
         })
     }
@@ -967,6 +1051,8 @@ impl MeshBudget {
             wired_immediate_available: (self.devices.len() == 1)
                 .then_some(self.wired_immediate_available)
                 .flatten(),
+            own_host_credit: if self.devices.len() == 1 { self.own_host_credit } else { 0 },
+            programs_prepared: self.devices.len() == 1 && self.programs_prepared,
             max_allocation_bytes,
         })
     }

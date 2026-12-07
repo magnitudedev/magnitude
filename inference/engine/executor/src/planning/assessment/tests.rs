@@ -4537,3 +4537,259 @@ fn fit_resident_prices_nonzero_one_place_idle_class_demand() {
         "fit_resident must admit when budget covers serving + 1-place idle_class_demand"
     );
 }
+
+/// Regression for BUG-057 (32 GB Apple Silicon M2 Pro, `qwen4-35b-a3b:gguf:nvfp4`):
+/// On unified-memory Metal (`unified_host_ram.is_some()`), `for_streamable_whole()`
+/// must enforce the combined unified demand (`device + host`) against the live
+/// wired/immediate budget rather than omitting `host` and over-admitting `Resident`
+/// when `device <= budget_available < device + host`. When `budget_available`
+/// genuinely covers `device + host`, `Resident` is admitted cleanly. Discrete
+/// CUDA/Vulkan split stores remain unaffected.
+#[test]
+fn bug057_unified_metal_streamable_whole_charges_host_bytes_against_budget_and_preserves_discrete_split() {
+    use crate::MemoryBudget;
+
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+    let rtx_topo = recorded::rtx3090();
+    let rtx_cuda = executor(&rtx_topo, BackendName::Cuda);
+    let rtx_vulkan = executor(&rtx_topo, BackendName::Vulkan);
+
+    // Exact BUG-057 resident_terms from 32 GB M2 Pro (`qwen4-35b-a3b:gguf:nvfp4`, repeat:4k):
+    //   budget_available = 22,153,396,223
+    //   weights          = 21,195,405,912 (20,726,221,264 in device storage, 469,184,648 shared)
+    //   state            =    523,533,984 (startup_state = 222,985,888)
+    //   graph pools      =    176,599,140
+    //   target import    =    540,344,320
+    //   host             =    549,509,005
+    //   device peak      = 22,135,335,264
+    //   allocation       = 22,684,844,269
+    const BUDGET_AVAILABLE: u64 = 22_153_396_223;
+    const WEIGHTS_DEVICE: u64 = 20_726_221_264;
+    const WEIGHTS_SHARED: u64 = 469_184_648;
+    const STATE_BYTES: u64 = 523_533_984;
+    const STARTUP_STATE_BYTES: u64 = 222_985_888;
+    const GRAPH_POOLS: u64 = 176_599_140;
+    const TARGET_IMPORT: u64 = 540_344_320;
+    const HOST_BYTES: u64 = 549_509_005;
+
+    let weight_demand = ClaimDemand {
+        device: WEIGHTS_DEVICE,
+        shared: WEIGHTS_SHARED,
+        ..ClaimDemand::default()
+    };
+    let bounds = AssessmentMemoryBounds {
+        graph_bytes: GRAPH_POOLS,
+        graph_upload_bytes: 0,
+        recorded_graph_bytes: 0,
+        recorded_graph_upload_bytes: 0,
+        qualification_peak_bytes: 512 << 20,
+        target_upload_peak_bytes: TARGET_IMPORT,
+        head_upload_peak_bytes: 0,
+        component_upload_bytes: 0,
+        sealed_graph_host_bytes: SealedGraphHostBytes {
+            at_most: 30_000_000,
+            at_least: 30_000_000,
+        },
+        bound_graph_host_bytes: 15_000_000,
+        drafter_graph_host_bytes: 0,
+        host_process: HostProcessBytes {
+            runtime: 80_992_000,
+            vocabulary: 151_971_840,
+            programs: HOST_BYTES - 30_000_000 - 15_000_000 - 80_992_000 - 151_971_840,
+            vision: 0,
+            kernels: 50,
+        },
+        device_process: NO_DEVICE_PROCESS,
+    };
+    let charge = AssessmentMemoryCharge::compose(
+        weight_demand.checked_bytes().unwrap(),
+        weight_demand,
+        bounds,
+        STATE_BYTES,
+        STARTUP_STATE_BYTES,
+        0,
+        0,
+        crate::PassLaunches::FLOOR,
+    )
+    .unwrap();
+    let expected_device = WEIGHTS_DEVICE
+        + WEIGHTS_SHARED
+        + GRAPH_POOLS
+        + AttestedPrograms::DEVICE_BYTES
+        + STARTUP_STATE_BYTES
+        + TARGET_IMPORT;
+    let expected_total = expected_device + HOST_BYTES;
+    assert_eq!(expected_device, 22_135_335_264);
+    assert_eq!(expected_total, 22_684_844_269);
+    let metal_demands = charge.store_demands(&metal_topo, metal_exec).unwrap();
+    assert_eq!(
+        metal_demands,
+        StoreDemands::Unified {
+            device: expected_device,
+            host: HOST_BYTES,
+        }
+    );
+    let metal_startup = charge.startup_store_demands(&metal_topo, metal_exec).unwrap();
+    assert_eq!(metal_startup, metal_demands);
+
+    // 1. Unified Metal with wired ceiling = 22.15 GB and ample 28 GB physical host RAM:
+    //    `device` alone fits by 18 MiB, but `device + host` exceeds `budget_available`
+    //    by 531.4 MB. `for_streamable_whole()` MUST reject `Resident` (even after
+    //    `credit_own_host_footprint`) so the planner falls back to `Streamed`.
+    let m2_pro_budget = MemoryBudget::fixed(BUDGET_AVAILABLE, None)
+        .with_unified_host_ram(28 << 30)
+        .credit_own_host_footprint(600 << 20);
+    let whole_budget = m2_pro_budget.for_streamable_whole();
+    let fit = whole_budget.fit_demands(metal_demands);
+    assert_eq!(fit.available, BUDGET_AVAILABLE);
+    assert_eq!(fit.needed, expected_total);
+    assert_eq!(
+        fit.short,
+        NonZeroU64::new(expected_total - BUDGET_AVAILABLE),
+        "streamable-whole Metal budget must include host bytes and reject Resident by exact shortfall"
+    );
+    assert_eq!(
+        whole_budget.fit(&metal_topo, metal_exec, &charge).unwrap().verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: metal_topo.host_ram().id(),
+            deficit_bytes: NonZeroU64::new(expected_total - BUDGET_AVAILABLE).unwrap(),
+        }
+    );
+    let startup_fit = whole_budget.fit_demands(metal_startup);
+    assert_eq!(
+        startup_fit.short,
+        NonZeroU64::new(expected_total - BUDGET_AVAILABLE),
+        "startup peak must also reject Resident when device + host exceeds budget_available"
+    );
+
+    // 2. When `budget_available` genuinely covers ALL unified-memory terms
+    //    (`device + host`), `for_streamable_whole()` admits `Resident` cleanly.
+    let roomy_budget = MemoryBudget::fixed(expected_total, None)
+        .with_unified_host_ram(28 << 30)
+        .for_streamable_whole();
+    let roomy_fit = roomy_budget.fit_demands(metal_demands);
+    assert_eq!(roomy_fit.short, None);
+    assert_eq!(roomy_fit.needed, expected_total);
+    assert_eq!(
+        roomy_budget.fit(&metal_topo, metal_exec, &charge).unwrap().verdict,
+        AssessmentFitVerdict::Fits
+    );
+
+    // 3. Discrete CUDA & Vulkan control: `host` RAM is a separate pool from VRAM,
+    //    so `for_streamable_whole()` must NOT charge host bytes against VRAM.
+    for exec in [rtx_cuda, rtx_vulkan] {
+        let split_demands = charge.store_demands(&rtx_topo, exec).unwrap();
+        let StoreDemands::Split { device, host } = split_demands else {
+            panic!("discrete {exec:?} must produce Split demands");
+        };
+        assert!(device <= BUDGET_AVAILABLE);
+        assert!(host >= HOST_BYTES);
+        let discrete = MemoryBudget::fixed(BUDGET_AVAILABLE, Some(host)).for_streamable_whole();
+        let split_fit = discrete.fit_demands(split_demands);
+        assert_eq!(
+            split_fit.short, None,
+            "discrete {exec:?} with sufficient separate Host RAM must admit cleanly"
+        );
+        let short_host = MemoryBudget::fixed(BUDGET_AVAILABLE, Some(host - 1)).for_streamable_whole();
+        let short_fit = short_host.fit_demands(split_demands);
+        assert_eq!(short_fit.short, NonZeroU64::new(1));
+        assert_eq!(short_fit.limiting, Some(DomainRole::Staging));
+    }
+}
+
+/// `credit_own_host_footprint` must cap its credit to the subset of
+/// `HostProcessBytes` that can already be resident at the current load phase
+/// (`runtime + vocabulary` before `prepare_programs`, plus `programs` after
+/// `credit_prepared_host_footprint`), never erasing post-open allocations
+/// (`programs`, sealed/bound graphs, host tables) or fabricating phantom
+/// device room on unwired UMA.
+#[test]
+fn credit_own_host_footprint_bounds_credit_to_already_resident_process_baseline() {
+    use crate::MemoryBudget;
+
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+    let gb10_topo = recorded::gb10();
+    let gb10_cuda = executor(&gb10_topo, BackendName::Cuda);
+
+    let device_bytes = 20_000_000_000u64;
+    let runtime = 80_000_000u64;
+    let vocabulary = 120_000_000u64;
+    let programs = 300_000_000u64;
+    let sealed = 50_000_000u64;
+    let bound = 25_000_000u64;
+    let host_total = runtime + vocabulary + programs + sealed + bound;
+
+    let mut charge = fixture_charge(device_bytes, 0);
+    charge.bounds.sealed_graph_host_bytes = SealedGraphHostBytes {
+        at_most: sealed,
+        at_least: sealed,
+    };
+    charge.bounds.bound_graph_host_bytes = bound;
+    charge.bounds.host_process = HostProcessBytes {
+        runtime,
+        vocabulary,
+        programs,
+        vision: 0,
+        kernels: 55,
+    };
+
+    // Unwired UMA (`gb10` CUDA): live host RAM room = `device_bytes + 400 MB`.
+    // Post-open host growth before `prepare_programs` is `programs + sealed + bound = 375 MB`,
+    // plus `runtime + vocabulary = 200 MB` already resident.
+    // Even if the harness process holds 1 GB of untracked RSS (`own_untracked = 1 GB`),
+    // credit before `prepare_programs` is capped at `runtime + vocabulary = 200 MB`,
+    // so `device + host` (`device_bytes + 575 MB`) fits `device_bytes + 400 MB + 200 MB = +600 MB`,
+    // whereas with only `device_bytes + 350 MB` live room (short of `375 MB` post-open growth),
+    // it MUST refuse by 25 MB instead of erasing `programs + sealed + bound`!
+    let uma_short = MemoryBudget::fixed(device_bytes + 350_000_000, None)
+        .credit_own_host_footprint(1_000_000_000);
+    // Keep capacity above available so the cap test isolates the baseline bound rather than capacity clamping.
+    let mut uma_short = uma_short;
+    uma_short.device.capacity = device_bytes + 2_000_000_000;
+    assert_eq!(
+        uma_short.fit(&gb10_topo, gb10_cuda, &charge).unwrap().verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: gb10_topo.host_ram().id(),
+            deficit_bytes: NonZeroU64::new(25_000_000).unwrap(),
+        },
+        "pre-prepare credit must never erase not-yet-allocated programs/sealed/bound host bytes"
+    );
+    // Once `prepare_programs` has run (`credit_prepared_host_footprint`), `programs` is
+    // already resident so only `sealed + bound = 75 MB` remains unallocated -> fits!
+    let mut uma_prepared = MemoryBudget::fixed(device_bytes + 350_000_000, None)
+        .credit_prepared_host_footprint(1_000_000_000);
+    uma_prepared.device.capacity = device_bytes + 2_000_000_000;
+    assert_eq!(
+        uma_prepared.fit(&gb10_topo, gb10_cuda, &charge).unwrap().verdict,
+        AssessmentFitVerdict::Fits
+    );
+
+    // Wired Metal (`m4_pro`): `unified_host_ram` enforces the exact same cap on
+    // `host_room` without ever altering the Metal wired ceiling (`device.available`).
+    let mut metal_short = MemoryBudget::fixed(device_bytes + 500_000_000, None)
+        .with_unified_host_ram(device_bytes + 350_000_000)
+        .credit_own_host_footprint(1_000_000_000);
+    metal_short.unified_host_ram.as_mut().unwrap().capacity = device_bytes + 2_000_000_000;
+    assert_eq!(
+        metal_short.fit(&metal_topo, metal_exec, &charge).unwrap().verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: metal_topo.host_ram().id(),
+            deficit_bytes: NonZeroU64::new(25_000_000).unwrap(),
+        }
+    );
+    // And with only `sealed + bound - 1` remaining after `prepare_programs`, still refuses by 1 byte.
+    let mut metal_prepared_short = MemoryBudget::fixed(device_bytes + 500_000_000, None)
+        .with_unified_host_ram(device_bytes + sealed + bound - 1)
+        .credit_prepared_host_footprint(1_000_000_000);
+    metal_prepared_short.unified_host_ram.as_mut().unwrap().capacity = device_bytes + 2_000_000_000;
+    assert_eq!(
+        metal_prepared_short.fit(&metal_topo, metal_exec, &charge).unwrap().verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: metal_topo.host_ram().id(),
+            deficit_bytes: NonZeroU64::new(1).unwrap(),
+        },
+        "even post-prepare credit must never erase not-yet-allocated sealed/bound graphs (total host {host_total})"
+    );
+}

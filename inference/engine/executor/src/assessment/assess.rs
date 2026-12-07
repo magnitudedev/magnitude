@@ -2325,6 +2325,13 @@ pub fn assess_execution_fit_with_priced_bank(
         _ => None,
     };
     // Whole: a bank of every expert, else the experts' own allocations.
+    // Streamable MoEs judge Whole placement against `for_streamable_whole()`,
+    // matching `ExecutionPlanDraft::place` in preview and runtime load.
+    let whole_budget = if forms.bank().is_some() {
+        budget.for_streamable_whole()
+    } else {
+        budget
+    };
     if let Some(bank) = forms.bank().filter(|bank| bank.points.last() == Some(&bank.experts)) {
         let bank_plan = bank
             .form
@@ -2343,9 +2350,9 @@ pub fn assess_execution_fit_with_priced_bank(
             tier_places,
             whole_paths,
             pricing,
-            &budget,
+            &whole_budget,
         )?;
-        let fit = budget.fit(topology, device, &charge)?;
+        let fit = whole_budget.fit(topology, device, &charge)?;
         if holds(&fit) {
             let sized = size_bank_with_host_tier(
                 &bank.form.draft,
@@ -2354,7 +2361,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 whole_paths,
                 priced_bank.and_then(|ctx| ctx.prefill_stage),
                 &charge,
-                &budget,
+                &whole_budget,
             )?
             .expect("a whole bank needs no host tier");
             return fits_with_bank(&bank.form.structure, bank.form.draft.load(), Some(sized), &charge, fit);
@@ -2365,7 +2372,7 @@ pub fn assess_execution_fit_with_priced_bank(
             let charge = resident
                 .structure
                 .charge_with_state_and_pricing(context_limit, state_bytes, &resident.draft, pricing)?;
-            let base_fit = budget.fit(topology, device, &charge)?;
+            let base_fit = whole_budget.fit(topology, device, &charge)?;
             if !holds(&base_fit) {
                 Some(base_fit)
             } else {
@@ -2396,7 +2403,7 @@ pub fn assess_execution_fit_with_priced_bank(
                     );
                 }
                 let floor_charge = charge.clone().with_idle_class_demand(floor_idle);
-                let fit = budget.fit_resident(topology, device, &floor_charge)?;
+                let fit = whole_budget.fit_resident(topology, device, &floor_charge)?;
                 if holds(&fit) {
                     return fits_with_bank(
                         &resident.structure,

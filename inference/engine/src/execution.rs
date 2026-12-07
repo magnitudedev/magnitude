@@ -2586,7 +2586,7 @@ fn finalize_prepared_draft(
         &startup.ledgers,
         AttestedPrograms::DEVICE_BYTES,
     )
-    .credit_own_host_footprint(own_untracked);
+    .credit_prepared_host_footprint(own_untracked);
     let (draft_topology, draft_executor) =
         (draft.device().topology().clone(), draft.device().executor().clone());
     let draft = draft
