@@ -10471,6 +10471,8 @@ mod tests {
             .unwrap();
         let statics = NativeSpecialization::new()
             .with_static("H", 1024)
+            .with_static("SN", 1)
+            .with_static("IN", 0)
             .with_static("F", 4096)
             .with_static("DS", 0)
             .with_static("DB", 0);
