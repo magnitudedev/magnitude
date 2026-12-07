@@ -2592,7 +2592,8 @@ impl ResourcePlanner {
     /// Minimal [`ResourcePlan`] for a single rank of a sharded multi-GPU load
     /// whose per-sublayer graphs are managed directly by `ShardedMeshExecutor`.
     pub fn plan_sharded(state: StateResourcePlan) -> Result<ResourcePlan, String> {
-        let target_weights: u64 = state.load.weights().map(|w| w.resident_bytes).sum();
+        let [target_weights, head_weights, vision_weights] =
+            weight_bytes_by_component(&state.load)?;
         let empty = NativeGraphCharge {
             workspace_bytes: 0,
             sync_bytes: 0,
@@ -2606,8 +2607,8 @@ impl ResourcePlanner {
         };
         let bytes = ResourceBytes {
             target_weights,
-            head_weights: 0,
-            vision_weights: 0,
+            head_weights,
+            vision_weights,
             history: state.history_bytes,
             recurrent_banks: state.recurrent_banks_bytes,
             prepared_programs: crate::AttestedPrograms::DEVICE_BYTES,

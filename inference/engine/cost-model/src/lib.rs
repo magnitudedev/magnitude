@@ -59,8 +59,8 @@ pub use placement::{
     price_expert_owned, solve_placement, validate_expert_partition,
     validate_recurrent_head_partition, AttentionPlacement, BreakEvenAnalysis, DeviceCapability,
     DeviceFfnResidency, ExpertOwnedPrice, ExpertPlacement, FfnPlacement, IndexRange, LinkCurve,
-    LinkRegime, ModelGeometry, MoeGeometry, PlacementError, PlacementInput, PlacementPlan,
-    RateSource, RecurrentGeometry, RecurrentPlacement, RowClassDispatch, SpareVramEntry,
+    LinkRegime, ModelGeometry, MoeGeometry, PhysicalWeightLayers, PlacementError, PlacementInput,
+    PlacementPlan, RateSource, RecurrentGeometry, RecurrentPlacement, RowClassDispatch, SpareVramEntry,
     SpareVramKind, SpareVramOrder, SublayerPlacement, VocabPlacement, WorkloadPrior,
     DISPATCH_ROW_CLASSES, LINK_REGIME_CROSSOVER_BYTES, VOCAB_BITMASK_ALIGN,
 };

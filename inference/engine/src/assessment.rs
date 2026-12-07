@@ -1061,7 +1061,7 @@ fn estimate_weight_bytes_per_elem(
     total_weight_bytes: u64,
 ) -> f64 {
     let geom_fp16 = crate::planning::model_geometry_from_definition(definition, 1.0);
-    let approx_elems = geom_fp16.total_weight_bytes().max(1) as f64;
+    let approx_elems = geom_fp16.resident_weight_bytes().max(1) as f64;
     let ratio = (total_weight_bytes as f64) / approx_elems;
     if ratio.is_finite() && ratio > 0.1 && ratio <= 4.0 {
         ratio
