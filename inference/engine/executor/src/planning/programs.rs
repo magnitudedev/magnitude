@@ -209,8 +209,10 @@ pub struct TapProgramPlan {
     /// True for `DraftFusion::Linear` (target-side `project_rows` matmul);
     /// false for `DraftFusion::SoftmaxMix` (fused inside the RNN draft).
     pub linear_fusion: bool,
-    /// Stream count when tapping a multi-stream hyper-connection target
+    /// Stream count when tapping a Sinkhorn hyper-connection target
     /// (`stream_collapse` with `P = 0` computes the per-row stream mean).
+    /// `None` for single-stream targets, BlockAttnRes, and low-rank gated
+    /// hyper-connections (which tap each sublayer's mixed `[M, H]` input directly).
     pub streams: Option<u64>,
 }
 
@@ -1004,9 +1006,17 @@ pub(super) fn derive_program_plan(
                 magnitude_family_contracts::DraftFusion::Linear { .. }
             );
             let streams = match &decoder.residual {
+                magnitude_family_contracts::ResidualForm::HyperConnections(hc)
+                    if matches!(
+                        hc.mixing,
+                        magnitude_family_contracts::HyperConnectionMixing::Sinkhorn { .. }
+                    ) =>
+                {
+                    Some(hc.streams)
+                }
                 magnitude_family_contracts::ResidualForm::Single
-                | magnitude_family_contracts::ResidualForm::BlockAttention { .. } => None,
-                magnitude_family_contracts::ResidualForm::HyperConnections(hc) => Some(hc.streams),
+                | magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+                | magnitude_family_contracts::ResidualForm::HyperConnections(_) => None,
             };
             Ok::<_, PlanError>(TapProgramPlan {
                 points: draft.taps.clone(),
