@@ -6620,7 +6620,7 @@ mod composition_tests {
                     confidence: Some(ConfidenceHead {
                         weight: WeightDescriptor::stored(
                             "conf_proj.weight",
-                            &[1, hidden + markov_rank],
+                            &[hidden + markov_rank],
                         ),
                         bias: None,
                     }),
