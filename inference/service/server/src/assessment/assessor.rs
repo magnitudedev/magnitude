@@ -451,8 +451,7 @@ impl ModelAssessor {
                 result: Ok(cached),
             });
         }
-        let prepared = match self
-            .prepare_bundle_cached(&environment, configuration.bundle)
+        let prepared = match Box::pin(self.prepare_bundle_cached(&environment, configuration.bundle))
             .await
         {
             Ok(prepared) => prepared,
@@ -463,8 +462,9 @@ impl ModelAssessor {
                 });
             }
         };
-        let assessed = assess_prepared(prepared, &bundle_key, profile, environment).await?;
-        let assessed = self.write_cached_assessment(evidence, assessed).await;
+        let assessed =
+            Box::pin(assess_prepared(prepared, &bundle_key, profile, environment)).await?;
+        let assessed = Box::pin(self.write_cached_assessment(evidence, assessed)).await;
         Ok(AssessmentOutcome {
             key,
             result: Ok(assessed),

@@ -1587,6 +1587,75 @@ impl ManagedModelCandidates {
         }
     }
 
+    async fn assess_auto_drafter_rungs(
+        &self,
+        environment: &Arc<AssessmentEnvironment>,
+        model_id: &ModelId,
+        target: &DrafterTarget,
+    ) -> Result<Option<(SpeculativeMethod, Vec<ContextRungAssessment>)>, InventoryError> {
+        // When Auto has a recommended/catalog drafter (built-in or separate),
+        // evaluate rungs with it too so the picker can show where the drafter fits.
+        if let Some(matched) = self.lineage.variant(model_id)
+            && let ServableModelBundle::SpeculativeDecoding { method, .. } =
+                &matched.model.configuration.bundle
+        {
+            let (cat_target, cat_drafter) = Box::pin(
+                self.catalog_bundle_materials(&matched.model.configuration.bundle),
+            )
+            .await?;
+            let (prepared, _) = Box::pin(self.prepare_material(
+                environment,
+                &cat_target,
+                cat_drafter.as_ref(),
+                engine_method(method),
+            ))
+            .await?;
+            Ok(
+                Box::pin(assess_rungs_prepared(prepared, Arc::clone(environment)))
+                    .await?
+                    .map(|(_, rungs)| (method.clone(), rungs)),
+            )
+        } else if let Ok(list) = Box::pin(self.drafter_list(
+            target,
+            None,
+            true,
+            &InspectionProgress::silent(),
+        ))
+        .await
+            && let Some(best) = list
+                .candidates
+                .into_iter()
+                .find(|candidate| is_bound(&candidate.verdict))
+            && let Some(method) = best.method.clone()
+        {
+            let drafter_material = Box::pin(self.candidate_drafter_material(&CandidateDrafter {
+                reference: best.reference.clone(),
+                method: method.clone(),
+            }))
+            .await
+            .ok()
+            .flatten();
+            if best.reference == DrafterReference::Embedded || drafter_material.is_some() {
+                let (prepared, _) = Box::pin(self.prepare_material(
+                    environment,
+                    &target.material,
+                    drafter_material.as_ref(),
+                    engine_method(&method),
+                ))
+                .await?;
+                Ok(
+                    Box::pin(assess_rungs_prepared(prepared, Arc::clone(environment)))
+                        .await?
+                        .map(|(_, rungs)| (method, rungs)),
+                )
+            } else {
+                Ok(None)
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Evaluate every selectable context rung for a model or Explore/Hugging Face candidate.
     async fn assess_contexts(
         &self,
@@ -1595,77 +1664,28 @@ impl ManagedModelCandidates {
         let environment = self.assessor.environment();
         let (plain_rungs, drafted_rungs) = match request {
             ContextCandidatesRequest::Model { model_id } => {
-                let target = self.model_target(&model_id, Reach::Local).await?;
-                let configuration = self.local.configuration().await?;
+                let target = Box::pin(self.model_target(&model_id, Reach::Local)).await?;
+                let configuration = Box::pin(self.local.configuration()).await?;
                 let drafter_choice = configuration
                     .drafters
                     .iter()
                     .find(|attachment| attachment.model_id == model_id)
                     .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone());
-                let (plain_prepared, _) = self
-                    .prepare_material(&environment, &target.material, None, ModelMethod::Plain)
-                    .await?;
-                let plain = assess_rungs_prepared(plain_prepared, Arc::clone(&environment)).await?;
+                let (plain_prepared, _) = Box::pin(self.prepare_material(
+                    &environment,
+                    &target.material,
+                    None,
+                    ModelMethod::Plain,
+                ))
+                .await?;
+                let plain =
+                    Box::pin(assess_rungs_prepared(plain_prepared, Arc::clone(&environment)))
+                        .await?;
                 let drafted = match drafter_choice {
                     DrafterChoice::None => None,
                     DrafterChoice::Auto => {
-                        // When Auto has a recommended/catalog drafter (built-in or separate),
-                        // evaluate rungs with it too so the picker can show where the drafter fits.
-                        if let Some(matched) = self.lineage.variant(&model_id)
-                            && let ServableModelBundle::SpeculativeDecoding { method, .. } =
-                                &matched.model.configuration.bundle
-                        {
-                            let (cat_target, cat_drafter) = self
-                                .catalog_bundle_materials(&matched.model.configuration.bundle)
-                                .await?;
-                            let (prepared, _) = self
-                                .prepare_material(
-                                    &environment,
-                                    &cat_target,
-                                    cat_drafter.as_ref(),
-                                    engine_method(method),
-                                )
-                                .await?;
-                            assess_rungs_prepared(prepared, Arc::clone(&environment))
-                                .await?
-                                .map(|(_, rungs)| (method.clone(), rungs))
-                        } else if let Ok(list) = self
-                            .drafter_list(&target, None, true, &InspectionProgress::silent())
-                            .await
-                            && let Some(best) = list
-                                .candidates
-                                .into_iter()
-                                .find(|candidate| is_bound(&candidate.verdict))
-                            && let Some(method) = best.method.clone()
-                        {
-                            let drafter_material = self
-                                .candidate_drafter_material(&CandidateDrafter {
-                                    reference: best.reference.clone(),
-                                    method: method.clone(),
-                                })
-                                .await
-                                .ok()
-                                .flatten();
-                            if best.reference == DrafterReference::Embedded
-                                || drafter_material.is_some()
-                            {
-                                let (prepared, _) = self
-                                    .prepare_material(
-                                        &environment,
-                                        &target.material,
-                                        drafter_material.as_ref(),
-                                        engine_method(&method),
-                                    )
-                                    .await?;
-                                assess_rungs_prepared(prepared, Arc::clone(&environment))
-                                    .await?
-                                    .map(|(_, rungs)| (method, rungs))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        Box::pin(self.assess_auto_drafter_rungs(&environment, &model_id, &target))
+                            .await?
                     }
                     DrafterChoice::Reference { reference } => {
                         let subject = ModelAssessmentSubject {
@@ -1677,9 +1697,7 @@ impl ManagedModelCandidates {
                                 ServableModelBundle::SpeculativeDecoding { .. }
                             )
                         {
-                            let rungs = self
-                                .assessor
-                                .assess_rungs_for_bundle(config.bundle)
+                            let rungs = Box::pin(self.assessor.assess_rungs_for_bundle(config.bundle))
                                 .await?;
                             // Explicit pinned drafter: all rungs evaluate with that drafter.
                             return build_context_candidates_response(rungs, None);
@@ -1691,18 +1709,23 @@ impl ManagedModelCandidates {
                 (plain, drafted)
             }
             ContextCandidatesRequest::Candidate { candidate } => {
-                let target = self.candidate_target(&candidate).await?;
+                let target = Box::pin(self.candidate_target(&candidate)).await?;
                 let (drafter, method) = match &candidate.drafter {
                     Some(drafter) => (
-                        self.candidate_drafter_material(drafter).await?,
+                        Box::pin(self.candidate_drafter_material(drafter)).await?,
                         engine_method(&drafter.method),
                     ),
                     None => (None, ModelMethod::Plain),
                 };
-                let (prepared, _) = self
-                    .prepare_material(&environment, &target.material, drafter.as_ref(), method)
-                    .await?;
-                let rungs = assess_rungs_prepared(prepared, Arc::clone(&environment)).await?;
+                let (prepared, _) = Box::pin(self.prepare_material(
+                    &environment,
+                    &target.material,
+                    drafter.as_ref(),
+                    method,
+                ))
+                .await?;
+                let rungs =
+                    Box::pin(assess_rungs_prepared(prepared, Arc::clone(&environment))).await?;
                 (rungs, None)
             }
         };

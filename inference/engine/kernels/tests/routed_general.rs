@@ -2585,7 +2585,13 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                         .unwrap();
                     }
                     None => {
-                        let rht_off = seismic::Tensor::from_i32s(&charges, &[0, 0], &[]).unwrap();
+                        let rht_off = seismic::Tensor::from_host(
+                            &charges,
+                            seismic::Element::i32(),
+                            &[0, 0],
+                            &[],
+                        )
+                        .unwrap();
                         up_entry
                         .kernel(device, configuration)
                         .call_into(

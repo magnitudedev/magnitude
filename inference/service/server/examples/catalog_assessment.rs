@@ -123,9 +123,10 @@ async fn assess_catalog(arguments: Vec<String>, process_started: Instant) -> any
         Arc::new(NoModelEffects),
         Arc::new(NoModelEffects),
     )?;
+    let serving = ServingDevice::select(&catalog)?;
     let structure = Arc::new(assessment_structure(
         &catalog,
-        ServingDevice::select(&catalog)?,
+        &serving,
         Some(kernels.as_path()),
     )?);
     let stored = structure.stored(&kernels, inventory.root());
