@@ -983,7 +983,7 @@ const makeRuntime = <Event, StoreError, R>(
 
   // Captures every projection's state, and returns its restoration.
   const capture = Effect.map(
-    Effect.forEach(projectionRuntimes.values(), (runtime) => runtime.capture),
+    Effect.forEach(Array.from(projectionRuntimes.values()), (runtime) => runtime.capture),
     (restores) => Effect.all(restores, { discard: true }),
   )
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { Data, Effect, Exit, Ref, Schema } from "effect"
+import { Data, Effect, Exit, Option, Ref, Schema } from "effect"
 import { Address, AddressTarget, Ambient, EventEngine, EventStore, Projection } from "../src"
 
 type LogEvent =
@@ -174,5 +174,70 @@ describe("EventEngine persistence", () => {
     expect(failure._tag).toBe("UndeclaredProjectionRead")
     expect(yield* runtime.read.get(Total)).toBe(0)
     expect(yield* store.events).toEqual([])
+  })))
+
+  it("restores singleton, partitioned, and ambient state across repeated failures after prior settlements", () => run(Effect.gen(function* () {
+    const Rows = Address.space({ name: "row", key: Schema.String })
+    const Level = Ambient.define<number>({ name: "Level", initial: 0 })
+    const Unknown = Log.Projection.singleton({ name: "Unknown", state: Schema.Number, initial: 0, handlers: () => [] })
+    const RowTotals = Log.Projection.partitioned({
+      name: "RowTotals",
+      by: Rows,
+      state: Schema.Number,
+      initial: () => 0,
+      handlers: (on) => [
+        on.event("named", { route: ({ name }) => AddressTarget.one(Rows.at(name)) }, ({ state }) => Projection.set(state + 1)),
+        on.ambient(Level, { route: () => AddressTarget.one(Rows.at("a")) }, ({ value }) => Projection.set(value)),
+      ],
+    })
+    const FailingOnAmbient = Log.Projection.singleton({
+      name: "FailingOnAmbient",
+      state: Schema.Number,
+      initial: 0,
+      reads: [Total],
+      handlers: (on) => [
+        on.ambient(Level, ({ value, read }) => value > 5
+          ? Effect.map(read.get(Unknown), (n) => Projection.set(n))
+          : Projection.set(value)),
+        on.event("added", ({ ambient }) => Projection.set(ambient.get(Level))),
+      ],
+    })
+    const store = yield* testStore
+    const runtime = yield* Log.make({
+      name: "repeated-rollback",
+      projections: [Total, RowTotals, FailingOnAmbient],
+      workers: [],
+    }).open({ store })
+
+    // First settlement succeeds, consuming the projection capture path once.
+    yield* runtime.accept({ type: "added", amount: 1 })
+    yield* runtime.accept({ type: "named", name: "a" })
+    yield* runtime.update(Level, 2)
+    expect(yield* runtime.read.get(Total)).toBe(1)
+    expect(yield* runtime.read.at(RowTotals, Rows.at("a"))).toEqual(Option.some(2))
+
+    // Commit failures on subsequent accepts must restore both singleton and partitioned projections.
+    yield* Ref.set(store.failing, true)
+    expect(yield* Effect.flip(runtime.accept({ type: "added", amount: 10 }))).toEqual(new StoreDown())
+    expect(yield* Effect.flip(runtime.accept({ type: "named", name: "a" }))).toEqual(new StoreDown())
+    expect(yield* Effect.flip(runtime.accept({ type: "named", name: "b" }))).toEqual(new StoreDown())
+    expect(yield* runtime.read.get(Total)).toBe(1)
+    expect(yield* runtime.read.at(RowTotals, Rows.at("a"))).toEqual(Option.some(2))
+    expect(yield* runtime.read.at(RowTotals, Rows.at("b"))).toEqual(Option.none())
+
+    // Subsequent ambient settlement failure must also restore projection and ambient state.
+    const ambientFailure = yield* Effect.flip(runtime.update(Level, 99))
+    expect(ambientFailure._tag).toBe("UndeclaredProjectionRead")
+    expect(yield* runtime.read.at(RowTotals, Rows.at("a"))).toEqual(Option.some(2))
+    expect(yield* runtime.read.get(FailingOnAmbient)).toBe(2)
+
+    // After recovery, subsequent commits still succeed and another commit failure still rolls back.
+    yield* Ref.set(store.failing, false)
+    yield* runtime.accept({ type: "added", amount: 4 })
+    expect(yield* runtime.read.get(Total)).toBe(5)
+    expect(yield* runtime.read.get(FailingOnAmbient)).toBe(2)
+    yield* Ref.set(store.failing, true)
+    expect(yield* Effect.flip(runtime.accept({ type: "added", amount: 50 }))).toEqual(new StoreDown())
+    expect(yield* runtime.read.get(Total)).toBe(5)
   })))
 })
