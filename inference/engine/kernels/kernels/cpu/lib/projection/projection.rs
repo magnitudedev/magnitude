@@ -207,13 +207,15 @@ pub fn stage_heads<A: Dense>(rows: &Tensor<'_, A, 3>, row: usize, out: &mut [f32
 
 /// Bytes of `m` quantized rows of `k` values in either form: the
 /// declarations' `ceil_div(M, Q8_ROWS) * Q8_ROWS * ceil_div(K, Q8_VALUES) *
-/// Q8_BYTES`.
+/// Q8_BYTES`, raised to [`seismic::cpu::amx::a_tiles_bytes`] when
+/// `m >= A_TILE_ROWS` on AMX / AVX-512 BF16 hosts.
 #[inline(always)]
 pub fn quantized_bytes(m: usize, k: usize) -> usize {
+    let q8 = m.next_multiple_of(quant::TILE_ROWS) * quant::blocks(k) * quant::Q8_BYTES;
     if m >= seismic::cpu::amx::A_TILE_ROWS && seismic::cpu::amx::available() {
-        m.next_multiple_of(seismic::cpu::amx::A_TILE_ROWS) * quant::blocks(k) * 512
+        q8.max(seismic::cpu::amx::a_tiles_bytes(m, k))
     } else {
-        m.next_multiple_of(quant::TILE_ROWS) * quant::blocks(k) * quant::Q8_BYTES
+        q8
     }
 }
 
