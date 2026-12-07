@@ -80,9 +80,13 @@ impl ModelInputAdapter for QwenInputAdapter {
             let coordinates = (0..continuation).map(|value| [value as i32; 3]).collect();
             let layout = InputLayout::new(continuation, Vec::new())
                 .map_err(|_| InputPreparationError::InputAlignment)?;
-            return PreparedModelInput::from_text_coordinates(
+            return PreparedModelInput::new(
+                definition,
                 TokenPlan::new(tokens, layout)?,
                 coordinates,
+                continuation,
+                (0..=continuation).collect(),
+                BTreeMap::new(),
             );
         }
         let markers = self
