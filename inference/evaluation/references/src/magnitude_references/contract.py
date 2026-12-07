@@ -127,6 +127,7 @@ class Artifacts:
     target: Path
     target_sha256: str
     record: dict  # the object as read, recorded verbatim in result records
+    target_files: tuple[Path, ...] | None = None
 
 
 def read_artifacts(path: Path) -> Artifacts:
@@ -134,7 +135,14 @@ def read_artifacts(path: Path) -> Artifacts:
     missing = [key for key in ("model", "target", "target_sha256", "drafter", "projector") if key not in record]
     if missing:
         raise ContractError(f"{path}: catalog acquisition object lacks {missing}")
-    return Artifacts(record["model"], Path(record["target"]), record["target_sha256"], record)
+    raw_files = record.get("target_files")
+    if raw_files is not None:
+        if not isinstance(raw_files, list) or not all(isinstance(item, str) for item in raw_files):
+            raise ContractError(f"{path}: target_files must be a list of file paths")
+        target_files = tuple(Path(item) for item in raw_files) or None
+    else:
+        target_files = None
+    return Artifacts(record["model"], Path(record["target"]), record["target_sha256"], record, target_files)
 
 
 def check_match(rendered: RenderedSet, artifacts: Artifacts) -> None:

@@ -1,6 +1,6 @@
 use magnitude_artifacts::{
     ArtifactIdentity, PackageIdentity,
-    gguf::{Array, ByteOrder, Directory, Encoding, Metadata, Scalar, TensorDescriptor, Value},
+    gguf::{ByteOrder, Directory, Encoding, Metadata, Scalar, TensorDescriptor, Value},
 };
 use magnitude_artifacts::{
     ImageProcessor, InputLayout, TokenId,
@@ -801,6 +801,11 @@ fn prepared_qwen_media(
     .unwrap()
 }
 
+/// Distinct vision marker token ids within the 16-row synthetic `token_embd.weight` vocabulary.
+const VISION_START: TokenId = TokenId(12);
+const IMAGE_PAD: TokenId = TokenId(13);
+const VISION_END: TokenId = TokenId(14);
+
 #[test]
 fn qwen_adapter_closes_token_and_vision_coordinates() {
     let model = inspect_components(
@@ -814,9 +819,9 @@ fn qwen_adapter_closes_token_and_vision_coordinates() {
     .unwrap();
     let adapter = QwenInputAdapter::new(
         FAMILY_IDS,
-        Some(QwenImageTokens::new(TokenId(99), TokenId(98), TokenId(100)).unwrap()),
+        Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
     );
-    let tokens = vec![TokenId(98), TokenId(99), TokenId(100), TokenId(7)];
+    let tokens = vec![VISION_START, IMAGE_PAD, VISION_END, TokenId(7)];
     let plan = TokenPlan::new(
         tokens.clone(),
         InputLayout::new(tokens.len(), vec![]).unwrap(),
@@ -876,9 +881,9 @@ fn qwen_adapter_prepares_a_repeated_image_once_for_every_placement() {
     .unwrap();
     let adapter = QwenInputAdapter::new(
         FAMILY_IDS,
-        Some(QwenImageTokens::new(TokenId(99), TokenId(98), TokenId(100)).unwrap()),
+        Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
     );
-    let placeholder = [TokenId(98), TokenId(99), TokenId(100)];
+    let placeholder = [VISION_START, IMAGE_PAD, VISION_END];
     let tokens = [&placeholder[..], &[TokenId(7)], &placeholder[..]].concat();
     let plan = TokenPlan::new(
         tokens.clone(),
@@ -911,7 +916,7 @@ fn qwen_adapter_prepares_a_repeated_image_once_for_every_placement() {
     assert_eq!(rows, [0, 1, 5, 6, 7, 8, 12, 13]);
     assert_eq!(input.prompt_position_row(tokens.len() + 1), None);
     for (position, token) in tokens.iter().enumerate() {
-        if *token != TokenId(99) {
+        if *token != IMAGE_PAD {
             assert_eq!(input.tokens()[rows[position]], *token);
         }
     }
@@ -934,9 +939,9 @@ fn prepared_input_holds_exactly_the_images_its_spans_place() {
     .unwrap();
     let adapter = QwenInputAdapter::new(
         FAMILY_IDS,
-        Some(QwenImageTokens::new(TokenId(99), TokenId(98), TokenId(100)).unwrap()),
+        Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
     );
-    let tokens = vec![TokenId(98), TokenId(99), TokenId(100), TokenId(7)];
+    let tokens = vec![VISION_START, IMAGE_PAD, VISION_END, TokenId(7)];
     let plan = TokenPlan::new(
         tokens.clone(),
         InputLayout::new(tokens.len(), vec![]).unwrap(),
@@ -987,6 +992,7 @@ fn prepared_input_holds_exactly_the_images_its_spans_place() {
 
 #[test]
 fn qwen_adapter_rejects_media_with_wrong_processor_identity() {
+    use magnitude_family_contracts::InputPreparationError;
     let model = inspect_components(
         &directory(false),
         Some(&projector()),
@@ -998,9 +1004,9 @@ fn qwen_adapter_rejects_media_with_wrong_processor_identity() {
     .unwrap();
     let adapter = QwenInputAdapter::new(
         FAMILY_IDS,
-        Some(QwenImageTokens::new(TokenId(99), TokenId(98), TokenId(100)).unwrap()),
+        Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
     );
-    let tokens = vec![TokenId(98), TokenId(99), TokenId(100)];
+    let tokens = vec![VISION_START, IMAGE_PAD, VISION_END];
     let plan = TokenPlan::new(
         tokens.clone(),
         InputLayout::new(tokens.len(), vec![]).unwrap(),
@@ -1008,5 +1014,47 @@ fn qwen_adapter_rejects_media_with_wrong_processor_identity() {
     .unwrap();
     let original = prepared_qwen_media(&model, 1);
     let altered = PreparedMedia::new("b".repeat(64), original.tensors().to_vec()).unwrap();
-    assert!(adapter.prepare(&model, plan, &[altered]).is_err());
+    assert_eq!(
+        adapter.prepare(&model, plan, &[altered]).unwrap_err(),
+        InputPreparationError::UnsupportedMedia
+    );
+}
+
+#[test]
+fn qwen_adapter_rejects_out_of_vocabulary_tokens() {
+    use magnitude_family_contracts::InputPreparationError;
+    let model = inspect_components(
+        &directory(false),
+        Some(&projector()),
+        PackageIdentity {
+            target: ArtifactIdentity([1; 32]),
+            projector: Some(ArtifactIdentity([2; 32])),
+        },
+    )
+    .unwrap();
+    let adapter = QwenInputAdapter::new(
+        FAMILY_IDS,
+        Some(QwenImageTokens::new(IMAGE_PAD, VISION_START, VISION_END).unwrap()),
+    );
+    let plan = |tokens: Vec<TokenId>| {
+        let len = tokens.len();
+        TokenPlan::new(tokens, InputLayout::new(len, vec![]).unwrap()).unwrap()
+    };
+    let media = prepared_qwen_media(&model, 1);
+    assert_eq!(
+        adapter
+            .prepare(&model, plan(vec![TokenId(16)]), &[])
+            .unwrap_err(),
+        InputPreparationError::TokenDomain
+    );
+    assert_eq!(
+        adapter
+            .prepare(
+                &model,
+                plan(vec![VISION_START, IMAGE_PAD, VISION_END, TokenId(16)]),
+                &[media],
+            )
+            .unwrap_err(),
+        InputPreparationError::TokenDomain
+    );
 }

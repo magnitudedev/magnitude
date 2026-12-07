@@ -10,6 +10,7 @@ bit for bit (tests/test_gguf.py).
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -268,9 +269,17 @@ class Package:
                 self.location[name] = source
 
     @staticmethod
-    def local(path: Path) -> "Package":
-        path = Path(path)
-        return Package([LocalSource(path.with_name(name)) for name in shard_paths(path.name)])
+    def local(path: Path | Sequence[Path], *, target_files: Sequence[Path] | None = None) -> "Package":
+        if target_files:
+            paths = [Path(item) for item in target_files]
+        elif isinstance(path, (str, Path)):
+            primary = Path(path)
+            paths = [primary.with_name(name) for name in shard_paths(primary.name)]
+        else:
+            paths = [Path(item) for item in path]
+            if not paths:
+                raise ValueError("Package.local requires at least one GGUF path")
+        return Package([LocalSource(item) for item in paths])
 
     @property
     def architecture(self) -> str:

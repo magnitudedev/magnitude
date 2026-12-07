@@ -88,7 +88,7 @@ def build_reference(rendered_path: Path, artifacts_path: Path, output: Path, opt
     rendered = read_rendered(rendered_path)
     artifacts = read_artifacts(artifacts_path)
     check_match(rendered, artifacts)
-    package = Package.local(artifacts.target)
+    package = Package.local(artifacts.target, target_files=artifacts.target_files)
     family = family_of(package)
     device = options.device or build_device(package)
     if not reference_of(package).continuous and device.type != "cpu":

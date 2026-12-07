@@ -164,7 +164,8 @@ def obtain(
     """The cached reference of `rendered` for the model of `artifacts`, in `variant` (None: the model's
     numerics), built and admitted when missing. Its gate is not yet checked (`check`, unless a slice)."""
     rendered_set = read_rendered(rendered)
-    family = reference_of(Package.local(read_artifacts(artifacts).target))
+    acquired = read_artifacts(artifacts)
+    family = reference_of(Package.local(acquired.target, target_files=acquired.target_files))
     implementation_digest = implementation(family, variant, "cpu")
     if not digest.platform("cpu")["rows_exact"]:
         return exact(cache, rendered_set, family, variant)
