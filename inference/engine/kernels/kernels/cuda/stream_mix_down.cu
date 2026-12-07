@@ -208,8 +208,14 @@ __device__ __forceinline__ void mix_gemv(const Stream streams, const projection:
         (NB == 1 && !SINGLE_ROW && projection::op::parted_inblock<Stream>(8u, SEISMIC_DIM_H) &&
          (((projection::u64)SEISMIC_DIM_H / mix_down_gemv_part_sub<KSPLIT>()) & 7ull) == 0ull);
     if constexpr (SINGLE_ROW) {
-        projection::op::gemv_parts<NB, KSPLIT, SEISMIC_DIM_S, SEISMIC_DIM_H, Stream, GRID, RESIDENCY, WARPS, true>(
-            row, rows_ext, partials, arrivals, M, segments);
+        if constexpr (projection::shared_row_fits_bytes<
+                          SEISMIC_DIM_H, projection::op::segments_shared_row_table_reserve<Segments>()>()) {
+            projection::op::gemv_parts<NB, KSPLIT, SEISMIC_DIM_S, SEISMIC_DIM_H, Stream, GRID, RESIDENCY, WARPS, true>(
+                row, rows_ext, partials, arrivals, M, segments);
+        } else {
+            projection::op::gemv_parts<NB, KSPLIT, SEISMIC_DIM_S, SEISMIC_DIM_H, Stream, GRID, RESIDENCY, WARPS, false>(
+                row, rows_ext, partials, arrivals, 1u, segments);
+        }
     } else if constexpr (ALWAYS_INBLOCK) {
         if (stage_buf == nullptr)
             __trap();

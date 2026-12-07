@@ -95,6 +95,8 @@ struct SharedPublishEpi {
     const projection::u64 group = Shape::tile_group();                                                             \
     const projection::u64 s2 = ROUTED_PUBLISHED_S2;                                                                \
     const PublishEpi epi{ROUTED_PUBLISHED_OUT.offset(m * (ROUTED_PUBLISHED_S0) + slot * (ROUTED_PUBLISHED_S1)), s2}; \
+    constexpr projection::u64 MAX_W = SEISMIC_DIM_F > SEISMIC_DIM_S ? SEISMIC_DIM_F : SEISMIC_DIM_S;               \
+    constexpr bool USE_SHARED_ROW = projection::shared_row_fits<MAX_W, packets::W0, packets::W1>();                \
     if (slot < K) {                                                                                                \
         const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                     \
         const slab::Matrix down =                                                                                  \
@@ -109,8 +111,12 @@ struct SharedPublishEpi {
                               0, projection::AllRows{}};                                                           \
             projection::gemv_segment_ready<Shape>(                                                                 \
                 shared,                                                                                            \
-                projection::shared_row_after_dependency(projection::Operands<EXPERT_RECIPE, Pro>{raw_row},         \
-                                                        SEISMIC_DIM_F),                                            \
+                projection::one_row_source_after_dependency<USE_SHARED_ROW>(                                       \
+                    projection::Operands<EXPERT_RECIPE, Pro>{raw_row}, SEISMIC_DIM_F,                              \
+                    EXPERT_NVFP4                                                                                   \
+                        ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) +                               \
+                              (m * K + slot) * SEISMIC_DIM_F * 2                                                   \
+                        : nullptr),                                                                                \
                 1u, SEISMIC_DIM_F / 64, group, H, PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{}, epi);    \
         }                                                                                                          \
     } else {                                                                                                       \
@@ -119,8 +125,10 @@ struct SharedPublishEpi {
                           0, projection::AllRows{}};                                                               \
         projection::gemv_segment_ready<Shape>(                                                                     \
             shared,                                                                                                \
-            projection::shared_row_after_dependency(projection::Operands<SHARED_RECIPE, Pro>{raw_row},             \
-                                                    SEISMIC_DIM_S),                                                \
+            projection::one_row_source_after_dependency<USE_SHARED_ROW>(                                           \
+                projection::Operands<SHARED_RECIPE, Pro>{raw_row}, SEISMIC_DIM_S,                                  \
+                SHARED_NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_DOWN_OPERANDS) + m * SEISMIC_DIM_S * 2    \
+                             : nullptr),                                                                           \
             1u, SEISMIC_DIM_S / 64, group, H, KERNEL_W1_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN)),               \
             projection::NoWeight{}, epi);                                                                          \
     }                                                                                                              \

@@ -114,7 +114,7 @@ __device__ __forceinline__ void gemv(const Pro &pro, const u8 *staged, const voi
                           Points>
         shared;
     stage_points(Readers{});
-    if constexpr (NB == 1)
+    if constexpr (NB == 1 && shared_row_fits<K, WA, WB>())
         if (M == 1) {
             constexpr bool ENTRIES = s8_entries<S8, WA, WB>();
             gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(pro), 1u,
@@ -423,6 +423,27 @@ __device__ __forceinline__ void gemv_segmented_from(Shared &shared, const Ready 
     }
 }
 
+template <class Segments, int I = 0> __host__ __device__ constexpr u64 segments_shared_row_table_reserve() {
+    if constexpr (I >= Segments::COUNT) {
+        return 0ull;
+    } else {
+        constexpr u64 rest = segments_shared_row_table_reserve<Segments, I + 1>();
+        if constexpr (Segments::empty(I)) {
+            return rest;
+        } else {
+            constexpr int A = first_weight<Segments, I>();
+            using WA = typename TypeAt<A, typename Segments::Weights>::type;
+            constexpr u64 wa_res = shared_row_weight_table_reserve<WA>();
+            if constexpr (Segments::served(I) == 2) {
+                using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+                return wa_res + shared_row_weight_table_reserve<WB>() + rest;
+            } else {
+                return wa_res + rest;
+            }
+        }
+    }
+}
+
 // The segmented GEMV over NB column blocks of 8 rows. With `zero` != 0 the
 // results of segments 0 and 1 are zeros: their groups store them and are
 // otherwise past the last segment. It reads its rows as `gemv` does.
@@ -442,7 +463,7 @@ __device__ __forceinline__ void gemv_segmented(const Pro &pro, const u8 *staged,
     for (int i = 0; i < Segments::COUNT; ++i)
         groups[i] = gemv_segment_groups<Shape>(s.rows[i]);
     const int segment = locate_segment(group, groups);
-    if constexpr (NB == 1)
+    if constexpr (NB == 1 && shared_row_fits_bytes<K, segments_shared_row_table_reserve<Segments>()>())
         if (M == 1) {
             constexpr bool ENTRIES = s8_entries_of<S8>(Weights{});
             gemv_segmented_from<Shape, GRID, RESIDENCY>(shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(pro), 1u,
@@ -1712,6 +1733,47 @@ template <class Segments> __host__ __device__ constexpr bool segments_all_ordere
     return true;
 }
 
+template <int I> __host__ __device__ constexpr bool segment_is_ordered() {
+    return I == 0   ? (SEISMIC_SEGMENT_ORDERED_0 != 0)
+           : I == 1 ? (SEISMIC_SEGMENT_ORDERED_1 != 0)
+           : I == 2 ? (SEISMIC_SEGMENT_ORDERED_2 != 0)
+           : I == 3 ? (SEISMIC_SEGMENT_ORDERED_3 != 0)
+           : I == 4 ? (SEISMIC_SEGMENT_ORDERED_4 != 0)
+           : I == 5 ? (SEISMIC_SEGMENT_ORDERED_5 != 0)
+           : I == 6 ? (SEISMIC_SEGMENT_ORDERED_6 != 0)
+                    : (SEISMIC_SEGMENT_ORDERED_7 != 0);
+}
+
+template <class Segments, int I = 0>
+__host__ __device__ constexpr u64 segments_unordered_shared_row_table_reserve() {
+    if constexpr (I >= Segments::COUNT) {
+        return 0ull;
+    } else {
+        constexpr u64 rest = segments_unordered_shared_row_table_reserve<Segments, I + 1>();
+        if constexpr (Segments::empty(I) || segment_is_ordered<I>()) {
+            return rest;
+        } else {
+            constexpr int A = first_weight<Segments, I>();
+            using WA = typename TypeAt<A, typename Segments::Weights>::type;
+            constexpr u64 wa_res = shared_row_weight_table_reserve<WA>();
+            if constexpr (Segments::served(I) == 2) {
+                using WB = typename TypeAt<A + 1, typename Segments::Weights>::type;
+                return wa_res + shared_row_weight_table_reserve<WB>() + rest;
+            } else {
+                return wa_res + rest;
+            }
+        }
+    }
+}
+
+// Matches `ORDERED_SHARED_ROW_FITS` in `dense.seismic`.
+template <u64 K, class Segments> __host__ __device__ constexpr bool ordered_shared_row_fits() {
+    const u64 aligned_row = (K * (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2ull + 15ull) & ~15ull;
+    const u64 need =
+        aligned_row + 16384ull + 4096ull + segments_unordered_shared_row_table_reserve<Segments>();
+    return need <= (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP;
+}
+
 template <int I, bool PUBLISH, u64 K, u64 ORDERED_ROWS, unsigned TPW, unsigned KSPLIT, u32 MAXM = 0u, class ProFn,
           class UnordPro, class PubOut, class Segments>
 __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const ProFn &pro_fn, const UnordPro &unord_pro,
@@ -1730,12 +1792,22 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
                       "Shape1 GemvShared fits inside Shape GemvShared");
         static_assert(alignof(Shared) <= 16, "dynamic_shared alignment covers GemvShared");
         const u64 group = local * Shape::GROUPS + Shape::group();
+        auto run_external = [&]() {
+            require_dynamic_shared(sizeof(Shared1));
+            gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(shared_raw),
+                                       [&] { return GemvSource<UnordPro>::make(unord_pro, K, staged); }, M, K / 64,
+                                       group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
+        };
         auto run_m1 = [&]() {
-            const u64 offset = (K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2 + 15ull) & ~15ull;
-            require_dynamic_shared(offset + sizeof(Shared1));
-            gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(shared_raw + offset),
-                                       [&] { return shared_row(unord_pro, K); }, 1u, K / 64, group, s.rows[I],
-                                       weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
+            if constexpr (ordered_shared_row_fits<K, Segments>()) {
+                const u64 offset = (K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2 + 15ull) & ~15ull;
+                require_dynamic_shared(offset + sizeof(Shared1));
+                gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(shared_raw + offset),
+                                           [&] { return shared_row(unord_pro, K); }, 1u, K / 64, group, s.rows[I],
+                                           weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
+            } else {
+                run_external();
+            }
         };
         auto run_inblock = [&]() {
             const u64 stage_offset = (sizeof(Shared1) + 15ull) & ~15ull;
@@ -1765,12 +1837,6 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
                         return Plain<Act, AllRows>{stage_buf, K, AllRows{}};
                 },
                 M, K / 64, group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
-        };
-        auto run_external = [&]() {
-            require_dynamic_shared(sizeof(Shared1));
-            gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(shared_raw),
-                                       [&] { return GemvSource<UnordPro>::make(unord_pro, K, staged); }, M, K / 64,
-                                       group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
         };
         auto run_m8 = [&]() {
             constexpr int MODE = ordered_inblock_mode<UnordPro, TPW, KSPLIT, MAXM, K>();

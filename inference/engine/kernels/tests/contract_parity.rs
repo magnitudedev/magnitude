@@ -2013,3 +2013,150 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     assert_eq!(param_value(&metal_k8v4_g16, "TOKENS"), 1);
     assert_eq!(param_value(&metal_k8v4_g16, "HEAD_BAND"), 0);
 }
+
+#[test]
+fn cuda_shared_row_respects_device_smem_limit() {
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let nvfp4a4 = Element::stored("nvfp4g16a4", seismic::Layout::Mma16).unwrap();
+    let iq1s = Element::stored("iq1s", seismic::Layout::Mma16).unwrap();
+
+    let cuda_48k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 28),
+            ("shared_bytes_per_group", 49152),
+            ("shared_bytes_per_unit", 49152),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 0),
+        ],
+    };
+    let cuda_64k = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 40),
+            ("shared_bytes_per_group", 65536),
+            ("shared_bytes_per_unit", 65536),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 0),
+        ],
+    };
+    let cuda_5090 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 170),
+            ("shared_bytes_per_group", 101376),
+            ("shared_bytes_per_unit", 102400),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 1),
+        ],
+    };
+
+    fn inspect_launches<E: EntryContract>(
+        device: &OverrideDevice,
+        elements: &[(&str, Element)],
+        dims: &[(&str, u64)],
+    ) -> (Vec<(String, u64)>, u64) {
+        let imp = seismic::generated::native_implementation_at::<E>(BackendName::Cuda, elements)
+            .expect("bundle decodes")
+            .expect("CUDA implementation present");
+        let on_dev = imp.at_device(device);
+        let params = E::contract_default_params(BackendName::Cuda, Some(device), elements, dims)
+            .expect("defaults resolve");
+        let sizing = E::contract_sizing(BackendName::Cuda, Some(device), elements, dims, &params)
+            .expect("sizing resolves");
+        let dim_lookup = |name: &str| dims.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        let param_lookup = |name: &str| params.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        let mut active = Vec::new();
+        for launch in &on_dev.launches {
+            let is_active = match &launch.when {
+                None => true,
+                Some(cond) => cond.holds(&dim_lookup, &param_lookup).expect("when evaluates"),
+            };
+            if is_active {
+                let shared = launch
+                    .shared_bytes
+                    .evaluate(&dim_lookup, &param_lookup)
+                    .expect("shared_bytes evaluates");
+                active.push((launch.kernel.clone(), shared));
+            }
+        }
+        (active, sizing.active_launches)
+    }
+
+    // 1. Ergo-DSpark-BF16 exact fc.weight shape: K=40960, N=8192, M=1 on RTX 5090 (101376 B)
+    //    and on 48 KiB / 64 KiB GPUs: dynamic shared_bytes MUST be 0, and BF16 plain skips stage.
+    let ergo_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 0), ("WB", 0)];
+    let bf16_elems = [("A", bf16), ("W", bf16), ("Y", bf16)];
+    for (label, dev) in [("48k", &cuda_48k), ("64k", &cuda_64k), ("5090", &cuda_5090)] {
+        let (launches, count) =
+            inspect_launches::<magnitude_kernels::project_rows::Entry>(dev, &bf16_elems, &ergo_dims);
+        assert_eq!(count, 1, "project_rows BF16 K=40960 M=1 ({label}): plain skips stage");
+        assert_eq!(
+            launches,
+            vec![("project_rows_gemv".to_owned(), 0)],
+            "project_rows BF16 K=40960 M=1 ({label}): zero dynamic SMEM fallback"
+        );
+    }
+
+    // 2. Wide K=40960 with NVFP4 W4A4 weight (OPERANDS=1): zero SMEM GEMV + emits stage launch at M=1.
+    let nvfp4_dims = [("M", 1), ("G", 1), ("K", 40960), ("N", 8192), ("WS", 1), ("WB", 0)];
+    let nvfp4_elems = [("A", bf16), ("W", nvfp4a4), ("Y", bf16)];
+    let (launches, count) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &nvfp4_elems, &nvfp4_dims);
+    assert_eq!(count, 2, "project_rows NVFP4 W4A4 K=40960 M=1: emits stage + gemv");
+    assert_eq!(
+        launches,
+        vec![
+            ("project_rows_stage".to_owned(), 0),
+            ("project_rows_gemv".to_owned(), 0),
+        ]
+    );
+
+    // 3. Moderate K=16384 BF16: fits on RTX 5090 (shared_row = 40960 B), falls back to 0 on 48 KiB GPU
+    //    (40960 + 8192 + 1024 = 50176 > 49152).
+    let k16k_dims = [("M", 1), ("G", 1), ("K", 16384), ("N", 8192), ("WS", 0), ("WB", 0)];
+    let (l_5090, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &bf16_elems, &k16k_dims);
+    assert_eq!(l_5090, vec![("project_rows_gemv".to_owned(), 40960)]);
+    let (l_48k, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_48k, &bf16_elems, &k16k_dims);
+    assert_eq!(l_48k, vec![("project_rows_gemv".to_owned(), 0)]);
+
+    // 4. Grid weight (iq1s, 16 KiB static table) at K=32768 on RTX 5090:
+    //    81920 + 8192 + 1024 + 16384 = 107520 > 101376 -> must fall back to 0 dynamic SMEM!
+    let k32k_dims = [("M", 1), ("G", 1), ("K", 32768), ("N", 8192), ("WS", 0), ("WB", 0)];
+    let iq1s_elems = [("A", bf16), ("W", iq1s), ("Y", bf16)];
+    let (l_iq1s, _) =
+        inspect_launches::<magnitude_kernels::project_rows::Entry>(&cuda_5090, &iq1s_elems, &k32k_dims);
+    assert_eq!(l_iq1s, vec![("project_rows_gemv".to_owned(), 0)]);
+
+    // 5. RMS prologue (dense_up) at K=40960, M=1: emits stage + zero-SMEM gemv.
+    let up_dims = [
+        ("M", 1),
+        ("O", 1),
+        ("H", 40960),
+        ("PT", 1),
+        ("NM", 40960),
+        ("F", 8192),
+        ("US", 0),
+    ];
+    let up_elems = [("NW", f32_el), ("UW", bf16), ("A", bf16)];
+    let (l_up, up_count) =
+        inspect_launches::<magnitude_kernels::dense_up::Entry>(&cuda_5090, &up_elems, &up_dims);
+    assert_eq!(up_count, 2, "dense_up K=40960 M=1: emits stage + gemv");
+    assert_eq!(
+        l_up,
+        vec![("dense_up_stage".to_owned(), 0), ("dense_up_gemv".to_owned(), 0)]
+    );
+
+    // 6. Routed gather_choice (readout_project_rows I=1) at D=40960 on RTX 5090 and D=16384 on 48k:
+    let gather_dims_40k = [("O", 1), ("V", 8192), ("D", 40960), ("S", 64), ("I", 1), ("WS", 0)];
+    let gather_elems = [("A", bf16), ("OW", bf16)];
+    let (l_gather, _) = inspect_launches::<magnitude_kernels::readout_project_rows::Entry>(
+        &cuda_5090,
+        &gather_elems,
+        &gather_dims_40k,
+    );
+    assert_eq!(l_gather, vec![("readout_project_rows_gather_choice".to_owned(), 0)]);
+}

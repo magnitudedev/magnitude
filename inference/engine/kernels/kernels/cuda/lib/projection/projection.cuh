@@ -5665,6 +5665,54 @@ template <class Pro> __device__ __forceinline__ auto shared_row_after_dependency
         return shared_row(pro, K);
     };
 }
+// Per-weight upper bound on static shared memory for GEMV decode tables
+// (matches `SHARED_ROW_TABLE_RESERVE` in `dense.seismic` and `routed.seismic`):
+// 8192 B for `GEMV_RECORDS` (`gemv_records_group` per-group/shared tables),
+// 16384 B for non-records grid weights (`stage_points` / `block_points<GRID>`),
+// 0 B for all other dense and packed weights.
+template <class W> __host__ __device__ constexpr u64 shared_row_weight_table_reserve() {
+    if constexpr (Same<W, NoWeight>::value)
+        return 0ull;
+    else if constexpr (GemvRecords<W>::value)
+        return 8192ull;
+    else if constexpr (S8OrderOf<W>::value == 1)
+        return 16384ull;
+    else
+        return 0ull;
+}
+template <class... Ws> __host__ __device__ constexpr u64 shared_row_table_reserve() {
+    return (0ull + ... + shared_row_weight_table_reserve<Ws>());
+}
+// Whether a one-row GEMV block's `shared_row` (`K * SHARED_ROW_PAIR_BYTES / 2`
+// bytes of dynamic shared memory) plus the block's static shared memory
+// (`8192` B `GemvShared` + `1024` B staging/alignment reserve + weight decode
+// tables) fits inside `SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP`. Matches
+// `SHARED_ROW_FITS` in `dense.seismic` and `routed.seismic`.
+template <u64 K, u64 TABLE_RESERVE, u64 BASE_RESERVE = 8192ull + 1024ull>
+__host__ __device__ constexpr bool shared_row_fits_bytes() {
+    return K * (u64)SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2ull + BASE_RESERVE + TABLE_RESERVE <=
+           (u64)SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP;
+}
+template <u64 K, class... Ws> __host__ __device__ constexpr bool shared_row_fits() {
+    return shared_row_fits_bytes<K, shared_row_table_reserve<Ws...>()>();
+}
+// A one-row GEMV block's source: `shared_row` in dynamic shared memory when
+// `FITS` is true, otherwise the staged or in-place `GemvSource<Pro>` directly
+// (zero dynamic shared memory).
+template <bool FITS, class Pro>
+__device__ __forceinline__ auto one_row_source(const Pro &pro, u64 K, const u8 *staged) {
+    if constexpr (FITS)
+        return shared_row(pro, K);
+    else
+        return GemvSource<Pro>::make(pro, K, staged);
+}
+template <bool FITS, class Pro>
+__device__ __forceinline__ auto one_row_source_after_dependency(const Pro &pro, u64 K, const u8 *staged) {
+    return [=] {
+        seismic_dependency_start();
+        return one_row_source<FITS>(pro, K, staged);
+    };
+}
 // `packed_shared_row` once the previous launch is done.
 __device__ __forceinline__ auto packed_shared_row_after_dependency(const u8 *src, u64 K) {
     return [=] {

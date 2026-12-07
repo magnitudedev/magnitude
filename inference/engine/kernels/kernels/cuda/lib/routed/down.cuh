@@ -90,10 +90,16 @@ struct ChoiceProjectedEpi {
                                   (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,               \
                               0, projection::AllRows{}}};                                                          \
             const projection::u64 group = Shape::tile_group();                                                     \
-            projection::gemv_segment_ready<Shape>(shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_F), \
-                                                  1u, SEISMIC_DIM_F / 64, group, SEISMIC_DIM_H,                    \
-                                                  PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},         \
-                                                  ProjectedEpi{projected, s2});                                    \
+            constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_F, packets::W0>();             \
+            projection::gemv_segment_ready<Shape>(                                                                 \
+                shared,                                                                                            \
+                projection::one_row_source_after_dependency<USE_SHARED_ROW>(                                       \
+                    pro, SEISMIC_DIM_F,                                                                            \
+                    NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + blockIdx.y * SEISMIC_DIM_F * 2 \
+                          : nullptr),                                                                              \
+                1u, SEISMIC_DIM_F / 64, group, SEISMIC_DIM_H,                                                      \
+                PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},                                           \
+                ProjectedEpi{projected, s2});                                                                      \
         }                                                                                                          \
     }                                                                                                              \
     ROUTED_DOWN_ARRIVED(m, static_cast<unsigned>(SEISMIC_DIM_K), m * gridDim.x + blockIdx.x, blockIdx.x * CHANNELS, CHANNELS)

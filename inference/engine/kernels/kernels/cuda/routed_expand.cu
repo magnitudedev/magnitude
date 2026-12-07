@@ -79,14 +79,32 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
                 gate, up, epi);                                                                             \
         } else if constexpr (Shape::NB == 1) {                                                              \
             if (SEISMIC_DIM_M == 1) {                                                                       \
-                if constexpr (projection::FP4_MMA && (SHARED_RECIPE == 1 || SHARED_RECIPE == 2))            \
-                    projection::gemv_segment_ready<Shape>(                                                  \
-                        shared, projection::packed_shared_row_after_dependency(ROWS_OF(SHARED_NVFP4), SEISMIC_DIM_H), \
-                        1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                       \
-                else                                                                                        \
-                    projection::gemv_segment_ready<Shape>(                                                  \
-                        shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H),                \
-                        1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                       \
+                constexpr bool USE_SHARED_ROW =                                                             \
+                    projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2,       \
+                                                packets::W3>();                                             \
+                if constexpr (USE_SHARED_ROW) {                                                             \
+                    if constexpr (projection::FP4_MMA && (SHARED_RECIPE == 1 || SHARED_RECIPE == 2))        \
+                        projection::gemv_segment_ready<Shape>(                                              \
+                            shared,                                                                         \
+                            projection::packed_shared_row_after_dependency(ROWS_OF(SHARED_NVFP4),           \
+                                                                           SEISMIC_DIM_H),                  \
+                            1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                   \
+                    else                                                                                    \
+                        projection::gemv_segment_ready<Shape>(                                              \
+                            shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H),            \
+                            1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                   \
+                } else {                                                                                    \
+                    if constexpr (projection::FP4_MMA && (SHARED_RECIPE == 1 || SHARED_RECIPE == 2))        \
+                        projection::gemv_segment_ready<Shape>(                                              \
+                            shared,                                                                         \
+                            projection::after_dependency(                                                   \
+                                projection::PackedPlain{ROWS_OF(SHARED_NVFP4), SEISMIC_DIM_H}),             \
+                            1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                   \
+                    else                                                                                    \
+                        projection::gemv_segment_ready<Shape>(                                              \
+                            shared, projection::after_dependency(pro),                                      \
+                            1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi);                   \
+                }                                                                                           \
             } else {                                                                                        \
                 const projection::u32 m_total = (projection::u32)SEISMIC_DIM_M;                             \
                 for (projection::u32 m0 = 0u; m0 < m_total; m0 += 8u) {                                     \
@@ -150,13 +168,25 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
         const auto gate = PACKETS_RECORD(KERNEL_W0, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert));
         const auto up = PACKETS_RECORD(KERNEL_W1, slab::region(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert));
         const auto scaled_epi = EXPERT_SCALED(epi, expert);
-        if constexpr (projection::FP4_MMA && (ROUTED_RECIPE == 1 || ROUTED_RECIPE == 2))
-            routed_expand_run_choice<Shape>(shared, projection::packed_shared_row(row, SEISMIC_DIM_H), group, gate, up,
-                                            scaled_epi);
-        else
-            routed_expand_run_choice<Shape>(
-                shared, projection::shared_row(Pro{row, STRIDE_OF(ROUTED_NVFP4), projection::AllRows{}}, SEISMIC_DIM_H),
-                group, gate, up, scaled_epi);
+        constexpr bool USE_SHARED_ROW =
+            projection::shared_row_fits<SEISMIC_DIM_H, packets::W0, packets::W1, packets::W2, packets::W3>();
+        if constexpr (USE_SHARED_ROW) {
+            if constexpr (projection::FP4_MMA && (ROUTED_RECIPE == 1 || ROUTED_RECIPE == 2))
+                routed_expand_run_choice<Shape>(shared, projection::packed_shared_row(row, SEISMIC_DIM_H), group, gate,
+                                                up, scaled_epi);
+            else
+                routed_expand_run_choice<Shape>(
+                    shared,
+                    projection::shared_row(Pro{row, STRIDE_OF(ROUTED_NVFP4), projection::AllRows{}}, SEISMIC_DIM_H),
+                    group, gate, up, scaled_epi);
+        } else {
+            if constexpr (projection::FP4_MMA && (ROUTED_RECIPE == 1 || ROUTED_RECIPE == 2))
+                routed_expand_run_choice<Shape>(shared, projection::PackedPlain{row, SEISMIC_DIM_H}, group, gate, up,
+                                                scaled_epi);
+            else
+                routed_expand_run_choice<Shape>(shared, Pro{row, STRIDE_OF(ROUTED_NVFP4), projection::AllRows{}}, group,
+                                                gate, up, scaled_epi);
+        }
         return;
     }
 
