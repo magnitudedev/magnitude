@@ -2422,15 +2422,6 @@ impl ModelInputs<'_> {
             .ok_or_else(|| format!("{scope:?} names no sublayer of the model"))
     }
 
-    fn streams(residual: &ResidualForm) -> Result<u64, String> {
-        match residual {
-            ResidualForm::HyperConnections(form) => Ok(form.streams),
-            ResidualForm::Single | ResidualForm::BlockAttention { .. } => {
-                Err("the sublayer has a single residual stream".into())
-            }
-        }
-    }
-
     /// The residual join of the sublayers `scopes` name (`scatter`): its
     /// streams `SN` and join width `IN` (`StreamsGeometry::join_width`) for
     /// a scatter into the hyper-connection streams, else (1, 0).
@@ -2454,7 +2445,7 @@ impl ModelInputs<'_> {
 
     /// The input form of the sublayers `scopes` name (`form_input`,
     /// `SublayerSource::form`): its parts `PT` and norm extent `NM`, a
-    /// low-rank site's S partials without a norm, else one row normalized
+    /// low-rank site's collapsed row without a norm, else one row normalized
     /// by a norm of `width` (a Sinkhorn site's input among them).
     pub fn input_form(&self, scopes: &[WeightScope], width: u64) -> Result<(u64, u64), String> {
         match self.sublayer(scopes)? {
@@ -2463,7 +2454,7 @@ impl ModelInputs<'_> {
                     input: input @ InputNorm::HyperConnectionMix(_),
                     ..
                 },
-                residual,
+                _,
             )) => {
                 let source = crate::operators::sublayer_source(input).map_err(|error| error.to_string())?;
                 let [(_, parts), (_, norm)] = source.form().dimensions(width);
@@ -2473,9 +2464,9 @@ impl ModelInputs<'_> {
         }
     }
 
-    /// The input form of a readout normalized by the norm of `scope`: the
-    /// decoder exit site's S partials without a norm, or the final row
-    /// normalized by a norm of `width`.
+    /// The input form of a readout normalized by the norm of `scope`: a
+    /// low-rank exit site's collapsed row without a norm (`PT = 1, NM = 0`),
+    /// or the final row normalized by a norm of `width` (`PT = 1, NM = width`).
     pub fn readout_form(&self, scope: WeightScope, width: u64) -> Result<(u64, u64), String> {
         let form = match scope {
             WeightScope::Target => InputForm::exit(&self.definition.decoder),
@@ -2486,10 +2477,10 @@ impl ModelInputs<'_> {
                     .as_ref()
                     .and_then(|head| head.blocks.get(index as usize))
                     .ok_or("head readout scope is absent")?;
-                match &block.residual {
-                    magnitude_family_contracts::ResidualForm::HyperConnections(_) => InputForm::PLAIN,
-                    _ => InputForm::SINGLE,
-                }
+                InputForm::read(matches!(
+                    block.residual,
+                    magnitude_family_contracts::ResidualForm::HyperConnections(_)
+                ))
             }
             _ => InputForm::SINGLE,
         };

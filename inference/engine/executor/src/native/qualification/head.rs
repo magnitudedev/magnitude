@@ -32,11 +32,7 @@ impl<'a> QualificationView<'a> {
             )?;
             let streams = binding.streams.map_or(1, |s| s.geometry.streams);
             let form = SublayerRows {
-                form: if binding.streams.is_some() {
-                    crate::operators::InputForm::PLAIN
-                } else {
-                    crate::operators::InputForm::SINGLE
-                },
+                form: crate::operators::InputForm::read(binding.streams.is_some()),
                 streams,
                 width: binding.streams.map_or(0, |s| s.geometry.streams),
             };
@@ -615,6 +611,7 @@ mod tests {
         };
 
         for form in [
+            crate::operators::InputForm::PLAIN,
             crate::operators::InputForm {
                 parts: 4,
                 normalized: false,
@@ -666,5 +663,175 @@ mod tests {
                 panic!("direct head qualification failed for {form:?}: {error:?}")
             });
         }
+    }
+
+    /// Regression test for BUG-037: on CUDA, `readout_features_rows` declares
+    /// `static (D, PT, NM)`. A multi-stream hyper-connection MTP head
+    /// (`streams = 4`, collapsed by `stream_mix_up` to `InputForm::PLAIN`,
+    /// `PT = 1, NM = 0`) must qualify with `readout_features_rows` prepared
+    /// for `PT = 1, NM = 0` both with a `q2g64` shortlist and without one,
+    /// whereas a stale `PT = 4` preparation is rejected at qualification.
+    #[test]
+    fn cuda_multi_stream_head_readout_qualifies_with_and_without_shortlist() {
+        let _placement = crate::test_support::process_placement();
+        let devices = seismic::Devices::discover(&[]).unwrap();
+        if !crate::test_support::available(&devices, BackendName::Cuda) {
+            return;
+        }
+        let device = crate::test_support::open_backend(&devices, BackendName::Cuda).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = Element::bf16();
+        let layout = crate::planning::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda);
+        let coarse = Element::stored("q2g64", layout).unwrap();
+        const HIDDEN: u64 = 256;
+        const VOCABULARY: u64 = 256;
+        let k = crate::shortlist::SHORTLIST_K;
+
+        let features_pt1 = prepare(
+            &device,
+            readout_features_rows::native_entry_with(readout_features_rows::Elements {
+                NW: bf16,
+                A: bf16,
+            }),
+            &[("D", HIDDEN), ("PT", 1), ("NM", 0)],
+        );
+        let features_pt4 = prepare(
+            &device,
+            readout_features_rows::native_entry_with(readout_features_rows::Elements {
+                NW: bf16,
+                A: bf16,
+            }),
+            &[("D", HIDDEN), ("PT", 4), ("NM", 0)],
+        );
+
+        let shortlist = ShortlistReadoutKernels {
+            coarse: every_row(prepare(
+                &device,
+                readout_project_rows::native_entry_with(readout_project_rows::Elements {
+                    OW: coarse,
+                    A: bf16,
+                }),
+                &[
+                    ("V", VOCABULARY),
+                    ("D", HIDDEN),
+                    ("S", VOCABULARY),
+                    ("I", 0),
+                    ("WS", 0),
+                ],
+            )),
+            selection: prepare(&device, magnitude_kernels::draft_top_k::native_entry(), &[]),
+            rows: prepare(
+                &device,
+                magnitude_kernels::shortlist_token_rows::native_entry(),
+                &[],
+            ),
+            compact_select: prepare(
+                &device,
+                magnitude_kernels::select_compact_rows::native_entry(),
+                &[],
+            ),
+            placement: prepare(
+                &device,
+                magnitude_kernels::place_logits_rows::native_entry(),
+                &[],
+            ),
+        };
+        let refine_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
+            &device,
+            readout_project_rows::native_entry_with(readout_project_rows::Elements {
+                OW: bf16,
+                A: bf16,
+            }),
+            &[
+                ("V", VOCABULARY),
+                ("D", HIDDEN),
+                ("S", k),
+                ("I", 1),
+                ("WS", 0),
+            ],
+        )));
+        let direct_logits = ProjectionKernels::PreparedPacked(every_row(prepare(
+            &device,
+            readout_project_rows::native_entry_with(readout_project_rows::Elements {
+                OW: bf16,
+                A: bf16,
+            }),
+            &[
+                ("V", VOCABULARY),
+                ("D", HIDDEN),
+                ("S", VOCABULARY),
+                ("I", 0),
+                ("WS", 0),
+            ],
+        )));
+
+        let form = crate::operators::InputForm::PLAIN;
+        let out_rows = semantic_zeros(&charges, Element::i32(), &[1], "test", "out_rows").unwrap();
+        let advanced = semantic_ones(
+            &charges,
+            Element::f32(),
+            &[1, form.parts * HIDDEN],
+            "test",
+            "advanced",
+        )
+        .unwrap();
+        let projection_binding = ReadoutHead::Packed {
+            weight: bf16,
+            weight_scale: 0,
+        };
+
+        qualify_head_readout(
+            &charges,
+            bf16,
+            projection_binding,
+            Some(coarse),
+            &features_pt1,
+            &refine_logits,
+            Some(&shortlist),
+            form,
+            &advanced,
+            &out_rows,
+            (VOCABULARY, HIDDEN),
+            "cuda_shortlist",
+        )
+        .unwrap_or_else(|error| panic!("CUDA shortlist head qualification failed: {error:?}"));
+
+        qualify_head_readout(
+            &charges,
+            bf16,
+            projection_binding,
+            None,
+            &features_pt1,
+            &direct_logits,
+            None,
+            form,
+            &advanced,
+            &out_rows,
+            (VOCABULARY, HIDDEN),
+            "cuda_direct",
+        )
+        .unwrap_or_else(|error| panic!("CUDA direct head qualification failed: {error:?}"));
+
+        // A stale PT=4 preparation fails qualification with the exact PT mismatch.
+        let mismatch = qualify_head_readout(
+            &charges,
+            bf16,
+            projection_binding,
+            Some(coarse),
+            &features_pt4,
+            &refine_logits,
+            Some(&shortlist),
+            form,
+            &advanced,
+            &out_rows,
+            (VOCABULARY, HIDDEN),
+            "cuda_stale_pt4",
+        )
+        .expect_err("stale PT=4 readout_features_rows must fail qualification for InputForm::PLAIN");
+        let message = format!("{mismatch:?}");
+        assert!(
+            message.contains("dimension `PT` is 1, but the native implementation was prepared for 4"),
+            "unexpected qualification error: {message}"
+        );
     }
 }
