@@ -17,7 +17,7 @@ pub use policy::{
 };
 pub use volume::{VolumeReserve, VolumeReserves};
 pub use qualification::{
-    FitReading, GraphPricing, OpenedPlatform, PlatformConfig, PlatformError, SelectedDevice, graph_pricing, host_tier, open_selected, select_device, select_recorded,
+    FitReading, GraphPricing, OpenedPlatform, PlatformConfig, PlatformError, SelectedDevice, graph_pricing, host_tier, open_selected, same_device_model, select_device, select_recorded,
     selected,
 };
 pub use selection::{

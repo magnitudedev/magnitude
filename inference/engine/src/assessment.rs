@@ -189,41 +189,98 @@ impl AssessmentStructure {
     /// ([`Self::stored_measurements`]). A record the job stores after
     /// discovery so revises every input of assessment it enters.
     pub fn stored(self: &Arc<Self>, kernels: &Path, storage: &Path) -> AssessmentSetup {
-        let structure = match platform::graph_pricing(&self.topology, &self.selected.info, Some(kernels)) {
-            Ok(pricing) if pricing == self.selected.graph_cost => Arc::clone(self),
-            Ok(pricing) => {
-                let updated_selected = SelectedDevice {
-                    graph_cost: pricing,
-                    ..self.selected.clone()
-                };
-                let mut updated_devices = self.devices.clone();
-                if let Some(first) = updated_devices.first_mut() {
-                    *first = updated_selected.clone();
+        let mut updated_devices = self.devices.clone();
+        let mut changed = false;
+        for dev in &mut updated_devices {
+            match platform::graph_pricing(&self.topology, &dev.info, Some(kernels)) {
+                Ok(pricing) => {
+                    if pricing != dev.graph_cost {
+                        dev.graph_cost = pricing;
+                        changed = true;
+                    }
                 }
-                Arc::new(Self {
-                    topology: Arc::clone(&self.topology),
-                    status: self.status.clone(),
-                    device: self.device,
-                    device_selection: self.device_selection.clone(),
-                    selected: updated_selected,
-                    devices: updated_devices,
-                    release: self.release,
-                    policy: self.policy.clone(),
-                    service: self.service.clone(),
-                    served_context: self.served_context,
-                })
+                Err(error) => {
+                    return AssessmentSetup {
+                        structure: Arc::clone(self),
+                        measurements: Measurements::Unavailable {
+                            reason: format!("the graph memory records: {error}"),
+                        },
+                    };
+                }
             }
-            Err(error) => {
-                return AssessmentSetup {
-                    structure: Arc::clone(self),
-                    measurements: Measurements::Unavailable {
-                        reason: format!("the graph memory records: {error}"),
-                    },
-                };
-            }
+        }
+        let structure = if changed {
+            let updated_selected = updated_devices
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.selected.clone());
+            Arc::new(Self {
+                topology: Arc::clone(&self.topology),
+                status: self.status.clone(),
+                device: self.device,
+                device_selection: self.device_selection.clone(),
+                selected: updated_selected,
+                devices: updated_devices,
+                release: self.release,
+                policy: self.policy.clone(),
+                service: self.service.clone(),
+                served_context: self.served_context,
+            })
+        } else {
+            Arc::clone(self)
         };
-        let measurements = structure.stored_measurements(kernels, storage);
-        AssessmentSetup { structure, measurements }
+        let mut measurements = structure.stored_measurements(kernels, storage);
+        if let Measurements::Measured {
+            ref mut pending, ..
+        } = measurements
+        {
+            if !*pending && structure.has_pending_secondary_device(kernels, storage) {
+                *pending = true;
+            }
+        }
+        AssessmentSetup {
+            structure,
+            measurements,
+        }
+    }
+
+    /// Whether any non-primary active device in `self.devices` (such as a
+    /// distinct GPU model in a heterogeneous multi-GPU setup) still has
+    /// unmeasured or refining standing measurements.
+    fn has_pending_secondary_device(&self, kernels: &Path, storage: &Path) -> bool {
+        self.devices.iter().skip(1).any(|dev| {
+            matches!(
+                stored_measurements(&self.topology, &dev.info, kernels, storage),
+                Measurements::Pending(_) | Measurements::Measured { pending: true, .. }
+            )
+        })
+    }
+
+    /// The next active serving device that needs a measurement job:
+    /// 1. The first device in `self.devices` still `Pending` (missing required
+    ///    baseline measurements, measuring primary rank 0 first and unmeasured
+    ///    distinct-model secondary GPUs ahead of optional refinement).
+    /// 2. Otherwise, the first device in `self.devices` still refining
+    ///    (`Measured { pending: true }`).
+    /// 3. Otherwise, `self.selected` (rank 0).
+    pub fn next_measurement_device(&self, kernels: &Path, storage: &Path) -> &SelectedDevice {
+        if let Some(dev) = self.devices.iter().find(|dev| {
+            matches!(
+                stored_measurements(&self.topology, &dev.info, kernels, storage),
+                Measurements::Pending(_)
+            )
+        }) {
+            return dev;
+        }
+        if let Some(dev) = self.devices.iter().find(|dev| {
+            matches!(
+                stored_measurements(&self.topology, &dev.info, kernels, storage),
+                Measurements::Measured { pending: true, .. }
+            )
+        }) {
+            return dev;
+        }
+        &self.selected
     }
 
     /// What this machine's stored records give assessment now: the selected
@@ -247,7 +304,53 @@ impl AssessmentStructure {
     /// (`ExecutorCosts::room`): what a job beside a resident model claims of
     /// it first.
     pub fn measurement_room(&self) -> Result<u64, String> {
-        ExecutorCosts::room(&self.topology, &self.selected.info).map_err(|error| error.to_string())
+        self.measurement_room_for(&self.selected)
+    }
+
+    /// The room a measurement job on `device` takes of its device's storage at
+    /// most (`ExecutorCosts::room`).
+    pub fn measurement_room_for(&self, device: &SelectedDevice) -> Result<u64, String> {
+        ExecutorCosts::room(&self.topology, &device.info).map_err(|error| error.to_string())
+    }
+}
+
+/// Walk `info`'s stored [`ExecutorCosts`] in `records`, falling back on
+/// homogeneous multi-GPU hosts to an identical peer executor (`same_device_model`
+/// and matching unified/discrete memory tier) that already has
+/// `StoredCosts::Complete`.
+///
+/// Single owner of peer-shared executor-cost lookup across assessment,
+/// planning, preview, and runtime load pricing (`execution::load_measures`).
+pub(crate) fn stored_executor_costs_or_peer<'a>(
+    topology: &'a DeviceTopology,
+    info: &'a seismic::Executor,
+    records: &dyn seismic::measure::RecordStore<seismic::PointKey>,
+) -> (
+    &'a seismic::Executor,
+    Result<StoredCosts, magnitude_executor::assessment::ExecutorCostsError>,
+) {
+    let walked = ExecutorCosts::stored(topology, info, records);
+    match walked {
+        Ok(StoredCosts::Missing(_)) => {
+            let unified = topology.shared_ranges_lie_in_device_memory(info);
+            let peer_match = topology.executors().iter().find_map(|peer| {
+                if peer.id() == info.id()
+                    || !crate::planning::same_device_model(info, peer)
+                    || topology.shared_ranges_lie_in_device_memory(peer) != unified
+                {
+                    return None;
+                }
+                match ExecutorCosts::stored(topology, peer, records) {
+                    Ok(complete @ StoredCosts::Complete { .. }) => Some((peer, Ok(complete))),
+                    _ => None,
+                }
+            });
+            match peer_match {
+                Some(matched) => matched,
+                None => (info, walked),
+            }
+        }
+        other => (info, other),
     }
 }
 
@@ -257,9 +360,9 @@ impl AssessmentStructure {
 /// `storage`, opening no device and measuring nothing.
 pub fn stored_measurements(topology: &DeviceTopology, info: &seismic::Executor, kernels: &Path, storage: &Path) -> Measurements {
     let records = KernelCache::measurement_records(kernels);
-    let walked = ExecutorCosts::stored(topology, info, &records);
+    let (source_info, walked) = stored_executor_costs_or_peer(topology, info, &records);
     let costs_outstanding = StoredCosts::outstanding_of(&walked);
-    let outstanding = match PointRequests::new(kernels).outstanding(topology, info, storage, &records, costs_outstanding) {
+    let outstanding = match PointRequests::new(kernels).outstanding(topology, source_info, storage, &records, costs_outstanding) {
         Ok(outstanding) => outstanding,
         Err(error) => {
             return Measurements::Unavailable {
@@ -273,7 +376,12 @@ pub fn stored_measurements(topology: &DeviceTopology, info: &seismic::Executor, 
             records: mut cost_records,
             pending,
         }) => {
-            let (streamed, streamed_records) = StreamedFigures::stored(topology, info, storage, &records);
+            let (mut streamed, mut streamed_records) =
+                StreamedFigures::stored(topology, info, storage, &records);
+            if source_info.id() != info.id() && matches!(streamed, Priced::Pending(_)) {
+                (streamed, streamed_records) =
+                    StreamedFigures::stored(topology, source_info, storage, &records);
+            }
             cost_records.extend(streamed_records);
             // The job has points left to measure: a later point of the
             // standing requests, or a load's runtime request. Neither
@@ -1043,11 +1151,14 @@ fn mesh_device_capabilities(
         .zip(&budget.devices)
         .enumerate()
         .map(|(idx, (dev, store))| {
-            crate::planning::device_capability_for_device(
-                dev,
-                store.available,
-                if idx == 0 { measured_costs } else { None },
-            )
+            let dev_costs = if idx == 0
+                || crate::planning::same_device_model(&dev.info, &structure.selected.info)
+            {
+                measured_costs
+            } else {
+                None
+            };
+            crate::planning::device_capability_for_device(dev, store.available, dev_costs)
         })
         .collect();
     let interconnect =
@@ -1074,6 +1185,7 @@ fn build_mesh_summary(
     structure: &AssessmentStructure,
     placement: &magnitude_cost_model::PlacementPlan,
     interconnect: Option<seismic::InterconnectKind>,
+    unsupported_output_form: Option<&'static str>,
 ) -> MeshAssessmentSummary {
     let devices: Vec<seismic::ExecutorSelector> = placement
         .active_devices
@@ -1086,10 +1198,11 @@ fn build_mesh_summary(
     } else {
         placement.device_weight_bytes.clone()
     };
-    let single_gpu_reason = crate::planning::single_gpu_fallback_reason(
+    let single_gpu_reason = crate::planning::single_gpu_fallback_reason_for(
         structure.devices.len(),
         placement,
         interconnect,
+        unsupported_output_form,
     );
     MeshAssessmentSummary {
         gpu_count: devices.len(),
@@ -1107,10 +1220,14 @@ fn evaluate_mesh_summary_for_fit(
     structure: &AssessmentStructure,
     measurements: &Measurements,
 ) -> (Option<MeshAssessmentSummary>, Option<f64>) {
-    let Some((_, caps, links, interconnect)) = mesh_device_capabilities(structure, measurements)
+    let Some((_, caps, mut links, interconnect)) = mesh_device_capabilities(structure, measurements)
     else {
         return (None, None);
     };
+    let unsupported = crate::planning::sharded_mesh_unsupported_output_form(execution.definition());
+    if unsupported.is_some() {
+        links.clear();
+    }
     let total_weights = fit.breakdown.weights_bytes.max(fit.placement.device_bytes);
     let bpe = estimate_weight_bytes_per_elem(execution.definition(), total_weights);
     let model = crate::planning::model_geometry_from_definition(execution.definition(), bpe);
@@ -1122,9 +1239,24 @@ fn evaluate_mesh_summary_for_fit(
         workload: magnitude_cost_model::WorkloadPrior::default(),
     };
     let Ok(placement) = magnitude_cost_model::solve_placement(&input) else {
+        if let Some(form) = unsupported {
+            return (
+                Some(MeshAssessmentSummary {
+                    gpu_count: 1,
+                    devices: vec![structure.selected.info.selector()],
+                    split_percents: Vec::new(),
+                    gpu_split_bytes: Vec::new(),
+                    interconnect,
+                    single_gpu_reason: Some(format!(
+                        "Running on GPU 1. Multi-GPU sharding is not supported for {form} models."
+                    )),
+                }),
+                None,
+            );
+        }
         return (None, None);
     };
-    let summary = build_mesh_summary(structure, &placement, interconnect);
+    let summary = build_mesh_summary(structure, &placement, interconnect, unsupported);
     let speedup = if !placement.is_single_device()
         && placement.break_even.prefer_multi_gpu_decode
         && placement.break_even.multi_gpu_decode_seconds > 0.0
@@ -1149,6 +1281,9 @@ fn assess_mesh_pooled_fit(
     performance_depths: &[u32],
     sequences: u32,
 ) -> Option<(ExecutionFit, ModelResidency, MeshAssessmentSummary)> {
+    if crate::planning::sharded_mesh_unsupported_output_form(execution.definition()).is_some() {
+        return None;
+    }
     let (budget, caps, links, interconnect) = mesh_device_capabilities(structure, measurements)?;
     let primary = execution.primary();
     let total_weights = primary
@@ -1259,7 +1394,7 @@ fn assess_mesh_pooled_fit(
                 .clamp(0.5, structure.devices.len() as f64);
             scale_performance_speed(&mut perf, factor);
         }
-        let summary = build_mesh_summary(structure, &placement, interconnect);
+        let summary = build_mesh_summary(structure, &placement, interconnect, None);
         return Some((
             fit,
             ModelResidency::Resident { performance: perf },
@@ -3354,6 +3489,346 @@ mod tests {
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn fixture_status(topology: &DeviceTopology) -> Status {
+        let at_once = std::time::Duration::ZERO;
+        let at = std::time::Instant::now();
+        let host = seismic::HostSample {
+            at,
+            page_bytes: 4096,
+            total: topology.host_ram().capacity().value,
+            supply: seismic::Supply {
+                free_beyond_target: 0,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at, lag: at_once },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(seismic::PressureLevel::Normal),
+            lag: seismic::Lag {
+                release: at_once,
+                growth: at_once,
+            },
+        };
+        Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host,
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|e| e.id()).collect(),
+                grants: Vec::new(),
+            },
+            runtime: Default::default(),
+        }
+    }
+
+    fn store_cuda_graph_cost(
+        topology: &DeviceTopology,
+        executor: &seismic::Executor,
+        cache: &Path,
+        graph: u64,
+        launch: u64,
+        granule: u64,
+    ) {
+        use seismic::measure::{Record, RecordStore, Timing};
+        let identity = topology.executor_identity(executor.id()).unwrap();
+        let records = KernelCache::measurement_records(cache);
+        for (term, value) in [("graph", graph), ("launch", launch), ("granule", granule)] {
+            let key = seismic::PointKey {
+                subject: seismic::PointSubject::executor(&identity),
+                kernels: Vec::new(),
+                configuration: std::collections::BTreeMap::from([("graph_memory".into(), 1)]),
+                point: std::collections::BTreeMap::from([(term.into(), 1)]),
+            };
+            RecordStore::store(
+                &records,
+                &key,
+                &Record::Measured(Timing {
+                    median: value as f64,
+                    interval: None,
+                    samples: 1,
+                }),
+            )
+            .unwrap();
+        }
+    }
+
+    fn two_gpu_structure(heterogeneous: bool) -> (Arc<AssessmentStructure>, seismic::Executor, seismic::Executor) {
+        let mut fixture = seismic::fixtures::rtx3090_host();
+        let gpu0_report = seismic::fixtures::rtx3090_cuda([0x10; 16]);
+        let mut gpu1_report = seismic::fixtures::rtx3090_cuda([0x20; 16]);
+        if heterogeneous {
+            gpu1_report.name = "NVIDIA GeForce RTX 4090".into();
+        }
+        fixture.cuda.push(gpu0_report);
+        fixture.cuda.push(gpu1_report);
+        let topology = Arc::new(seismic::fixtures::topology(&fixture));
+        let status = fixture_status(&topology);
+        let cuda_execs: Vec<seismic::Executor> = topology
+            .executors()
+            .iter()
+            .filter(|e| e.backend() == seismic::BackendName::Cuda)
+            .cloned()
+            .collect();
+        assert_eq!(cuda_execs.len(), 2);
+        let release = ReleaseRate::of_machine(None);
+        let sel0 = platform::selected(
+            &topology,
+            &status,
+            &release,
+            cuda_execs[0].clone(),
+            GraphPricing::Bound(seismic::unmeasured_graph_cost(seismic::BackendName::Cuda)),
+        );
+        let sel1 = platform::selected(
+            &topology,
+            &status,
+            &release,
+            cuda_execs[1].clone(),
+            GraphPricing::Bound(seismic::unmeasured_graph_cost(seismic::BackendName::Cuda)),
+        );
+        let selectors = vec![sel0.info.selector(), sel1.info.selector()];
+        let structure = Arc::new(AssessmentStructure {
+            topology,
+            status,
+            device: DeviceRequest::Selector(sel0.info.selector()),
+            device_selection: crate::options::DeviceSelection::Mesh(selectors),
+            selected: sel0.clone(),
+            devices: vec![sel0, sel1],
+            release,
+            policy: ModelPolicy::default(),
+            service: crate::options::standard_service_limits(),
+            served_context: None,
+        });
+        (structure, cuda_execs[0].clone(), cuda_execs[1].clone())
+    }
+
+    #[test]
+    fn homogeneous_peer_shares_standing_measurements_and_graph_pricing() {
+        let cache = tempfile::tempdir().unwrap();
+        let (structure, gpu0, gpu1) = two_gpu_structure(false);
+        assert!(crate::planning::same_device_model(&gpu0, &gpu1));
+
+        // Store standing costs + graph memory ONLY for GPU 0.
+        crate::execution::store_fixed_costs(&structure.topology, &gpu0, cache.path());
+        store_cuda_graph_cost(&structure.topology, &gpu0, cache.path(), 92_663, 8_102, 2 << 20);
+
+        // GPU 1 resolves GPU 0's graph pricing and standing measurements via peer sharing.
+        let gpu1_graph =
+            platform::graph_pricing(&structure.topology, &gpu1, Some(cache.path())).unwrap();
+        assert_eq!(
+            gpu1_graph,
+            GraphPricing::Measured(seismic::GraphCost::Pooled {
+                graph: 92_663,
+                launch: 8_102,
+                granule: 2 << 20,
+            })
+        );
+        let gpu1_meas =
+            stored_measurements(&structure.topology, &gpu1, cache.path(), cache.path());
+        assert!(
+            matches!(gpu1_meas, Measurements::Measured { .. }),
+            "homogeneous peer GPU 1 must resolve GPU 0 standing measurements, never Pending"
+        );
+        // Runtime `load_measures` uses the same single-owner peer lookup.
+        let records = KernelCache::measurement_records(cache.path());
+        let (source, walked) =
+            stored_executor_costs_or_peer(&structure.topology, &gpu1, &records);
+        assert_eq!(source.id(), gpu0.id());
+        assert!(
+            matches!(priced_costs(walked), Priced::Measured(_)),
+            "load_measures peer lookup on GPU 1 must resolve Measured costs from GPU 0"
+        );
+
+        // AssessmentStructure::stored refreshes graph_cost on BOTH devices and does not
+        // falsely mark GPU 1 as needing a separate baseline measurement job.
+        let setup = structure.stored(cache.path(), cache.path());
+        assert_eq!(setup.structure.devices[0].graph_cost, gpu1_graph);
+        assert_eq!(setup.structure.devices[1].graph_cost, gpu1_graph);
+        assert!(matches!(setup.measurements, Measurements::Measured { .. }));
+        assert_eq!(
+            setup
+                .structure
+                .next_measurement_device(cache.path(), cache.path())
+                .info
+                .id(),
+            gpu0.id()
+        );
+    }
+
+    #[test]
+    fn heterogeneous_secondary_gpu_remains_pending_and_is_selected_for_measurement() {
+        let cache = tempfile::tempdir().unwrap();
+        let (structure, gpu0, gpu1) = two_gpu_structure(true);
+        assert!(!crate::planning::same_device_model(&gpu0, &gpu1));
+
+        // Store standing costs + graph memory ONLY for GPU 0 (RTX 3090).
+        crate::execution::store_fixed_costs(&structure.topology, &gpu0, cache.path());
+        store_cuda_graph_cost(&structure.topology, &gpu0, cache.path(), 92_663, 8_102, 2 << 20);
+
+        // GPU 1 (RTX 4090) must NOT inherit RTX 3090 measurements.
+        let gpu1_meas =
+            stored_measurements(&structure.topology, &gpu1, cache.path(), cache.path());
+        assert!(
+            matches!(gpu1_meas, Measurements::Pending(_)),
+            "heterogeneous secondary GPU 1 must remain Pending until measured"
+        );
+
+        // AssessmentStructure::stored stays refining (`pending: true`) so ServiceMachine
+        // keeps running and schedules GPU 1 next!
+        let setup = structure.stored(cache.path(), cache.path());
+        assert!(
+            matches!(setup.measurements, Measurements::Measured { pending: true, .. }),
+            "heterogeneous setup must stay refining while secondary GPU 1 is Pending"
+        );
+        assert_eq!(
+            setup
+                .structure
+                .next_measurement_device(cache.path(), cache.path())
+                .info
+                .id(),
+            gpu1.id(),
+            "next_measurement_device must prioritize unmeasured heterogeneous GPU 1"
+        );
+
+        // Once GPU 1's standing costs are stored too, GPU 1 resolves Measured cleanly.
+        crate::execution::store_fixed_costs(&structure.topology, &gpu1, cache.path());
+        store_cuda_graph_cost(&structure.topology, &gpu1, cache.path(), 80_000, 7_500, 2 << 20);
+        let gpu1_after =
+            stored_measurements(&structure.topology, &gpu1, cache.path(), cache.path());
+        assert!(matches!(gpu1_after, Measurements::Measured { .. }));
+        let setup_after = structure.stored(cache.path(), cache.path());
+        assert_eq!(
+            setup_after.structure.devices[1].graph_cost,
+            GraphPricing::Measured(seismic::GraphCost::Pooled {
+                graph: 80_000,
+                launch: 7_500,
+                granule: 2 << 20,
+            })
+        );
+    }
+
+    #[test]
+    fn unsupported_output_forms_disable_mesh_pooling_and_report_single_gpu_summary() {
+        use magnitude_family_contracts::{OutputForm, RmsNorm, WeightDescriptor};
+
+        let cache = tempfile::tempdir().unwrap();
+        let (structure, gpu0, _gpu1) = two_gpu_structure(false);
+        crate::execution::store_fixed_costs(&structure.topology, &gpu0, cache.path());
+        let setup = structure.stored(cache.path(), cache.path());
+
+        let base_def = magnitude_executor::fixtures::tiny_definition();
+        let hidden = base_def.decoder.hidden;
+        let norm = RmsNorm {
+            weight: WeightDescriptor::stored("blk.0.post_attn_norm.weight", vec![hidden]),
+            epsilon: 1e-6,
+        };
+        let cases: [(&str, OutputForm); 3] = [
+            ("PostNorm", OutputForm::PostNorm(norm.clone())),
+            (
+                "ScaledPostNorm",
+                OutputForm::ScaledPostNorm {
+                    norm: norm.clone(),
+                    layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
+                },
+            ),
+            (
+                "GatedPostNorm",
+                OutputForm::GatedPostNorm {
+                    norm,
+                    residual_scale: WeightDescriptor::stored(
+                        "blk.0.residual_scale.weight",
+                        vec![hidden],
+                    ),
+                },
+            ),
+        ];
+
+        for (label, output_form) in cases {
+            let mut def = base_def.clone();
+            def.decoder.blocks[0].sublayers[0].output = output_form;
+            let pkg = magnitude_executor::fixtures::tiny_manifest(&def);
+            let policy = ModelPolicy::default().resolve(&def).unwrap();
+            let manifest = ExecutionManifest::new(
+                pkg,
+                def.clone(),
+                policy,
+                crate::options::standard_service_limits(),
+                ExecutionPath::Native,
+                DeviceRequest::Selector(gpu0.selector()),
+                Some(cache.path().to_owned()),
+                Some(cache.path().to_owned()),
+                ReleaseRate::of_machine(None),
+            )
+            .unwrap();
+            let resident = crate::planning::plan_resident(&manifest, &setup.structure.selected)
+                .unwrap();
+            let forms = resident
+                .floor_forms(&def, manifest.model.weight_bound, |draft| {
+                    StructuralCharge::of(&def, draft)
+                        .map(|charge| (charge, ()))
+                        .map_err(|error| {
+                            magnitude_executor::PlanError::ResourcePlanning(format!("{error:?}"))
+                        })
+                })
+                .unwrap();
+            let prepared =
+                magnitude_executor::assessment::prepare_execution_assessment(def, forms).unwrap();
+
+            // Pooled multi-GPU fit MUST NOT admit unsupported output forms.
+            assert!(
+                assess_mesh_pooled_fit(
+                    &prepared,
+                    &[2048],
+                    &setup.structure,
+                    &setup.measurements,
+                    &[0],
+                    1,
+                )
+                .is_none(),
+                "{label} must never claim multi-GPU pooled fit"
+            );
+
+            // Single-GPU fit summary MUST report gpu_count == 1, no split, no speedup,
+            // and an honest fallback reason naming the output form.
+            let fit = ExecutionFit {
+                fit_context_tokens: 2048,
+                domains: Vec::new(),
+                breakdown: magnitude_executor::assessment::MemoryBreakdown {
+                    weights_bytes: 16 << 20,
+                    context_bytes: 4 << 20,
+                    overhead_bytes: 4 << 20,
+                },
+                placement: magnitude_executor::assessment::ModelPlacement {
+                    device_bytes: 16 << 20,
+                    host_bytes: 0,
+                    disk_bytes: 0,
+                    lookup_disk_bytes: 0,
+                },
+                bank: None,
+            };
+            let (summary, speedup) = evaluate_mesh_summary_for_fit(
+                &prepared,
+                &fit,
+                &setup.structure,
+                &setup.measurements,
+            );
+            let summary = summary.expect("single-GPU mesh summary must be produced");
+            assert_eq!(summary.gpu_count, 1, "{label} must summarize as 1 GPU");
+            assert!(summary.split_percents.is_empty(), "{label} must have empty split_percents");
+            assert!(summary.gpu_split_bytes.is_empty(), "{label} must have empty gpu_split_bytes");
+            assert!(speedup.is_none(), "{label} must not claim multi-GPU speedup");
+            let reason = summary.single_gpu_reason.as_deref().unwrap_or("");
+            assert!(
+                reason.contains(label),
+                "{label} fallback reason must name output form, got: {reason:?}"
+            );
         }
     }
 }

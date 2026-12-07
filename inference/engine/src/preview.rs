@@ -54,24 +54,37 @@ impl ExecutionManifest {
     /// shares its host artifacts elsewhere can still preview.
     pub fn preview(&self, catalog: &Devices) -> Result<LoadPreview, PreviewError> {
         let manifest = self;
-        if !manifest.device_selection.is_single() {
+        let selected = if !manifest.device_selection.is_single() {
             let candidates = crate::planning::select_mesh_devices(catalog, manifest)
                 .map_err(|error| PreviewError::from(classify_platform(error)))?;
             if candidates.len() >= 2 {
+                let primary = candidates[0].clone();
+                let classify_mesh = |error: ExecutionPlanningError| -> PreviewError {
+                    match error {
+                        ExecutionPlanningError::Plan(error) => classify_plan_on(
+                            error,
+                            &primary.reading.topology,
+                            &primary.info,
+                        )
+                        .into(),
+                        error => PreviewError::from(PlanOutcome::Internal(error.to_string())),
+                    }
+                };
                 let (target_kv_budget_bytes, _) =
                     crate::planning::requested_kv_plan(manifest, &candidates[0])
-                        .map_err(|error| internal(error.to_string()))?;
+                        .map_err(classify_mesh)?;
                 let group_links =
-                    crate::planning::topology_group_links(&catalog.topology(), &candidates);
+                    if crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition)
+                        .is_some()
+                    {
+                        std::collections::BTreeMap::new()
+                    } else {
+                        crate::planning::topology_group_links(&catalog.topology(), &candidates)
+                    };
                 let mesh_plan = crate::planning::plan_mesh_execution::<
                     magnitude_executor::AssessmentMemoryCharge,
                 >(manifest, candidates, group_links, target_kv_budget_bytes)
-                .map_err(|error| match error {
-                    ExecutionPlanningError::Plan(error) => {
-                        PreviewError::from(PlanOutcome::Internal(error.to_string()))
-                    }
-                    error => PreviewError::from(PlanOutcome::Internal(error.to_string())),
-                })?;
+                .map_err(classify_mesh)?;
                 if !mesh_plan.placement.is_single_device() {
                     let mut total_required: u64 = 0;
                     for (rank, dev) in mesh_plan.devices.iter().enumerate() {
@@ -100,7 +113,7 @@ impl ExecutionManifest {
                         let avail = mesh_plan
                             .budget
                             .devices
-                            .get(mesh_plan.placement.active_devices[rank])
+                            .get(rank)
                             .map(|d| d.available)
                             .unwrap_or(0);
                         if rank_req > avail {
@@ -134,10 +147,19 @@ impl ExecutionManifest {
                         form: PlanForm::Whole,
                     });
                 }
+                // Collapsed to `P == 1`: preview on the exact collapsed device
+                // that `search()` and `load_mesh_domain()` target.
+                mesh_plan.devices.into_iter().next().expect("P == 1 device")
+            } else {
+                candidates
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| internal("mesh device selection returned no devices"))?
             }
-        }
-        let selected = crate::planning::select_load_device(catalog, manifest)
-            .map_err(|error| PreviewError::from(classify_platform(error)))?;
+        } else {
+            crate::planning::select_load_device(catalog, manifest)
+                .map_err(|error| PreviewError::from(classify_platform(error)))?
+        };
         let backend = selected.info.backend();
         let classify = |error: ExecutionPlanningError| -> PreviewError {
             match error {
@@ -308,5 +330,74 @@ mod tests {
             .unwrap();
         assert_eq!(preview.required_bytes, expected);
         assert_eq!(preview.form, PlanForm::Whole);
+    }
+
+    #[test]
+    fn preview_gates_unsupported_output_forms_to_single_device_and_propagates_pending() {
+        use magnitude_family_contracts::{OutputForm, RmsNorm, WeightDescriptor};
+
+        let catalog = Devices::discover(&[]).unwrap();
+        let base_def = fixtures::tiny_definition();
+        let hidden = base_def.decoder.hidden;
+        let norm = RmsNorm {
+            weight: WeightDescriptor::stored("blk.0.post_attn_norm.weight", vec![hidden]),
+            epsilon: 1e-6,
+        };
+        let cases: [(&str, OutputForm); 3] = [
+            ("PostNorm", OutputForm::PostNorm(norm.clone())),
+            (
+                "ScaledPostNorm",
+                OutputForm::ScaledPostNorm {
+                    norm: norm.clone(),
+                    layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
+                },
+            ),
+            (
+                "GatedPostNorm",
+                OutputForm::GatedPostNorm {
+                    norm,
+                    residual_scale: WeightDescriptor::stored(
+                        "blk.0.residual_scale.weight",
+                        vec![hidden],
+                    ),
+                },
+            ),
+        ];
+
+        for (label, output_form) in cases {
+            let cache = tempfile::tempdir().unwrap();
+            let mut def = base_def.clone();
+            def.decoder.blocks[0].sublayers[0].output = output_form;
+            let model = crate::options::ModelPolicy::default().resolve(&def).unwrap();
+            let manifest = ExecutionManifest::new(
+                fixtures::tiny_manifest(&def),
+                def,
+                model,
+                crate::options::standard_service_limits(),
+                ExecutionPath::Native,
+                DeviceRequest::Backend(BackendName::Cpu),
+                Some(cache.path().to_owned()),
+                Some(cache.path().to_owned()),
+                ReleaseRate::of_machine(None),
+            )
+            .unwrap()
+            .with_device_selection(crate::options::DeviceSelection::AutoMesh {
+                backend: Some(BackendName::Cpu),
+            });
+
+            // Without stored costs, preview must surface PricesPending (never Internal).
+            assert!(
+                matches!(manifest.preview(&catalog), Err(PreviewError::PricesPending { .. })),
+                "{label} preview without measurements must return PricesPending"
+            );
+
+            let selected = crate::planning::select_load_device(&catalog, &manifest).unwrap();
+            crate::execution::store_fixed_costs(&catalog.topology(), &selected.info, cache.path());
+            let preview = manifest
+                .preview(&catalog)
+                .unwrap_or_else(|e| panic!("{label} preview must succeed once measured: {e}"));
+            assert_eq!(preview.devices.len(), 1, "{label} preview must collapse to 1 device");
+            assert_eq!(preview.device, preview.devices[0]);
+        }
     }
 }

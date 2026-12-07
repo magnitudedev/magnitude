@@ -187,8 +187,20 @@ pub fn select_recorded(
     Ok(selected(&topology, &status, release, info, graph_cost))
 }
 
+/// Whether two executors represent the same hardware GPU/CPU model and driver
+/// so stored per-device standing measurements taken on one peer apply
+/// identically to the other.
+pub fn same_device_model(a: &Executor, b: &Executor) -> bool {
+    a.backend() == b.backend()
+        && a.kind() == b.kind()
+        && a.name() == b.name()
+        && a.driver() == b.driver()
+        && a.properties() == b.properties()
+}
+
 /// What `info`'s graphs are priced at from the kernel cache at `root`: the
-/// device's own cost once the measurement job recorded it there, its
+/// device's own cost once the measurement job recorded it there, an identical
+/// peer executor's recorded cost on homogeneous multi-GPU topologies, or its
 /// backend's bound until then and without a cache.
 pub fn graph_pricing(
     topology: &seismic::DeviceTopology,
@@ -198,7 +210,31 @@ pub fn graph_pricing(
     let recorded = match root {
         Some(root) => {
             let records = crate::KernelCache::measurement_records(root);
-            crate::assessment::GraphMemory::stored(topology, info, &records).map_err(PlatformError::Records)?
+            match crate::assessment::GraphMemory::stored(topology, info, &records)
+                .map_err(PlatformError::Records)?
+            {
+                Some(recorded) => Some(recorded),
+                None => {
+                    let unified = topology.shared_ranges_lie_in_device_memory(info);
+                    let mut peer_recorded = None;
+                    for peer in topology.executors() {
+                        if peer.id() == info.id()
+                            || !same_device_model(info, peer)
+                            || topology.shared_ranges_lie_in_device_memory(peer) != unified
+                        {
+                            continue;
+                        }
+                        if let Some(found) =
+                            crate::assessment::GraphMemory::stored(topology, peer, &records)
+                                .map_err(PlatformError::Records)?
+                        {
+                            peer_recorded = Some(found);
+                            break;
+                        }
+                    }
+                    peer_recorded
+                }
+            }
         }
         None => None,
     };

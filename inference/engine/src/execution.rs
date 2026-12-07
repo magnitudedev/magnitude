@@ -233,34 +233,6 @@ fn cost_model_link_curve(
     )
 }
 
-/// Returns `Some(label)` when `definition` contains a decoder sublayer output
-/// form (`PostNorm` / `ScaledPostNorm`) not yet supported by
-/// `ShardedMeshExecutor`, so multi-device selection falls back to `P = 1`
-/// before opening peer links or building sharded graphs.
-fn sharded_mesh_unsupported_output_form(
-    definition: &magnitude_family_contracts::ModelDefinition,
-) -> Option<&'static str> {
-    for block in &definition.decoder.blocks {
-        for sublayer in &block.sublayers {
-            match sublayer.output {
-                magnitude_family_contracts::OutputForm::Residual
-                | magnitude_family_contracts::OutputForm::Scatter
-                | magnitude_family_contracts::OutputForm::BlockCommit => {}
-                magnitude_family_contracts::OutputForm::PostNorm(_) => {
-                    return Some("PostNorm");
-                }
-                magnitude_family_contracts::OutputForm::ScaledPostNorm { .. } => {
-                    return Some("ScaledPostNorm");
-                }
-                magnitude_family_contracts::OutputForm::GatedPostNorm { .. } => {
-                    return Some("GatedPostNorm");
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Ordered candidate device-index groups (`size >= 2`) to probe for
 /// multi-device link curves.
 ///
@@ -363,7 +335,9 @@ pub fn discover_and_measure_group_links(
     selected: &[magnitude_executor::platform::SelectedDevice],
     opened_devices: &[seismic::Device],
 ) -> Result<std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>, LoadError> {
-    if selected.len() < 2 || sharded_mesh_unsupported_output_form(&manifest.definition).is_some() {
+    if selected.len() < 2
+        || crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition).is_some()
+    {
         return Ok(std::collections::BTreeMap::new());
     }
     if opened_devices.len() != selected.len() {
@@ -1908,7 +1882,9 @@ pub(crate) fn load_mesh_domain_in(
     // opening peer links or selecting a multi-device placement so the model
     // cleanly falls back to `P = 1` single-device execution.
     let mut preopened: Option<Vec<seismic::Device>> = None;
-    if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition) {
+    if let Some(unsupported) =
+        crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition)
+    {
         if selected.len() >= 2 || !group_links.is_empty() {
             tracing::info!(
                 output_form = unsupported,
@@ -2377,7 +2353,8 @@ pub(crate) fn search(
                 crate::planning::requested_kv_plan(manifest, &selected[0])
                     .map_err(|e| planning_load_error(e, &selected[0]))?;
             let (opened, group_links) =
-                if let Some(unsupported) = sharded_mesh_unsupported_output_form(&manifest.definition)
+                if let Some(unsupported) =
+                    crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition)
                 {
                     tracing::info!(
                         output_form = unsupported,
@@ -4036,9 +4013,14 @@ pub(crate) fn load_measures(pricing: &LoadPricing) -> Result<magnitude_executor:
         });
     };
     let records = KernelCache::measurement_records(root);
-    // The executor's costs walked once: what the load prices on, and the
-    // part of them the job has points of left, which its requests ask.
-    let walked = magnitude_executor::assessment::ExecutorCosts::stored(pricing.device.topology(), pricing.device.info(), &records);
+    // The executor's costs walked once through the single-owner peer-sharing
+    // lookup (so homogeneous non-primary GPUs reuse their measured peer's
+    // standing costs, matching `planning::plan_banked` and `assessment`).
+    let (_source_info, walked) = crate::assessment::stored_executor_costs_or_peer(
+        pricing.device.topology(),
+        pricing.device.info(),
+        &records,
+    );
     let costs_outstanding = magnitude_executor::assessment::StoredCosts::outstanding_of(&walked);
     let costs = crate::assessment::priced_costs(walked);
     if let Priced::Pending(reason) = &costs {
@@ -4412,13 +4394,35 @@ impl ExecutionManifest {
             .kernel_cache
             .as_deref()
             .ok_or("the load keeps no kernel cache, which holds the machine's figures")?;
-        let selected = crate::planning::select_load_device(catalog, self).map_err(|error| error.to_string())?;
-        let requests = magnitude_executor::assessment::requests::standing(
-            &selected.reading.topology,
-            &selected.info,
-            self.store(),
-        )?;
-        request(root, &selected.identity, &requests)
+        let candidates = if self.device_selection.is_single() {
+            vec![crate::planning::select_load_device(catalog, self).map_err(|error| error.to_string())?]
+        } else {
+            crate::planning::select_mesh_devices(catalog, self).map_err(|error| error.to_string())?
+        };
+        // Request standing figures once per distinct hardware model & memory tier:
+        // identical peers share standing measurements via `same_device_model`,
+        // while heterogeneous secondary GPUs each receive their own standing requests.
+        let mut distinct: Vec<&platform::SelectedDevice> = Vec::with_capacity(candidates.len());
+        for dev in &candidates {
+            let unified = dev.reading.topology.shared_ranges_lie_in_device_memory(&dev.info);
+            let duplicate = distinct.iter().any(|prev| {
+                crate::planning::same_device_model(&prev.info, &dev.info)
+                    && prev.reading.topology.shared_ranges_lie_in_device_memory(&prev.info)
+                        == unified
+            });
+            if !duplicate {
+                distinct.push(dev);
+            }
+        }
+        for selected in distinct {
+            let requests = magnitude_executor::assessment::requests::standing(
+                &selected.reading.topology,
+                &selected.info,
+                self.store(),
+            )?;
+            request(root, &selected.identity, &requests)?;
+        }
+        Ok(())
     }
 }
 
@@ -7056,7 +7060,10 @@ mod tests {
         let sel1 = sel0.clone();
 
         // Standard Residual form is eligible for multi-device.
-        assert_eq!(sharded_mesh_unsupported_output_form(&manifest.definition), None);
+        assert_eq!(
+            crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
+            None
+        );
 
         let hidden = manifest.definition.decoder.hidden;
         let norm = RmsNorm {
@@ -7068,7 +7075,7 @@ mod tests {
         manifest.definition.decoder.blocks[0].sublayers[0].output =
             OutputForm::PostNorm(norm.clone());
         assert_eq!(
-            sharded_mesh_unsupported_output_form(&manifest.definition),
+            crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
             Some("PostNorm")
         );
         let links = discover_and_measure_group_links(
@@ -7082,12 +7089,30 @@ mod tests {
 
         // ScaledPostNorm is also gated before multi-device selection / link probing.
         manifest.definition.decoder.blocks[0].sublayers[0].output = OutputForm::ScaledPostNorm {
-            norm,
+            norm: norm.clone(),
             layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
         };
         assert_eq!(
-            sharded_mesh_unsupported_output_form(&manifest.definition),
+            crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
             Some("ScaledPostNorm")
+        );
+        let links = discover_and_measure_group_links(
+            &catalog,
+            &manifest,
+            &[sel0.clone(), sel1.clone()],
+            &[d0.clone(), d1.clone()],
+        )
+        .unwrap();
+        assert!(links.is_empty(), "ScaledPostNorm must skip multi-device link discovery");
+
+        // GatedPostNorm is also gated before multi-device selection / link probing.
+        manifest.definition.decoder.blocks[0].sublayers[0].output = OutputForm::GatedPostNorm {
+            norm,
+            residual_scale: WeightDescriptor::stored("blk.0.residual_scale.weight", vec![hidden]),
+        };
+        assert_eq!(
+            crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
+            Some("GatedPostNorm")
         );
         let links = discover_and_measure_group_links(
             &catalog,
@@ -7096,7 +7121,7 @@ mod tests {
             &[d0, d1],
         )
         .unwrap();
-        assert!(links.is_empty(), "ScaledPostNorm must skip multi-device link discovery");
+        assert!(links.is_empty(), "GatedPostNorm must skip multi-device link discovery");
     }
 
     #[test]
