@@ -137,20 +137,28 @@ fn attention_prefill_k8v4_prepare<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E
     }
 }
 
-/// Single eligibility predicate governing AMX-BF16 pre-packed K/V panels in
-/// both `pack_kv` and `attend` (matches `attention.seismic`'s `when` guard on
-/// `k_panels`/`v_panels`/`kv_meta` allocation and `pack_kv` launch dispatch).
+/// Eligibility predicate governing BF16 tiled prefill attention and cached-causal
+/// history folding (`kv_meta` destination-range tail) in both `pack_kv` and `attend`
+/// (matches `attention.seismic`'s `when` guard `F == 1 and BF16_TILES == 1 and
+/// dense_bytes(A) == 2` and `attention::attend_rows_inner`'s `amx::available()`).
 #[inline(always)]
-fn prepack_kv_eligible<E: Elements>(form: Form) -> bool {
+fn bf16_tiles_eligible<E: Elements>(form: Form) -> bool {
     form.fresh
         && <E::A as seismic::cpu::Element>::NAME == seismic::cpu::Bf16::NAME
-        && seismic::cpu::amx::amx_bf16_available()
+        && seismic::cpu::amx::available()
+}
+
+/// Eligibility predicate governing hardware Intel AMX-BF16 pre-packed K/V panels
+/// (`k_panels`/`v_panels`/`v_finite`), consumed exclusively by `Bf16TileSession`.
+#[inline(always)]
+fn prepack_kv_eligible<E: Elements>(form: Form) -> bool {
+    bf16_tiles_eligible::<E>(form) && seismic::cpu::amx::amx_bf16_available()
 }
 
 #[inline(always)]
 fn attention_prefill_k8v4_pack_kv<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {
     let form = form(cx);
-    if !prepack_kv_eligible::<E>(form) {
+    if !bf16_tiles_eligible::<E>(form) {
         return;
     }
     const AMX_BLOCK: usize = 128;
@@ -160,52 +168,57 @@ fn attention_prefill_k8v4_pack_kv<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E
     if pos >= m {
         return;
     }
-    let blk = (m - pos).min(AMX_BLOCK);
     let k_blocks = m.div_ceil(AMX_BLOCK);
-    let block_bytes = 256 * w;
-    let panel_off = (kv_head * k_blocks + k_blk) * block_bytes;
-    // SAFETY: prepare wrote all `[KV, M, W]` keys/values; each work item owns
-    // its distinct `(kv_head, k_blk)` slice of `k_panels`, `v_panels`, `kv_meta`.
-    let (k_src, v_src) = unsafe {
-        (
-            cx.scratch_keys().slice::<f32>(4 * (kv_head * m + pos) * w, blk * w),
-            cx.scratch_values().slice::<f32>(4 * (kv_head * m + pos) * w, blk * w),
-        )
-    };
-    let k_dst = unsafe { cx.scratch_k_panels().slice_mut::<u8>(panel_off, block_bytes) };
-    let v_dst = unsafe { cx.scratch_v_panels().slice_mut::<u8>(panel_off, block_bytes) };
-    let v_finite = v_src.iter().all(|v| v.is_finite());
-    seismic::cpu::amx::pack_b_nt_bf16_block(k_src, blk, w, w, k_dst);
-    if v_finite {
-        seismic::cpu::amx::pack_b_nn_bf16_block(v_src, blk, w, w, AMX_BLOCK / 32, v_dst);
+    if seismic::cpu::amx::amx_bf16_available() {
+        let blk = (m - pos).min(AMX_BLOCK);
+        let block_bytes = 256 * w;
+        let panel_off = (kv_head * k_blocks + k_blk) * block_bytes;
+        // SAFETY: prepare wrote all `[KV, M, W]` keys/values; each work item owns
+        // its distinct `(kv_head, k_blk)` slice of `k_panels`, `v_panels`, `kv_meta`.
+        let (k_src, v_src) = unsafe {
+            (
+                cx.scratch_keys().slice::<f32>(4 * (kv_head * m + pos) * w, blk * w),
+                cx.scratch_values().slice::<f32>(4 * (kv_head * m + pos) * w, blk * w),
+            )
+        };
+        let k_dst = unsafe { cx.scratch_k_panels().slice_mut::<u8>(panel_off, block_bytes) };
+        let v_dst = unsafe { cx.scratch_v_panels().slice_mut::<u8>(panel_off, block_bytes) };
+        let v_finite = v_src.iter().all(|v| v.is_finite());
+        seismic::cpu::amx::pack_b_nt_bf16_block(k_src, blk, w, w, k_dst);
+        if v_finite {
+            seismic::cpu::amx::pack_b_nn_bf16_block(v_src, blk, w, w, AMX_BLOCK / 32, v_dst);
+        }
+        unsafe {
+            cx.scratch_kv_meta().slice_mut::<u8>(kv_head * k_blocks + k_blk, 1)[0] = u8::from(v_finite);
+        }
     }
-    unsafe {
-        cx.scratch_kv_meta().slice_mut::<u8>(kv_head * k_blocks + k_blk, 1)[0] = u8::from(v_finite);
-        // Compute the contiguous destination range `[d0, d0 + dest_len)` ONCE
-        // per launch (work item `(0, 0)`) and stash `[d0, dest_len]` as 8 LE
-        // bytes at the tail of `kv_meta` so `attend` work items read it in O(1).
-        if k_blk == 0 && kv_head == 0 {
-            let (d0, dest_len) = if cx.dim_r() > 0 && m > 0 {
-                let destinations = cx.arg_destinations();
-                let d0 = destinations.get([0]);
-                if d0 >= 0 {
-                    let mut len = 1usize;
-                    while len < m
-                        && d0.checked_add(len as i32).is_some_and(|expected| destinations.get([len]) == expected)
-                    {
-                        len += 1;
-                    }
-                    if d0.checked_add(len as i32).is_some() {
-                        (d0, len as i32)
-                    } else {
-                        (-1, 0)
-                    }
+    // Compute the contiguous destination range `[d0, d0 + dest_len)` ONCE
+    // per launch (work item `(0, 0)`) and stash `[d0, dest_len]` as 8 LE
+    // bytes at the tail of `kv_meta` so `attend` work items read it in O(1)
+    // on both Intel AMX-BF16 and AMD Zen 4 AVX-512 BF16.
+    if k_blk == 0 && kv_head == 0 {
+        let (d0, dest_len) = if cx.dim_r() > 0 && m > 0 {
+            let destinations = cx.arg_destinations();
+            let d0 = destinations.get([0]);
+            if d0 >= 0 {
+                let mut len = 1usize;
+                while len < m
+                    && d0.checked_add(len as i32).is_some_and(|expected| destinations.get([len]) == expected)
+                {
+                    len += 1;
+                }
+                if d0.checked_add(len as i32).is_some() {
+                    (d0, len as i32)
                 } else {
                     (-1, 0)
                 }
             } else {
                 (-1, 0)
-            };
+            }
+        } else {
+            (-1, 0)
+        };
+        unsafe {
             let tail = cx.scratch_kv_meta().slice_mut::<u8>(form.heads.kv * k_blocks, 8);
             tail[0..4].copy_from_slice(&d0.to_le_bytes());
             tail[4..8].copy_from_slice(&dest_len.to_le_bytes());
@@ -228,13 +241,14 @@ fn attention_prefill_k8v4_attend<L: Isa, E: Elements>(l: L, cx: &Context<'_, E>,
     let count = size.min(m - first);
     let (visible, fresh, selection) = (cx.arg_visible(), cx.arg_fresh(), cx.arg_selection());
     // Read the contiguous destination range `[d0, d0 + dest_len)` computed once
-    // per launch by `pack_kv` (only when AMX-BF16 pre-packing is active and
-    // history spans exist). Any trailing `visible` span ending at `d0 + f_lo`
-    // inside `[d0, d0 + dest_len)` reads the exact same affine-round-tripped
-    // keys/values staged in `scratch_keys`/`scratch_values` and pre-packed in
-    // `k_panels`/`v_panels`, so folding that suffix into `fresh` unifies
-    // cached-causal sequences into nested fresh prefixes for AMX-BF16.
-    let batch_dest = if r > 0 && m > 0 && prepack_kv_eligible::<E>(form) {
+    // per launch by `pack_kv` whenever BF16 tiled attention is active (Intel
+    // AMX-BF16 or AMD Zen 4 AVX-512 BF16) and history spans exist. Any trailing
+    // `visible` span ending at `d0 + f_lo` inside `[d0, d0 + dest_len)` reads
+    // the exact same affine-round-tripped keys/values staged in `scratch_keys`/
+    // `scratch_values` (and pre-packed in `k_panels`/`v_panels` on AMX-BF16),
+    // so folding that suffix into `fresh` unifies cached-causal sequences into
+    // nested fresh prefixes with bit-identical BF16 reduction boundaries.
+    let batch_dest = if r > 0 && m > 0 && bf16_tiles_eligible::<E>(form) {
         let k_blocks = m.div_ceil(128);
         // SAFETY: `pack_kv` work item `(0, 0)` wrote these 8 bytes before `attend`.
         let tail = unsafe { cx.scratch_kv_meta().slice::<u8>(form.heads.kv * k_blocks, 8) };

@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use magnitude_kernels::dense_expand;
-use seismic::{BackendName, Device, Element, Layout, NativeSpecialization, OperandRecipe, Tensor};
+use seismic::{BackendName, Device, Element, Layout, NativeSpecialization, Tensor};
 use seismic_lang::registry::bf16_round;
 
 /// The CUDA device, opened as every native test opens its devices
@@ -512,8 +512,11 @@ pub fn operand_rows(
     mapping: Mapping,
     format: Option<Format>,
 ) -> (Vec<f32>, Vec<f64>) {
-    if format.is_some_and(|format| format.operands == OperandRecipe::Nvfp4Rows) {
-        (nvfp4_rows(x, k), vec![0.0; x.len()])
+    if let Some(recipe) = format
+        .map(|format| format.operands)
+        .filter(|recipe| recipe.transforms_rows())
+    {
+        (operands::recipe_rows(x, k, recipe), vec![0.0; x.len()])
     } else if mapping.quantizes() {
         quantize(x, k)
     } else {

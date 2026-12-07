@@ -2112,12 +2112,24 @@ fn decode_matches_portable_body_on(device: &Device, encoded: &Encoded) {
 #[test]
 fn verify_rows_attend_their_history_at_every_width() {
     // (label, history spans, store rows, rows per slab)
+    // Store rows are sized from each history's end + `VERIFY_ROWS` so the
+    // widest verify block's destinations always fit in the backing slabs.
     let histories: [(&str, &[(i32, i32)], usize, usize); 5] = [
-        ("8 history rows", &[(0, 8)], 24, 24),
-        ("20 history rows", &[(0, 20)], 36, 36),
-        ("28 history rows", &[(0, 28)], 36, 36),
-        ("two spans over 64-row slabs", &[(0, 70), (75, 150)], 192, 64),
-        ("2100 history rows", &[(0, 2100)], 2112, 64),
+        ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS),
+        ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS),
+        ("28 history rows", &[(0, 28)], 28 + VERIFY_ROWS, 28 + VERIFY_ROWS),
+        (
+            "two spans over 64-row slabs",
+            &[(0, 70), (75, 150)],
+            (150 + VERIFY_ROWS).next_multiple_of(64),
+            64,
+        ),
+        (
+            "2100 history rows",
+            &[(0, 2100)],
+            (2100 + VERIFY_ROWS).next_multiple_of(64),
+            64,
+        ),
     ];
     // Every configuration where other tests sweep them, one per form at
     // Qwen3.6 35B's geometry.

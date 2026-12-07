@@ -268,13 +268,21 @@ impl Weight {
         Form::projection(backend, rows, act.float(), resident)
     }
 
-    /// Rows `x` of `k` as products over this weight take them: as NVFP4
-    /// operands where the registry's recipe of its representation says so.
+    /// Rows `x` of `k` as products over this weight take them: transformed by
+    /// the registry's operand recipe of its representation (`Rounded`,
+    /// `Nvfp4Rows`, `Nvfp4FourOverSixMae`, or `Mxfp8Rows`).
     fn operand_rows(&self, x: &[f32]) -> Vec<f32> {
         let representation = registry::representation(&self.repr.name()).unwrap();
-        let nvfp4 = registry::representation_info(representation).operands
-            == registry::OperandRecipe::Nvfp4Rows;
-        operands::operand_rows(x, self.k, nvfp4)
+        let recipe = registry::representation_info(representation).operands;
+        operands::recipe_rows(x, self.k, recipe)
+    }
+
+    /// [`Self::operand_rows`] together with exact output slack propagated
+    /// through the weight's operand recipe from `rms_row`'s per-element `slack`.
+    fn operand_rows_with_slack(&self, x: &[f32], slack: &[f64]) -> (Vec<f32>, Vec<f64>) {
+        let representation = registry::representation(&self.repr.name()).unwrap();
+        let recipe = registry::representation_info(representation).operands;
+        operands::recipe_rows_with_slack(x, slack, self.k, recipe)
     }
 
     /// The packing bound operand of this weight on `device` and its extent,
@@ -1630,13 +1638,16 @@ fn dense_expand_reference(
     for row in out_rows {
         let source = *row as usize;
         let (x, slack) = rms_row(backend, act, &residual[source * h..(source + 1) * h], norm, eps);
-        let (xg, xu) = (gate.operand_rows(&x), up.operand_rows(&x));
+        let ((xg, sg), (xu, su)) = (
+            gate.operand_rows_with_slack(&x, &slack),
+            up.operand_rows_with_slack(&x, &slack),
+        );
         for n in 0..f {
             let (g, gp) = dot(&xg, gate.row(n));
             let (u, up_products) = dot(&xu, up.row(n));
             let (g, u) = (act.round(g), act.round(u));
-            let gate_error = gate_form.rounded(&gp, act.float(), g) + slack_dot(&slack, gate.row(n));
-            let up_error = up_form.rounded(&up_products, act.float(), u) + slack_dot(&slack, up.row(n));
+            let gate_error = gate_form.rounded(&gp, act.float(), g) + slack_dot(&sg, gate.row(n));
+            let up_error = up_form.rounded(&up_products, act.float(), u) + slack_dot(&su, up.row(n));
             // DeepSeek V4.1's clamp: the gate to (-inf, L], up to [-L, L],
             // before the activation.
             let (g, u) = (g.min(limit), u.clamp(-limit, limit));
@@ -4019,7 +4030,7 @@ fn dense_up_gguf_formats_match_their_portable_body() {
                     let (x, slack) = rms_row(
                         backend, act, &residual[source * h..(source + 1) * h], &norm, 1e-6,
                     );
-                    let x = up.operand_rows(&x);
+                    let (x, slack) = up.operand_rows_with_slack(&x, &slack);
                     for n in 0..f {
                         let (u, products) = dot(&x, up.row(n));
                         let u = act.round(u);
@@ -4100,6 +4111,7 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
             &[("A", registry::dense(DType::BF16)), ("DW", repr.storage())],
             vec![
                 floats(&[rows, h], &residual),
+                floats(&[out_rows.len(), 0], &[]),
                 activations(act, &[out_rows.len(), f], &product),
                 Input::Data(down.oracle()),
                 ints(&[out_rows.len()], &out_rows),
@@ -4378,6 +4390,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
             &[("A", registry::dense(DType::BF16)), ("DW", repr.storage())],
             vec![
                 floats(&[rows, h], &residual),
+                floats(&[out_rows.len(), 0], &[]),
                 activations(act, &[out_rows.len(), f], &product),
                 Input::Data(down.oracle()),
                 ints(&[out_rows.len()], &out_rows),
@@ -4695,7 +4708,7 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             for r in 0..rows {
                 let (x, slack) = rms_row(device.backend(), act, &hidden[r * h..(r + 1) * h], &norm, 1e-6);
                 for wt in &weights {
-                    let x = wt.operand_rows(&x);
+                    let (x, slack) = wt.operand_rows_with_slack(&x, &slack);
                     for n in 0..wt.rows {
                         let (acc, products) = dot(&x, wt.row(n));
                         let value = act.round(acc);
@@ -4941,6 +4954,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                         floats(&[rows, 0], &[]),
                         activations(act, &[rows, nv, w], &gated),
                         Input::Data(out_weight.oracle()),
+                        Input::I32(0),
                         // No scale, no packing bound.
                         floats(&[0], &[]),
                         floats(&[0], &[]),
@@ -5160,7 +5174,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             for r in 0..rows {
                 let (x, slack) = rms_row(device.backend(), act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
                 for (i, wt) in weights.iter().enumerate() {
-                    let x = wt.operand_rows(&x);
+                    let (x, slack) = wt.operand_rows_with_slack(&x, &slack);
                     for n in 0..wt.rows {
                         let (acc, products) = dot(&x, wt.row(n));
                         let value = act.round(acc);
@@ -5343,6 +5357,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                             floats(&[rows, 0], &[]),
                             activations(act, &[rows, q, w], &gated),
                             Input::Data(out_weight.oracle()),
+                            Input::I32(0),
                             // No scale, no packing bound.
                             floats(&[0], &[]),
                             floats(&[0], &[]),
@@ -5544,7 +5559,7 @@ fn scaled_projections_on(device: &Device) {
                 let (mut expected, mut bound) = (Vec::new(), Vec::new());
                 for r in 0..rows {
                     let (x, slack) = rms_row(device.backend(), act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
-                    let x = projection.operand_rows(&x);
+                    let (x, slack) = projection.operand_rows_with_slack(&x, &slack);
                     for n in 0..segments[segment] {
                         let (acc, products) = dot(&x, projection.row(n));
                         let value = act.round(scale * acc);
@@ -5626,6 +5641,7 @@ fn scaled_projections_on(device: &Device) {
                 floats(&[rows, 0], &[]),
                 activations(act, &[rows, heads, width], &gated),
                 Input::Data(output.oracle()),
+                Input::I32(0),
                 floats(&[1], &[SCALE]),
                 // No packing bound.
                 floats(&[0], &[]),
@@ -5952,7 +5968,7 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
                 );
                 features.extend_from_slice(&x);
                 feature_bound.extend_from_slice(&slack);
-                let x = head.operand_rows(&x);
+                let (x, slack) = head.operand_rows_with_slack(&x, &slack);
                 for n in 0..v {
                     let (acc, products) = dot(&x, head.row(n));
                     logits.push(acc);
@@ -6737,7 +6753,7 @@ fn normed_projection_reference(
     let (mut expected, mut bound) = (Vec::new(), Vec::new());
     for r in 0..rows {
         let (normed, slack) = rms_row(backend, act, &x[r * k..(r + 1) * k], norm, epsilon);
-        let normed = weight.operand_rows(&normed);
+        let (normed, slack) = weight.operand_rows_with_slack(&normed, &slack);
         let period = (0..weight.rows.min(PERIOD))
             .map(|n| {
                 let (acc, products) = dot(&normed, weight.row(n));
@@ -6802,9 +6818,12 @@ fn grouped_project_rows_native(
         Some(tall) => statics.with_param("TALL", tall),
         None => statics,
     };
+    // Exact reference form (`INT8 = 0`, `PACK = 0`) matching `Form::projection`'s
+    // exact-operand bound; CPU's default specialization enables `INT8 = 1`
+    // (quantized activations) for `Bf16` weights.
     let specialization = implementation
-        .default_specialization(&statics)
-        .unwrap_or_else(|error| panic!("{:?} grouped default: {error:?}", device.backend()));
+        .reference_specialization(&statics)
+        .unwrap_or_else(|error| panic!("{:?} grouped reference: {error:?}", device.backend()));
     let kernel = declared::prepared(device, &project_rows::native_entry_with(elements()), &specialization).unwrap();
     let out = kernel
         .call(&charges, project_rows::Args {
@@ -6971,6 +6990,47 @@ fn grouped_project_rows_matches_its_portable_body_and_the_per_group_products() {
                         &native,
                         &expected,
                         &bound,
+                    );
+                }
+                // Also verify CPU's default specialization (`INT8 = 1` where
+                // admitted, exercising Q8 / AMX-BF16 / AMX-INT8 grouped paths).
+                if device.backend() == BackendName::Cpu {
+                    let charges = seismic::Charges::tally(&device);
+                    let elements = || project_rows::Elements {
+                        A: act.element(),
+                        W: weight.repr.resident(&device),
+                        Y: Element::f32(),
+                    };
+                    let implementation = seismic::generated::native_offered::<project_rows::Entry>(
+                        &device,
+                        project_rows::native_entry_with(elements()).elements(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let statics = [("G", groups), ("K", k), ("N", n), ("WS", 0), ("WB", 0)]
+                        .into_iter()
+                        .filter(|(name, _)| implementation.implementation().statics.iter().any(|declared| declared == name))
+                        .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(name, value as u64));
+                    let default_spec = implementation
+                        .default_specialization(&statics)
+                        .expect("CPU grouped default");
+                    let out = declared::prepared(&device, &project_rows::native_entry_with(elements()), &default_spec)
+                        .unwrap()
+                        .call(&charges, project_rows::Args {
+                            source: &act_tensor(&device, act, &[rows, groups * k], &source),
+                            weight: &weight.tensor(&device),
+                            weight_scale: &no_scale(&device),
+                            weight_bound: &absent_bound(&device),
+                        })
+                        .unwrap()
+                        .value;
+                    let approx = read_f32(&out);
+                    let err_sq: f32 = expected.iter().zip(&approx).map(|(a, b)| (a - b).powi(2)).sum();
+                    let ref_sq: f32 = expected.iter().map(|v| v.powi(2)).sum();
+                    assert!(
+                        err_sq <= 0.05f32.powi(2) * ref_sq,
+                        "grouped project_rows default {repr:?} M {rows} on Cpu relative error {}",
+                        (err_sq / ref_sq).sqrt()
                     );
                 }
             }

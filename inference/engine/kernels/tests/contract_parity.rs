@@ -959,6 +959,36 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         select_route,
         stands,
         weight_word,
+        attention_rel_bias,
+        block_attn_res_mix,
+        block_attn_res_mix_norm,
+        block_fwht_256,
+        causal_short_conv,
+        draft_select_chain,
+        e4m3,
+        gated_post_norm_residual,
+        head_l2_clip,
+        inkling_head_prep,
+        message_gate_mix,
+        message_gate_mix_norm,
+        mxfp8_row,
+        mxfp8_scale,
+        nvfp4_fouroversix_mae_row,
+        nvfp4_global_for,
+        project_segments,
+        rel_bias_project,
+        rht_sign,
+        rht_splitmix64,
+        rms_concat,
+        rms_concat_project,
+        rnn_markov_gate,
+        routed_down_norm_combine,
+        routed_expert_norm,
+        routed_own_routes,
+        routed_own_sources,
+        routed_up_part,
+        select_unit_segments,
+        up_choice,
     );
 
     let module = magnitude_kernels::module().expect("bundle decodes cleanly");
@@ -1870,8 +1900,9 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     assert_eq!(param_value(&floor_k8v4, "QREG"), 0);
 
     // CUDA dense attention_decode (W=128 DFlash2): uses MATRIX=0 vector form
-    // with 4x-narrower PARTS rather than register-spilling MATRIX=1 defaults;
-    // W=256 dense uses MATRIX=1 with WARPS=2, COLUMNS=4, QREG=0.
+    // rather than register-spilling MATRIX=1 defaults; W=256 dense uses
+    // MATRIX=1 with WARPS=2, COLUMNS=4, QREG=0. Both follow `KV * PARTS >=
+    // 2 * device.units` (`PARTS=192` at `KV=2, units=170`).
     let dflash_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_100k),
@@ -1900,7 +1931,7 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     .expect("CUDA W=128 attention_decode defaults resolve");
     assert_eq!(param_value(&dflash_dense, "MATRIX"), 0);
     assert_eq!(param_value(&dflash_dense, "WARPS"), 4);
-    assert_eq!(param_value(&dflash_dense, "PARTS"), 24);
+    assert_eq!(param_value(&dflash_dense, "PARTS"), 192);
 
     let wide_dense = magnitude_kernels::attention_decode::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1932,7 +1963,7 @@ fn canonical_decode_defaults_avoid_reg_spill_and_multi_trap() {
     assert_eq!(param_value(&wide_dense, "WARPS"), 2);
     assert_eq!(param_value(&wide_dense, "COLUMNS"), 4);
     assert_eq!(param_value(&wide_dense, "QREG"), 0);
-    assert_eq!(param_value(&wide_dense, "PARTS"), 96);
+    assert_eq!(param_value(&wide_dense, "PARTS"), 192);
 
     // Metal k8v4 (G=8, W=256): defaults TOKENS=2 with MATRIX=1 so M>=2 verify
     // skips `partial_multi` and packs 2 rows per TG; wide G=16 keeps TOKENS=1.
