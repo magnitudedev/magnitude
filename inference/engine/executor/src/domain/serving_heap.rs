@@ -703,6 +703,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(Followed::Holds);
         };
+        // Clear any per-tier growth-refusal latch invalidated by synchronous
+        // bank/table reclaim since the refusal was recorded.
+        for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
+            if self.growth_refused[tier.index()]
+                .is_some_and(|refusal| refusal.reclaim_epoch != bank.reclaim_epoch(tier))
+            {
+                self.growth_refused[tier.index()] = None;
+            }
+        }
         // Clear any prior gap request before re-deriving; `grow_expert_bank`
         // sets it again only if this flight boundary still needs a quiet gap
         // to release `IdleClass` (`CacheKind::GraphSlots`).
@@ -727,6 +736,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 |tier| self.resources.ledgers().of(tier),
                 &self.growth_refused,
                 &self.last_grow_seconds,
+                self.idle_class.bytes(),
             )
         })
     }
@@ -803,39 +813,30 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .into_iter()
                 .find(|t| t.holding == holding)
                 .map_or(0, |t| (t.charge)(to).saturating_sub((t.charge)(t.at)));
-            let free_headroom = match tier {
-                crate::planning::BankTier::Host => est.pinned_free(),
-                crate::planning::BankTier::Bank => est.bank_free(),
-            }
-            .saturating_sub(est.guarantee())
-            .saturating_add(est.cache_of(CacheKind::Spare));
-            if target_bytes > free_headroom {
-                if est.cache_of(CacheKind::GraphSlots) > 0
-                    && self.idle_class.bytes() > 0
-                    && est.graph_slots_yield_to_bank()
-                {
-                    let Some(quiet) = self.quiet() else {
-                        self.wants_idle_class_gap = true;
-                        return Ok(BankStep::Deferred);
-                    };
-                    self.wants_idle_class_gap = false;
-                    if Self::release_idle_class_slots(
-                        &self.family,
-                        &mut self.resources,
-                        &mut self.idle_class,
-                        &mut self.served,
-                        Some(quiet),
-                        slot_wake,
-                    )? {
-                        return Ok(BankStep::Deferred);
-                    }
+            if growth_releases_idle_class(holding, tier, target_bytes, &est, self.idle_class.bytes()) {
+                let Some(quiet) = self.quiet() else {
+                    self.wants_idle_class_gap = true;
+                    return Ok(BankStep::Deferred);
+                };
+                self.wants_idle_class_gap = false;
+                if Self::release_idle_class_slots(
+                    &self.family,
+                    &mut self.resources,
+                    &mut self.idle_class,
+                    &mut self.served,
+                    Some(quiet),
+                    slot_wake,
+                )? {
+                    return Ok(BankStep::Deferred);
                 }
             }
         }
+        let start_reclaim_epoch = bank.reclaim_epoch(bank.holding_storage(holding)?);
         let step = bank.grow(self.resources.ledgers(), holding, to, wake)?;
         if let BankStep::Begun(tier) = step {
             self.resize_held.begin(tier, started);
             self.growth_refused[tier.index()] = None;
+            self.growth_reclaim_epoch[tier.index()] = Some(start_reclaim_epoch);
             self.last_grow_seconds[tier.index()] = started.elapsed().as_secs_f64();
         }
         Ok(step)
@@ -1774,6 +1775,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 }
 
+/// Whether growing `holding` on `tier` by `target_bytes` will first release
+/// retired `IdleClass` (`CacheKind::GraphSlots`) buffers before allocating new
+/// bank blocks.
+///
+/// Single owner shared by [`allow_bank_grow`] (so a standing [`GrowthRefusal`]
+/// latch reopens only when `IdleClass` eviction is genuinely actionable, never
+/// spinning) and [`ExecutorDomain::grow_expert_bank`] (which performs that
+/// eviction).
+fn growth_releases_idle_class(
+    holding: BankHolding,
+    tier: crate::planning::BankTier,
+    target_bytes: u64,
+    est: &crate::memory::ledger::Estimate,
+    idle_class_bytes: u64,
+) -> bool {
+    let eligible = matches!(
+        (holding, tier),
+        (BankHolding::Experts, crate::planning::BankTier::Bank)
+            | (BankHolding::Host, crate::planning::BankTier::Host)
+    );
+    if !eligible || idle_class_bytes == 0 {
+        return false;
+    }
+    let free_headroom = match tier {
+        crate::planning::BankTier::Host => est.pinned_free(),
+        crate::planning::BankTier::Bank => est.bank_free(),
+    }
+    .saturating_sub(est.guarantee())
+    .saturating_add(est.cache_of(CacheKind::Spare));
+    target_bytes > free_headroom
+        && est.cache_of(CacheKind::GraphSlots) > 0
+        && est.graph_slots_yield_to_bank()
+}
+
 /// Choose the next eligible resize toward `derived` targets: the first shrink
 /// unconditionally, else the first growth passing [`allow_bank_grow`].
 fn select_bank_move<'a>(
@@ -1781,6 +1816,7 @@ fn select_bank_move<'a>(
     ledger_of: impl Fn(crate::planning::BankTier) -> &'a crate::memory::ledger::Ledger,
     growth_refused: &[Option<super::GrowthRefusal>; crate::planning::BankTier::COUNT],
     last_grow_seconds: &[f64; crate::planning::BankTier::COUNT],
+    idle_class_bytes: u64,
 ) -> Option<(BankHolding, BankMove)> {
     let mut first_grow = None;
     for &(target, slots) in derived {
@@ -1795,6 +1831,7 @@ fn select_bank_move<'a>(
                         ledger_of(target.tier),
                         growth_refused[target.tier.index()].as_ref(),
                         last_grow_seconds[target.tier.index()],
+                        idle_class_bytes,
                     )
                 {
                     first_grow = Some((target.holding, mv));
@@ -1820,6 +1857,7 @@ fn allow_bank_grow(
     ledger: &crate::memory::ledger::Ledger,
     growth_refused: Option<&super::GrowthRefusal>,
     grow_pause_seconds: f64,
+    idle_class_bytes: u64,
 ) -> bool {
     let sat = target.shape.saturation_slots();
     let gained = (target.charge)(to).saturating_sub((target.charge)(target.at));
@@ -1845,7 +1883,9 @@ fn allow_bank_grow(
         let released = refusal.allocated.saturating_sub(est.allocated()) >= unit;
         let free_grew = free_now.saturating_sub(refusal.free) >= unit;
         let budget_grew = budget_now.saturating_sub(refusal.budget) >= unit;
-        if !released && !free_grew && !budget_grew {
+        let will_release_idle_class =
+            growth_releases_idle_class(target.holding, target.tier, gained, &est, idle_class_bytes);
+        if !released && !free_grew && !budget_grew && !will_release_idle_class {
             return false;
         }
     }

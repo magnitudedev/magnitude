@@ -205,6 +205,10 @@ pub(crate) struct ExpertBank {
     /// Single-owner device-VRAM mirror of `policy`, `tier`, and `map` words
     /// `0..5` on discrete CUDA (`None` on unified-memory / non-CUDA backends).
     mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
+    /// Per-tier monotonic counter incremented whenever synchronous cache
+    /// reclaim (`ExpertBank::reclaim` or `TableReclaimer::reclaim`) returns
+    /// blocks to the OS outside `advance_expert_bank`.
+    reclaim_epoch: [std::sync::atomic::AtomicU64; crate::planning::BankTier::COUNT],
 }
 
 /// The threads a bank's resizes keep busy beside decode: the host tier's
@@ -274,6 +278,16 @@ impl ExpertBank {
     /// The plan the bank opened with.
     pub fn plan(&self) -> &ExpertBankPlan {
         &self.plan
+    }
+
+    /// Record that synchronous cache reclaim returned blocks on `tier` to the OS.
+    pub(super) fn note_reclaimed(&self, tier: crate::planning::BankTier) {
+        self.reclaim_epoch[tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Current synchronous-reclaim epoch for `tier`.
+    pub(super) fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
+        self.reclaim_epoch[tier.index()].load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A tier copy takes `blocks` from now on (`assessment::TierCopyCosts`,

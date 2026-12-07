@@ -907,6 +907,7 @@ struct GrowthRefusal {
     allocated: u64,
     free: u64,
     budget: u64,
+    reclaim_epoch: u64,
 }
 /// Native executor with no erased stage or executor type parameters. The
 /// accepted map is vacant while that request's advance is in flight.
@@ -1030,6 +1031,11 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// preventing repeated failing allocation calls until memory is released or
     /// `free`/`budget` genuinely increases by at least one block unit.
     growth_refused: [Option<GrowthRefusal>; crate::planning::BankTier::COUNT],
+    /// Per-tier `ElasticBank::reclaim_epoch` captured when a bank growth began
+    /// on that tier, so [`Self::advance_expert_bank`] detects synchronous
+    /// reclaim that ran while the growth was in flight (or stopped it) and
+    /// never latches a stale refusal with the post-reclaim epoch.
+    growth_reclaim_epoch: [Option<u64>; crate::planning::BankTier::COUNT],
     /// Observed one-time wall-time pause (seconds) of the most recent bank
     /// growth per tier, used to amortize partial-grow admission against the
     /// ledger's `CacheKind::Bank` `Value::seconds_per_byte`.
@@ -3926,6 +3932,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             resize_held: ResizeHeld::default(),
             shrink_step: false,
             growth_refused: [None; crate::planning::BankTier::COUNT],
+            growth_reclaim_epoch: [None; crate::planning::BankTier::COUNT],
             last_grow_seconds: [0.0; crate::planning::BankTier::COUNT],
             running_release: None,
             _owner: owner,

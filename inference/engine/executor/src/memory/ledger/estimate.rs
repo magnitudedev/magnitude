@@ -822,6 +822,13 @@ impl Estimate {
     /// the growth does not double-count itself while still deducting all
     /// competing unrelated unbacked commitments. Delegates to the single-owner
     /// [`Self::unwired_uma_incremental_headroom`].
+    ///
+    /// Does not check `self.read.grows`: `Boundary::admits_growth()` is a
+    /// between-growth gate enforced before starting a resize, whereas an
+    /// in-progress multi-slot growth's own `live_allocated` delta opens
+    /// `Boundary::step` (flipping `read.grows` false) while slots are still
+    /// backing. Per-slot pressure, immediate supply, grant, and standing `cap`
+    /// remain enforced on every slot.
     pub fn live_uma_bank_headroom(
         &self,
         sample: &seismic::HostSample,
@@ -829,9 +836,6 @@ impl Estimate {
         remaining_non_bank_load: u64,
         self_reserved_unbacked: u64,
     ) -> u64 {
-        if !self.read.grows {
-            return 0;
-        }
         self.unwired_uma_incremental_headroom(
             Reading::host(sample).with_dedicated(self.read.dedicated).immediate_supply(),
             sample.pressure,
@@ -846,22 +850,25 @@ impl Estimate {
     /// GPU host store (Apple Silicon Metal `HostGrant::Wired`), evaluated
     /// against a fresh `sample` taken before each OS block on the resize
     /// thread:
-    /// - vetoes optional growth when `!self.read.grows` or while macOS reports
-    ///   `Warn` / `Critical` memory pressure;
+    /// - vetoes optional growth while macOS reports `Warn` / `Critical` memory
+    ///   pressure;
     /// - preserves immediate host headroom (`pinned_headroom`, subtracting any
     ///   new OS compression/swap-out savings `sample.evicted_anon -
     ///   self.read.evicted_anon` so XNU compressor refills during growth never
     ///   create phantom room) and competing unbacked ledger commitments;
     /// - bounds by both the live wired ceiling (`limit - wire_count -
     ///   execution_reserve - unit`) and any standing boundary `cap`.
+    ///
+    /// Does not check `self.read.grows`: `Boundary::admits_growth()` is a
+    /// between-growth gate enforced before starting a resize, whereas an
+    /// in-progress multi-slot growth's own `live_allocated` delta opens
+    /// `Boundary::step` (flipping `read.grows` false) inside macOS's 1 s
+    /// `host_statistics64` window.
     pub fn live_wired_bank_headroom(
         &self,
         sample: &seismic::HostSample,
         self_reserved_unbacked: u64,
     ) -> u64 {
-        if !self.read.grows {
-            return 0;
-        }
         if matches!(
             sample.pressure,
             Some(seismic::PressureLevel::Warn | seismic::PressureLevel::Critical)

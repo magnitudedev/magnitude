@@ -556,6 +556,7 @@ impl ExpertBank {
             transport,
             decode_reactor,
             mirror,
+            reclaim_epoch: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
         };
         let bank = Arc::new(bank);
         if let Some(reactor) = &bank.decode_reactor {

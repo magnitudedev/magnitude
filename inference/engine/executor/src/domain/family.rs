@@ -190,6 +190,13 @@ pub trait ElasticBank {
         0
     }
 
+    /// Monotonic per-tier counter incremented whenever synchronous cache
+    /// reclaim returns blocks on `tier` to the OS outside `advance_expert_bank`.
+    fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
+        let _ = tier;
+        0
+    }
+
     /// The bank's streamed layers, each priced by its `lines`, which its
     /// decode is priced on.
     fn streamed_layers(&self, lines: std::sync::Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers;

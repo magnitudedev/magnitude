@@ -1226,7 +1226,8 @@ pub struct TestFamily {
 /// none of its `steps` runs.
 pub struct FakeBank {
     slots: Arc<seismic::SlabTensor>,
-    resize: std::sync::Mutex<FakeResize>,
+    resize: Arc<std::sync::Mutex<FakeResize>>,
+    reclaim_epoch: Arc<[std::sync::atomic::AtomicU64; crate::planning::BankTier::COUNT]>,
     pub(crate) decode: Option<magnitude_cost_model::LiveDecode>,
     pub(crate) steps: std::sync::atomic::AtomicUsize,
     /// A host tier's slots and the most it holds (none without a tier),
@@ -1294,7 +1295,9 @@ enum FakeResize {
 
 struct FakeBankReclaimer {
     slots: Arc<seismic::SlabTensor>,
+    resize: Arc<std::sync::Mutex<FakeResize>>,
     host: Arc<std::sync::atomic::AtomicU64>,
+    reclaim_epoch: Arc<[std::sync::atomic::AtomicU64; crate::planning::BankTier::COUNT]>,
     cache: std::sync::Weak<crate::experts::cache::BankCache>,
     tier: crate::planning::BankTier,
 }
@@ -1310,6 +1313,20 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
         };
         match self.tier {
             crate::planning::BankTier::Bank => {
+                // Mirror `ExpertBank::reclaim`: stop any in-flight growth into
+                // `Stopped` before freeing blocks and advancing `reclaim_epoch`.
+                {
+                    let mut resize = self.resize.lock().unwrap();
+                    if let FakeResize::Prepared { to, before: (_, from) } = *resize {
+                        if to > from {
+                            *resize = FakeResize::Stopped(from);
+                            cache.settle(&BankResized::Stopped {
+                                holding: crate::BankHolding::Experts,
+                                at: from,
+                            });
+                        }
+                    }
+                }
                 let row = self.slots.pool().granule();
                 let backed = self.slots.backed();
                 let at = backed.len() as u64;
@@ -1332,7 +1349,10 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                 })?;
                 match returned {
                     0 => Err(ReclaimError::AtFloor),
-                    n => Ok(n),
+                    n => {
+                        self.reclaim_epoch[self.tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
+                        Ok(n)
+                    }
                 }
             }
             crate::planning::BankTier::Host => {
@@ -1344,6 +1364,7 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                 let to = at - dropped;
                 self.host.store(to, std::sync::atomic::Ordering::Release);
                 cache.changes().clone().back(|_| cache.fit(crate::BankHolding::Host, to));
+                self.reclaim_epoch[self.tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
                 Ok(dropped)
             }
         }
@@ -1353,14 +1374,18 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
 impl FakeBank {
     pub fn new(slots: seismic::SlabTensor, changes: std::sync::Arc<crate::memory::ledger::Changes>) -> Self {
         let slots = Arc::new(slots);
+        let resize = Arc::new(std::sync::Mutex::new(FakeResize::Idle));
         let host = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reclaim_epoch = Arc::new(std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)));
         let cache = Arc::new(crate::experts::cache::BankCache::new(changes));
         for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
             cache.set_reclaimer(
                 tier,
                 Arc::new(FakeBankReclaimer {
                     slots: Arc::clone(&slots),
+                    resize: Arc::clone(&resize),
                     host: Arc::clone(&host),
+                    reclaim_epoch: Arc::clone(&reclaim_epoch),
                     cache: Arc::downgrade(&cache),
                     tier,
                 }),
@@ -1368,7 +1393,8 @@ impl FakeBank {
         }
         Self {
             slots,
-            resize: std::sync::Mutex::new(FakeResize::Idle),
+            resize,
+            reclaim_epoch,
             decode: None,
             steps: std::sync::atomic::AtomicUsize::new(0),
             host,
@@ -1712,6 +1738,10 @@ impl ElasticBank for FakeBank {
     /// No residency change: stays at regime epoch 0.
     fn regime_epoch(&self) -> u64 {
         0
+    }
+
+    fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
+        self.reclaim_epoch[tier.index()].load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Its one streamed layer of 4 experts, each step routing 4, on the

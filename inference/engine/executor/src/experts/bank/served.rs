@@ -85,7 +85,10 @@ impl CacheReclaimer for TableReclaimer {
             })?;
         match returned {
             0 => Err(ReclaimError::AtFloor),
-            n => Ok(n),
+            n => {
+                bank.note_reclaimed(tier);
+                Ok(n)
+            }
         }
     }
 }
@@ -630,6 +633,10 @@ impl ElasticBank for ServedBank {
 
     fn structural_regime_epoch(&self) -> u64 {
         self.bank.watcher.shared().structural_regime_epoch()
+    }
+
+    fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
+        self.bank.reclaim_epoch(tier)
     }
 
     fn streamed_layers(&self, lines: Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers {

@@ -1775,7 +1775,10 @@ impl ExpertBank {
         }
         match total_returned {
             0 => Err(ReclaimError::AtFloor),
-            n => Ok(n),
+            n => {
+                self.note_reclaimed(tier);
+                Ok(n)
+            }
         }
     }
 }
@@ -2028,7 +2031,7 @@ mod rise_gate_tests {
             seismic::StoreIdentity::HostRam,
             Arc::new(LoadShape { stores: Vec::new() }),
         );
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
+        let pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
         let s0 = sample_at(t0, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
         ledger.read(ledger.sampled(t0), Reading::unified(&s0, WORKING_SET));
         let t1 = t0 + Duration::from_secs(1);
@@ -2060,5 +2063,39 @@ mod rise_gate_tests {
             seismic::PressureLevel::Normal,
         );
         assert_eq!(est.live_wired_bank_headroom(&near_wired, 0), SLOT);
+
+        // 5. Mid-growth `live_allocated` delta inside macOS's 1 s `host_statistics64`
+        //    cache window opens `Boundary::step` (`admits_growth() == false`), which
+        //    gates starting a *new* growth (`grow_room`), but MUST NOT self-abort
+        //    this already-running multi-slot growth with `0 bytes` headroom.
+        ledger
+            .change(|_| pool.blocks.take(&pool.blocks.change(), SLOT, seismic::memory::Wiring::Wired))
+            .expect("slot backing fits");
+        let t_mid = t1 + Duration::from_millis(100);
+        let mut s_mid = sample_at(
+            t_mid,
+            (20 * GIB - SLOT) as i64,
+            0,
+            20 * GIB + SLOT,
+            seismic::PressureLevel::Normal,
+        );
+        // Stale 1 s `host_statistics64` window: `counted.at` stays at `t1`.
+        s_mid.counted.at = t1;
+        ledger.read(ledger.sampled(t_mid), Reading::unified(&s_mid, WORKING_SET));
+        let est_mid = ledger.estimate();
+        // Between-growth gate is closed while the step is open...
+        assert_eq!(est_mid.grow_room(), SLOT, "open step must still gate starting a new growth at current holdings");
+        // ...but the in-progress per-slot guard still admits safe headroom.
+        assert_eq!(
+            est_mid.live_wired_bank_headroom(&s_mid, 0),
+            20 * GIB - SLOT - RESERVE,
+            "in-progress multi-slot growth must not self-abort on its own open Boundary::step"
+        );
+        // Genuine pressure and compression guards remain enforced during the open step.
+        let mut warn_mid = s_mid.clone();
+        warn_mid.pressure = Some(seismic::PressureLevel::Warn);
+        assert_eq!(est_mid.live_wired_bank_headroom(&warn_mid, 0), 0);
+        ledger.change(|_| pool.blocks.freed(&pool.blocks.change(), SLOT, seismic::memory::Wiring::Wired));
+        drop(pool);
     }
 }
