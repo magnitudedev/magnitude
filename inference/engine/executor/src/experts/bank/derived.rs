@@ -404,11 +404,7 @@ pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> 
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
                 (estimate.pinned_hold_room(), estimate.pinned_grow_room(), limit)
             } else {
-                let budget = if estimate.wired_limit().is_some() {
-                    estimate.pinned_budget()
-                } else {
-                    estimate.budget()
-                };
+                let budget = estimate.bank_budget();
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
                 let grow_room = if estimate.is_unwired_unified_host() {
                     let planned = members.iter().map(|target| target.prefill_reserve).max().unwrap_or(0);
@@ -418,7 +414,7 @@ pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> 
                 };
                 (estimate.hold_room(), grow_room, limit)
             };
-            let external_over = estimate.held().saturating_sub(limit);
+            let external_over = estimate.held_non_yielding().saturating_sub(limit);
             let slots = shared_targets_with_pressure(hold_room, grow_room, external_over, &shapes);
             members.into_iter().zip(slots).collect::<Vec<_>>()
         })

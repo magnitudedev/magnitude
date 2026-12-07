@@ -5908,12 +5908,11 @@ impl ShardedRank {
                         && self.bank.is_some()
                         && block_handle.bank.is_some();
                     let use_unified = is_streamed
-                        && crate::experts::decode_dma_enabled(self.device.backend())
                         && rows <= magnitude_kernels::constants::VERIFY_ROWS
                         && self
                             .bank
                             .as_ref()
-                            .is_some_and(|b| !b.plan().whole());
+                            .is_some_and(|b| b.plan().decode_dma(self.device.backend()) && !b.plan().whole());
                     let force_branch_zeros =
                         self.bar.is_some() || streams_geom.is_some() || is_streamed;
 

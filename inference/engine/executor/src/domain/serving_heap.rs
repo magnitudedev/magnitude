@@ -798,8 +798,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .map_or(0, |t| (t.charge)(to).saturating_sub((t.charge)(t.at)));
             let free_headroom = match tier {
                 crate::planning::BankTier::Host => est.pinned_free(),
-                crate::planning::BankTier::Bank if est.wired_limit().is_some() => est.pinned_free(),
-                crate::planning::BankTier::Bank => est.free(),
+                crate::planning::BankTier::Bank => est.bank_free(),
             }
             .saturating_sub(est.guarantee())
             .saturating_add(est.cache_of(CacheKind::Spare));
@@ -1828,11 +1827,9 @@ fn allow_bank_grow(
     }
     if let Some(refusal) = growth_refused {
         let unit = target.shape.block_bytes().max(1);
-        let pinned_or_wired = target.tier == crate::planning::BankTier::Host || est.wired_limit().is_some();
-        let (free_now, budget_now) = if pinned_or_wired {
-            (est.pinned_free(), est.pinned_budget())
-        } else {
-            (est.free(), est.budget())
+        let (free_now, budget_now) = match target.tier {
+            crate::planning::BankTier::Host => (est.pinned_free(), est.pinned_budget()),
+            crate::planning::BankTier::Bank => (est.bank_free(), est.bank_budget()),
         };
         let released = refusal.allocated.saturating_sub(est.allocated()) >= unit;
         let free_grew = free_now.saturating_sub(refusal.free) >= unit;
