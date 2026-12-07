@@ -1,4 +1,9 @@
-import type { AcnRegistration } from '@magnitudedev/acn-protocol'
+export interface AcnRegistration {
+  readonly url: string
+  readonly version: string
+  readonly pid: number
+  readonly timestamp: number
+}
 
 export type {
   AcnDisplayViewIntrospection,
