@@ -171,10 +171,14 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer seismic_uvec
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer seismic_uvec4 { uvec4 v; };
 
 // Conversions. bf16 rounds to nearest even in integer code (NaN becomes the
-// canonical 0x7fff, as CUDA's cvt.rn.bf16.f32). fp16 conversions round by the
-// module's RTE mode where the device has fp16 arithmetic, and otherwise in
-// integer code to nearest even with subnormals preserved (the CPU library's
-// `f32_to_f16` and `f16_to_f32`). `seismic_f16_decode` is the exact integer
+// canonical 0x7fff, as CUDA's cvt.rn.bf16.f32). fp16 decodes use Vulkan 1.0
+// core `unpackHalf2x16` when the device lacks fp16 arithmetic (exact over all
+// 65,536 halves including subnormals, +/-0, Inf and NaN without requiring
+// `shaderFloat16`, avoiding branching bit manipulation in GEMM/attention inner
+// loops), while fp16 encodes round by the module's RTE mode where the device
+// has fp16 arithmetic and otherwise in integer code to nearest even with
+// subnormals preserved (since GLSL `packHalf2x16` allows RTZ, e.g.
+// `v_cvt_pkrtz_f16_f32` on RADV). `seismic_f16_decode` is the exact integer
 // decode on every device: an in-register round trip
 // (`seismic_f16_decode(seismic_f32_to_f16(x))`) uses it, because a hardware
 // encode-decode pair is a pair of conversions the driver may fold, leaving
@@ -214,35 +218,24 @@ uint16_t seismic_f32_to_f16(float value) {
 }
 #else
 float seismic_f16_to_f32(uint16_t value) {
-    return seismic_f16_decode(value);
+    return unpackHalf2x16(uint(value)).x;
 }
 uint16_t seismic_f32_to_f16(float value) {
     const uint bits = floatBitsToUint(value);
     const uint sign = (bits >> 16) & 0x8000u;
-    const int exponent = int((bits >> 23) & 0xffu);
-    const uint mantissa = bits & 0x7fffffu;
-    if (exponent == 0xff)
-        return uint16_t(sign | 0x7c00u | (mantissa == 0u ? 0u : 0x200u | (mantissa >> 13)));
-    const int unbiased = exponent - 127;
-    if (unbiased > 15)
-        return uint16_t(sign | 0x7c00u);
-    if (unbiased >= -14) {
-        // Normal half: round the 13 dropped mantissa bits to nearest even.
-        const uint kept = (uint(unbiased + 15) << 10) | (mantissa >> 13);
-        const uint dropped = mantissa & 0x1fffu;
-        const bool up = dropped > 0x1000u || (dropped == 0x1000u && (kept & 1u) != 0u);
-        return uint16_t(sign | (kept + uint(up)));
-    }
-    if (unbiased < -25)
-        return uint16_t(sign);
-    // Subnormal half: the implicit bit joins the mantissa.
-    const uint full = mantissa | 0x800000u;
-    const uint shift = uint(-unbiased - 1);
-    const uint kept = full >> shift;
-    const uint dropped = full & ((1u << shift) - 1u);
-    const uint midpoint = 1u << (shift - 1u);
-    const bool up = dropped > midpoint || (dropped == midpoint && (kept & 1u) != 0u);
-    return uint16_t(sign | (kept + uint(up)));
+    const uint mag = bits & 0x7fffffffu;
+    // Branchless IEEE-754 RTE conversion (normals, subnormals, +/-0, Inf, NaN).
+    // For |value| < 2^-14 (all normal fp32 above 2^-25, or tiny values rounding
+    // to 0), adding 0.5 (2^-1, ULP = 2^-24, even LSB) rounds once under fp32
+    // RTE directly to the exact half subnormal significand (or 0x0400 = 2^-14
+    // when it carries into the smallest normal half).
+    const uint sub = floatBitsToUint(uintBitsToFloat(mag) + 0.5) - 0x3f000000u;
+    const uint norm = ((mag - 0x38000000u) + 0xfffu + ((mag >> 13) & 1u)) >> 13;
+    const uint nan = 0x7e00u | ((mag & 0x7fffffu) >> 13);
+    uint body = mag < 0x38800000u ? sub : norm;
+    body = mag >= 0x477ff000u ? 0x7c00u : body;
+    body = mag > 0x7f800000u ? nan : body;
+    return uint16_t(sign | body);
 }
 #endif
 
@@ -258,7 +251,7 @@ vec2 seismic_unpack_bf16x2(uint pair) {
     return vec2(uintBitsToFloat(pair << 16), uintBitsToFloat(pair & 0xffff0000u));
 }
 vec2 seismic_unpack_f16x2(uint pair) {
-    return vec2(seismic_f16_to_f32(uint16_t(pair & 0xffffu)), seismic_f16_to_f32(uint16_t(pair >> 16)));
+    return unpackHalf2x16(pair);
 }
 
 // Exact integer helpers of the correctly rounded operations below.

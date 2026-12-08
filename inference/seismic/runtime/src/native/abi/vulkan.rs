@@ -493,16 +493,21 @@ void main() {
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer words_t { uint64_t w[]; };
 void halves() {
-    // [count][count f32 in][count * 2 out]: the f16 of input i, and the f32
-    // of half i & 0xffff.
+    // [count][count f32 in][count * 3 out]: the f16 of input i, the f32 of
+    // half i & 0xffff, and the high half of seismic_unpack_f16x2 on a pair
+    // combining (i & 0xffff) with ((i ^ 0x5a5au) & 0xffff).
     const uint64_t base = words_t(seismic_arguments).w[0];
     const uint count = seismic_u32(base)[0].v;
     const uint i = gl_GlobalInvocationID.x;
     if (i >= count)
         return;
     seismic_u32 data = seismic_u32(base + 4ul);
-    data[count + 2u * i].v = uint(seismic_f32_to_f16(uintBitsToFloat(data[i].v)));
-    data[count + 2u * i + 1u].v = floatBitsToUint(seismic_f16_to_f32(uint16_t(i & 0xffffu)));
+    const uint lo = i & 0xffffu;
+    const uint hi = (i ^ 0x5a5au) & 0xffffu;
+    const vec2 pair = seismic_unpack_f16x2(lo | (hi << 16));
+    data[count + 3u * i].v = uint(seismic_f32_to_f16(uintBitsToFloat(data[i].v)));
+    data[count + 3u * i + 1u].v = floatBitsToUint(seismic_f16_to_f32(uint16_t(lo)));
+    data[count + 3u * i + 2u].v = floatBitsToUint(pair.x == seismic_f16_to_f32(uint16_t(lo)) || (isnan(pair.x) && isnan(seismic_f16_to_f32(uint16_t(lo)))) ? pair.y : uintBitsToFloat(0xdeadbeefu));
 }
 void main() {
     halves();
@@ -582,7 +587,7 @@ void main() {
         for input in &inputs {
             bytes.extend_from_slice(&input.to_le_bytes());
         }
-        let total = bytes.len() + inputs.len() * 8;
+        let total = bytes.len() + inputs.len() * 12;
         let data = device.allocate(total as u64, 256, &own).expect("allocation");
         device.write(&data, 0, &bytes).expect("upload");
         let mut batch = DirectBatch::new(&device).expect("batch");
@@ -601,7 +606,7 @@ void main() {
             .commit()
             .and_then(|submission| submission.finish())
             .expect("run");
-        let mut results = vec![0u8; inputs.len() * 8];
+        let mut results = vec![0u8; inputs.len() * 12];
         device
             .read(&data, bytes.len() as u64, &mut results)
             .expect("download");
@@ -611,18 +616,26 @@ void main() {
         let mut failures = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let expected = u32::from(f32_to_f16(f32::from_bits(*input)));
-            if word(2 * index) != expected {
+            if word(3 * index) != expected {
                 failures.push(format!(
                     "f32_to_f16({input:#010x}): expected {expected:#06x}, got {:#06x}",
-                    word(2 * index)
+                    word(3 * index)
                 ));
             }
             let half = (index & 0xffff) as u16;
             let expected = f16_to_f32(half).to_bits();
-            if word(2 * index + 1) != expected {
+            if word(3 * index + 1) != expected {
                 failures.push(format!(
                     "f16_to_f32({half:#06x}): expected {expected:#010x}, got {:#010x}",
-                    word(2 * index + 1)
+                    word(3 * index + 1)
+                ));
+            }
+            let hi = ((index ^ 0x5a5a) & 0xffff) as u16;
+            let expected_hi = f16_to_f32(hi).to_bits();
+            if word(3 * index + 2) != expected_hi {
+                failures.push(format!(
+                    "unpack_f16x2_hi({hi:#06x}): expected {expected_hi:#010x}, got {:#010x}",
+                    word(3 * index + 2)
                 ));
             }
         }

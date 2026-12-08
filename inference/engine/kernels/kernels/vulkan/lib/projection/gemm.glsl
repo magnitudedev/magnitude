@@ -357,31 +357,48 @@ void projection_gemm_multiply(uint live) {
 #else
     const uint lane = SEISMIC_LANE;
     const uint bn = PROJECTION_WN / 32u;
-    [[unroll]] for (uint block = 0u; block < (PROJECTION_WM / 32u) * bn; ++block) {
-        const uint bi = block / bn, bj = block % bn;
-        const uint r0 = row0 + 32u * bi + 4u * (lane / 4u), c0 = column0 + 32u * bj + 8u * (lane % 4u);
-        // Block row bi holds fragment rows 2 bi and 2 bi + 1.
-        if (live <= 2u * bi || (live == 2u * bi + 1u && r0 >= row0 + 32u * bi + 16u))
-            continue;
-        // Pairs of K (one f16x2 word per row) keep the reads vectorized.
-        // Kept rolled over K: unrolling all 16 pairs expands to 1024 FMAs per
-        // block, causing 50k-60k instructions, heavy spilling, and >10s
-        // pipeline compiles on non-matrix Vulkan drivers (e.g. Intel ANV).
-        for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 2u) {
-            vec2 a[4], b[8];
-            [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                a[i] = seismic_unpack_f16x2(seismic_shared_u32[((r0 + i) * PROJECTION_GEMM_LDA + kk) / 2u]);
-            [[unroll]] for (uint j = 0u; j < 8u; ++j)
-                b[j] = seismic_unpack_f16x2(seismic_shared_u32[(b0 + (c0 + j) * PROJECTION_GEMM_LDA + kk) / 2u]);
-            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-                    const uint at = 32u * block + 8u * i + j;
-                    projection_gemm_c[at] = seismic_fma_rn(a[i].x, b[j].x, projection_gemm_c[at]);
-                    projection_gemm_c[at] = seismic_fma_rn(a[i].y, b[j].y, projection_gemm_c[at]);
-                }
-            }
-        }
-    }
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 4
+#error "plain GEMM supports at most 4 32x32 blocks per subgroup"
+#endif
+    // Expand each 32 x 32 accumulator block with a compile-time constant index:
+    // Mesa NIR does not unroll an outer `[[unroll]]` loop wrapping the rolled
+    // `kk` loop (even at trip count 1), leaving `32u * block + 8u * i + j`
+    // dynamic and lowering every FMA to a 32-way register-file mux tree on RADV.
+    // The inner K loop stays rolled: unrolling all 16 pairs expands to 1024 FMAs
+    // per block, causing 50k-60k instructions, heavy spilling, and >10s pipeline
+    // compiles on non-matrix Vulkan drivers (e.g. Intel ANV).
+#define PROJECTION_GEMM_PLAIN_BLOCK(BLOCK) \
+    do { \
+        const uint bi = (BLOCK) / bn, bj = (BLOCK) % bn; \
+        const uint r0 = row0 + 32u * bi + 4u * (lane / 4u), c0 = column0 + 32u * bj + 8u * (lane % 4u); \
+        if (!(live <= 2u * bi || (live == 2u * bi + 1u && r0 >= row0 + 32u * bi + 16u))) { \
+            for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 2u) { \
+                vec2 a[4], b[8]; \
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) \
+                    a[i] = seismic_unpack_f16x2(seismic_shared_u32[((r0 + i) * PROJECTION_GEMM_LDA + kk) / 2u]); \
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) \
+                    b[j] = seismic_unpack_f16x2(seismic_shared_u32[(b0 + (c0 + j) * PROJECTION_GEMM_LDA + kk) / 2u]); \
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) { \
+                    [[unroll]] for (uint j = 0u; j < 8u; ++j) { \
+                        const uint at = 32u * (BLOCK) + 8u * i + j; \
+                        projection_gemm_c[at] = seismic_fma_rn(a[i].x, b[j].x, projection_gemm_c[at]); \
+                        projection_gemm_c[at] = seismic_fma_rn(a[i].y, b[j].y, projection_gemm_c[at]); \
+                    } \
+                } \
+            } \
+        } \
+    } while (false)
+    PROJECTION_GEMM_PLAIN_BLOCK(0u);
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 1
+    PROJECTION_GEMM_PLAIN_BLOCK(1u);
+#endif
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 2
+    PROJECTION_GEMM_PLAIN_BLOCK(2u);
+#endif
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 3
+    PROJECTION_GEMM_PLAIN_BLOCK(3u);
+#endif
+#undef PROJECTION_GEMM_PLAIN_BLOCK
 #endif
 }
 
