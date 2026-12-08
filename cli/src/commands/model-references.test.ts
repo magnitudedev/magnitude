@@ -48,6 +48,29 @@ describe("model references", () => {
     expect(parseHuggingFaceReference("https://hf.co/unsloth/Qwen-GGUF/resolve/main/Q4/model-00001-of-00002.gguf")).toMatchObject(Option.some({
       revision: Option.some("main"), file: Option.some("Q4/model-00001-of-00002.gguf"),
     }))
+    expect(parseHuggingFaceReference("hf.co/unsloth/Qwen-GGUF")).toEqual(Option.some({
+      repository: "unsloth/Qwen-GGUF", revision: Option.none(), version: Option.none(), file: Option.none(),
+    }))
+    expect(parseHuggingFaceReference("huggingface.co/unsloth/Qwen-GGUF/blob/abc123/model-Q4_K_M.gguf")).toEqual(Option.some({
+      repository: "unsloth/Qwen-GGUF", revision: Option.some("abc123"), version: Option.none(), file: Option.some("model-Q4_K_M.gguf"),
+    }))
+    expect(parseHuggingFaceReference("www.huggingface.co/unsloth/Qwen-GGUF")).toEqual(Option.some({
+      repository: "unsloth/Qwen-GGUF", revision: Option.none(), version: Option.none(), file: Option.none(),
+    }))
+    expect(parseHuggingFaceReference("unsloth/Qwen-GGUF@abc123:Q4_K_M")).toEqual(Option.some({
+      repository: "unsloth/Qwen-GGUF", revision: Option.some("abc123"), version: Option.some("Q4_K_M"), file: Option.none(),
+    }))
+    expect(parseHuggingFaceReference("hf:unsloth/Qwen-GGUF:Q4_K_M")).toEqual(Option.some({
+      repository: "unsloth/Qwen-GGUF", revision: Option.none(), version: Option.some("Q4_K_M"), file: Option.none(),
+    }))
+    expect(parseHuggingFaceReference("unsloth/Qwen-GGUF/Q4/model-Q4_K_M.gguf")).toEqual(Option.some({
+      repository: "unsloth/Qwen-GGUF", revision: Option.none(), version: Option.none(), file: Option.some("Q4/model-Q4_K_M.gguf"),
+    }))
+    expect(parseHuggingFaceReference("unsloth/Qwen-GGUF@abc123/model-Q4_K_M.gguf")).toEqual(Option.some({
+      repository: "unsloth/Qwen-GGUF", revision: Option.some("abc123"), version: Option.none(), file: Option.some("model-Q4_K_M.gguf"),
+    }))
+    expect(parseHuggingFaceReference("unsloth/Qwen-GGUF@")).toEqual(Option.none())
+    expect(parseHuggingFaceReference("unsloth/Qwen-GGUF/not-a-gguf.bin")).toEqual(Option.none())
     expect(parseHuggingFaceReference("https://example.com/unsloth/Qwen-GGUF")).toEqual(Option.none())
   })
 

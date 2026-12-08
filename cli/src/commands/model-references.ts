@@ -79,20 +79,35 @@ const parseHuggingFaceUrl = (input: string): Option.Option<HuggingFaceReference>
 }
 
 const parseRepositoryReference = (input: string): Option.Option<HuggingFaceReference> => {
-  const separator = input.lastIndexOf(":")
-  const repositoryPart = separator < 0 ? input : input.slice(0, separator)
-  const version = separator < 0 ? Option.none<string>() : Option.some(input.slice(separator + 1))
+  const withoutPrefix = input.startsWith("hf:") ? input.slice(3) : input
+  const separator = withoutPrefix.lastIndexOf(":")
+  const head = separator < 0 ? withoutPrefix : withoutPrefix.slice(0, separator)
+  const version = separator < 0 ? Option.none<string>() : Option.some(withoutPrefix.slice(separator + 1))
   if (Option.exists(version, (value) => value.length === 0 || value.includes("/"))) return Option.none()
-  return Option.map(decodeRepository(repositoryPart), (repository) => ({
+  const [owner, rawName, ...fileParts] = head.split("/")
+  if (owner === undefined || rawName === undefined) return Option.none()
+  const filePath = fileParts.join("/")
+  if (fileParts.length > 0 && (Option.isSome(version) || !filePath.toLowerCase().endsWith(".gguf"))) {
+    return Option.none()
+  }
+  const at = rawName.indexOf("@")
+  const name = at >= 0 ? rawName.slice(0, at) : rawName
+  const revision = at >= 0 ? Option.some(rawName.slice(at + 1)) : Option.none<string>()
+  if (Option.exists(revision, (value) => value.length === 0 || /\s/.test(value))) return Option.none()
+  return Option.map(decodeRepository(`${owner}/${name}`), (repository) => ({
     repository,
-    revision: Option.none(),
+    revision,
     version,
-    file: Option.none(),
+    file: fileParts.length > 0 ? Option.some(filePath) : Option.none(),
   }))
 }
 
 export const parseHuggingFaceReference = (input: string): Option.Option<HuggingFaceReference> =>
-  /^https?:\/\//i.test(input) ? parseHuggingFaceUrl(input) : parseRepositoryReference(input)
+  /^https?:\/\//i.test(input)
+    ? parseHuggingFaceUrl(input)
+    : /^(?:www\.)?(?:huggingface\.co|hf\.co)\//i.test(input)
+      ? parseHuggingFaceUrl(`https://${input}`)
+      : parseRepositoryReference(input)
 
 /** The Hugging Face file an `hf:owner/repo/path.gguf` model ID names, as the service reads it: `owner/repo/path.gguf`. */
 export const huggingFaceFileOfModelId = (modelId: string): Option.Option<string> =>
