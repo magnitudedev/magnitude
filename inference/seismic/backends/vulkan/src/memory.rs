@@ -921,7 +921,11 @@ impl Memory {
                 let room = base_room
                     .saturating_sub(unshown_beyond)
                     .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver));
-                apply_local_eviction(room, snap.local_eviction)
+                if snap.local_eviction.active && room > snap.local_eviction.bytes {
+                    room - snap.local_eviction.bytes
+                } else {
+                    apply_local_eviction(room, snap.local_eviction)
+                }
             })
     }
 
