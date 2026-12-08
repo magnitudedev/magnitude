@@ -45,7 +45,7 @@ fn bounds(limit: Duration, volumes: VolumeBound) -> Bounds {
 /// reporting one witness.
 fn watch(tables: Vec<Watched>, parked: ParkedAt, ended: Ended, reads: Box<dyn Fn() -> Reads + Send>, began: Instant) -> Watch {
     let witnesses = vec![Witness { name: "owner", report: Arc::new(|| "the owner's state".into()) }];
-    Watch::new(tables, parked, ended, Arc::default(), reads, witnesses, began)
+    Watch::new(tables, parked, ended, Vec::new(), Arc::default(), reads, witnesses, began)
 }
 
 /// `watch`'s looks every tenth of `bounds`' lane bound from `began`, up to
@@ -106,6 +106,7 @@ fn the_watchdogs_thread_trips_with_its_report_and_stops_when_dropped() {
             Box::new(|| Park::Clear),
             ended,
             Box::new(|| true),
+            Vec::new(),
             Arc::default(),
             Box::new(idle),
             Box::new(move || bounds(limit, volumes(1e-3))),
@@ -324,6 +325,7 @@ fn idle_watchdog_parks_until_active_without_polling() {
             let is_active = is_active.clone();
             move || is_active.load(Ordering::Acquire)
         }),
+        Vec::new(),
         events.clone(),
         Box::new({
             let looks_count = looks_count.clone();
@@ -351,4 +353,49 @@ fn idle_watchdog_parks_until_active_without_polling() {
     let report = report.recv_timeout(Duration::from_secs(5)).expect("active watchdog did not trip");
     assert!(report.contains("past its bound"), "{report}");
     drop(watchdog);
+}
+
+#[test]
+fn stalled_probe_trips_watchdog_and_advancing_token_resets_bound() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let limit = Duration::from_millis(50);
+    let bounds = bounds(limit, volumes(1e-3));
+    let began = Instant::now();
+    let token = Arc::new(AtomicU64::new(1));
+    let probe: Probe = Box::new({
+        let token = Arc::clone(&token);
+        move || {
+            let t = token.load(Ordering::Acquire);
+            (t > 0).then(|| Progress {
+                token: t,
+                summary: format!("resize ask (place) seq={t}"),
+            })
+        }
+    });
+    let witnesses = vec![Witness { name: "owner", report: Arc::new(|| "ok".into()) }];
+    let mut watch = Watch::new(
+        Vec::new(),
+        Box::new(|| Park::Clear),
+        Box::new(|_| false),
+        vec![probe],
+        Arc::default(),
+        Box::new(idle),
+        witnesses,
+        began,
+    );
+    // Advancing progress token on each look prevents tripping.
+    let period = limit / 10;
+    for step in 1..=20u64 {
+        token.store(step, Ordering::Release);
+        assert!(
+            watch.look(began + period * step as u32, &bounds).is_none(),
+            "watchdog tripped while probe token kept advancing"
+        );
+    }
+    // Freezing token trips once `limit` elapses without progress.
+    let freeze_at = began + period * 20;
+    let tripped = (1..=15u32)
+        .find_map(|i| watch.look(freeze_at + period * i, &bounds));
+    let report = tripped.expect("frozen probe did not trip watchdog");
+    assert!(report.contains("resize ask (place) seq=20"), "{report}");
 }

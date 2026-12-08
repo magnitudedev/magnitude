@@ -9,7 +9,7 @@ use super::telemetry::CompletionError;
 use super::{Shared, decode, scratch};
 use magnitude_cost_model::FileLine;
 use crate::experts::ExchangeTable;
-use crate::experts::exchange::{Bound, Bounds, Kind, Trip, Watchdog, Watched, Witness};
+use crate::experts::exchange::{Bound, Bounds, Kind, Probe, Progress, Trip, Watchdog, Watched, Witness};
 use crate::experts::yielding::Yielding;
 use magnitude_kernels::constants;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,6 +143,13 @@ pub(super) fn watch(
             }),
         },
         Witness {
+            name: "decode reactor",
+            report: Arc::new({
+                let shared = shared.clone();
+                move || shared.transport.describe_decode_reactor()
+            }),
+        },
+        Witness {
             name: "serving",
             report: Arc::new({
                 let shared = shared.clone();
@@ -155,14 +162,60 @@ pub(super) fn watch(
         Box::new(move |step| steps.ended(step))
     };
     let active = {
-        let steps = shared.steps.clone();
-        Box::new(move || steps.in_flight() > 0)
+        let shared = shared.clone();
+        Box::new(move || {
+            shared.steps.in_flight() > 0
+                || shared.resizing.waiting().is_some()
+                || shared.transport.decode_reactor_active()
+        })
     };
+    let probes: Vec<Probe> = vec![
+        Box::new({
+            let shared = shared.clone();
+            move || {
+                if shared.life.ended().is_some() {
+                    return None;
+                }
+                let (seq, at, kind) = shared.resizing.waiting()?;
+                Some(Progress {
+                    token: seq,
+                    summary: format!("resize ask ({kind}) waiting for {:?}", at.elapsed()),
+                })
+            }
+        }),
+        Box::new({
+            let shared = shared.clone();
+            move || {
+                if shared.life.ended().is_some() {
+                    return None;
+                }
+                let p = shared.transport.decode_reactor_progress()?;
+                if !p.is_active() {
+                    return None;
+                }
+                // Mix settled, completed, and cursor into one progress token:
+                // any advance on GPU completion or host reactor progress resets
+                // the stall timer.
+                let token = p
+                    .completed
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ p.settled.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    ^ p.cursor.wrapping_mul(0x94d0_49bb_1331_11eb);
+                Some(Progress {
+                    token,
+                    summary: format!(
+                        "decode reactor (submitted={}, settled={}, completed={}, cursor={}, phase={})",
+                        p.submitted, p.settled, p.completed, p.cursor, p.phase
+                    ),
+                })
+            }
+        }),
+    ];
     let parked = {
         let shared = shared.clone();
         Box::new(move || shared.parks.reached())
     };
-    Watchdog::start(tables, parked, ended, active, shared.events().clone(), reads, bounds, witnesses, trip)
+    Watchdog::start(tables, parked, ended, active, probes, shared.events().clone(), reads, bounds, witnesses, trip)
 }
 
 /// `describe` of what `try_lock` takes, once it is free within a short

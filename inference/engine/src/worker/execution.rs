@@ -32,7 +32,14 @@ use magnitude_state::{MeshCheckpoint, MeshSequenceState};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Upper bound on waiting for an in-flight step to retire during graceful
+/// worker drain (`Event::Close` or memory-pressure unload). Strictly below
+/// `controller::GRACEFUL_EXIT` (2 s) so a worker whose flight stalls on
+/// shutdown still announces `Unloaded` cleanly instead of timing out as
+/// `worker_unresponsive` and getting `SIGKILL`ed.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 enum WatchState {
@@ -77,7 +84,7 @@ enum Execution<F: ProgramFamily> {
     Serving(Owner<F>),
     /// Every request has been terminated with the cause; the in-flight group
     /// finishes, then `Stopped`.
-    Draining(Owner<F>, UnloadCause),
+    Draining(Owner<F>, UnloadCause, Instant),
     Stopped {
         cause: UnloadCause,
         /// The owner whose execution stopped, what it owed settled: it drops
@@ -179,12 +186,12 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                         },
                     )
                 }
-                Execution::Draining(_, cause) | Execution::Stopped { cause, .. } => {
+                Execution::Draining(_, cause, _) | Execution::Stopped { cause, .. } => {
                     Ok(WorkerReply::AdmissionRefused(unloaded(cause)))
                 }
             },
             WorkerCommand::Stop { request } => {
-                if let Execution::Serving(owner) | Execution::Draining(owner, _) =
+                if let Execution::Serving(owner) | Execution::Draining(owner, _, _) =
                     &mut self.execution
                 {
                     owner.stop(request);
@@ -192,13 +199,13 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 Ok(WorkerReply::Acknowledged)
             }
             WorkerCommand::Status { request } => Ok(WorkerReply::Status(match &self.execution {
-                Execution::Serving(owner) | Execution::Draining(owner, _) => {
+                Execution::Serving(owner) | Execution::Draining(owner, _, _) => {
                     owner.snapshot(request)
                 }
                 Execution::Stopped { .. } => None,
             })),
             WorkerCommand::Observe => match &self.execution {
-                Execution::Serving(owner) | Execution::Draining(owner, _) => owner.observe(),
+                Execution::Serving(owner) | Execution::Draining(owner, _, _) => owner.observe(),
                 Execution::Stopped { cause, .. } => Err(format!("execution stopped: {cause}")),
             },
             WorkerCommand::ClaimMeasurementRoom { bytes } => Ok(WorkerReply::MeasurementRoom(match &mut self.execution {
@@ -207,7 +214,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 Execution::Draining(..) | Execution::Stopped { .. } => RoomGrant::released(),
             })),
             WorkerCommand::AttachMeasurementProcess { process } => {
-                if let Execution::Serving(owner) | Execution::Draining(owner, _) = &mut self.execution {
+                if let Execution::Serving(owner) | Execution::Draining(owner, _, _) = &mut self.execution {
                     owner.attach_measurement_process(process);
                 }
                 Ok(WorkerReply::Acknowledged)
@@ -229,18 +236,18 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
             // The owner reconciles its flight when it next runs.
             Event::Completion => {}
             Event::Publication(request, wake) => match &mut self.execution {
-                Execution::Serving(owner) | Execution::Draining(owner, _) => {
+                Execution::Serving(owner) | Execution::Draining(owner, _, _) => {
                     owner.publication_wake(request, wake)
                 }
                 Execution::Stopped { .. } => {}
             },
             Event::ReleaseMeasurementRoom => {
-                if let Execution::Serving(owner) | Execution::Draining(owner, _) = &mut self.execution {
+                if let Execution::Serving(owner) | Execution::Draining(owner, _, _) = &mut self.execution {
                     owner.release_measurement_room();
                 }
             }
             Event::Cancel(request) => match &mut self.execution {
-                Execution::Serving(owner) | Execution::Draining(owner, _) => owner.cancel(request),
+                Execution::Serving(owner) | Execution::Draining(owner, _, _) => owner.cancel(request),
                 Execution::Stopped { .. } => {}
             },
             // The owner reads memory when it next runs: the reader marks the
@@ -249,14 +256,14 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
             // The worker's timed reading is due: the owner reads memory when
             // it next runs.
             Event::Reread => match &mut self.execution {
-                Execution::Serving(owner) | Execution::Draining(owner, _) => owner.reread(),
+                Execution::Serving(owner) | Execution::Draining(owner, _, _) => owner.reread(),
                 Execution::Stopped { .. } => {}
             },
             Event::Close => {
                 self.execution = match self.take() {
                     Execution::Serving(mut owner) => {
                         owner.terminate_all(RequestError::WorkerClosed);
-                        Execution::Draining(owner, UnloadCause::Shutdown)
+                        Execution::Draining(owner, UnloadCause::Shutdown, Instant::now())
                     }
                     draining @ Execution::Draining(..) => draining,
                     stopped @ Execution::Stopped { .. } => stopped,
@@ -270,7 +277,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
             match self.take() {
                 Execution::Serving(owner) => match owner.run(now) {
                     Ok((owner, Ran { unload: true, .. })) => {
-                        self.execution = Execution::Draining(owner, UnloadCause::MemoryPressure)
+                        self.execution = Execution::Draining(owner, UnloadCause::MemoryPressure, Instant::now())
                     }
                     Ok((owner, Ran { reread, .. })) => match self.count(&owner) {
                         Ok(()) => {
@@ -291,15 +298,28 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                         }
                     }
                 },
-                Execution::Draining(owner, cause) => match owner.run(now) {
+                Execution::Draining(owner, cause, started) => match owner.run(now) {
                     Ok((owner, Ran { in_flight: false, .. })) => {
                         self.execution = Execution::Stopped { cause, ended: Some(owner) }
                     }
-                    // A draining owner answers no shortage: its flight's end
-                    // is all it waits for.
+                    // A draining owner waits for its flight up to
+                    // `DRAIN_TIMEOUT` (< controller `GRACEFUL_EXIT`), keeping
+                    // `ended: Some(owner)` on timeout so `Stopped` announces
+                    // `Unloaded` immediately before dropping `owner`.
                     Ok((owner, Ran { .. })) => {
-                        self.execution = Execution::Draining(owner, cause);
-                        return Ok(Reread::Settled);
+                        let elapsed = started.elapsed();
+                        if elapsed >= DRAIN_TIMEOUT {
+                            tracing::warn!(
+                                elapsed_ms = elapsed.as_millis() as u64,
+                                %cause,
+                                "worker drain timed out with in-flight work; stopping cleanly"
+                            );
+                            self.execution = Execution::Stopped { cause, ended: Some(owner) };
+                        } else {
+                            let remaining = DRAIN_TIMEOUT.saturating_sub(elapsed);
+                            self.execution = Execution::Draining(owner, cause, started);
+                            return Ok(Reread::After(remaining.min(Duration::from_millis(50))));
+                        }
                     }
                     Err(error) => {
                         self.execution = Execution::Stopped {

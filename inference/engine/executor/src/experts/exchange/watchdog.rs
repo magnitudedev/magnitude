@@ -135,7 +135,21 @@ impl Bounds {
     }
 }
 
-/// Whether any step may currently wait on the exchange (`Steps::in_flight() > 0`).
+/// Snapshot of an auxiliary host/device progress surface watched alongside
+/// exchange lanes and parks (e.g. a waiting `ResizeHandoff` or active
+/// `DecodeReactor` flights).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::experts) struct Progress {
+    /// Progress token: while the probe returns `Some`, an unchanged token
+    /// past `bounds.lane.limit` trips the watchdog with `summary`.
+    pub token: u64,
+    pub summary: String,
+}
+
+/// Auxiliary progress probe checked at every watchdog look.
+pub(in crate::experts) type Probe = Box<dyn Fn() -> Option<Progress> + Send>;
+
+/// Whether any step or watched host handoff is currently active.
 pub(in crate::experts) type Active = Box<dyn Fn() -> bool + Send>;
 
 /// The running watchdog: its thread, until it drops.
@@ -161,6 +175,7 @@ impl Watchdog {
         parked: ParkedAt,
         ended: Ended,
         active: Active,
+        probes: Vec<Probe>,
         events: Arc<Events>,
         reads: Box<dyn Fn() -> Reads + Send>,
         bounds: Box<dyn Fn() -> Bounds + Send>,
@@ -178,7 +193,7 @@ impl Watchdog {
         let stopped = stop.clone();
         let wake_events = events.clone();
         let thread = seismic::threads::spawn("expert-exchange-watchdog", move || {
-            let watch = Watch::new(tables, parked, ended, events, reads, witnesses, Instant::now());
+            let watch = Watch::new(tables, parked, ended, probes, events, reads, witnesses, Instant::now());
             run(watch, &*bounds, &*active, trip, &stopped)
         })
         .map_err(|error| format!("the exchange's watchdog: {error}"))?;
@@ -264,6 +279,11 @@ fn run(mut watch: Watch, bounds: &dyn Fn() -> Bounds, active: &dyn Fn() -> bool,
     }
 }
 
+struct WatchedProbe {
+    probe: Probe,
+    recorded: Option<(u64, Duration, u64)>,
+}
+
 /// What the watchdog watches and has seen: the load's tables, park, steps,
 /// events and reads, the lanes open, the park the device waits at, and the
 /// host's time able to answer without progress. Its looks are the
@@ -272,6 +292,7 @@ struct Watch {
     tables: Vec<Watched>,
     parked: ParkedAt,
     ended: Ended,
+    probes: Vec<WatchedProbe>,
     events: Arc<Events>,
     reads: Box<dyn Fn() -> Reads + Send>,
     witnesses: Vec<Witness>,
@@ -285,22 +306,30 @@ struct Watch {
 
 impl Watch {
     /// The watch of a load ([`Watchdog::start`]) begun at `at`.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tables: Vec<Watched>,
         parked: ParkedAt,
         ended: Ended,
+        probes: Vec<Probe>,
         events: Arc<Events>,
         reads: Box<dyn Fn() -> Reads + Send>,
         witnesses: Vec<Witness>,
         at: Instant,
     ) -> Self {
         let serving = Serving::new(&reads().engine);
-        Self { tables, parked, ended, events, reads, witnesses, open: Vec::new(), park: None, clock: HostClock::new(at), serving }
+        let probes = probes
+            .into_iter()
+            .map(|probe| WatchedProbe { probe, recorded: None })
+            .collect();
+        Self { tables, parked, ended, probes, events, reads, witnesses, open: Vec::new(), park: None, clock: HostClock::new(at), serving }
     }
 
-    /// Whether no lane or park is currently being tracked.
+    /// Whether no lane, park, or auxiliary probe is currently being tracked.
     fn is_idle(&self) -> bool {
-        self.open.is_empty() && self.park.is_none()
+        self.open.is_empty()
+            && self.park.is_none()
+            && self.probes.iter().all(|probe| probe.recorded.is_none())
     }
 
     /// Reset the host clock after waking from an idle park so idle time is not
@@ -365,6 +394,24 @@ impl Watch {
                 }
             }
             None => self.park = None,
+        }
+        for entry in &mut self.probes {
+            match (entry.probe)() {
+                Some(progress) => {
+                    if entry.recorded.is_none_or(|(token, ..)| token != progress.token) {
+                        entry.recorded = Some((progress.token, now, seen));
+                    }
+                    let (_, since, events) = entry.recorded.expect("probe state recorded above");
+                    if now - since >= limit {
+                        let header = format!(
+                            "magnitude-engine: {} stalled without progress past its bound of {limit:?} ({derivation}).",
+                            progress.summary
+                        );
+                        return Some(report(header, tables, &self.open, events, now, seen, ended, &engine(), witnesses));
+                    }
+                }
+                None => entry.recorded = None,
+            }
         }
         None
     }
