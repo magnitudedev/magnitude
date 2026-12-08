@@ -2846,3 +2846,283 @@ fn grow_expert_bank_evicting_idle_graph_slots_records_surrender() {
         drop(filler);
     }
 }
+
+/// Regression test for Issue #409:
+/// When `pressure_cache_reserve = true` opens a gap between `bank_budget()` and
+/// `budget()`, and the expert bank already fills `bank_budget()` while a cold
+/// `CacheKind::Prefix` or cold `IdleClass` (`CacheKind::GraphSlots`) sits in
+/// `budget() - bank_budget()`:
+/// 1. `value_cache()` MUST price the retention counterfactual (`hold_without` ->
+///    `current`) continuously instead of collapsing marginal value to
+///    `Value::NONE` (`with_victim_room == 0`).
+/// 2. Cold `Prefix` yields to `Bank`, `bank_prefix_deficit() > 0`, and
+///    `follow_cache_targets()` MUST NOT shrink the bank.
+/// 3. Hot `Prefix` (outvaluing `Bank`) stays `prefix_yields_to_bank == false`,
+///    shrinking the bank once with zero oscillation.
+/// 4. Cold `IdleClass` (`GraphSlots`) above `bank_budget()` stays
+///    `graph_slots_yield_to_bank == true` and is released by
+///    `follow_cache_targets()` while the bank holds steady (`Followed::Holds`).
+#[test]
+fn continuous_marginal_valuation_prevents_bank_budget_thrash_with_prefix_and_idle_class() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 4);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+
+        // Give the store a `pressure_cache_reserve = true` reading where
+        // `bank_budget()` is strictly smaller than `budget()`, and fill
+        // `bank_budget()` up to the current 4-slot bank so `bank_free() < row`
+        // while `free() = budget() - held_now() >= 2 * row`.
+        let total = 8 * (1u64 << 30);
+        let read_wddm = |at: Instant| {
+            let alloc = ledger.estimate().allocated();
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG).with_pressure_cache_reserve(),
+            );
+        };
+        read_wddm(start + Duration::from_millis(100));
+        read_wddm(start + Duration::from_millis(200));
+
+        let filler_bytes = ledger
+            .estimate()
+            .bank_free()
+            .saturating_sub(row / 4);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler claim fits bank_budget");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+        read_wddm(start + Duration::from_millis(300));
+
+        // Ensure decode price is populated (`misses_at`) so `value_cache` prices
+        // bank slots against competing caches.
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served.decode_steps = 500;
+
+        // Park a cold `Reclaim::Deferred` Prefix cache (`2 * row`) inside the
+        // `budget() - bank_budget()` reserve band so `held_now > bank_budget`.
+        let prefix_bytes = row * 2;
+        assert!(
+            ledger.estimate().free() >= prefix_bytes,
+            "{backend:?}: reserve band must hold test prefix"
+        );
+        let prefix = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Deferred)
+            .expect("prefix fits in budget - bank_budget");
+        let cold_val = crate::memory::ledger::Value::recompute(
+            0.000_001,
+            1,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        );
+        prefix.value(cold_val);
+
+        domain.value_cache(None).unwrap();
+        let est = ledger.estimate();
+        assert!(
+            est.held_now() > est.bank_budget(),
+            "{backend:?}: held_now ({}) must exceed bank_budget ({})",
+            est.held_now(),
+            est.bank_budget()
+        );
+        assert!(
+            est.prefix_yields_to_bank(),
+            "{backend:?}: cold Prefix above bank_budget must continue yielding to full Bank (no Value::NONE cliff)"
+        );
+        assert!(
+            domain.bank_prefix_deficit().unwrap() > 0,
+            "{backend:?}: bank_prefix_deficit must report over-bank_budget yielding Prefix"
+        );
+        assert_eq!(
+            domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
+            Followed::Holds,
+            "{backend:?}: bank must NOT shrink when yielding cold Prefix sits above bank_budget"
+        );
+
+        // Now value Prefix higher than Bank: Prefix stops yielding and Bank
+        // shrinks cleanly.
+        let hot_val = crate::memory::ledger::Value::recompute(
+            1_000_000.0,
+            100,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        );
+        prefix.value(hot_val);
+        domain.value_cache(None).unwrap();
+        assert!(
+            !ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: hot Prefix must NOT yield to Bank"
+        );
+        assert_eq!(domain.bank_prefix_deficit().unwrap(), 0);
+        drop(prefix);
+
+        // Now place a low-rebuild-cost `IdleClass` (`GraphSlots`, `2 * row`)
+        // inside `budget() - bank_budget()` beside the full 4-slot bank.
+        domain.family.release_group_retired = true;
+        let idle_claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, prefix_bytes))
+            .expect("idle graph slots fit inside budget");
+        ledger
+            .change(|_| idle_claim.entry().take(&idle_claim.entry().change(), prefix_bytes, seismic::memory::Wiring::Pageable))
+            .expect("idle graph slots allocate");
+        ledger.change(|_| {
+            domain
+                .idle_class
+                .idle(Some(std::num::NonZeroUsize::new(1).unwrap()), [idle_claim]);
+        });
+        domain.idle_class.record_rebuild(0.000_01, false);
+        read_wddm(start + Duration::from_millis(400));
+
+        domain.value_cache(None).unwrap();
+        assert!(
+            ledger.estimate().graph_slots_yield_to_bank(),
+            "{backend:?}: cold IdleClass above bank_budget must continue yielding to full Bank"
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let followed = domain
+            .follow_cache_targets(
+                &mut bindings,
+                wake(),
+                crate::CompletionWake::new(move || {
+                    let _ = done_tx.send(());
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            followed,
+            Followed::Holds,
+            "{backend:?}: bank must hold steady instead of shrinking when IdleClass yields above bank_budget"
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("over-budget IdleClass release finishes");
+        assert!(domain.advance_slot_release().is_some(), "{backend:?}");
+        assert!(
+            ledger.estimate().held_now() <= ledger.estimate().bank_budget(),
+            "{backend:?}: releasing over-budget IdleClass returns held_now within bank_budget"
+        );
+
+        drop(filler);
+    }
+}
+
+#[test]
+fn growth_releases_idle_class_ignores_state_pool_spare() {
+    use crate::domain::BankHolding;
+    use crate::memory::ledger::{CacheKind, PoolClass, Reclaim, Value};
+    use crate::planning::BankTier;
+
+    let t0 = Instant::now();
+    let (device, _host) = discrete_ledgers(t0);
+    let mib = 1u64 << 20;
+    let _state_pool = device.pool_block(PoolClass::State, std::num::NonZeroU64::new(16 * mib).unwrap());
+    let _records_pool = device.pool_block(PoolClass::Records, std::num::NonZeroU64::new(16 * mib).unwrap());
+    device.read(device.sampled(t0 + Duration::from_millis(10)), Reading::device(256 * mib, 256 * mib, NO_LAG));
+    device.read(device.sampled(t0 + Duration::from_millis(20)), Reading::device(256 * mib, 256 * mib, NO_LAG));
+
+    // Hold 128 MiB of `PoolClass::State` spare slabs + 32 MiB of yielding
+    // `GraphSlots` + 80 MiB of `Bank` cache, leaving only 16 MiB `bank_free`
+    // and `bank_spare == 0`.
+    let state_backing = device
+        .change(|keeping| device.backing(&keeping.claims(), PoolClass::State, 128 * mib))
+        .expect("state backing fits");
+    let _state_spare = device.change(|_| state_backing.into_backed_cache(CacheKind::Spare, Reclaim::Unbacked));
+    let bank = device
+        .cache(CacheKind::Bank, 80 * mib, Reclaim::Unbacked)
+        .expect("bank fits");
+    let gs = device
+        .cache(CacheKind::GraphSlots, 32 * mib, Reclaim::Unbacked)
+        .expect("graph slots fit");
+    bank.value(Value::recompute(10.0, 1, std::num::NonZeroU64::new(80 * mib).unwrap()));
+    gs.value(Value::recompute(0.001, 1, std::num::NonZeroU64::new(32 * mib).unwrap()));
+
+    let est = device.estimate();
+    assert_eq!(est.bank_spare(), 0, "state pool spare must not count as bank_spare");
+    assert_eq!(est.cache_of(CacheKind::Spare), 128 * mib);
+    assert_eq!(est.bank_free(), 16 * mib);
+    assert!(
+        super::growth_releases_idle_class(BankHolding::Experts, BankTier::Bank, 32 * mib, &est, 32 * mib),
+        "32 MiB growth exceeding 16 MiB bank_free (with bank_spare == 0) must release IdleClass even when 128 MiB of State spare exists"
+    );
+}
+
+/// Regression test for Issue #409 (mid-chain partial growth clamp):
+/// When `derived::derive` credits yielding `Reclaim::Deferred` `CacheKind::Prefix`
+/// into `grow_room` (targeting `2 -> 5`), yet `Prefix` has not been evicted at
+/// this boundary (e.g. mid-chain decode), `follow_cache_targets` MUST clamp
+/// growth to the immediately admissible headroom inside `bank_budget()` (`2 -> 4`)
+/// instead of letting `Ledger::backing` refuse `2 -> 5` and stranding the bank
+/// at `2` slots for the entire decode.
+#[test]
+fn grow_expert_bank_clamps_to_immediate_bank_budget_when_deferred_prefix_remains() {
+    use crate::domain::fixtures::{misses_by, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 6, 2);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let total = 8 * (1u64 << 30);
+        let read_wddm = |at: Instant| {
+            let alloc = ledger.estimate().allocated();
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG).with_pressure_cache_reserve(),
+            );
+        };
+        read_wddm(start + Duration::from_millis(100));
+        read_wddm(start + Duration::from_millis(200));
+
+        // Leave `2 * row` free inside `bank_budget()` plus `1 * row` held by
+        // yielding `Reclaim::Deferred` `Prefix`, so `grow_room` targets `2 -> 5`
+        // (`3 * row`) while `immediate_headroom` admits `2 -> 4` (`2 * row`).
+        let prefix = ledger
+            .cache(CacheKind::Prefix, row, Reclaim::Deferred)
+            .expect("prefix fits");
+        prefix.value(Value::recompute(0.000_001, 1, std::num::NonZeroU64::new(row).unwrap()));
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(row * 2);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler fits");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+        read_wddm(start + Duration::from_millis(300));
+
+        price_growth(&mut domain, &mut bindings, misses_by(10, &[(1, 4), (3, 4)]));
+        domain.served.decode_steps = 500;
+        domain.value_cache(None).unwrap();
+        assert!(ledger.estimate().prefix_yields_to_bank());
+
+        let step = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(
+            matches!(step, Followed::Grew(BankStep::Begun(_))),
+            "{backend:?}: must begin clamped 2 -> 4 growth instead of stranding at 2 ({step:?})"
+        );
+        for _ in 0..16 {
+            if domain.advance_expert_bank(wake()).unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "{backend:?}: clamped growth must land cleanly at 4 slots inside bank_budget"
+        );
+        assert!(
+            ledger.estimate().held_now() <= ledger.estimate().bank_budget(),
+            "{backend:?}: held_now must stay within bank_budget"
+        );
+
+        drop(prefix);
+        drop(filler);
+    }
+}

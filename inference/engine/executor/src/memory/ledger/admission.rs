@@ -296,6 +296,20 @@ enum ReclaimStep<T> {
     },
 }
 
+/// Which budget ceiling [`State::try_admit`] enforces for a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdmitBudget {
+    /// Full store budget (`Estimate::budget()`): committed allocations and
+    /// `PoolClass::State` backing.
+    Store,
+    /// Elastic bank ceiling (`Estimate::bank_budget()`): device/unified
+    /// `PoolClass::Records` backing.
+    Bank,
+    /// Pinned host bank ceiling (`Estimate::pinned_budget()`): discrete
+    /// host-tier `PoolClass::Records` backing.
+    Pinned,
+}
+
 /// How [`Ledger::admit_or_reclaim`] judges and reclaims cache for a claim.
 pub(super) struct AdmitPolicy<F> {
     pub(super) at: Option<Read>,
@@ -308,6 +322,8 @@ pub(super) struct AdmitPolicy<F> {
     pub(super) exact_alloc: Option<u64>,
     /// Which cache kinds may yield to this claim.
     pub(super) of: F,
+    /// Which store budget ceiling bounds this admission.
+    pub(super) budget: AdmitBudget,
     /// Whether admission is bounded by the store's boundary cap B.
     pub(super) within_boundary: bool,
     /// Whether this claim may spend the guarantee's room once cache is gone.
@@ -438,18 +454,36 @@ impl State {
         let alloc_needed = match policy.exact_alloc {
             Some(exact) => exact,
             None => match holding {
-                Holding::Committed(CommittedKind::Backing(class)) => match self.pool(class) {
-                    Some(pool) => external.div_ceil(pool.block.get()).saturating_mul(pool.block.get()),
-                    None => external,
-                },
+                // `PoolClass::State` grows a single state pool in `pool.block`
+                // increments when `exact_alloc` is omitted. `PoolClass::Records`
+                // sums whole physical blocks across heterogeneous expert quant
+                // pools (`ExpertBankPlan::resident_charge`), so its `external`
+                // demand is already exact — rounding it up to one representative
+                // `pool.block` fabricates phantom headroom inflation and strands
+                // bank growth below `bank_budget()`.
+                Holding::Committed(CommittedKind::Backing(PoolClass::State)) => {
+                    match self.pool(PoolClass::State) {
+                        Some(pool) => external.div_ceil(pool.block.get()).saturating_mul(pool.block.get()),
+                        None => external,
+                    }
+                }
                 _ => external,
             },
         };
-        let budget = estimate.budget();
+        let budget = match policy.budget {
+            AdmitBudget::Store => estimate.budget(),
+            AdmitBudget::Bank => estimate.bank_budget(),
+            AdmitBudget::Pinned => estimate.pinned_budget(),
+        };
         let held_now = estimate.held_now();
-        let free = estimate.free();
+        let free = budget.saturating_sub(held_now);
         let beside = {
-            let raw = self.free_for(read, holding, external).saturating_add(reclaimed).min(free);
+            let raw = match holding {
+                Holding::Pool(_) => free,
+                _ => free.saturating_sub(estimate.guarantee()),
+            }
+            .saturating_add(reclaimed)
+            .min(free);
             if policy.within_boundary {
                 let within = estimate.cap().map_or(u64::MAX, |cap| cap.saturating_sub(held_now));
                 raw.min(within)
@@ -616,6 +650,7 @@ impl Ledger {
                     bytes: shortfall,
                     exact_alloc: Some(alloc_bytes),
                     of: |_| true,
+                    budget: AdmitBudget::Store,
                     within_boundary: false,
                     allow_guarantee: true,
                 };
@@ -743,6 +778,7 @@ impl Ledger {
                     bytes: rem,
                     exact_alloc: None,
                     of: |ck: CacheKind| !ck.valued(),
+                    budget: AdmitBudget::Store,
                     within_boundary: true,
                     allow_guarantee: false,
                 };

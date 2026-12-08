@@ -862,6 +862,23 @@ pub fn device_ledger<F: ProgramFamily>(domain: &ExecutorDomain<F>) -> crate::mem
     domain.resources.ledgers().device().clone()
 }
 
+/// Feed a discrete device reading with `pressure_cache_reserve = true`
+/// (opening the WDDM/Vulkan `bank_budget() < budget()` reserve band) into
+/// `domain`'s device ledger at `at`.
+pub fn read_device_with_pressure_reserve<F: ProgramFamily>(
+    domain: &ExecutorDomain<F>,
+    total: u64,
+    at: std::time::Instant,
+) {
+    let ledger = domain.resources.ledgers().device();
+    let alloc = ledger.estimate().allocated();
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(total, total.saturating_sub(alloc), NO_LAG)
+            .with_pressure_cache_reserve(),
+    );
+}
+
 /// Claim all free room on `domain`'s device ledger without triggering any
 /// cache reclaimer, leaving bank cache above its floor untouched.
 pub fn take_non_bank_room<F: ProgramFamily>(domain: &ExecutorDomain<F>) -> crate::memory::ledger::Claim {

@@ -435,6 +435,8 @@ impl State {
         let estimate = self.estimate_at(folded.read);
         let budget = if pinned {
             estimate.pinned_budget()
+        } else if class == PoolClass::Records {
+            estimate.bank_budget()
         } else {
             estimate.budget()
         };

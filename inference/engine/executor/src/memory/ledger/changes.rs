@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[cfg(any(test, feature = "fixtures"))] use super::store::Ledgers;
-#[cfg(test)] use super::view::Ledger;
+#[cfg(any(test, feature = "fixtures"))] use super::view::Ledger;
 
 /// A scope's own allocation changes across its stores ([`Ledgers`]): above
 /// [`IN_FLIGHT_BITS`], how many were begun (a journaled change's number, and the
@@ -566,11 +566,10 @@ impl Ledgers {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fixtures"))]
 impl Ledger {
     /// A test's sample of this store taken now, at `at` on its clock, with
     /// no change beside it. Every other sample is [`Sample::try_now`]'s.
-    #[cfg(test)]
     pub(crate) fn sampled(&self, at: Instant) -> Sampled {
         Sampled { at, after: self.store.changes.count.load(Ordering::SeqCst) >> IN_FLIGHT_BITS }
     }

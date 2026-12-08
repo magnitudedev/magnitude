@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use super::admission::{AdmitPolicy, Over, Reclaim, Short};
+use super::admission::{AdmitBudget, AdmitPolicy, Over, Reclaim, Short};
 use super::changes::{Claiming, Keeping};
 use super::charges::Holder;
 use super::estimate::Estimate;
@@ -86,6 +86,7 @@ impl Ledger {
             bytes,
             exact_alloc: None,
             of: |_| true,
+            budget: AdmitBudget::Store,
             within_boundary: false,
             allow_guarantee: true,
         })?;
@@ -162,30 +163,45 @@ impl Ledger {
                 bytes,
                 exact_alloc: None,
                 of: |_| true,
+                budget: AdmitBudget::Store,
                 within_boundary: false,
                 allow_guarantee: true,
             })?,
-            PoolClass::Records => {
-                let (reclaim_graph, reclaim_prefix) = {
-                    let state = self.state();
-                    (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
-                };
-                self.admit_or_reclaim(AdmitPolicy {
-                    at: None,
-                    kind,
-                    bytes,
-                    exact_alloc: None,
-                    of: |ck: CacheKind| {
-                        ck == CacheKind::Spare
-                            || (reclaim_graph && ck == CacheKind::GraphSlots)
-                            || (reclaim_prefix && ck == CacheKind::Prefix)
-                    },
-                    within_boundary: false,
-                    allow_guarantee: false,
-                })?
-            }
+            PoolClass::Records => self.admit_records_backing(bytes, AdmitBudget::Bank)?,
         };
         Ok(Claim::held(self.clone(), id, kind))
+    }
+
+    /// Hold `bytes` as a pinned host-tier [`CommittedKind::Backing`] claim in
+    /// [`PoolClass::Records`], enforcing [`Estimate::pinned_budget`] and any
+    /// standing boundary `cap` so pinned host bank growth never raids the
+    /// OS/container reserve band.
+    pub fn backing_pinned(&self, claiming: &Claiming, bytes: u64) -> Result<Claim, Short> {
+        claiming.of_scope(&self.store.changes);
+        let kind = CommittedKind::Backing(PoolClass::Records);
+        let id = self.admit_records_backing(bytes, AdmitBudget::Pinned)?;
+        Ok(Claim::held(self.clone(), id, kind))
+    }
+
+    fn admit_records_backing(&self, bytes: u64, budget: AdmitBudget) -> Result<EntryId, Short> {
+        let (reclaim_graph, reclaim_prefix) = {
+            let state = self.state();
+            (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
+        };
+        self.admit_or_reclaim(AdmitPolicy {
+            at: None,
+            kind: CommittedKind::Backing(PoolClass::Records),
+            bytes,
+            exact_alloc: None,
+            of: |ck: CacheKind| {
+                ck == CacheKind::Spare
+                    || (reclaim_graph && ck == CacheKind::GraphSlots)
+                    || (reclaim_prefix && ck == CacheKind::Prefix)
+            },
+            budget,
+            within_boundary: true,
+            allow_guarantee: false,
+        })
     }
 
     /// Bytes `class`'s pool lacks in pooled holdings before allocating `bytes`

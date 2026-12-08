@@ -674,7 +674,10 @@ impl ElasticBank for ServedBank {
         let from = self.holding_charge(holding, at)?;
         let bytes = self.holding_charge(holding, to)? - from;
         let ledger = ledgers.of(tier);
-        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)) else {
+        let Ok(claim) = ledger.change(|keeping| match tier {
+            BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
+            BankTier::Bank => ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes),
+        }) else {
             return Ok(BankStep::Deferred);
         };
         // Held before the growth begins: each slot's backing is charged to

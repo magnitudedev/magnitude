@@ -262,6 +262,12 @@ impl Estimate {
         self.cache_of[kind.index()]
     }
 
+    /// Free granules in the records pool (`PoolClass::Records`): the only spare
+    /// cache the elastic bank can grow into.
+    pub fn bank_spare(&self) -> u64 {
+        self.bank_spare
+    }
+
     /// What entries hold, committed and cache (yielded releasing cache excluded).
     pub(crate) fn held(&self) -> u64 {
         self.committed + self.cache
@@ -613,7 +619,13 @@ impl Estimate {
     /// transient `guarantee` derivative a second time (`budget` already
     /// reflects others' growth).
     pub fn hold_room(&self) -> u64 {
-        self.room_in(self.bank_budget(), 0)
+        self.hold_room_with(self.yielding_cache())
+    }
+
+    /// Counterfactual [`Self::hold_room`] if exactly `reclaimed_cache` bytes of
+    /// non-bank cache (`GraphSlots` or `Prefix`) yield to the bank.
+    pub fn hold_room_with(&self, reclaimed_cache: u64) -> u64 {
+        self.room_in_with(self.bank_budget(), 0, reclaimed_cache)
     }
 
     /// OS/container reserve preserved in immediate supply for unreclaimable
@@ -649,7 +661,13 @@ impl Estimate {
     /// slots without subtracting the transient `guarantee` derivative a second
     /// time.
     pub fn pinned_hold_room(&self) -> u64 {
-        self.room_in(self.pinned_budget(), 0)
+        self.pinned_hold_room_with(self.yielding_cache())
+    }
+
+    /// Counterfactual [`Self::pinned_hold_room`] if exactly `reclaimed_cache`
+    /// bytes of non-bank cache yield to the pinned host bank.
+    pub fn pinned_hold_room_with(&self, reclaimed_cache: u64) -> u64 {
+        self.room_in_with(self.pinned_budget(), 0, reclaimed_cache)
     }
 
     /// Runtime growth target for a pinned host bank: [`Self::pinned_import_room`]
@@ -993,6 +1011,33 @@ impl Estimate {
     }
 
     /// Least physical release (whole multiples of `release_unit`, capped at
+    /// `victim_bytes`) satisfying a monotone predicate `satisfies(released)`,
+    /// or `None` when even releasing all `victim_bytes` cannot satisfy it.
+    fn min_release_for(
+        victim_bytes: u64,
+        release_unit: u64,
+        satisfies: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        if victim_bytes == 0 || !satisfies(victim_bytes) {
+            return None;
+        }
+        let unit = release_unit.max(1).min(victim_bytes);
+        let max_units = victim_bytes.div_ceil(unit);
+        let release_for = |units: u64| units.saturating_mul(unit).min(victim_bytes);
+        let mut lo = 1u64;
+        let mut hi = max_units;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if satisfies(release_for(mid)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(release_for(lo))
+    }
+
+    /// Least physical release (whole multiples of `release_unit`, capped at
     /// `victim_bytes`) of non-`GraphSlots` cache (`Prefix`) whose admissible
     /// bank growth room reaches `needed_growth`, or `None` when even releasing
     /// all `victim_bytes` cannot fund `needed_growth`.
@@ -1008,26 +1053,30 @@ impl Estimate {
         release_unit: u64,
         prefill_reserve: u64,
     ) -> Option<u64> {
-        if needed_growth == 0 || victim_bytes == 0 {
+        if needed_growth == 0 {
             return None;
         }
-        if self.bank_growth_room(victim_bytes, false, prefill_reserve) < needed_growth {
+        Self::min_release_for(victim_bytes, release_unit, |released| {
+            self.bank_growth_room(released, false, prefill_reserve) >= needed_growth
+        })
+    }
+
+    /// Least physical release (whole multiples of `release_unit`, capped at
+    /// `victim_bytes`) of non-`GraphSlots` cache (`Prefix`) whose counterfactual
+    /// [`Self::hold_room_with`] reaches `target_above_floor`, or `None` when
+    /// even releasing all `victim_bytes` cannot cover `target_above_floor`.
+    pub fn min_prefix_hold_release(
+        &self,
+        target_above_floor: u64,
+        victim_bytes: u64,
+        release_unit: u64,
+    ) -> Option<u64> {
+        if target_above_floor == 0 {
             return None;
         }
-        let unit = release_unit.max(1).min(victim_bytes);
-        let max_units = victim_bytes.div_ceil(unit);
-        let release_for = |units: u64| units.saturating_mul(unit).min(victim_bytes);
-        let mut lo = 1u64;
-        let mut hi = max_units;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.bank_growth_room(release_for(mid), false, prefill_reserve) >= needed_growth {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        Some(release_for(lo))
+        Self::min_release_for(victim_bytes, release_unit, |released| {
+            self.hold_room_with(released) >= target_above_floor
+        })
     }
 
     pub fn target(&self) -> u64 {

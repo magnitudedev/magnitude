@@ -2599,6 +2599,29 @@ trait MemoryStep: MemoryHost + Sized {
         bindings: &mut StateBindings,
         sizing: [magnitude_executor::SizingTerms; 2],
     ) -> Result<bool, RequestError> {
+        if self.domain().chain_holder().is_none() {
+            let mut evicted_any = false;
+            while self.domain().bank_prefix_deficit().map_err(classify_domain_error)? > 0 {
+                if !self.evict_one_prefix() {
+                    break;
+                }
+                evicted_any = true;
+                let state_wake = self.completion();
+                let yielded = self
+                    .domain()
+                    .release_spare_state(bindings, state_wake)
+                    .map_err(classify_domain_error)?;
+                let prefix = self.prefix_value();
+                self.domain().value_cache(prefix).map_err(classify_domain_error)?;
+                if matches!(yielded, Yielded::Pending) {
+                    self.advance_epoch();
+                    return Ok(false);
+                }
+            }
+            if evicted_any {
+                self.advance_epoch();
+            }
+        }
         let [before_bank, before_host] =
             [BankTier::Bank, BankTier::Host].map(|tier| self.domain().held_bytes_of(tier));
         let (wake, slot_wake) = (self.completion(), self.completion());
@@ -7080,6 +7103,199 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             "Estimate::free() must not lose headroom permanently ({} < {free_before})",
             ledger.estimate().free()
         );
+    }
+
+    /// Regression test for Issue #409:
+    /// Under `pressure_cache_reserve = true` (`bank_budget() < budget()`),
+    /// retaining a cold `PrefixCache` entry beside a partial expert bank must
+    /// NOT cause grow/shrink thrashing: `follow_cache_targets` evicts yielding
+    /// prefixes and returns vacated state-pool blocks before bank growth, grows
+    /// cleanly inside `bank_budget()`, and holds steady across repeated rounds.
+    #[test]
+    fn follow_cache_targets_evicts_yielding_prefix_and_converges_without_thrashing() {
+        use magnitude_executor::memory::ledger::{CacheKind, PoolClass};
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 4096;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            2,
+        );
+        // Partial bank starting at 2/6 slots so growing to 4 slots hits `misses_at(3, 10)`.
+        let (domain, bindings) = fixtures::banked_of(base, backend, 6, 2);
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        // Turn 1: prefill a short prompt (64 tokens, matching Issue #409's
+        // short-prompt ratio), retain the prefix in `PrefixCache`, and close
+        // Turn 1 so its slabs become `Reclaim::Deferred` `CacheKind::Prefix`.
+        let turn1 = RequestId::admitted();
+        service
+            .domain
+            .install_input(turn1, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, turn1, None, 64).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn1, 64);
+        let resume = service.domain.resume_state(turn1).expect("turn1 resume state");
+        service.domain.close(turn1).unwrap();
+        let turn1_gen = make_gen_for(vocabulary, 64, 16);
+        service
+            .prefix_cache
+            .retain(
+                PrefixPath::of(&turn1_gen),
+                64,
+                CachePoint::Terminal,
+                resume,
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain turn1 prefix");
+        service.domain.settle_state();
+
+        let ledger = fixtures::device_ledger(&service.domain);
+        let prefix_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+        assert!(prefix_bytes > 0, "precondition: retained prefix appears as CacheKind::Prefix");
+
+        // Feed a discrete `pressure_cache_reserve = true` reading where
+        // `bank_budget() < budget()`, then fill `bank_budget()` right up to
+        // `committed + bank + prefix` so growing the bank requires evicting
+        // `Prefix` (while `budget() - bank_budget()` would have let the old
+        // `Ledger::backing` raid the reserve and oscillate!).
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+
+        // Price bank above prefix: misses at depth 1 and depth 3 so both
+        // already-held slots (1 -> 2) and growth (2 -> 4) save decode time.
+        fixtures::price_growth(
+            &mut service.domain,
+            &mut bindings,
+            fixtures::misses_by(10, &[(1, 4), (3, 4)]),
+        );
+        for _ in 0..50_000 {
+            service.domain.served_round(true);
+        }
+        let row = fixtures::bank_row(&service.domain);
+        // Leave `bank_free` just below 2 slots so `free_base < 4` while
+        // `bank_free + prefix_bytes >= 2 * row` (evicting Prefix unlocks 4 slots).
+        let leave_free = (row * 2).saturating_sub(prefix_bytes.min(row * 2) / 2);
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(leave_free);
+        let filler = ledger
+            .change(|keeping| {
+                ledger.claim_at(
+                    &keeping.claims(),
+                    None,
+                    magnitude_executor::memory::ledger::CommittedKind::Load,
+                    filler_bytes,
+                )
+            })
+            .expect("filler fits bank_budget");
+        ledger
+            .change(|_| {
+                filler
+                    .entry()
+                    .take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable)
+            })
+            .expect("filler allocates");
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(300));
+
+        let prefix_val = service.prefix_value();
+        service.domain.value_cache(prefix_val).unwrap();
+        let pre_est = ledger.estimate();
+        assert!(
+            pre_est.prefix_yields_to_bank(),
+            "precondition: cold Prefix yields to actively streaming Bank \
+             (prefix_bytes={prefix_bytes}, row={row}, bank_free={}, free={}, \
+             base_room={}, with_victim_room={}, bank_val={:?}, prefix_val={prefix_val:?}, \
+             retained_entry={})",
+            pre_est.bank_free(),
+            pre_est.free(),
+            pre_est.bank_growth_room(0, false, 0),
+            pre_est.bank_growth_room(prefix_bytes, false, 0),
+            pre_est.bank_value(),
+            service.domain.retained_entry_bytes(),
+        );
+
+        let sizing = [BankTier::Bank, BankTier::Host].map(|tier| service.domain.sizing_terms(tier));
+        // Follow cache targets: yielding Prefix must be evicted first, and bank
+        // growth must succeed cleanly inside `bank_budget()`.
+        let shrank = service.follow_cache_targets(&mut bindings, sizing).unwrap();
+        assert!(!shrank, "must not shrink when cold Prefix yields");
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            0,
+            "yielding cold Prefix must be evicted before/during bank growth"
+        );
+        // Complete any begun growth.
+        for _ in 0..16 {
+            if let Some((resized, _)) = service
+                .domain
+                .advance_expert_bank(service.completion())
+                .unwrap()
+            {
+                let _ = resized;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(400));
+        let settled_slots = service.domain.expert_residency().unwrap().unwrap().slots;
+        assert!(
+            settled_slots >= 2,
+            "bank slots must stay >= initial 2 (settled at {settled_slots})"
+        );
+        let est = ledger.estimate();
+        let held_now = est.committed() + est.cache() + est.shed();
+        assert!(
+            held_now <= est.bank_budget(),
+            "held_now ({held_now}) must stay within bank_budget ({}) — never raiding the WDDM reserve",
+            est.bank_budget()
+        );
+
+        // Repeated value_cache + follow_cache_targets rounds MUST hold steady
+        // with ZERO shrinks and ZERO regrows.
+        for step in 1..=5u64 {
+            fixtures::read_device_with_pressure_reserve(
+                &service.domain,
+                total,
+                start + Duration::from_millis(400 + step * 50),
+            );
+            let pv = service.prefix_value();
+            service.domain.value_cache(pv).unwrap();
+            let s = [BankTier::Bank, BankTier::Host].map(|tier| service.domain.sizing_terms(tier));
+            let shrunk = service.follow_cache_targets(&mut bindings, s).unwrap();
+            assert!(!shrunk, "round {step}: bank must not shrink");
+            assert_eq!(
+                service.domain.expert_residency().unwrap().unwrap().slots,
+                settled_slots,
+                "round {step}: bank slots must remain stable at {settled_slots}"
+            );
+        }
+
+        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        drop(filler);
     }
 
     /// Build a small banked CPU owner for mid-submit capacity-refusal tests.

@@ -936,9 +936,7 @@ impl ExpertBank {
             let ledger = ledgers.host();
             while clamped > 0 {
                 let bytes = self.above_floor(BankTier::Host, clamped);
-                match ledger.change(|keeping| {
-                    ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)
-                }) {
+                match ledger.change(|keeping| ledger.backing_pinned(&keeping.claims(), bytes)) {
                     Ok(claim) => {
                         self.cache.open_host(clamped, Some(claim));
                         break;
