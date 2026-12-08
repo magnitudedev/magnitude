@@ -513,6 +513,21 @@ fn admit_lane_roundings(binding: AttentionBinding, backend: seismic::BackendName
 }
 
 impl CheckedAttentionEntries {
+    pub(crate) fn project_elements(binding: AttentionBinding) -> [(&'static str, Element); 10] {
+        [
+            ("NW", binding.norm),
+            ("QW", binding.query_segment()),
+            ("GW", binding.gate_segment()),
+            ("KW", binding.key_segment()),
+            ("VW", binding.value_segment()),
+            ("IQW", binding.indexer_query_segment()),
+            ("IKW", binding.indexer_key_segment()),
+            ("A", binding.activation),
+            ("Y", binding.activation),
+            ("IY", binding.indexer_key_output()),
+        ]
+    }
+
     pub(crate) fn new(
         binding: AttentionBinding,
         backend: seismic::BackendName,
@@ -546,18 +561,7 @@ impl CheckedAttentionEntries {
             selection: binding
                 .selection
                 .map(|selection| CheckedSelectionEntries::new(binding, selection, backend)),
-            project: [
-                ("NW", binding.norm),
-                ("QW", binding.query_segment()),
-                ("GW", binding.gate_segment()),
-                ("KW", binding.key_segment()),
-                ("VW", binding.value_segment()),
-                ("IQW", binding.indexer_query_segment()),
-                ("IKW", binding.indexer_key_segment()),
-                ("A", binding.activation),
-                ("Y", binding.activation),
-                ("IY", binding.indexer_key_output()),
-            ],
+            project: Self::project_elements(binding),
             mix: [("A", binding.activation)],
             output: [("OW", binding.output), ("A", binding.activation)],
             // The grouped products feed the output projection in A.
