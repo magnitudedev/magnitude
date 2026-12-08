@@ -819,7 +819,7 @@ export function ExploreView({
             {popular.more?._tag === "Loading" ? (
               <div className="mt-2"><SearchStatus className="mt-4">Loading more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
             ) : popular.more?._tag === "Checking" ? (
-              <div className="mt-2"><SearchStatus className="mt-4">Checking more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+              <div className="mt-2"><SearchStatus className="mt-3">Checking more models…</SearchStatus></div>
             ) : popular.more?._tag === "Auto" || popular.more?._tag === "Manual" ? (
               <div className="mt-3 flex justify-center">
                 <Button variant="ghost" size="sm" onClick={popular.more.onMore}>More models</Button>

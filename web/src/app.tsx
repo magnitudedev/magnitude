@@ -74,7 +74,7 @@ import { ModelsScreen } from "./components/models/models-screen"
 import { MachineCard, MachineStrip } from "./components/models/parts"
 import { useMachineGpuPicker } from "./components/models/gpu-picker"
 import { machineView } from "./components/models/machine"
-import { Explore, exploreFirst } from "./components/models/explore"
+import { Explore, exploreFirst, PopularModelsPreloader } from "./components/models/explore"
 import { HuggingFaceLogo } from "./components/model-logo"
 import { OnboardingScreen } from "./components/models/onboarding-screen"
 import { onThisComputer } from "./components/models/data"
@@ -105,7 +105,7 @@ function ThisMachine() {
  * Defaults to `Explore` when 0 models exist on this computer, and `Your models` once at least 1 model is present.
  * Deep links and "Explore other quants" jump straight into `Explore` with the search prefilled.
  */
-function ModelsPage({ observation }: { observation: ServiceObservation }) {
+function ModelsPage({ observation, backgroundPreload = true }: { observation: ServiceObservation; backgroundPreload?: boolean }) {
   const session = useSession()
   const linked = useAtomValue(session.addModelRequest)
   const clearLinked = useAtomSet(useMemo(() => Atom.fn((_: void) => session.clearAddModelRequest), [session]))
@@ -195,7 +195,10 @@ function ModelsPage({ observation }: { observation: ServiceObservation }) {
           setQuery={next => { if (Option.isSome(linked)) clearLinked(); setTyped(next) }}
         />
       ) : (
-        <ModelsScreen onExplore={openExplore} onOpenFolders={() => setFoldersOpen(true)} />
+        <>
+          {backgroundPreload && <PopularModelsPreloader />}
+          <ModelsScreen onExplore={openExplore} onOpenFolders={() => setFoldersOpen(true)} />
+        </>
       )}
     </div>
     {foldersOpen && (
@@ -693,13 +696,13 @@ export function App() {
     : (service === null && !Result.isFailure(observation.service)) || service?._tag === "Starting" ? "starting"
     : "unavailable"
   const platform = Option.getOrUndefined(Option.map(session.clientWindow, window => window.platform))
-  return <><HostNotices /><QuitFailureDialog />{onboarding && <OnboardingScreen />}<SidebarUpdateProvider><AppShell page={main} navigate={navigate} platform={platform} serviceState={sidebarServiceState} footer={<RestartRequiredBar />}>
+  return <><HostNotices /><QuitFailureDialog />{service?._tag === "Ready" && (onboarding || main !== "models") && <PopularModelsPreloader />}{onboarding && <OnboardingScreen />}<SidebarUpdateProvider><AppShell page={main} navigate={navigate} platform={platform} serviceState={sidebarServiceState} footer={<RestartRequiredBar />}>
       {service?._tag === "Unreachable" ? <CannotReachMagnitude />
       : service?._tag === "Reconnecting" ? <ReconnectingToMagnitude />
       : service?._tag === "Failed" || service?._tag === "CleanupFailed" ? <MagnitudeCouldNotStart service={service} canRetry={observation.canRetry} onOpenStatus={() => navigate("settings")} />
       : main === "chat" ? <ChatPage observation={observation} />
       : main === "connections" ? <><h1 className={`${pageLayout.pageTitle} mb-6`}>Connections</h1><Connections serviceReady={service?._tag === "Ready"} selectedModel={Option.none()} /></>
-      : <ModelsPage key={visit} observation={observation} />}
+      : <ModelsPage key={visit} observation={observation} backgroundPreload={!onboarding} />}
     </AppShell>
     {page !== main && <SettingsModal key={page} observation={observation} initial={settingsTabFor(page)} onClose={() => navigate(main)} />}
   </SidebarUpdateProvider></>
