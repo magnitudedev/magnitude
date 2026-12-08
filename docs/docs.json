@@ -106,6 +106,7 @@
         "pages": [
           "reference",
           "reference/configuration-file",
+          "diagnostics",
           "troubleshooting",
           "faq"
         ]

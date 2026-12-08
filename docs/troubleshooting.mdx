@@ -5,6 +5,23 @@ description: "Find the problem and take the next useful action."
 
 Start with **Settings → General → Status** in the app or `magnitude status` in a terminal. It distinguishes service startup from model loading and downloads.
 
+## Collect a diagnostic snapshot first
+
+If the cause is not obvious, capture the read-only state before changing
+anything:
+
+```sh
+magnitude status
+magnitude hardware
+magnitude models list
+magnitude update status
+magnitude --version
+```
+
+Add `--json` to `status`, `hardware`, or `models list` for machine-readable
+output. See [Diagnostics](/diagnostics) for log paths, a saved snapshot
+workflow, and the information to include in an issue.
+
 ## The service won't start
 
 Read the error on **Status** and use **Retry service** when offered. If it reports an occupied port, close the application using that port before retrying. For a headless server, read the error printed by `magnitude serve`.
@@ -94,6 +111,8 @@ Check **Settings → Usage** to distinguish generation speed from time to first 
 Include your app version, OS, hardware, the model involved, the exact error, and the steps to reproduce it. For Linux desktop issues, include your desktop environment and whether you use X11 or Wayland.
 
 Attach the logs from `~/.magnitude/logs` (`%USERPROFILE%\.magnitude\logs` on Windows): `service.log`, `inference.log`, and `desktop.log`.
+
+Include the output of `magnitude status`, `magnitude hardware`, and `magnitude models list` when relevant. See [Diagnostics](/diagnostics) for a safe snapshot script.
 
 Remove credentials, prompts, and private project data from anything you share. Don't delete the entire `.magnitude` folder as a general repair step.
 

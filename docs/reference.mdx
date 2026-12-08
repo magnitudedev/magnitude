@@ -25,6 +25,23 @@ Only one `serve` can run under the same user account. To keep `serve` running in
 
 Use **Launch at login** in Desktop Settings for login startup, and **Quit Magnitude** to stop Desktop.
 
+## Diagnostics
+
+Use these read-only commands before changing settings or reinstalling:
+
+| Command | Purpose |
+| --- | --- |
+| `magnitude status` | Service state, current model state, and the first actionable error |
+| `magnitude hardware` | Detected accelerator, memory, backend, and model folder |
+| `magnitude models list` | Installed models, quant, size, context, source, and load state |
+| `magnitude connections list` | Installed agents and their connection state |
+| `magnitude update status` | Pending, downloaded, or prepared updates |
+| `magnitude --version` | Installed CLI version |
+
+`status`, `hardware`, and `models list` accept `--json` for machine-readable
+output. See [Diagnostics](/diagnostics) for log paths, a saved snapshot
+workflow, and the information to include in an issue.
+
 ## Find and download models
 
 Assessment and downloads run in the background. Use status commands to check progress.

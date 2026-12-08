@@ -1,0 +1,222 @@
+---
+title: "Diagnostics"
+description: "Collect the right evidence before changing your installation or model files."
+---
+
+Most Magnitude problems can be narrowed down from three things: whether the
+service is running, whether the model loaded, and what the service logged.
+Collect those first.
+
+Start with **Settings → General → Status** in the desktop app, or:
+
+```sh
+magnitude status
+```
+
+Use this page when [Troubleshooting](/troubleshooting) asks for more detail or
+before opening a GitHub issue.
+
+## Take a diagnostic snapshot
+
+These commands are read-only. They do not stop models, delete downloads, or
+change settings.
+
+| Question | Command |
+| --- | --- |
+| Is the service running? | `magnitude status` |
+| What hardware did Magnitude detect? | `magnitude hardware` |
+| What models are installed and loaded? | `magnitude models list` |
+| What models are recommended here? | `magnitude models recommend` |
+| Is an update pending or prepared? | `magnitude update status` |
+| Which CLI version is running? | `magnitude --version` |
+
+Several commands support machine-readable output:
+
+```sh
+magnitude status --json
+magnitude hardware --json
+magnitude models list --json
+```
+
+Save the output somewhere you can attach to a bug report:
+
+```sh
+mkdir -p magnitude-diagnostics
+magnitude status --json > magnitude-diagnostics/status.json
+magnitude hardware --json > magnitude-diagnostics/hardware.json
+magnitude models list --json > magnitude-diagnostics/models.json
+magnitude update status > magnitude-diagnostics/update.txt
+magnitude --version > magnitude-diagnostics/version.txt
+```
+
+## Read the status first
+
+`magnitude status` separates service state from model state. Use the first
+reported failure as the starting point.
+
+| Status | What it usually means | Next action |
+| --- | --- | --- |
+| Service is not running | Desktop is closed or `serve` stopped | Open Desktop, or start `magnitude serve` |
+| Service is running, no model loaded | Magnitude is healthy but idle | Load a model, or send a request through your agent |
+| Model is downloading | The download is still in progress | Wait, or inspect the model's download state |
+| Model failed to load | The quant may not fit, or model files may be incomplete | Read the load error, then try a smaller quant |
+| Port is occupied | Another process is using the service port | Close the other process and retry |
+| Another instance is serving | Desktop or another `serve` already owns the service | Quit the other instance before starting another |
+
+For a longer walkthrough, see [Troubleshooting](/troubleshooting).
+
+## Log files
+
+Magnitude writes logs under `~/.magnitude/logs` on macOS and Linux and
+`%USERPROFILE%\.magnitude\logs` on Windows.
+
+| File | Use it for |
+| --- | --- |
+| `service.log` | Startup, shutdown, ports, updates, and service errors |
+| `inference.log` | Model loading, backend selection, memory pressure, and generation errors |
+| `desktop.log` | Desktop UI, onboarding, and update UI failures |
+
+On macOS and Linux:
+
+```sh
+tail -n 200 ~/.magnitude/logs/service.log
+tail -n 200 ~/.magnitude/logs/inference.log
+tail -n 200 ~/.magnitude/logs/desktop.log
+```
+
+On Windows PowerShell:
+
+```powershell
+Get-Content "$env:USERPROFILE\.magnitude\logs\service.log" -Tail 200
+Get-Content "$env:USERPROFILE\.magnitude\logs\inference.log" -Tail 200
+Get-Content "$env:USERPROFILE\.magnitude\logs\desktop.log" -Tail 200
+```
+
+Do not delete the entire `.magnitude` directory as a repair step. Models,
+settings, connection records, and logs have separate lifecycles.
+
+## Check the hardware report
+
+`magnitude hardware` reports the detected GPU, memory, and inference backend.
+Keep that output with the logs when reporting a model-loading problem.
+
+A hardware report is useful because the same quant can fit on one machine and
+stream from RAM or SSD on another. See [Hardware](/hardware) for how Magnitude
+chooses a placement and context size.
+
+## Check connection state
+
+If the service is healthy but an agent cannot reach a model, inspect the
+connection before reinstalling anything:
+
+```sh
+magnitude connections list
+magnitude connections sync
+```
+
+Also confirm that the model has finished downloading and that the agent is
+pointed at the Magnitude model. See the agent-specific
+[integration guide](/integrations/overview).
+
+For connections from another computer, a container, or WSL, see
+[Network access](/api/network-access) and [Windows and WSL](/api/windows-wsl).
+
+## Check downloads and disk space
+
+A failed download is not repaired by deleting all models. Read the failure on
+**Models**, then retry that model. If the download keeps failing, check:
+
+- free space on the drive that contains the model folder
+- the model's source on Hugging Face, including gated access
+- whether a partially downloaded file is blocking the retry
+
+To inspect the model folder and configured location:
+
+```sh
+magnitude models folders list
+magnitude models list
+```
+
+## Check updates separately
+
+An update failure is separate from an inference failure. Use:
+
+```sh
+magnitude update status
+magnitude update check
+```
+
+Do not discard a prepared update unless you want to download it again. On
+Linux, installation may require package-manager authorization.
+
+## If the service will not start
+
+Check in this order:
+
+1. Read the error on **Status** or in the terminal that ran `magnitude serve`.
+2. Confirm another instance is not already serving. Desktop and `serve` share
+   one service per user account.
+3. If the error names an occupied port, find and close the process using it.
+4. If the app was just installed, open a new terminal so PATH changes apply.
+5. Retry the service only after reading the first error. Reinstalling does not
+   fix an occupied port or a model that does not fit.
+
+Useful commands:
+
+```sh
+magnitude status
+command -v magnitude
+magnitude --version
+```
+
+On Windows PowerShell, use `where.exe magnitude` instead of `command -v`.
+
+## Headless, Docker, and remote hosts
+
+For a server, keep the foreground `serve` output visible while reproducing the
+problem. In Docker, check that the model folder and logs are mounted where you
+expect, and that the container can see the intended GPU backend; see
+[Docker](/installation/docker) and [Hardware](/hardware).
+
+For a connection from another device, check:
+
+```sh
+magnitude status
+magnitude connections list
+```
+
+If the service is reachable locally but not remotely, read
+[Network access](/api/network-access) before changing firewall or bind
+settings. WSL and container networking have their own failure modes; see
+[Windows and WSL](/api/windows-wsl).
+
+## Redact before sharing
+
+Diagnostic output can contain local paths, model IDs, agent names, and request
+metadata. Before posting logs:
+
+- remove API keys and authorization headers
+- remove prompts, source code, and private project paths
+- replace usernames and hostnames when they are sensitive
+- keep the error type, timestamps, model ID, quant, and backend
+
+Do not attach the whole `~/.magnitude` directory. Share only the relevant log
+excerpt and the read-only command output needed to reproduce the issue.
+
+## Before opening an issue
+
+Include:
+
+1. Magnitude version from `magnitude --version`
+2. Operating system and version
+3. CPU/GPU and memory from `magnitude hardware`
+4. The model ID and quant
+5. The exact error text
+6. The relevant section of `service.log` or `inference.log`
+7. Whether the problem happens in Desktop, CLI-only, or Docker
+
+Remove credentials, prompts, and private project data from anything you share.
+Never attach a `.env` file, API key, or a complete private repository.
+
+Use the [Troubleshooting](/troubleshooting) page for fixes, and the
+[FAQ](/faq) for common behavior questions.

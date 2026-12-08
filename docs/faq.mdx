@@ -39,6 +39,30 @@ One click connects Pi, OpenCode, Hermes, OpenClaw, Codex, Claude Code, Oh My Pi,
 
 Yes. Prompts, files, and models stay on your machine. No internet needed once a model is downloaded.
 
+## How do I collect logs for a bug report?
+
+Start with the read-only status commands:
+
+```sh
+magnitude status
+magnitude hardware
+magnitude models list
+magnitude --version
+```
+
+Logs are in `~/.magnitude/logs` on macOS and Linux, or
+`%USERPROFILE%\.magnitude\logs` on Windows. The useful files are:
+
+| File | Contents |
+| --- | --- |
+| `service.log` | Startup, ports, updates, and service errors |
+| `inference.log` | Model loading, backend selection, and generation errors |
+| `desktop.log` | Desktop UI, onboarding, and update failures |
+
+Remove credentials and private prompts before sharing them. See
+[Diagnostics](/diagnostics) for a complete snapshot workflow and the checklist
+for a useful issue report.
+
 ## Can I use Magnitude from another computer, a container, or WSL?
 
 Yes. Enable **Network access** for direct connections and use the server address and API key. SSH tunnels and mirrored WSL networking can use the local endpoint without enabling it. After signing in with the API key, a browser on another device can use the full app. See [Network access](/api/network-access) and [Windows and WSL](/api/windows-wsl).

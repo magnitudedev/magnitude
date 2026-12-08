@@ -51,4 +51,17 @@ Invalid values are ignored and logged. A relative `modelsDirectory` or a `networ
 | `huggingface.json` | Your Hugging Face sign-in. Remove it with `magnitude hf logout`. |
 | `logs/` | Service and inference logs. |
 
+## Logs and diagnostic files
+
+The `logs/` directory contains:
+
+| File | Contents |
+| --- | --- |
+| `service.log` | Startup, ports, updates, and service errors |
+| `inference.log` | Model loading, backend selection, memory pressure, and generation errors |
+| `desktop.log` | Desktop UI, onboarding, and update failures |
+
+For a complete snapshot workflow and the information to include in a bug
+report, see [Diagnostics](/diagnostics).
+
 Do not delete the whole directory to fix one problem. Removing the app and removing model data are separate actions.

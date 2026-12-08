@@ -38,6 +38,24 @@ On Linux and Windows, Magnitude uses Vulkan 1.1 or later for other GPUs. Use you
 
 Magnitude runs models without a supported GPU, including on Intel Macs. It can't measure speed on every CPU, so recommendations may say a model fits with its speed unknown. Smaller models and quants respond faster.
 
+## Reading the hardware report
+
+`magnitude hardware` prints the facts Magnitude uses to recommend models. The
+important fields are:
+
+| Field | Why it matters |
+| --- | --- |
+| GPU / accelerator | Selects Metal, CUDA, Vulkan, or CPU inference |
+| GPU memory | How much model data can stay resident on the GPU |
+| System memory | How much can be streamed through RAM |
+| Unified memory | Shared CPU/GPU memory on Apple Silicon |
+| Backend | The runtime Magnitude will use for kernels |
+| Model folder | Where downloaded models are stored |
+
+If the report does not show the GPU you expect, install or update the vendor
+driver first. You do not need the CUDA toolkit or ROCm; see the platform
+sections above. For model placement, see [How a model fits](#how-a-model-fits).
+
 ## How a model fits
 
 Each quant shows where it runs on your machine:

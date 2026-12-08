@@ -58,6 +58,22 @@ For more info, see [CLI only](https://docs.magnitude.dev/installation/cli-only).
 
 [View full benchmarks →](https://magnitude.dev/benchmarks)
 
+## Need help?
+
+Start with the read-only diagnostics:
+
+```sh
+magnitude status
+magnitude hardware
+magnitude models list
+magnitude --version
+```
+
+Logs live in `~/.magnitude/logs` (`%USERPROFILE%\.magnitude\logs` on Windows).
+See [Diagnostics](https://docs.magnitude.dev/diagnostics) for a safe snapshot
+workflow, log descriptions, and the checklist for opening an issue. For fixes,
+see [Troubleshooting](https://docs.magnitude.dev/troubleshooting).
+
 ## FAQ
 
 ### How does it run models bigger than my memory?
