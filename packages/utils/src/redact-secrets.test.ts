@@ -9,7 +9,15 @@ describe("redactSecrets", () => {
     expect(redactSecrets("authorization=basic dXNlcjpwYXNz rest")).toBe("authorization=basic *** rest")
   })
 
-  it("leaves ordinary text alone", () => {
+  it("hides credential assignments in diagnostics", () => {
+    expect(redactSecrets(`{"apiKey":"mag-123456"}`)).toBe(`{"apiKey":"***"}`)
+    expect(redactSecrets("OPENAI_API_KEY=sk-test-value")).toBe("OPENAI_API_KEY=***")
+    expect(redactSecrets("access_token: abc123, model: qwen")).toBe("access_token: ***, model: qwen")
+    expect(redactSecrets("password='hunter2' next=value")).toBe("password='***' next=value")
+  })
+
+  it("leaves ordinary diagnostics alone", () => {
     expect(redactSecrets("downloaded owner/model-GGUF in 3s")).toBe("downloaded owner/model-GGUF in 3s")
+    expect(redactSecrets("context 64K, backend cuda, free 12 GiB")).toBe("context 64K, backend cuda, free 12 GiB")
   })
 })
