@@ -309,6 +309,48 @@ impl Claim {
         kept
     }
 
+    /// The non-shrinking reservation floor set by
+    /// [`Self::fit_allocated_with_reserve`], or `0` when none is held.
+    pub fn reserved_floor(&self) -> u64 {
+        self.ledger().state().entry(self.id()).reserved_floor
+    }
+
+    /// Re-establish a non-shrinking reservation floor of at least `floor`
+    /// bytes on this claim (e.g. when an idle optional component becomes
+    /// active again after releasing its unallocated runtime-scratch reserve
+    /// on idle). Any shortfall above `entry.bytes` is admitted through the
+    /// ledger as a committed claim of this claim's kind (reclaiming cache
+    /// if needed) and merged into this entry in place.
+    pub fn restore_reserve(&mut self, claiming: &Claiming, floor: u64) -> Result<(), Short> {
+        let ledger = self.ledger().clone();
+        claiming.of_scope(&ledger.store.changes);
+        assert!(
+            !Holding::Committed(self.kind).pooled(),
+            "invariant violated: a {:?} claim restores a reserve; the pool's entry allocates its granules",
+            self.kind
+        );
+        let current = ledger.state().entry(self.id()).bytes;
+        let lack = floor.saturating_sub(current);
+        if lack > 0 {
+            let taken = ledger.admit_or_reclaim(AdmitPolicy {
+                at: None,
+                kind: self.kind,
+                bytes: lack,
+                exact_alloc: None,
+                of: |_| true,
+                budget: AdmitBudget::Store,
+                within_boundary: false,
+                allow_guarantee: true,
+            })?;
+            let mut state = ledger.state();
+            state.merge(taken, self.id());
+        }
+        let mut state = ledger.state();
+        let entry = state.entry(self.id());
+        entry.reserved_floor = entry.reserved_floor.max(floor.min(entry.bytes));
+        Ok(())
+    }
+
     /// Its entry, which Seismic charges what it allocates for the claim
     /// (arena, weights, driver objects): shared with Seismic, the claim
     /// itself staying the one holder.

@@ -4837,3 +4837,83 @@ fn records_backing_and_restore_enforce_bank_budget_and_pinned_budget() {
         .expect("backing_pinned admits up to pinned_budget");
     drop(pinned_ok);
 }
+
+/// A `CommittedKind::Component` claim with an intentional unallocated
+/// `reserved_floor` (`fit_allocated_with_reserve`) can strip its reserve via
+/// `fit_allocated()`, idle as `CacheKind::Drafter`, be kept again, and restore
+/// its `reserved_floor` via `Claim::restore_reserve` — reclaiming room from
+/// cache that grew while it was idle.
+#[test]
+fn component_claim_restore_reserve_reclaims_bank_cache_after_idle_round_trip() {
+    const MIB: u64 = 1 << 20;
+    const BUDGET: u64 = 512 * MIB;
+    const ALLOC: u64 = 100 * MIB;
+    const RESERVE: u64 = 120 * MIB;
+    const FLOOR: u64 = ALLOC + RESERVE;
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([7; 16])),
+        shape(),
+    );
+    let _records_pool = ledger
+        .pool_block(PoolClass::Records, NonZeroU64::new(64 * MIB).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    let mut claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Component, FLOOR + 32 * MIB))
+        .expect("component claim fits");
+    let entry = claim.entry();
+    ledger
+        .change(|_| entry.take(&entry.change(), ALLOC, Pageable))
+        .expect("component allocates");
+    assert_eq!(claim.fit_allocated_with_reserve(RESERVE), RESERVE);
+    assert_eq!(claim.reserved_floor(), FLOOR);
+    assert_eq!(claim.bytes(), FLOOR);
+
+    // Strip reserve before entering cache.
+    let saved_floor = claim.reserved_floor();
+    claim.fit_allocated();
+    assert_eq!(claim.reserved_floor(), 0);
+    assert_eq!(claim.bytes(), ALLOC);
+    let idle = ledger.change(|_| claim.into_cache(CacheKind::Drafter, super::Reclaim::Deferred));
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Drafter), ALLOC);
+    assert_eq!(ledger.estimate().free(), BUDGET - ALLOC);
+
+    // While idle, Bank cache grows to fill the released reserve room.
+    let bank = ledger
+        .cache(CacheKind::Bank, BUDGET - ALLOC, super::Reclaim::Unbacked)
+        .expect("bank fills free room while drafter is idle");
+    assert_eq!(ledger.estimate().free(), 0);
+
+    // Keep the idle drafter and restore its reserve: must reclaim from Bank.
+    let restored = ledger.change(|keeping| {
+        let mut kept = keeping
+            .keep(vec![idle], CommittedKind::Component)
+            .ok()
+            .expect("idle drafter kept whole");
+        let claiming = keeping.claims();
+        kept[0]
+            .restore_reserve(&claiming, saved_floor)
+            .expect("restore_reserve reclaims unbacked bank cache");
+        kept.pop().unwrap()
+    });
+    assert_eq!(restored.bytes(), FLOOR);
+    assert_eq!(restored.allocated_bytes(), ALLOC);
+    assert_eq!(restored.reserved_floor(), FLOOR);
+    assert_eq!(bank.bytes(), BUDGET - FLOOR);
+
+    // Subsequent lazy allocation inside the restored reserve succeeds.
+    ledger
+        .change(|_| entry.take(&entry.change(), RESERVE, Pageable))
+        .expect("lazy scratch allocates inside restored reserve");
+    assert_eq!(restored.allocated_bytes(), FLOOR);
+
+    ledger.change(|_| entry.freed(&entry.change(), FLOOR, Pageable));
+    drop(entry);
+    drop(restored);
+    drop(bank);
+    assert_eq!(ledger.estimate().free(), BUDGET);
+}

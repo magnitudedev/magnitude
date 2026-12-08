@@ -228,7 +228,11 @@ fn holding_an_idle_drafter(
     };
     domain.head_component = super::OptionalSlot::Idle {
         loader,
-        cache: super::IdleCache { weights: vec![weights], binding: Vec::new() },
+        cache: super::IdleCache {
+            weights: vec![weights],
+            binding: Vec::new(),
+            binding_floors: Vec::new(),
+        },
     };
     (directory, domain, bindings, ledger)
 }
@@ -3134,4 +3138,121 @@ fn grow_expert_bank_clamps_to_immediate_bank_budget_when_deferred_prefix_remains
         drop(prefix);
         drop(filler);
     }
+}
+
+/// Regression test for idling an optional component whose binding claim holds
+/// an intentional unallocated runtime-scratch reserve (`fit_allocated_with_reserve`,
+/// e.g. Inkling 2 RNN DSpark per-graph I/O headroom):
+/// - `idle_optional()` must NOT panic in `Claim::into_cache`; it shrinks the
+///   binding claim to its physically allocated bytes while entering `IdleCache`.
+/// - Re-opening a request keeps the cached drafter and re-establishes the full
+///   `reserved_floor` on the binding claim (taking back free/cache room if
+///   needed), while a refused open (`idle_kept`) preserves the floor for the
+///   next open.
+#[test]
+fn idle_optional_strips_and_restores_binding_runtime_scratch_reserve() {
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    let (directory, _, mut domain, mut bindings) =
+        crate::domain::fixtures::loaded::drafted("idle-optional-binding-reserve");
+    let ledger = domain.resources.ledgers().device().clone();
+
+    const ALLOC: u64 = 16 * 1024;
+    const RESERVE: u64 = 24 * 1024;
+    const FLOOR: u64 = ALLOC + RESERVE;
+
+    let mut binding_claim = ledger
+        .change(|keeping| {
+            ledger.claim_at(
+                &keeping.claims(),
+                None,
+                CommittedKind::Component,
+                FLOOR + 8 * 1024,
+            )
+        })
+        .expect("binding claim fits");
+    let entry = binding_claim.entry();
+    ledger
+        .change(|_| entry.take(&entry.change(), ALLOC, seismic::memory::Wiring::Pageable))
+        .expect("initial binding allocation fits");
+    let kept = binding_claim.fit_allocated_with_reserve(RESERVE);
+    assert_eq!(kept, RESERVE);
+    assert_eq!(binding_claim.bytes(), FLOOR);
+    assert_eq!(binding_claim.allocated_bytes(), ALLOC);
+    assert_eq!(binding_claim.reserved_floor(), FLOOR);
+
+    domain.head_component.mark_bound(vec![binding_claim]);
+
+    // Idling must strip the unallocated reserve so CacheKind::Drafter only
+    // caches physically allocated memory, without panicking in `into_cache`.
+    domain.idle_optional();
+    assert_eq!(
+        ledger.estimate().cache_of(CacheKind::Drafter),
+        ALLOC,
+        "idle drafter cache must hold only physically allocated bytes"
+    );
+    assert_eq!(
+        domain.head_component.idle_cache().expect("drafter idled").binding_floors,
+        vec![FLOOR],
+        "idle cache must remember the stripped reservation floor"
+    );
+
+    // Install requests after idling so `self.requests` was empty during `idle_optional()`.
+    for req in [crate::RequestId(1), crate::RequestId(2)] {
+        domain
+            .install_input(
+                req,
+                magnitude_family_contracts::PreparedModelInput::continuation_only(),
+            )
+            .unwrap();
+    }
+
+    // Opening a request succeeds, activates the drafter, and restores the full
+    // `FLOOR` reserve onto the exact `Entry` shared with `BoundRnnDraft`.
+    assert!(domain.open_served(&mut bindings, crate::RequestId(1), None).unwrap().is_empty());
+    let restored = match &domain.head_component {
+        super::OptionalSlot::Bound { binding, .. } => &binding[0],
+        _ => panic!("drafter must be Bound after open_served"),
+    };
+    assert_eq!(restored.bytes(), FLOOR, "binding claim must restore full floor");
+    assert_eq!(restored.allocated_bytes(), ALLOC);
+    assert_eq!(restored.reserved_floor(), FLOOR, "reserved_floor must be restored on activate");
+
+    // Lazy runtime allocation inside the restored reserve succeeds on the same Entry.
+    ledger
+        .change(|_| entry.take(&entry.change(), RESERVE, seismic::memory::Wiring::Pageable))
+        .expect("lazy runtime scratch allocates cleanly inside restored reserve");
+    assert_eq!(restored.allocated_bytes(), FLOOR);
+
+    // Free the temporary scratch allocation back to `ALLOC`; `reserved_floor` keeps `FLOOR`.
+    ledger.change(|_| entry.freed(&entry.change(), RESERVE, seismic::memory::Wiring::Pageable));
+    assert_eq!(restored.bytes(), FLOOR);
+    assert_eq!(restored.allocated_bytes(), ALLOC);
+
+    // Rollback on a refused second open (`idle_kept`) must preserve `binding_floors`:
+    // idle the slot while RequestId(1) holds the pre-reserved request slot, fill
+    // remaining free room, and verify a refused open of RequestId(2) keeps `FLOOR`.
+    domain.head_component.idle(CacheKind::Drafter);
+    let (filler, _) = ledger.change(|keeping| {
+        ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::MIN, u64::MAX)
+    });
+    assert!(
+        matches!(
+            domain.open_served(&mut bindings, crate::RequestId(2), None),
+            Err(crate::domain::DomainError::Capacity(_))
+        ),
+        "second open fails with request_slot occupied and remaining room filled"
+    );
+    assert_eq!(
+        domain.head_component.idle_cache().expect("drafter still idle after refused open").binding_floors,
+        vec![FLOOR],
+        "idle_kept rollback must preserve binding_floors"
+    );
+    drop(filler);
+
+    // Freeing all allocations through the entry cleanly shuts down.
+    ledger.change(|_| entry.freed(&entry.change(), ALLOC, seismic::memory::Wiring::Pageable));
+    drop(entry);
+    drop(domain);
+    let _ = directory;
 }

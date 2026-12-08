@@ -358,6 +358,11 @@ pub enum Yielded {
 pub(super) struct IdleCache {
     pub(super) weights: Vec<Cached>,
     pub(super) binding: Vec<Cached>,
+    /// Per-binding-claim non-shrinking reservation floors stripped when
+    /// idling (parallel to `binding`; 0 when the claim held no reserve).
+    /// Restored via [`Claim::restore_reserve`] when the component is kept
+    /// active again.
+    pub(super) binding_floors: Vec<u64>,
 }
 
 /// Lifecycle of an optional component (drafter head or vision encoder).
@@ -385,6 +390,7 @@ pub(super) enum OptionalSlot<T: Clone> {
         loader: ComponentLoader<T>,
         weights: Vec<Claim>,
         binding: Vec<Claim>,
+        binding_floors: Vec<u64>,
     },
     /// Temporarily parked in host RAM during wide single-stream target prefill
     /// so its device VRAM can serve `IdleClass`, without resetting `Served` or
@@ -464,9 +470,36 @@ impl Served {
 impl IdleCache {
     /// `kind` idling as cache: its weights' and binding's claims turned in
     /// place, so the ledger may take them; none where it holds neither.
-    fn of(kind: CacheKind, weights: Vec<Claim>, binding: Vec<Claim>) -> Option<Self> {
-        let cache = |claims: Vec<Claim>| claims.into_iter().map(|claim| claim.into_cache(kind, crate::memory::ledger::Reclaim::Deferred)).collect::<Vec<_>>();
-        (!weights.is_empty() || !binding.is_empty()).then(|| Self { weights: cache(weights), binding: cache(binding) })
+    ///
+    /// Any binding claim carrying an intentional unallocated runtime-scratch
+    /// reserve (`reserved_floor > 0`, e.g. RNN DSpark per-graph I/O headroom)
+    /// shrinks to its physically allocated bytes before entering cache —
+    /// `Holding::Cache` only holds allocated memory — and records its floor in
+    /// `binding_floors` so re-activation restores the reserve.
+    fn of(kind: CacheKind, weights: Vec<Claim>, binding: Vec<Claim>, prior_floors: Vec<u64>) -> Option<Self> {
+        if weights.is_empty() && binding.is_empty() {
+            return None;
+        }
+        let weights = weights
+            .into_iter()
+            .map(|claim| claim.into_cache(kind, crate::memory::ledger::Reclaim::Deferred))
+            .collect();
+        let mut cached_binding = Vec::with_capacity(binding.len());
+        let mut binding_floors = Vec::with_capacity(binding.len());
+        for (i, mut claim) in binding.into_iter().enumerate() {
+            let current_floor = claim.reserved_floor();
+            let prior_floor = prior_floors.get(i).copied().unwrap_or(0);
+            if current_floor > 0 {
+                claim.fit_allocated();
+            }
+            binding_floors.push(current_floor.max(prior_floor));
+            cached_binding.push(claim.into_cache(kind, crate::memory::ledger::Reclaim::Deferred));
+        }
+        Some(Self {
+            weights,
+            binding: cached_binding,
+            binding_floors,
+        })
     }
 
     /// Its bytes on the ledger.
@@ -617,7 +650,7 @@ impl<T: Clone> OptionalSlot<T> {
             unreachable!()
         };
         let weights = loader.take_claims();
-        *self = match IdleCache::of(kind, weights, binding) {
+        *self = match IdleCache::of(kind, weights, binding, Vec::new()) {
             Some(cache) => Self::Idle { loader, cache },
             None => Self::Bound { loader, binding: Vec::new() },
         };
@@ -645,14 +678,17 @@ impl<T: Clone> OptionalSlot<T> {
         if !matches!(self, Self::Idle { .. }) {
             return None;
         }
-        let Self::Idle { loader, cache: IdleCache { weights, binding } } = std::mem::replace(self, Self::Absent) else {
+        let Self::Idle {
+            loader,
+            cache: IdleCache { weights, binding, binding_floors },
+        } = std::mem::replace(self, Self::Absent) else {
             unreachable!()
         };
         let split = weights.len();
         match keeping.keep(weights.into_iter().chain(binding).collect(), CommittedKind::Component) {
             Ok(mut weights) => {
                 let binding = weights.split_off(split);
-                *self = Self::Kept { loader, weights, binding };
+                *self = Self::Kept { loader, weights, binding, binding_floors };
                 None
             }
             Err(taken) => {
@@ -662,11 +698,36 @@ impl<T: Clone> OptionalSlot<T> {
         }
     }
 
+    /// Re-establish any unallocated runtime-scratch reserves stripped when
+    /// this component idled. Returns the kept claims for unloading if the
+    /// ledger cannot admit the reserve right now.
+    pub(super) fn restore_reserves(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+    ) -> Option<Vec<Claim>> {
+        let Self::Kept { binding, binding_floors, .. } = self else {
+            return None;
+        };
+        for (claim, &floor) in binding.iter_mut().zip(binding_floors.iter()) {
+            if floor > 0 && claim.restore_reserve(claiming, floor).is_err() {
+                let Self::Kept { loader, mut weights, binding, .. } =
+                    std::mem::replace(self, Self::Absent)
+                else {
+                    unreachable!()
+                };
+                *self = Self::Unloaded(loader);
+                weights.extend(binding);
+                return Some(weights);
+            }
+        }
+        None
+    }
+
     pub(super) fn activate(&mut self) {
         if !matches!(self, Self::Kept { .. }) {
             return;
         }
-        let Self::Kept { loader, weights, binding } = std::mem::replace(self, Self::Absent) else {
+        let Self::Kept { loader, weights, binding, .. } = std::mem::replace(self, Self::Absent) else {
             unreachable!()
         };
         loader.restore_claims(weights);
@@ -677,10 +738,10 @@ impl<T: Clone> OptionalSlot<T> {
         if !matches!(self, Self::Kept { .. }) {
             return;
         }
-        let Self::Kept { loader, weights, binding } = std::mem::replace(self, Self::Absent) else {
+        let Self::Kept { loader, weights, binding, binding_floors } = std::mem::replace(self, Self::Absent) else {
             unreachable!()
         };
-        *self = match IdleCache::of(kind, weights, binding) {
+        *self = match IdleCache::of(kind, weights, binding, binding_floors) {
             Some(cache) => Self::Idle { loader, cache },
             None => Self::Bound { loader, binding: Vec::new() },
         };
@@ -1604,6 +1665,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if let Some(taken) = self.vision_component.keep(keeping) {
                 self.unload_component(OptionalComponent::Vision, taken);
             }
+        }
+    }
+
+    /// Re-establish any unallocated runtime-scratch reserves stripped when
+    /// kept optional components idled. If a component's reserve cannot be
+    /// admitted, unload that optional component cleanly rather than failing
+    /// the request or running without its scratch budget.
+    pub(super) fn restore_kept_reserves(&mut self, claiming: &crate::memory::ledger::Claiming) {
+        if let Some(failed) = self.head_component.restore_reserves(claiming) {
+            self.unload_component(OptionalComponent::Drafter, failed);
+        }
+        if let Some(failed) = self.vision_component.restore_reserves(claiming) {
+            self.unload_component(OptionalComponent::Vision, failed);
         }
     }
 
