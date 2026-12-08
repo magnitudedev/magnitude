@@ -7,7 +7,7 @@ import { makeSetupModel, streamedReadyResidency } from "@magnitudedev/client-com
 import { modelLabs } from "../model-logo"
 import { ownedModel } from "./data"
 import { modelRowAction, OwnedModels } from "./models-screen"
-import { matchingModels, YourModels } from "./your-models"
+import { ExploreKickoutCard, matchingModels, YourModels } from "./your-models"
 
 /** Whether any button or link sits inside a button or an element acting as one. */
 const nestsControls = (html: string) => /role="button"/.test(html) || /<button\b(?:(?!<\/button>).)*<(?:button|a)\b/s.test(html)
@@ -37,10 +37,19 @@ describe("the user's models", () => {
   })
 
   it("opens a model from its own button, with Load and More beside it rather than inside it", () => {
-    const withActions = <YourModels models={[model]} action={() => <button type="button">Load</button>} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} />
+    const withActions = <YourModels models={[model]} action={() => <button type="button">Load</button>} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} onOpenFolders={() => {}} />
     const html = renderToStaticMarkup(withActions)
     expect(html).toContain('aria-expanded="false"')
+    expect(html).toContain("Model folders")
     expect(nestsControls(html)).toBe(false)
+  })
+
+  it("renders the Explore kick-out card with finetune copy", () => {
+    const html = renderToStaticMarkup(<ExploreKickoutCard onExplore={() => {}} />)
+    expect(html).toContain("Explore more models on Hugging Face")
+    expect(html).toContain("finetune")
+    expect(html).not.toContain("fine-tune")
+    expect(html).toContain("Explore")
   })
 
   it("matches none of the visible models when the filters or search exclude them all, which is when 'No models match.' shows", () => {

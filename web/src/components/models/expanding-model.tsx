@@ -65,7 +65,7 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
       : <DetailItems items={[
           current.bits > 0 && <span className="font-medium text-slate-700 dark:text-slate-300">{current.bits}-bit</span>,
           current.repository ? <RepositoryLink repository={current.repository}>{quantSource(current)}</RepositoryLink> : quantSource(current),
-          model.fineTuneOf && `Fine-tune of ${model.fineTuneOf}`,
+          model.fineTuneOf && `Finetune of ${model.fineTuneOf}`,
           model.drafter && !current.drafterWithheld && model.drafter.method,
           current.servedContext !== null && <ContextText quant={current} limit={model.contextLimit} modelName={model.name} />,
           model.country === "US" && "🇺🇸",
@@ -76,7 +76,7 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
           ? <RepositoryLink repository={current.repository}>{model.uploader ?? current.publisher ?? current.repository}</RepositoryLink>
           : (model.uploader ?? current.publisher ?? null),
         multiQuantRepo && <span className="whitespace-nowrap">{totalQuants} quants</span>,
-        model.fineTuneOf && <span className="truncate">Fine-tune of {model.fineTuneOf}</span>,
+        model.fineTuneOf && <span className="truncate">Finetune of {model.fineTuneOf}</span>,
         model.country === "US" && "🇺🇸",
       ]} />
   const badge = featured

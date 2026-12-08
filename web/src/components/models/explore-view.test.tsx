@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
-import { ExploreView, type ExploreHuggingFaceAccess, type RunnableFamily } from "./explore-view"
+import { ExploreView, familySearchQuery, runnableSummary, type ExploreHuggingFaceAccess, type PopularHuggingFaceState, type RunnableFamily } from "./explore-view"
 import type { OfferedModel } from "./expanding-model"
 import type { QuantView } from "./view"
 
@@ -14,7 +14,7 @@ const render = (
     download={() => null} useOpened={model => model} huggingFace={huggingFace} />,
 )
 
-const makePick = (key: string, name: string, note?: string) => {
+const makePick = (key: string, name: string, note?: string, overrides?: Partial<QuantView>) => {
   const q4: QuantView = {
     key: `${key}:gguf:q4`,
     bits: 4,
@@ -33,6 +33,7 @@ const makePick = (key: string, name: string, note?: string) => {
     servedContext: 131_072,
     quality: null,
     missingDiskBytes: 0,
+    ...overrides,
   }
   const q6: QuantView = { ...q4, key: `${key}:gguf:q6`, bits: 6, name: "UD-Q6_K_XL", sizeBytes: 22e9, downloadBytes: 22e9 }
   const model: OfferedModel = {
@@ -51,25 +52,71 @@ const makePick = (key: string, name: string, note?: string) => {
   return { model, note }
 }
 
+/** Whether any button or link sits inside a button or an element acting as one. */
+const nestsControls = (html: string) => /role="button"/.test(html) || /<button\b(?:(?!<\/button>).)*<(?:button|a)\b/s.test(html)
+
 describe("Explore models", () => {
-  it("falls back to the Hugging Face idle card when there are no picks", () => {
+  it("falls back to the Hugging Face idle card when there are no picks or popular feed", () => {
     const html = render("", { _tag: "Idle" })
-    expect(html).toContain("Search Hugging Face, or paste a link")
+    expect(html).toContain("Search Hugging Face for any model, quant, or finetune — or paste a link")
     expect(html).toContain("Results from Hugging Face show here")
     expect(html).toMatch(/<img[^>]*aria-hidden="true"/)
     expect(html).not.toContain("Recommended for your machine")
   })
 
-  it("shows Magnitude Pick cards with a quiet Hugging Face search prompt underneath in the idle state", () => {
-    const pick = makePick("gemma-4-12b", "Gemma 4 12B", "Smartest that runs well here")
-    const html = render("", { _tag: "Idle", picks: [pick] })
-    expect(html).toContain("Gemma 4 12B")
-    expect(html).toContain("Magnitude Pick")
-    expect(html).toContain("Smartest that runs well here")
-    expect(html).toContain("Or search for anything else — Hugging Face results show here")
-    expect(html.indexOf("Gemma 4 12B")).toBeLessThan(html.indexOf("Or search for anything else"))
-    expect(html).not.toContain("Recommended for your machine")
-    expect(html).not.toContain("Only models from US developers")
+  it("renders ranked 1·2·3 Magnitude Picks cards with prominent quant, mini placement bar, Est. speed + drafter on left, and size + placement on right", () => {
+    const pick1 = makePick("deepseek-v4", "DeepSeek V4.1 Flash", "Smartest that runs well here", {
+      bits: 2,
+      name: "IQ2_XXS",
+      speed: 24,
+      sizeBytes: 170e9,
+      phrase: "Streams from SSD",
+      placement: [{ kind: "Unified", bytes: 58e9 }, { kind: "Disk", bytes: 110e9 }, { kind: "Lookup", bytes: 2e9 }],
+    })
+    const pick2 = makePick("qwen4-35b", "Qwen4 35B-A3B", undefined, { speed: 74, sizeBytes: 23.4e9 })
+    const pick3 = makePick("gemma-4-12b", "Gemma 4 12B", undefined, { speed: 86, sizeBytes: 8.38e9 })
+    const popular: PopularHuggingFaceState = {
+      _tag: "Ready",
+      rows: [],
+      checking: false,
+      more: null,
+    }
+    const families: readonly RunnableFamily[] = [
+      { lab: undefined, models: "Qwen 3.5–4", comingSoon: false },
+      { lab: undefined, models: "Gemma 4", comingSoon: false },
+    ]
+    const html = render("", { _tag: "Idle", picks: [pick1, pick2, pick3], popular }, families)
+    expect(html).toContain("Magnitude Picks")
+    expect(html).not.toContain("speeds are estimates")
+    expect(html).not.toContain("Smartest that runs well here")
+    expect(html).toContain("DeepSeek V4.1 Flash")
+    expect(html).toContain("2-bit")
+    expect(html).toContain("IQ2_XXS")
+    expect(html).toContain("Est. 24 tok/s")
+    expect(html).toContain("DFlash 2 drafter")
+    expect(html).toContain("170 GB")
+    expect(html).toContain("Streams from SSD")
+    expect(html).toContain('data-placement-segment="Unified"')
+    expect(html).toContain('data-placement-segment="Disk"')
+    expect(html).toContain('data-placement-segment="Lookup"')
+    expect(html).toContain("Supported families")
+    expect(html).toContain("Popular on Hugging Face")
+    expect(html).toContain("Popular")
+    expect(html).toContain("Uncensored")
+    expect(html).toContain("Finetunes")
+    expect(html).not.toContain("Fine-tune")
+    expect(nestsControls(html)).toBe(false)
+  })
+
+  it("derives clean Hugging Face search queries from catalog family names", () => {
+    expect(familySearchQuery("Qwen 3.5–4")).toBe("Qwen")
+    expect(familySearchQuery("Gemma 4")).toBe("Gemma 4")
+    expect(familySearchQuery("LFM 2.5 and 3")).toBe("LFM")
+    expect(familySearchQuery("Nemotron 3 and 3.5")).toBe("Nemotron")
+    expect(familySearchQuery("DeepSeek V4.1")).toBe("DeepSeek V4.1")
+    expect(familySearchQuery("GLM-5.3 Flash")).toBe("GLM-5.3 Flash")
+    expect(runnableSummary([{ lab: undefined, models: "Gemma 4", comingSoon: false }])).toContain("finetunes")
+    expect(runnableSummary([{ lab: undefined, models: "Gemma 4", comingSoon: false }])).not.toContain("fine-tune")
   })
 
   it("pins matching Magnitude Picks above Searching Hugging Face", () => {
@@ -81,26 +128,35 @@ describe("Explore models", () => {
     expect(html.indexOf("Qwen3.8 27B")).toBeLessThan(html.indexOf("Searching Hugging Face…"))
   })
 
-  it("pins matching Magnitude Picks first above Hugging Face results", () => {
+  it("pins matching Magnitude Picks first above Hugging Face results and lists unsupported results cleanly", () => {
     const pick = makePick("gemma-4-12b", "Gemma 4 12B")
     const hfModel: OfferedModel = {
       ...pick.model,
-      key: "bartowski/gemma-4-12b-GGUF",
+      key: "mlabonne/gemma-4-12b-abliterated-GGUF",
       catalog: false,
-      name: "Gemma 4 12B GGUF",
+      name: "Gemma 4 12B Abliterated",
+      fineTuneOf: "Gemma 4 12B",
       downloads: 42_000,
-      uploader: "bartowski",
+      uploader: "mlabonne",
       quantCount: 12,
     }
-    const html = render("gemma", {
+    const html = render("Gemma 4", {
       _tag: "Results",
       picks: [pick],
       rows: [{ _tag: "Offered", model: hfModel, prefetched: false }],
+      unsupported: [
+        { repository: "bartowski/gemma-3-27b-it-GGUF", name: "Gemma 3 27B", reason: "gemma3 architecture isn't supported yet" },
+        { repository: "bartowski/gemma-2-9b-it-GGUF", name: "Gemma 2 9B", reason: "gemma2 architecture isn't supported yet" },
+      ],
       more: null,
     })
     expect(html).toContain("Magnitude Pick")
-    expect(html).toContain("Gemma 4 12B GGUF")
-    expect(html.indexOf("Magnitude Pick")).toBeLessThan(html.indexOf("Gemma 4 12B GGUF"))
+    expect(html).toContain("Gemma 4 12B Abliterated")
+    expect(html).toContain("Finetune of Gemma 4 12B")
+    expect(html).not.toContain("Fine-tune")
+    expect(html).toContain("Est. 48 tok/s")
+    expect(html).toContain("2 results don’t run in Magnitude yet")
+    expect(html.indexOf("Magnitude Pick")).toBeLessThan(html.indexOf("Gemma 4 12B Abliterated"))
   })
 
   it("says no other models on Hugging Face matched when a Magnitude Pick matched but HF returned nothing", () => {
