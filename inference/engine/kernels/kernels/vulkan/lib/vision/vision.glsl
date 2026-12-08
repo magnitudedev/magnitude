@@ -546,7 +546,8 @@ void vision_attend(const int act, uint64_t operands, Out out_, uint rows, uint p
     const uint windows = (wp + VISION_WINDOW - 1u) / VISION_WINDOW;
     for (uint pass = 0u; pass < windows; ++pass) {
         const uint column0 = pass * VISION_WINDOW;
-        flash_output_clear(wp, VISION_WINDOW, o);
+        const uint pass_w = min(VISION_WINDOW, wp - column0);
+        flash_output_clear(pass_w, VISION_WINDOW, o);
         flash_softmax softmax = flash_softmax_start();
         for (uint first = walk_first; first < walk_end; first += FLASH_KEYS) {
             barrier();
@@ -563,24 +564,24 @@ void vision_attend(const int act, uint64_t operands, Out out_, uint rows, uint p
             }
             const float alpha = flash_online(softmax, s);
             const uint p_half = flash_publish_probabilities(scratch, s);
-            flash_rescale(scratch, alpha, wp, VISION_WINDOW, o);
+            flash_rescale(scratch, alpha, pass_w, VISION_WINDOW, o);
             barrier();
             flash_stage(ELEMENT_F16, values, uint64_t(wp), 0ul, int(first), int(rows), wp, 0u);
             barrier();
-            flash_accumulate(p_half, 0u, wp, VISION_WINDOW, column0, o);
+            flash_accumulate(p_half, 0u, wp, pass_w, column0, o);
         }
         const float denominator = flash_denominator(softmax);
 
         barrier();
         // Unrolled, so every fragment index is a constant.
         [[unroll]] for (uint q = 0u; q < VISION_WINDOW / 2u; ++q) {
-            if (q >= flash_window(wp, VISION_WINDOW) / 2u)
+            if (q >= flash_window(pass_w, VISION_WINDOW) / 2u)
                 break;
             const float value = flash_output_value(o, scratch, q);
             const uint r = flash_output_row(q);
             const float row_denominator = seismic_shuffle(denominator, r);
             const uint row = block_row + r;
-            const uint column = flash_output_column(wp, VISION_WINDOW, column0, q);
+            const uint column = flash_output_column(pass_w, VISION_WINDOW, column0, q);
             if (row < rows && column < w)
                 out_put(out_, uint64_t(row) * width + uint64_t(head) * w + column,
                     seismic_div_rn(value, row_denominator));

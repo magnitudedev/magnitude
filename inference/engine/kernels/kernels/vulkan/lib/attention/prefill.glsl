@@ -150,11 +150,17 @@ uint64_t prefill_padded(uint64_t rows) { return seismic_quotient(rows + PREFILL_
 // and `ROUNDS` terms in `attention.seismic` so every single attend dispatch
 // stays safely below the 2 s GPU watchdog (Windows TDR / amdgpu).
 uint prefill_round_tiles(uint parts) {
-    const uint64_t budget = uint64_t(SEISMIC_DEVICE_UNITS) * 2097152ul;
+#if SEISMIC_HAS_MATRIX
+    const uint64_t per_unit = 2097152ul;
+#else
+    const uint64_t per_unit = 131072ul;
+#endif
+    const uint64_t budget = uint64_t(SEISMIC_DEVICE_UNITS) * per_unit;
+    const uint64_t passes = uint64_t((ATTENTION_W + PREFILL_WINDOW - 1u) / PREFILL_WINDOW);
     const uint64_t denom = max(1ul, SEISMIC_DIM_M * uint64_t(ATTENTION_KV) * uint64_t(ATTENTION_G)
-        * uint64_t(ATTENTION_W / 32u) * uint64_t((ATTENTION_W + 255u) / 256u) * uint64_t(parts));
+        * uint64_t(ATTENTION_W / 32u) * passes * uint64_t(parts));
     uint64_t rest = budget;
-    return max(PREFILL_MIN_TILES, seismic_narrow_divide(rest, denom));
+    return max(4u, seismic_narrow_divide(rest, denom));
 }
 
 uint prefill_total_rounds(uint parts, uint round_tiles) {

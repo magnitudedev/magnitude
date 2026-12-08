@@ -796,10 +796,17 @@ impl<K: Copy + Eq + Hash> LaunchCosts<K> {
         let mut seconds = self.lock();
         match sum(&seconds, kinds) {
             Some(estimated) if estimated > 0.0 => {
-                let scale = measured / estimated;
-                for (kind, _) in kinds {
-                    if let Some(value) = seconds.get_mut(kind) {
-                        *value *= scale;
+                // Keep a monotonic upper bound per launch kind for watchdog
+                // slicing: launches with data-dependent work (attention over
+                // growing KV length `T`, early-returning `repeat` rounds, or
+                // indirect MoE grids) must never have their safety estimate
+                // collapsed by an empty round or short-context call.
+                if measured > estimated {
+                    let scale = measured / estimated;
+                    for (kind, _) in kinds {
+                        if let Some(value) = seconds.get_mut(kind) {
+                            *value *= scale;
+                        }
                     }
                 }
             }
@@ -2091,6 +2098,10 @@ mod tests {
         assert!((estimate - 0.06).abs() < 1e-12);
         // Repeated launches of one kind share the measured time.
         costs.observe(&[(3, 4)], 0.08);
+        assert!((costs.estimate(&[(3, 1)]).expect("measured") - 0.02).abs() < 1e-12);
+        // An early-returning repeat round or short-context call never shrinks
+        // an existing watchdog safety bound.
+        costs.observe(&[(3, 1)], 0.00001);
         assert!((costs.estimate(&[(3, 1)]).expect("measured") - 0.02).abs() < 1e-12);
     }
 
