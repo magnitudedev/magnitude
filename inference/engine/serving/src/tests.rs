@@ -2743,6 +2743,53 @@ async fn anthropic_stream_follows_message_and_content_block_lifecycle() {
     assert!(body.contains("\"stop_reason\":\"tool_use\""));
 }
 
+/// Anthropic streams one content block at a time: a block stops before the
+/// next one starts. The official TypeScript SDK's `MessageStream` reports the
+/// last started block on every `content_block_stop`, so blocks left open
+/// until the end reach its `contentBlock` listeners as the last block repeated.
+#[tokio::test]
+async fn anthropic_stream_stops_each_content_block_before_the_next_starts() {
+    let reply = send(
+        app(Scripted::new(Script::output(tool_call_output()))),
+        "/anthropic/v1/messages",
+        ANTHROPIC,
+        json!({ "model": "test-model", "max_tokens": 32, "stream": true, "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let lifecycle = stream_json(&reply.body)
+        .into_iter()
+        .filter_map(|event| {
+            let index = &event["index"];
+            match event["type"].as_str()? {
+                "content_block_start" => Some(format!("start {index}")),
+                "content_block_delta" => {
+                    Some(format!("{} {index}", event["delta"]["type"].as_str()?))
+                }
+                "content_block_stop" => Some(format!("stop {index}")),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lifecycle,
+        [
+            "start 0",
+            "thinking_delta 0",
+            "signature_delta 0",
+            "stop 0",
+            "start 1",
+            "text_delta 1",
+            "stop 1",
+            "start 2",
+            "input_json_delta 2",
+            "stop 2",
+        ],
+        "{}",
+        reply.body
+    );
+}
+
 fn cache_hit() -> Scripted {
     Scripted::new(Script {
         cached_input_tokens: 8,

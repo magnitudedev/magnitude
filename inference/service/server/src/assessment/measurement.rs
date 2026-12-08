@@ -282,11 +282,14 @@ impl MeasuredMachine for ServiceMachine {
 
     fn start(&self, time: Duration) -> anyhow::Result<StartedJob> {
         let job = next_job();
+        let target = self
+            .structure
+            .next_measurement_device(&self.kernels, &self.storage);
         let request = MeasureRequest {
             paths: self.served.clone(),
             kernels: self.kernels.clone(),
             storage: self.storage.clone(),
-            executor: self.structure.selected.info.selector(),
+            executor: target.info.selector(),
             job,
             time,
         };
@@ -323,7 +326,12 @@ impl MeasuredMachine for ServiceMachine {
     }
 
     fn room(&self) -> anyhow::Result<u64> {
-        self.structure.measurement_room().map_err(anyhow::Error::msg)
+        let target = self
+            .structure
+            .next_measurement_device(&self.kernels, &self.storage);
+        self.structure
+            .measurement_room_for(target)
+            .map_err(anyhow::Error::msg)
     }
 }
 

@@ -683,22 +683,26 @@ impl Passes {
 /// (`certify_target_family`) and the sealed family (`PreparedTargetGraphs`)
 /// both count a chain's graphs by it.
 pub(super) fn chained_once_runs(passes: Passes, launches: usize, windows: u64) -> Vec<((OnceStage, u64), u64)> {
-    // Passes by length (in runs), the most any merge set makes.
-    let mut most = vec![0u64; passes.launches + 1];
-    for merged in 1..=launches {
-        // Its single runs' passes, then its merge set's (`Passes::sets`).
-        let (singles, (full, rest)) = (launches - merged, passes.merge_passes(merged));
-        let of_length = |length: usize| {
-            usize::from(length == 1) * singles + usize::from(length == passes.launches) * full + usize::from(length == rest)
-        };
-        for length in [1, passes.launches, rest].into_iter().filter(|&length| length > 0) {
-            most[length] = most[length].max(of_length(length) as u64);
-        }
-    }
-    most.into_iter()
-        .enumerate()
-        .skip(1)
-        .map(|(length, count)| {
+    // Closed form of the maximum passes of each length over every merge set
+    // `merged in 1..=launches` (`Passes::sets`):
+    // - length 1: `singles + usize::from(merged % max_len == 1)` (or
+    //   `singles + full` when `max_len == 1`) attains `launches` at `merged = 1`;
+    // - length `max_len` (when `max_len > 1`): `merged / max_len` attains
+    //   `launches / max_len` at `merged = launches`;
+    // - length `1 < length < max_len`: `usize::from(merged % max_len == length)`
+    //   attains `1` iff `length <= launches`.
+    let max_len = passes.launches;
+    (1..=max_len)
+        .map(|length| {
+            let count = if launches == 0 {
+                0
+            } else if length == 1 {
+                launches as u64
+            } else if length == max_len {
+                (launches / max_len) as u64
+            } else {
+                u64::from(length <= launches)
+            };
             let base = if length == 1 { windows } else { 1 };
             ((OnceStage::Pass, passes.of_chain(length)), (count * windows).saturating_sub(base))
         })

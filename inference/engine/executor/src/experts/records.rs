@@ -335,6 +335,13 @@ impl BankRecords {
         self.tier.as_ref().map(|(maps, _)| maps.as_slice())
     }
 
+    /// Whether any layer's bank map is backed by a step-boundary-synced
+    /// device-VRAM mirror (`map_dev`), so mid-step unmaps are invisible to
+    /// already-begun steps until the next `DeviceTableMirror::sync()`.
+    pub fn has_device_mirror(&self) -> bool {
+        self.maps().is_some_and(|maps| maps.iter().any(StampedMap::has_device_mirror))
+    }
+
     /// The lender's bank group and its lent records, beside a host tier.
     pub(super) fn lent(&self) -> Option<(usize, usize)> {
         self.tier.as_ref().map(|&(_, lent)| lent)

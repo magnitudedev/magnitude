@@ -22,6 +22,8 @@ from magnitude_references import digest, record
 from magnitude_rig.host.identity import sha256
 from magnitude_references.contract import LOGITS, check_match, read_artifacts, read_logits, read_rendered
 from magnitude_references.families import family_of, open_reference
+from magnitude_references.gguf import Package
+from magnitude_references.model import set_threads
 from magnitude_references.sanity import Bounds, Gate
 
 
@@ -345,7 +347,7 @@ def checked_reference(path, rendered, vocabulary):
 
 def run(args) -> dict:
     started = record.utc_now()
-    torch.set_num_threads(args.threads)
+    set_threads(args.threads)
     torch.set_num_interop_threads(1)
     artifacts = read_artifacts(args.artifacts)
     if sha256(artifacts.target) != artifacts.target_sha256:
@@ -360,7 +362,8 @@ def run(args) -> dict:
         raise ValueError("selected sessions must all occur in the rendered inputs")
     if len({f.name for f in fixtures}) != len(fixtures):
         raise ValueError("duplicate selected session identities")
-    reference = open_reference(artifacts.target, torch.device("cpu"), cache=True)
+    reference = open_reference(Package.local(artifacts.target, target_files=artifacts.target_files),
+                               torch.device("cpu"), cache=True)
     weight = reference.weights(args.unit)
     steps = q40_steps(reference.weights.package, args.unit, weight)
     args.output.mkdir(parents=True, exist_ok=True)

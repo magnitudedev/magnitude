@@ -897,6 +897,17 @@ pub mod device {
         pub fn graph_cost(&self) -> seismic_compiler::graph_cost::GraphCost {
             self.graph_cost
         }
+        /// Device bytes currently charged to the driver's retained graph pool
+        /// (non-zero on CUDA after graphs are instantiated; `0` on backends
+        /// whose recorded-graph memory is not pre-charged through a context
+        /// pool).
+        pub fn recorded_graph_bytes(&self) -> u64 {
+            match &self.kind {
+                OpenedKind::Cuda(opened) => opened.service().recorded_graph_bytes(),
+                #[allow(unreachable_patterns)]
+                _ => 0,
+            }
+        }
         /// The topology revision this device was opened in; its identifiers
         /// are the ones this device's charges and limits name.
         pub fn topology(&self) -> &Arc<DeviceTopology> {
@@ -4904,6 +4915,7 @@ pub mod kernel {
                 assert!(slabs.free_slab(slot).unwrap());
             }
             assert_eq!(pool.return_freed(1 << 18).unwrap(), 1 << 18);
+            pool.wait_release_idle();
             assert_eq!(tally.held(), absent, "stale cached SlabReach must not keep freed pool blocks alive");
             assert_eq!(logical.extents(), &[16, 2]);
         }

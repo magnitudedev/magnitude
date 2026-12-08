@@ -134,18 +134,22 @@ uint projection_gemm_row_word(uint row, uint word) { return row * (PROJECTION_GE
 // are issued.
 void projection_gemm_scan_rows(projection_prologue in_, uint m0, uint m_rows) {
     const uint pieces = (in_.columns + 7u) / 8u;
-    for (uint row = SEISMIC_SUBGROUP; row < PROJECTION_TM; row += PROJECTION_GEMM_SUBGROUPS) {
+    for (uint row_base = 0u; row_base < PROJECTION_TM; row_base += PROJECTION_GEMM_SUBGROUPS) {
+        const uint row = row_base + SEISMIC_SUBGROUP;
         float local_max = 0.0;
-        if (m0 + row < m_rows) {
-            for (uint p = SEISMIC_LANE; p < pieces; p += 32u) {
-                vec4 even, odd;
-                projection_load8(in_, m0 + row, 8u * p, 0.0, even, odd);
-                const vec4 largest = max(abs(even), abs(odd));
-                local_max = max(local_max, max(max(largest.x, largest.y), max(largest.z, largest.w)));
+        bool live_row;
+        if (seismic_steer(live_row, row < PROJECTION_TM && m0 + row < m_rows)) {
+            seismic_strided(uint, p, SEISMIC_LANE, pieces, 32u) {
+                if (live_row) {
+                    vec4 even, odd;
+                    projection_load8(in_, m0 + row, 8u * p, 0.0, even, odd);
+                    const vec4 largest = max(abs(even), abs(odd));
+                    local_max = max(local_max, max(max(largest.x, largest.y), max(largest.z, largest.w)));
+                }
             }
         }
         const float row_max = seismic_subgroup_max(local_max);
-        if (SEISMIC_LANE == 0u) {
+        if (row < PROJECTION_TM && SEISMIC_LANE == 0u) {
             const int e = staging_f16_exponent(row_max);
             seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_SCALE)] = floatBitsToUint(ldexp(1.0, e));
             seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_INV_SCALE)] = floatBitsToUint(ldexp(1.0, -e));
@@ -353,31 +357,48 @@ void projection_gemm_multiply(uint live) {
 #else
     const uint lane = SEISMIC_LANE;
     const uint bn = PROJECTION_WN / 32u;
-    [[unroll]] for (uint block = 0u; block < (PROJECTION_WM / 32u) * bn; ++block) {
-        const uint bi = block / bn, bj = block % bn;
-        const uint r0 = row0 + 32u * bi + 4u * (lane / 4u), c0 = column0 + 32u * bj + 8u * (lane % 4u);
-        // Block row bi holds fragment rows 2 bi and 2 bi + 1.
-        if (live <= 2u * bi || (live == 2u * bi + 1u && r0 >= row0 + 32u * bi + 16u))
-            continue;
-        // Pairs of K (one f16x2 word per row) keep the reads vectorized.
-        // Kept rolled over K: unrolling all 16 pairs expands to 1024 FMAs per
-        // block, causing 50k-60k instructions, heavy spilling, and >10s
-        // pipeline compiles on non-matrix Vulkan drivers (e.g. Intel ANV).
-        for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 2u) {
-            vec2 a[4], b[8];
-            [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                a[i] = seismic_unpack_f16x2(seismic_shared_u32[((r0 + i) * PROJECTION_GEMM_LDA + kk) / 2u]);
-            [[unroll]] for (uint j = 0u; j < 8u; ++j)
-                b[j] = seismic_unpack_f16x2(seismic_shared_u32[(b0 + (c0 + j) * PROJECTION_GEMM_LDA + kk) / 2u]);
-            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-                    const uint at = 32u * block + 8u * i + j;
-                    projection_gemm_c[at] = seismic_fma_rn(a[i].x, b[j].x, projection_gemm_c[at]);
-                    projection_gemm_c[at] = seismic_fma_rn(a[i].y, b[j].y, projection_gemm_c[at]);
-                }
-            }
-        }
-    }
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 4
+#error "plain GEMM supports at most 4 32x32 blocks per subgroup"
+#endif
+    // Expand each 32 x 32 accumulator block with a compile-time constant index:
+    // Mesa NIR does not unroll an outer `[[unroll]]` loop wrapping the rolled
+    // `kk` loop (even at trip count 1), leaving `32u * block + 8u * i + j`
+    // dynamic and lowering every FMA to a 32-way register-file mux tree on RADV.
+    // The inner K loop stays rolled: unrolling all 16 pairs expands to 1024 FMAs
+    // per block, causing 50k-60k instructions, heavy spilling, and >10s pipeline
+    // compiles on non-matrix Vulkan drivers (e.g. Intel ANV).
+#define PROJECTION_GEMM_PLAIN_BLOCK(BLOCK) \
+    do { \
+        const uint bi = (BLOCK) / bn, bj = (BLOCK) % bn; \
+        const uint r0 = row0 + 32u * bi + 4u * (lane / 4u), c0 = column0 + 32u * bj + 8u * (lane % 4u); \
+        if (!(live <= 2u * bi || (live == 2u * bi + 1u && r0 >= row0 + 32u * bi + 16u))) { \
+            for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 2u) { \
+                vec2 a[4], b[8]; \
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) \
+                    a[i] = seismic_unpack_f16x2(seismic_shared_u32[((r0 + i) * PROJECTION_GEMM_LDA + kk) / 2u]); \
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) \
+                    b[j] = seismic_unpack_f16x2(seismic_shared_u32[(b0 + (c0 + j) * PROJECTION_GEMM_LDA + kk) / 2u]); \
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) { \
+                    [[unroll]] for (uint j = 0u; j < 8u; ++j) { \
+                        const uint at = 32u * (BLOCK) + 8u * i + j; \
+                        projection_gemm_c[at] = seismic_fma_rn(a[i].x, b[j].x, projection_gemm_c[at]); \
+                        projection_gemm_c[at] = seismic_fma_rn(a[i].y, b[j].y, projection_gemm_c[at]); \
+                    } \
+                } \
+            } \
+        } \
+    } while (false)
+    PROJECTION_GEMM_PLAIN_BLOCK(0u);
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 1
+    PROJECTION_GEMM_PLAIN_BLOCK(1u);
+#endif
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 2
+    PROJECTION_GEMM_PLAIN_BLOCK(2u);
+#endif
+#if (PROJECTION_GEMM_WM / 32) * (PROJECTION_GEMM_WN / 32) > 3
+    PROJECTION_GEMM_PLAIN_BLOCK(3u);
+#endif
+#undef PROJECTION_GEMM_PLAIN_BLOCK
 #endif
 }
 
@@ -593,24 +614,25 @@ void projection_gemm(const int wk, projection_prologue in_, projection_epilogue 
     const uint m0 = tm_index * PROJECTION_TM;
     projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, m0, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, live_rows);
-    if (m0 + projection_gemm_row0() >= m_rows)
+    bool live_epilogue;
+    if (!seismic_steer(live_epilogue, m0 + projection_gemm_row0() < m_rows))
         return;
     if (!out_.unrounded) {
         PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
             const uint m = m0 + pr;
             const uint n = first + pc;
-            if (m < m_rows && n < rows)
+            if (live_epilogue && m < m_rows && n < rows)
                 projection_put_as(out_, false, m, n, c.x);
-            if (m < m_rows && n + 1u < rows)
+            if (live_epilogue && m < m_rows && n + 1u < rows)
                 projection_put_as(out_, false, m, n + 1u, c.y);
         });
     } else {
         PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
             const uint m = m0 + pr;
             const uint n = first + pc;
-            if (m < m_rows && n < rows)
+            if (live_epilogue && m < m_rows && n < rows)
                 projection_put_as(out_, true, m, n, c.x);
-            if (m < m_rows && n + 1u < rows)
+            if (live_epilogue && m < m_rows && n + 1u < rows)
                 projection_put_as(out_, true, m, n + 1u, c.y);
         });
     }
@@ -661,12 +683,13 @@ void projection_gemm_paired(const int gk, const int uk, projection_prologue in_,
     const uint m0 = tm_index * PROJECTION_TM;
     projection_gemm_accumulate(gk, uk, true, in_, gate, up, first, rows, m0, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, live_rows);
-    if (m0 + projection_gemm_row0() >= m_rows)
+    bool live_epilogue;
+    if (!seismic_steer(live_epilogue, m0 + projection_gemm_row0() < m_rows))
         return;
     PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
         const uint m = m0 + pr;
         const uint n = first + pc / 2u;
-        if (m < m_rows && n < rows)
+        if (live_epilogue && m < m_rows && n < rows)
             projection_put_pair(out_, m, n, c.x, c.y);
     });
 }

@@ -345,6 +345,22 @@ impl Stores {
         self.group(group).slab_region(record, region).expect("a record and region lie in their group's store")
     }
 
+    /// Non-blocking variant of [`Self::view`] returning `Some` only when any
+    /// pending slab-adoption copy (`Slots::adopt`) has already settled
+    /// (`Tensor::is_adopted`). Callers on gate-answering paths (such as
+    /// `DecodeReactor`) MUST use this so unordered transfer-queue copies never
+    /// block on `wait_adopted()` behind a parked compute-queue host gate.
+    pub(in crate::experts) fn adopted_view(&self, group: usize, region: usize, record: usize) -> Option<Tensor> {
+        self.view(group, region, record).filter(Tensor::is_adopted)
+    }
+
+    /// Whether `record` in `group` is backed and has no pending slab-adoption
+    /// copy (`Slots::adopt`) queued on the compute queue. Lock-free after the
+    /// `Slots::slabs` leaf lookup; all regions of a slab share one `SlabHold`.
+    pub(in crate::experts) fn is_adopted(&self, group: usize, record: usize) -> bool {
+        self.view(group, 0, record).is_some_and(|tensor| tensor.is_adopted())
+    }
+
     /// Single-record slab view of `record` in group `group`'s region `region`,
     /// bound through the region's existing slab address table (zero allocation).
     pub(in crate::experts) fn slab_record_view(&self, group: usize, region: usize, record: usize) -> Result<Tensor, String> {
@@ -433,6 +449,15 @@ impl Commitment {
     /// yet reported.
     fn resizing(&self) -> bool {
         self.reclaiming || !matches!(self.resize, Resize::Idle | Resize::Broken(_))
+    }
+
+    /// Whether initial background backing is still running on the resize
+    /// thread (has not yet posted its outcome to [`Growing::done`]).
+    pub(super) fn backing_running(&self) -> bool {
+        matches!(
+            &self.resize,
+            Resize::Growing { growing, backing: true } if !growing.is_done()
+        )
     }
 }
 
@@ -555,8 +580,12 @@ impl std::fmt::Display for Spent {
 
 /// What ended a growth short of its target.
 pub(super) enum Cut {
-    /// Nothing: it reached its target, or was stopped (`Growing::stop`).
+    /// Nothing: it reached its target.
     None,
+    /// Stopped explicitly by caller preemption (`Growing::stop`).
+    Preempted,
+    /// Stopped by live headroom check (`can_allocate` returned `false`).
+    Headroom,
     /// The pool refused its next slot's storage (its ledger entry admitted
     /// no block), which joined nothing: what its groups claimed of it was
     /// freed at once.
@@ -632,11 +661,11 @@ fn grow_by_slots_gated<S>(
     };
     for at in from + 1..=to {
         let Some(_slot) = begin().filter(|_| !stop.load(Ordering::Acquire)) else {
-            break;
+            return Grown { at: reached, joined, cut: Cut::Preempted, spent };
         };
         if let Some(check) = can_allocate {
             if !check(at) {
-                break;
+                return Grown { at: reached, joined, cut: Cut::Headroom, spent };
             }
         }
         spent.slots += 1;
@@ -712,6 +741,12 @@ fn grow_by_slots_gated<S>(
 }
 
 impl Growing {
+    /// Whether the resize thread has finished this growth and posted its
+    /// outcome for [`Self::ended`].
+    pub(super) fn is_done(&self) -> bool {
+        self.done.lock().expect("bank growth outcome").is_some()
+    }
+
     /// Its end, once the resize thread finished it: what it came to for
     /// `holding`, its records' charge read by `charged` after the outcome is
     /// acquired, and where its time went; or why the store is broken (a
@@ -722,16 +757,17 @@ impl Growing {
     }
 
     pub(super) fn finish(&self, holding: BankHolding, (Grown { at, joined, cut, spent }, released): (Grown, Instant), charged: impl FnOnce() -> u64) -> Result<(BankResized, Spent), String> {
-        let refused = match cut {
-            Cut::None => None,
-            Cut::Refused(refusal) => Some(refusal),
+        let (refused, preempted) = match cut {
+            Cut::None | Cut::Headroom => (None, false),
+            Cut::Preempted => (None, true),
+            Cut::Refused(refusal) => (Some(refusal), false),
             Cut::Unjoined(reason) => return Err(reason),
         };
         // No slot joined: refused at its first, or stopped before it.
         let Some((first, last)) = joined else {
             return Ok(match refused {
                 Some(refusal) => (BankResized::GrowthRefused { holding, at, refusal }, spent),
-                None => (BankResized::Stopped { holding, at }, spent),
+                None => (BankResized::Stopped { holding, at, preempted }, spent),
             });
         };
         let Some(grown) = charged().checked_sub(self.charged) else {
@@ -963,7 +999,6 @@ impl ExpertBank {
             Some(host_ledger),
             &tier.thread,
             wake,
-            backing,
         );
         tier.commitment.resize = Resize::Growing { growing, backing };
         Ok(true)
@@ -973,7 +1008,9 @@ impl ExpertBank {
     /// the store's resize `thread` ([`grow_by_slots`]), each slot joining
     /// the watcher as `joining` says as soon as every group holds it, its
     /// granules held by the growth's claim (`BankCache::grow`); `wake`
-    /// completed once it ends.
+    /// completed once it ends. Every `BankTier::Host` growth (both initial
+    /// backing and runtime regrowth) yields to active steps so pinned host
+    /// registrations (`Context::changing_memory`) never stall decode.
     #[allow(clippy::too_many_arguments)]
     fn growing(
         &self,
@@ -984,8 +1021,8 @@ impl ExpertBank {
         tier_ledger: Option<Ledger>,
         thread: &StorageThread,
         wake: CompletionWake,
-        yield_active_steps: bool,
     ) -> Growing {
+        let yield_active_steps = matches!(tier, BankTier::Host);
         let (decided, from, charged) = (Instant::now(), slots.load(Ordering::Acquire), stores.charged());
         let (shared, slots, stop) = (self.watcher.shared().clone(), slots.clone(), Arc::new(AtomicBool::new(false)));
         let (stopping, rises, rise_gate, stores, records) =
@@ -1307,7 +1344,7 @@ impl ExpertBank {
             Placer::Tier => Joining::Bank,
             Placer::Bank => Joining::Landed,
         };
-        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake, false);
+        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake);
         commitment.resize = Resize::Growing { growing, backing: false };
         Ok(BankStep::Begun(BankTier::Bank))
     }
@@ -1775,7 +1812,10 @@ impl ExpertBank {
         }
         match total_returned {
             0 => Err(ReclaimError::AtFloor),
-            n => Ok(n),
+            n => {
+                self.note_reclaimed(tier);
+                Ok(n)
+            }
         }
     }
 }
@@ -2028,7 +2068,7 @@ mod rise_gate_tests {
             seismic::StoreIdentity::HostRam,
             Arc::new(LoadShape { stores: Vec::new() }),
         );
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
+        let pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
         let s0 = sample_at(t0, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
         ledger.read(ledger.sampled(t0), Reading::unified(&s0, WORKING_SET));
         let t1 = t0 + Duration::from_secs(1);
@@ -2060,5 +2100,39 @@ mod rise_gate_tests {
             seismic::PressureLevel::Normal,
         );
         assert_eq!(est.live_wired_bank_headroom(&near_wired, 0), SLOT);
+
+        // 5. Mid-growth `live_allocated` delta inside macOS's 1 s `host_statistics64`
+        //    cache window opens `Boundary::step` (`admits_growth() == false`), which
+        //    gates starting a *new* growth (`grow_room`), but MUST NOT self-abort
+        //    this already-running multi-slot growth with `0 bytes` headroom.
+        ledger
+            .change(|_| pool.blocks.take(&pool.blocks.change(), SLOT, seismic::memory::Wiring::Wired))
+            .expect("slot backing fits");
+        let t_mid = t1 + Duration::from_millis(100);
+        let mut s_mid = sample_at(
+            t_mid,
+            (20 * GIB - SLOT) as i64,
+            0,
+            20 * GIB + SLOT,
+            seismic::PressureLevel::Normal,
+        );
+        // Stale 1 s `host_statistics64` window: `counted.at` stays at `t1`.
+        s_mid.counted.at = t1;
+        ledger.read(ledger.sampled(t_mid), Reading::unified(&s_mid, WORKING_SET));
+        let est_mid = ledger.estimate();
+        // Between-growth gate is closed while the step is open...
+        assert_eq!(est_mid.grow_room(), SLOT, "open step must still gate starting a new growth at current holdings");
+        // ...but the in-progress per-slot guard still admits safe headroom.
+        assert_eq!(
+            est_mid.live_wired_bank_headroom(&s_mid, 0),
+            20 * GIB - SLOT - RESERVE,
+            "in-progress multi-slot growth must not self-abort on its own open Boundary::step"
+        );
+        // Genuine pressure and compression guards remain enforced during the open step.
+        let mut warn_mid = s_mid.clone();
+        warn_mid.pressure = Some(seismic::PressureLevel::Warn);
+        assert_eq!(est_mid.live_wired_bank_headroom(&warn_mid, 0), 0);
+        ledger.change(|_| pool.blocks.freed(&pool.blocks.change(), SLOT, seismic::memory::Wiring::Wired));
+        drop(pool);
     }
 }

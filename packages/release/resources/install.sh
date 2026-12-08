@@ -327,13 +327,65 @@ installed_version() {
   esac
   printf '%s' "${version%-*}"
 }
+# Compares two semver strings and outputs upgraded, downgraded, or changed.
+version_change_verb() {
+  awk -v before="$1" -v after="$2" '
+    function parse(raw, out,    v, dash, pre, n, i, core) {
+      sub(/\+.*/, "", raw)
+      dash = index(raw, "-")
+      if (dash == 0) dash = index(raw, "~")
+      if (dash > 0) {
+        v = substr(raw, 1, dash - 1)
+        pre = substr(raw, dash + 1)
+      } else {
+        v = raw
+        pre = ""
+      }
+      if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) return 0
+      n = split(v, core, ".")
+      for (i = 1; i <= 3; i++) out["c", i] = core[i] + 0
+      out["has_pre"] = (pre != "")
+      out["pre_n"] = (pre != "") ? split(pre, pre_parts, ".") : 0
+      for (i = 1; i <= out["pre_n"]; i++) out["p", i] = pre_parts[i]
+      return 1
+    }
+    function cmp_ident(x, y,    xn, yn) {
+      xn = (x ~ /^[0-9]+$/)
+      yn = (y ~ /^[0-9]+$/)
+      if (xn && yn) return (x + 0 == y + 0) ? 0 : ((x + 0 < y + 0) ? -1 : 1)
+      if (xn != yn) return xn ? -1 : 1
+      return (x == y) ? 0 : ((x < y) ? -1 : 1)
+    }
+    function cmp(a, b,    i, m, d) {
+      for (i = 1; i <= 3; i++) {
+        if (a["c", i] != b["c", i]) return (a["c", i] < b["c", i]) ? -1 : 1
+      }
+      if (!a["has_pre"] && !b["has_pre"]) return 0
+      if (!a["has_pre"]) return 1
+      if (!b["has_pre"]) return -1
+      m = (a["pre_n"] < b["pre_n"]) ? a["pre_n"] : b["pre_n"]
+      for (i = 1; i <= m; i++) {
+        d = cmp_ident(a["p", i], b["p", i])
+        if (d != 0) return d
+      }
+      return (a["pre_n"] == b["pre_n"]) ? 0 : ((a["pre_n"] < b["pre_n"]) ? -1 : 1)
+    }
+    BEGIN {
+      if (!parse(before, a) || !parse(after, b)) { print "changed"; exit }
+      d = cmp(a, b)
+      if (d < 0) print "upgraded"
+      else if (d > 0) print "downgraded"
+      else print "changed"
+    }
+  '
+}
 # What the package step did, from the versions installed before and after it.
 installed_summary() {
   pin_note=''
   [ -z "$requested_version" ] || pin_note=' (pinned)'
   if [ -z "$after" ]; then printf 'Magnitude was installed%s.\n' "$pin_note"
   elif [ "$after" = "$before" ]; then printf 'Magnitude %s is already up to date%s.\n' "$after" "$pin_note"
-  elif [ -n "$before" ]; then printf 'Magnitude was changed from %s to %s%s.\n' "$before" "$after" "$pin_note"
+  elif [ -n "$before" ]; then printf 'Magnitude was %s from %s to %s%s.\n' "$(version_change_verb "$before" "$after")" "$before" "$after" "$pin_note"
   else printf 'Magnitude %s was installed%s.\n' "$after" "$pin_note"
   fi
 }

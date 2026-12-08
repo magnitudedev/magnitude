@@ -2607,3 +2607,32 @@ fn attention_rel_bias_prefill_m4_f16_straddling_parity() {
     assert!(max_abs < 0.004, "F16 straddling_ragged_g3 max_abs={max_abs:.6} exceeds 0.004");
     assert!(rms_ratio < 3.0, "F16 straddling_ragged_g3 rms_over_f16_step={rms_ratio:.3} exceeds 3.0");
 }
+
+/// Regression: Metal `attention_decode` with W = 256, KEYS = 32, MATRIX = 1,
+/// TOKENS = 1 is admitted for `attention_decode_partial`, while the multi-row
+/// launch `attention_decode_partial_multi` is statically excluded by shared
+/// memory (`32 * 256 * 4 + 64 > 32768`). Compiling the specialization must not
+/// instantiate `decode_matrix` inside the unreachable `partial_multi` kernel.
+#[test]
+fn metal_wide_head_keys32_matrix_decode_matches_host_model() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let case = Case::new(QWEN, 160, 2, &decode_rows(96), 19);
+    let expected = case.expected();
+    let specialization = qwen_form(statics(QWEN), QWEN)
+        .with_param("SPAN", 32)
+        .with_param("PARTS", 16)
+        .with_param("SIMDS", 2)
+        .with_param("SLICES", 1)
+        .with_param("MATRIX", 1)
+        .with_param("KEYS", 32)
+        .with_param("TOKENS", 1);
+    let kernel = decode_kernel(&device, &specialization);
+    let mut bound = Bound::new(&device, &case);
+    let gated = run_decode(&kernel, &mut bound, &case);
+    check("Metal wide-head KEYS=32 matrix decode", &case, &gated, &bound, &expected);
+}

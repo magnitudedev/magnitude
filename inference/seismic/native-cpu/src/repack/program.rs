@@ -2256,11 +2256,16 @@ impl StreamProgram {
                 }
             }
         };
-        std::thread::scope(|scope| {
-            for (index, output) in output.chunks_mut(chunk * units * per_unit).enumerate() {
-                seismic_threads::spawn_scoped(scope, "repack-program", move || run(index * chunk, output)).expect("invariant violated: the host starts a thread");
-            }
-        });
+        if threads <= 1 {
+            run(0, &mut output);
+        } else {
+            std::thread::scope(|scope| {
+                for (index, output) in output.chunks_mut(chunk * units * per_unit).enumerate() {
+                    seismic_threads::spawn_scoped(scope, "repack-program", move || run(index * chunk, output))
+                        .expect("invariant violated: the host starts a thread");
+                }
+            });
+        }
         output
     }
 }
@@ -2343,42 +2348,49 @@ impl PacketForms {
         if output.is_empty() {
             return output;
         }
-        let per_thread = rows.div_ceil(threads(source.len()));
-        std::thread::scope(|scope| {
-            for (index, output) in output.chunks_mut(per_thread * row_packets * form).enumerate() {
-                seismic_threads::spawn_scoped(scope, "repack-program", move || {
-                    let mut executor = program.executor();
-                    let mut sources = Vec::with_capacity(program.row_segments());
-                    for (row, out) in output.chunks_mut(row_packets * form).enumerate() {
-                        let row = (index * per_thread + row) as u64;
-                        for (first, out) in out.chunks_mut(program.packets() * form).enumerate() {
-                            let first = (first * program.packets()) as u64;
-                            let spans = matrices.packet_spans(row, first..first + (out.len() / form) as u64);
-                            // In place when the execution's packets are all
-                            // the program's and each span and a block past
-                            // it lie in the source.
-                            sources.clear();
-                            if out.len() == program.output_bytes()
-                                && spans.clone().all(|span| span.end as usize + BLOCK <= source.len())
-                            {
-                                sources.extend(spans.map(|span| source[span.start as usize..].as_ptr()));
-                                // SAFETY: each segment and a block past it lie
-                                // in `source`, and the output is `out`.
-                                unsafe { executor.run_into(&sources, &[out.as_mut_ptr()]) };
-                                continue;
-                            }
-                            // Past the packets, the staging holds what an
-                            // earlier execution left: packets convert apart,
-                            // and the output past them is not kept.
-                            for (segment, span) in spans.enumerate() {
-                                executor.stage(0, segment, &source[span.start as usize..span.end as usize]);
-                            }
-                            out.copy_from_slice(&executor.run()[..out.len()]);
-                        }
+        let thread_count = threads(source.len());
+        let per_thread = rows.div_ceil(thread_count);
+        let run_chunk = |index: usize, output: &mut [u8]| {
+            let mut executor = program.executor();
+            let mut sources = Vec::with_capacity(program.row_segments());
+            for (row, out) in output.chunks_mut(row_packets * form).enumerate() {
+                let row = (index * per_thread + row) as u64;
+                for (first, out) in out.chunks_mut(program.packets() * form).enumerate() {
+                    let first = (first * program.packets()) as u64;
+                    let spans = matrices.packet_spans(row, first..first + (out.len() / form) as u64);
+                    // In place when the execution's packets are all
+                    // the program's and each span and a block past
+                    // it lie in the source.
+                    sources.clear();
+                    if out.len() == program.output_bytes()
+                        && spans.clone().all(|span| span.end as usize + BLOCK <= source.len())
+                    {
+                        sources.extend(spans.map(|span| source[span.start as usize..].as_ptr()));
+                        // SAFETY: each segment and a block past it lie
+                        // in `source`, and the output is `out`.
+                        unsafe { executor.run_into(&sources, &[out.as_mut_ptr()]) };
+                        continue;
                     }
-                }).expect("invariant violated: the host starts a thread");
+                    // Past the packets, the staging holds what an
+                    // earlier execution left: packets convert apart,
+                    // and the output past them is not kept.
+                    for (segment, span) in spans.enumerate() {
+                        executor.stage(0, segment, &source[span.start as usize..span.end as usize]);
+                    }
+                    out.copy_from_slice(&executor.run()[..out.len()]);
+                }
             }
-        });
+        };
+        if thread_count <= 1 {
+            run_chunk(0, &mut output);
+        } else {
+            std::thread::scope(|scope| {
+                for (index, output) in output.chunks_mut(per_thread * row_packets * form).enumerate() {
+                    seismic_threads::spawn_scoped(scope, "repack-program", move || run_chunk(index, output))
+                        .expect("invariant violated: the host starts a thread");
+                }
+            });
+        }
         output
     }
 }

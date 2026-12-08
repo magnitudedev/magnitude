@@ -418,6 +418,11 @@ pub(super) struct Turn {
     /// one immediate follow-up turn without parking to drain any `Told` or
     /// traffic work deferred behind the resize).
     answered_resize: bool,
+    /// A resize ask is currently held in `self.asked` waiting for in-flight
+    /// moves, prefetch, or scratch clearing to finish before it can be
+    /// answered (`Residency::keep` must park on `events.wait(seen)` rather
+    /// than busy-spinning while waiting for completion events).
+    waiting_resize: bool,
     /// More deferred `Told::PromptRoutes` row slices remain to be ingested
     /// while no scratch prompt group is actively running.
     more_prompt_routes: bool,
@@ -427,6 +432,7 @@ pub(super) struct Turn {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct TurnOutcome {
     pub(super) answered_resize: bool,
+    pub(super) waiting_resize: bool,
     pub(super) more_prompt_routes: bool,
 }
 
@@ -516,7 +522,12 @@ impl Residency {
                 };
                 outcome = Self::tend(&residency, copier.as_ref(), decoded.as_ref());
             }
-            if !shared.resizing.is_pending() && !outcome.answered_resize && !outcome.more_prompt_routes {
+            if shared.life.ended().is_some()
+                || outcome.waiting_resize
+                || (!shared.resizing.is_pending()
+                    && !outcome.answered_resize
+                    && !outcome.more_prompt_routes)
+            {
                 events.wait(seen);
             }
         }
@@ -585,6 +596,7 @@ impl Residency {
         }
         TurnOutcome {
             answered_resize: turn.answered_resize,
+            waiting_resize: turn.waiting_resize,
             more_prompt_routes: turn.more_prompt_routes,
         }
     }
@@ -776,7 +788,9 @@ impl Residency {
 
     fn serve_resize(&mut self, asked: Asked, turn: &mut Turn, copier: Option<&Copier>) -> bool {
         self.asked = self.resize(asked, copier);
-        turn.answered_resize = self.asked.is_none() && self.shared.life.ended().is_none();
+        let alive = self.shared.life.ended().is_none();
+        turn.answered_resize = self.asked.is_none() && alive;
+        turn.waiting_resize = self.asked.is_some() && alive;
         false
     }
 

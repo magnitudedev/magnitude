@@ -152,6 +152,7 @@ mod tests {
                         slots: 20,
                         ceiling: 256,
                         bytes: 650,
+                        backing: false,
                         last_resize: Some(BankResize::Grew { from: 19, by: positive(1), at_unix_ms: 11 }),
                     }),
                     cover: ExpertCover { begun: 1, reading: false },

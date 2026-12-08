@@ -391,12 +391,10 @@ fn zones_info(zoneinfo: &str, keep: impl Fn(usize) -> bool) -> (u64, u64, u64, u
 /// kernel built without PSI, booted `psi=0`, a cgroup with
 /// `cgroup.pressure` 0, a sandbox's `/proc`).
 fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> Option<PressureLevel> {
-    let at = Instant::now();
-    let sys_key = sys as *const _ as *const () as usize;
-    let machine = psi_level(sys, sys_key, at, Path::new("/proc/pressure/memory"));
+    let machine = psi_level(sys, Path::new("/proc/pressure/memory"));
     let cgroup = cgroups
         .unified()
-        .and_then(|directory| psi_level(sys, sys_key, at, &directory.join("memory.pressure")));
+        .and_then(|directory| psi_level(sys, &directory.join("memory.pressure")));
     machine.max(cgroup)
 }
 
@@ -404,7 +402,7 @@ fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> Option<PressureLevel> {
 /// `memory.pressure`): 10-second moving averages (percent) and cumulative
 /// monotonic stall microseconds (`total=`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct PsiReading {
+pub(crate) struct PsiReading {
     pub(super) some_avg10: f64,
     pub(super) full_avg10: f64,
     pub(super) some_total_us: Option<u64>,
@@ -422,21 +420,19 @@ const PSI_MIN_DELTA: Duration = Duration::from_millis(10);
 /// Linux's 10-second `avg10` decay tail after a transient stall has ended.
 #[derive(Default)]
 pub(super) struct PsiTracker {
-    prev: std::collections::HashMap<(usize, std::path::PathBuf), (Instant, u64, u64)>,
+    prev: std::collections::HashMap<std::path::PathBuf, (Instant, u64, u64)>,
 }
 
 impl PsiTracker {
     pub(super) fn observe(
         &mut self,
-        scope: usize,
         path: &Path,
         at: Instant,
         reading: PsiReading,
     ) -> PressureLevel {
         let (some_pct, full_pct) = match (reading.some_total_us, reading.full_total_us) {
             (Some(some_us), Some(full_us)) => {
-                let key = (scope, path.to_path_buf());
-                let prev = self.prev.get(&key).copied();
+                let prev = self.prev.get(path).copied();
                 let rates = prev.and_then(|(prev_at, prev_some, prev_full)| {
                     let dt = at.checked_duration_since(prev_at)?;
                     if dt < PSI_MIN_DELTA {
@@ -454,13 +450,17 @@ impl PsiTracker {
                 // `PSI_MIN_DELTA` has elapsed so rapid polls do not starve the
                 // delta window.
                 if prev.is_none() || rates.is_some() {
-                    self.prev.insert(key, (at, some_us, full_us));
+                    self.prev.insert(path.to_path_buf(), (at, some_us, full_us));
                 }
                 rates.unwrap_or((reading.some_avg10, reading.full_avg10))
             }
             _ => (reading.some_avg10, reading.full_avg10),
         };
         classify_psi(some_pct, full_pct)
+    }
+
+    fn clear(&mut self) {
+        self.prev.clear();
     }
 }
 
@@ -472,6 +472,27 @@ fn classify_psi(some_pct: f64, full_pct: f64) -> PressureLevel {
     }
 }
 
+static LIVE_PSI: std::sync::OnceLock<std::sync::Mutex<PsiTracker>> = std::sync::OnceLock::new();
+
+pub(super) fn observe_live_psi(path: &Path, reading: PsiReading) -> PressureLevel {
+    let mut tracker = LIVE_PSI
+        .get_or_init(|| std::sync::Mutex::new(PsiTracker::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tracker.observe(path, Instant::now(), reading)
+}
+
+/// Clear this process's cached Linux PSI sample history so the next host
+/// sample starts fresh, matching a newly spawned worker process.
+pub(crate) fn reset_sample_history() {
+    if let Some(tracker) = LIVE_PSI.get() {
+        tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
 /// The pressure level a PSI file `path` reports: instantaneous stall rate
 /// `Δtotal_us / Δwall_us` between samples (falling back to `avg10` on the
 /// first reading or when `total=` is absent), critical at `full >= 0.5%`,
@@ -479,16 +500,11 @@ fn classify_psi(some_pct: f64, full_pct: f64) -> PressureLevel {
 ///
 /// # Panics
 /// Where the file reads no level.
-fn psi_level(sys: &impl Sys, scope: usize, at: Instant, path: &Path) -> Option<PressureLevel> {
+fn psi_level(sys: &impl Sys, path: &Path) -> Option<PressureLevel> {
     let text = sys.text(path)?;
     let reading = parse_psi_reading(&text)
         .unwrap_or_else(|| panic!("invariant violated: {} reads {text:?}", path.display()));
-    static TRACKER: std::sync::OnceLock<std::sync::Mutex<PsiTracker>> = std::sync::OnceLock::new();
-    let mut tracker = TRACKER
-        .get_or_init(|| std::sync::Mutex::new(PsiTracker::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Some(tracker.observe(scope, path, at, reading))
+    Some(sys.observe_psi(path, reading))
 }
 
 pub(super) fn parse_psi_reading(text: &str) -> Option<PsiReading> {

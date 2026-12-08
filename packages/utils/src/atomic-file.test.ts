@@ -22,7 +22,7 @@ const windowsLike = (renames: Array<[string, string]>) =>
         }),
       }
     }),
-  ).pipe(Layer.provide(NodeContext.layer))
+  ).pipe(Layer.provideMerge(NodeContext.layer))
 
 describe("writeFileAtomic", () => {
   test("keeps the original aside under a name no temporary-file sweep removes", async () => {
@@ -31,8 +31,7 @@ describe("writeFileAtomic", () => {
     const renames: Array<[string, string]> = []
     await Effect.runPromise(writeFileAtomic(file, "new").pipe(
       Effect.provide(windowsLike(renames)),
-      Effect.provide(NodeContext.layer),
-    ) as Effect.Effect<void>)
+    ))
     expect(readFileSync(file, "utf8")).toBe("new")
     const aside = renames.find(([from]) => from === file)?.[1]
     expect(aside).toBeDefined()

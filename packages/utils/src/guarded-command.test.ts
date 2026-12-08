@@ -21,6 +21,18 @@ describe.skipIf(process.platform === "win32")("Protected command lifetime", () =
     expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
   })
 
+  it("fails cleanly with GuardedCommandFailed when the helper binary is missing", async () => {
+    const result = await Effect.runPromise(Effect.either(Effect.gen(function* () {
+      const command = yield* GuardedCommand
+      return yield* command.run("/bin/sh", ["-c", "exit 0"], {})
+    }).pipe(Effect.provide(guardedCommandLayer("/nonexistent-magnitude-command-helper")))))
+    expect(result._tag).toBe("Left")
+    if (result._tag === "Left") {
+      expect(result.left._tag).toBe("GuardedCommandFailed")
+      expect(result.left.message).toContain("Could not start")
+    }
+  })
+
   it("returns the command status and both output streams", async () => {
     const result = await Effect.runPromise(Effect.gen(function* () {
       const command = yield* GuardedCommand

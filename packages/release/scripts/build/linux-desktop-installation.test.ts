@@ -101,11 +101,16 @@ describe.skipIf(process.platform !== "linux" || !arch || !python || !setsid)("Li
     expect(result.status, result.output).toBe(0)
     expect(events()).not.toContain("magnitude app open")
   })
-  it("names the version it installed or upgraded from, without the package revision", () => {
+  it("names the version it installed, upgraded, or downgraded from, without the package revision", () => {
     const installed = join(root, "installed")
     expect(unattended({ TEST_INSTALLED: installed }).stdout).toContain("Magnitude 0.1.6 was installed.")
     writeFileSync(installed, "0.1.5-58")
     expect(unattended({ TEST_INSTALLED: installed }).stdout).toContain("Magnitude was upgraded from 0.1.5 to 0.1.6.")
+    writeFileSync(installed, "0.1.6-alpha.1-58")
+    expect(unattended({ TEST_INSTALLED: installed }).stdout).toContain("Magnitude was upgraded from 0.1.6-alpha.1 to 0.1.6.")
+    writeFileSync(installed, "0.1.7-1")
+    expect(unattended({ TEST_INSTALLED: installed, MAGNITUDE_VERSION: "0.1.6" }).stdout)
+      .toContain("Magnitude was downgraded from 0.1.7 to 0.1.6 (pinned).")
   })
   it("uses non-interactive sudo without a terminal and leaves a headless desktop closed", () => {
     const result = unattended()

@@ -3,8 +3,8 @@ use magnitude_artifacts::{
     ArtifactIdentity, PackageIdentity, TokenId,
 };
 use magnitude_family_contracts::{
-    BlockAttention, BlockLayout, DraftMethod, DraftVariant, HyperConnectionMixing, InputNorm,
-    ModelDefinition, ModelFamily, Operator, OutputForm, OutputProjection, OutputRotary,
+    BlockAttention, BlockLayout, DraftMethod, DraftVariant, HyperConnectionMixing, ImportTransform,
+    InputNorm, ModelDefinition, ModelFamily, Operator, OutputForm, OutputProjection, OutputRotary,
     QueryProjection, ResidualForm, Rotary, ScoreFunction, SinkhornInput, SublayerIndex, TapPoint,
     ValueSource,
 };
@@ -283,7 +283,8 @@ fn deepseek41_dspark_inspects_and_validates_against_mhc_target() {
     };
     assert_eq!(markov.rank(), 32);
     let confidence = confidence.as_ref().expect("expected confidence head");
-    assert_eq!(confidence.weight.shape, [1, 128 + 32]);
+    assert_eq!(confidence.weight.shape, [128 + 32]);
+    assert_eq!(confidence.weight.transforms, [ImportTransform::Flatten]);
     assert!(confidence.bias.is_none());
 
     assert_eq!(draft.blocks.len(), 3);

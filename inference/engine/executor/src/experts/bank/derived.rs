@@ -384,6 +384,18 @@ pub struct HoldingTarget<'a> {
 /// order ([`shared_targets`]). The one derivation that following the
 /// targets and reporting them read.
 pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> Vec<(&'t HoldingTarget<'t>, u64)> {
+    derive_with_device_reserve(ledgers, targets, 0)
+}
+
+/// Like [`derive`], reserving `device_growth_reserve` bytes of device-store
+/// growth headroom (e.g. a drafter head temporarily parked in host RAM so the
+/// elastic bank does not blindly expand into the parked drafter's VRAM
+/// footprint while leaving `hold_room` untouched).
+pub fn derive_with_device_reserve<'t>(
+    ledgers: &DeviceLedgers,
+    targets: &'t [HoldingTarget<'t>],
+    device_growth_reserve: u64,
+) -> Vec<(&'t HoldingTarget<'t>, u64)> {
     let mut stores: Vec<seismic::StoreIdentity> = Vec::new();
     for target in targets {
         let store = ledgers.of(target.tier).store();
@@ -404,21 +416,18 @@ pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> 
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
                 (estimate.pinned_hold_room(), estimate.pinned_grow_room(), limit)
             } else {
-                let budget = if estimate.wired_limit().is_some() {
-                    estimate.pinned_budget()
-                } else {
-                    estimate.budget()
-                };
+                let budget = estimate.bank_budget();
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
                 let grow_room = if estimate.is_unwired_unified_host() {
                     let planned = members.iter().map(|target| target.prefill_reserve).max().unwrap_or(0);
                     estimate.unwired_uma_grow_room(planned, 0)
                 } else {
                     estimate.grow_room()
-                };
+                }
+                .saturating_sub(device_growth_reserve);
                 (estimate.hold_room(), grow_room, limit)
             };
-            let external_over = estimate.held().saturating_sub(limit);
+            let external_over = estimate.held_non_yielding().saturating_sub(limit);
             let slots = shared_targets_with_pressure(hold_room, grow_room, external_over, &shapes);
             members.into_iter().zip(slots).collect::<Vec<_>>()
         })

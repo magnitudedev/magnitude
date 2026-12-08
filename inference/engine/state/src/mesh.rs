@@ -376,6 +376,37 @@ impl MeshStateStore {
         }
     }
 
+    /// Release every unreferenced history and recurrent slab across all ranks
+    /// (`StoreBindings::shrink_by_pool`) and synchronously return emptied pool
+    /// blocks to the device driver (`Pool::return_freed_sync`). Returns total
+    /// bytes returned across all ranks.
+    pub fn shrink_and_return_freed(&mut self) -> Result<u64, Error> {
+        fn shrink_rank(rank: &mut StoreBindings) -> Result<u64, Error> {
+            let next = crate::NextSteps::default();
+            let freed = rank.shrink_by_pool(&next)?;
+            let mut returned = rank
+                .pool()
+                .return_freed_sync(freed.history)
+                .map_err(Error::Tensor)?;
+            if let Some(rpool) = rank.recurrent_pool() {
+                returned += rpool
+                    .return_freed_sync(freed.recurrent)
+                    .map_err(Error::Tensor)?;
+            }
+            Ok(returned)
+        }
+        match &mut self.ranks {
+            PerRank::Single(rank) => shrink_rank(rank),
+            PerRank::Multi(ranks) => {
+                let mut total = 0u64;
+                for rank in ranks.iter_mut() {
+                    total += shrink_rank(rank)?;
+                }
+                Ok(total)
+            }
+        }
+    }
+
     /// Provision backing slabs across all ranks for one step's `demands` and
     /// `banks` free recurrent banks.
     ///

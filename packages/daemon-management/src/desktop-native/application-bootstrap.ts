@@ -8,6 +8,7 @@ import { makeWindowsOwnedChildSpawner } from "./windows-owned-child"
 import { makeOwnedService, type OwnerAgent } from "./owned-service"
 import { previousInstallationUpgrade } from "./previous-installation-live"
 import { checkServicePort, requireServicePort, takeOverServicePort } from "./service-port"
+import { ensureLoopbackNoProxy } from "./proxy-environment"
 import type { ChildOutputMode } from "./child-output"
 
 /** `Desktop`: the CLI inside the desktop app. `Standalone`: a CLI-only install, `<root>/cli/<version>/`. */
@@ -87,10 +88,10 @@ export const applicationServiceCommand = (options: {
       : environment.MAGNITUDE_BUN_PATH ?? "bun",
     arguments: [...(runtime._tag === "Installed" ? [] : [path.join(runtime.repository, "packages/acn/src/binary.ts")]),
       "serve", "--data-dir", profile.dataDirectory, "--port", String(profile.port)],
-    environment: { ...environment, MAGNITUDE_NATIVE_HOST: applicationNativeHostPath(runtime, platform, architecture),
+    environment: ensureLoopbackNoProxy({ ...environment, MAGNITUDE_NATIVE_HOST: applicationNativeHostPath(runtime, platform, architecture),
       ...(runtime._tag === "Installed" || environment.MAGNITUDE_ICN_PATH ? {} : {
         MAGNITUDE_ICN_PATH: path.join(runtime.repository, "inference/target/development/installation.json"),
-      }) },
+      }) }),
   }
 }
 

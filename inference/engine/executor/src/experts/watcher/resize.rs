@@ -205,13 +205,22 @@ enum Resize {
     Closed,
 }
 
+struct ResizeState {
+    state: Resize,
+    /// `(seq, posted_at, kind)` while an ask is outstanding (from `post`
+    /// through `answer`/`wake`), read by the exchange watchdog so a stalled
+    /// resize ask between flights cannot hang silently.
+    waiting: Option<(u64, Instant, &'static str)>,
+    next_seq: u64,
+}
+
 /// The resize the owner and the watcher exchange.
 pub(super) struct ResizeHandoff {
     /// Serializes callers of [`Shared::ask`] so concurrent `shrink`/`place`
     /// requests never overwrite each other's `Resize::Asked` or steal each
     /// other's `Answer`. Never acquired by the watcher thread.
     ask_lock: Mutex<()>,
-    resize: Mutex<Resize>,
+    resize: Mutex<ResizeState>,
     resized: Condvar,
     /// Lock-free flag set while `Resize::Asked` is waiting for `expert-residency`
     /// to pick it up, so `Residency::keep` and `Telemetry::feed_while` yield
@@ -223,7 +232,11 @@ impl ResizeHandoff {
     pub(super) fn new() -> Self {
         Self {
             ask_lock: Mutex::new(()),
-            resize: Mutex::new(Resize::None),
+            resize: Mutex::new(ResizeState {
+                state: Resize::None,
+                waiting: None,
+                next_seq: 0,
+            }),
             resized: Condvar::new(),
             pending: std::sync::atomic::AtomicBool::new(false),
         }
@@ -235,16 +248,21 @@ impl ResizeHandoff {
         self.pending.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The currently outstanding resize ask `(seq, posted_at, kind)`, if any.
+    pub(super) fn waiting(&self) -> Option<(u64, Instant, &'static str)> {
+        self.resize.lock().expect("watcher resize").waiting
+    }
+
     /// What the owner asks of a resize, and when it asked, taken.
     pub(super) fn asked(&self) -> Option<(Ask, Instant)> {
         let mut resize = self.resize.lock().expect("watcher resize");
-        match std::mem::replace(&mut *resize, Resize::None) {
+        match std::mem::replace(&mut resize.state, Resize::None) {
             Resize::Asked(asked, at) => {
                 self.pending.store(false, std::sync::atomic::Ordering::Release);
                 Some((asked, at))
             }
             other => {
-                *resize = other;
+                resize.state = other;
                 None
             }
         }
@@ -255,8 +273,9 @@ impl ResizeHandoff {
     fn answer(&self, answer: Answer, _: Published) {
         let mut resize = self.resize.lock().expect("watcher resize");
         self.pending.store(false, std::sync::atomic::Ordering::Release);
-        if !matches!(*resize, Resize::Closed) {
-            *resize = Resize::Answered(answer);
+        resize.waiting = None;
+        if !matches!(resize.state, Resize::Closed) {
+            resize.state = Resize::Answered(answer);
         }
         self.resized.notify_all();
     }
@@ -267,7 +286,8 @@ impl ResizeHandoff {
     /// set (which would spin `Residency::keep` at 100% CPU).
     pub(super) fn wake(&self) {
         let mut resize = self.resize.lock().expect("watcher resize");
-        *resize = Resize::Closed;
+        resize.state = Resize::Closed;
+        resize.waiting = None;
         self.pending.store(false, std::sync::atomic::Ordering::Release);
         self.resized.notify_all();
     }
@@ -329,15 +349,24 @@ impl Shared {
     fn ask(&self, ask: Ask) -> Result<Answer, String> {
         let resizing = &self.resizing;
         let _ask = resizing.ask_lock.lock().expect("watcher resize caller");
-        let post = |ask| {
+        let post = |ask: Ask| {
             let mut resize = resizing.resize.lock().expect("watcher resize");
-            if matches!(*resize, Resize::Closed) || self.life.ended().is_some() {
-                *resize = Resize::Closed;
+            if matches!(resize.state, Resize::Closed) || self.life.ended().is_some() {
+                resize.state = Resize::Closed;
+                resize.waiting = None;
                 resizing.pending.store(false, std::sync::atomic::Ordering::Release);
                 return;
             }
-            assert!(matches!(*resize, Resize::None), "invariant violated: a resize is already pending in ResizeHandoff");
-            *resize = Resize::Asked(ask, Instant::now());
+            assert!(matches!(resize.state, Resize::None), "invariant violated: a resize is already pending in ResizeHandoff");
+            let now = Instant::now();
+            let kind = match &ask {
+                Ask::Evict { .. } => "evict",
+                Ask::Place(_) => "place",
+            };
+            resize.next_seq = resize.next_seq.wrapping_add(1).max(1);
+            let seq = resize.next_seq;
+            resize.waiting = Some((seq, now, kind));
+            resize.state = Resize::Asked(ask, now);
             resizing.pending.store(true, std::sync::atomic::Ordering::Release);
         };
         match ask.waits() {
@@ -352,13 +381,14 @@ impl Shared {
         let mut resize = resizing.resize.lock().expect("watcher resize");
         loop {
             if let Some(reason) = self.life.ended() {
-                *resize = Resize::Closed;
+                resize.state = Resize::Closed;
+                resize.waiting = None;
                 resizing.pending.store(false, std::sync::atomic::Ordering::Release);
                 return Err(format!("the expert watcher stopped serving: {reason}"));
             }
-            match std::mem::replace(&mut *resize, Resize::None) {
+            match std::mem::replace(&mut resize.state, Resize::None) {
                 Resize::Answered(answer) => return Ok(answer),
-                asked => *resize = asked,
+                asked => resize.state = asked,
             }
             resize = resizing.resized.wait(resize).expect("watcher resize");
         }

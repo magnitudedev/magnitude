@@ -338,14 +338,6 @@ pub fn inspect(
             }
         }
     }
-    if let Some(vocab) = m.optional_integer("vocab_size")? {
-        if vocab != decoder.vocabulary {
-            return Err(Error::Target(format!(
-                "draft vocab_size ({vocab}) differs from target vocabulary ({})",
-                decoder.vocabulary
-            )));
-        }
-    }
     if let Some(unpadded) = m.optional_integer("vocab_size_unpadded")? {
         if unpadded != decoder.active_vocabulary() {
             return Err(Error::Target(format!(
@@ -623,16 +615,8 @@ pub fn inspect(
                     "a DSpark draft without its confidence head is not admitted".into(),
                 ));
             }
-            let conf_weight_shape = directory
-                .tensor("conf_proj.weight")
-                .map(|tensor| tensor.shape.as_slice());
-            let weight_shape: &[u64] = if conf_weight_shape == Some(&[1, hidden + rank]) {
-                &[1, hidden + rank]
-            } else {
-                &[hidden + rank]
-            };
             Some(ConfidenceHead {
-                weight: binder.bind("conf_proj.weight", weight_shape)?,
+                weight: binder.bind("conf_proj.weight", &[hidden + rank])?,
                 bias: if binder.contains("conf_proj.bias") {
                     Some(binder.bind("conf_proj.bias", &[1])?)
                 } else {

@@ -2112,12 +2112,24 @@ fn decode_matches_portable_body_on(device: &Device, encoded: &Encoded) {
 #[test]
 fn verify_rows_attend_their_history_at_every_width() {
     // (label, history spans, store rows, rows per slab)
+    // Store rows are sized from each history's end + `VERIFY_ROWS` so the
+    // widest verify block's destinations always fit in the backing slabs.
     let histories: [(&str, &[(i32, i32)], usize, usize); 5] = [
-        ("8 history rows", &[(0, 8)], 24, 24),
-        ("20 history rows", &[(0, 20)], 36, 36),
-        ("28 history rows", &[(0, 28)], 36, 36),
-        ("two spans over 64-row slabs", &[(0, 70), (75, 150)], 192, 64),
-        ("2100 history rows", &[(0, 2100)], 2112, 64),
+        ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS),
+        ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS),
+        ("28 history rows", &[(0, 28)], 28 + VERIFY_ROWS, 28 + VERIFY_ROWS),
+        (
+            "two spans over 64-row slabs",
+            &[(0, 70), (75, 150)],
+            (150 + VERIFY_ROWS).next_multiple_of(64),
+            64,
+        ),
+        (
+            "2100 history rows",
+            &[(0, 2100)],
+            (2100 + VERIFY_ROWS).next_multiple_of(64),
+            64,
+        ),
     ];
     // Every configuration where other tests sweep them, one per form at
     // Qwen3.6 35B's geometry.
@@ -3338,18 +3350,26 @@ fn gemma_fresh_only_with_scale(scale: f64) {
             expected.extend(value.iter().map(|v| bf16(*v)));
         }
     }
-    // A survey measures and times every configuration; the ones its
-    // requirement admits are the ones a search could serve.
-    let admitted = |record: &seismic::ConfigurationRecord| {
-        matches!(record.outcome, seismic::Outcome::Measured { .. })
-            && result.admitted(record).is_ok()
+    let seismic::TuningMethod::Survey { record, .. } = &result.method else {
+        panic!("expected survey method, got {:?}", result.method);
     };
-    for record in &result.configurations {
-        if admitted(record) {
+    let surveyed = &record.points[0].work;
+    // A survey measures and times every distinct work at each point; the ones
+    // its requirement admits are the ones a search could serve.
+    let verdict = |work: &seismic::SurveyedWork| {
+        work.observation.map_or(Ok(()), |observation| {
+            seismic::admit(&result.observations[observation], &result.requirement)
+        })
+    };
+    let admitted = |work: &seismic::SurveyedWork| {
+        matches!(work.outcome, seismic::WorkOutcome::Measured(_)) && verdict(work).is_ok()
+    };
+    for work in surveyed {
+        if admitted(work) {
             let kernel = declared::prepared(
                 &device,
                 &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
-                &record.configuration.specialization(),
+                &work.configuration.specialization(),
             )
             .unwrap();
             let actual = bf16_values(
@@ -3362,22 +3382,21 @@ fn gemma_fresh_only_with_scale(scale: f64) {
                 assert!(
                     a.is_finite() && (a - r).abs() <= 0.01 + 0.01 * r.abs(),
                     "admitted {:?} element {index}: {a} vs independent {r}",
-                    record.configuration.params
+                    work.configuration.params
                 );
             }
         }
     }
-    let historical = result
-        .configurations
+    let historical = surveyed
         .iter()
-        .find(|r| r.configuration.params["SIMDS"] == 8 && r.configuration.params["SLICES"] == 4)
+        .find(|w| w.configuration.params["SIMDS"] == 8 && w.configuration.params["SLICES"] == 4)
         .unwrap();
     eprintln!(
         "Historical Gemma configuration at precision scale {scale}: {:?}, {:?}",
         historical.outcome,
-        result.admitted(historical)
+        verdict(historical)
     );
-    assert!(result.configurations.iter().any(admitted));
+    assert!(surveyed.iter().any(admitted));
 }
 
 /// The target's ordered append and prepared-cache visibility preserve the

@@ -667,11 +667,13 @@ native gated_delta_chunk for vulkan from "vulkan/gated_delta_chunk.comp":
         threads_per_threadgroup (64, 1, 1)
 
 # CPU: `inputs` convolves and normalizes each slot row once into scratch (one
-# work item per row), with the step's arithmetic; the scan advances every
-# slot row-sequentially from the staged rows, a work item per (value head,
-# ROWS state rows, slot) with private state rows, so every slot gets the
-# step's bits (no WY form: on the CPU the sequential rule is the cheaper
-# schedule). `gate` forms each row as the step's does.
+# work item per row), with the step's arithmetic; `scan` advances short slots
+# (`<= 16` published rows) and post-stop rows row-sequentially with the step's
+# exact bits, and longer prefill prefixes in 32-token SIMD-vectorized WY chunks
+# using per-worker private scratch (16-row padded state `nr_pad * W` plus the
+# WY chunk workspace: `96 * (W + nr_pad)` f32s for `q/k/w_k` and `v/u/o` plus
+# `10240` f32-words for the 32x32 f64/f32 chunk matrices). `gate` forms each
+# row as the step's does.
 native gated_delta_chunk for cpu from "cpu/gated_delta_chunk.rs":
     static (NV)
     params (ROWS in [128, 64, 32] default greatest where ROWS == 64 or (ROWS == 128 and NV >= device.units))
@@ -683,7 +685,7 @@ native gated_delta_chunk for cpu from "cpu/gated_delta_chunk.rs":
     launch gated_delta_chunk_scan:
         threadgroups (NV, ceil_div(W, ROWS), B)
         threads_per_threadgroup (1, 1, 1)
-        shared_bytes (ceil_div(min(ROWS, W), 16) * 16 * W * 4)
+        shared_bytes ((ceil_div(min(ROWS, W), 16) * 16 * (W + 96) + 96 * W + 10240) * 4)
     launch gated_delta_chunk_gate:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { Effect, Exit, Scope } from "effect"
+import { Effect, Exit, Option, Scope } from "effect"
 import { MAGNITUDE_PROGRESS_HEADER, makeObservingFetch, SseDataParser } from "../extensions/observing-fetch"
+import type { MagnitudeObservation } from "../extensions/protocol"
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 const scopes: Scope.CloseableScope[] = []
@@ -45,6 +46,7 @@ describe("makeObservingFetch", () => {
   it("opts into progress while returning the original response body untouched", async () => {
     const events = [
       'data: {"progress":{"phase":"model_loading","stage":"loading_weights","fraction":0.47}}\n\n',
+      'data: {"progress":{"phase":"model_loading","stage":"compiling","fraction":0.5,"details":{"kind":"compiling","compiled_programs":2,"total_programs":5}}}\n\n',
       'data: {"progress":{"phase":"prefill","completed_tokens":14020,"total_tokens":14300,"cached_tokens":13200}}\n\n',
       'data: {"timings":{"prompt_ms":500,"time_to_first_token_ms":3400,"predicted_n":17,"predicted_ms":247.38,"predicted_per_second":68.72}}\n\n',
       "data: [DONE]\n\n",
@@ -63,10 +65,20 @@ describe("makeObservingFetch", () => {
     })
     expect(await response.text()).toBe(events)
     await settle()
-    expect(observe).toHaveBeenCalledWith({ progress: { phase: "model_loading", stage: "loading_weights", fraction: 0.47 } })
+    expect(observe).toHaveBeenCalledWith({
+      progress: { phase: "model_loading", stage: "loading_weights", fraction: 0.47, details: Option.none() },
+    })
+    expect(observe).toHaveBeenCalledWith({
+      progress: {
+        phase: "model_loading",
+        stage: "compiling",
+        fraction: 0.5,
+        details: Option.some({ kind: "compiling", compiled_programs: 2, total_programs: 5 }),
+      },
+    })
     expect(observe).toHaveBeenCalledWith({
       progress: { phase: "prefill", completed_tokens: 14_020, total_tokens: 14_300, cached_tokens: 13_200 },
-    })
+    } satisfies MagnitudeObservation)
     expect(observe).toHaveBeenCalledWith({
       timings: {
         prompt_ms: 500,
@@ -75,7 +87,7 @@ describe("makeObservingFetch", () => {
         predicted_ms: 247.38,
         predicted_per_second: 68.72,
       },
-    })
+    } satisfies MagnitudeObservation)
     expect(finish).toHaveBeenCalledOnce()
     expect(fail).not.toHaveBeenCalled()
   })

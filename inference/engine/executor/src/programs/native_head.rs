@@ -1022,11 +1022,7 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
     } else {
         topology.activation
     };
-    let form = if streams.is_some() {
-        InputForm::PLAIN
-    } else {
-        InputForm::SINGLE
-    };
+    let form = InputForm::read(streams.is_some());
     let epsilon = topology.epsilon.f32();
     let mut weights = Vec::new();
     macro_rules! weight {

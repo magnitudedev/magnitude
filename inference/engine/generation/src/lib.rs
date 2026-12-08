@@ -519,9 +519,31 @@ impl Generation {
         }
     }
     /// The method this request generates under: the load's, or plain for a
-    /// request whose media rows its drafter cannot enter.
+    /// request whose media rows its drafter cannot enter or whose optional
+    /// drafter could not be bound within available device memory.
     pub fn method_choice(&self) -> MethodChoice {
         self.options.method
+    }
+
+    /// Gracefully fall back to target-only (`Plain`) decoding when the
+    /// optional speculative drafter cannot be bound or restored within
+    /// available device memory. Drops any pending drafter transactions,
+    /// buffered deferred-priming features, and front-row chain state while
+    /// preserving all accepted target history and output. Returns `true` if
+    /// the method changed from a drafting method to `Plain`.
+    pub fn degrade_to_plain(&mut self) -> bool {
+        if self.options.method == MethodChoice::Plain {
+            return false;
+        }
+        self.cancel_active_pass();
+        self.options.method = MethodChoice::Plain;
+        self.method_factory = Arc::new(Plain);
+        self.method = self
+            .method_factory
+            .create(None)
+            .expect("Plain method creation is infallible");
+        self.two_row = None;
+        true
     }
     pub fn method_identity(&self) -> &str {
         self.method_factory.identity()

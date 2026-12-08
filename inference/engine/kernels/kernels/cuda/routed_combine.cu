@@ -104,17 +104,25 @@ struct CombineEpi {
                 const projection::u32 k_count = k_end - k_base;
                 projection::u32 my_lo = 0u, my_hi = 0u;
                 float my_score = 0.0f;
+                bool my_valid = false;
                 if (lane < k_count) {
-                    const projection::u32 position = (projection::u32)__ldg(&inv_row[k_base + lane]);
-                    projection::u32 bucket, slot_lane;
-                    tile_div.divmod(position, bucket, slot_lane);
-                    const projection::u64 row_off =
-                        (projection::u64)bucket * block_stride + (projection::u64)slot_lane * lane_stride;
-                    my_lo = static_cast<projection::u32>(row_off);
-                    my_hi = static_cast<projection::u32>(row_off >> 32u);
-                    my_score = __ldg(&score_row[k_base + lane]);
+                    const int pos = __ldg(&inv_row[k_base + lane]);
+                    if (pos >= 0) {
+                        const projection::u32 position = (projection::u32)pos;
+                        projection::u32 bucket, slot_lane;
+                        tile_div.divmod(position, bucket, slot_lane);
+                        const projection::u64 row_off =
+                            (projection::u64)bucket * block_stride + (projection::u64)slot_lane * lane_stride;
+                        my_lo = static_cast<projection::u32>(row_off);
+                        my_hi = static_cast<projection::u32>(row_off >> 32u);
+                        my_score = __ldg(&score_row[k_base + lane]);
+                        my_valid = true;
+                    }
                 }
-                for (projection::u32 dk = 0u; dk < k_count; ++dk) {
+                projection::u32 valid_mask = __ballot_sync(0xffffffffu, my_valid);
+                while (valid_mask != 0u) {
+                    const projection::u32 dk = static_cast<projection::u32>(__ffs(static_cast<int>(valid_mask)) - 1);
+                    valid_mask &= valid_mask - 1u;
                     const projection::u32 lo = __shfl_sync(0xffffffffu, my_lo, dk);
                     const projection::u32 hi = __shfl_sync(0xffffffffu, my_hi, dk);
                     const float score = __shfl_sync(0xffffffffu, my_score, dk);

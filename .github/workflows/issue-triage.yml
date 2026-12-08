@@ -1,0 +1,332 @@
+name: Issue Triage & Comment Guard
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Existing issue number to dry-run label classification (no labels modified)"
+        required: true
+        type: string
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    env:
+      TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+    steps:
+      - name: Run Jev triage / moderation
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const TRUSTED_ASSOCIATIONS = new Set([
+              "OWNER",
+              "MEMBER",
+              "COLLABORATOR",
+              "CONTRIBUTOR",
+            ]);
+
+            async function callJev(state, questions) {
+              const apiKey = process.env.TYPESAFE_API_KEY;
+              if (!apiKey) {
+                throw new Error("TYPESAFE_API_KEY secret is not configured");
+              }
+              let lastErr;
+              for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                  const res = await fetch("https://api.typesafe.ai/v1/systemone", {
+                    method: "POST",
+                    headers: {
+                      Authorization: `Bearer ${apiKey}`,
+                      "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ model: "jev-latest", state, questions }),
+                    signal: AbortSignal.timeout(15000),
+                  });
+                  if (!res.ok) {
+                    const text = await res.text();
+                    const err = new Error(`TypeSafe API ${res.status}: ${text.slice(0, 300)}`);
+                    if (res.status >= 500 && attempt === 0) {
+                      lastErr = err;
+                      continue;
+                    }
+                    throw err;
+                  }
+                  return await res.json();
+                } catch (err) {
+                  lastErr = err;
+                  if (attempt === 0) continue;
+                }
+              }
+              throw lastErr;
+            }
+
+            function buildLabelQuestions(repoLabels) {
+              const typeLabels = repoLabels.filter((l) => l.name.startsWith("type:"));
+              const backendLabels = repoLabels.filter((l) => l.name.startsWith("backend:"));
+              const osLabels = repoLabels.filter((l) => l.name.startsWith("os:"));
+
+              const questions = {};
+              const noulMap = [];
+
+              if (typeLabels.length > 0) {
+                const criteria = { none: "Neither a bug report nor a feature request (e.g., general question or discussion)" };
+                for (const l of typeLabels) {
+                  criteria[l.name] = l.description || `Issue is a ${l.name.replace(/^type:\s*/, "")}`;
+                }
+                questions.issue_type = {
+                  type: "choice",
+                  instructions: "Classify the type of this GitHub issue.",
+                  criteria,
+                };
+              }
+
+              for (let i = 0; i < backendLabels.length; i++) {
+                const l = backendLabels[i];
+                const key = `backend_${i}`;
+                const target = l.name.replace(/^backend:\s*/, "");
+                questions[key] = {
+                  type: "noul",
+                  instructions: `Does this issue specifically involve or report a problem on the ${target} compute backend?`,
+                  criteria: {
+                    true: l.description || `Mentions or clearly applies to the ${target} backend`,
+                    false: `Does not mention or specifically apply to the ${target} backend`,
+                  },
+                };
+                noulMap.push({ key, label: l.name, threshold: 0.75 });
+              }
+
+              for (let i = 0; i < osLabels.length; i++) {
+                const l = osLabels[i];
+                const key = `os_${i}`;
+                const target = l.name.replace(/^os:\s*/, "");
+                questions[key] = {
+                  type: "noul",
+                  instructions: `Does this issue specifically occur on or target ${target}?`,
+                  criteria: {
+                    true: l.description || `User is running on or targeting ${target}`,
+                    false: `Does not specify or specifically target ${target}`,
+                  },
+                };
+                noulMap.push({ key, label: l.name, threshold: 0.75 });
+              }
+
+              return { questions, noulMap };
+            }
+
+            function selectLabels(answers, noulMap) {
+              const chosen = [];
+              if (answers.issue_type) {
+                const { choice, confidence } = answers.issue_type;
+                if (choice && choice !== "none" && confidence >= 0.70) {
+                  chosen.push(choice);
+                }
+              }
+              for (const { key, label, threshold } of noulMap) {
+                if (answers[key] && answers[key].noul >= threshold) {
+                  chosen.push(label);
+                }
+              }
+              return chosen;
+            }
+
+            function buildModerationQuestions() {
+              return {
+                malware_clickfix: {
+                  type: "noul",
+                  instructions:
+                    "Is this GitHub issue comment a ClickFix / malware / social-engineering attack trying to trick users into running a malicious or obfuscated command or downloading an untrusted payload?",
+                  criteria: {
+                    true:
+                      "Tells users to paste an obfuscated or remote-execution command (e.g., PowerShell iex/irm, format-string obfuscated URLs, curl|sh, base64-decoded commands, mshta/certutil), download an untrusted binary/archive/script, or posts a suspicious AI-generated 'I hit the exact same bug, run this fix' payload.",
+                    false:
+                      "Genuine user discussion, bug report, reproduction details, or normal diagnostic commands (e.g., nvidia-smi, vulkaninfo, magnitude CLI flags, cargo/git commands, official docs).",
+                  },
+                },
+                spam_phishing: {
+                  type: "noul",
+                  instructions:
+                    "Is this GitHub issue comment phishing, promotional spam, or unrelated automated bot spam?",
+                  criteria: {
+                    true: "Phishing link, crypto/SEO spam, scam, or irrelevant automated bot comment.",
+                    false: "Legitimate technical comment, question, or feedback related to the issue.",
+                  },
+                },
+              };
+            }
+
+            function fallbackMalwareRegex(body) {
+              return (
+                /\b(iex|invoke-expression)\b/i.test(body) &&
+                /\b(irm|invoke-restmethod|iwr|invoke-webrequest|downloadstring)\b/i.test(body)
+              );
+            }
+
+            function decideModerationAction(answers, body) {
+              if (!answers) {
+                return fallbackMalwareRegex(body)
+                  ? { action: "delete", reason: "fallback_powershell_loader_regex" }
+                  : { action: "allow", reason: "api_unavailable_fail_open" };
+              }
+              const malware = answers.malware_clickfix?.noul ?? 0;
+              const spam = answers.spam_phishing?.noul ?? 0;
+              if (malware >= 0.85 || spam >= 0.90) {
+                return { action: "delete", reason: `malware=${malware.toFixed(3)}, spam=${spam.toFixed(3)}` };
+              }
+              if (malware >= 0.50) {
+                return { action: "minimize", reason: `malware=${malware.toFixed(3)}, spam=${spam.toFixed(3)}` };
+              }
+              return { action: "allow", reason: `malware=${malware.toFixed(3)}, spam=${spam.toFixed(3)}` };
+            }
+
+            if (context.eventName === "issues") {
+              const issue = context.payload.issue;
+              const repoLabels = await github.paginate(github.rest.issues.listLabelsForRepo, {
+                owner,
+                repo,
+                per_page: 100,
+              });
+              const { questions, noulMap } = buildLabelQuestions(repoLabels);
+              if (Object.keys(questions).length === 0) {
+                core.info("No matching prefix labels found in repository.");
+                return;
+              }
+              const state = {
+                title: issue.title || "",
+                body: (issue.body || "").slice(0, 6000),
+              };
+              const result = await callJev(state, questions);
+              const labels = selectLabels(result.answers, noulMap);
+              core.info(`Issue #${issue.number} labels selected: ${JSON.stringify(labels)}`);
+              if (labels.length > 0) {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  labels,
+                });
+              }
+              return;
+            }
+
+            if (context.eventName === "issue_comment") {
+              const comment = context.payload.comment;
+              const issue = context.payload.issue;
+              const assoc = comment.author_association || "NONE";
+              if (TRUSTED_ASSOCIATIONS.has(assoc) || comment.user?.type === "Bot") {
+                core.info(`Skipping trusted author ${comment.user?.login} (${assoc}).`);
+                return;
+              }
+
+              const username = comment.user?.login || "";
+              let accountInfo = { author_association: assoc, is_issue_author: username === issue.user?.login };
+              try {
+                const { data: u } = await github.rest.users.getByUsername({ username });
+                const ageDays = Math.max(0, Math.floor((Date.now() - Date.parse(u.created_at)) / 86400000));
+                accountInfo = {
+                  ...accountInfo,
+                  account_age_days: ageDays,
+                  public_repos: u.public_repos,
+                  followers: u.followers,
+                };
+              } catch (err) {
+                core.warning(`Could not fetch user profile for ${username}: ${err.message}`);
+              }
+
+              const body = comment.body || "";
+              if (!body.trim()) {
+                core.info("Skipping empty comment.");
+                return;
+              }
+              const state = {
+                issue_title: issue.title || "",
+                author: accountInfo,
+                comment_body: body.slice(0, 4000),
+              };
+
+              let answers = null;
+              try {
+                const result = await callJev(state, buildModerationQuestions());
+                answers = result.answers;
+              } catch (err) {
+                core.warning(`Jev API call failed, using fallback: ${err.message}`);
+              }
+
+              const decision = decideModerationAction(answers, body);
+              core.info(`Comment ${comment.id} by @${username}: ${decision.action} (${decision.reason})`);
+
+              if (decision.action === "delete") {
+                try {
+                  await github.rest.issues.deleteComment({
+                    owner,
+                    repo,
+                    comment_id: comment.id,
+                  });
+                } catch (err) {
+                  if (err.status === 404) {
+                    core.info(`Comment ${comment.id} was already deleted.`);
+                    return;
+                  }
+                  throw err;
+                }
+                await core.summary
+                  .addHeading("Deleted Malicious / Spam Comment")
+                  .addRaw(
+                    `- **Author:** \`@${username}\` (\`${JSON.stringify(accountInfo)}\`)\n` +
+                    `- **Issue:** #${issue.number} (${issue.html_url})\n` +
+                    `- **Decision:** \`${decision.action}\` (${decision.reason})\n`
+                  )
+                  .write();
+              } else if (decision.action === "minimize") {
+                await github.graphql(
+                  `mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: SPAM }) { minimizedComment { isMinimized } } }`,
+                  { id: comment.node_id }
+                );
+                await core.summary
+                  .addHeading("Minimized Suspicious Comment as SPAM")
+                  .addRaw(
+                    `- **Author:** \`@${username}\` (\`${JSON.stringify(accountInfo)}\`)\n` +
+                    `- **Comment:** ${comment.html_url}\n` +
+                    `- **Decision:** \`${decision.action}\` (${decision.reason})\n`
+                  )
+                  .write();
+              }
+              return;
+            }
+
+            if (context.eventName === "workflow_dispatch") {
+              const issueNumber = Number(context.payload.inputs?.issue_number);
+              if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+                throw new Error(`Invalid issue_number input: ${context.payload.inputs?.issue_number}`);
+              }
+              const [{ data: issue }, repoLabels] = await Promise.all([
+                github.rest.issues.get({ owner, repo, issue_number: issueNumber }),
+                github.paginate(github.rest.issues.listLabelsForRepo, {
+                  owner,
+                  repo,
+                  per_page: 100,
+                }),
+              ]);
+              const { questions, noulMap } = buildLabelQuestions(repoLabels);
+              const result = await callJev(
+                { title: issue.title || "", body: (issue.body || "").slice(0, 6000) },
+                questions
+              );
+              const labels = selectLabels(result.answers, noulMap);
+              core.info(`Dry-run issue #${issueNumber} labels: ${JSON.stringify(labels)}`);
+              await core.summary
+                .addHeading(`Dry-Run Label Classification: #${issueNumber}`)
+                .addRaw(
+                  `- **Model:** \`${result.model}\`\n` +
+                  `- **Selected labels (not applied):** \`${JSON.stringify(labels)}\`\n` +
+                  `- **Raw answers:** \`${JSON.stringify(result.answers)}\`\n`
+                )
+                .write();
+            }

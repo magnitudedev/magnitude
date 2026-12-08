@@ -32,7 +32,7 @@ __device__ __forceinline__ void scatter_unpack_and_fma(const uint4 &word, float 
     }
 }
 
-extern "C" __global__ void routed_scatter(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(1024) routed_scatter(SEISMIC_KERNEL_PARAMS) {
     constexpr u32 CACHED_K = 64u;
     __shared__ u64 s_row_base[CACHED_K];
     __shared__ float s_w[CACHED_K];

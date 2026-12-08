@@ -212,7 +212,7 @@ fn vulkan_tables_are_held_where_every_device_holds_them() {
         regions(
             "dense_output",
             ElementBindings::new().bind("A", id("bf16")).bind("DW", weight),
-            &[("H", 4096), ("F", 12288), ("DS", 0)],
+            &[("H", 4096), ("SN", 1), ("IN", 0), ("F", 12288), ("DS", 0)],
         )
     };
     let expand = regions(
@@ -222,7 +222,7 @@ fn vulkan_tables_are_held_where_every_device_holds_them() {
             .bind("NW", id("f32"))
             .bind("GW", iq1s)
             .bind("UW", iq1s),
-        &[("H", 4096), ("F", 12288), ("GS", 0), ("US", 0), ("LB", 0)],
+        &[("H", 4096), ("PT", 1), ("NM", 4096), ("F", 12288), ("GS", 0), ("US", 0), ("LB", 0)],
     );
     let held = |regions: &[(String, u64)], launch: &str| {
         regions

@@ -197,7 +197,7 @@ pub fn run(
     // (no bank, or one of every expert) searches its peak stream once,
     // which its decode cells measure their overlap efficiency under
     // ([`overlap`]).
-    let streams = engine.domain.expert_bank_plan().is_some_and(|bank| !bank.whole());
+    let streams = engine.domain.expert_bank_plan().is_some_and(|bank| !bank.resident);
     let storage = engine
         .domain
         .expert_bank_lines()
@@ -2430,7 +2430,7 @@ fn estimated(
     let host = window_host_slots(cell)?;
     // The bank the plan streams its experts through, whose slots are priced
     // at each count: none where the plan holds them whole.
-    let bank = execution.draft().load().expert_bank().filter(|bank| !bank.whole()).ok_or_else(|| unavailable("the plan holds its experts whole"))?;
+    let bank = execution.draft().load().expert_bank().filter(|bank| !bank.resident).ok_or_else(|| unavailable("the plan holds its experts whole"))?;
     let mut by_slots = Vec::new();
     for slots in 1..=costs.experts {
         let held = magnitude_cost_model::HeldSlots::tiered(slots, host);

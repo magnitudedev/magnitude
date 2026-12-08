@@ -333,21 +333,30 @@ struct RecordedEnrichment {
     target_id: String,
     revision: u64,
     environment_id: AssessmentEnvironmentId,
+    context_choice: ContextChoice,
     measured: bool,
     reach: Reach,
     result: CustomModelEnrichmentResult,
 }
 
+type ExploreDrafterFit = (
+    AssessmentEnvironmentId,
+    ContextChoice,
+    Option<DrafterWithheldReason>,
+);
+
 /// Computed lineage hints and automatic drafters, keyed by model (carrying its exact target
-/// package, the local-model inputs revision, the assessment environment it was computed in, and
-/// what it read), and the bytes of every drafter reference whose header has been read, keyed by
-/// reference.
+/// package, the local-model inputs revision, the assessment environment, the configured context
+/// choice it was computed in, and what it read), and the bytes of every drafter reference whose
+/// header has been read, keyed by reference.
 struct CandidateEnrichment {
     results: std::sync::RwLock<BTreeMap<ModelId, RecordedEnrichment>>,
+    /// Local models whose enrichment attempt failed for `(target_id, context_choice)`, so
+    /// [`CustomModelEnrichment::knows_local_drafter_fit`] releases assessment rather than waiting
+    /// indefinitely on an unreadable or transient failure.
+    failed_local_fits: std::sync::RwLock<BTreeMap<ModelId, (String, ContextChoice)>>,
     drafter_contents: std::sync::RwLock<super::BoundedMap<String, DrafterContent>>,
-    explore_drafter_withheld: std::sync::RwLock<
-        BTreeMap<ModelId, (AssessmentEnvironmentId, Option<DrafterWithheldReason>)>,
-    >,
+    explore_drafter_withheld: std::sync::RwLock<BTreeMap<ModelId, ExploreDrafterFit>>,
     explore_drafter_fits_unreachable: std::sync::atomic::AtomicBool,
 }
 
@@ -355,6 +364,7 @@ impl Default for CandidateEnrichment {
     fn default() -> Self {
         Self {
             results: std::sync::RwLock::new(BTreeMap::new()),
+            failed_local_fits: std::sync::RwLock::new(BTreeMap::new()),
             drafter_contents: std::sync::RwLock::new(super::BoundedMap::new(
                 MAX_DRAFTER_CONTENT_CACHE_ENTRIES,
             )),
@@ -365,14 +375,23 @@ impl Default for CandidateEnrichment {
 }
 
 impl CandidateEnrichment {
-    /// Whether the Hub-reaching result for `key` is known: the model's automatic drafter is
-    /// worked out, not only from what is on this computer.
-    fn knows_key(&self, model_id: &ModelId, target_id: &str) -> bool {
+    /// Whether the Hub-reaching result for `key` at `context_choice` is known: the model's
+    /// automatic drafter is worked out, not only from what is on this computer.
+    fn knows_key(
+        &self,
+        model_id: &ModelId,
+        target_id: &str,
+        context_choice: ContextChoice,
+    ) -> bool {
         self.results
             .read()
             .expect("candidate enrichment results lock poisoned")
             .get(model_id)
-            .is_some_and(|entry| entry.target_id == target_id && entry.reach == Reach::Hub)
+            .is_some_and(|entry| {
+                entry.target_id == target_id
+                    && entry.context_choice == context_choice
+                    && entry.reach == Reach::Hub
+            })
     }
 
     /// Whether any result of `reach` is known for the model, for whichever target.
@@ -384,25 +403,38 @@ impl CandidateEnrichment {
             .is_some_and(|entry| entry.reach == reach)
     }
 
-    /// Whether `model_id` already has a measured enrichment recorded in `environment_id`.
-    fn computed_in(&self, model_id: &ModelId, environment_id: &AssessmentEnvironmentId) -> bool {
+    /// Whether `model_id` already has a measured enrichment recorded in `environment_id` for
+    /// `context_choice`.
+    fn computed_in(
+        &self,
+        model_id: &ModelId,
+        environment_id: &AssessmentEnvironmentId,
+        context_choice: ContextChoice,
+    ) -> bool {
         self.results
             .read()
             .expect("candidate enrichment results lock poisoned")
             .get(model_id)
-            .is_some_and(|entry| entry.environment_id == *environment_id && entry.measured)
+            .is_some_and(|entry| {
+                entry.environment_id == *environment_id
+                    && entry.context_choice == context_choice
+                    && entry.measured
+            })
     }
 
-    /// Whether `key` needs no computing with `reach` at `(revision, environment_id, measured)`:
-    /// its result of that reach was computed from the inputs at `revision` in `environment_id`,
-    /// a lagging unmeasured pass never re-computes over an already-measured result for the same
-    /// `(target_id, revision)`, or, for a local result, the model already has a Hub-reaching one,
-    /// which keeps answering until the Hub pass recomputes it.
+    /// Whether `key` needs no computing with `reach` at
+    /// `(revision, environment_id, context_choice, measured)`: its result of that reach was
+    /// computed from the inputs at `revision` in `environment_id` for `context_choice`, a lagging
+    /// unmeasured pass never re-computes over an already-measured result for the same
+    /// `(target_id, revision, context_choice)`, or, for a local result, the model already has a
+    /// Hub-reaching one for the same `context_choice`, which keeps answering until the Hub pass
+    /// recomputes it.
     fn is_current_in(
         &self,
         key: &(ModelId, String),
         revision: u64,
         environment_id: &AssessmentEnvironmentId,
+        context_choice: ContextChoice,
         measured: bool,
         reach: Reach,
     ) -> bool {
@@ -414,11 +446,15 @@ impl CandidateEnrichment {
             (entry.measured
                 && !measured
                 && entry.target_id == key.1
-                && entry.revision == revision)
-                || (reach == Reach::Local && entry.reach == Reach::Hub)
+                && entry.revision == revision
+                && entry.context_choice == context_choice)
+                || (reach == Reach::Local
+                    && entry.reach == Reach::Hub
+                    && entry.context_choice == context_choice)
                 || (entry.target_id == key.1
                     && entry.revision == revision
                     && entry.environment_id == *environment_id
+                    && entry.context_choice == context_choice
                     && entry.reach == reach)
         })
     }
@@ -431,50 +467,83 @@ impl CandidateEnrichment {
         environment_id: &AssessmentEnvironmentId,
         reach: Reach,
     ) -> bool {
-        self.is_current_in(key, revision, environment_id, true, reach)
+        self.is_current_in(
+            key,
+            revision,
+            environment_id,
+            ContextChoice::Auto,
+            true,
+            reach,
+        )
     }
 
-    /// Record a result computed at `(revision, environment_id, measured)` with `reach`; whether
-    /// it changed what the projection sees. A local result never replaces a Hub-reaching one,
-    /// and a lagging unmeasured result never regresses an already-measured result for the same
-    /// `(target_id, revision)`.
+    /// Record a result computed at `(revision, environment_id, context_choice, measured)` with
+    /// `reach`; returns whether the projection or assessment pool must be notified. A local result
+    /// never replaces a Hub-reaching one of the same `context_choice`, and a lagging unmeasured
+    /// result never regresses an already-measured result for the same
+    /// `(target_id, revision, context_choice)`.
+    #[allow(clippy::too_many_arguments)]
     fn record_in(
         &self,
         key: (ModelId, String),
         revision: u64,
         environment_id: AssessmentEnvironmentId,
+        context_choice: ContextChoice,
         measured: bool,
         reach: Reach,
-        result: CustomModelEnrichmentResult,
+        mut result: CustomModelEnrichmentResult,
     ) -> bool {
         let mut results = self
             .results
             .write()
             .expect("candidate enrichment results lock poisoned");
+        let mut failed = self
+            .failed_local_fits
+            .write()
+            .expect("failed local fits lock poisoned");
         if let Some(previous) = results.get(&key.0) {
             if previous.measured
                 && !measured
                 && previous.target_id == key.1
                 && previous.revision == revision
+                && previous.context_choice == context_choice
             {
                 return false;
             }
-            if reach == Reach::Local && previous.reach == Reach::Hub {
+            if reach == Reach::Local
+                && previous.reach == Reach::Hub
+                && previous.context_choice == context_choice
+            {
                 return false;
             }
+            if reach == Reach::Local && previous.context_choice != context_choice {
+                if result.license.is_none() {
+                    result.license = previous.result.license.clone();
+                }
+                if result.variant_of.is_none() {
+                    result.variant_of = previous.result.variant_of.clone();
+                }
+            }
         }
+        let had_failure = failed.remove(&key.0).is_some();
         let previous = results.insert(
             key.0,
             RecordedEnrichment {
-                target_id: key.1,
+                target_id: key.1.clone(),
                 revision,
                 environment_id,
+                context_choice,
                 measured,
                 reach,
                 result: result.clone(),
             },
         );
-        previous.map(|entry| entry.result).unwrap_or_default() != result
+        had_failure
+            || previous.is_none_or(|entry| {
+                entry.result != result
+                    || entry.context_choice != context_choice
+                    || entry.target_id != key.1
+            })
     }
 
     #[cfg(test)]
@@ -486,26 +555,42 @@ impl CandidateEnrichment {
         reach: Reach,
         result: CustomModelEnrichmentResult,
     ) -> bool {
-        self.record_in(key, revision, environment_id, true, reach, result)
+        self.record_in(
+            key,
+            revision,
+            environment_id,
+            ContextChoice::Auto,
+            true,
+            reach,
+            result,
+        )
     }
 
     /// Record a synchronous measured-environment refresh for a cold load before its worker
-    /// spawns. Replaces any stale unmeasured (or older-environment) entry — even one previously
-    /// computed by the Hub pass — while leaving the reach as [`Reach::Local`] so the background
-    /// Hub pass still refreshes remote metadata in `environment_id`.
+    /// spawns. Replaces any stale unmeasured, older-environment, or different-context entry — even
+    /// one previously computed by the Hub pass — while leaving the reach as [`Reach::Local`] so
+    /// the background Hub pass still refreshes remote metadata in `environment_id`.
     fn record_measured_refresh(
         &self,
         key: (ModelId, String),
         revision: u64,
         environment_id: AssessmentEnvironmentId,
+        context_choice: ContextChoice,
         mut result: CustomModelEnrichmentResult,
     ) -> bool {
         let mut results = self
             .results
             .write()
             .expect("candidate enrichment results lock poisoned");
+        let mut failed = self
+            .failed_local_fits
+            .write()
+            .expect("failed local fits lock poisoned");
         if let Some(previous) = results.get(&key.0) {
-            if previous.environment_id == environment_id && previous.measured {
+            if previous.environment_id == environment_id
+                && previous.context_choice == context_choice
+                && previous.measured
+            {
                 return false;
             }
             if result.license.is_none() {
@@ -515,18 +600,90 @@ impl CandidateEnrichment {
                 result.variant_of = previous.result.variant_of.clone();
             }
         }
+        let had_failure = failed.remove(&key.0).is_some();
         let previous = results.insert(
             key.0,
             RecordedEnrichment {
-                target_id: key.1,
+                target_id: key.1.clone(),
                 revision,
                 environment_id,
+                context_choice,
                 measured: true,
                 reach: Reach::Local,
                 result: result.clone(),
             },
         );
-        previous.map(|entry| entry.result).unwrap_or_default() != result
+        had_failure
+            || previous.is_none_or(|entry| {
+                entry.result != result
+                    || entry.context_choice != context_choice
+                    || entry.target_id != key.1
+            })
+    }
+
+    /// Record a synchronous local drafter-fit refresh triggered when a model's configured context
+    /// choice (or automatic drafter choice) changes. Replaces any entry computed under a different
+    /// context choice while preserving prior Hub metadata (`license`, `variant_of`).
+    fn record_context_refresh(
+        &self,
+        key: (ModelId, String),
+        revision: u64,
+        environment_id: AssessmentEnvironmentId,
+        context_choice: ContextChoice,
+        measured: bool,
+        mut result: CustomModelEnrichmentResult,
+    ) -> bool {
+        let mut results = self
+            .results
+            .write()
+            .expect("candidate enrichment results lock poisoned");
+        let mut failed = self
+            .failed_local_fits
+            .write()
+            .expect("failed local fits lock poisoned");
+        if let Some(previous) = results.get(&key.0) {
+            if result.license.is_none() {
+                result.license = previous.result.license.clone();
+            }
+            if result.variant_of.is_none() {
+                result.variant_of = previous.result.variant_of.clone();
+            }
+        }
+        let had_failure = failed.remove(&key.0).is_some();
+        let previous = results.insert(
+            key.0,
+            RecordedEnrichment {
+                target_id: key.1.clone(),
+                revision,
+                environment_id,
+                context_choice,
+                measured,
+                reach: Reach::Local,
+                result: result.clone(),
+            },
+        );
+        had_failure
+            || previous.is_none_or(|entry| {
+                entry.result != result
+                    || entry.context_choice != context_choice
+                    || entry.target_id != key.1
+            })
+    }
+
+    /// Note that computing local drafter fit for `(model_id, target_id, context_choice)` failed,
+    /// so assessment proceeds instead of waiting indefinitely.
+    fn record_local_fit_failed(
+        &self,
+        model_id: ModelId,
+        target_id: String,
+        context_choice: ContextChoice,
+    ) -> bool {
+        let mut failed = self
+            .failed_local_fits
+            .write()
+            .expect("failed local fits lock poisoned");
+        failed.insert(model_id, (target_id.clone(), context_choice))
+            != Some((target_id, context_choice))
     }
 
     /// Drop cached enrichment results for models no longer present in the local listing.
@@ -535,44 +692,61 @@ impl CandidateEnrichment {
             .write()
             .expect("candidate enrichment results lock poisoned")
             .retain(|model_id, _| active_models.contains(model_id));
+        self.failed_local_fits
+            .write()
+            .expect("failed local fits lock poisoned")
+            .retain(|model_id, _| active_models.contains(model_id));
     }
 
-    /// Whether `model_id`'s Explore drafter admission has been computed in `environment_id`.
+    /// Whether `model_id`'s Explore drafter admission has been computed in `environment_id` for
+    /// `context_choice`.
     fn has_explore_drafter_fit(
         &self,
         model_id: &ModelId,
         environment_id: &AssessmentEnvironmentId,
+        context_choice: ContextChoice,
     ) -> bool {
         self.explore_drafter_withheld
             .read()
             .expect("explore drafter fits lock poisoned")
             .get(model_id)
-            .is_some_and(|(known_env, _)| known_env == environment_id)
+            .is_some_and(|(known_env, known_context, _)| {
+                known_env == environment_id && *known_context == context_choice
+            })
     }
 
-    fn has_any_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
+    fn has_explore_drafter_fit_for_context(
+        &self,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> bool {
         self.explore_drafter_withheld
             .read()
             .expect("explore drafter fits lock poisoned")
-            .contains_key(model_id)
+            .get(model_id)
+            .is_some_and(|(_, known_context, _)| *known_context == context_choice)
     }
 
-    /// Record `model_id`'s Explore drafter withholding decision for `environment_id`.
-    /// Returns `true` when the decision is newly known or changed from its previous value.
+    /// Record `model_id`'s Explore drafter withholding decision for `(environment_id, context_choice)`.
+    /// Returns `true` when the decision is newly known, moved to a new context choice, or changed
+    /// from its previous value.
     fn record_explore_drafter_withheld(
         &self,
         model_id: ModelId,
         environment_id: AssessmentEnvironmentId,
+        context_choice: ContextChoice,
         reason: Option<DrafterWithheldReason>,
     ) -> bool {
         let mut known = self
             .explore_drafter_withheld
             .write()
             .expect("explore drafter fits lock poisoned");
-        let previous = known.insert(model_id, (environment_id, reason));
+        let previous = known.insert(model_id, (environment_id, context_choice, reason));
         match previous {
             None => true,
-            Some((_, previous_reason)) => previous_reason != reason,
+            Some((_, previous_context, previous_reason)) => {
+                previous_context != context_choice || previous_reason != reason
+            }
         }
     }
 
@@ -607,7 +781,30 @@ impl CustomModelEnrichment for CandidateEnrichment {
     }
 
     fn knows(&self, model: &CustomModelFacts<'_>) -> bool {
-        self.knows_key(model.model_id, &model.target.id.0)
+        self.knows_key(model.model_id, &model.target.id.0, model.context_choice)
+    }
+
+    fn knows_local_drafter_fit(
+        &self,
+        model_id: &ModelId,
+        target_id: &str,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.results
+            .read()
+            .expect("candidate enrichment results lock poisoned")
+            .get(model_id)
+            .is_some_and(|entry| {
+                entry.target_id == target_id && entry.context_choice == context_choice
+            })
+            || self
+                .failed_local_fits
+                .read()
+                .expect("failed local fits lock poisoned")
+                .get(model_id)
+                .is_some_and(|(failed_target, failed_context)| {
+                    failed_target == target_id && *failed_context == context_choice
+                })
     }
 
     fn drafter_content(&self, reference: &DrafterReference) -> Option<DrafterContent> {
@@ -618,16 +815,26 @@ impl CustomModelEnrichment for CandidateEnrichment {
             .cloned()
     }
 
-    fn explore_drafter_withheld_reason(&self, model_id: &ModelId) -> Option<DrafterWithheldReason> {
+    fn explore_drafter_withheld_reason(
+        &self,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> Option<DrafterWithheldReason> {
         self.explore_drafter_withheld
             .read()
             .expect("explore drafter fits lock poisoned")
             .get(model_id)
-            .and_then(|(_, reason)| *reason)
+            .and_then(|(_, known_context, reason)| {
+                (*known_context == context_choice).then_some(*reason).flatten()
+            })
     }
 
-    fn knows_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
-        self.has_any_explore_drafter_fit(model_id)
+    fn knows_explore_drafter_fit(
+        &self,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.has_explore_drafter_fit_for_context(model_id, context_choice)
             || self
                 .explore_drafter_fits_unreachable
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -807,14 +1014,17 @@ impl ManagedModelCandidates {
         remember_presentation_in_store(self.models(), model_id, commit, presentation)
     }
 
-    /// The drafter a model is recommended: the first candidate the engine binds.
+    /// The drafter a model is recommended: the first candidate the engine binds and admits at its
+    /// configured context choice.
     pub async fn recommended_drafter(
         &self,
         model_id: &ModelId,
     ) -> Result<Option<DrafterCandidate>, InventoryError> {
         let target = self.model_target(model_id, Reach::Hub).await?;
+        let context_choice = self.assessor.model_context_choice(model_id);
         Ok(recommended(
-            self.enumerate_drafters(&target, None, true).await?,
+            self.enumerate_drafters(&target, context_choice, None, true)
+                .await?,
         ))
     }
 
@@ -934,10 +1144,12 @@ impl ManagedModelCandidates {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.license.clone());
+        let context_choice = self.assessor.model_context_choice(model_id);
         let all_candidates = self
             .drafter_list_in(
                 environment,
                 &target,
+                context_choice,
                 None,
                 false,
                 &InspectionProgress::silent(),
@@ -951,7 +1163,9 @@ impl ManagedModelCandidates {
                     .filter(|candidate| {
                         matches!(
                             candidate.category,
-                            DrafterCategory::NextToModel | DrafterCategory::CuratedDrafter
+                            DrafterCategory::NextToModel
+                                | DrafterCategory::CuratedDrafter
+                                | DrafterCategory::BuiltIn
                         )
                     })
                     .find_map(|candidate| candidate.withheld_reason)
@@ -972,8 +1186,14 @@ impl ManagedModelCandidates {
                 {
                     Some(candidate)
                 } else {
-                    self.chosen_candidate(environment, &target, &reference, &drafters)
-                        .await
+                    self.chosen_candidate(
+                        environment,
+                        &target,
+                        context_choice,
+                        &reference,
+                        &drafters,
+                    )
+                    .await
                 }
             }
             None => None,
@@ -996,6 +1216,7 @@ impl ManagedModelCandidates {
         &self,
         environment: &Arc<AssessmentEnvironment>,
         target: &DrafterTarget,
+        context_choice: ContextChoice,
         reference: &DrafterReference,
         listed: &[DrafterCandidate],
     ) -> Option<DrafterCandidate> {
@@ -1011,7 +1232,7 @@ impl ManagedModelCandidates {
             } if target.reach == Reach::Hub => format!("{}@{commit}:{path}", repository.as_str()),
             DrafterReference::HuggingFace { .. } | DrafterReference::Embedded => return None,
         };
-        self.other_drafter(environment, target, &target.lineage, &input)
+        self.other_drafter(environment, target, context_choice, &target.lineage, &input)
             .await
             .map_err(|error| tracing::warn!(%error, "the chosen drafter could not be checked"))
             .ok()
@@ -1071,10 +1292,11 @@ impl ManagedModelCandidates {
         }
     }
 
-    /// Ensure `model_id`'s local automatic-drafter enrichment has been evaluated in `environment`.
+    /// Ensure `model_id`'s local automatic-drafter enrichment has been evaluated in `environment`
+    /// at its current configured context choice.
     /// Returns `Ok(false)` immediately when a measured result for `model_id` is already recorded
-    /// for `environment.id`; otherwise evaluates local headers in `environment`, records the
-    /// measured decision, notifies the resolver if changed, and returns `Ok(true)`.
+    /// for `(environment.id, context_choice)`; otherwise evaluates local headers in `environment`,
+    /// records the measured decision, notifies the resolver if changed, and returns `Ok(true)`.
     pub async fn settle_model_enrichment(
         &self,
         model_id: &ModelId,
@@ -1089,7 +1311,11 @@ impl ManagedModelCandidates {
         let Some(resolver) = self.resolver.get() else {
             return Ok(false);
         };
-        if self.enrichment.computed_in(model_id, &environment.id) {
+        let context_choice = self.assessor.model_context_choice(model_id);
+        if self
+            .enrichment
+            .computed_in(model_id, &environment.id, context_choice)
+        {
             return Ok(false);
         }
         let revision = resolver.custom_model_inputs_revision()?;
@@ -1103,13 +1329,84 @@ impl ManagedModelCandidates {
         let result = self
             .enrich_model_in(environment, model_id, Reach::Local)
             .await?;
-        if self
-            .enrichment
-            .record_measured_refresh(key, revision, environment.id.clone(), result)
-        {
+        if self.enrichment.record_measured_refresh(
+            key,
+            revision,
+            environment.id.clone(),
+            context_choice,
+            result,
+        ) {
             resolver.custom_model_enrichment_changed();
         }
         Ok(true)
+    }
+
+    /// Synchronously re-evaluate `model_id`'s automatic-drafter admission under its current
+    /// configured context choice (both installed/local models and not-yet-installed Explore
+    /// models), publishing the updated decision immediately before `configure` returns.
+    pub fn refresh_context_drafter_fit<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<(), InventoryError>> {
+        Box::pin(async move {
+            let Some(resolver) = self.resolver.get() else {
+                return Ok(());
+            };
+            let environment = self.assessor.environment();
+            let context_choice = self.assessor.model_context_choice(model_id);
+            if let Ok(configuration) = resolver.serving_configuration(model_id) {
+                let revision = resolver.custom_model_inputs_revision()?;
+                let target_id = bundle_target(&configuration.bundle).id.0.clone();
+                let measured = !matches!(
+                    environment.setup.measurements,
+                    magnitude_engine::assessment::Measurements::Pending(_)
+                );
+                match Box::pin(self.enrich_model_in(&environment, model_id, Reach::Local)).await {
+                    Ok(result) => {
+                        if self.enrichment.record_context_refresh(
+                            (model_id.clone(), target_id),
+                            revision,
+                            environment.id.clone(),
+                            context_choice,
+                            measured,
+                            result,
+                        ) {
+                            resolver.custom_model_enrichment_changed();
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        if self.enrichment.record_local_fit_failed(
+                            model_id.clone(),
+                            target_id,
+                            context_choice,
+                        ) {
+                            resolver.custom_model_enrichment_changed();
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if self.lineage.variant(model_id).is_some_and(|matched| {
+                matches!(
+                    matched.model.configuration.bundle,
+                    ServableModelBundle::SpeculativeDecoding { .. }
+                )
+            }) {
+                let withheld = self
+                    .explore_drafter_withheld_in(&environment, model_id)
+                    .await?;
+                if self.enrichment.record_explore_drafter_withheld(
+                    model_id.clone(),
+                    environment.id.clone(),
+                    context_choice,
+                    withheld,
+                ) {
+                    resolver.custom_model_enrichment_changed();
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1219,24 +1516,45 @@ impl ManagedModelCandidates {
                 {
                     break;
                 }
-                if enrichment.is_current_in(&key, revision, &env_id, measured, reach)
-                    || failed.get(&key).is_some_and(|(failed_at, failed_env, at)| {
-                        *failed_at == revision
-                            && *failed_env == env_id
-                            && at.elapsed() < ENRICHMENT_RETRY_DELAY
-                    })
-                {
+                let context_choice = self.assessor.model_context_choice(&key.0);
+                if enrichment.is_current_in(
+                    &key,
+                    revision,
+                    &env_id,
+                    context_choice,
+                    measured,
+                    reach,
+                ) || failed.get(&key).is_some_and(|(failed_at, failed_env, at)| {
+                    *failed_at == revision
+                        && *failed_env == env_id
+                        && at.elapsed() < ENRICHMENT_RETRY_DELAY
+                }) {
                     continue;
                 }
                 match self.enrich_model_in(&environment, &key.0, reach).await {
                     Ok(result) => {
                         failed.remove(&key);
-                        if enrichment.record_in(key, revision, env_id.clone(), measured, reach, result) {
+                        if enrichment.record_in(
+                            key,
+                            revision,
+                            env_id.clone(),
+                            context_choice,
+                            measured,
+                            reach,
+                            result,
+                        ) {
                             resolver.custom_model_enrichment_changed();
                         }
                     }
                     Err(error) => {
                         tracing::warn!(model.id = %key.0.as_str(), ?reach, %error, "custom model enrichment failed");
+                        if enrichment.record_local_fit_failed(
+                            key.0.clone(),
+                            key.1.clone(),
+                            context_choice,
+                        ) {
+                            resolver.custom_model_enrichment_changed();
+                        }
                         failed.insert(key, (revision, env_id.clone(), std::time::Instant::now()));
                     }
                 }
@@ -1249,21 +1567,34 @@ impl ManagedModelCandidates {
         }
     }
 
-    /// Works out each Explore model's drafter admission in the assessor's current environment,
-    /// retrying on transient failure until every one is known, and re-evaluating whenever
-    /// [`ModelAssessor::adopt`] moves the environment (such as `Pending -> Measured`).
+    /// Works out each Explore model's drafter admission in the assessor's current environment and
+    /// configured context choice, retrying on transient failure until every one is known, and
+    /// re-evaluating whenever [`ModelAssessor::adopt`] moves the environment (such as
+    /// `Pending -> Measured`) or local model configuration (including context overrides) changes.
     async fn run_explore_drafter_fits(&self, resolver: &ModelDomainResolver) {
         let mut environments = self.assessor.watch_environment();
+        let mut changes = self.local.watch_local();
+        let mut local_open = true;
         loop {
             let environment = Arc::clone(&environments.borrow_and_update());
             let complete = self.fit_explore_drafters(resolver, &environment).await;
             if complete {
-                if environments.changed().await.is_err() {
-                    return;
+                tokio::select! {
+                    changed = environments.changed() => if changed.is_err() { return },
+                    change = changes.next(), if local_open => {
+                        if change.is_none() {
+                            local_open = false;
+                        }
+                    }
                 }
             } else {
                 tokio::select! {
                     changed = environments.changed() => if changed.is_err() { return },
+                    change = changes.next(), if local_open => {
+                        if change.is_none() {
+                            local_open = false;
+                        }
+                    }
                     () = tokio::time::sleep(ENRICHMENT_RETRY_DELAY) => {}
                 }
             }
@@ -1289,21 +1620,28 @@ impl ManagedModelCandidates {
                     )
                 })
                 .map(magnitude_service_models::explore_model_id)
-                .filter(|model_id| !self.enrichment.has_explore_drafter_fit(model_id, env_id))
+                .filter_map(|model_id| {
+                    let context_choice = self.assessor.model_context_choice(&model_id);
+                    (!self
+                        .enrichment
+                        .has_explore_drafter_fit(&model_id, env_id, context_choice))
+                    .then_some((model_id, context_choice))
+                })
                 .collect::<Vec<_>>();
             let mut complete = true;
             let mut results = futures_util::stream::iter(pending)
-                .map(|model_id| async move {
+                .map(|(model_id, context_choice)| async move {
                     let result = self.explore_drafter_withheld_in(environment, &model_id).await;
-                    (model_id, result)
+                    (model_id, context_choice, result)
                 })
                 .buffer_unordered(assessment_concurrency());
-            while let Some((model_id, result)) = results.next().await {
+            while let Some((model_id, context_choice, result)) = results.next().await {
                 match result {
                     Ok(withheld) => {
                         if self.enrichment.record_explore_drafter_withheld(
                             model_id,
                             env_id.clone(),
+                            context_choice,
                             withheld,
                         ) {
                             resolver.custom_model_enrichment_changed();
@@ -1587,6 +1925,76 @@ impl ManagedModelCandidates {
         }
     }
 
+    async fn assess_auto_drafter_rungs(
+        &self,
+        environment: &Arc<AssessmentEnvironment>,
+        model_id: &ModelId,
+        target: &DrafterTarget,
+    ) -> Result<Option<(SpeculativeMethod, Vec<ContextRungAssessment>)>, InventoryError> {
+        // When Auto has a recommended/catalog drafter (built-in or separate),
+        // evaluate rungs with it too so the picker can show where the drafter fits.
+        if let Some(matched) = self.lineage.variant(model_id)
+            && let ServableModelBundle::SpeculativeDecoding { method, .. } =
+                &matched.model.configuration.bundle
+        {
+            let (cat_target, cat_drafter) = Box::pin(
+                self.catalog_bundle_materials(&matched.model.configuration.bundle),
+            )
+            .await?;
+            let (prepared, _) = Box::pin(self.prepare_material(
+                environment,
+                &cat_target,
+                cat_drafter.as_ref(),
+                engine_method(method),
+            ))
+            .await?;
+            Ok(
+                Box::pin(assess_rungs_prepared(prepared, Arc::clone(environment)))
+                    .await?
+                    .map(|(_, rungs)| (method.clone(), rungs)),
+            )
+        } else if let Ok(list) = Box::pin(self.drafter_list(
+            target,
+            ContextChoice::Auto,
+            None,
+            true,
+            &InspectionProgress::silent(),
+        ))
+        .await
+            && let Some(best) = list
+                .candidates
+                .into_iter()
+                .find(|candidate| known_to_work(candidate) && is_bound(&candidate.verdict))
+            && let Some(method) = best.method.clone()
+        {
+            let drafter_material = Box::pin(self.candidate_drafter_material(&CandidateDrafter {
+                reference: best.reference.clone(),
+                method: method.clone(),
+            }))
+            .await
+            .ok()
+            .flatten();
+            if best.reference == DrafterReference::Embedded || drafter_material.is_some() {
+                let (prepared, _) = Box::pin(self.prepare_material(
+                    environment,
+                    &target.material,
+                    drafter_material.as_ref(),
+                    engine_method(&method),
+                ))
+                .await?;
+                Ok(
+                    Box::pin(assess_rungs_prepared(prepared, Arc::clone(environment)))
+                        .await?
+                        .map(|(_, rungs)| (method, rungs)),
+                )
+            } else {
+                Ok(None)
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Evaluate every selectable context rung for a model or Explore/Hugging Face candidate.
     async fn assess_contexts(
         &self,
@@ -1595,77 +2003,28 @@ impl ManagedModelCandidates {
         let environment = self.assessor.environment();
         let (plain_rungs, drafted_rungs) = match request {
             ContextCandidatesRequest::Model { model_id } => {
-                let target = self.model_target(&model_id, Reach::Local).await?;
-                let configuration = self.local.configuration().await?;
+                let target = Box::pin(self.model_target(&model_id, Reach::Local)).await?;
+                let configuration = Box::pin(self.local.configuration()).await?;
                 let drafter_choice = configuration
                     .drafters
                     .iter()
                     .find(|attachment| attachment.model_id == model_id)
                     .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone());
-                let (plain_prepared, _) = self
-                    .prepare_material(&environment, &target.material, None, ModelMethod::Plain)
-                    .await?;
-                let plain = assess_rungs_prepared(plain_prepared, Arc::clone(&environment)).await?;
+                let (plain_prepared, _) = Box::pin(self.prepare_material(
+                    &environment,
+                    &target.material,
+                    None,
+                    ModelMethod::Plain,
+                ))
+                .await?;
+                let plain =
+                    Box::pin(assess_rungs_prepared(plain_prepared, Arc::clone(&environment)))
+                        .await?;
                 let drafted = match drafter_choice {
                     DrafterChoice::None => None,
                     DrafterChoice::Auto => {
-                        // When Auto has a recommended/catalog drafter (built-in or separate),
-                        // evaluate rungs with it too so the picker can show where the drafter fits.
-                        if let Some(matched) = self.lineage.variant(&model_id)
-                            && let ServableModelBundle::SpeculativeDecoding { method, .. } =
-                                &matched.model.configuration.bundle
-                        {
-                            let (cat_target, cat_drafter) = self
-                                .catalog_bundle_materials(&matched.model.configuration.bundle)
-                                .await?;
-                            let (prepared, _) = self
-                                .prepare_material(
-                                    &environment,
-                                    &cat_target,
-                                    cat_drafter.as_ref(),
-                                    engine_method(method),
-                                )
-                                .await?;
-                            assess_rungs_prepared(prepared, Arc::clone(&environment))
-                                .await?
-                                .map(|(_, rungs)| (method.clone(), rungs))
-                        } else if let Ok(list) = self
-                            .drafter_list(&target, None, true, &InspectionProgress::silent())
-                            .await
-                            && let Some(best) = list
-                                .candidates
-                                .into_iter()
-                                .find(|candidate| is_bound(&candidate.verdict))
-                            && let Some(method) = best.method.clone()
-                        {
-                            let drafter_material = self
-                                .candidate_drafter_material(&CandidateDrafter {
-                                    reference: best.reference.clone(),
-                                    method: method.clone(),
-                                })
-                                .await
-                                .ok()
-                                .flatten();
-                            if best.reference == DrafterReference::Embedded
-                                || drafter_material.is_some()
-                            {
-                                let (prepared, _) = self
-                                    .prepare_material(
-                                        &environment,
-                                        &target.material,
-                                        drafter_material.as_ref(),
-                                        engine_method(&method),
-                                    )
-                                    .await?;
-                                assess_rungs_prepared(prepared, Arc::clone(&environment))
-                                    .await?
-                                    .map(|(_, rungs)| (method, rungs))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        Box::pin(self.assess_auto_drafter_rungs(&environment, &model_id, &target))
+                            .await?
                     }
                     DrafterChoice::Reference { reference } => {
                         let subject = ModelAssessmentSubject {
@@ -1677,10 +2036,10 @@ impl ManagedModelCandidates {
                                 ServableModelBundle::SpeculativeDecoding { .. }
                             )
                         {
-                            let rungs = self
-                                .assessor
-                                .assess_rungs_for_bundle(config.bundle)
-                                .await?;
+                            let rungs = Box::pin(
+                                self.assessor.assess_rungs_for_bundle(config.bundle),
+                            )
+                            .await?;
                             // Explicit pinned drafter: all rungs evaluate with that drafter.
                             return build_context_candidates_response(rungs, None);
                         }
@@ -1691,18 +2050,23 @@ impl ManagedModelCandidates {
                 (plain, drafted)
             }
             ContextCandidatesRequest::Candidate { candidate } => {
-                let target = self.candidate_target(&candidate).await?;
+                let target = Box::pin(self.candidate_target(&candidate)).await?;
                 let (drafter, method) = match &candidate.drafter {
                     Some(drafter) => (
-                        self.candidate_drafter_material(drafter).await?,
+                        Box::pin(self.candidate_drafter_material(drafter)).await?,
                         engine_method(&drafter.method),
                     ),
                     None => (None, ModelMethod::Plain),
                 };
-                let (prepared, _) = self
-                    .prepare_material(&environment, &target.material, drafter.as_ref(), method)
-                    .await?;
-                let rungs = assess_rungs_prepared(prepared, Arc::clone(&environment)).await?;
+                let (prepared, _) = Box::pin(self.prepare_material(
+                    &environment,
+                    &target.material,
+                    drafter.as_ref(),
+                    method,
+                ))
+                .await?;
+                let rungs =
+                    Box::pin(assess_rungs_prepared(prepared, Arc::clone(&environment))).await?;
                 (rungs, None)
             }
         };
@@ -2443,7 +2807,9 @@ impl ManagedModelCandidates {
         progress: &InspectionProgress,
     ) -> Result<Option<(DrafterCandidate, Option<DrafterMaterial>, ModelMethod)>, InventoryError> {
         let target = self.candidate_target(candidate).await?;
-        let drafters = self.drafter_list(&target, None, true, progress).await?;
+        let drafters = self
+            .drafter_list(&target, candidate.context, None, true, progress)
+            .await?;
         let Some(chosen) = recommended(drafters.candidates) else {
             return Ok(None);
         };
@@ -3680,11 +4046,13 @@ impl ManagedModelCandidates {
     async fn enumerate_drafters(
         &self,
         target: &DrafterTarget,
+        context_choice: ContextChoice,
         other: Option<&str>,
         stop_at_first_automatic: bool,
     ) -> Result<Vec<DrafterCandidate>, InventoryError> {
         self.drafter_list(
             target,
+            context_choice,
             other,
             stop_at_first_automatic,
             &InspectionProgress::silent(),
@@ -3701,14 +4069,22 @@ impl ManagedModelCandidates {
     fn drafter_list<'a>(
         &'a self,
         target: &'a DrafterTarget,
+        context_choice: ContextChoice,
         other: Option<&'a str>,
         stop_at_first_automatic: bool,
         progress: &'a InspectionProgress,
     ) -> BoxFuture<'a, Result<DrafterList, InventoryError>> {
         Box::pin(async move {
             let environment = self.assessor.environment();
-            self.drafter_list_in(&environment, target, other, stop_at_first_automatic, progress)
-                .await
+            self.drafter_list_in(
+                &environment,
+                target,
+                context_choice,
+                other,
+                stop_at_first_automatic,
+                progress,
+            )
+            .await
         })
     }
 
@@ -3716,13 +4092,20 @@ impl ManagedModelCandidates {
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
         target: &'a DrafterTarget,
+        context_choice: ContextChoice,
         other: Option<&'a str>,
         stop_at_first_automatic: bool,
         progress: &'a InspectionProgress,
     ) -> BoxFuture<'a, Result<DrafterList, InventoryError>> {
         Box::pin(async move {
             let bare = self
-                .assess_in(environment, &target.material, None, ModelMethod::Plain)
+                .assess_in_with_context(
+                    environment,
+                    &target.material,
+                    None,
+                    ModelMethod::Plain,
+                    context_choice,
+                )
                 .await?;
             if matches!(bare.profile, ModelAssessment::Unsupported { .. }) {
                 return Ok(DrafterList::default());
@@ -3755,7 +4138,13 @@ impl ManagedModelCandidates {
                 bare.clone()
             } else {
                 let own = self
-                    .assess_in(environment, &target.material, None, ModelMethod::Auto)
+                    .assess_in_with_context(
+                        environment,
+                        &target.material,
+                        None,
+                        ModelMethod::Auto,
+                        context_choice,
+                    )
                     .await;
                 progress.drafter_checked();
                 own?
@@ -3805,7 +4194,15 @@ impl ManagedModelCandidates {
                     return Ok(DrafterList::default());
                 };
                 let catalog = self
-                    .catalog_drafter(environment, &target, plain, matched, *lineage, progress)
+                    .catalog_drafter(
+                        environment,
+                        target,
+                        context_choice,
+                        plain,
+                        matched,
+                        *lineage,
+                        progress,
+                    )
                     .await;
                 return Ok(DrafterList {
                     candidates: in_choice_order(catalog.into_iter().chain(built_in()).collect()),
@@ -3819,7 +4216,14 @@ impl ManagedModelCandidates {
                 .as_ref()
                 .and_then(|(matched, _)| catalog_draft_key(&matched.model));
             let mut candidates = self
-                .next_to_model(environment, &target, plain, catalog_file.as_deref(), progress)
+                .next_to_model(
+                    environment,
+                    target,
+                    context_choice,
+                    plain,
+                    catalog_file.as_deref(),
+                    progress,
+                )
                 .await?;
             // The best catalog match's drafter; when the engine rejects it, the fingerprint-matched
             // catalog model's drafter is offered too.
@@ -3828,7 +4232,15 @@ impl ManagedModelCandidates {
                     break;
                 }
                 let Some(candidate) = self
-                    .catalog_drafter(environment, &target, plain, matched, *lineage, progress)
+                    .catalog_drafter(
+                        environment,
+                        target,
+                        context_choice,
+                        plain,
+                        matched,
+                        *lineage,
+                        progress,
+                    )
                     .await
                 else {
                     continue;
@@ -3862,7 +4274,8 @@ impl ManagedModelCandidates {
                     } else if let Some(candidate) = self
                         .catalog_drafter(
                             environment,
-                            &target,
+                            target,
+                            context_choice,
                             plain,
                             &matched_catalog,
                             DrafterLineage::None,
@@ -3880,7 +4293,7 @@ impl ManagedModelCandidates {
                         related.extend(self.lineage.lineage_of(&matched.model_id).await);
                     }
                     let candidate = self
-                        .other_drafter(environment, &target, &related, other)
+                        .other_drafter(environment, target, context_choice, &related, other)
                         .await?;
                     let key = reference_key(&candidate.reference);
                     match candidates
@@ -3907,10 +4320,12 @@ impl ManagedModelCandidates {
         reference_key(reference)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn catalog_drafter<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
         target: &'a DrafterTarget,
+        context_choice: ContextChoice,
         plain: &'a ModelAssessment,
         matched: &'a CatalogLineageMatch,
         lineage: DrafterLineage,
@@ -3930,6 +4345,7 @@ impl ManagedModelCandidates {
                 .catalog_drafter_candidate(
                     environment,
                     target,
+                    context_choice,
                     plain,
                     matched,
                     lineage,
@@ -3947,6 +4363,7 @@ impl ManagedModelCandidates {
         &self,
         environment: &Arc<AssessmentEnvironment>,
         target: &DrafterTarget,
+        context_choice: ContextChoice,
         plain: &ModelAssessment,
         matched: &CatalogLineageMatch,
         lineage: DrafterLineage,
@@ -4027,7 +4444,13 @@ impl ManagedModelCandidates {
             }
         };
         let assessed = self
-            .assess_in(environment, &target.material, drafter.as_ref(), engine_method(method))
+            .assess_in_with_context(
+                environment,
+                &target.material,
+                drafter.as_ref(),
+                engine_method(method),
+                context_choice,
+            )
             .await
             .map_err(|error| tracing::warn!(%error, "catalog drafter assessment failed"))
             .ok()?;
@@ -4070,6 +4493,7 @@ impl ManagedModelCandidates {
         &self,
         environment: &Arc<AssessmentEnvironment>,
         target: &DrafterTarget,
+        context_choice: ContextChoice,
         plain: &ModelAssessment,
         catalog_file: Option<&str>,
         progress: &InspectionProgress,
@@ -4107,6 +4531,7 @@ impl ManagedModelCandidates {
                         .hugging_face_drafter_candidate(
                             environment,
                             target,
+                            context_choice,
                             plain,
                             snapshot,
                             path,
@@ -4156,6 +4581,7 @@ impl ManagedModelCandidates {
                             .hugging_face_drafter_candidate(
                                 environment,
                                 target,
+                                context_choice,
                                 plain,
                                 snapshot,
                                 path,
@@ -4181,6 +4607,7 @@ impl ManagedModelCandidates {
                             .local_drafter_candidate(
                                 environment,
                                 target,
+                                context_choice,
                                 plain,
                                 folder.path.join(&group.group.primary().path),
                                 group.group.size_bytes(),
@@ -4194,17 +4621,21 @@ impl ManagedModelCandidates {
 
     /// A drafter file in the target's Hugging Face repository, with the engine's verdict on its
     /// `material`: its header from the Hub, or from its copy on this computer.
+    #[allow(clippy::too_many_arguments)]
     async fn hugging_face_drafter_candidate(
         &self,
         environment: &Arc<AssessmentEnvironment>,
         target: &DrafterTarget,
+        context_choice: ContextChoice,
         plain: &ModelAssessment,
         snapshot: &HuggingFaceRepositorySnapshot,
         path: PathBuf,
         material: DrafterMaterial,
     ) -> Option<DrafterCandidate> {
         let file = snapshot_file(snapshot, &path).ok()?;
-        let assessed = self.drafter_assessment(environment, target, &material).await?;
+        let assessed = self
+            .drafter_assessment(environment, target, &material, context_choice)
+            .await?;
         let verdict = verdict_of(&assessed);
         let (automatic, withheld_reason) = automatic_admission(true, &verdict, plain, &assessed);
         let reference = DrafterReference::HuggingFace {
@@ -4235,12 +4666,15 @@ impl ManagedModelCandidates {
         &self,
         environment: &Arc<AssessmentEnvironment>,
         target: &DrafterTarget,
+        context_choice: ContextChoice,
         plain: &ModelAssessment,
         path: PathBuf,
         size_bytes: u64,
     ) -> Option<DrafterCandidate> {
         let material = self.local_drafter(path.clone()).ok()?;
-        let assessed = self.drafter_assessment(environment, target, &material).await?;
+        let assessed = self
+            .drafter_assessment(environment, target, &material, context_choice)
+            .await?;
         let verdict = verdict_of(&assessed);
         let (automatic, withheld_reason) = automatic_admission(true, &verdict, plain, &assessed);
         Some(DrafterCandidate {
@@ -4265,6 +4699,7 @@ impl ManagedModelCandidates {
         &self,
         environment: &Arc<AssessmentEnvironment>,
         target: &DrafterTarget,
+        context_choice: ContextChoice,
         related: &BTreeSet<String>,
         reference: &str,
     ) -> Result<DrafterCandidate, InventoryError> {
@@ -4277,7 +4712,7 @@ impl ManagedModelCandidates {
                 related,
             );
             let assessed = self
-                .drafter_assessment(environment, target, &material)
+                .drafter_assessment(environment, target, &material, context_choice)
                 .await
                 .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
             let verdict = verdict_of(&assessed);
@@ -4328,7 +4763,7 @@ impl ManagedModelCandidates {
         lineage.extend(self.header_lineage(&material.path, &material.headers));
         let lineage = lineage_kind(&lineage, related);
         let assessed = self
-            .drafter_assessment(environment, target, &material)
+            .drafter_assessment(environment, target, &material, context_choice)
             .await
             .ok_or_else(|| InventoryError::Internal("drafter assessment failed".to_owned()))?;
         let verdict = verdict_of(&assessed);
@@ -4354,18 +4789,25 @@ impl ManagedModelCandidates {
         })
     }
 
-    /// The engine's assessment of a drafter for the target in `environment`.
+    /// The engine's assessment of a drafter for the target in `environment` at `context_choice`.
     async fn drafter_assessment(
         &self,
         environment: &Arc<AssessmentEnvironment>,
         target: &DrafterTarget,
         drafter: &DrafterMaterial,
+        context_choice: ContextChoice,
     ) -> Option<ModelAssessment> {
-        self.assess_in(environment, &target.material, Some(drafter), ModelMethod::Auto)
-            .await
-            .map(|assessed| assessed.profile)
-            .map_err(|error| tracing::warn!(%error, "drafter assessment failed"))
-            .ok()
+        self.assess_in_with_context(
+            environment,
+            &target.material,
+            Some(drafter),
+            ModelMethod::Auto,
+            context_choice,
+        )
+        .await
+        .map(|assessed| assessed.profile)
+        .map_err(|error| tracing::warn!(%error, "drafter assessment failed"))
+        .ok()
     }
 
     // Candidate assessment and bundles --------------------------------------------------------
@@ -4859,16 +5301,24 @@ impl ModelCandidates for ManagedModelCandidates {
         request: DrafterCandidatesRequest,
     ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>> {
         Box::pin(async move {
-            let (target, other) = match request {
+            let (target, context_choice, other) = match request {
                 DrafterCandidatesRequest::Candidate { candidate, other } => {
-                    (self.candidate_target(&candidate).await?, other)
+                    let context = candidate.context;
+                    (self.candidate_target(&candidate).await?, context, other)
                 }
                 DrafterCandidatesRequest::Model { model_id, other } => {
-                    (self.model_target(&model_id, Reach::Hub).await?, other)
+                    let context = self.assessor.model_context_choice(&model_id);
+                    (self.model_target(&model_id, Reach::Hub).await?, context, other)
                 }
             };
             let list = self
-                .drafter_list(&target, other.as_deref(), false, &InspectionProgress::silent())
+                .drafter_list(
+                    &target,
+                    context_choice,
+                    other.as_deref(),
+                    false,
+                    &InspectionProgress::silent(),
+                )
                 .await?;
             Ok(DrafterCandidatesResponse {
                 candidates: list.candidates,
@@ -5246,10 +5696,9 @@ fn paired_comparison_speeds(
     }
 }
 
-/// Single-owner physics-guided drafter admission gate: compares a bound automatic drafter
-/// assessment against plain serving on this machine.
+/// Single-owner physics-guided drafter admission gate for two fitting sides: plain serving and
+/// drafted serving on this machine.
 ///
-/// - Rejects with [`DrafterWithheldReason::DoesNotFit`] if either plain or drafted does not fit.
 /// - When measured decode speeds are available for both sides, rejects with
 ///   [`DrafterWithheldReason::NotFasterOnThisMachine`] unless `drafted` beats `plain` by at least
 ///   [`DRAFTER_MIN_SPEEDUP`] (or [`DRAFTER_MIN_SPEEDUP_ON_CONTEXT_LOSS`] when drafting reduces
@@ -5257,6 +5706,41 @@ fn paired_comparison_speeds(
 /// - When measurements are still `Pending` or `Unavailable`, falls back to fit-based admission
 ///   (and background enrichment re-evaluates automatically once [`ModelAssessor::adopt`] lands
 ///   measured costs).
+fn drafter_admission_for_fits(
+    plain_context_length: u32,
+    plain_residency: &ModelResidency,
+    drafted_context_length: u32,
+    drafted_residency: &ModelResidency,
+) -> Result<(), DrafterWithheldReason> {
+    let plain_served = ServingProfile {
+        context_length: plain_context_length,
+    };
+    let drafted_served = ServingProfile {
+        context_length: drafted_context_length,
+    };
+    if let Some((plain_tok_s, drafted_tok_s)) = paired_comparison_speeds(
+        &plain_served,
+        plain_residency,
+        &drafted_served,
+        drafted_residency,
+    ) {
+        let required_speedup = if drafted_context_length < plain_context_length {
+            DRAFTER_MIN_SPEEDUP_ON_CONTEXT_LOSS
+        } else {
+            DRAFTER_MIN_SPEEDUP
+        };
+        if drafted_tok_s < plain_tok_s * required_speedup {
+            return Err(DrafterWithheldReason::NotFasterOnThisMachine);
+        }
+    }
+    Ok(())
+}
+
+/// Single-owner physics-guided drafter admission gate: compares a bound automatic drafter
+/// assessment against plain serving on this machine.
+///
+/// - Rejects with [`DrafterWithheldReason::DoesNotFit`] if either plain or drafted does not fit.
+/// - Delegates fitting-pair speed comparison to [`drafter_admission_for_fits`].
 fn drafter_admission(
     plain: &ModelAssessment,
     drafted: &ModelAssessment,
@@ -5277,23 +5761,48 @@ fn drafter_admission(
         return Err(DrafterWithheldReason::DoesNotFit);
     };
 
-    if let Some((plain_tok_s, drafted_tok_s)) = paired_comparison_speeds(
-        plain_served,
+    drafter_admission_for_fits(
+        plain_served.context_length,
         plain_residency,
-        drafted_served,
+        drafted_served.context_length,
         drafted_residency,
-    ) {
-        let required_speedup = if drafted_served.context_length < plain_served.context_length {
-            DRAFTER_MIN_SPEEDUP_ON_CONTEXT_LOSS
-        } else {
-            DRAFTER_MIN_SPEEDUP
-        };
-        if drafted_tok_s < plain_tok_s * required_speedup {
-            return Err(DrafterWithheldReason::NotFasterOnThisMachine);
-        }
-    }
+    )
+}
 
-    Ok(())
+/// Evaluates the single-owner [`drafter_admission_for_fits`] rule on a pair of engine context-rung
+/// assessments (`plain`, `drafted`), so `context_candidates`, model assessment, and live load all
+/// agree on when an `Auto` drafter is admitted vs withheld at any rung.
+fn rung_drafter_admitted(
+    plain: &ContextRungAssessment,
+    drafted: &ContextRungAssessment,
+) -> Result<Result<(), DrafterWithheldReason>, InventoryError> {
+    let (
+        ModelExecution::Fits {
+            fit: plain_fit,
+            residency: plain_residency,
+        },
+        ModelExecution::Fits {
+            fit: drafted_fit,
+            residency: drafted_residency,
+        },
+    ) = (&plain.execution, &drafted.execution)
+    else {
+        return Ok(Err(DrafterWithheldReason::DoesNotFit));
+    };
+    let plain_residency = map_model_residency(
+        plain_residency.clone(),
+        &performance_depths(plain_fit.fit_context_tokens),
+    )?;
+    let drafted_residency = map_model_residency(
+        drafted_residency.clone(),
+        &performance_depths(drafted_fit.fit_context_tokens),
+    )?;
+    Ok(drafter_admission_for_fits(
+        plain_fit.fit_context_tokens,
+        &plain_residency,
+        drafted_fit.fit_context_tokens,
+        &drafted_residency,
+    ))
 }
 
 /// Whether an automatic-eligible candidate should be selected automatically, or why it was
@@ -5873,23 +6382,24 @@ fn build_context_candidates_response(
         .unwrap_or_default();
     let draft_method = drafted.as_ref().map(|(method, _)| method.clone());
 
-    let auto_fits_with_drafter = drafted.as_ref().is_some_and(|(_, rungs)| {
+    let plain_auto = plain_rungs
+        .iter()
+        .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }));
+    let drafted_auto = drafted.as_ref().and_then(|(_, rungs)| {
         rungs
             .iter()
-            .any(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
-    });
-    let auto_rung = if auto_fits_with_drafter {
-        drafted.as_ref().and_then(|(_, rungs)| {
-            rungs
-                .iter()
-                .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
-                .map(|r| r.tokens)
-        })
-    } else {
-        plain_rungs
-            .iter()
             .find(|r| r.tokens >= floor && matches!(r.execution, ModelExecution::Fits { .. }))
-            .map(|r| r.tokens)
+    });
+    let auto_fits_with_drafter = match (plain_auto, drafted_auto) {
+        (Some(plain_rung), Some(drafted_rung)) => {
+            rung_drafter_admitted(plain_rung, drafted_rung)?.is_ok()
+        }
+        _ => false,
+    };
+    let auto_rung = if auto_fits_with_drafter {
+        drafted_auto.map(|r| r.tokens)
+    } else {
+        plain_auto.map(|r| r.tokens)
     };
     let auto_shortfall_bytes = if auto_rung.is_none() {
         plain_rungs
@@ -5907,20 +6417,23 @@ fn build_context_candidates_response(
     let mut previews = Vec::with_capacity(plain_rungs.len());
     for plain_rung in &plain_rungs {
         let drafted_rung = drafted_by_tokens.get(&plain_rung.tokens).copied();
-        let drafted_fits = drafted_rung
-            .is_some_and(|r| matches!(r.execution, ModelExecution::Fits { .. }));
-        let chosen = if drafted_fits {
+        let drafted_admitted = match drafted_rung {
+            Some(drafted_rung) => rung_drafter_admitted(plain_rung, drafted_rung)?.is_ok(),
+            None => false,
+        };
+        let chosen = if drafted_admitted {
             drafted_rung.unwrap()
         } else {
             plain_rung
         };
         let drafter_effect = match (&draft_method, auto_rung.is_some()) {
             (Some(method), true) => {
-                if !auto_fits_with_drafter && drafted_fits {
+                if !auto_fits_with_drafter && drafted_admitted {
                     Some(ContextDrafterEffect::Unlocks {
                         method: method.clone(),
                     })
-                } else if auto_fits_with_drafter && !drafted_fits
+                } else if auto_fits_with_drafter
+                    && !drafted_admitted
                     && matches!(plain_rung.execution, ModelExecution::Fits { .. })
                 {
                     Some(ContextDrafterEffect::Withholds {
@@ -7084,7 +7597,7 @@ mod tests {
             first.clone(),
         ));
         assert!(enrichment.knows_model(&model_id, Reach::Local));
-        assert!(!enrichment.knows_key(&model_id, "target-a"));
+        assert!(!enrichment.knows_key(&model_id, "target-a", ContextChoice::Auto));
 
         // Recording a Hub result for a new target replaces the model's single entry.
         assert!(enrichment.record(
@@ -7102,8 +7615,8 @@ mod tests {
                 .len(),
             1
         );
-        assert!(enrichment.knows_key(&model_id, "target-b"));
-        assert!(!enrichment.knows_key(&model_id, "target-a"));
+        assert!(enrichment.knows_key(&model_id, "target-b", ContextChoice::Auto));
+        assert!(!enrichment.knows_key(&model_id, "target-a", ContextChoice::Auto));
         assert!(enrichment.is_current(
             &(model_id.clone(), "target-b".to_owned()),
             2,
@@ -7126,7 +7639,7 @@ mod tests {
             Reach::Local,
             first,
         ));
-        assert!(enrichment.knows_key(&model_id, "target-b"));
+        assert!(enrichment.knows_key(&model_id, "target-b", ContextChoice::Auto));
         assert!(enrichment.is_current(
             &(model_id.clone(), "target-c".to_owned()),
             3,
@@ -7170,11 +7683,12 @@ mod tests {
             (model_id.clone(), "target-a".to_owned()),
             1,
             env_pending.clone(),
+            ContextChoice::Auto,
             false,
             Reach::Hub,
             pending_result.clone(),
         ));
-        assert!(!enrichment.computed_in(&model_id, &env_measured));
+        assert!(!enrichment.computed_in(&model_id, &env_measured, ContextChoice::Auto));
 
         // Synchronous measured refresh supersedes the stale Pending Hub entry and preserves
         // prior remote metadata (license) while publishing NotFasterOnThisMachine immediately.
@@ -7182,9 +7696,10 @@ mod tests {
             (model_id.clone(), "target-a".to_owned()),
             1,
             env_measured.clone(),
+            ContextChoice::Auto,
             measured_result,
         ));
-        assert!(enrichment.computed_in(&model_id, &env_measured));
+        assert!(enrichment.computed_in(&model_id, &env_measured, ContextChoice::Auto));
         let stored = enrichment
             .results
             .read()
@@ -7204,6 +7719,7 @@ mod tests {
             &(model_id.clone(), "target-a".to_owned()),
             1,
             &env_pending,
+            ContextChoice::Auto,
             false,
             Reach::Hub,
         ));
@@ -7211,6 +7727,7 @@ mod tests {
             (model_id.clone(), "target-a".to_owned()),
             1,
             env_pending,
+            ContextChoice::Auto,
             false,
             Reach::Hub,
             pending_result,
@@ -7234,6 +7751,7 @@ mod tests {
             &(model_id.clone(), "target-a".to_owned()),
             1,
             &env_measured,
+            ContextChoice::Auto,
             true,
             Reach::Hub,
         ));
@@ -7590,5 +8108,215 @@ mod tests {
             automatic_admission(true, &rejected, &plain_64k, &drafted_32k),
             (false, None)
         );
+    }
+
+    #[test]
+    fn candidate_enrichment_tracks_context_choice_for_local_drafter_fit() {
+        use magnitude_service_models::CustomModelEnrichment;
+
+        let model_id: ModelId = "hf:test/ctx-model/ctx-model-q4.gguf"
+            .parse()
+            .expect("model ID");
+        let env = AssessmentEnvironmentId("env-measured".to_owned());
+        let enrichment = CandidateEnrichment::default();
+        let auto_result = CustomModelEnrichmentResult {
+            license: Some("apache-2.0".to_owned()),
+            drafter_withheld_reason: None,
+            ..CustomModelEnrichmentResult::default()
+        };
+        let fixed_64k = ContextChoice::Fixed { tokens: 65_536 };
+        let fixed_result = CustomModelEnrichmentResult {
+            drafter_withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
+            ..CustomModelEnrichmentResult::default()
+        };
+
+        assert!(!enrichment.knows_local_drafter_fit(&model_id, "target-a", ContextChoice::Auto));
+        assert!(enrichment.record_in(
+            (model_id.clone(), "target-a".to_owned()),
+            1,
+            env.clone(),
+            ContextChoice::Auto,
+            true,
+            Reach::Hub,
+            auto_result.clone(),
+        ));
+        assert!(enrichment.knows_local_drafter_fit(&model_id, "target-a", ContextChoice::Auto));
+        assert!(!enrichment.knows_local_drafter_fit(&model_id, "target-a", fixed_64k));
+        assert!(!enrichment.computed_in(&model_id, &env, fixed_64k));
+        assert!(!enrichment.is_current_in(
+            &(model_id.clone(), "target-a".to_owned()),
+            2,
+            &env,
+            fixed_64k,
+            true,
+            Reach::Local,
+        ));
+
+        // Synchronous local context refresh supersedes the prior Auto Hub entry while preserving
+        // Hub metadata (`license`) and immediately releasing assessment for Fixed(64K).
+        assert!(enrichment.record_context_refresh(
+            (model_id.clone(), "target-a".to_owned()),
+            2,
+            env.clone(),
+            fixed_64k,
+            true,
+            fixed_result,
+        ));
+        assert!(enrichment.knows_local_drafter_fit(&model_id, "target-a", fixed_64k));
+        assert!(enrichment.computed_in(&model_id, &env, fixed_64k));
+        let stored = enrichment
+            .results
+            .read()
+            .expect("candidate enrichment results lock poisoned")
+            .get(&model_id)
+            .expect("stored")
+            .result
+            .clone();
+        assert_eq!(
+            stored.drafter_withheld_reason,
+            Some(DrafterWithheldReason::DoesNotFit)
+        );
+        assert_eq!(stored.license.as_deref(), Some("apache-2.0"));
+
+        // Resetting back to Auto invalidates Fixed(64K) until refreshed for Auto again.
+        assert!(!enrichment.knows_local_drafter_fit(&model_id, "target-a", ContextChoice::Auto));
+        assert!(enrichment.record_context_refresh(
+            (model_id.clone(), "target-a".to_owned()),
+            3,
+            env,
+            ContextChoice::Auto,
+            true,
+            auto_result,
+        ));
+        assert!(enrichment.knows_local_drafter_fit(&model_id, "target-a", ContextChoice::Auto));
+    }
+
+    #[test]
+    fn build_context_candidates_response_shares_single_owner_drafter_admission() {
+        use magnitude_engine::assessment::{
+            DrafterVerdict as EngineDrafterVerdict, ModelResidency as EngineResidency, Performance,
+        };
+        use magnitude_executor::assessment::{
+            ExecutionFit, ExecutionShortfall, MemoryBreakdown, ModelPlacement, PerformanceEstimate,
+        };
+        use std::num::NonZeroU64;
+
+        let fit_rung = |tokens: u32, memory_bytes: u64, tok_s: Option<f64>| -> ContextRungAssessment {
+            let performance = match tok_s {
+                Some(rate) => Performance::Estimated(
+                    performance_depths(tokens)
+                        .into_iter()
+                        .map(|context_tokens| PerformanceEstimate {
+                            context_tokens,
+                            tokens_per_second: rate,
+                        })
+                        .collect(),
+                ),
+                None => Performance::Pending,
+            };
+            ContextRungAssessment {
+                tokens,
+                execution: ModelExecution::Fits {
+                    fit: ExecutionFit {
+                        fit_context_tokens: tokens,
+                        domains: Vec::new(),
+                        breakdown: MemoryBreakdown {
+                            weights_bytes: memory_bytes,
+                            context_bytes: 0,
+                            overhead_bytes: 0,
+                        },
+                        placement: ModelPlacement {
+                            device_bytes: memory_bytes,
+                            host_bytes: 0,
+                            disk_bytes: 0,
+                            lookup_disk_bytes: 0,
+                        },
+                        bank: None,
+                    },
+                    residency: EngineResidency::Resident { performance },
+                },
+                drafter: EngineDrafterVerdict::None,
+                mesh: None,
+            }
+        };
+        let limiting_store = seismic::Devices::discover(&[])
+            .expect("devices")
+            .topology()
+            .stores()[0]
+            .id();
+        let shortfall_rung = |tokens: u32, deficit: u64| -> ContextRungAssessment {
+            ContextRungAssessment {
+                tokens,
+                execution: ModelExecution::DoesNotFit(ExecutionShortfall {
+                    fit_context_tokens: tokens,
+                    domains: Vec::new(),
+                    limiting: limiting_store,
+                    deficit_bytes: NonZeroU64::new(deficit).expect("non-zero"),
+                }),
+                drafter: EngineDrafterVerdict::None,
+                mesh: None,
+            }
+        };
+
+        // Case 1 (BUG-054): 32K fits drafted faster than plain (55 vs 29 tok/s), 64K only fits plain.
+        let plain = vec![
+            fit_rung(65_536, 9_300_000_000, Some(29.0)),
+            fit_rung(32_768, 8_800_000_000, Some(29.0)),
+        ];
+        let drafted = vec![
+            shortfall_rung(65_536, 138_200_000),
+            fit_rung(32_768, 9_600_000_000, Some(55.0)),
+        ];
+        let response = build_context_candidates_response(
+            Some((65_536, plain.clone())),
+            Some((SpeculativeMethod::Mtp, drafted.clone())),
+        )
+        .expect("response");
+        assert_eq!(response.auto_rung, Some(32_768));
+        let rung_64k = response.rungs.iter().find(|r| r.tokens == 65_536).unwrap();
+        assert!(rung_64k.fits);
+        assert_eq!(
+            rung_64k.drafter_effect,
+            Some(ContextDrafterEffect::Withholds {
+                method: SpeculativeMethod::Mtp
+            })
+        );
+        let rung_32k = response.rungs.iter().find(|r| r.tokens == 32_768).unwrap();
+        assert!(rung_32k.fits);
+        assert_eq!(rung_32k.drafter_effect, None);
+
+        // Case 2 (Speed withholding): 32K drafted fits at 31 tok/s vs 64K plain at 30 tok/s
+        // (1.03x < 1.25x on context loss) -> Auto withholds drafter and selects 64K plain!
+        let slow_drafted = vec![
+            shortfall_rung(65_536, 138_200_000),
+            fit_rung(32_768, 9_600_000_000, Some(31.0)),
+        ];
+        let slow_response = build_context_candidates_response(
+            Some((65_536, plain)),
+            Some((SpeculativeMethod::Mtp, slow_drafted)),
+        )
+        .expect("slow response");
+        assert_eq!(slow_response.auto_rung, Some(65_536));
+        assert_eq!(
+            slow_response
+                .rungs
+                .iter()
+                .find(|r| r.tokens == 65_536)
+                .unwrap()
+                .drafter_effect,
+            None
+        );
+
+        // Case 3 (Explicit pinned drafter): drafted rungs passed as the sole rung set -> 64K
+        // honestly refuses (`fits: false`) and never claims `Without MTP`.
+        let pinned_response =
+            build_context_candidates_response(Some((65_536, drafted)), None).expect("pinned");
+        let pinned_64k = pinned_response
+            .rungs
+            .iter()
+            .find(|r| r.tokens == 65_536)
+            .unwrap();
+        assert!(!pinned_64k.fits);
+        assert_eq!(pinned_64k.drafter_effect, None);
     }
 }

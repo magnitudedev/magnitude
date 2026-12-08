@@ -150,11 +150,17 @@ uint64_t prefill_padded(uint64_t rows) { return seismic_quotient(rows + PREFILL_
 // and `ROUNDS` terms in `attention.seismic` so every single attend dispatch
 // stays safely below the 2 s GPU watchdog (Windows TDR / amdgpu).
 uint prefill_round_tiles(uint parts) {
-    const uint64_t budget = uint64_t(SEISMIC_DEVICE_UNITS) * 2097152ul;
+#if SEISMIC_HAS_MATRIX
+    const uint64_t per_unit = 2097152ul;
+#else
+    const uint64_t per_unit = 131072ul;
+#endif
+    const uint64_t budget = uint64_t(SEISMIC_DEVICE_UNITS) * per_unit;
+    const uint64_t passes = uint64_t((ATTENTION_W + PREFILL_WINDOW - 1u) / PREFILL_WINDOW);
     const uint64_t denom = max(1ul, SEISMIC_DIM_M * uint64_t(ATTENTION_KV) * uint64_t(ATTENTION_G)
-        * uint64_t(ATTENTION_W / 32u) * uint64_t((ATTENTION_W + 255u) / 256u) * uint64_t(parts));
+        * uint64_t(ATTENTION_W / 32u) * passes * uint64_t(parts));
     uint64_t rest = budget;
-    return max(PREFILL_MIN_TILES, seismic_narrow_divide(rest, denom));
+    return max(4u, seismic_narrow_divide(rest, denom));
 }
 
 uint prefill_total_rounds(uint parts, uint round_tiles) {
@@ -188,13 +194,16 @@ void prefill_prepare(attention_history h, prefill_scratch scratch_planes) {
     // is false.
     if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u) {
         const uint64_t slack_base = uint64_t(KV) * padded * G;
-        for (uint s = SEISMIC_SUBGROUP; s < PREFILL_ROWS; s += SEISMIC_SUBGROUPS) {
-            const uint64_t slack_row = slack_base + uint64_t(s);
-            const uint64_t slack_at = slack_row * W + lane * E;
-            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                element_put(ELEMENT_F16, scratch_planes.queries, slack_at + i, 0.0);
-            if (lane == 0u)
-                element_f32_put(scratch_planes.query_factors + slack_row * 4ul, 1.0);
+        for (uint s_base = 0u; s_base < PREFILL_ROWS; s_base += SEISMIC_SUBGROUPS) {
+            const uint s = s_base + SEISMIC_SUBGROUP;
+            if (s < PREFILL_ROWS) {
+                const uint64_t slack_row = slack_base + uint64_t(s);
+                const uint64_t slack_at = slack_row * W + lane * E;
+                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
+                    element_put(ELEMENT_F16, scratch_planes.queries, slack_at + i, 0.0);
+                if (lane == 0u)
+                    element_f32_put(scratch_planes.query_factors + slack_row * 4ul, 1.0);
+            }
         }
     }
     const uint64_t row = uint64_t(gl_WorkGroupID.y);

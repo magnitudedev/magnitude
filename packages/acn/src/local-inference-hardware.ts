@@ -71,8 +71,7 @@ export const LocalInferenceHardwareLive: Layer.Layer<
   return LocalInferenceHardware.of({
     state,
     changes: projectedChanges,
-    refresh: hardware.refresh.pipe(
-      Effect.asVoid,
+    refresh: Effect.all([hardware.refresh, instances.refresh], { discard: true }).pipe(
       Effect.catchAll((error) => Effect.logWarning("Unable to refresh local inference hardware").pipe(
         Effect.annotateLogs({ cause: error instanceof Error ? error.message : String(error) }),
       )),

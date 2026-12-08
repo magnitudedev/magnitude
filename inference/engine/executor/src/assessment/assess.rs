@@ -65,6 +65,39 @@ pub struct MemoryBreakdown {
     pub overhead_bytes: u64,
 }
 
+impl MemoryBreakdown {
+    /// Total required bytes summed across weights, context, and overhead.
+    pub fn checked_total(&self) -> Option<u64> {
+        self.weights_bytes
+            .checked_add(self.context_bytes)?
+            .checked_add(self.overhead_bytes)
+    }
+
+    /// Construct a breakdown from `domains` and explicit `weights_bytes` /
+    /// `context_bytes`, deriving `overhead_bytes` as the exact remainder so
+    /// `weights_bytes + context_bytes + overhead_bytes == sum(domains.required_bytes)`
+    /// holds by construction.
+    pub fn from_domains(
+        domains: &[DomainFit],
+        weights_bytes: u64,
+        context_bytes: u64,
+    ) -> Result<Self, String> {
+        let required_bytes = domains
+            .iter()
+            .try_fold(0u64, |total, domain| total.checked_add(domain.required_bytes))
+            .ok_or("required bytes overflow")?;
+        let overhead_bytes = required_bytes
+            .checked_sub(weights_bytes)
+            .and_then(|bytes| bytes.checked_sub(context_bytes))
+            .ok_or("the fit requires less than the weights and state it holds")?;
+        Ok(Self {
+            weights_bytes,
+            context_bytes,
+            overhead_bytes,
+        })
+    }
+}
+
 /// How a fitting plan holds the model's weights as it runs, as its files
 /// store them, so the four sum to the weights' stored bytes: `device_bytes`
 /// held in the serving device's memory (GPU memory, or unified memory on
@@ -712,6 +745,12 @@ pub struct StructuralCharge {
     /// threaded across `bank`, `resident`, `WindowedBankForm`, and `at_pass`
     /// so invariant entry, per-layer, and block-shape layouts are certified once.
     target_cache: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Cached exact 1-place `target.prefill_arena.at(PassLaunches::FLOOR)` at
+    /// smaller evaluated contexts (`context_limit < prepared_context`), so
+    /// context-dependent prefill scratch (e.g. CUDA `attention_prefill_k8v4`
+    /// `HISTORY_STAGE` staging) is priced identically to a load at
+    /// `context_limit` instead of over-charging native-context scratch.
+    prefill_arena_by_context: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, u64>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1343,6 +1382,7 @@ impl StructuralCharge {
             bank_slot_model: self.bank_slot_model.clone(),
             base_weight_placement: self.base_weight_placement,
             target_cache: Some(cache),
+            prefill_arena_by_context: std::sync::Arc::clone(&self.prefill_arena_by_context),
         })
     }
 
@@ -1450,9 +1490,69 @@ impl StructuralCharge {
                 bank_slot_model,
                 base_weight_placement,
                 target_cache,
+                prefill_arena_by_context: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::BTreeMap::new(),
+                )),
             },
             more,
         ))
+    }
+
+    /// Exact 1-place `target.prefill_arena.at(PassLaunches::FLOOR)` at
+    /// `context_limit`: uses the already-certified native-context bound when
+    /// `context_limit >= prepared_context` or when even the native-context
+    /// prefill arena is covered by the shared startup workspace arena, and
+    /// otherwise caches the exact `checked_target_family` 1-place prefill arena
+    /// at `context_limit`.
+    fn floor_prefill_arena_at_context(
+        &self,
+        definition: &ModelDefinition,
+        draft: &ExecutionPlanDraft,
+        context_limit: u64,
+    ) -> Result<u64, AssessmentError> {
+        let base_arena = *self
+            .graph
+            .target
+            .prefill_arena
+            .at(crate::planning::PassLaunches::FLOOR);
+        if base_arena == 0
+            || context_limit >= self.prepared_context
+            || base_arena <= self.graph.covered_workspace_bytes()
+        {
+            return Ok(base_arena);
+        }
+        if let Some(&cached) = self
+            .prefill_arena_by_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&context_limit)
+        {
+            return Ok(cached);
+        }
+        let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
+            draft.device().properties(),
+        );
+        let mut ctx_definition = definition.clone();
+        ctx_definition.decoder.context_limit = context_limit;
+        let state = state_plan(&ctx_definition, draft)?;
+        let target = crate::programs::native_target_graph::checked_target_family(
+            draft.device().backend(),
+            draft.load(),
+            &ctx_definition.decoder,
+            &state,
+            draft.programs().target(),
+            draft.policy().limits(),
+            crate::planning::PassLaunches::FLOOR,
+        )
+        .map_err(AssessmentError::Graph)?;
+        let arena = *target
+            .prefill_arena
+            .at(crate::planning::PassLaunches::FLOOR);
+        self.prefill_arena_by_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(context_limit, arena);
+        Ok(arena)
     }
 
     fn state_bytes_at_context(&self, context_limit: u64) -> Result<(u64, u64), AssessmentError> {
@@ -2225,6 +2325,13 @@ pub fn assess_execution_fit_with_priced_bank(
         _ => None,
     };
     // Whole: a bank of every expert, else the experts' own allocations.
+    // Streamable MoEs judge Whole placement against `for_streamable_whole()`,
+    // matching `ExecutionPlanDraft::place` in preview and runtime load.
+    let whole_budget = if forms.bank().is_some() {
+        budget.for_streamable_whole()
+    } else {
+        budget
+    };
     if let Some(bank) = forms.bank().filter(|bank| bank.points.last() == Some(&bank.experts)) {
         let bank_plan = bank
             .form
@@ -2243,9 +2350,9 @@ pub fn assess_execution_fit_with_priced_bank(
             tier_places,
             whole_paths,
             pricing,
-            &budget,
+            &whole_budget,
         )?;
-        let fit = budget.fit(topology, device, &charge)?;
+        let fit = whole_budget.fit(topology, device, &charge)?;
         if holds(&fit) {
             let sized = size_bank_with_host_tier(
                 &bank.form.draft,
@@ -2254,7 +2361,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 whole_paths,
                 priced_bank.and_then(|ctx| ctx.prefill_stage),
                 &charge,
-                &budget,
+                &whole_budget,
             )?
             .expect("a whole bank needs no host tier");
             return fits_with_bank(&bank.form.structure, bank.form.draft.load(), Some(sized), &charge, fit);
@@ -2265,11 +2372,49 @@ pub fn assess_execution_fit_with_priced_bank(
             let charge = resident
                 .structure
                 .charge_with_state_and_pricing(context_limit, state_bytes, &resident.draft, pricing)?;
-            let fit = budget.fit(topology, device, &charge)?;
-            if holds(&fit) {
-                return fits_with_bank(&resident.structure, resident.draft.load(), None, &charge, fit);
+            let base_fit = whole_budget.fit(topology, device, &charge)?;
+            if !holds(&base_fit) {
+                Some(base_fit)
+            } else {
+                let prefill_arena = resident.structure.floor_prefill_arena_at_context(
+                    prepared.definition(),
+                    &resident.draft,
+                    context_limit,
+                )?;
+                let floor_idle = resident
+                    .structure
+                    .graph
+                    .idle_class_demand_with_prefill_arena(
+                        crate::planning::PassLaunches::FLOOR,
+                        resident.draft.policy().limits(),
+                        resident.draft.load(),
+                        seismic::mirrors_upload_to_device(topology, device),
+                        pricing.cost(),
+                        Some(prefill_arena),
+                    )
+                    .map_err(AssessmentError::Plan)?;
+                if floor_idle == crate::memory::ClaimDemand::default() {
+                    return fits_with_bank(
+                        &resident.structure,
+                        resident.draft.load(),
+                        None,
+                        &charge,
+                        base_fit,
+                    );
+                }
+                let floor_charge = charge.clone().with_idle_class_demand(floor_idle);
+                let fit = whole_budget.fit_resident(topology, device, &floor_charge)?;
+                if holds(&fit) {
+                    return fits_with_bank(
+                        &resident.structure,
+                        resident.draft.load(),
+                        None,
+                        &charge,
+                        fit,
+                    );
+                }
+                Some(fit)
             }
-            Some(fit)
         }
         None => None,
     };

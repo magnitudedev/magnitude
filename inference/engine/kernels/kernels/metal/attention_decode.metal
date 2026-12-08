@@ -280,9 +280,11 @@ kernel void attention_decode_partial_multi(
     uint lane [[thread_index_in_simdgroup]]) {
 #if SEISMIC_TUNE_MATRIX == 1 && SEISMIC_TUNE_TOKENS == 1 && (SEISMIC_TUNE_KEYS % 8 == 0)
     constexpr uint W = ATTENTION_W;
-    if constexpr (SEISMIC_DIM_KS == 0 && (W == 64 || W == 128 || W == 256)) {
+    constexpr uint G = SEISMIC_DIM_G;
+    if constexpr (uint(SEISMIC_TUNE_HEADS) >= G && SEISMIC_DIM_KS == 0 && (W == 64 || W == 128 || W == 256)
+        && attention::decode_multi_shared(SEISMIC_TUNE_KEYS, false)
+            <= uint(SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP)) {
         constexpr uint KV = SEISMIC_DIM_KV;
-        constexpr uint G = SEISMIC_DIM_G;
         constexpr uint PARTS = SEISMIC_TUNE_PARTS;
         constexpr uint MULTI_TOKENS = 8;
         constexpr uint MULTI_SIMDS = 8;

@@ -17,6 +17,7 @@ import {
   UnsupportedLocalModelSchema,
   localModelSourceLabel,
   parseModelId,
+  projectInferencePlacement,
   projectInferenceResidency,
   type AttachedDrafter,
   type ContextChoice,
@@ -210,31 +211,7 @@ export const projectAssessment = (
         domains: assessment.memory, totalRequiredBytes, requiredSystemMemoryBytes,
         breakdown: assessment.memoryBreakdown,
       },
-      placement: {
-        deviceBytes: assessment.placement.deviceBytes,
-        hostBytes: assessment.placement.hostBytes,
-        diskBytes: assessment.placement.diskBytes,
-        lookupDiskBytes: assessment.placement.lookupDiskBytes,
-        ...Option.match(assessment.placement.mesh ?? Option.none(), {
-          onNone: () => ({}),
-          onSome: (mesh) => ({
-            mesh: {
-              gpuCount: Math.max(1, mesh.gpuCount),
-              devices: Option.getOrElse(mesh.devices ?? Option.none(), () => []),
-              splitPercents: Option.getOrElse(mesh.splitPercents ?? Option.none(), () => []),
-              gpuSplitBytes: Option.getOrElse(mesh.gpuSplitBytes ?? Option.none(), () => []),
-              ...Option.match(mesh.interconnect ?? Option.none(), {
-                onNone: () => ({}),
-                onSome: (kind) => ({ interconnect: kind === "nv_link" ? "nvlink" : kind }),
-              }),
-              ...Option.match(mesh.singleGpuReason ?? Option.none(), {
-                onNone: () => ({}),
-                onSome: (reason) => reason.trim().length > 0 ? { singleGpuReason: reason } : {},
-              }),
-            },
-          }),
-        }),
-      },
+      placement: projectInferencePlacement(assessment.placement),
       residency: projectFitResidency(assessment.residency, snapshot.measurement),
     })
   }

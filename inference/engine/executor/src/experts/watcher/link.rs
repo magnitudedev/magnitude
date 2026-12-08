@@ -97,92 +97,98 @@ impl LinkMover {
     /// staging reports separately to `Telemetry::staged_link`.
     pub(super) fn settle(&mut self, core: &mut Core, ledger: &mut Ledger, shared: &Shared, copier: &Copier, progress: Point) -> bool {
         let mut moved = false;
-        if let Some(copy) = line(core, shared) {
-            let bytes = record_bytes(core);
+        let copy = line(core, shared);
+        let bytes = record_bytes(core);
 
-            // 1. Write-backs completed.
-            for (group, record, batch) in core.directory.backing() {
-                match copier.copies.completed(batch) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        core.directory.written_back(group, record, true);
+        // 1. Write-backs completed (settled unconditionally even if link
+        //    telemetry is unavailable so `directory.moving()` always drains).
+        for (group, record, batch) in core.directory.backing() {
+            match copier.copies.completed(batch) {
+                Ok(false) => {}
+                Ok(true) => {
+                    core.directory.written_back(group, record, true);
+                    if let Some(ref copy) = copy {
                         shared.telemetry.moved(copy.back.transfer_seconds(bytes[group] as f64), 1);
-                        moved = true;
                     }
-                    Err(error) => {
-                        core.directory.written_back(group, record, false);
-                        shared.end_serving(format!("a release's write-back into the host tier: {error}"));
-                        moved = true;
-                    }
+                    moved = true;
+                }
+                Err(error) => {
+                    core.directory.written_back(group, record, false);
+                    shared.end_serving(format!("a release's write-back into the host tier: {error}"));
+                    moved = true;
                 }
             }
+        }
 
-            // 2. Permanent promotions completed.
-            let mut completed = Vec::new();
-            for (group, record, batch) in core.directory.copying() {
-                match copier.copies.completed(batch) {
-                    Ok(false) => {}
-                    Ok(true) => completed.push((group, record)),
-                    Err(error) => {
-                        core.directory.unpromoted(group, record);
-                        shared.end_serving(format!("a promotion's copy into the bank: {error}"));
-                        moved = true;
-                    }
+        // 2. Permanent promotions completed.
+        let mut completed = Vec::new();
+        for (group, record, batch) in core.directory.copying() {
+            match copier.copies.completed(batch) {
+                Ok(false) => {}
+                Ok(true) => completed.push((group, record)),
+                Err(error) => {
+                    core.directory.unpromoted(group, record);
+                    shared.end_serving(format!("a promotion's copy into the bank: {error}"));
+                    moved = true;
                 }
             }
-            if !completed.is_empty() {
+        }
+        if !completed.is_empty() {
+            if let Some(ref copy) = copy {
                 let link = completed.iter().map(|&(group, _)| copy.transfer.transfer_seconds(bytes[group] as f64)).sum::<f64>();
                 shared.telemetry.moved(link, completed.len());
-                for &(group, record) in &completed {
-                    shared
-                        .transport
-                        .try_release_hint_slot(crate::experts::transport::DestSlot { group, slot: record.index() });
-                }
-                core.directory.promoted(completed, progress, &core.steps);
-                moved = true;
             }
+            for &(group, record) in &completed {
+                shared
+                    .transport
+                    .try_release_hint_slot(crate::experts::transport::DestSlot { group, slot: record.index() });
+            }
+            core.directory.promoted(completed, progress, &core.steps);
+            moved = true;
+        }
 
-            // 3. Opportunistic staging copies completed (separated telemetry).
-            let mut staged_bytes = 0u64;
-            let mut staged_count = 0usize;
-            let now = Instant::now();
-            for (group, slot, batch) in core.directory.staging_copying() {
-                match copier.copies.completed(batch) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        let (stack, expert) = core.directory.staged_landed(group, slot);
-                        if let Some((target_step, issued_at)) = self.stage_issued.remove(&(group, slot)) {
-                            for &visit in core.visits_of(stack) {
-                                ledger.link_landed(target_step, visit, expert, issued_at, now);
-                            }
+        // 3. Opportunistic staging copies completed (separated telemetry).
+        let mut staged_bytes = 0u64;
+        let mut staged_count = 0usize;
+        let now = Instant::now();
+        for (group, slot, batch) in core.directory.staging_copying() {
+            match copier.copies.completed(batch) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let (stack, expert) = core.directory.staged_landed(group, slot);
+                    if let Some((target_step, issued_at)) = self.stage_issued.remove(&(group, slot)) {
+                        for &visit in core.visits_of(stack) {
+                            ledger.link_landed(target_step, visit, expert, issued_at, now);
                         }
-                        staged_bytes += bytes[group];
-                        staged_count += 1;
-                        moved = true;
                     }
-                    Err(error) => {
-                        self.stage_issued.remove(&(group, slot));
-                        core.directory.unstage(group, slot);
-                        shared.end_serving(format!("an opportunistic staging copy into the bank: {error}"));
-                        moved = true;
-                    }
+                    staged_bytes += bytes[group];
+                    staged_count += 1;
+                    moved = true;
+                }
+                Err(error) => {
+                    self.stage_issued.remove(&(group, slot));
+                    core.directory.unstage(group, slot);
+                    shared.end_serving(format!("an opportunistic staging copy into the bank: {error}"));
+                    moved = true;
                 }
             }
-            if staged_count > 0 {
+        }
+        if staged_count > 0 {
+            if let Some(ref copy) = copy {
                 let link = copy.transfer.transfer_seconds(staged_bytes as f64);
                 shared.telemetry.staged_link(link, staged_count);
-                let was = self.staged_total;
-                self.staged_total = self.staged_total.saturating_add(staged_count as u64);
-                if was == 0 {
-                    shared.time.lock().update_residency(|state| {
-                        state.link_staging = true;
-                    });
-                    tracing::info!(
-                        staged_count,
-                        staged_bytes,
-                        "LinkMover async DMA staging ring active (MAP_STAGE)"
-                    );
-                }
+            }
+            let was = self.staged_total;
+            self.staged_total = self.staged_total.saturating_add(staged_count as u64);
+            if was == 0 {
+                shared.time.lock().update_residency(|state| {
+                    state.link_staging = true;
+                });
+                tracing::info!(
+                    staged_count,
+                    staged_bytes,
+                    "LinkMover async DMA staging ring active (MAP_STAGE)"
+                );
             }
         }
 
@@ -252,13 +258,12 @@ impl LinkMover {
         if backs.is_empty() {
             return false;
         }
-        let Some(copy) = line(core, shared) else {
-            return false;
-        };
+        let copy = line(core, shared);
         let bytes = record_bytes(core);
         let mut moved = false;
         for back @ (group, record, ..) in backs {
-            let depth = permanent_post_depth(copy.depth(bytes[group]), copier.copies.flight(), core.directory.staging_copying().len());
+            let base_depth = copy.as_ref().map_or(1, |copy| copy.depth(bytes[group]));
+            let depth = permanent_post_depth(base_depth, copier.copies.flight(), core.directory.staging_copying().len());
             match post_back(core, copier, depth, back) {
                 Ok(true) => moved = true,
                 Ok(false) => break,

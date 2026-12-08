@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
@@ -96,10 +96,11 @@ pub struct ManagedModelDownloads {
     records: Arc<RwLock<BTreeMap<DownloadAttemptId, AttemptRecord>>>,
     downloads: Arc<RwLock<BTreeMap<ModelDownloadId, DownloadRecord>>>,
     requests: Arc<Mutex<crate::requested_downloads::RequestedDownloads>>,
-    acquisition: Arc<OnceLock<Arc<dyn ModelAcquisition>>>,
-    optimizer: Arc<OnceLock<Arc<dyn ModelOptimizer>>>,
+    acquisition: Arc<RwLock<Option<Arc<dyn ModelAcquisition>>>>,
+    optimizer: Arc<RwLock<Option<Arc<dyn ModelOptimizer>>>>,
     optimization_jobs: Arc<Mutex<HashMap<ModelDownloadId, magnitude_service_utils::owner::Owner>>>,
     starts: Arc<tokio::sync::Mutex<()>>,
+    shutting_down: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
     changes: tokio::sync::broadcast::Sender<ModelDownloadsInvalidation>,
 }
@@ -118,6 +119,7 @@ struct DownloadRecord {
     for_model: ModelId,
     attempt_ids: Vec<DownloadAttemptId>,
     optimization: Option<ModelOptimizationProgress>,
+    needs_optimization: bool,
     cancelled: bool,
     failure_acknowledged: bool,
     sequence: u64,
@@ -132,10 +134,11 @@ impl ManagedModelDownloads {
             records: Arc::new(RwLock::new(BTreeMap::new())),
             downloads: Arc::new(RwLock::new(BTreeMap::new())),
             requests: Arc::new(Mutex::new(requests)),
-            acquisition: Arc::new(OnceLock::new()),
-            optimizer: Arc::new(OnceLock::new()),
+            acquisition: Arc::new(RwLock::new(None)),
+            optimizer: Arc::new(RwLock::new(None)),
             optimization_jobs: Arc::new(Mutex::new(HashMap::new())),
             starts: Arc::new(tokio::sync::Mutex::new(())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             revision: Arc::new(AtomicU64::new(0)),
             changes,
         })
@@ -154,6 +157,9 @@ impl ManagedModelDownloads {
     /// dismissed; a running, optimizing, or undismissed failed download stays requested, so a
     /// restart resumes it.
     fn settle_requests(&self) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let (Ok(attempts), Ok(downloads), Ok(mut requests)) =
             (self.records.read(), self.downloads.read(), self.requests.lock())
         else {
@@ -222,19 +228,114 @@ impl ManagedModelDownloads {
         self.change_requests(|requests| requests.forget_model(model));
     }
 
-    /// Installs what works out a model download's files. Until it is, downloads are refused and
-    /// none resumes.
+    fn current_acquisition(&self) -> Option<Arc<dyn ModelAcquisition>> {
+        self.acquisition
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn current_optimizer(&self) -> Option<Arc<dyn ModelOptimizer>> {
+        self.optimizer
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Installs or replaces what works out a model download's files. Until one is installed,
+    /// downloads are refused and none resumes.
     pub fn set_model_acquisition(&self, acquisition: Arc<dyn ModelAcquisition>) {
-        if self.acquisition.set(acquisition).is_err() {
-            tracing::warn!("the model acquisition was already installed");
+        if let Ok(mut slot) = self.acquisition.write() {
+            *slot = Some(acquisition);
         }
     }
 
-    /// Installs the post-download kernel optimizer.
+    /// Installs or replaces the post-download kernel optimizer, attaching optimization jobs for
+    /// any active or freshly completed downloads that still need optimization on this device.
     pub(crate) fn set_optimizer(&self, optimizer: Arc<dyn ModelOptimizer>) {
-        if self.optimizer.set(optimizer).is_err() {
-            tracing::warn!("the model optimizer was already installed");
+        if let Ok(mut slot) = self.optimizer.write() {
+            *slot = Some(optimizer);
         }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let pending: Vec<(ModelDownloadId, ModelId)> = {
+            let (Ok(attempts), Ok(downloads), Ok(jobs)) = (
+                self.records.read(),
+                self.downloads.read(),
+                self.optimization_jobs.lock(),
+            ) else {
+                return;
+            };
+            downloads
+                .values()
+                .filter(|record| {
+                    record.needs_optimization
+                        && !record.cancelled
+                        && !jobs.contains_key(&record.id)
+                        && matches!(
+                            model_download(record, &attempts).state,
+                            ModelDownloadState::Pending { .. }
+                                | ModelDownloadState::Downloading { .. }
+                                | ModelDownloadState::Completed
+                        )
+                })
+                .map(|record| (record.id.clone(), record.for_model.clone()))
+                .collect()
+        };
+        for (id, model_id) in pending {
+            let job = magnitude_service_utils::owner::spawn(
+                "a model download's optimization",
+                self.clone().run_optimization(id.clone(), model_id),
+            );
+            if let Ok(mut jobs) = self.optimization_jobs.lock() {
+                jobs.insert(id, job);
+            }
+        }
+    }
+
+    /// Detaches and stops any optimization jobs bound to the outgoing device selection while
+    /// keeping every active file download running uninterrupted. Downloads that still need
+    /// optimization retain `needs_optimization` so the replacement optimizer picks them up.
+    pub async fn pause_optimizations(&self) {
+        if let Ok(mut slot) = self.optimizer.write() {
+            *slot = None;
+        }
+        let jobs: Vec<magnitude_service_utils::owner::Owner> = self
+            .optimization_jobs
+            .lock()
+            .map(|mut jobs| jobs.drain().map(|(_, job)| job).collect())
+            .unwrap_or_default();
+        for job in &jobs {
+            job.abort();
+        }
+        for job in jobs {
+            job.ended().await;
+        }
+        let cleared = {
+            let Ok(mut downloads) = self.downloads.write() else {
+                return;
+            };
+            let mut changed = false;
+            for record in downloads.values_mut() {
+                if record.optimization.take().is_some() {
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if cleared {
+            self.invalidate();
+        }
+    }
+
+    /// Stops all optimization jobs and active file downloads when the underlying model store is
+    /// being torn down (process exit or store root change). Partial files and persisted
+    /// `requested-downloads.json` entries are preserved so the next startup resumes cleanly.
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.pause_optimizations().await;
+        self.manager.cancel_all_downloads_and_wait().await;
     }
 
     /// Admits downloads interrupted by a restart, once the initial store scan completes.
@@ -278,7 +379,12 @@ impl ManagedModelDownloads {
         model_id: ModelId,
         part: Option<LocalModelPart>,
     ) -> Result<StartModelDownloadResponse, InventoryError> {
-        let acquisition = self.acquisition.get().ok_or_else(|| {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(InventoryError::NotReady(
+                "model downloads are shutting down".to_owned(),
+            ));
+        }
+        let acquisition = self.current_acquisition().ok_or_else(|| {
             InventoryError::NotReady("model downloads are not available yet".to_owned())
         })?;
         let requested = RequestedDownload {
@@ -300,6 +406,11 @@ impl ManagedModelDownloads {
         requested: RequestedDownload,
     ) -> Result<StartModelDownloadResponse, InventoryError> {
         let _start_guard = self.starts.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(InventoryError::NotReady(
+                "model downloads are shutting down".to_owned(),
+            ));
+        }
         let packages = bundle_packages(&bundle)
             .into_iter()
             .map(|package| self.manager.acquisition_package(package.clone()))
@@ -413,6 +524,7 @@ impl ManagedModelDownloads {
                     .map(|attempt| attempt_identity(attempt).0)
                     .collect(),
                 optimization: None,
+                needs_optimization: true,
                 cancelled: false,
                 failure_acknowledged: false,
                 sequence: 0,
@@ -437,7 +549,7 @@ impl ManagedModelDownloads {
                 requests.admitted(requested, id.clone());
                 true
             });
-            if self.optimizer.get().is_some() {
+            if self.current_optimizer().is_some() {
                 let job = magnitude_service_utils::owner::spawn(
                     "a model download's optimization",
                     self.clone().run_optimization(id.clone(), for_model),
@@ -474,24 +586,27 @@ impl ManagedModelDownloads {
     }
 
     async fn run_optimization(self, id: ModelDownloadId, model_id: ModelId) {
-        self.follow_optimization(&id, model_id).await;
+        let finished = self.follow_optimization(&id, model_id).await;
         if let Ok(mut jobs) = self.optimization_jobs.lock() {
             jobs.remove(&id);
+        }
+        if finished
+            && let Ok(mut downloads) = self.downloads.write()
+            && let Some(record) = downloads.get_mut(&id)
+        {
+            record.needs_optimization = false;
         }
         self.set_optimization(&id, None);
         self.prune_terminal_records();
     }
 
-    async fn follow_optimization(&self, id: &ModelDownloadId, model_id: ModelId) {
-        let Some(optimizer) = self.optimizer.get().cloned() else {
-            return;
-        };
+    async fn follow_optimization(&self, id: &ModelDownloadId, model_id: ModelId) -> bool {
         let mut changes = self.watch();
         loop {
             let state = {
                 let (Ok(attempts), Ok(downloads)) = (self.records.read(), self.downloads.read())
                 else {
-                    return;
+                    return true;
                 };
                 downloads
                     .get(id)
@@ -501,12 +616,15 @@ impl ManagedModelDownloads {
                 Some(ModelDownloadState::Completed) => break,
                 Some(ModelDownloadState::Pending { .. } | ModelDownloadState::Downloading { .. }) => {
                     if changes.next().await.is_none() {
-                        return;
+                        return false;
                     }
                 }
-                _ => return,
+                _ => return true,
             }
         }
+        let Some(optimizer) = self.current_optimizer() else {
+            return false;
+        };
         self.set_optimization(id, Some(ModelOptimizationProgress::preparing(None)));
         let downloads = self.clone();
         let progress_id = id.clone();
@@ -518,6 +636,7 @@ impl ManagedModelDownloads {
                 }),
             )
             .await;
+        true
     }
 
     fn prune_terminal_records(&self) {
@@ -1075,6 +1194,11 @@ impl ModelDownloads for ManagedModelDownloads {
                         job.abort();
                         job.ended().await;
                     }
+                    if let Ok(mut downloads) = self.downloads.write()
+                        && let Some(record) = downloads.get_mut(&id)
+                    {
+                        record.needs_optimization = false;
+                    }
                     self.set_optimization(&id, None);
                     self.prune_terminal_records();
                     let attempts = self.records.read().map_err(|_| {
@@ -1302,6 +1426,7 @@ mod tests {
             cancelled: false,
             failure_acknowledged: false,
             optimization: None,
+            needs_optimization: false,
             sequence: 1,
         };
 
@@ -1347,6 +1472,7 @@ mod tests {
             cancelled: false,
             failure_acknowledged: false,
             optimization: None,
+            needs_optimization: false,
             sequence: 1,
         };
 
@@ -1375,6 +1501,7 @@ mod tests {
             cancelled: false,
             failure_acknowledged: false,
             optimization: None,
+            needs_optimization: false,
             sequence: 1,
         };
 
@@ -1414,6 +1541,7 @@ mod tests {
             cancelled: false,
             failure_acknowledged: false,
             optimization: None,
+            needs_optimization: false,
             sequence: 1,
         };
         let mut downloads = BTreeMap::from([
@@ -1491,6 +1619,7 @@ mod tests {
                 cancelled: false,
                 failure_acknowledged: false,
                 optimization: None,
+                needs_optimization: false,
             sequence: 1,
             },
         )]);
@@ -1513,6 +1642,7 @@ mod tests {
                 cancelled: false,
                 failure_acknowledged: false,
                 optimization: None,
+                needs_optimization: false,
             sequence: 2,
             },
         );
@@ -1551,6 +1681,7 @@ mod tests {
             cancelled: true,
             failure_acknowledged: false,
             optimization: None,
+            needs_optimization: false,
             sequence: 1,
         };
 
@@ -1602,6 +1733,7 @@ mod tests {
                     cancelled: false,
                     failure_acknowledged: false,
                     optimization: None,
+                    needs_optimization: false,
             sequence: index + 1,
                 },
             );
@@ -1722,6 +1854,7 @@ mod tests {
             cancelled: false,
             failure_acknowledged: false,
             optimization: None,
+            needs_optimization: false,
             sequence: 1,
         };
 
@@ -1735,5 +1868,300 @@ mod tests {
                 bytes_per_second: None,
             }
         );
+    }
+
+    async fn test_downloads() -> (tempfile::TempDir, tempfile::TempDir, ManagedModelDownloads) {
+        let root = tempfile::tempdir().expect("store root");
+        let cache = tempfile::tempdir().expect("cache root");
+        let config = crate::inventory::InventoryConfig::with_roots(
+            root.path().to_path_buf(),
+            cache.path().to_path_buf(),
+        )
+        .expect("inventory config");
+        let space: Arc<dyn crate::inventory::DownloadSpace> =
+            Arc::new(|_| Ok::<_, std::convert::Infallible>(u64::MAX));
+        let store = Arc::new(
+            ManagedModelStore::open(config, space)
+                .await
+                .expect("open store"),
+        );
+        let downloads = ManagedModelDownloads::open(store)
+            .await
+            .expect("open downloads");
+        (root, cache, downloads)
+    }
+
+    fn insert_active_download(
+        downloads: &ManagedModelDownloads,
+        download_id: &str,
+        attempt_id: &str,
+        pkg: &ModelPackage,
+        completed_bytes: u64,
+    ) -> (ModelDownloadId, DownloadAttemptId) {
+        let download_id = ModelDownloadId(download_id.to_owned());
+        let attempt_id = DownloadAttemptId(attempt_id.to_owned());
+        let total_bytes = package_bytes(pkg);
+        downloads
+            .records
+            .write()
+            .expect("records")
+            .insert(
+                attempt_id.clone(),
+                AttemptRecord {
+                    attempt: DownloadAttempt::Downloading {
+                        id: attempt_id.clone(),
+                        package_id: pkg.id.clone(),
+                        stage: DownloadStage::Downloading,
+                        completed_bytes,
+                        total_bytes,
+                        bytes_per_second: Some(1_000_000),
+                    },
+                    package: pkg.clone(),
+                    sequence: 1,
+                },
+            );
+        downloads
+            .downloads
+            .write()
+            .expect("downloads")
+            .insert(
+                download_id.clone(),
+                DownloadRecord {
+                    id: download_id.clone(),
+                    bundle: ServableModelBundle::Standalone {
+                        package: pkg.clone(),
+                    },
+                    for_model: test_model(),
+                    attempt_ids: vec![attempt_id.clone()],
+                    optimization: None,
+                    needs_optimization: true,
+                    cancelled: false,
+                    failure_acknowledged: false,
+                    sequence: 1,
+                },
+            );
+        (download_id, attempt_id)
+    }
+
+    struct RecordingOptimizer {
+        started: Arc<tokio::sync::Notify>,
+        release: Option<Arc<tokio::sync::Notify>>,
+        invocations: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl ModelOptimizer for RecordingOptimizer {
+        fn optimize_model(
+            &self,
+            _model_id: ModelId,
+            progress: Box<dyn Fn(ModelOptimizationProgress) + Send + Sync>,
+        ) -> BoxFuture<'static, ()> {
+            let started = Arc::clone(&self.started);
+            let release = self.release.clone();
+            let invocations = Arc::clone(&self.invocations);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _drop_flag = DropFlag(dropped);
+                invocations.fetch_add(1, Ordering::SeqCst);
+                progress(ModelOptimizationProgress::preparing(None));
+                started.notify_waiters();
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_optimizations_preserves_live_download_progress_and_reattaches_next_optimizer() {
+        let (_root, _cache, downloads) = test_downloads().await;
+        let pkg = package("package_live", 100);
+        let (download_id, attempt_id) =
+            insert_active_download(&downloads, "model_download_live", "attempt_live", &pkg, 40);
+
+        let opt_a_invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_a = Arc::new(RecordingOptimizer {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: None,
+            invocations: Arc::clone(&opt_a_invocations),
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        downloads.set_optimizer(opt_a);
+
+        // Simulate incremental progress before a device swap.
+        let mut watch = downloads.watch();
+        let _initial = watch.next().await.expect("initial invalidation");
+        assert!(downloads.update(
+            &attempt_id,
+            DownloadAttempt::Downloading {
+                id: attempt_id.clone(),
+                package_id: pkg.id.clone(),
+                stage: DownloadStage::Downloading,
+                completed_bytes: 60,
+                total_bytes: 100,
+                bytes_per_second: Some(2_000_000),
+            },
+        ));
+        let _ = watch.next().await.expect("60-byte invalidation");
+
+        // Swap out optimizer as `set_devices` does; live download progress must stay intact.
+        downloads.pause_optimizations().await;
+        let listed = downloads.list().await.expect("list during swap");
+        assert_eq!(listed.downloads.len(), 1);
+        assert_eq!(
+            listed.downloads[0].state,
+            ModelDownloadState::Downloading {
+                stage: DownloadStage::Downloading,
+                completed_bytes: 60,
+                total_bytes: 100,
+                bytes_per_second: Some(2_000_000),
+            }
+        );
+
+        // Incremental progress keeps advancing uninterrupted across the swap window.
+        assert!(downloads.update(
+            &attempt_id,
+            DownloadAttempt::Downloading {
+                id: attempt_id.clone(),
+                package_id: pkg.id.clone(),
+                stage: DownloadStage::Downloading,
+                completed_bytes: 85,
+                total_bytes: 100,
+                bytes_per_second: Some(3_000_000),
+            },
+        ));
+        let _ = watch.next().await.expect("85-byte invalidation");
+        let listed = downloads.list().await.expect("list after progress");
+        assert_eq!(
+            listed.downloads[0].state,
+            ModelDownloadState::Downloading {
+                stage: DownloadStage::Downloading,
+                completed_bytes: 85,
+                total_bytes: 100,
+                bytes_per_second: Some(3_000_000),
+            }
+        );
+
+        // Install replacement optimizer (new GPU selection) and complete the download.
+        let opt_b_started = Arc::new(tokio::sync::Notify::new());
+        let opt_b_invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opt_b = Arc::new(RecordingOptimizer {
+            started: Arc::clone(&opt_b_started),
+            release: None,
+            invocations: Arc::clone(&opt_b_invocations),
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        downloads.set_optimizer(opt_b);
+        assert!(downloads.update(
+            &attempt_id,
+            DownloadAttempt::Completed {
+                id: attempt_id.clone(),
+                package_id: pkg.id,
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), opt_b_started.notified())
+            .await
+            .expect("replacement optimizer must run after active download completes");
+        assert_eq!(opt_a_invocations.load(Ordering::SeqCst), 0);
+        assert_eq!(opt_b_invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(downloads.list().await.expect("list").downloads[0].id, download_id);
+    }
+
+    #[tokio::test]
+    async fn pause_optimizations_restarts_in_flight_optimization_on_replacement_optimizer() {
+        let (_root, _cache, downloads) = test_downloads().await;
+        let pkg = package("package_opt", 100);
+        let (download_id, attempt_id) =
+            insert_active_download(&downloads, "model_download_opt", "attempt_opt", &pkg, 100);
+        assert!(downloads.update(
+            &attempt_id,
+            DownloadAttempt::Completed {
+                id: attempt_id.clone(),
+                package_id: pkg.id,
+            },
+        ));
+
+        let opt_a_started = Arc::new(tokio::sync::Notify::new());
+        let opt_a_release = Arc::new(tokio::sync::Notify::new());
+        let opt_a_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let opt_a_invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        downloads.set_optimizer(Arc::new(RecordingOptimizer {
+            started: Arc::clone(&opt_a_started),
+            release: Some(Arc::clone(&opt_a_release)),
+            invocations: Arc::clone(&opt_a_invocations),
+            dropped: Arc::clone(&opt_a_dropped),
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), opt_a_started.notified())
+            .await
+            .expect("initial optimizer starts");
+        assert!(matches!(
+            downloads.list().await.expect("list").downloads[0].state,
+            ModelDownloadState::Optimizing { .. }
+        ));
+
+        // Device swap aborts old optimization and clears optimizing state without dropping intent.
+        downloads.pause_optimizations().await;
+        assert!(opt_a_dropped.load(Ordering::SeqCst));
+        assert_eq!(
+            downloads.list().await.expect("list after pause").downloads[0].state,
+            ModelDownloadState::Completed
+        );
+
+        // Replacement optimizer automatically re-runs optimization for the new device selection.
+        let opt_b_started = Arc::new(tokio::sync::Notify::new());
+        let opt_b_invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        downloads.set_optimizer(Arc::new(RecordingOptimizer {
+            started: Arc::clone(&opt_b_started),
+            release: None,
+            invocations: Arc::clone(&opt_b_invocations),
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), opt_b_started.notified())
+            .await
+            .expect("replacement optimizer restarts interrupted optimization");
+        assert_eq!(opt_a_invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(opt_b_invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(downloads.list().await.expect("list").downloads[0].id, download_id);
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_requested_downloads_and_refuses_new_starts() {
+        let (root, _cache, downloads) = test_downloads().await;
+        let pkg = package("package_shutdown", 100);
+        let (download_id, _attempt_id) = insert_active_download(
+            &downloads,
+            "model_download_shutdown",
+            "attempt_shutdown",
+            &pkg,
+            25,
+        );
+        let requested = RequestedDownload {
+            model: test_model(),
+            part: None,
+        };
+        downloads.change_requests(|requests| {
+            requests.admitted(requested.clone(), download_id);
+            true
+        });
+
+        downloads.shutdown().await;
+
+        // Persisted request must survive teardown so the next startup resumes it.
+        let reloaded = crate::requested_downloads::RequestedDownloads::load(root.path());
+        assert_eq!(reloaded.unresumed(), vec![requested]);
+
+        // Subsequent start attempts on the shut-down manager are refused cleanly.
+        assert!(matches!(
+            downloads.start_model(test_model(), None).await,
+            Err(InventoryError::NotReady(_))
+        ));
     }
 }

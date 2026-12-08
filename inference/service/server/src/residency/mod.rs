@@ -805,12 +805,16 @@ pub struct ModelResidency<D: ModelResidencyDriver> {
 
 impl<D: ModelResidencyDriver> ModelResidency<D> {
     pub fn new(controller: D) -> Self {
+        Self::new_with_revision(controller, 0)
+    }
+
+    pub fn new_with_revision(controller: D, initial_revision: u64) -> Self {
         Self {
             controller,
             state: ResidencyState::Vacant,
             queue: std::collections::VecDeque::new(),
             terminals: Vec::new(),
-            revision: 0,
+            revision: initial_revision,
             next_lease_token: 1,
             idle: None,
             demanded: false,

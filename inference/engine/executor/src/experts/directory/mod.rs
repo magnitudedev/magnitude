@@ -2180,28 +2180,38 @@ impl Directory {
         self.stirred || self.bank.changed() || self.read_since_withheld() || self.has_surrenders()
     }
 
-    /// Whether D2H write-back can pay for at least one layer of `group`.
-    /// When false (Link/HostMemory/Compute/Cpu binds, or before write-backs
-    /// are priced), `Kept::Banked` RAM copies are NOT eagerly surrendered
-    /// during decode: they stay resident in `HostTier` as lowest-priority
-    /// eviction victims (`Kept::Banked < Kept::Alone`), so they are only
-    /// overwritten when a genuinely cold `Kept::Alone` expert needs a RAM
-    /// slot, and if VRAM evicts them first (`left_bank` -> `HostRecords::evicted`)
-    /// they flip back to `Kept::Alone` in RAM at zero D2H cost instead of
-    /// dropping to NVMe.
-    fn group_write_back_pays(&self, group: usize) -> bool {
+    /// Whether `group` keeps VRAM and HostTier disjoint by eagerly
+    /// surrendering `Kept::Banked` RAM copies during decode: true by default
+    /// (before write-backs are priced) and whenever D2H write-back can pay for
+    /// at least one layer of `group`; false once every layer's priced
+    /// write-back cannot pay (Link/HostMemory/Compute/Cpu binds), retaining
+    /// `Kept::Banked` RAM copies as lowest-priority eviction victims so VRAM
+    /// eviction flips them back to `Kept::Alone` at zero D2H cost.
+    fn group_surrenders_banked(&self, group: usize) -> bool {
         self.homes[group]
             .iter()
             .any(|&(_, layer)| self.write_backs[layer].is_none_or(|wb| wb.can_pay()))
     }
 
+    /// Whether `group` may issue a D2H write-back transfer
+    /// (`Exit { back: Some(_) }`): requires at least one layer of `group` to
+    /// have a priced [`WriteBack`] (only installed once `shared.copy` holds
+    /// measured `TierCopyCosts`) that can pay. Never true while `write_backs`
+    /// are unpriced (`None`), preserving `!link_moving()` whenever
+    /// `shared.copy` is `None` by construction.
+    fn group_write_back_pays(&self, group: usize) -> bool {
+        self.homes[group]
+            .iter()
+            .any(|&(_, layer)| self.write_backs[layer].is_some_and(|wb| wb.can_pay()))
+    }
+
     /// Whether any host tier has copies to eagerly surrender (`HostRecords::surrenders`
-    /// on a group where D2H write-back can pay).
+    /// on a group where VRAM and HostTier stay disjoint).
     pub fn has_surrenders(&self) -> bool {
         self.host
             .iter()
             .enumerate()
-            .any(|(group, host)| self.group_write_back_pays(group) && host.surrenders())
+            .any(|(group, host)| self.group_surrenders_banked(group) && host.surrenders())
     }
 
     /// Whether the ranking logged a read since promotions last withheld a
@@ -2245,7 +2255,7 @@ impl Directory {
     pub fn surrender_banked(&mut self, at: &Unbegun) -> Vec<(usize, usize)> {
         let mut surrendered = Vec::new();
         for group in 0..self.host.len() {
-            if !self.group_write_back_pays(group) {
+            if !self.group_surrenders_banked(group) {
                 continue;
             }
             for (record, _) in self.host[group].surrender_records(at) {
@@ -2595,7 +2605,7 @@ impl Directory {
         is_served: impl FnOnce(Step, Step, usize, Point) -> bool,
         immediate: bool,
     ) -> (Exit, Option<u32>) {
-        if self.host[group].located(victim) != Located::Lacked {
+        if self.host[group].located(victim) != Located::Lacked || !self.group_write_back_pays(group) {
             return (Exit { staged: victim, back: None }, None);
         }
         let (pays_read, fallback_read) = {
@@ -2979,6 +2989,10 @@ impl Directory {
         }
         let lending = at.lending();
         let until: UnmapStep = at.into();
+        // When `map_dev` is synced only at step boundaries, mid-step unmaps are
+        // invisible to already-begun steps `< at`: reclaiming a held slot is
+        // safe only once every step `< at` has passed `v_last_visit`.
+        let mirrored = self.bank.has_device_mirror();
         let want = overflows.len();
         let victims: Vec<(Staged, usize, UnmapStep)> = if self.prompt_reads.is_empty() {
             let reuse = self.reuse_now();
@@ -3000,7 +3014,11 @@ impl Directory {
                 }
                 let from = self.bank.map_from(v_layer, v_expert);
                 let v_last_visit = self.last_visits[v_layer];
-                let unmap_until = UnmapStep::from(park.unresolved(v_last_visit));
+                let unmap_until = if mirrored {
+                    until
+                } else {
+                    UnmapStep::from(park.unresolved(v_last_visit))
+                };
                 if !park.frees(v_last_visit, from, until.step())
                     || !is_served(from, unmap_until.step(), v_last_visit, progress)
                 {
@@ -3025,7 +3043,11 @@ impl Directory {
                     continue;
                 }
                 let v_last_visit = self.last_visits[v_layer];
-                let unmap_until = UnmapStep::from(park.unresolved(v_last_visit));
+                let unmap_until = if mirrored {
+                    until
+                } else {
+                    UnmapStep::from(park.unresolved(v_last_visit))
+                };
                 for v_expert in 0..self.bank.experts(v_layer) {
                     let Some(record) = self.bank.held(v_layer, v_expert) else {
                         continue;

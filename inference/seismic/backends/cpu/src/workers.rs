@@ -1472,24 +1472,23 @@ mod tests {
         }
         let in_job = Arc::new(std::sync::Barrier::new(3));
         let placed = Arc::new(AtomicBool::new(false));
-        let placer = {
-            let in_job = in_job.clone();
-            let placed = placed.clone();
-            std::thread::spawn(move || {
+        let conc = ConcurrentPlace {
+            in_job: in_job.clone(),
+            placed: placed.clone(),
+            worker_tid_mismatch: submitter_tid,
+            worker_after_place: Mutex::new(Vec::new()),
+        };
+        std::thread::scope(|scope| {
+            let placer = seismic_threads::spawn_scoped(scope, "test-place-process", move || {
                 in_job.wait();
                 seismic_threads::affinity::place_process(&[target_cpu])
                     .expect("concurrent place_process");
                 placed.store(true, Ordering::Release);
             })
-        };
-        let conc = ConcurrentPlace {
-            in_job,
-            placed,
-            worker_tid_mismatch: submitter_tid,
-            worker_after_place: Mutex::new(Vec::new()),
-        };
-        workers.run_native(&charged(), &conc).expect("run");
-        placer.join().expect("placer thread");
+            .expect("spawn placer thread");
+            workers.run_native(&charged(), &conc).expect("run");
+            placer.join().expect("placer thread");
+        });
         assert_eq!(
             *conc.worker_after_place.lock().unwrap(),
             vec![phys[1]],
@@ -1514,17 +1513,22 @@ mod tests {
         let b_cpu = phys[1];
         let a_cpu = phys[0];
         let c_cpu = target_cpu;
-        let startup_worker = std::thread::spawn(move || {
-            let pinned = seismic_threads::affinity::pin_if_permitted(&[b_cpu]);
-            let before_move = current_cpus();
-            let _ = obs_tx.send((pinned, before_move));
-            let _ = move_rx.recv();
-            current_cpus()
+        let (pinned, before_move, after_move) = std::thread::scope(|scope| {
+            let startup_worker =
+                seismic_threads::spawn_scoped(scope, "test-startup-worker", move || {
+                    let pinned = seismic_threads::affinity::pin_if_permitted(&[b_cpu]);
+                    let before_move = current_cpus();
+                    let _ = obs_tx.send((pinned, before_move));
+                    let _ = move_rx.recv();
+                    current_cpus()
+                })
+                .expect("spawn startup_worker");
+            let (pinned, before_move) = obs_rx.recv().expect("worker initial observation");
+            seismic_threads::affinity::place_process(&[a_cpu]).expect("move to A");
+            move_tx.send(()).expect("signal worker after move");
+            let after_move = startup_worker.join().expect("startup_worker");
+            (pinned, before_move, after_move)
         });
-        let (pinned, before_move) = obs_rx.recv().expect("worker initial observation");
-        seismic_threads::affinity::place_process(&[a_cpu]).expect("move to A");
-        move_tx.send(()).expect("signal worker after move");
-        let after_move = startup_worker.join().expect("startup_worker");
         seismic_threads::affinity::place_process(&orig).expect("restore orig");
         assert!(!pinned, "pin_if_permitted must refuse excluded CPU B after narrowing to C");
         assert_eq!(before_move, vec![c_cpu], "worker must remain on C");

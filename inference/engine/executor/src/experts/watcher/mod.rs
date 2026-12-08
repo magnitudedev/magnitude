@@ -194,7 +194,9 @@ pub(crate) struct Shared {
     traffic_quiet: std::sync::atomic::AtomicBool,
     /// Whether a growth's slot is being backed ([`Shared::backing_slot`]):
     /// traffic of the load's own, as its copies and reads are.
-    backing: std::sync::atomic::AtomicBool,
+    /// Number of active growth-slot backing guards ([`Shared::backing_slot`]):
+    /// traffic is quiet only once every concurrent store's backing guard has dropped.
+    backing: std::sync::atomic::AtomicUsize,
     /// A running growth's slots, each joined as it is backed.
     joins: Joins,
     life: Life,
@@ -265,11 +267,12 @@ struct Policy {
 pub(super) type PolicyWrite = Box<dyn FnOnce(&residency::PolicyWords) + Send>;
 
 /// How long the load must stay continuously idle after a step ends before
-/// background host-tier backing (`yield_active_steps == true`) acquires a
-/// slot for `cuMemHostRegister` / `Context::changing_memory`. Bridges the
-/// sub-millisecond gap between consecutive synchronous decode steps so a
-/// decode burst never stalls on a host-memory registration.
-const BACKING_IDLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(50);
+/// background host-tier growth (`yield_active_steps == true`) acquires a
+/// slot for `cuMemHostRegister` / `Context::changing_memory`. Bridges
+/// inter-step gaps (including speculative draft/verify rounds, readout, and
+/// host boundary work) so an active decode request never stalls on a
+/// host-memory registration.
+const BACKING_IDLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A growth's slot being backed ([`Shared::backing_slot`]), until it drops:
 /// then the load is told, as a hold waits on it.
@@ -277,8 +280,11 @@ pub(in crate::experts) struct BackingSlot<'s>(&'s Shared);
 
 impl Drop for BackingSlot<'_> {
     fn drop(&mut self) {
-        self.0.backing.store(false, std::sync::atomic::Ordering::Release);
-        self.0.events().notify();
+        let prev = self.0.backing.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        debug_assert!(prev > 0, "invariant violated: BackingSlot count underflowed");
+        if prev == 1 {
+            self.0.events().notify();
+        }
     }
 }
 
@@ -363,7 +369,7 @@ impl Shared {
         let ordering = std::sync::atomic::Ordering::Acquire;
         self.traffic_held()
             && self.traffic_quiet.load(ordering)
-            && !self.backing.load(ordering)
+            && self.backing.load(ordering) == 0
             && self.steps.idle()
     }
 
@@ -393,13 +399,13 @@ impl Shared {
     /// its slots, until the hold ends, a step begins (serving never waits
     /// on a measurement) or `stop` ends the growth (a shrink's, or the
     /// measurement's claim, `ExpertBank::stop_growth`); none where it
-    /// stopped. When `yield_active_steps` is set (background initial
-    /// host-tier backing), the growth also yields between slots while any
-    /// step is active or within [`BACKING_IDLE_DEBOUNCE`] after the last
-    /// step ended, so `Registered::new` (`Context::changing_memory`) does
-    /// not stall an in-flight or back-to-back host-gated decode step. The
-    /// slot is marked backing first, so no hold reads it quiet while it
-    /// begins.
+    /// stopped. When `yield_active_steps` is set (all `BankTier::Host`
+    /// growth, both initial backing and runtime regrowth), the growth also
+    /// yields between slots while any step is active or within
+    /// [`BACKING_IDLE_DEBOUNCE`] after the last step ended, so
+    /// `Registered::new` (`Context::changing_memory`) does not stall an
+    /// in-flight or back-to-back host-gated decode step. The slot is marked
+    /// backing first, so no hold reads it quiet while it begins.
     pub(in crate::experts) fn backing_slot(
         &self,
         stop: &std::sync::atomic::AtomicBool,
@@ -429,7 +435,7 @@ impl Shared {
             }
         };
         loop {
-            self.backing.store(true, std::sync::atomic::Ordering::Release);
+            self.backing.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let slot = BackingSlot(self);
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
@@ -915,6 +921,10 @@ impl Shared {
 
     pub(in crate::experts) fn add_decode_timeline(&self, idx: usize, delta: u64) {
         self.telemetry.engagement().add_decode_timeline(idx, delta);
+    }
+
+    pub(in crate::experts) fn decode_timeline_epoch(&self) -> u64 {
+        self.telemetry.engagement().decode_timeline_epoch()
     }
 
     /// Wake the CPU site's noticing worker immediately when `DecodeFront`
@@ -1497,6 +1507,7 @@ impl Watcher {
             for (idx, &tier_record) in tier_records.iter().enumerate() {
                 let claim = directory.claim_demand_landing(group, tier_record, lending, |slot| {
                     can_reuse(crate::experts::transport::DestSlot { group, slot })
+                        && transport.is_bank_slot_adopted(group, slot)
                 });
                 match claim {
                     crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
@@ -1523,7 +1534,10 @@ impl Watcher {
                         group,
                         tier_records[claim_idx],
                         lending,
-                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
+                        |slot| {
+                            can_reuse(crate::experts::transport::DestSlot { group, slot })
+                                && transport.is_bank_slot_adopted(group, slot)
+                        },
                     );
                     match claim {
                         crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
@@ -1550,7 +1564,10 @@ impl Watcher {
                         park,
                         progress,
                         is_served,
-                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
+                        |slot| {
+                            can_reuse(crate::experts::transport::DestSlot { group, slot })
+                                && transport.is_bank_slot_adopted(group, slot)
+                        },
                     )
                 });
                 for (claim_idx, staged, slot) in reclaimed {

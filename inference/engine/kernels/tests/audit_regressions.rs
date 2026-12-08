@@ -434,6 +434,7 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         ("M", 512),
         ("B", b),
         ("T", 64),
+        ("CD", 1),
     ];
     let elements = [
         ("A", bf16),
@@ -447,7 +448,7 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
             Some(&cuda_dev),
             elems,
             &dims,
-            &[("INT8", 0), ("OPERAND", 0), ("BM", bm), ("DOWN_BM", down_bm)],
+            &[("INT8", 0), ("K64", 0), ("OPERAND", 0), ("BM", bm), ("DOWN_BM", down_bm)],
         )
         .unwrap();
         // `tiles` is the B * 8 or B * 16 scratch buffer.
@@ -475,6 +476,8 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         ("M", 512),
         ("B", b),
         ("T", 64),
+        ("CD", 1),
+        ("RHT", 0),
     ];
     let up_elements = [("A", bf16), ("EUW", nvfp4), ("EDW", nvfp4)];
     let up_equal = routed_experts_up::Entry::contract_sizing(
@@ -482,7 +485,7 @@ fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
         Some(&cuda_dev),
         &up_elements,
         &up_dims,
-        &[("INT8", 0), ("OPERAND", 0), ("BM", 64), ("DOWN_BM", 64)],
+        &[("INT8", 0), ("K64", 0), ("OPERAND", 0), ("BM", 64), ("DOWN_BM", 64)],
     )
     .unwrap();
     assert!(up_equal.scratch.iter().any(|s| s.bytes == b * 8));
@@ -695,6 +698,214 @@ fn vulkan_attention_output_unrounded_forms() {
         failed.is_empty(),
         "Vulkan attention_output formation failures: {failed:#?}"
     );
+}
+
+#[test]
+fn metal_attention_output_conditional_round_forms_and_parity() {
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Metal) else {
+        return;
+    };
+    let charges = Charges::tally(&device);
+    let implementation =
+        seismic::generated::native_implementation::<attention_output::Entry>(&device)
+            .unwrap()
+            .expect("attention_output has a Metal implementation");
+    let bf16 = Element::bf16();
+    let f16 = Element::f16();
+    let q8 = Element::stored("q8g32s", Layout::Rows32).unwrap();
+    let nvfp4 = Element::stored("nvfp4g16", Layout::Rows32).unwrap();
+
+    // 1. Compile all Metal launch forms for Residual, Scatter, and Scaled+Scatter
+    //    with ConditionalRound (including the q8g32s@rows32 and nvfp4g16@rows32
+    //    forms that exercise EpilogueRound<gemm_store<...>> and EpilogueRound<Scaled<...>>).
+    for (act, weight, os, sn, in_dim, ob) in [
+        (bf16, q8, 0u64, 1u64, 0u64, 0u64),
+        (f16, q8, 0u64, 4u64, 4u64, 0u64),
+        (bf16, nvfp4, 1u64, 4u64, 20u64, 0u64),
+    ] {
+        let values = [
+            ("D", 256u64),
+            ("SN", sn),
+            ("IN", in_dim),
+            ("Q", 4u64),
+            ("W", 64u64),
+            ("OS", os),
+            ("OB", ob),
+        ];
+        let statics = implementation
+            .statics
+            .iter()
+            .fold(NativeSpecialization::new(), |spec, name| {
+                let (_, v) = values
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .unwrap_or_else(|| panic!("missing static `{name}`"));
+                spec.with_static(name, *v)
+            });
+        let spec = seismic::generated::native_default_specialization::<attention_output::Entry>(
+            &device,
+            &statics,
+            &[("OW", weight), ("A", act)],
+        )
+        .unwrap()
+        .unwrap_or_else(|| {
+            panic!("Metal attention_output default specialization failed for A={act:?} OW={weight:?} OS={os} SN={sn} IN={in_dim}")
+        });
+        let entry = attention_output::native_entry_with(attention_output::Elements {
+            OW: weight,
+            A: act,
+        });
+        entry.prepare(&device, &spec).unwrap_or_else(|err| {
+            panic!("Metal attention_output prepare failed for A={act:?} OW={weight:?} OS={os} SN={sn} IN={in_dim}: {err}")
+        });
+    }
+
+    // 2. Live parity for Scaled + combed Scatter + ConditionalRound across both
+    //    GEMV (M=1) and GEMM (M=32) paths and both unrounded=0 and unrounded=1.
+    let d = 64usize;
+    let q = 2usize;
+    let w = 32usize;
+    let k = q * w;
+    let sn = 2usize;
+    let in_dim = sn + sn * sn;
+    let scale = 1.003_906_25f32; // non-trivial scale to exercise Scaled + BF16 rounding delta
+
+    let static_values = [
+        ("D", d as u64),
+        ("SN", sn as u64),
+        ("IN", in_dim as u64),
+        ("Q", q as u64),
+        ("W", w as u64),
+        ("OS", 1u64),
+        ("OB", 0u64),
+    ];
+    let statics = implementation.statics.iter().fold(
+        NativeSpecialization::new(),
+        |spec, name| {
+            let (_, v) = static_values
+                .iter()
+                .find(|(k, _)| k == name)
+                .unwrap_or_else(|| panic!("missing static `{name}`"));
+            spec.with_static(name, *v)
+        },
+    );
+    let specialization =
+        seismic::generated::native_default_specialization::<attention_output::Entry>(
+            &device,
+            &statics,
+            &[("OW", bf16), ("A", bf16)],
+        )
+        .unwrap()
+        .expect("attention_output specialization resolves on Metal");
+    let entry = attention_output::native_entry_with(attention_output::Elements { OW: bf16, A: bf16 });
+    let prepared = entry.prepare(&device, &specialization).unwrap();
+
+    let weight_host: Vec<f32> = (0..d * k)
+        .map(|i| round_16bit(bf16, (((i * 7 + 3) % 19) as f32 - 9.0) * 0.03125))
+        .collect();
+    let weight_tensor = seismic::Tensor::from_host(
+        &charges,
+        bf16,
+        &[d as u64, k as u64],
+        &encode_16bit(bf16, &weight_host),
+    )
+    .unwrap();
+    let scale_tensor =
+        seismic::Tensor::from_host(&charges, Element::f32(), &[1], &scale.to_le_bytes()).unwrap();
+    let empty_f32 = seismic::Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+
+    for m in [1usize, 32usize] {
+        let gated_host: Vec<f32> = (0..m * k)
+            .map(|i| round_16bit(bf16, (((i * 11 + 5) % 17) as f32 - 8.0) * 0.0625))
+            .collect();
+        let hidden_host: Vec<f32> = (0..m * sn * d)
+            .map(|i| (((i * 5 + 1) % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let inject_host: Vec<f32> = (0..m * in_dim)
+            .map(|i| 0.25 + ((i % 7) as f32) * 0.125)
+            .collect();
+
+        let gated_tensor = seismic::Tensor::from_host(
+            &charges,
+            bf16,
+            &[m as u64, q as u64, w as u64],
+            &encode_16bit(bf16, &gated_host),
+        )
+        .unwrap();
+        let hidden_tensor = seismic::Tensor::from_host(
+            &charges,
+            Element::f32(),
+            &[m as u64, (sn * d) as u64],
+            &hidden_host
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let inject_tensor = seismic::Tensor::from_host(
+            &charges,
+            Element::f32(),
+            &[m as u64, in_dim as u64],
+            &inject_host
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        for unrounded in [0i32, 1i32] {
+            let out = prepared
+                .call(
+                    &charges,
+                    attention_output::Args {
+                        hidden: &hidden_tensor,
+                        inject: &inject_tensor,
+                        gated: &gated_tensor,
+                        output_weight: &weight_tensor,
+                        unrounded,
+                        output_scale: &scale_tensor,
+                        output_bound: &empty_f32,
+                    },
+                )
+                .unwrap();
+            let got_bytes = out.value.read_to_host().unwrap();
+            let got: Vec<f32> = got_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+
+            for row in 0..m {
+                let inj = &inject_host[row * in_dim..(row + 1) * in_dim];
+                let comb = &inj[sn..];
+                for col in 0..d {
+                    let mut dot = 0.0f32;
+                    for j in 0..k {
+                        dot += gated_host[row * k + j] * weight_host[col * k + j];
+                    }
+                    let scaled = dot * scale;
+                    let value = if unrounded != 0 {
+                        scaled
+                    } else {
+                        round_16bit(bf16, scaled)
+                    };
+                    for dst in 0..sn {
+                        let mut acc = 0.0f32;
+                        for src in 0..sn {
+                            acc += comb[src * sn + dst]
+                                * hidden_host[row * sn * d + src * d + col];
+                        }
+                        let expected = acc + value * inj[dst];
+                        let actual = got[row * sn * d + dst * d + col];
+                        let diff = (actual - expected).abs();
+                        assert!(
+                            diff <= 1e-4,
+                            "M={m} unrounded={unrounded} row={row} dst={dst} col={col}: got {actual}, expected {expected} (diff={diff})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

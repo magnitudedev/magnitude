@@ -270,13 +270,30 @@ pub(crate) fn parse_linux_uma_reserve(
     Some(high_bytes.saturating_add(min_bytes))
 }
 
+/// Windows WDDM / DWM / UMA driver headroom kept free below elastic bank
+/// growth on Windows unwired unified GPU hosts (e.g. AMD Radeon 780M/890M,
+/// Strix Halo, Intel Arc iGPU), where `HostSample::reclaim_band == 0` and
+/// `GlobalMemoryStatusEx` does not expose a Linux `/proc/zoneinfo` watermark.
+///
+/// Scales at `total / 32` clamped to `[512 MiB, 2 GiB]` (capped at `total / 4`
+/// for small synthetic test stores), keeping `cache_reserve > 0` so Windows
+/// UMA participates in `Estimate::is_unwired_unified_host()`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn windows_uma_bank_reserve(total: u64) -> u64 {
+    const MIN: u64 = 512 << 20;
+    const MAX: u64 = 2 << 30;
+    (total / 32).clamp(MIN, MAX).min(total / 4)
+}
+
 /// Elastic bank headroom reserved below `budget()` on unified GPU host stores
 /// without a wired ceiling (`HostGrant::Limit` / `HostGrant::Budget` on
 /// Linux/Windows UMA), derived directly from OS watermark state:
-/// - On Linux: `/proc/zoneinfo` summed `high` watermarks + `/proc/sys/vm/min_free_kbytes`.
-/// - Fallback (non-Linux or unavailable `/proc/zoneinfo`): `2 * reclaim_band`
-///   (`high - min = 2 * distance` in `mm/page_alloc.c`, `0` on Windows where
-///   `windows_floor` is already subtracted from `free_beyond_target`).
+/// - On Linux: `/proc/zoneinfo` summed `high` watermarks + `/proc/sys/vm/min_free_kbytes`,
+///   floored at `min(total / 64, 2 GiB)` for kernel IOMMU/GPU page-table overhead.
+/// - On Windows: `max(2 * reclaim_band, windows_uma_bank_reserve(total))` so
+///   Windows WDDM/DWM + UMA driver headroom is preserved and Windows APUs
+///   participate in `Estimate::is_unwired_unified_host()`.
+/// - Fallback (other non-Linux platforms): `2 * reclaim_band`.
 ///
 /// Applied via [`Reading::cache_reserve`] strictly to elastic bank sizing
 /// (`bank_budget`, `import_room`, `hold_room`, `grow_room`, `target`), never
@@ -302,8 +319,16 @@ pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total
             }
         }
     }
-    let _ = page_bytes;
-    reclaim_band.saturating_mul(2).min(total)
+    #[cfg(target_os = "windows")]
+    {
+        let _ = page_bytes;
+        reclaim_band.saturating_mul(2).max(windows_uma_bank_reserve(total)).min(total)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = page_bytes;
+        reclaim_band.saturating_mul(2).min(total)
+    }
 }
 
 /// One store's figures at one sample: the ledger's one OS input
@@ -312,6 +337,10 @@ pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     total: u64,
+    /// OS-unmanaged device-dedicated bytes folded into `total` and
+    /// `supply.free_beyond_target` via [`Self::with_dedicated`] (e.g. Windows
+    /// DXGI BIOS carve-out on AMD/Intel APUs); `0` everywhere else.
+    dedicated: u64,
     supply: seismic::Supply,
     /// The OS's active reclaim band above the floor already subtracted from
     /// `supply.free_beyond_target` (`0` on non-host device stores).
@@ -407,6 +436,7 @@ impl Reading {
         assert!(supply <= sample.total, "invariant violated: host RAM's supply reads {supply} of {} total", sample.total);
         Self {
             total: sample.total,
+            dedicated: 0,
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
@@ -501,11 +531,21 @@ impl Reading {
     /// and shared system RAM.
     pub fn with_dedicated(mut self, dedicated: u64) -> Self {
         if dedicated > 0 {
+            self.dedicated = self.dedicated.saturating_add(dedicated);
             self.total = self.total.saturating_add(dedicated);
             let add = i64::try_from(dedicated).expect("dedicated memory fits i64");
             self.supply.free_beyond_target = self.supply.free_beyond_target.saturating_add(add);
+            if matches!(self.grant, Some(HostGrant::Limit(_) | HostGrant::Budget { .. })) {
+                self.cache_reserve = self
+                    .cache_reserve
+                    .max(unified_gpu_bank_reserve(self.reclaim_band, 0, self.total));
+            }
         }
         self
+    }
+
+    pub(crate) fn dedicated(&self) -> u64 {
+        self.dedicated
     }
 
     /// A device store's reading: `free` of `capacity` its grant leaves
@@ -517,7 +557,7 @@ impl Reading {
     pub fn device(capacity: u64, free: u64, lag: seismic::Lag) -> Self {
         assert!(free <= capacity, "invariant violated: a device's grant leaves {free} of its {capacity} bytes");
         let supply = seismic::Supply { free_beyond_target: i64::try_from(free).expect("a store's bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
-        Self { total: capacity, supply, reclaim_band: 0, cache_reserve: 0, pressure_cache_reserve: false, grant: None, paging: None, own_reclaimed: None, lag }
+        Self { total: capacity, dedicated: 0, supply, reclaim_band: 0, cache_reserve: 0, pressure_cache_reserve: false, grant: None, paging: None, own_reclaimed: None, lag }
     }
 
     /// Attach an elastic-cache-only headroom reserve to a discrete device
@@ -1948,5 +1988,18 @@ Node 0, zone   Normal
         let t8 = start + Duration::from_secs(8);
         boundary.observe(make_obs(t8, t8, base - unit, base - unit, base - unit, 6 * GB, 3000 * MB, seismic::PressureLevel::Normal));
         assert_eq!(boundary.cap(), None, "genuine app exit freeing RAM lifts cap cleanly");
+    }
+
+    /// Regression for #393: `windows_uma_bank_reserve` provides non-zero WDDM/UMA
+    /// headroom across 16 GiB (Radeon 780M), 32 GiB (Arc 140V), and 128 GiB
+    /// (Strix Halo) Windows APUs, capped at `total / 4` on small synthetic stores.
+    #[test]
+    fn windows_uma_bank_reserve_scales_and_bounds_cleanly() {
+        assert_eq!(windows_uma_bank_reserve(16 * GB), 512 * MB);
+        assert_eq!(windows_uma_bank_reserve(32 * GB), GB);
+        assert_eq!(windows_uma_bank_reserve(64 * GB), 2 * GB);
+        assert_eq!(windows_uma_bank_reserve(128 * GB), 2 * GB);
+        assert_eq!(windows_uma_bank_reserve(GB), 256 * MB, "small synthetic store capped at total / 4");
+        assert_eq!(windows_uma_bank_reserve(0), 0);
     }
 }

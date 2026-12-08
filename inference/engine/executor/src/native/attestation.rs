@@ -1951,6 +1951,7 @@ impl AttestedPrograms {
         charges: &seismic::Charges,
         model: crate::ResidentTarget,
         geometry: magnitude_family_contracts::Decoder,
+        shared_arena_bytes: u64,
     ) -> Result<crate::programs::native_target::NativeTargetProgram, CatalogError> {
         (|| -> Result<crate::programs::native_target::NativeTargetProgram, CatalogFailure> {
             if model.blocks != self.target.blocks.len() || model.blocks != geometry.blocks.len() {
@@ -1960,7 +1961,7 @@ impl AttestedPrograms {
                 .target_graphs
                 .as_ref()
                 .ok_or_else(|| missing("target", "prepared graphs"))?
-                .bind_weights(charges, &model)
+                .bind_weights(charges, &model, shared_arena_bytes)
                 .map_err(|error| CatalogFailure::Preparation {
                     entry: "target_graph",
                     bindings: "resident decoder weights".into(),
@@ -2028,7 +2029,7 @@ impl AttestedPrograms {
                         bank,
                         seismic::Charges::none(&charges.device()),
                     )
-                    .map(NativeDrafterProgram::Head)
+                    .map(|program| NativeDrafterProgram::Head(Box::new(program)))
                     .map_err(|error| missing("head", error))
                 }
                 (
@@ -2046,7 +2047,7 @@ impl AttestedPrograms {
                         graphs,
                         seismic::Charges::none(&charges.device()),
                     )
-                    .map(NativeDrafterProgram::SharedHead)
+                    .map(|program| NativeDrafterProgram::SharedHead(Box::new(program)))
                     .map_err(|error| missing("head", error))
                 }
                 (
@@ -2071,7 +2072,7 @@ impl AttestedPrograms {
                         bank,
                         seismic::Charges::none(&charges.device()),
                     )
-                    .map(NativeDrafterProgram::Draft)
+                    .map(|program| NativeDrafterProgram::Draft(Box::new(program)))
                     .map_err(|error| missing("draft", error))
                 }
                 (crate::PreparedDrafterGraphs::Draft(_), _) => Err(missing("draft", "disabled")),

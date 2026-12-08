@@ -62,7 +62,8 @@ extern "C" __global__ void routed_route_shared_ordered_stage(SEISMIC_KERNEL_PARA
         constexpr int inblock_mode = projection::op::ordered_inblock_mode<                                    \
             UnordPro, SEISMIC_TUNE_TPW, SEISMIC_TUNE_KSPLIT, (MAXM), SEISMIC_DIM_H>();                        \
         const bool enable_publish =                                                                           \
-            (MAXM) == 1u || inblock_mode > 0 ||                                                               \
+            ((MAXM) == 1u && projection::op::ordered_shared_row_fits<SEISMIC_DIM_H, Segments>()) ||           \
+            inblock_mode > 0 ||                                                                               \
             (inblock_mode == 0 && projection::op::ordered_inblock_staged<UnordPro, SEISMIC_TUNE_TPW,          \
                                                                          SEISMIC_TUNE_KSPLIT>(                \
                                       M, SEISMIC_DIM_H));                                                     \

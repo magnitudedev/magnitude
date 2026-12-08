@@ -710,6 +710,48 @@ fn backing_slot_debounces_after_step_end() {
     drop(slot2);
 }
 
+/// Overlapping `BackingSlot` guards (e.g. concurrent `BankTier::Bank` and
+/// `BankTier::Host` growths on separate storage threads) must keep
+/// `traffic_quiet()` false until every active guard has dropped.
+#[test]
+fn backing_slot_guards_keep_traffic_quiet_blocked_until_all_drop() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let harness = layered("backing-slot-count", EXPERTS, 12, 3, 4 + 4);
+    let shared = harness.watcher.shared();
+    let stop = AtomicBool::new(false);
+
+    // Acquire two overlapping backing slot guards before holding traffic.
+    let slot_a = shared.backing_slot(&stop, false).expect("first backing slot");
+    let slot_b = shared.backing_slot(&stop, false).expect("second overlapping backing slot");
+
+    let _hold = shared.hold_traffic();
+    // Wait briefly for the watcher turn to acknowledge the hold (`traffic_quiet`
+    // flag set on the watcher side), while our backing guards still block quiet.
+    let settle_until = Instant::now() + Duration::from_millis(50);
+    while Instant::now() < settle_until {
+        assert!(!shared.traffic_quiet(), "traffic must not report quiet while two backing slots are active");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Dropping the first guard must NOT unblock traffic_quiet while the second
+    // guard is still held.
+    drop(slot_a);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !shared.traffic_quiet(),
+        "traffic must stay unquiet after one guard drops while another backing slot is still active"
+    );
+
+    // Dropping the second guard lets `wait_traffic_quiet()` complete immediately.
+    drop(slot_b);
+    shared
+        .wait_traffic_quiet()
+        .expect("traffic must become quiet once all backing slot guards drop");
+    assert!(shared.traffic_quiet());
+}
+
 #[test]
 fn configure_owned_experts_marks_mirror_policy_dirty_and_syncs_policy_dev() {
     use magnitude_kernels::constants::{POLICY_OWN_END, POLICY_OWN_MASKED, POLICY_OWN_START};

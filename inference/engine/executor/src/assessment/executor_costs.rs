@@ -3985,6 +3985,10 @@ fn walk<T: Times>(
     times: &mut T,
     part: CostWalk,
 ) -> Result<Walked<T::Missing>, Stop<T::Missing>> {
+    // Keep decoded kernel bundles pinned for the duration of the walk so
+    // `ExecutorCosts::stored` and measurement walks decode each bundle once
+    // rather than re-running SHA-256 + deserialization on every point.
+    let _planning = seismic::PlanningSession::begin();
     let backend = executor.backend();
     let formats = &measured_formats(backend);
     let largest = executor.limits().max_allocation.bytes();
@@ -5445,6 +5449,7 @@ impl ExecutorCosts {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(u64, u64), ExecutorCostsError> {
+        let _planning = seismic::PlanningSession::begin();
         let backend = executor.backend();
         let largest = executor.limits().max_allocation.bytes();
         let chain = chain_element(backend).ok_or_else(|| {
@@ -6186,5 +6191,66 @@ mod tests {
         let (low, high) = above.interval.unwrap();
         assert!((low - 20e-6).abs() < 1e-18);
         assert!((high - 60e-6).abs() < 1e-18);
+    }
+
+    /// Regression test for BUG-033B: `ExecutorCosts::stored` holds a
+    /// `seismic::PlanningSession` for the duration of its walk so every point
+    /// reuses one decoded kernel bundle instead of re-hashing and
+    /// deserializing the bundle on every point, then releases the pin on exit.
+    #[test]
+    fn stored_costs_reuses_pinned_bundle_during_walk() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        struct ObservingStore {
+            checked: AtomicBool,
+            weak_module: Mutex<Option<std::sync::Weak<seismic::generated::Module>>>,
+        }
+
+        impl RecordStore<PointKey> for ObservingStore {
+            fn load(&self, _key: &PointKey) -> Result<Option<Record>, seismic::measure::StoreError> {
+                if !self.checked.swap(true, Ordering::SeqCst) {
+                    // Decode and drop `m1`, then fetch `m2`: only an active
+                    // `PlanningSession` keeps the `Weak` cache alive across
+                    // calls so `m2` reuses the exact same `Arc<Module>`.
+                    let m1 = <dense_expand::Entry as Entry>::module().unwrap();
+                    let ptr1 = Arc::as_ptr(&m1);
+                    let weak = Arc::downgrade(&m1);
+                    drop(m1);
+                    let m2 = <dense_expand::Entry as Entry>::module().unwrap();
+                    assert_eq!(
+                        Arc::as_ptr(&m2),
+                        ptr1,
+                        "walk must hold an active PlanningSession so bundle modules stay pinned"
+                    );
+                    *self.weak_module.lock().unwrap() = Some(weak);
+                }
+                Ok(None)
+            }
+
+            fn store(&self, _key: &PointKey, _record: &Record) -> Result<(), seismic::measure::StoreError> {
+                Ok(())
+            }
+        }
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Cpu)
+            .unwrap()
+            .clone();
+        let store = ObservingStore {
+            checked: AtomicBool::new(false),
+            weak_module: Mutex::new(None),
+        };
+        let _ = ExecutorCosts::stored(&topology, &executor, &store).unwrap();
+        assert!(store.checked.load(Ordering::SeqCst));
+        let weak = store.weak_module.lock().unwrap().take().unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "ExecutorCosts::stored must release its PlanningSession pin on return"
+        );
     }
 }

@@ -24,7 +24,7 @@
 //!   signal or submission → the waiting submission is one happens-before
 //!   chain. No kernel waits on the transfer queue itself.
 
-use crate::device::{barrier, call, Device};
+use crate::device::{barrier, Device};
 use crate::Buffer;
 use ash::vk;
 use seismic_compiler::errors::ExecutionError;
@@ -126,24 +126,22 @@ impl TransferQueue {
                 "the device has no second queue: no transfer runs beside its work".into(),
             ));
         }
-        let raw = &device.inner.device;
         let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-        let semaphore =
-            call(unsafe { raw.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }, "vkCreateSemaphore")?;
-        let pool = match call(
-            unsafe {
-                raw.create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(device.inner.info.side_family.expect("a second queue has a family"))
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                )
-            },
-            "vkCreateCommandPool",
-        ) {
+        let semaphore = device.inner.vk("vkCreateSemaphore", |raw| unsafe {
+            raw.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None)
+        })?;
+        let side_family = device.inner.info.side_family.expect("a second queue has a family");
+        let pool = match device.inner.vk("vkCreateCommandPool", |raw| unsafe {
+            raw.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(side_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        }) {
             Ok(pool) => pool,
             Err(error) => {
-                unsafe { raw.destroy_semaphore(semaphore, None) };
+                unsafe { device.inner.device.destroy_semaphore(semaphore, None) };
                 return Err(error);
             }
         };
@@ -225,21 +223,31 @@ impl TransferQueue {
                     .command_pool(state.pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1);
-                call(unsafe { raw.allocate_command_buffers(&info) }, "vkAllocateCommandBuffers")?[0]
+                self.device
+                    .inner
+                    .vk("vkAllocateCommandBuffers", |raw| unsafe {
+                        raw.allocate_command_buffers(&info)
+                    })?[0]
             }
         };
-        let recorded = unsafe {
-            call(raw.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()), "vkResetCommandBuffer")
-                .and_then(|()| {
-                    call(
+        let recorded = self
+            .device
+            .inner
+            .vk("vkResetCommandBuffer", |raw| unsafe {
+                raw.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+            })
+            .and_then(|()| {
+                self.device
+                    .inner
+                    .vk("vkBeginCommandBuffer", |raw| unsafe {
                         raw.begin_command_buffer(
                             command,
                             &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                        ),
-                        "vkBeginCommandBuffer",
-                    )
-                })
-                .and_then(|()| {
+                        )
+                    })
+            })
+            .and_then(|()| {
+                unsafe {
                     for step in &regions {
                         match *step {
                             Command::Copy(source, destination, region) => {
@@ -270,9 +278,11 @@ impl TransferQueue {
                         vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
                         vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_READ,
                     );
-                    call(raw.end_command_buffer(command), "vkEndCommandBuffer")
-                })
-        };
+                }
+                self.device
+                    .inner
+                    .vk("vkEndCommandBuffer", |raw| unsafe { raw.end_command_buffer(command) })
+            });
         if let Err(error) = recorded {
             state.free.push(command);
             return Err(error);

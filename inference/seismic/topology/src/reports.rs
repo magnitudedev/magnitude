@@ -675,7 +675,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: false,
             has_side_queue: vulkan.has_side_queue,
-            wddm: false,
+            wddm: vulkan.kind != ExecutorKind::Cpu && vulkan.memory.luid.is_some(),
             properties: vulkan.properties,
         });
         // A device whose memory is the host's: its heaps together state one

@@ -232,6 +232,15 @@ impl ModelAssessor {
         self.model_domains.awaits_explore_drafter_fit(subject)
     }
 
+    /// Whether `subject`'s configuration still waits on its automatic drafter fit at its current
+    /// configured context choice.
+    pub fn awaits_drafter_fit(
+        &self,
+        subject: &magnitude_service_contracts::models::ModelAssessmentSubject,
+    ) -> bool {
+        self.model_domains.awaits_drafter_fit(subject)
+    }
+
     /// Why `model_id` is currently withheld from using its recommended drafter, if withheld.
     pub fn model_drafter_withheld_reason(
         &self,
@@ -291,8 +300,7 @@ impl ModelAssessor {
         bundle: ServableModelBundle,
     ) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
         let environment = self.environment();
-        let prepared = self
-            .prepare_bundle_cached(&environment, bundle)
+        let prepared = Box::pin(self.prepare_bundle_cached(&environment, bundle))
             .await
             .map_err(|failure| InventoryError::ModelOperation {
                 code: failure.code,
@@ -451,8 +459,7 @@ impl ModelAssessor {
                 result: Ok(cached),
             });
         }
-        let prepared = match self
-            .prepare_bundle_cached(&environment, configuration.bundle)
+        let prepared = match Box::pin(self.prepare_bundle_cached(&environment, configuration.bundle))
             .await
         {
             Ok(prepared) => prepared,
@@ -463,8 +470,9 @@ impl ModelAssessor {
                 });
             }
         };
-        let assessed = assess_prepared(prepared, &bundle_key, profile, environment).await?;
-        let assessed = self.write_cached_assessment(evidence, assessed).await;
+        let assessed =
+            Box::pin(assess_prepared(prepared, &bundle_key, profile, environment)).await?;
+        let assessed = Box::pin(self.write_cached_assessment(evidence, assessed)).await;
         Ok(AssessmentOutcome {
             key,
             result: Ok(assessed),

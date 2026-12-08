@@ -450,10 +450,13 @@ projection dense for metal:
 # (`shared_row`), a byte count per two of its K columns: their two A
 # elements (4 bytes), and their part of two areas of one F32 operand sum per
 # 16 columns (1 byte). Every launch that can run a one-row block declares
-# K * SHARED_ROW_PAIR_BYTES / 2 bytes where it runs one (dense's `gemv` and
-# mixed `ordered_gemv`, routed's `choice`, `summed` and the shared expert's
-# `gathered`), and the block traps on less (`require_dynamic_shared`), which
-# also holds the kernels to this layout.
+# K * SHARED_ROW_PAIR_BYTES / 2 bytes when `SHARED_ROW_FITS == 1` (fitting the
+# row plus static `GemvShared`, staging/alignment reserve, and any weight
+# decode tables inside `device.shared_bytes_per_group`), and the block traps
+# on less (`require_dynamic_shared`). When `SHARED_ROW_FITS == 0` (wide K or
+# smaller-SMEM devices), the one-row block declares zero dynamic shared memory
+# for `shared_row` and reads the same `GemvSource` as `M > 1` (in place for
+# non-NVFP4 `plain`, staged for `rms` / `staged` / NVFP4 `plain`).
 const SHARED_ROW_PAIR_BYTES = 5
 
 # The forms below are the `dense` projection (`cuda/lib/projection/operator.cuh`,
@@ -563,8 +566,16 @@ projection dense for cuda:
     let ORDERED_INBLOCK_ALWAYS = ORDERED_ANY * (1 - ORDERED_ALL) * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (M * K * 2) / 16385))
     let ORDERED_INBLOCK = ORDERED_ANY * (1 - ORDERED_ALL) * min(1, M - 1) * (1 - min(1, M / 9)) * (1 - min(1, (M * ORDERED_ROW_BYTES) / (ORDERED_INBLOCK_CAP + 1))) for segmented
     let ORDERED_INBLOCK = 0 for paired | single
+    let SHARED_ROW_TABLE_RESERVE = sum(W, min(1, N) * (1 - ORDERED) * (form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * 16384))
+    let SHARED_ROW_RESERVE = 8192 + 1024 + SHARED_ROW_TABLE_RESERVE
+    let SHARED_ROW_FITS_ALWAYS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / 49153)
+    let SHARED_ROW_FITS = 1 - min(1, ((K / P) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / (device.shared_bytes_per_group + 1))
+    let ORDERED_SHARED_ROW_FITS_ALWAYS = 1 - min(1, (16 * ceil_div(K * SHARED_ROW_PAIR_BYTES, 32) + 16384 + 4096 + SHARED_ROW_TABLE_RESERVE) / 49153) for segmented
+    let ORDERED_SHARED_ROW_FITS_ALWAYS = 1 for paired | single
+    let ORDERED_SHARED_ROW_FITS = 1 - min(1, (16 * ceil_div(K * SHARED_ROW_PAIR_BYTES, 32) + 16384 + 4096 + SHARED_ROW_TABLE_RESERVE) / (device.shared_bytes_per_group + 1)) for segmented
+    let ORDERED_SHARED_ROW_FITS = 1 for paired | single
     let SEGMENT_SERVED2 = min(1, sum(W, (1 - ORDERED) * (SERVED - 1))) for segmented
-    let UNORDERED_GEMV_SHARED = SEGMENT_SERVED2 * ((1 - min(1, M - 1)) * 16 * ceil_div(K * SHARED_ROW_PAIR_BYTES, 32) + min(1, KSPLIT - 1) * 8192 * TPW * (1 + min(1, M / 9) * (ceil_div(VERIFY_ROWS, 8) - 1)) + (1 - min(1, KSPLIT - 1)) * 32 + ORDERED_INBLOCK * (M * ORDERED_ROW_BYTES + 16)) for segmented
+    let UNORDERED_GEMV_SHARED = SEGMENT_SERVED2 * ((1 - min(1, M - 1)) * ORDERED_SHARED_ROW_FITS * 16 * ceil_div(K * SHARED_ROW_PAIR_BYTES, 32) + min(1, KSPLIT - 1) * 8192 * TPW * (1 + min(1, M / 9) * (ceil_div(VERIFY_ROWS, 8) - 1)) + (1 - min(1, KSPLIT - 1)) * 32 + ORDERED_INBLOCK * (M * ORDERED_ROW_BYTES + 16)) for segmented
     let DENSE_ALL = sum(W, min(1, dense_bytes(W))) / WEIGHTS
     let DENSE16_ANY = min(1, sum(W, min(1, N) * min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4))))
     let DENSE16_SINGLE_ANY = min(1, sum(W, min(1, N) * (2 - SERVED) * min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4))))
@@ -624,10 +635,10 @@ projection dense for cuda:
     where (RESIDENCY != 2 or each(W, form(W, GEMV_RECORDS) == 0))
     where (G == 1 or (N % 16 == 0 and INT8 == 0 and OPERAND == 0 and each(W, operands(W) == 0))) for single
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms
-    scratch staged bytes (M * K * 2) when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M > 1 and ORDERED_INBLOCK_ALWAYS == 0 for rms
-    scratch staged bytes (M * K * (2 + INT8 * SEG_MIXED_INT8)) when ORDERED_ANY == 0 and PUBLISHED == 0 and (M > 1 or PLANES == 1) for rms
+    scratch staged bytes (M * K * 2) when ORDERED_ANY == 1 and ORDERED_ALL == 0 and (M > 1 or ORDERED_SHARED_ROW_FITS_ALWAYS == 0) and ORDERED_INBLOCK_ALWAYS == 0 for rms
+    scratch staged bytes (M * K * (2 + INT8 * SEG_MIXED_INT8)) when ORDERED_ANY == 0 and PUBLISHED == 0 and (M > 1 or SHARED_ROW_FITS_ALWAYS == 0 or PLANES == 1) for rms
     scratch staged bytes (M * K * (2 + INT8 * SEG_MIXED_INT8)) when ORDERED_ANY == 0 and PUBLISHED == 0 for staged
-    scratch staged bytes (M * K * max(1, max(2 * OPERANDS, 3 * INT8 * SEG_MIXED_INT8))) when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and INT8 == 1)) for plain
+    scratch staged bytes (M * K * max(1, max(2 * OPERANDS, 3 * INT8 * SEG_MIXED_INT8))) when ORDERED_ANY == 0 and (((M > 1 or SHARED_ROW_FITS_ALWAYS == 0) and OPERANDS == 1) or (M > GEMV_ROWS and INT8 == 1)) for plain
     scratch groups bytes (M * K / 4) when ORDERED_ANY == 0 and INT8 == 1 and M > GEMV_ROWS and PLANES == 0
     scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 512 and SPLIT > 1 and PLANES == 0 for single
     scratch partials bytes (M * (P * PART_SUB_CAP * (1 - min(1, M / (GEMV_ROWS + 1))) + GEMM_SPLIT * min(1, M / (GEMV_ROWS + 1))) * sum(W, N) * 4) when ORDERED_ANY == 0 and PARTED == 1 and (M <= GEMV_ROWS or GEMM_SPLIT > 1) for segmented
@@ -636,7 +647,7 @@ projection dense for cuda:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch ordered_stage for rms when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M > 1 and ORDERED_INBLOCK == 0:
+    launch ordered_stage for rms when ORDERED_ANY == 1 and ORDERED_ALL == 0 and (M > 1 or ORDERED_SHARED_ROW_FITS == 0) and ORDERED_INBLOCK == 0:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -672,7 +683,7 @@ projection dense for cuda:
         threadgroups (tiles(W, ceil_div(N, 32)), ceil_div(M, 32), G)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (18432)
-    launch stage for rms when ORDERED_ANY == 0 and M > 1 and PLANES == 0 and PARTED_INBLOCK == 0:
+    launch stage for rms when ORDERED_ANY == 0 and (M > 1 or SHARED_ROW_FITS == 0) and PLANES == 0 and PARTED_INBLOCK == 0:
         reads (INT8, K64, OPERAND)
         staging
         threadgroups (M * P, 1, 1)
@@ -685,7 +696,7 @@ projection dense for cuda:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch stage for plain when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and INT8 == 1)):
+    launch stage for plain when ORDERED_ANY == 0 and (((M > 1 or SHARED_ROW_FITS == 0) and OPERANDS == 1) or (M > GEMV_ROWS and INT8 == 1)):
         reads (INT8, K64, OPERAND)
         staging
         threadgroups (M, 1, 1)
@@ -695,13 +706,13 @@ projection dense for cuda:
         reads (INT8, STAGING)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
-        shared_bytes ((1 - min(1, M - 1)) * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2 + PARTED_INBLOCK * M * PARTED_INBLOCK_STRIDE * 2)
+        shared_bytes ((1 - min(1, M - 1)) * SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2 + PARTED_INBLOCK * M * PARTED_INBLOCK_STRIDE * 2)
     launch gemv1 for segmented when ORDERED_ANY == 0 and PLANES == 0 and PARTED == 1 and M == 1:
         reads (INT8, STAGING)
         alike (gemv)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), GEMV_WARPS / KSPLIT)), 1, G)
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
-        shared_bytes (PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2)
+        shared_bytes (SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2)
     launch gemv16 when ORDERED_ANY == 0 and M > 8 and M <= GEMV_ROWS and PLANES == 0:
         reads (INT8, STAGING)
         alike (gemv)
@@ -1010,9 +1021,9 @@ projection quantized for cpu:
     let SHARED = sum(W, 1 - OWN) for tiled | rows
     let TOTAL_RECIPE = sum(W, (1 - OWN) * operands(W)) for tiled | rows
     let MAX_RECIPE = most(W, (1 - OWN) * operands(W)) for tiled | rows
-    params (ROWS in [128, 64, 32, 16, 8, 4, 2, 1] default greatest where ROWS == 8 or (ROWS == 64 and device.bf16_tiles == 1) for tiled, ROWS in [32, 16, 8, 4, 2, 1] default 8 for rows, arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or any(W, form(W, INT8) == 1) reference 0 for tiled | rows, arithmetic BF16_TILES in [0, 1] default greatest where BF16_TILES == device.bf16_tiles for tiled | rows)
+    params (ROWS in [128, 64, 32, 16, 8, 4, 2, 1] default greatest where ROWS == 8 or (ROWS == 64 and device.bf16_tiles == 1) for tiled, ROWS in [32, 16, 8, 4, 2, 1] default 8 for rows, arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or any(W, form(W, INT8) == 1 and dense_bytes(W) == 0) reference 0 for tiled | rows, arithmetic BF16_TILES in [0, 1] default greatest where BF16_TILES == device.bf16_tiles for tiled | rows)
     where (INT8 == 0 or any(W, form(W, INT8) == 1)) and BF16_TILES == device.bf16_tiles and (ROWS <= 32 or BF16_TILES == 1) for tiled | rows
-    scratch quantized bytes (G * ((1 - BF16_TILES * min(1, M / 16)) * ceil_div(M, Q8_ROWS) * Q8_ROWS * Q8_BYTES + BF16_TILES * min(1, M / 16) * ceil_div(M, 16) * 16 * 512) * ceil_div(K, Q8_VALUES)) operand when (G * M == 1) formed (INT8 == 1) for tiled
+    scratch quantized bytes (G * max(ceil_div(M, Q8_ROWS) * Q8_ROWS * Q8_BYTES * ceil_div(K, Q8_VALUES), BF16_TILES * min(1, M / 16) * ceil_div(M, 16) * ceil_div(K, 32) * 1024)) operand when (G * M == 1) formed (INT8 == 1) for tiled
     scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand formed (INT8 == 1) for rows
     scratch rows bytes (G * M * K * 4 * (1 + min(1, min(TOTAL_RECIPE, SHARED * MAX_RECIPE - TOTAL_RECIPE)))) operand rows when (TOTAL_RECIPE == SHARED * MAX_RECIPE) recipe (MAX_RECIPE * (1 - min(1, SHARED * MAX_RECIPE - TOTAL_RECIPE))) for tiled | rows
     scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand for emits

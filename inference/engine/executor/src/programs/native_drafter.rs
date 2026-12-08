@@ -53,10 +53,12 @@ impl PreparedDrafterGraphs {
     }
 }
 
+/// Boxed variants keep `NativeDrafterProgram` small on the stack across
+/// load, bind, and step frames (`seismic_threads::FRAME_BYTES`).
 pub enum NativeDrafterProgram {
-    Head(NativeHeadProgram),
-    SharedHead(NativeSharedHeadProgram),
-    Draft(NativeDraftProgram),
+    Head(Box<NativeHeadProgram>),
+    SharedHead(Box<NativeSharedHeadProgram>),
+    Draft(Box<NativeDraftProgram>),
 }
 
 impl NativeDrafterProgram {

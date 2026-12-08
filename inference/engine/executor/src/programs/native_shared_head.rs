@@ -666,7 +666,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         for (index, (block_topology, block_numbers)) in topology.blocks.iter().zip(&numbers.blocks).enumerate() {
             let block = u32::try_from(index).map_err(|_| "head block index exceeds u32")?;
             let sublayers = SublayerGraph { block, topology: block_topology, numbers: block_numbers, weights: planned };
-            let (mixed, state) = sublayers.mixer(
+            let crate::operators::block::MixerOutput { carry: mixed, state, .. } = sublayers.mixer(
                 &mut graph,
                 (entries.mixer)(index)?,
                 None,
@@ -689,7 +689,10 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
             else {
                 return Err("a head block other than unlisted attention".into());
             };
-            (ResidualCarry { rows: residual, .. }, _) = sublayers.feed_forward(
+            crate::operators::block::FeedForwardOutput {
+                carry: ResidualCarry { rows: residual, .. },
+                ..
+            } = sublayers.feed_forward(
                 &mut graph,
                 crate::operators::block::FeedForwardGraph {
                     entries: (entries.feed_forward)(index)?,

@@ -4532,6 +4532,20 @@
               "_tag": {
                 "type": "string",
                 "enum": [
+                  "ProxyAuthenticationRequired"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
                   "LocalStorageFailure"
                 ]
               }

@@ -261,7 +261,6 @@ driver! {
     host_device_pointer: unsafe extern "system" fn(*mut u64, *mut c_void, c_uint) -> ResultCode => "cuMemHostGetDevicePointer_v2",
     host_register: unsafe extern "system" fn(*mut c_void, usize, c_uint) -> ResultCode => "cuMemHostRegister_v2",
     host_unregister: unsafe extern "system" fn(*mut c_void) -> ResultCode => "cuMemHostUnregister",
-    memcpy_htod: unsafe extern "system" fn(u64, *const c_void, usize) -> ResultCode => "cuMemcpyHtoD_v2",
     module_load: unsafe extern "system" fn(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> ResultCode => "cuModuleLoadDataEx",
     module_unload: unsafe extern "system" fn(Handle) -> ResultCode => "cuModuleUnload",
     module_function: unsafe extern "system" fn(*mut Handle, Handle, *const c_char) -> ResultCode => "cuModuleGetFunction",
@@ -479,6 +478,21 @@ impl fmt::Display for DriverError {
 
 impl std::error::Error for DriverError {}
 
+/// Pre-allocated pinned host bounce page owned by a [`Context`] for small
+/// synchronous uploads and downloads on `context.transfer`, avoiding per-call
+/// driver unpinned-staging allocations (especially under Windows WDDM shared-
+/// memory pressure) while keeping every transfer strictly on `context.transfer`
+/// and synchronized to device completion via `cuEventSynchronize`.
+struct SmallTransferStaging {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Access is serialized by `ContextInner::small_transfer_staging`'s
+// `Mutex`, and the underlying `cuMemAllocHost_v2` buffer remains valid until
+// freed in `ContextInner::before_drop` after `context.transfer` is destroyed.
+unsafe impl Send for SmallTransferStaging {}
+
 pub(crate) struct ContextInner {
     pub driver: Arc<Driver>,
     raw: Handle,
@@ -488,12 +502,15 @@ pub(crate) struct ContextInner {
     /// default stream it would also wait for every later queued launch of
     /// the blocking execution streams (a pipelined next step).
     transfer: Handle,
-    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC` events reused by
-    /// [`Context::synchronize`] and [`transfer_and_sync`] so uploads, downloads,
-    /// and stream waits never call `cuEventCreate` or `cuEventDestroy_v2`
-    /// while a host-gated compute flight is active (avoiding driver context
-    /// lock deadlocks on Windows WDDM).
+    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING` events
+    /// reused by [`Context::synchronize`] and [`transfer_and_sync`] so uploads,
+    /// downloads, and stream waits never call `cuEventCreate` or
+    /// `cuEventDestroy_v2` while a host-gated compute flight is active
+    /// (avoiding driver context lock deadlocks on Windows WDDM).
     blocking_events: std::sync::Mutex<Vec<Handle>>,
+    /// Pre-allocated pinned host bounce page (`SMALL_TRANSFER_STAGING_BYTES`)
+    /// for small synchronous uploads/downloads on `context.transfer`.
+    small_transfer_staging: std::sync::Mutex<Option<SmallTransferStaging>>,
     /// Where the device's memory is the host's, what the driver holds for
     /// the process outside its resident set: each allocation below adds
     /// itself as it is made and takes itself off as it is freed (device
@@ -570,6 +587,7 @@ impl Context {
             ordinal,
             transfer: std::ptr::null_mut(),
             blocking_events: std::sync::Mutex::new(Vec::new()),
+            small_transfer_staging: std::sync::Mutex::new(None),
             driver_memory: OnceLock::new(),
             own_entry: OnceLock::new(),
             stack: stack_growth(ordinal),
@@ -584,13 +602,18 @@ impl Context {
             let _current = context.enter()?;
             let mut stream = std::ptr::null_mut();
             unsafe { context.driver.check((context.driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING), "transfer stream creation")? };
-            // Pre-warm blocking sync events while the context is idle so
-            // runtime uploads/downloads/waits never call `cuEventCreate` or
-            // `cuEventDestroy_v2` during host-gated flights.
+            // Pre-warm blocking sync events and one pinned staging page while
+            // the context is idle so runtime uploads/downloads/waits never call
+            // `cuEventCreate` / `cuEventDestroy_v2` or allocate transient
+            // unpinned staging during active flights.
             let mut events = Vec::with_capacity(2);
             for _ in 0..2 {
                 let mut event = std::ptr::null_mut();
-                if unsafe { (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC) } == 0 && !event.is_null() {
+                if unsafe {
+                    (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC | EVENT_DISABLE_TIMING)
+                } == 0
+                    && !event.is_null()
+                {
                     events.push(event);
                 }
             }
@@ -598,15 +621,33 @@ impl Context {
                 .blocking_events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
+            let mut staging_ptr = std::ptr::null_mut();
+            let staging = if unsafe {
+                (context.driver.allocate_host)(&mut staging_ptr, SMALL_TRANSFER_STAGING_BYTES)
+            } == 0
+                && !staging_ptr.is_null()
+            {
+                Some(SmallTransferStaging {
+                    ptr: staging_ptr.cast::<u8>(),
+                    len: SMALL_TRANSFER_STAGING_BYTES,
+                })
+            } else {
+                None
+            };
+            *context
+                .small_transfer_staging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = staging;
             stream
         };
         context.raise_stack(RESERVED_STACK_BYTES)?;
         Ok(Arc::new(context))
     }
 
-    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC` handle for this context,
-    /// creating one only on pool miss. Caller must have already entered this
-    /// context and must return the handle via [`Self::release_blocking_event`].
+    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING`
+    /// handle for this context, creating one only on pool miss. Caller must
+    /// have already entered this context and must return the handle via
+    /// [`Self::release_blocking_event`].
     fn acquire_blocking_event(&self, what: &'static str) -> Result<Handle, DriverError> {
         if let Some(event) = self
             .blocking_events
@@ -617,7 +658,12 @@ impl Context {
             return Ok(event);
         }
         let mut event = std::ptr::null_mut();
-        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        unsafe {
+            self.driver.check(
+                (self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC | EVENT_DISABLE_TIMING),
+                what,
+            )?
+        };
         Ok(event)
     }
 
@@ -945,7 +991,12 @@ impl DropInChange for ContextInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        if !self.transfer.is_null() || !blocking_events.is_empty() {
+        let small_transfer_staging = self
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if !self.transfer.is_null() || !blocking_events.is_empty() || small_transfer_staging.is_some() {
             if let Ok(_current) = self.enter() {
                 for event in blocking_events {
                     if !event.is_null() {
@@ -957,6 +1008,11 @@ impl DropInChange for ContextInner {
                 if !self.transfer.is_null() {
                     unsafe {
                         (self.driver.stream_destroy)(self.transfer);
+                    }
+                }
+                if let Some(staging) = small_transfer_staging {
+                    unsafe {
+                        (self.driver.free_host)(staging.ptr.cast());
                     }
                 }
             }
@@ -1964,35 +2020,60 @@ fn transfer_and_sync(
     )
 }
 
-/// Upper byte bound for synchronous inline host-to-device uploads via
-/// `cuMemcpyHtoD_v2`. Tiny control-word writes (such as a 12-byte grid header
-/// or 4-byte window index) come from unpinned host slices and fit inside the
-/// driver's inline copy path without allocating async staging or recording a
-/// transfer-stream event on WDDM. Because every stream this backend creates is
-/// `CU_STREAM_NON_BLOCKING`, stream-0 `cuMemcpyHtoD_v2` never synchronizes
-/// against compute, fill, or transfer streams.
-pub(crate) const SMALL_SYNC_UPLOAD_BYTES: usize = 64;
+/// Upper byte bound for small synchronous host/device transfers that bounce
+/// through [`ContextInner::small_transfer_staging`] on `context.transfer`.
+///
+/// Covers record tables (8..=64+ bytes), slab address tables, grid headers
+/// (12 bytes), window indices (4 bytes), and small parameter uploads/downloads
+/// without per-call driver unpinned-staging allocations on WDDM.
+///
+/// Crucially, `upload` NEVER uses legacy stream-0 `cuMemcpyHtoD_v2`: per the
+/// CUDA Driver API synchronization rules, `cuMemcpyHtoD_v2` from pageable host
+/// memory (`<= 64 KB`) returns as soon as the host slice is copied into the
+/// driver's staging buffer—BEFORE the DMA lands in device memory. Because every
+/// stream in this backend is `CU_STREAM_NON_BLOCKING` (never ordered with
+/// stream 0), a subsequent kernel on `device.stream` can read uninitialized or
+/// stale bytes (such as an 8-byte record table pointer) and fault with
+/// `CUDA_ERROR_ILLEGAL_ADDRESS (700)`. Routing every upload through
+/// `cuMemcpyHtoDAsync_v2` on `context.transfer` followed by `cuEventRecord` +
+/// `cuEventSynchronize` guarantees device-memory visibility to every stream
+/// before `upload` returns.
+pub(crate) const SMALL_TRANSFER_STAGING_BYTES: usize = 4096;
 
-pub(crate) fn use_sync_small_upload(bytes: usize) -> bool {
-    bytes > 0 && bytes <= SMALL_SYNC_UPLOAD_BYTES
+pub(crate) fn use_pinned_transfer_staging(bytes: usize) -> bool {
+    bytes > 0 && bytes <= SMALL_TRANSFER_STAGING_BYTES
 }
 
-/// Synchronous host copy into device memory at `pointer`: tiny host writes
-/// (`<= SMALL_SYNC_UPLOAD_BYTES`) use synchronous `cuMemcpyHtoD_v2` to avoid
-/// unpinned async staging and event overhead on WDDM; larger uploads run on
-/// the context's non-blocking transfer stream (`transfer_and_sync`). Callers
-/// hold the destination's access fence, so no queued launch still reads or
-/// writes it.
+/// Synchronous host copy into device memory at `pointer`, on the context's
+/// non-blocking transfer stream (`transfer_and_sync`): small uploads
+/// (`<= SMALL_TRANSFER_STAGING_BYTES`) bounce through the context's
+/// pre-allocated pinned staging page to avoid per-call unpinned staging
+/// allocations on WDDM while guaranteeing device completion before returning.
+/// Callers hold the destination's access fence, so no queued launch still reads
+/// or writes it.
 pub(crate) fn upload(context: &Context, pointer: u64, bytes: &[u8]) -> Result<(), DriverError> {
     if bytes.is_empty() {
         return Ok(());
     }
-    if use_sync_small_upload(bytes.len()) {
-        let _current = context.enter()?;
-        return context.driver.check(
-            unsafe { (context.driver.memcpy_htod)(pointer, bytes.as_ptr().cast(), bytes.len()) },
-            "upload",
-        );
+    if use_pinned_transfer_staging(bytes.len()) {
+        let staging_guard = context
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(staging) = staging_guard.as_ref() {
+            debug_assert!(bytes.len() <= staging.len);
+            // SAFETY: `staging_guard` serializes access to `staging.ptr` across
+            // both the copy and `transfer_and_sync` (which synchronizes
+            // `context.transfer` before returning), and `bytes.len() <= staging.len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len());
+            }
+            return transfer_and_sync(context, "upload", "upload synchronization", || unsafe {
+                context
+                    .enqueue()
+                    .upload_async(pointer, staging.ptr.cast(), bytes.len(), context.transfer)
+            });
+        }
     }
     transfer_and_sync(context, "upload", "upload synchronization", || unsafe {
         context
@@ -2017,7 +2098,10 @@ pub(crate) fn zero(context: &Context, pointer: u64, bytes: usize) -> Result<(), 
 
 /// Synchronous device-to-host copy from `pointer`, on the context's
 /// non-blocking transfer stream: it waits for nothing but itself (callers
-/// hold the producer's access fence).
+/// hold the producer's access fence). Small downloads
+/// (`<= SMALL_TRANSFER_STAGING_BYTES`) bounce through the context's
+/// pre-allocated pinned staging page to avoid per-call unpinned staging
+/// allocations on WDDM.
 pub(crate) fn download(
     context: &Context,
     pointer: u64,
@@ -2025,6 +2109,27 @@ pub(crate) fn download(
 ) -> Result<(), DriverError> {
     if bytes.is_empty() {
         return Ok(());
+    }
+    if use_pinned_transfer_staging(bytes.len()) {
+        let staging_guard = context
+            .small_transfer_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(staging) = staging_guard.as_ref() {
+            debug_assert!(bytes.len() <= staging.len);
+            transfer_and_sync(context, "download", "download synchronization", || unsafe {
+                context
+                    .enqueue()
+                    .download_async(staging.ptr.cast(), pointer, bytes.len(), context.transfer)
+            })?;
+            // SAFETY: `transfer_and_sync` waited for `download_async` to
+            // complete into `staging.ptr`, `staging_guard` serializes access,
+            // and `bytes.len() <= staging.len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(staging.ptr, bytes.as_mut_ptr(), bytes.len());
+            }
+            return Ok(());
+        }
     }
     transfer_and_sync(context, "download", "download synchronization", || unsafe {
         context
@@ -2238,12 +2343,29 @@ impl WordOperation {
 /// DAG frontier state for [`Graph`]: tracks every current sink node (no
 /// outgoing edges yet), the most recent non-kernel barrier (so every root
 /// kernel after it still waits for it), the barrier added since the last
-/// kernel node, and whether that barrier included a wait.
+/// kernel node, the single direct kernel root of the current open segment,
+/// and whether the latest barrier included a wait.
 struct GraphFrontier {
     frontier: Vec<Handle>,
     barrier: Option<Handle>,
     since: Option<Handle>,
+    /// First kernel node placed at graph entry (`barrier == None`) or directly
+    /// after `barrier`.
+    ///
+    /// Anchoring subsequent barrier-root kernels onto `segment_root` prevents
+    /// direct multi-kernel fan-out off non-kernel barriers (such as
+    /// `BatchMemOp(WAIT_VALUE_32)` or `Memcpy`), while preserving full
+    /// kernel-to-kernel DAG concurrency before the graph's first wait barrier
+    /// (such as `routed_stage_host` ∥ `DecodeHits` + `Shared Expert`).
+    segment_root: Option<Handle>,
     gated: bool,
+    /// Set once the graph records any wait barrier (`WAIT_VALUE_32` or a
+    /// host-gated external kernel). Every node after a wait barrier chains
+    /// linearly onto the compute stream's single hardware queue
+    /// (`frontier.len() <= 1`, preserving `Edge::Programmatic`), guaranteeing
+    /// zero auxiliary CUDA hardware compute queues are ever blocked behind an
+    /// unresolved `WAIT_VALUE_32` inside the graph (BUG-047).
+    seen_wait: bool,
 }
 
 impl GraphFrontier {
@@ -2252,7 +2374,9 @@ impl GraphFrontier {
             frontier: Vec::new(),
             barrier: None,
             since: None,
+            segment_root: None,
             gated: false,
+            seen_wait: false,
         }
     }
 
@@ -2265,16 +2389,42 @@ impl GraphFrontier {
         self.frontier.push(raw);
         self.barrier = Some(raw);
         self.since = Some(raw);
+        self.segment_root = None;
         self.gated |= is_wait;
+        self.seen_wait |= is_wait;
+    }
+
+    /// Transition the frontier into post-wait linear mode without inserting a
+    /// separate non-kernel barrier node (for host-gated kernel waits such as
+    /// `TimelineNode::Park`). The next kernel consumes every current sink as a
+    /// completion dependency and all subsequent kernels chain linearly onto a
+    /// single hardware compute queue (`frontier.len() <= 1`).
+    fn mark_wait_barrier(&mut self) {
+        self.segment_root = None;
+        self.gated = true;
+        self.seen_wait = true;
     }
 
     /// Compute `(programmatic, predecessors)` for a kernel node without
     /// mutating state so driver failures leave the DAG unchanged.
     fn kernel_plan(&self, edge: Edge, after: &[Handle]) -> (bool, Vec<Handle>) {
-        let mut predecessors = Vec::with_capacity(after.len() + usize::from(self.since.is_some() || self.barrier.is_some()));
+        if self.seen_wait {
+            let predecessors = self.frontier.clone();
+            let programmatic =
+                edge == Edge::Programmatic && predecessors.len() == 1 && !self.gated && self.since.is_none();
+            return (programmatic, predecessors);
+        }
+        let mut predecessors = Vec::with_capacity(
+            after.len() + usize::from(self.since.is_some() || self.barrier.is_some() || self.segment_root.is_some()),
+        );
         for &handle in after {
             if !predecessors.contains(&handle) {
                 predecessors.push(handle);
+            }
+        }
+        if predecessors.is_empty() {
+            if let Some(root) = self.segment_root {
+                predecessors.push(root);
             }
         }
         // Programmatic dependent launch is only safe on a single direct kernel
@@ -2298,6 +2448,11 @@ impl GraphFrontier {
     fn commit_kernel(&mut self, raw: Handle, predecessors: &[Handle]) {
         self.gated = false;
         self.since = None;
+        if self.segment_root.is_none()
+            && self.barrier.is_none_or(|barrier| predecessors.contains(&barrier))
+        {
+            self.segment_root = Some(raw);
+        }
         self.frontier.retain(|handle| !predecessors.contains(handle));
         self.frontier.push(raw);
     }
@@ -2585,8 +2740,8 @@ impl Graph {
 
     /// Add a `NativeGraphPlan` kernel node after intra-kernel predecessors
     /// `after` (indexing `self.nodes`) and explicit DAG predecessors
-    /// `external_deps`, without consulting or mutating global `GraphFrontier`
-    /// barriers.
+    /// `external_deps`, preserving caller-declared cross-lane DAG edges without
+    /// consulting or mutating global `GraphFrontier` barriers.
     pub fn push_kernel_deps(
         &mut self,
         node: &KernelNodeParams,
@@ -2728,8 +2883,15 @@ impl Graph {
         let word = operation.of(address, value);
         let (raw, _id) = self.add_batch_mem_op_node_raw(&[word], &dependencies)?;
         self.operations.push(raw);
-        self.dag.commit_barrier(raw, operation == WordOperation::Wait);
+        self.dag.commit_barrier(raw, matches!(operation, WordOperation::Wait | WordOperation::WaitEq));
         Ok(())
+    }
+
+    /// Mark the graph frontier as having entered a host-gated wait (such as an
+    /// in-kernel spinning `TimelineNode::Park`), sealing any pre-wait segment
+    /// and linearizing all subsequent kernel nodes onto a single hardware queue.
+    pub fn mark_wait_barrier(&mut self) {
+        self.dag.mark_wait_barrier();
     }
 
     /// Add a kernel node after the nodes `after` names (by order of
@@ -2767,11 +2929,11 @@ impl Graph {
 
     /// Add an external kernel node (`cuGraphAddKernelNode_v2`) as a DAG barrier
     /// after every current sink.
-    pub fn push_raw_kernel(&mut self, node: &KernelNodeParams) -> Result<Handle, DriverError> {
+    pub fn push_raw_kernel(&mut self, node: &KernelNodeParams, host_gated: bool) -> Result<Handle, DriverError> {
         let dependencies = self.dag.barrier_dependencies().to_vec();
         let (raw, _id) = self.add_kernel_node_raw(node, &dependencies, None)?;
         self.external_ops.push(raw);
-        self.dag.commit_barrier(raw, false);
+        self.dag.commit_barrier(raw, host_gated);
         Ok(raw)
     }
 
@@ -3732,14 +3894,20 @@ mod tests {
         );
 
         let mut dag = GraphFrontier::new();
-        // Two independent parallel kernel branches.
+        // First root kernel at graph entry anchors `segment_root`; subsequent
+        // independent roots (`after = &[]`) chain off `k1` (keeping a single
+        // entry kernel root while allowing parallel branches off `k1`).
         let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
         assert!(!prog && preds.is_empty());
         dag.commit_kernel(k1, &preds);
         let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
-        assert!(!prog && preds.is_empty());
+        assert!(!prog && preds == vec![k1]);
         dag.commit_kernel(k2, &preds);
-        assert_eq!(dag.barrier_dependencies(), &[k1, k2]);
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog && preds == vec![k1]);
+        let k2b = handle(14);
+        dag.commit_kernel(k2b, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k2, k2b]);
 
         // An event barrier waits on ALL current sinks, then becomes the sole sink.
         dag.commit_barrier(e1, false);
@@ -3755,44 +3923,138 @@ mod tests {
         assert_eq!(dag.since, Some(e1));
 
         // Programmatic kernel after k2 with non-wait `since = Some(e1)` does NOT
-        // wait on `e1`, so `e1` stays in the frontier beside `k3`.
+        // wait on `e1`, so `e1` stays in the frontier beside `k3` and does NOT
+        // claim `segment_root` (subsequent barrier-root kernels still wait on `e1`).
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k2]);
         assert!(prog);
         assert_eq!(preds, vec![k2]);
         dag.commit_kernel(k3, &preds);
         assert_eq!(dag.barrier_dependencies(), &[e1, k3]);
+        assert_eq!(dag.segment_root, None);
 
-        // A wait barrier consumes both sinks and sets `gated`, forcing even a
-        // programmatic kernel to wait on `after` union `w1`.
+        // First barrier-root kernel after `e1` still waits on `e1` (NOT `k3`)
+        // and becomes `segment_root`; a second barrier-root kernel chains off it.
+        let (k3a, k3b) = (handle(15), handle(16));
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(!prog);
+        assert_eq!(preds, vec![e1]);
+        dag.commit_kernel(k3a, &preds);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
+        assert!(prog);
+        assert_eq!(preds, vec![k3a]);
+        dag.commit_kernel(k3b, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k3, k3b]);
+
+        // A wait barrier consumes all sinks, sets `gated`, and transitions
+        // subsequent segments to single-chain post-wait linearization (`seen_wait`).
         dag.commit_barrier(w1, true);
         assert_eq!(dag.barrier_dependencies(), &[w1]);
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k3]);
         assert!(!prog);
-        assert_eq!(preds, vec![k3, w1]);
+        assert_eq!(preds, vec![w1]);
         dag.commit_kernel(k4, &preds);
         assert_eq!(dag.barrier_dependencies(), &[k4]);
 
         dag.commit_barrier(e2, false);
         assert_eq!(dag.barrier_dependencies(), &[e2]);
 
-        // Multiple independent root kernels after a barrier MUST all follow the barrier.
-        let (k5, k6, k7) = (handle(8), handle(9), handle(10));
+        // Post-wait kernels chain linearly (`e2 -> k5 -> k6 -> k7 -> k8`) while
+        // preserving `Edge::Programmatic` between consecutive kernels so zero
+        // auxiliary hardware queues can ever block behind `w1`.
+        let (k5, k6, k7, k8) = (handle(8), handle(9), handle(10), handle(11));
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
         assert!(!prog);
         assert_eq!(preds, vec![e2]);
         dag.commit_kernel(k5, &preds);
         let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[]);
-        assert!(!prog);
-        assert_eq!(preds, vec![e2]);
+        assert!(prog);
+        assert_eq!(preds, vec![k5]);
         dag.commit_kernel(k6, &preds);
-        assert_eq!(dag.barrier_dependencies(), &[k5, k6]);
-
-        // A multi-predecessor fan-in join never uses programmatic edges.
-        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k5, k6]);
-        assert!(!prog);
-        assert_eq!(preds, vec![k5, k6]);
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k5]);
+        assert!(prog);
+        assert_eq!(preds, vec![k6]);
         dag.commit_kernel(k7, &preds);
         assert_eq!(dag.barrier_dependencies(), &[k7]);
+
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k6, k7]);
+        assert!(prog);
+        assert_eq!(preds, vec![k7]);
+        dag.commit_kernel(k8, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k8]);
+    }
+
+    #[test]
+    fn graph_frontier_linearizes_independent_successors_after_mark_wait_barrier() {
+        let handle = |n: usize| n as Handle;
+        let (k1, k2, k3, k_park, k_post1, k_post2, k_post3) = (
+            handle(1),
+            handle(2),
+            handle(3),
+            handle(4),
+            handle(5),
+            handle(6),
+            handle(7),
+        );
+
+        // Pre-wait fork: k1 -> (k2 || k3), then mark_wait_barrier() for a
+        // host-gated spinning park kernel.
+        let mut dag = GraphFrontier::new();
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog && preds.is_empty());
+        dag.commit_kernel(k1, &preds);
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[k1]);
+        assert!(!prog && preds == vec![k1]);
+        dag.commit_kernel(k2, &preds);
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[k1]);
+        assert!(!prog && preds == vec![k1]);
+        dag.commit_kernel(k3, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k2, k3]);
+
+        dag.mark_wait_barrier();
+        // The parking kernel waits to completion on ALL current pre-wait sinks.
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k2]);
+        assert!(!prog);
+        assert_eq!(preds, vec![k2, k3]);
+        dag.commit_kernel(k_park, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_park]);
+
+        // Independent successors after the park kernel linearize onto a single
+        // hardware compute queue rather than forking off `k_park` or rooting.
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k_park]);
+        assert!(prog);
+        assert_eq!(preds, vec![k_park]);
+        dag.commit_kernel(k_post1, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_post1]);
+
+        let (prog, preds) = dag.kernel_plan(Edge::Programmatic, &[k_park]);
+        assert!(prog);
+        assert_eq!(preds, vec![k_post1]);
+        dag.commit_kernel(k_post2, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_post2]);
+
+        let (prog, preds) = dag.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog);
+        assert_eq!(preds, vec![k_post2]);
+        dag.commit_kernel(k_post3, &preds);
+        assert_eq!(dag.barrier_dependencies(), &[k_post3]);
+
+        // Single-sink pre-wait case: `mark_wait_barrier` also blocks
+        // programmatic overlap into the parking kernel itself (`gated = true`).
+        let mut single = GraphFrontier::new();
+        let (_, preds) = single.kernel_plan(Edge::Complete, &[]);
+        single.commit_kernel(k1, &preds);
+        single.mark_wait_barrier();
+        let (prog, preds) = single.kernel_plan(Edge::Programmatic, &[k1]);
+        assert!(!prog);
+        assert_eq!(preds, vec![k1]);
+        single.commit_kernel(k_park, &preds);
+        let (prog, preds) = single.kernel_plan(Edge::Complete, &[]);
+        assert!(!prog && preds == vec![k_park]);
+        single.commit_kernel(k_post1, &preds);
+        let (prog, preds) = single.kernel_plan(Edge::Complete, &[k_park]);
+        assert!(!prog && preds == vec![k_post1]);
+        single.commit_kernel(k_post2, &preds);
+        assert_eq!(single.barrier_dependencies(), &[k_post2]);
     }
 
     #[test]

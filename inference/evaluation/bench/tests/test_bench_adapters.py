@@ -364,3 +364,60 @@ def test_magnitude_passes_all_target_files_including_engram_shards(artifact_path
     argv = make("magnitude", artifact_path, tmp_path, sharded).argv(1234, 8192, 1, tmp_path)
     models = [argv[i + 1] for i, token in enumerate(argv) if token == "--model"]
     assert models == [str(artifact_path), str(engram)]
+
+
+async def test_magnitude_wait_ready_waits_for_host_backing(artifact_path, tmp_path, acquisition, monkeypatch):
+    from types import SimpleNamespace
+    from magnitude_bench.adapters import native as native_mod
+
+    adapter = make("magnitude", artifact_path, tmp_path, acquisition)
+    monkeypatch.setattr(native_mod, "HOST_BACKING_POLL_SECONDS", 0.005)
+    monkeypatch.setattr(native_mod, "HOST_BACKING_TIMEOUT_SECONDS", 0.2)
+
+    engine = SimpleNamespace(process=SimpleNamespace(returncode=None), log=tmp_path / "engine.log")
+
+    def obs(experts):
+        return {"census": {"serving": {"experts": experts}}}
+
+    # Polls until host.backing transitions True -> False.
+    sequence = iter([
+        obs({"host": {"slots": 0, "ceiling": 128, "bytes": 0, "backing": True}}),
+        obs({"host": {"slots": 64, "ceiling": 128, "bytes": 1024, "backing": True}}),
+        obs({"host": {"slots": 128, "ceiling": 128, "bytes": 2048, "backing": False}}),
+    ])
+    calls = 0
+
+    async def fake_observe(_engine):
+        nonlocal calls
+        calls += 1
+        return next(sequence)
+
+    monkeypatch.setattr(adapter, "memory_observation", fake_observe)
+    await adapter.wait_ready(engine)
+    assert calls == 3
+
+    # Returns immediately when experts is None, host is None, or older binaries omit `backing`.
+    for payload in (obs(None), obs({"host": None}), obs({"host": {"slots": 10, "ceiling": 128, "bytes": 100}})):
+        calls = 0
+
+        async def once(_engine, _payload=payload):
+            nonlocal calls
+            calls += 1
+            return _payload
+
+        monkeypatch.setattr(adapter, "memory_observation", once)
+        await adapter.wait_ready(engine)
+        assert calls == 1
+
+    # Fails fast if the engine process exits while awaiting host backing.
+    exited = SimpleNamespace(process=SimpleNamespace(returncode=1), log=tmp_path / "engine.log")
+    with pytest.raises(RuntimeError, match="exited while awaiting host backing"):
+        await adapter.wait_ready(exited)
+
+    # Times out cleanly if host backing never completes.
+    async def stuck(_engine):
+        return obs({"host": {"slots": 0, "ceiling": 128, "bytes": 0, "backing": True}})
+
+    monkeypatch.setattr(adapter, "memory_observation", stuck)
+    with pytest.raises(TimeoutError):
+        await adapter.wait_ready(engine)

@@ -388,13 +388,101 @@ fn advance_chunk_sequential_transposed<A: Dense>(
     }
 }
 
+const WY_CHUNK: usize = 32;
+const WY_CHUNK_SQ: usize = WY_CHUNK * WY_CHUNK;
+
+/// Reusable per-worker workspace for [`advance_wy_transposed`], carved from
+/// `gated_delta_chunk_scan`'s persistent page-aligned `shared` buffer so the
+/// chunkwise WY buffers never sit on a worker thread's stack (keeping every
+/// frame well below `seismic_threads::FRAME_BYTES`) and avoid per-call zeroing
+/// or heap allocation.
+///
+/// Every buffer is written before read on every chunk: `q_buf`/`k_buf`/`v_buf`
+/// by Step 1, `decay_mat` by Step 2, `qk_g`/`a_mat` by Step 3 (`beta = 0.0`),
+/// `a_mat_f64`/`t_mat`/`t_b`/`t_bg` by Step 4, `w_k`/`u_corr` by Step 5
+/// (`beta = 0.0`), and `o_buf` by Step 6 (`beta = 0.0`).
+struct WyWorkspace<'w> {
+    decay_mat: &'w mut [[f64; WY_CHUNK]; WY_CHUNK],
+    a_mat_f64: &'w mut [[f64; WY_CHUNK]; WY_CHUNK],
+    t_mat: &'w mut [[f64; WY_CHUNK]; WY_CHUNK],
+    a_mat: &'w mut [f32],
+    t_b: &'w mut [f32],
+    t_bg: &'w mut [f32],
+    qk_g: &'w mut [f32],
+    q_buf: &'w mut [f32],
+    k_buf: &'w mut [f32],
+    w_k: &'w mut [f32],
+    v_buf: &'w mut [f32],
+    u_corr: &'w mut [f32],
+    o_buf: &'w mut [f32],
+}
+
+impl<'w> WyWorkspace<'w> {
+    /// Byte size matching `gated_delta_chunk_scan`'s `shared_bytes` declaration
+    /// in `recurrent.seismic`: `3 * 32^2` `f64`s + `4 * 32^2` `f32`s +
+    /// `3 * 32 * (w + nr_pad)` `f32`s.
+    #[inline(always)]
+    const fn bytes_needed(w: usize, nr_pad: usize) -> usize {
+        (3 * WY_CHUNK * (w + nr_pad) + 10 * WY_CHUNK_SQ) * 4
+    }
+
+    #[inline(always)]
+    fn from_bytes(bytes: &'w mut [u8], w: usize, nr_pad: usize) -> Self {
+        let needed = Self::bytes_needed(w, nr_pad);
+        assert!(
+            bytes.len() >= needed,
+            "WY workspace needs {needed} bytes for w={w}, nr_pad={nr_pad}; got {}",
+            bytes.len()
+        );
+        let f64_bytes = 3 * std::mem::size_of::<[[f64; WY_CHUNK]; WY_CHUNK]>();
+        let (f64_raw, f32_raw) = bytes[..needed].split_at_mut(f64_bytes);
+        // SAFETY: every bit pattern is a valid `f64`; `align_to_mut` yields
+        // only 8-byte aligned matrices and we assert zero leading/trailing slack.
+        let (head, mats, tail) = unsafe { f64_raw.align_to_mut::<[[f64; WY_CHUNK]; WY_CHUNK]>() };
+        assert!(
+            head.is_empty() && tail.is_empty() && mats.len() == 3,
+            "WY workspace f64 region must be 8-byte aligned"
+        );
+        let [decay_mat, a_mat_f64, t_mat] = mats else {
+            unreachable!("length verified to be 3 above");
+        };
+
+        let f32s = seismic::cpu::tensor::floats(f32_raw, 4 * WY_CHUNK_SQ + 3 * WY_CHUNK * (w + nr_pad));
+        let (a_mat, rest) = f32s.split_at_mut(WY_CHUNK_SQ);
+        let (t_b, rest) = rest.split_at_mut(WY_CHUNK_SQ);
+        let (t_bg, rest) = rest.split_at_mut(WY_CHUNK_SQ);
+        let (qk_g, rest) = rest.split_at_mut(WY_CHUNK_SQ);
+        let (q_buf, rest) = rest.split_at_mut(WY_CHUNK * w);
+        let (k_buf, rest) = rest.split_at_mut(WY_CHUNK * w);
+        let (w_k, rest) = rest.split_at_mut(WY_CHUNK * w);
+        let (v_buf, rest) = rest.split_at_mut(WY_CHUNK * nr_pad);
+        let (u_corr, o_buf) = rest.split_at_mut(WY_CHUNK * nr_pad);
+        Self {
+            decay_mat,
+            a_mat_f64,
+            t_mat,
+            a_mat,
+            t_b,
+            t_bg,
+            qk_g,
+            q_buf,
+            k_buf,
+            w_k,
+            v_buf,
+            u_corr,
+            o_buf,
+        }
+    }
+}
+
 /// Chunkwise WY advance for Gated DeltaNet (`decays == 1`, `w <= 256`,
 /// `rows.len() <= 128`): advances transposed state `s_t[w][nr_pad]`
 /// (`s_t[d * nr_pad + r]`) across `lo..hi` in 32-token chunks using compact
 /// strides (`w`, `nr_pad`), strictly causal AVX-512 `sgemm_lower_nn` for
-/// triangular Steps 5 & 7, and exact F32 `sgemm_nn` / `sgemm_nt`, with zero
-/// heap allocation. Falls back to [`advance_chunk_sequential_transposed`] on
-/// any chunk whose `f64` cumulative decays or WY factors would underflow into
+/// triangular Steps 5 & 7, and exact F32 `sgemm_nn` / `sgemm_nt`, backed by
+/// the caller's reusable per-worker [`WyWorkspace`] (zero heap allocation and
+/// minimal stack footprint). Falls back to [`advance_chunk_sequential_transposed`]
+/// on any chunk whose `f64` cumulative decays or WY factors would underflow into
 /// IEEE subnormals or `+0` in F32.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -406,11 +494,11 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
     hi: usize,
     s_t: &mut [f32],
     nr_pad: usize,
+    ws: &mut WyWorkspace<'_>,
     prologue: &mut P,
 ) {
     use seismic::cpu::gemm::{sgemm_lower_nn, sgemm_nn, sgemm_nt, sgemm_tn};
 
-    const CHUNK: usize = 32;
     const MAX_W: usize = 256;
     const MAX_NR: usize = 128;
     let w = r.width;
@@ -419,24 +507,9 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
     debug_assert_eq!(nr_pad, (nr + 15) & !15);
     debug_assert!(s_t.len() >= w * nr_pad);
 
-    let mut q_buf = [0.0f32; CHUNK * MAX_W];
-    let mut k_buf = [0.0f32; CHUNK * MAX_W];
-    let mut v_buf = [0.0f32; CHUNK * MAX_NR];
-    let mut beta_buf = [0.0f32; CHUNK];
-    let mut decay_buf = [0.0f32; CHUNK];
-
-    let mut decay_mat = [[0.0f64; CHUNK]; CHUNK];
-    let mut decay_from_start = [0.0f64; CHUNK];
-    let mut a_mat = [0.0f32; CHUNK * CHUNK];
-    let mut a_mat_f64 = [[0.0f64; CHUNK]; CHUNK];
-    let mut t_mat = [[0.0f64; CHUNK]; CHUNK];
-    let mut t_b = [0.0f32; CHUNK * CHUNK];
-    let mut t_bg = [0.0f32; CHUNK * CHUNK];
-    let mut qk_g = [0.0f32; CHUNK * CHUNK];
-
-    let mut w_k = [0.0f32; CHUNK * MAX_W];
-    let mut u_corr = [0.0f32; CHUNK * MAX_NR];
-    let mut o_buf = [0.0f32; CHUNK * MAX_NR];
+    let mut beta_buf = [0.0f32; WY_CHUNK];
+    let mut decay_buf = [0.0f32; WY_CHUNK];
+    let mut decay_from_start = [0.0f64; WY_CHUNK];
 
     #[inline(always)]
     fn loses_f32_normal(v: f64) -> bool {
@@ -446,19 +519,19 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
 
     let mut chunk_lo = lo;
     while chunk_lo < hi {
-        let orig_c_len = (hi - chunk_lo).min(CHUNK);
+        let orig_c_len = (hi - chunk_lo).min(WY_CHUNK);
 
         // 1. Gather chunk inputs with compact strides (`w`, `nr_pad`) so L1D
         //    footprint scales with `w` (e.g. 128 -> 16 KB/buf instead of 32 KB).
         //    Also record each row's key magnitude envelope `[k_min_nz, k_max]`
         //    so pre-scaled contractions in Step 5 (`t_bg * k`) and Step 8
         //    (`decay_mat[last][i] * k[i]`) are checked in `f64` before F32 narrowing.
-        let mut k_min_nz = [f64::INFINITY; CHUNK];
-        let mut k_max = [0.0f64; CHUNK];
+        let mut k_min_nz = [f64::INFINITY; WY_CHUNK];
+        let mut k_max = [0.0f64; WY_CHUNK];
         for t in 0..orig_c_len {
             let inp = prologue.row(chunk_lo + t);
-            q_buf[t * w..(t + 1) * w].copy_from_slice(&inp.query[..w]);
-            k_buf[t * w..(t + 1) * w].copy_from_slice(&inp.key[..w]);
+            ws.q_buf[t * w..(t + 1) * w].copy_from_slice(&inp.query[..w]);
+            ws.k_buf[t * w..(t + 1) * w].copy_from_slice(&inp.key[..w]);
             let mut row_min = f64::INFINITY;
             let mut row_max = 0.0f64;
             for &kv in &inp.key[..w] {
@@ -478,7 +551,7 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
             }
             k_min_nz[t] = row_min;
             k_max[t] = row_max;
-            let v_dst = &mut v_buf[t * nr_pad..(t + 1) * nr_pad];
+            let v_dst = &mut ws.v_buf[t * nr_pad..(t + 1) * nr_pad];
             v_dst[..nr].copy_from_slice(&inp.value[..nr]);
             v_dst[nr..nr_pad].fill(0.0);
             beta_buf[t] = inp.beta;
@@ -497,21 +570,24 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
             t_ex = 0;
         } else {
             'decay_scan: for i in 0..orig_c_len {
-                decay_mat[i][i] = 1.0;
+                ws.decay_mat[i][i] = 1.0;
                 let d_i = decay_buf[i] as f64;
                 if loses_f32_normal(d_i) {
                     t_ex = i;
                     break 'decay_scan;
                 }
-                for j in 0..i {
-                    let prod = decay_mat[i - 1][j] * d_i;
-                    decay_mat[i][j] = prod;
-                    if loses_f32_normal(prod) {
-                        t_ex = i;
-                        break 'decay_scan;
+                if i > 0 {
+                    let (prev, curr) = ws.decay_mat.split_at_mut(i);
+                    for (dst, &prev_val) in curr[0][..i].iter_mut().zip(&prev[i - 1][..i]) {
+                        let prod = prev_val * d_i;
+                        *dst = prod;
+                        if loses_f32_normal(prod) {
+                            t_ex = i;
+                            break 'decay_scan;
+                        }
                     }
                 }
-                let ds = d0 * decay_mat[i][0];
+                let ds = d0 * ws.decay_mat[i][0];
                 decay_from_start[i] = ds;
                 if loses_f32_normal(ds) {
                     t_ex = i;
@@ -525,8 +601,8 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
         //        to `+0` in F32 and bypass the sequential fallback.
         let mut wy_len = t_ex;
         if wy_len > 0 {
-            sgemm_nt(wy_len, wy_len, w, 1.0, &q_buf, w, &k_buf, w, 0.0, &mut qk_g, CHUNK);
-            sgemm_nt(wy_len, wy_len, w, 1.0, &k_buf, w, &k_buf, w, 0.0, &mut a_mat, CHUNK);
+            sgemm_nt(wy_len, wy_len, w, 1.0, ws.q_buf, w, ws.k_buf, w, 0.0, ws.qk_g, WY_CHUNK);
+            sgemm_nt(wy_len, wy_len, w, 1.0, ws.k_buf, w, ws.k_buf, w, 0.0, ws.a_mat, WY_CHUNK);
             let mut t_sub = wy_len;
             'wy_scan: for i in 0..wy_len {
                 if !k_max[i].is_finite() {
@@ -535,8 +611,8 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
                 }
                 let bi = beta_buf[i] as f64;
                 for j in 0..=i {
-                    let d_ij = decay_mat[i][j];
-                    let qk_f64 = qk_g[i * CHUNK + j] as f64 * d_ij;
+                    let d_ij = ws.decay_mat[i][j];
+                    let qk_f64 = ws.qk_g[i * WY_CHUNK + j] as f64 * d_ij;
                     if loses_f32_normal(qk_f64)
                         || (k_min_nz[j].is_finite()
                             && (loses_f32_normal(d_ij * k_min_nz[j])
@@ -545,32 +621,34 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
                         t_sub = i;
                         break 'wy_scan;
                     }
-                    qk_g[i * CHUNK + j] = qk_f64 as f32;
+                    ws.qk_g[i * WY_CHUNK + j] = qk_f64 as f32;
                     if j < i {
                         let bd_f64 = bi * d_ij;
-                        let av_f64 = a_mat[i * CHUNK + j] as f64 * bd_f64;
+                        let av_f64 = ws.a_mat[i * WY_CHUNK + j] as f64 * bd_f64;
                         if loses_f32_normal(bd_f64) || loses_f32_normal(av_f64) {
                             t_sub = i;
                             break 'wy_scan;
                         }
-                        a_mat_f64[i][j] = av_f64;
+                        ws.a_mat_f64[i][j] = av_f64;
                     }
                 }
-                qk_g[i * CHUNK + i + 1..i * CHUNK + wy_len].fill(0.0);
+                ws.qk_g[i * WY_CHUNK + i + 1..i * WY_CHUNK + wy_len].fill(0.0);
             }
 
             let mut t_inv = t_sub;
             'inv_scan: for i in 0..t_sub {
-                t_mat[i][..i].fill(0.0);
-                t_mat[i][i] = 1.0;
-                for l in 0..i {
-                    let neg_a = -a_mat_f64[i][l];
-                    for j in 0..=l {
-                        t_mat[i][j] = neg_a.mul_add(t_mat[l][j], t_mat[i][j]);
+                let (prev_t, curr_t) = ws.t_mat.split_at_mut(i);
+                let t_i = &mut curr_t[0];
+                t_i[..i].fill(0.0);
+                t_i[i] = 1.0;
+                for (l, t_l) in prev_t.iter().enumerate() {
+                    let neg_a = -ws.a_mat_f64[i][l];
+                    for (dst, &tl) in t_i[..=l].iter_mut().zip(&t_l[..=l]) {
+                        *dst = neg_a.mul_add(tl, *dst);
                     }
                 }
                 for j in 0..=i {
-                    let tb_f64 = t_mat[i][j] * beta_buf[j] as f64;
+                    let tb_f64 = t_i[j] * beta_buf[j] as f64;
                     let tbg_f64 = tb_f64 * decay_from_start[j];
                     if loses_f32_normal(tb_f64)
                         || loses_f32_normal(tbg_f64)
@@ -581,11 +659,11 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
                         t_inv = i;
                         break 'inv_scan;
                     }
-                    t_b[i * CHUNK + j] = tb_f64 as f32;
-                    t_bg[i * CHUNK + j] = tbg_f64 as f32;
+                    ws.t_b[i * WY_CHUNK + j] = tb_f64 as f32;
+                    ws.t_bg[i * WY_CHUNK + j] = tbg_f64 as f32;
                 }
-                t_b[i * CHUNK + i + 1..i * CHUNK + t_sub].fill(0.0);
-                t_bg[i * CHUNK + i + 1..i * CHUNK + t_sub].fill(0.0);
+                ws.t_b[i * WY_CHUNK + i + 1..i * WY_CHUNK + t_sub].fill(0.0);
+                ws.t_bg[i * WY_CHUNK + i + 1..i * WY_CHUNK + t_sub].fill(0.0);
             }
             wy_len = t_inv;
         }
@@ -594,27 +672,27 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
             // 5. Form W_k[i][d] = sum_{j<=i} t_bg[i][j] * k[j][d] and
             //    U_v[i][r] = sum_{j<=i} t_b[i][j] * v[j][r] via strictly causal
             //    AVX-512 `sgemm_lower_nn` (never reads future rows `j > i`).
-            sgemm_lower_nn(wy_len, w, 1.0, &t_bg, CHUNK, &k_buf, w, 0.0, &mut w_k, w);
-            sgemm_lower_nn(wy_len, nr_pad, 1.0, &t_b, CHUNK, &v_buf, nr_pad, 0.0, &mut u_corr, nr_pad);
+            sgemm_lower_nn(wy_len, w, 1.0, ws.t_bg, WY_CHUNK, ws.k_buf, w, 0.0, ws.w_k, w);
+            sgemm_lower_nn(wy_len, nr_pad, 1.0, ws.t_b, WY_CHUNK, ws.v_buf, nr_pad, 0.0, ws.u_corr, nr_pad);
 
             // 6. Inter-chunk GEMMs against transposed `s_t[w][nr_pad]`:
             //    u_corr -= W_k @ S, o_buf = diag(decay_from_start) * (Q @ S).
-            sgemm_nn(wy_len, nr_pad, w, -1.0, &w_k, w, s_t, nr_pad, 1.0, &mut u_corr, nr_pad);
-            sgemm_nn(wy_len, nr_pad, w, 1.0, &q_buf, w, s_t, nr_pad, 0.0, &mut o_buf, nr_pad);
-            for i in 0..wy_len {
-                let g_i = decay_from_start[i] as f32;
-                for v in &mut o_buf[i * nr_pad..(i + 1) * nr_pad] {
+            sgemm_nn(wy_len, nr_pad, w, -1.0, ws.w_k, w, s_t, nr_pad, 1.0, ws.u_corr, nr_pad);
+            sgemm_nn(wy_len, nr_pad, w, 1.0, ws.q_buf, w, s_t, nr_pad, 0.0, ws.o_buf, nr_pad);
+            for (i, &g) in decay_from_start[..wy_len].iter().enumerate() {
+                let g_i = g as f32;
+                for v in &mut ws.o_buf[i * nr_pad..(i + 1) * nr_pad] {
                     *v *= g_i;
                 }
             }
 
             // 7. Intra-chunk output strictly over causal j <= i:
             //    o_buf[i][r] += sum_{j<=i} QK_g[i][j] * u_corr[j][r], then publish.
-            sgemm_lower_nn(wy_len, nr_pad, 1.0, &qk_g, CHUNK, &u_corr, nr_pad, 1.0, &mut o_buf, nr_pad);
+            sgemm_lower_nn(wy_len, nr_pad, 1.0, ws.qk_g, WY_CHUNK, ws.u_corr, nr_pad, 1.0, ws.o_buf, nr_pad);
             for i in 0..wy_len {
                 // SAFETY: each work item writes its own state rows of its head.
                 let mixed = unsafe { r.raw_mut(chunk_lo + i, head, rows) };
-                let src = &o_buf[i * nr_pad..i * nr_pad + nr];
+                let src = &ws.o_buf[i * nr_pad..i * nr_pad + nr];
                 for r_idx in 0..nr {
                     mixed[r_idx] = activation::publish::<A>(src[r_idx]);
                 }
@@ -623,13 +701,13 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
             // 8. State update for prefix `0..wy_len`: S = decay_end * S + K_decayed^T @ u_corr.
             //    Mutates only `k_buf[0..wy_len * w]`, leaving suffix `k_buf[wy_len * w..]` intact.
             let decay_end = decay_from_start[wy_len - 1] as f32;
-            for i in 0..wy_len {
-                let d_i = decay_mat[wy_len - 1][i] as f32;
-                for v in &mut k_buf[i * w..(i + 1) * w] {
+            for (i, &d) in ws.decay_mat[wy_len - 1][..wy_len].iter().enumerate() {
+                let d_i = d as f32;
+                for v in &mut ws.k_buf[i * w..(i + 1) * w] {
                     *v *= d_i;
                 }
             }
-            sgemm_tn(w, nr_pad, wy_len, 1.0, &k_buf, w, &u_corr, nr_pad, decay_end, s_t, nr_pad);
+            sgemm_tn(w, nr_pad, wy_len, 1.0, ws.k_buf, w, ws.u_corr, nr_pad, decay_end, s_t, nr_pad);
         }
 
         if wy_len < orig_c_len {
@@ -642,9 +720,9 @@ fn advance_wy_transposed<A: Dense, P: Prologue>(
                 w,
                 nr,
                 nr_pad,
-                &q_buf[wy_len * w..],
-                &k_buf[wy_len * w..],
-                &v_buf[wy_len * nr_pad..],
+                &ws.q_buf[wy_len * w..],
+                &ws.k_buf[wy_len * w..],
+                &ws.v_buf[wy_len * nr_pad..],
                 &beta_buf[wy_len..],
                 &decay_buf[wy_len..],
                 s_t,
@@ -897,9 +975,10 @@ pub trait Rule<'a> {
     /// The activation element A.
     type Act: Dense;
 
-    /// Whether the rule's chunk scan declares 16-row padded WY scratch
-    /// (`gated_delta_chunk_scan` = `true`; `kimi_delta_chunk_scan` = `false`).
-    const PADDED_STATE: bool = false;
+    /// Whether the rule's chunk scan declares 16-row padded state plus a
+    /// reusable WY workspace in `shared_bytes` (`gated_delta_chunk_scan` =
+    /// `true`; `kimi_delta_chunk_scan` = `false`).
+    const CHUNK_WY: bool = false;
 
     /// The operands every rule reads.
     fn recurrence(&self) -> &Recurrence<'a, Self::Act>;
@@ -1030,7 +1109,7 @@ pub trait Rule<'a> {
         let floats = seismic::cpu::tensor::floats(shared, rows.len() * r.width + self.fused_floats(rows.len()));
         let (state, buffers) = floats.split_at_mut(rows.len() * r.width);
         let mut prologue = Fused::new(self, slot, head, rows.clone(), buffers);
-        self.advance(&slot, head, rows, state, &mut prologue);
+        self.advance(&slot, head, rows, state, None, &mut prologue);
     }
 
     /// The chunk entry's `inputs` launch (`*_chunk_inputs`): row `row` of
@@ -1068,13 +1147,19 @@ pub trait Rule<'a> {
         // SAFETY: the inputs launch wrote the rows of every slot before this
         // launch; this one only reads them.
         let staged = unsafe { inputs.slice::<f32>(0, r.rows * self.staged_width()) };
-        // Drive padded scratch strictly from the rule's declared layout
-        // (`PADDED_STATE`), never from `decays() == 1` (Kimi at `W == 1` also
-        // has `decays == 1` but unpadded `min(ROWS, W) * W * 4` scratch).
-        let state_rows_alloc = if Self::PADDED_STATE { (rows.len() + 15) & !15 } else { rows.len() };
-        let state = seismic::cpu::tensor::floats(shared, state_rows_alloc * r.width);
+        // Drive padded state and WY workspace strictly from the rule's declared
+        // layout (`CHUNK_WY`), never from `decays() == 1` (Kimi at `W == 1`
+        // also has `decays == 1` but unpadded `min(ROWS, W) * W * 4` scratch).
+        let (state, wy_bytes) = if Self::CHUNK_WY {
+            let nr_pad = (rows.len() + 15) & !15;
+            let state_floats = nr_pad * r.width;
+            let (state_raw, wy_raw) = shared.split_at_mut(state_floats * 4);
+            (seismic::cpu::tensor::floats(state_raw, state_floats), Some(wy_raw))
+        } else {
+            (seismic::cpu::tensor::floats(shared, rows.len() * r.width), None)
+        };
         let mut prologue = Staged::new(self, staged, head, rows.clone());
-        self.advance(&slot, head, rows, state, &mut prologue);
+        self.advance(&slot, head, rows, state, wy_bytes, &mut prologue);
     }
 
     /// Every entry's `gate` launch (`*_gate`): row `row` gated as `gate_row`
@@ -1105,7 +1190,15 @@ pub trait Rule<'a> {
     /// head's first state rows records the decay factors and, when the head
     /// is its key head's recorder, the key.
     #[inline(always)]
-    fn advance<P: Prologue>(&self, slot: &Slot, head: usize, rows: Range<usize>, state: &mut [f32], prologue: &mut P) {
+    fn advance<P: Prologue>(
+        &self,
+        slot: &Slot,
+        head: usize,
+        rows: Range<usize>,
+        state: &mut [f32],
+        wy_bytes: Option<&mut [u8]>,
+        prologue: &mut P,
+    ) {
         let r = self.recurrence();
         let (w, decays) = (r.width, self.decays());
         let key_head = r.key_head(head);
@@ -1155,12 +1248,9 @@ pub trait Rule<'a> {
         // padded `state` tile (`s_t[w][nr_pad]`), replays any taped entries in
         // place, runs `advance_wy_transposed`, and publishes directly with zero
         // heap allocation across both untaped and taped/ragged paths.
-        if decays == 1
-            && publish > slot.lo + 16
-            && w <= 256
-            && nr <= 128
-            && state.len() >= nr_pad * w
-        {
+        if let Some(wy_raw) = wy_bytes.filter(|_| decays == 1 && publish > slot.lo + 16 && w <= 256 && nr <= 128) {
+            debug_assert!(state.len() >= nr_pad * w);
+            let mut workspace = WyWorkspace::from_bytes(wy_raw, w, nr_pad);
             let s_t = &mut state[..nr_pad * w];
             for (index, row) in rows.clone().enumerate() {
                 let src = r.delta.row([slot.source, head, row, 0]);
@@ -1185,7 +1275,7 @@ pub trait Rule<'a> {
                     }
                 }
             }
-            advance_wy_transposed(r, head, &rows, slot.lo, publish, s_t, nr_pad, prologue);
+            advance_wy_transposed(r, head, &rows, slot.lo, publish, s_t, nr_pad, &mut workspace, prologue);
             r.publish_state_transposed(slot, head, &rows, s_t, nr_pad);
             if publish < slot.hi {
                 for (index, row) in rows.clone().enumerate() {
@@ -1257,7 +1347,7 @@ pub trait Rule<'a> {
 /// projection row, z its columns from CH.
 impl<'a, A: Dense> Rule<'a> for Recurrence<'a, A> {
     type Act = A;
-    const PADDED_STATE: bool = true;
+    const CHUNK_WY: bool = true;
 
     #[inline(always)]
     fn recurrence(&self) -> &Recurrence<'a, A> {
@@ -1372,6 +1462,53 @@ impl Prologue for Staged<'_> {
             value: &staged[value + self.rows.start..value + self.rows.end],
             beta: staged[channels + self.head],
             decay: &staged[channels + nv + self.head * self.decays..][..self.decays],
+        }
+    }
+}
+
+#[cfg(test)]
+mod wy_workspace_tests {
+    use super::{WyWorkspace, WY_CHUNK, WY_CHUNK_SQ};
+
+    /// Mirrors `gated_delta_chunk_scan`'s `shared_bytes` expression in
+    /// `recurrent.seismic` and checks every `(w, rows)` combination, including
+    /// ragged tails, fits with 8-byte alignment for the `f64` chunk matrices.
+    #[test]
+    fn wy_workspace_matches_declared_shared_bytes_and_alignment() {
+        for w in [1usize, 8, 24, 40, 64, 128, 256] {
+            for block_rows in [32usize, 64, 128] {
+                let nr_max = block_rows.min(w);
+                let nr_pad_max = nr_max.div_ceil(16) * 16;
+                let declared_shared = (nr_pad_max * (w + 96) + 96 * w + 10240) * 4;
+                // Allocate 8-byte aligned backing just as the CPU pool's
+                // 4096-byte aligned scratch provides.
+                let mut words = vec![0u64; declared_shared.div_ceil(8)];
+                let shared = unsafe {
+                    std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), declared_shared)
+                };
+                for first in (0..w).step_by(block_rows) {
+                    let nr = (first + block_rows).min(w) - first;
+                    let nr_pad = (nr + 15) & !15;
+                    let state_bytes = nr_pad * w * 4;
+                    assert_eq!(state_bytes % 64, 0, "state_bytes must preserve cache-line & f64 alignment");
+                    let (_, wy_raw) = shared.split_at_mut(state_bytes);
+                    assert!(
+                        wy_raw.len() >= WyWorkspace::bytes_needed(w, nr_pad),
+                        "declared shared_bytes too small for w={w} block_rows={block_rows} nr={nr}"
+                    );
+                    let ws = WyWorkspace::from_bytes(wy_raw, w, nr_pad);
+                    assert_eq!(ws.a_mat.len(), WY_CHUNK_SQ);
+                    assert_eq!(ws.t_b.len(), WY_CHUNK_SQ);
+                    assert_eq!(ws.t_bg.len(), WY_CHUNK_SQ);
+                    assert_eq!(ws.qk_g.len(), WY_CHUNK_SQ);
+                    assert_eq!(ws.q_buf.len(), WY_CHUNK * w);
+                    assert_eq!(ws.k_buf.len(), WY_CHUNK * w);
+                    assert_eq!(ws.w_k.len(), WY_CHUNK * w);
+                    assert_eq!(ws.v_buf.len(), WY_CHUNK * nr_pad);
+                    assert_eq!(ws.u_corr.len(), WY_CHUNK * nr_pad);
+                    assert_eq!(ws.o_buf.len(), WY_CHUNK * nr_pad);
+                }
+            }
         }
     }
 }

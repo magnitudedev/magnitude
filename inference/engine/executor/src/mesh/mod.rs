@@ -12,21 +12,24 @@ pub mod slice;
 
 pub use group::{DeviceGroup, DeviceHostStagedEndpoint};
 pub use plan::{
-    AttentionShard, ExpertShard, FfnShard, MeshShardPlan, RankShardPlan, RecurrentShard, VocabShard,
+    AttentionScopeKey, AttentionShard, ExpertShard, FfnShard, LayerAttentionShard, MeshShardPlan,
+    RankShardPlan, RecurrentShard, VocabShard,
 };
 pub use readout::{GlobalLogitReduction, LocalLogitSummary, LogitCandidate};
 pub use sharded::{
     default_sharded_limits, default_sharded_limits_for_method, definition_for_readout_prepare,
     definition_for_readout_prepare_with_owned, plan_sharded_state, plan_sharded_state_with_method,
-    resolve_readout_vocab, shard_model_definition, ConditioningOverlay, CopyEnginePrefillSchedule,
+    resolve_readout_vocab, shard_model_definition, sharded_mesh_unsupported_feature,
+    sharded_mesh_unsupported_output_form, sharded_mesh_unsupported_output_form_for, ConditioningOverlay, CopyEnginePrefillSchedule,
     LayerRouterCapture, MeshStepOutput, MeshStepTiming, MeshVerifyOutput, PipelinedPrefillFault,
     RankReadoutVocab, RankRouterCapture, RouterForceMask, RouterProbeConfig, ShardedDrafterRuntime,
     ShardedMeshExecutor, ShardedRank, ShardedRankInit, ShardedVisionRuntime,
     MAX_RETAINED_ROW_CLASSES,
 };
 pub use slice::{
-    block_geometry, gcd, k_align_for, lcm, n_align_for, slice_grid_bytes, slice_raw_bytes,
-    slice_stored_upload_bytes, validate_slice, AxisSlice, BASE_N_ALIGN, UNIVERSAL_K_ALIGN,
+    block_geometry, gcd, k_align_for, lcm, n_align_for, slice_grid_bytes,
+    slice_planar_upload_bytes, slice_raw_bytes, slice_stored_upload_bytes, validate_slice,
+    AxisSlice, BASE_N_ALIGN, UNIVERSAL_K_ALIGN,
 };
 
 #[cfg(test)]

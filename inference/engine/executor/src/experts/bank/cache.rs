@@ -618,7 +618,7 @@ mod tests {
         let claim = ledgers.of(crate::planning::BankTier::Bank).change(|keeping| ledgers.of(crate::planning::BankTier::Bank).backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, GB)).expect("room");
         cache.grow(BankHolding::Experts, claim);
         assert!(cache.growing(BankHolding::Experts));
-        cache.settle(&BankResized::Stopped { holding: BankHolding::Experts, at: 10 });
+        cache.settle(&BankResized::Stopped { holding: BankHolding::Experts, at: 10, preempted: true });
         assert!(!cache.growing(BankHolding::Experts));
         assert_eq!(ledgers.host().estimate().cache_of(CacheKind::Bank), 8 * GB);
     }

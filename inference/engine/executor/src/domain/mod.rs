@@ -907,6 +907,7 @@ struct GrowthRefusal {
     allocated: u64,
     free: u64,
     budget: u64,
+    reclaim_epoch: u64,
 }
 /// Native executor with no erased stage or executor type parameters. The
 /// accepted map is vacant while that request's advance is in flight.
@@ -1030,6 +1031,11 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// preventing repeated failing allocation calls until memory is released or
     /// `free`/`budget` genuinely increases by at least one block unit.
     growth_refused: [Option<GrowthRefusal>; crate::planning::BankTier::COUNT],
+    /// Per-tier `ElasticBank::reclaim_epoch` captured when a bank growth began
+    /// on that tier, so [`Self::advance_expert_bank`] detects synchronous
+    /// reclaim that ran while the growth was in flight (or stopped it) and
+    /// never latches a stale refusal with the post-reclaim epoch.
+    growth_reclaim_epoch: [Option<u64>; crate::planning::BankTier::COUNT],
     /// Observed one-time wall-time pause (seconds) of the most recent bank
     /// growth per tier, used to amortize partial-grow admission against the
     /// ledger's `CacheKind::Bank` `Value::seconds_per_byte`.
@@ -1202,16 +1208,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// `read` of each of `bank`'s holdings beside its derived target, at
-    /// the ledgers' room now (`experts::derived::derive`): the one derivation
-    /// the bank follows (`Self::next_bank_move`) and the domain reports
-    /// ([`Self::derived_targets`]).
+    /// the ledgers' room now (`experts::derived::derive_with_device_reserve`):
+    /// the one derivation the bank follows (`Self::next_bank_move`) and the
+    /// domain reports ([`Self::derived_targets`]). Reserves any parked
+    /// drafter's device bytes out of `grow_room` so the elastic bank does not
+    /// blindly expand into a temporarily parked drafter's VRAM footprint.
     fn derive_bank<R>(
         &self,
         bank: &dyn ElasticBank,
         read: impl FnOnce(&[(&crate::experts::derived::HoldingTarget<'_>, u64)]) -> R,
     ) -> Result<R, DomainError> {
         let holdings = bank.targets()?;
-        Ok(read(&crate::experts::derived::derive(self.resources.ledgers(), &holdings)))
+        let reserve = self.head_component.parked_bytes();
+        Ok(read(&crate::experts::derived::derive_with_device_reserve(
+            self.resources.ledgers(),
+            &holdings,
+            reserve,
+        )))
     }
 
     /// Each of `bank`'s holdings beside its derived target, as the bank
@@ -1220,7 +1233,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         bank: &dyn ElasticBank,
     ) -> Result<Vec<crate::experts::derived::DerivedTarget>, DomainError> {
-        derived_targets_for(self.resources.ledgers(), bank)
+        derived_targets_for(
+            self.resources.ledgers(),
+            bank,
+            self.head_component.parked_bytes(),
+        )
     }
 
     /// The device's graph budget (`seismic::Device::graph_budget`) and what
@@ -1530,13 +1547,14 @@ struct StoreAnswer<'d> {
 }
 
 /// Each of `bank`'s holdings beside its derived target, as the bank follows
-/// it (`experts::derived::derive`).
+/// it (`experts::derived::derive_with_device_reserve`).
 fn derived_targets_for(
     ledgers: &crate::memory::ledger::DeviceLedgers,
     bank: &dyn ElasticBank,
+    device_growth_reserve: u64,
 ) -> Result<Vec<crate::experts::derived::DerivedTarget>, DomainError> {
     let holdings = bank.targets()?;
-    Ok(crate::experts::derived::derive(ledgers, &holdings)
+    Ok(crate::experts::derived::derive_with_device_reserve(ledgers, &holdings, device_growth_reserve)
         .iter()
         .map(|(target, slots)| crate::experts::derived::DerivedTarget {
             holding: target.holding,
@@ -1546,6 +1564,18 @@ fn derived_targets_for(
             block: target.shape.block_bytes(),
         })
         .collect())
+}
+
+/// Whether `operations` require the optional drafter head to be bound on the
+/// device (either a `Head` lane launch or a `Target` forward that primes or
+/// chains into the head on-device).
+pub fn operations_require_head(operations: &[Operation]) -> bool {
+    operations.iter().any(|operation| match operation {
+        Operation::Head { .. } => true,
+        Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty() => true,
+        Operation::Forward { chain: Some(_), .. } => true,
+        _ => false,
+    })
 }
 
 impl<'d> MemoryProbe<'d> {
@@ -1722,7 +1752,7 @@ impl<'d> MemoryProbe<'d> {
         drop(self.answer(
             &std::collections::BTreeSet::new(),
             crate::memory::ledger::ReliefBoundary::InFlight,
-            || derived_targets_for(self.ledgers, bank).unwrap_or_default(),
+            || derived_targets_for(self.ledgers, bank, 0).unwrap_or_default(),
         ));
         match before - bank_cache() {
             0 => None,
@@ -2077,7 +2107,15 @@ impl ExecutorDomain<NativeFamily> {
             .ensure_command_buffer_capacity(execution.command_buffer_capacity())
             .map_err(|error| DomainError::Device(crate::DeviceError::Execution(error.to_string())))?;
         let family = constants.allocate(&device, |charges| {
-            NativeFamily::new(charges, programs, resident, definition.decoder.clone(), resources.ledgers(), &mut recorded)
+            NativeFamily::new(
+                charges,
+                programs,
+                resident,
+                definition.decoder.clone(),
+                resources.arena_bytes(),
+                resources.ledgers(),
+                &mut recorded,
+            )
         })?;
         let runtime_scratch = family
             .target_runtime_scratch_bytes()
@@ -2143,6 +2181,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// fit in device VRAM.
     pub fn parks_drafter_for_prefill(&self) -> bool {
         self.execution.load().parks_drafter_for_prefill()
+    }
+
+    /// Whether the optional drafter head is currently bound on the device.
+    pub fn head_is_bound(&self) -> bool {
+        self.family.head_is_bound()
+    }
+
+    /// Whether the optional drafter head's weights are currently parked in
+    /// host RAM (ready for fast restore without disk re-import).
+    pub fn head_is_parked(&self) -> bool {
+        self.head_component.is_parked()
+    }
+
+    /// Device VRAM bytes reserved for a currently parked drafter head (`0`
+    /// when not parked).
+    pub fn parked_drafter_bytes(&self) -> u64 {
+        self.head_component.parked_bytes()
     }
 
     /// Whether the loaded target graph carries host-supplied front-row guesses
@@ -3190,8 +3245,43 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let resident = match loader.restore_from_parked(weights, parked) {
                         Ok(resident) => resident,
                         Err((error, parked)) => {
-                            self.head_component.put_parked(parked);
-                            return Err(self.import_error(&error));
+                            let domain_error = self.import_error(&error);
+                            let retried = if matches!(
+                                &domain_error,
+                                DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory
+                            ) && self.resources.ledgers().device().reclaim_backed(
+                                bytes,
+                                crate::memory::ledger::ReliefBoundary::Idle,
+                            ) > 0
+                            {
+                                match self.claim_growth(
+                                    claiming,
+                                    crate::memory::ledger::CommittedKind::Component,
+                                    crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+                                ) {
+                                    Ok(weights) => {
+                                        let loader = self
+                                            .head_component
+                                            .loader()
+                                            .expect("parked head component holds a loader");
+                                        match loader.restore_from_parked(weights, parked) {
+                                            Ok(resident) => Ok(resident),
+                                            Err((retry_err, parked)) => {
+                                                self.head_component.put_parked(parked);
+                                                Err(self.import_error(&retry_err))
+                                            }
+                                        }
+                                    }
+                                    Err(claim_err) => {
+                                        self.head_component.put_parked(parked);
+                                        Err(claim_err)
+                                    }
+                                }
+                            } else {
+                                self.head_component.put_parked(parked);
+                                Err(domain_error)
+                            };
+                            retried?
                         }
                     };
                     let bound = (|| -> Result<(), DomainError> {
@@ -3324,8 +3414,43 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     let resident = match loader.restore_from_parked(weights, parked) {
                         Ok(resident) => resident,
                         Err((error, parked)) => {
-                            self.vision_component.put_parked(parked);
-                            return Err(self.import_error(&error));
+                            let domain_error = self.import_error(&error);
+                            let retried = if matches!(
+                                &domain_error,
+                                DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory
+                            ) && self.resources.ledgers().device().reclaim_backed(
+                                bytes,
+                                crate::memory::ledger::ReliefBoundary::Idle,
+                            ) > 0
+                            {
+                                match self.claim_growth(
+                                    claiming,
+                                    crate::memory::ledger::CommittedKind::Component,
+                                    crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+                                ) {
+                                    Ok(weights) => {
+                                        let loader = self
+                                            .vision_component
+                                            .loader()
+                                            .expect("parked vision component holds a loader");
+                                        match loader.restore_from_parked(weights, parked) {
+                                            Ok(resident) => Ok(resident),
+                                            Err((retry_err, parked)) => {
+                                                self.vision_component.put_parked(parked);
+                                                Err(self.import_error(&retry_err))
+                                            }
+                                        }
+                                    }
+                                    Err(claim_err) => {
+                                        self.vision_component.put_parked(parked);
+                                        Err(claim_err)
+                                    }
+                                }
+                            } else {
+                                self.vision_component.put_parked(parked);
+                                Err(domain_error)
+                            };
+                            retried?
                         }
                     };
                     let bound = (|| -> Result<(), DomainError> {
@@ -3807,6 +3932,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             resize_held: ResizeHeld::default(),
             shrink_step: false,
             growth_refused: [None; crate::planning::BankTier::COUNT],
+            growth_reclaim_epoch: [None; crate::planning::BankTier::COUNT],
             last_grow_seconds: [0.0; crate::planning::BankTier::COUNT],
             running_release: None,
             _owner: owner,

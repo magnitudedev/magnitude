@@ -1791,7 +1791,7 @@ impl Scratch {
                                 .landings
                                 .device_bytes
                                 .fetch_add(completed_bytes, std::sync::atomic::Ordering::Relaxed);
-                            self.enqueue_d2h_warming(convert.generation, convert.layer, &convert.experts, core);
+                            self.enqueue_d2h_warming(convert.generation, convert.layer, &convert.experts, core, shared);
                         }
                         self.ring.finish_gpu_convert(convert.generation);
                     }
@@ -1828,11 +1828,13 @@ impl Scratch {
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            tracing::warn!(layer = warm.layer, %error, "prefill D2H warming copy failed; ending serving");
                             progressed = true;
                             for (_, grant, _) in warm.experts {
                                 core.directory.unlanded(warm_stack, HostRecord(grant.record()));
                             }
+                            shared.end_serving(format!("a prefill D2H warming copy: {error}"));
                         }
                     }
                 }
@@ -1866,6 +1868,7 @@ impl Scratch {
         layer: usize,
         experts: &[(usize, usize, Option<Step>)],
         core: &mut Core,
+        shared: &Shared,
     ) {
         let Some(copier) = &self.copier else {
             return;
@@ -1915,11 +1918,13 @@ impl Scratch {
                     experts: claimed,
                 });
             }
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(layer, %error, "failed to post prefill D2H warming copy; ending serving");
                 let stack = core.stack(layer);
                 for (_, grant, _) in claimed {
                     core.directory.unlanded(stack, HostRecord(grant.record()));
                 }
+                shared.end_serving(format!("a prefill D2H warming copy: {error}"));
             }
         }
     }

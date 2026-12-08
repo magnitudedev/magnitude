@@ -343,12 +343,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         self.bind_component(lane)?;
         // A primed chunk's drafter entry and a chained forward's front head launch both run on the head.
-        if operations.iter().any(|operation| {
-            matches!(
-                operation,
-                Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty()
-            ) || matches!(operation, Operation::Forward { chain: Some(_), .. })
-        }) {
+        if lane != ReservationLane::Head && super::operations_require_head(operations) {
             self.bind_component(ReservationLane::Head)?;
         }
         self.open_group(bindings, operations)?;
@@ -1198,16 +1193,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(quiet) = self.quiet() else {
             return Ok(());
         };
-        // If this group cannot reuse `IdleClass` in place and finished requests
-        // left idle `CacheKind::Spare` slabs allocated in the state pool(s),
-        // return those empty slabs to the OS before `claim_group_class` runs
-        // `admit_units`; otherwise `estimate.allocatable()` excludes those
-        // physically-held spare blocks and can needlessly step `places` down.
-        if self.idle_class.held_places().is_none_or(|held| held.get() < chunks)
-            && self.resources.ledgers().device().estimate().cache_of(crate::memory::ledger::CacheKind::Spare) > 0
-        {
-            if let Some(mut unchained) = self.unchained(bindings) {
-                let _ = self.yield_state(&mut unchained)?;
+        // If this group cannot reuse `IdleClass` in place, check whether its
+        // full-width device claim exceeds uncached room (`free - guarantee` or
+        // physical `allocatable`). Only when cache reclaim is actually needed —
+        // and finished requests left idle `CacheKind::Spare` slabs in the state
+        // pool(s) — return those empty slabs to the OS before `claim_group_class`
+        // runs `admit_units`; otherwise `admit_units` cannot shrink `StateStore`
+        // itself (`StateSlabs` is `Reclaim::Unbacked`) and would needlessly evict
+        // higher-value `CacheKind::Bank` or step `places` down. When uncached
+        // room already covers the claim, keep warm spare slabs pooled so they
+        // remain reusable (and subject to ledger relief) without unmap/remap
+        // thrash.
+        if !self.idle_class.taken() && self.idle_class.held_places().is_none_or(|held| held.get() < chunks) {
+            let est = self.resources.ledgers().device().estimate();
+            if est.cache_of(crate::memory::ledger::CacheKind::Spare) > 0 {
+                let device = self.domain.device().clone();
+                let demand = class_demand(&self.execution, &mut self.resources, &self.family, &device, chunks)?;
+                let (on_device, _) = self.resources.ledgers().placed(&device, demand);
+                let uncached_room = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
+                if on_device > uncached_room {
+                    if let Some(mut unchained) = self.unchained(bindings) {
+                        let _ = self.yield_state(&mut unchained)?;
+                    }
+                }
             }
         }
         // A closed group's idle slots, which this group's class takes up
@@ -1266,12 +1274,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if ledgers.host().store() == ledgers.device().store() {
             return false;
         }
-        !operations.iter().any(|op| match op {
-            Operation::Head { .. } => true,
-            Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty() => true,
-            Operation::Forward { chain: Some(_), .. } => true,
-            _ => false,
-        })
+        !super::operations_require_head(operations)
     }
 
     /// Park the drafter head's own `ResidentTable::Whole` weights into host RAM
@@ -1767,22 +1770,38 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let bank = self.family.expert_bank().expect("a resize finished of the load's expert bank");
         let holding = finished.holding();
         let tier = bank.holding_storage(holding)?;
+        let started_reclaim_epoch = self.growth_reclaim_epoch[tier.index()].take();
         match &finished {
             super::BankResized::GrowthRefused { .. }
             | super::BankResized::Grown { refused: Some(_), .. }
             | super::BankResized::Stopped { .. } => {
-                let est = self.resources.ledgers().of(tier).estimate();
-                let pinned_or_wired = tier == crate::planning::BankTier::Host || est.wired_limit().is_some();
-                let (free, budget) = if pinned_or_wired {
-                    (est.pinned_free(), est.pinned_budget())
+                let reclaim_epoch = bank.reclaim_epoch(tier);
+                // If synchronous reclaim already ran on `tier` since this
+                // growth began (including stopping it and freeing blocks before
+                // `advance_expert_bank` observed `Stopped`), or if the resize
+                // worker itself exited due to caller preemption (`preempted: true`),
+                // this stop is not a capacity refusal and must not latch
+                // `growth_refused`.
+                let stale_reclaim = started_reclaim_epoch.is_some_and(|epoch| epoch != reclaim_epoch);
+                let preempted_stop = matches!(
+                    &finished,
+                    super::BankResized::Stopped { preempted: true, .. }
+                );
+                if stale_reclaim || preempted_stop {
+                    self.growth_refused[tier.index()] = None;
                 } else {
-                    (est.free(), est.budget())
-                };
-                self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
-                    allocated: est.allocated(),
-                    free,
-                    budget,
-                });
+                    let est = self.resources.ledgers().of(tier).estimate();
+                    let (free, budget) = match tier {
+                        crate::planning::BankTier::Host => (est.pinned_free(), est.pinned_budget()),
+                        crate::planning::BankTier::Bank => (est.bank_free(), est.bank_budget()),
+                    };
+                    self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
+                        allocated: est.allocated(),
+                        free,
+                        budget,
+                        reclaim_epoch,
+                    });
+                }
             }
             super::BankResized::Shrunk { .. }
             | super::BankResized::Grown { refused: None, .. } => {
@@ -2278,7 +2297,7 @@ impl StateSlabs {
 /// (`AllocatedResources::class_bytes`), and the graphs those slots make
 /// as they are allocated, priced by the device's graph cost beyond its
 /// budget (`graph_demand`).
-fn class_demand<F: ProgramFamily>(
+pub(super) fn class_demand<F: ProgramFamily>(
     execution: &ExecutionPlan,
     resources: &mut AllocatedResources,
     family: &F,

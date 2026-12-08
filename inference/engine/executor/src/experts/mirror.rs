@@ -1,5 +1,10 @@
-//! Single-owner device-VRAM mirror of read-mostly expert-streaming control
-//! tables (`policy`, `tier`, and `map` words `0..5`) on discrete CUDA.
+//! Single-owner device-VRAM mirror of step-boundary-synced expert-streaming
+//! control tables (`policy` and `map` words `0..5`) on discrete CUDA.
+//!
+//! Host-tier landing maps (`tier`, `BankPart::TierMap`) are intentionally NOT
+//! mirrored: `HostRecords` mutates `tier` mid-step during park reclamation
+//! (`take_victim` / `release`), so GPU resolves read the live host-shared
+//! `tier` table directly on VRAM misses (zero PCIe reads on VRAM hits).
 //!
 //! # Ownership & Happens-Before Protocol
 //! - Host readers (`MapView`, `Residency`, `Directory`, `Telemetry`) continue
@@ -20,7 +25,7 @@
 //!   `flushed_epoch`) so steady-state decode (`0` mutations) executes a single
 //!   lock-free `AtomicU64::load(Acquire)` comparison and issues zero H2D copies,
 //!   zero locks, and zero synchronization.
-//! - Incremental `tier` and `map` patches snapshot into a pre-allocated ring of
+//! - Incremental `map` patches snapshot into a pre-allocated ring of
 //!   pinned host staging buffers (`StagingSlot`) and submit non-blocking
 //!   `Device::submit_fill_copies` (`NativeQueue::Fill`); previous slot
 //!   completions are reaped without stalling unless all 8 slots remain active.
@@ -239,7 +244,7 @@ impl StagingRing {
     }
 }
 
-/// Single-owner device-VRAM mirror for `policy`, `tier`, and `map` tables.
+/// Single-owner device-VRAM mirror for `policy` and `map` tables.
 pub(in crate::experts) struct DeviceTableMirror {
     device: Device,
     dirty_epoch: AtomicU64,
@@ -251,9 +256,6 @@ pub(in crate::experts) struct DeviceTableMirror {
     policy_host: Vec<Tensor>,
     policy_dev: Vec<Tensor>,
     policy_dirty: Vec<AtomicBool>,
-    tier_host: Vec<Option<Tensor>>,
-    tier_dev: Vec<Option<Tensor>>,
-    tier_dirty: Vec<AtomicBool>,
     map_host: Vec<Tensor>,
     map_dev: Vec<Tensor>,
     slot_maps_dev: Vec<Tensor>,
@@ -269,20 +271,12 @@ impl DeviceTableMirror {
         policy_host: Vec<Tensor>,
         policy_dev: Vec<Tensor>,
         policy_dirty: Vec<AtomicBool>,
-        tier_host: Vec<Option<Tensor>>,
-        tier_dev: Vec<Option<Tensor>>,
-        tier_dirty: Vec<AtomicBool>,
         map_host: Vec<Tensor>,
         map_dev: Vec<Tensor>,
         slot_maps_dev: Vec<Tensor>,
     ) -> Result<Arc<Self>, WeightImportError> {
         let mut largest_words: u64 = 0;
         let mut total_words: u64 = 0;
-        for tier in tier_host.iter().flatten() {
-            let words = tier.byte_len() / 4;
-            largest_words = largest_words.max(words);
-            total_words = total_words.saturating_add(words);
-        }
         for map in &map_host {
             let rows = map.byte_len() / (MAP_WORDS * 4);
             let patch_words = rows.saturating_mul(MAP_STAGE);
@@ -291,7 +285,7 @@ impl DeviceTableMirror {
                 total_words = total_words.saturating_add(patch_words);
             }
         }
-        // Reserve one staging slot for `policy`-only submissions when no tier/map exists so
+        // Reserve one staging slot for `policy`-only submissions when no map exists so
         // `NativeGraphCompletion` is still retained in the ring without synchronous `.wait()`.
         let ring = StagingRing::open(charges, largest_words.max(1), total_words.max(1))?;
         let staging_tensors: Vec<Tensor> = ring.slots.iter().map(|slot| slot.tensor.clone()).collect();
@@ -304,9 +298,6 @@ impl DeviceTableMirror {
             policy_host,
             policy_dev,
             policy_dirty,
-            tier_host,
-            tier_dev,
-            tier_dirty,
             map_host,
             map_dev,
             slot_maps_dev,
@@ -316,9 +307,8 @@ impl DeviceTableMirror {
         }))
     }
 
-    /// Allocate device-VRAM mirrors for every streamed layer's `policy`,
-    /// physical stack's `tier`, and group's `map`, reusing the exact geometry
-    /// of `layout`.
+    /// Allocate device-VRAM mirrors for every streamed layer's `policy` and
+    /// group's `map`, reusing the exact geometry of `layout`.
     pub(in crate::experts) fn open(
         charges: &Charges,
         plan: &ExpertBankPlan,
@@ -335,29 +325,11 @@ impl DeviceTableMirror {
         let mut policy_host = Vec::with_capacity(layout.layers.len());
         let mut policy_dev = Vec::with_capacity(layout.layers.len());
         let mut policy_dirty = Vec::with_capacity(layout.layers.len());
-        let mut tier_host = Vec::with_capacity(layout.layers.len());
-        let mut tier_dev = Vec::with_capacity(layout.layers.len());
-        let mut tier_dirty = Vec::with_capacity(layout.layers.len());
         for layer in &layout.layers {
             let p_dev = alloc_mirrored(&layer.policy)?;
             policy_host.push(layer.policy.clone());
             policy_dev.push(p_dev);
             policy_dirty.push(AtomicBool::new(true));
-            match &layer.tier {
-                Some(tier) => {
-                    tier_host.push(Some(tier.clone()));
-                    // `BankPart::TierMap` is never bound as a `NodeCondition`, so allocate it as
-                    // ordinary writable device storage (`Tensor::zeros`) rather than `mirrored`,
-                    // allowing async snapshots from `StagingSlot` rather than racing live host writes.
-                    tier_dev.push(Some(alloc(tier.extents())?));
-                    tier_dirty.push(AtomicBool::new(true));
-                }
-                None => {
-                    tier_host.push(None);
-                    tier_dev.push(None);
-                    tier_dirty.push(AtomicBool::new(false));
-                }
-            }
         }
         let mut map_host = Vec::with_capacity(layout.groups.len());
         let mut map_dev = Vec::with_capacity(layout.groups.len());
@@ -378,9 +350,6 @@ impl DeviceTableMirror {
             policy_host,
             policy_dev,
             policy_dirty,
-            tier_host,
-            tier_dev,
-            tier_dirty,
             map_host,
             map_dev,
             slot_maps_dev,
@@ -388,7 +357,7 @@ impl DeviceTableMirror {
     }
 
     /// Initial full-table sync at bank open (before any step or `LinkMover`
-    /// signal runs), publishing initialized `policy`, `tier`, and `map` words
+    /// signal runs), publishing initialized `policy` and `map` words
     /// (`MAP_RECORD = -1`, `MAP_STAGE = 0`, `MAP_FROM = 0`, `MAP_UNTIL = 0`).
     pub(in crate::experts) fn sync_initial(&self) -> Result<(), String> {
         if self.poisoned.load(Ordering::Acquire) {
@@ -409,18 +378,6 @@ impl DeviceTableMirror {
                 destination_offset: 0,
                 bytes: self.policy_host[index].byte_len(),
             });
-        }
-        for (index, flag) in self.tier_dirty.iter().enumerate() {
-            flag.store(false, Ordering::Relaxed);
-            if let (Some(src), Some(dst)) = (&self.tier_host[index], &self.tier_dev[index]) {
-                runs.push(TransferRun {
-                    source: src,
-                    source_offset: 0,
-                    destination: dst,
-                    destination_offset: 0,
-                    bytes: src.byte_len(),
-                });
-            }
         }
         for group in 0..self.map_host.len() {
             runs.push(TransferRun {
@@ -452,11 +409,6 @@ impl DeviceTableMirror {
 
     pub(in crate::experts) fn mark_policy_dirty(&self, layer: usize) {
         self.policy_dirty[layer].store(true, Ordering::Release);
-        self.dirty_epoch.fetch_add(1, Ordering::Release);
-    }
-
-    pub(in crate::experts) fn mark_tier_dirty(&self, layer_rep: usize) {
-        self.tier_dirty[layer_rep].store(true, Ordering::Release);
         self.dirty_epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -525,30 +477,20 @@ impl DeviceTableMirror {
                 taken_policies.push(index);
             }
         }
-        let mut taken_tiers = Vec::new();
-        for (index, flag) in self.tier_dirty.iter().enumerate() {
-            if flag.swap(false, Ordering::AcqRel) && self.tier_host[index].is_some() && self.tier_dev[index].is_some() {
-                taken_tiers.push(index);
-            }
-        }
         let dirty_entries: Vec<((usize, u64), MapRowSnapshot)> = {
             let mut guard = self.map_dirty.lock().expect("mirror map dirty");
             std::mem::take(&mut *guard).into_iter().collect()
         };
 
-        if taken_policies.is_empty() && taken_tiers.is_empty() && dirty_entries.is_empty() {
+        if taken_policies.is_empty() && dirty_entries.is_empty() {
             self.flushed_epoch.store(target_epoch, Ordering::Release);
             return Ok(0);
         }
 
         let restore_dirty = |remaining_policies: &[usize],
-                             remaining_tiers: &[usize],
                              remaining_maps: &[((usize, u64), MapRowSnapshot)]| {
             for &index in remaining_policies {
                 self.policy_dirty[index].store(true, Ordering::Release);
-            }
-            for &index in remaining_tiers {
-                self.tier_dirty[index].store(true, Ordering::Release);
             }
             if !remaining_maps.is_empty() {
                 let mut guard = self.map_dirty.lock().expect("mirror map dirty");
@@ -563,10 +505,9 @@ impl DeviceTableMirror {
         let cap_words = ring.slot_words_cap();
         let mut submitted_runs = 0usize;
         let mut policy_pos = 0usize;
-        let mut tier_pos = 0usize;
         let mut map_pos = 0usize;
 
-        while policy_pos < taken_policies.len() || tier_pos < taken_tiers.len() || map_pos < dirty_entries.len() {
+        while policy_pos < taken_policies.len() || map_pos < dirty_entries.len() {
             let slot_idx = match ring.acquire() {
                 Ok(idx) => idx,
                 Err(error) => {
@@ -575,7 +516,6 @@ impl DeviceTableMirror {
                     } else {
                         restore_dirty(
                             &taken_policies[policy_pos..],
-                            &taken_tiers[tier_pos..],
                             &dirty_entries[map_pos..],
                         );
                     }
@@ -583,7 +523,6 @@ impl DeviceTableMirror {
                 }
             };
             let batch_policy_start = policy_pos;
-            let batch_tier_start = tier_pos;
             let batch_map_start = map_pos;
             let mut staged_words = 0usize;
             // (source_offset_bytes, dst_tensor, dst_offset_bytes, bytes)
@@ -595,28 +534,6 @@ impl DeviceTableMirror {
                     .tensor
                     .shared_words()
                     .map_err(|error| SyncError::Retryable(format!("mirror staging words failed: {error}")))?;
-
-                while tier_pos < taken_tiers.len() {
-                    let index = taken_tiers[tier_pos];
-                    let src = self.tier_host[index].as_ref().expect("checked above");
-                    let dst = self.tier_dev[index].as_ref().expect("checked above");
-                    let words_len = (src.byte_len() / 4) as usize;
-                    if staged_words > 0 && staged_words + words_len > cap_words {
-                        break;
-                    }
-                    let src_words = src
-                        .shared_words()
-                        .map_err(|error| SyncError::Retryable(format!("tier host words failed: {error}")))?;
-                    for (dst_slot, src_slot) in dst_words[staged_words..staged_words + words_len]
-                        .iter()
-                        .zip(src_words.iter())
-                    {
-                        dst_slot.store(src_slot.load(Ordering::Acquire), Ordering::Relaxed);
-                    }
-                    staged_ops.push(((staged_words as u64) * 4, dst, 0, src.byte_len()));
-                    staged_words += words_len;
-                    tier_pos += 1;
-                }
 
                 while map_pos < dirty_entries.len() {
                     let patch_words = MAP_STAGE as usize;
@@ -678,7 +595,6 @@ impl DeviceTableMirror {
                     } else {
                         restore_dirty(
                             &taken_policies[batch_policy_start..],
-                            &taken_tiers[batch_tier_start..],
                             &dirty_entries[batch_map_start..],
                         );
                     }
@@ -693,7 +609,6 @@ impl DeviceTableMirror {
             if issue_failed {
                 restore_dirty(
                     &taken_policies[batch_policy_start..],
-                    &taken_tiers[batch_tier_start..],
                     &dirty_entries[batch_map_start..],
                 );
                 return Err(SyncError::Retryable(
@@ -711,10 +626,6 @@ impl DeviceTableMirror {
         &self.policy_dev[layer]
     }
 
-    pub(in crate::experts) fn tier_dev(&self, layer_rep: usize) -> Option<&Tensor> {
-        self.tier_dev[layer_rep].as_ref()
-    }
-
     pub(in crate::experts) fn map_dev(&self, group: usize) -> &Tensor {
         &self.map_dev[group]
     }
@@ -725,9 +636,6 @@ impl DeviceTableMirror {
 
     pub(in crate::experts) fn visit_storage(&self, visit: &mut dyn FnMut(&Tensor)) {
         for tensor in &self.policy_dev {
-            visit(tensor);
-        }
-        for tensor in self.tier_dev.iter().flatten() {
             visit(tensor);
         }
         for tensor in &self.map_dev {
@@ -751,34 +659,28 @@ mod tests {
         crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap()
     }
 
-    fn make_test_mirror(device: &Device, experts: u64) -> (Arc<DeviceTableMirror>, Words, Words, Words) {
+    fn make_test_mirror(device: &Device, experts: u64) -> (Arc<DeviceTableMirror>, Words, Words) {
         let charges = Charges::tally(device);
         let policy_host = Words::aligned_cpu_tensor(device, POLICY_WORDS);
         let policy_dev = Tensor::mirrored(&charges, &policy_host).unwrap();
-        let tier_host = Words::aligned_cpu_tensor(device, experts);
-        let tier_dev = Tensor::zeros(&charges, Element::i32(), &[experts]).unwrap();
         let map_host = Words::aligned_cpu_tensor(device, experts * MAP_WORDS)
             .reshape(&[experts, MAP_WORDS])
             .unwrap();
         let map_dev = Tensor::zeros(&charges, Element::i32(), &[experts, MAP_WORDS]).unwrap();
         let slot_map_dev = map_dev.slice_leading(0, experts).unwrap();
         let policy_w = Words::new(policy_host.clone(), POLICY_WORDS, 0).unwrap();
-        let tier_w = Words::new(tier_host.clone(), experts, -1).unwrap();
         let map_w = Words::new(map_host.clone(), experts * MAP_WORDS, 0).unwrap();
         let mirror = DeviceTableMirror::from_parts(
             &charges,
             vec![policy_host],
             vec![policy_dev],
             vec![AtomicBool::new(true)],
-            vec![Some(tier_host)],
-            vec![Some(tier_dev)],
-            vec![AtomicBool::new(true)],
             vec![map_host],
             vec![map_dev],
             vec![slot_map_dev],
         )
         .unwrap();
-        (mirror, policy_w, tier_w, map_w)
+        (mirror, policy_w, map_w)
     }
 
     fn wait_dev_settled(mirror: &DeviceTableMirror) {
@@ -801,9 +703,9 @@ mod tests {
     }
 
     #[test]
-    fn steady_state_sync_issues_zero_copies_and_dirty_policy_tier_sync_cleanly() {
+    fn steady_state_sync_issues_zero_copies_and_dirty_policy_syncs_cleanly() {
         let device = cpu_device();
-        let (mirror, policy_w, tier_w, _map_w) = make_test_mirror(&device, 4);
+        let (mirror, policy_w, _map_w) = make_test_mirror(&device, 4);
         mirror.sync_initial().unwrap();
         assert_eq!(mirror.sync().unwrap(), 0, "steady state after initial sync must issue 0 copies");
 
@@ -813,19 +715,12 @@ mod tests {
         wait_dev_settled(&mirror);
         assert_eq!(read_i32s(mirror.policy_dev(0))[POLICY_WHOLE as usize], 1);
         assert_eq!(mirror.sync().unwrap(), 0, "subsequent steady-state sync issues 0 copies");
-
-        let tier_landing = LandingMap::tier_mirrored(tier_w, mirror.clone(), 0);
-        tier_landing.store(2, Some(7));
-        assert_eq!(mirror.sync().unwrap(), 1, "dirty tier stack is copied");
-        wait_dev_settled(&mirror);
-        assert_eq!(read_i32s(mirror.tier_dev(0).unwrap()), vec![-1, -1, 7, -1]);
-        assert_eq!(mirror.sync().unwrap(), 0);
     }
 
     #[test]
     fn map_dirty_patch_preserves_word5_map_stage_bytes() {
         let device = cpu_device();
-        let (mirror, _policy_w, _tier_w, map_w) = make_test_mirror(&device, 4);
+        let (mirror, _policy_w, map_w) = make_test_mirror(&device, 4);
         let stamped = StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0);
         mirror.sync_initial().unwrap();
 
@@ -863,7 +758,7 @@ mod tests {
     #[test]
     fn unmap_from_with_device_mirror_clamps_until_to_unbegun() {
         let device = cpu_device();
-        let (mirror, _policy_w, _tier_w, map_w) = make_test_mirror(&device, 4);
+        let (mirror, _policy_w, map_w) = make_test_mirror(&device, 4);
         let stamped = Arc::new(StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0));
         let steps = Arc::new(Steps::new(
             crate::planning::FlightDepth::PIPELINED,
@@ -887,7 +782,7 @@ mod tests {
     #[test]
     fn failed_sync_retains_dirty_snapshot_merges_subsequent_mutation_and_preserves_map_stage() {
         let device = cpu_device();
-        let (mirror, policy_w, tier_w, map_w) = make_test_mirror(&device, 4);
+        let (mirror, policy_w, map_w) = make_test_mirror(&device, 4);
         let stamped = StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0);
         mirror.sync_initial().unwrap();
 
@@ -900,29 +795,22 @@ mod tests {
         let bytes: Vec<u8> = init.iter().flat_map(|w| w.to_le_bytes()).collect();
         mirror.map_dev(0).clone().write_from_host(&bytes).unwrap();
 
-        // First batch of mutations: policy, tier[0], and map expert 0.
+        // First batch of mutations: policy and map expert 0.
         policy_w.store(POLICY_WHOLE as usize, 1);
         mirror.mark_policy_dirty(0);
-        tier_w.store(0, 17);
-        mirror.mark_tier_dirty(0);
         stamped.map(0, 4, MapStep::at(7));
 
         // Inject a fallible submit/wait error: dirty state must be restored.
         let err = mirror.sync_with(|_| Err("injected fill copy error".into())).unwrap_err();
         assert!(err.contains("injected fill copy error"));
 
-        // Second concurrent/subsequent mutation: tier[1] and map expert 1.
-        tier_w.store(1, 29);
-        mirror.mark_tier_dirty(0);
+        // Second concurrent/subsequent mutation: map expert 1.
         stamped.map(1, 9, MapStep::at(8));
 
         // Retry must publish BOTH the restored first batch and the second mutation.
-        assert_eq!(mirror.sync().unwrap(), 4);
+        assert_eq!(mirror.sync().unwrap(), 3);
         wait_dev_settled(&mirror);
         assert_eq!(read_i32s(mirror.policy_dev(0))[POLICY_WHOLE as usize], 1);
-        let tier_after = read_i32s(mirror.tier_dev(0).unwrap());
-        assert_eq!(tier_after[0], 17);
-        assert_eq!(tier_after[1], 29);
 
         let map_after = read_i32s(mirror.map_dev(0));
         assert_eq!(map_after[MAP_RECORD as usize], 4);
@@ -938,7 +826,7 @@ mod tests {
     #[test]
     fn policy_mirror_syncs_both_whole_and_resolved_transitions() {
         let device = cpu_device();
-        let (mirror, policy_w, _tier_w, _map_w) = make_test_mirror(&device, 4);
+        let (mirror, policy_w, _map_w) = make_test_mirror(&device, 4);
         mirror.sync_initial().unwrap();
 
         for (whole, resolved) in [(0, 0), (0, 1), (1, 1), (1, 0)] {
@@ -956,32 +844,23 @@ mod tests {
     #[test]
     fn async_staging_ring_preserves_snapshot_across_subsequent_host_mutations_and_wraps_cleanly() {
         let device = cpu_device();
-        let (mirror, _policy_w, tier_w, map_w) = make_test_mirror(&device, 8);
+        let (mirror, _policy_w, map_w) = make_test_mirror(&device, 8);
         let stamped = StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0);
         mirror.sync_initial().unwrap();
 
         // Capture StagingSlot snapshot values without draining first and mutate host tables right after.
-        let mut captured_tier: Vec<(usize, Vec<u32>)> = Vec::new();
         for round in 0..(STAGING_SLOTS * 2 + 3) {
             let val = (round + 1) as i32;
-            tier_w.store(round % 8, val);
-            mirror.mark_tier_dirty(0);
             stamped.map(round % 8, val as usize, MapStep::at(round as u64 + 1));
 
+            let mut staged_copy: Option<(Tensor, usize)> = None;
             let runs_submitted = mirror
                 .sync_with(|runs| {
                     for run in runs {
-                        let words = run.source.shared_words().unwrap();
-                        let start = (run.source_offset / 4) as usize;
-                        let count = (run.bytes / 4) as usize;
-                        if run.bytes == 8 * 4 {
-                            captured_tier.push((
-                                round,
-                                words[start..start + count]
-                                    .iter()
-                                    .map(|w| w.load(Ordering::Relaxed))
-                                    .collect(),
-                            ));
+                        if run.bytes == MAP_HOST_PREFIX_BYTES
+                            && run.destination_offset == ((round % 8) as u64) * MAP_WORDS * 4
+                        {
+                            staged_copy = Some((run.source.clone(), (run.source_offset / 4) as usize));
                         }
                     }
                     let completion = device
@@ -990,12 +869,14 @@ mod tests {
                     Ok(SyncBatch::from_completion(completion))
                 })
                 .unwrap();
-            assert_eq!(runs_submitted, 2);
+            assert_eq!(runs_submitted, if round == 0 { 1 } else { 2 });
 
             // Overwrite host shadow IMMEDIATELY before Device::submit_fill_copies completes:
             // previously staged StagingSlot words must remain unaffected.
-            tier_w.store(round % 8, -99);
-            assert_eq!(captured_tier.last().unwrap().1[round % 8] as i32, val);
+            stamped.map(round % 8, 999, MapStep::at(round as u64 + 100));
+            let (staged_src, start) = staged_copy.expect("sync submitted run for mutated expert");
+            let staged_words = staged_src.shared_words().unwrap();
+            assert_eq!(staged_words[start + MAP_RECORD as usize].load(Ordering::Relaxed) as i32, val);
         }
         wait_dev_settled(&mirror);
     }
@@ -1003,7 +884,7 @@ mod tests {
     #[test]
     fn concurrent_steps_and_mirror_sync_never_deadlock_across_lock_orders() {
         let device = cpu_device();
-        let (mirror, policy_w, tier_w, map_w) = make_test_mirror(&device, 4);
+        let (mirror, policy_w, map_w) = make_test_mirror(&device, 4);
         let stamped = StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0);
         let steps = Arc::new(Steps::new(
             crate::planning::FlightDepth::PIPELINED,
@@ -1025,8 +906,6 @@ mod tests {
                         policy_w.store(POLICY_WHOLE as usize, (iter & 1) as i32);
                         m_a.mark_policy_dirty(0);
                     });
-                    tier_w.store(iter % 4, iter as i32);
-                    m_a.mark_tier_dirty(0);
                     stamped.map(iter % 4, iter + 1, MapStep::at(iter as u64 + 1));
                 }
             });
@@ -1061,15 +940,13 @@ mod tests {
     #[test]
     fn partial_issue_failure_retains_completion_restores_dirty_and_recovers_across_ring_wrap() {
         let device = cpu_device();
-        let (mirror, policy_w, tier_w, map_w) = make_test_mirror(&device, 4);
+        let (mirror, policy_w, map_w) = make_test_mirror(&device, 4);
         let stamped = StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0);
         mirror.sync_initial().unwrap();
         let initial_epoch = mirror.flushed_epoch.load(Ordering::Acquire);
 
         policy_w.store(POLICY_WHOLE as usize, 1);
         mirror.mark_policy_dirty(0);
-        tier_w.store(0, 42);
-        mirror.mark_tier_dirty(0);
         stamped.map(0, 7, MapStep::at(12));
 
         let err = mirror
@@ -1096,17 +973,15 @@ mod tests {
             assert!(slot.reported_issue_failure);
         }
         assert!(mirror.policy_dirty[0].load(Ordering::Acquire));
-        assert!(mirror.tier_dirty[0].load(Ordering::Acquire));
         assert_eq!(
             mirror.map_dirty.lock().unwrap().get(&(0, 0)),
             Some(&MapRowSnapshot { from: 12, until: u64::MAX, record: 7 })
         );
 
         // Retry with clean `sync()` advances to slot 1 and publishes restored dirty state.
-        assert_eq!(mirror.sync().unwrap(), 3);
+        assert_eq!(mirror.sync().unwrap(), 2);
         wait_dev_settled(&mirror);
         assert_eq!(read_i32s(mirror.policy_dev(0))[POLICY_WHOLE as usize], 1);
-        assert_eq!(read_i32s(mirror.tier_dev(0).unwrap())[0], 42);
         let map_after = read_i32s(mirror.map_dev(0));
         assert_eq!(map_after[MAP_RECORD as usize], 7);
         assert_eq!(
@@ -1138,7 +1013,7 @@ mod tests {
         }
 
         let device = cpu_device();
-        let (mirror, _policy_w, _tier_w, map_w) = make_test_mirror(&device, 4);
+        let (mirror, _policy_w, map_w) = make_test_mirror(&device, 4);
         let stamped = Arc::new(StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0));
         mirror.sync_initial().unwrap();
         let writer_started = Arc::new(AtomicBool::new(false));
@@ -1241,7 +1116,7 @@ mod tests {
     #[test]
     fn unfenced_sync_and_unproven_drain_poison_mirror_and_slot_preventing_reuse() {
         let device = cpu_device();
-        let (mirror, _policy_w, _tier_w, map_w) = make_test_mirror(&device, 4);
+        let (mirror, _policy_w, map_w) = make_test_mirror(&device, 4);
         let stamped = StampedMap::new_mirrored(map_w, MapMirror::new(mirror.clone(), 0, 0), 0);
         mirror.sync_initial().unwrap();
 
@@ -1285,7 +1160,7 @@ mod tests {
 
         // Fresh mirror hitting `CallError::Unfenced` poisons both slot and mirror so
         // later retries never mutate staging words or submit behind unfenced DMA.
-        let (mirror2, policy_w2, _tier_w2, map_w2) = make_test_mirror(&device, 4);
+        let (mirror2, policy_w2, map_w2) = make_test_mirror(&device, 4);
         let stamped2 = StampedMap::new_mirrored(map_w2, MapMirror::new(mirror2.clone(), 0, 0), 0);
         mirror2.sync_initial().unwrap();
         stamped2.map(0, 3, MapStep::at(5));

@@ -13,6 +13,7 @@ import { WindowsProcessId } from "@magnitudedev/utils/windows-native"
 import { applicationStateDirectory } from "./application-state-directory"
 import { LINUX_DESKTOP_EXECUTABLE_PATH } from "@magnitudedev/release/executables"
 import { NativeMacApplicationInstallation, waitForMacApplicationInstallation } from "./mac-update-installation"
+import { macOpenProxyEnvArguments } from "./proxy-environment"
 
 export const makeDesktopApplicationHost = (developmentRepository: Option.Option<string>, windowsNative?: {
   readonly host: Layer.Layer<NativeHost, NativeHostUnavailable>
@@ -71,7 +72,11 @@ export const makeDesktopApplicationHost = (developmentRepository: Option.Option<
         yield* exists(join(bundle, "Contents/Frameworks/Electron Framework.framework"))
         yield* waitForMacApplicationInstallation(bundle).pipe(Effect.provide(NativeMacApplicationInstallation),
           Effect.mapError(error => new ApplicationLaunchFailed({ message: error.message })))
-        return yield* launchApplicationProcess({ executable: "/usr/bin/open", arguments: ["-n", ...(intent === "EnsureRunning" ? ["-g", "-j"] : []), "-a", bundle, "--args", ...argumentsForIntent], environment }, observe)
+        return yield* launchApplicationProcess({
+          executable: "/usr/bin/open",
+          arguments: ["-n", ...(intent === "EnsureRunning" ? ["-g", "-j"] : []), ...macOpenProxyEnvArguments(process.env), "-a", bundle, "--args", ...argumentsForIntent],
+          environment,
+        }, observe)
       }
       const executable = process.env.MAGNITUDE_DESKTOP_PATH ?? (process.platform === "win32"
         ? yield* windowsExecutable

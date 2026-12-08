@@ -689,9 +689,9 @@ impl ExpertBankPlan {
     /// this bank (`experts::decode_dma_enabled`): only a non-WDDM tier-placed
     /// bank with an async side queue (`self.tier_copy_dma()`) whose load-time
     /// import is streamed (`!self.resident`), invariant across post-upload slot
-    /// growth (`with_load_slots`). Disabled on Windows WDDM (`self.wddm`)
-    /// because WDDM VidSch starves `copy_stream` behind a
-    /// `BatchMemOp(WAIT_VALUE_32)`-parked `compute_stream` CUDA graph. Single
+    /// growth (`with_load_slots`). Disabled on Windows WDDM (`self.wddm`, both
+    /// CUDA and Vulkan) because WDDM VidSch starves `copy_stream` / async side
+    /// transfers behind a parked compute stream/queue. Single
     /// owner shared by graph sealing, tail-stage backing, `DecodeDmaState`, and
     /// `DecodeReactor`.
     ///

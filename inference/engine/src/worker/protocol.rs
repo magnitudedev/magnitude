@@ -364,6 +364,7 @@ mod tests {
                             slots: 12,
                             ceiling: 256,
                             bytes: 14,
+                            backing: false,
                             last_resize: None,
                         }),
                         cover: magnitude_executor::ExpertCover { begun: 1, reading: false },

@@ -8,8 +8,8 @@
 
 use crate::driver::{self, Allocation, Context, DriverError};
 use seismic_compiler::blocks::{
-    charge_block_for, first_fit_where, largest_shared_where, takes_own_block, FreeRanges,
-    PackedBlock, BLOCK_CAP_BYTES,
+    charge_block_for, first_fit_where, halve_block_candidate, largest_shared_where,
+    takes_own_block, FreeRanges, PackedBlock, BLOCK_CAP_BYTES,
 };
 use seismic_compiler::errors::ExecutionError;
 use seismic_memory::entry::{Backed, CarvableCharge, Carved, Entry, Wiring};
@@ -104,6 +104,11 @@ impl Blocks {
                 // The charge, the driver's allocation and its record are one
                 // change: `bytes` draws on `entry`'s claim directly, and only
                 // the uncarved block remainder is charged to `self.own`.
+                let needed = bytes
+                    .checked_next_multiple_of(self.granularity)
+                    .ok_or_else(|| {
+                        ExecutionError::AllocationFailed("CUDA block size overflows".into())
+                    })?;
                 let change = self.own.change();
                 let (remainder, first) = charge_block_for(
                     &change,
@@ -114,17 +119,38 @@ impl Blocks {
                     bytes,
                     self.granularity,
                 )?;
-                let (backed, carved) = Backed::allocate_carvable_with_first(remainder, first, |size| {
-                    Allocation::new(
-                        &self.context,
-                        usize::try_from(size).map_err(|_| {
+                let (backed, carved) = Backed::allocate_carvable_with_first_in(
+                    &change,
+                    remainder,
+                    first,
+                    |charging, first_bytes| loop {
+                        let candidate = charging
+                            .bytes()
+                            .checked_add(first_bytes)
+                            .expect("carvable block bytes overflow");
+                        let host_size = usize::try_from(candidate).map_err(|_| {
                             ExecutionError::AllocationFailed(
                                 "CUDA allocation exceeds host address space".into(),
                             )
-                        })?,
-                    )
-                    .map_err(crate::executor::allocation_error(size, || crate::executor::device_free(&self.context)))
-                })?;
+                        })?;
+                        match Allocation::new(&self.context, host_size) {
+                            Ok(allocation) => break Ok(allocation),
+                            Err(error)
+                                if error.code == crate::executor::OUT_OF_MEMORY
+                                    && candidate > needed =>
+                            {
+                                let next =
+                                    halve_block_candidate(candidate, needed, self.granularity);
+                                charging.shrink(candidate - next);
+                            }
+                            Err(error) => {
+                                break Err(crate::executor::allocation_error(candidate, || {
+                                    crate::executor::device_free(&self.context)
+                                })(error));
+                            }
+                        }
+                    },
+                )?;
                 let size = backed.charge().bytes();
                 let block = Arc::new(Block {
                     backed,

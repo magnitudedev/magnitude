@@ -3,8 +3,9 @@ use magnitude_artifacts::{
     gguf::{Array, ByteOrder, Directory, Encoding, Metadata, Scalar, TensorDescriptor, Value},
 };
 use magnitude_family_contracts::{
-    HistoryReads, Operator, ResidualForm, Selection,
+    HistoryReads, ModelFamily, Operator, ResidualForm, Selection, SublayerIndex, TapPoint,
 };
+use magnitude_family_qwen4exp::Qwen4ExpFamily;
 
 fn u32_meta(name: &str, v: u64) -> Metadata {
     Metadata {
@@ -322,4 +323,19 @@ fn qwen4_dense_with_qsa_and_unselected_mtp_heads_are_accepted() {
             Operator::DenseFfn(_)
         ));
     }
+}
+
+#[test]
+fn qwen4exp_layer_entry_maps_completed_layer_ids_to_next_entry_or_exit() {
+    let dir = synthetic_qwen4_dense(false, false, None);
+    let def = magnitude_family_qwen4exp::inspect_components(&dir, None, identity()).unwrap();
+    // 2 decoder blocks (indices 0 and 1): completed layer 0 enters block 1,
+    // completed layer 1 (and explicit block count 2) tap Exit, and 3 errors.
+    assert_eq!(
+        Qwen4ExpFamily.layer_entry(&def, 0).unwrap(),
+        TapPoint::Sublayer(SublayerIndex { block: 1, sublayer: 0 })
+    );
+    assert_eq!(Qwen4ExpFamily.layer_entry(&def, 1).unwrap(), TapPoint::Exit);
+    assert_eq!(Qwen4ExpFamily.layer_entry(&def, 2).unwrap(), TapPoint::Exit);
+    assert!(Qwen4ExpFamily.layer_entry(&def, 3).is_err());
 }

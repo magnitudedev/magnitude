@@ -229,6 +229,9 @@ class Adapter:
     def verify_ready(self, data: dict, context: int, parallel: int) -> None:
         raise NotImplementedError
 
+    async def wait_ready(self, engine: Running) -> None:
+        """Optional post-health settle wait before baseline capture and warmup."""
+
     @contextlib.asynccontextmanager
     async def launch(self, context: int, parallel: int, label: str) -> AsyncIterator[Running]:
         self.verify()
@@ -355,6 +358,7 @@ class Adapter:
                             except (httpx.ConnectError, httpx.TimeoutException):
                                 pass
                             await asyncio.sleep(0.25)
+                await self.wait_ready(running)
                 running.baseline_bytes = memory_bytes(process.pid)
                 self.store.event(
                     "ready",

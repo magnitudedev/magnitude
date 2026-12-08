@@ -6,6 +6,7 @@ use magnitude_family_contracts::{
     FamilyId, InputPreparationError, ModelDefinition, ModelInputAdapter, PreparedModelInput,
     TokenPlan,
 };
+use std::collections::BTreeMap;
 
 /// The input adapter of a text-only definition.
 #[derive(Clone, Debug)]
@@ -35,17 +36,18 @@ impl ModelInputAdapter for TextInput {
         if !media.is_empty() {
             return Err(InputPreparationError::UnsupportedMedia);
         }
-        if tokens
-            .tokens()
-            .iter()
-            .any(|token| u64::from(token.0) >= definition.decoder.vocabulary)
-        {
-            return Err(InputPreparationError::TokenDomain);
-        }
-        let coordinates = (0..tokens.tokens().len())
+        let continuation = tokens.tokens().len();
+        let coordinates = (0..continuation)
             .map(|position| i32::try_from(position).map(|position| [position; 3]))
             .collect::<Result<_, _>>()
             .map_err(|_| InputPreparationError::InputAlignment)?;
-        PreparedModelInput::from_text_coordinates(tokens, coordinates)
+        PreparedModelInput::new(
+            definition,
+            tokens,
+            coordinates,
+            continuation,
+            (0..=continuation).collect(),
+            BTreeMap::new(),
+        )
     }
 }

@@ -26,7 +26,9 @@ use crate::cache::{ModelCacheWorkspace, ModelIndexKind};
 use crate::candidate_files::RecognizedArchitectures;
 use crate::catalog::write_header_file;
 use crate::developers::DeveloperEvidence;
-use crate::hugging_face::{require_requested_revision, revision_metadata_url};
+use crate::hugging_face::{
+    error_chain, is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
+};
 use crate::identity::content_id;
 use crate::inventory::{ManagedModelStore, build_model, now};
 use crate::lineage::CatalogLineage;
@@ -853,9 +855,18 @@ pub(crate) fn hub_rate_limited(left: Duration) -> InventoryError {
     }
 }
 
+pub(crate) fn hub_proxy_auth_required() -> InventoryError {
+    InventoryError::ModelOperation {
+        code: "proxy_authentication_required".to_owned(),
+        message: "Proxy authentication required. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again.".to_owned(),
+        retryable: false,
+    }
+}
+
 /// One Hub request, retried on server failures. A rate limit (HTTP 429) is never retried: it
 /// pauses every request to that host for its `Retry-After` (at most a minute), and a request
-/// during a pause fails at once without being sent.
+/// during a pause fails at once without being sent. Proxy authentication failures (HTTP 407) also
+/// fail immediately without retrying.
 pub(crate) async fn send_hub_request(
     mut request: impl FnMut() -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, InventoryError> {
@@ -873,16 +884,24 @@ pub(crate) async fn send_hub_request(
                 return Ok(response);
             }
             Ok(response)
+                if response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED =>
+            {
+                return Err(hub_proxy_auth_required());
+            }
+            Ok(response)
                 if retryable_hub_status(response.status())
                     && attempt + 1 < HUB_REQUEST_ATTEMPTS =>
             {
                 last_failure = Some(format!("HTTP {}", response.status()));
             }
             Ok(response) => return Ok(response),
-            Err(error) if attempt + 1 < HUB_REQUEST_ATTEMPTS => {
-                last_failure = Some(error.to_string());
+            Err(error) if is_proxy_auth_reqwest_error(&error) => {
+                return Err(hub_proxy_auth_required());
             }
-            Err(error) => return Err(InventoryError::Upstream(error.to_string())),
+            Err(error) if attempt + 1 < HUB_REQUEST_ATTEMPTS => {
+                last_failure = Some(error_chain(&error));
+            }
+            Err(error) => return Err(InventoryError::Upstream(error_chain(&error))),
         }
         let multiplier = u32::try_from(attempt + 1).unwrap_or(u32::MAX);
         tokio::time::sleep(HUB_RETRY_BASE_DELAY.saturating_mul(multiplier)).await;
@@ -5480,5 +5499,49 @@ mod tests {
                 .read_model_assessment("fits without a drafter verdict")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn send_hub_request_fails_fast_on_proxy_407_without_retrying() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{addr}")).expect("proxy"))
+            .build()
+            .expect("client");
+        let err = send_hub_request(|| http.get("https://huggingface.co/api/models"))
+            .await
+            .expect_err("expected proxy auth failure");
+        match err {
+            InventoryError::ModelOperation {
+                code, retryable, ..
+            } => {
+                assert_eq!(code, "proxy_authentication_required");
+                assert!(!retryable);
+            }
+            other => panic!("expected ModelOperation proxy_authentication_required, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

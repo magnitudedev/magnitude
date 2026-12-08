@@ -104,6 +104,9 @@ struct Ends {
     parent: Vec<usize>,
     parity: Vec<u8>,
     size: Vec<u32>,
+    /// Parity of each structural DSU root relative to the component's latest
+    /// joiner, which lies on `Side::Bottom` (parity 0).
+    root_parity: Vec<u8>,
     /// Previously coloured buffer IDs whose `end` is still `>=` the current
     /// span's `start`. Because `colour` is called in birth order (`start`
     /// non-decreasing), any span with `end < span.start` can never overlap or
@@ -118,6 +121,7 @@ impl Ends {
             parent: Vec::with_capacity(cap),
             parity: Vec::with_capacity(cap),
             size: Vec::with_capacity(cap),
+            root_parity: Vec::with_capacity(cap),
             active: Vec::new(),
         }
     }
@@ -128,6 +132,7 @@ impl Ends {
         self.parent.push(id);
         self.parity.push(0);
         self.size.push(1);
+        self.root_parity.push(0);
         id
     }
 
@@ -158,7 +163,16 @@ impl Ends {
         for (root, want) in required {
             self.union(id, root, want);
         }
+        // Keep the latest joiner on `Side::Bottom` (parity 0) while preserving
+        // O(alpha(N)) union-by-size and path halving.
+        let (root, parity) = self.find(id);
+        self.root_parity[root] = parity;
         Some(id)
+    }
+
+    fn end_parity(&mut self, id: usize) -> u8 {
+        let (root, relative) = self.find(id);
+        relative ^ self.root_parity[root]
     }
 
     fn union(&mut self, a: usize, b: usize, diff: u8) {
@@ -217,7 +231,7 @@ pub fn colour_ends(spans: &[Span], scratch: &[bool]) -> Vec<Colour> {
         }
     }
     for (index, id) in coloured {
-        colours[index] = Colour::End(Side::BOTH[ends.find(id).1 as usize]);
+        colours[index] = Colour::End(Side::BOTH[ends.end_parity(id) as usize]);
     }
     colours
 }
@@ -667,5 +681,33 @@ mod tests {
                 );
             }
         }
+        // The latest joiner of a bipartite component lies on Side::Bottom.
+        assert_eq!(colours[count - 1], Colour::End(Side::Bottom));
+    }
+
+    #[test]
+    fn union_by_size_preserves_latest_joiner_bottom_polarity() {
+        // Component A has 3 nodes (spans 0, 1, 2); node 3 joins and crosses
+        // span 2, so `size[3] (1) < size[root(A)] (3)` triggers the smaller-to-
+        // larger union branch. Even though root(A) stays the structural DSU
+        // root, node 3 (the latest joiner) must lie on Side::Bottom so
+        // asymmetric scratch/odd-cycle lifting matches the spec.
+        let spans = [
+            Span { start: 0, end: 3 },
+            Span { start: 1, end: 5 },
+            Span { start: 4, end: 7 },
+            Span { start: 6, end: 9 },
+        ];
+        let scratch = [false; 4];
+        let colours = colour_ends(&spans, &scratch);
+        assert_eq!(
+            colours,
+            vec![
+                Colour::End(Side::Top),
+                Colour::End(Side::Bottom),
+                Colour::End(Side::Top),
+                Colour::End(Side::Bottom),
+            ]
+        );
     }
 }

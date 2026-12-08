@@ -1929,6 +1929,59 @@ impl StateResourcePlan {
         Ok(())
     }
 
+    /// Clamp every stored history domain's reserved `logical_rows` (`domains[d].rows`)
+    /// down to `min_domain_rows[d]` so heterogeneous/asymmetric sharded ranks
+    /// construct `MeshStateStore` with matching per-domain logical capacity.
+    ///
+    /// Preserves every `HistoryDomainLayout::Shared` entry at `0` logical rows
+    /// and verifies each clamped stored domain remains at least its row limit
+    /// and aligned to whole pages (`page_rows`).
+    pub fn clamp_history_rows(&mut self, min_domain_rows: &[usize]) -> Result<(), String> {
+        if min_domain_rows.len() != self.target_state.domains.len() {
+            return Err(format!(
+                "clamped history domain count {} disagrees with plan's {} stored domains",
+                min_domain_rows.len(),
+                self.target_state.domains.len(),
+            ));
+        }
+        let context = self.target_state.context_rows;
+        let max_advance = self.target_state.max_advance;
+        let mut domain_index = 0usize;
+        for plan in &mut self.target_state.history {
+            if matches!(plan.layout, HistoryDomainLayout::Shared { .. }) {
+                continue;
+            }
+            let domain = &mut self.target_state.domains[domain_index];
+            let clamped = domain.rows.min(min_domain_rows[domain_index]);
+            let row_limit = domain
+                .kind
+                .row_limit(context, max_advance)
+                .map_err(|error| error.to_string())?;
+            let page_rows = domain.page_rows as usize;
+            if clamped < row_limit || page_rows == 0 || !clamped.is_multiple_of(page_rows) {
+                return Err(format!(
+                    "invalid clamped history rows {clamped} for domain {domain_index} \
+                     (row_limit={row_limit}, page_rows={page_rows})",
+                ));
+            }
+            if clamped != domain.rows {
+                plan.logical_rows = clamped;
+                domain.rows = clamped;
+                if matches!(domain.kind, HistoryDomainKind::Token) {
+                    self.capacity.history_rows = self.capacity.history_rows.min(clamped);
+                }
+            }
+            domain_index += 1;
+        }
+        if domain_index != self.target_state.domains.len() {
+            return Err(format!(
+                "stored history domain count mismatch: walked {domain_index}, expected {}",
+                self.target_state.domains.len(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Consume this plan into its context-invariant layout parts for sizing
     /// state at other context limits via [`ResourcePlanner::state_bytes_from_layout`].
     pub(crate) fn into_layout_parts(
@@ -2592,7 +2645,8 @@ impl ResourcePlanner {
     /// Minimal [`ResourcePlan`] for a single rank of a sharded multi-GPU load
     /// whose per-sublayer graphs are managed directly by `ShardedMeshExecutor`.
     pub fn plan_sharded(state: StateResourcePlan) -> Result<ResourcePlan, String> {
-        let target_weights: u64 = state.load.weights().map(|w| w.resident_bytes).sum();
+        let [target_weights, head_weights, vision_weights] =
+            weight_bytes_by_component(&state.load)?;
         let empty = NativeGraphCharge {
             workspace_bytes: 0,
             sync_bytes: 0,
@@ -2606,8 +2660,8 @@ impl ResourcePlanner {
         };
         let bytes = ResourceBytes {
             target_weights,
-            head_weights: 0,
-            vision_weights: 0,
+            head_weights,
+            vision_weights,
             history: state.history_bytes,
             recurrent_banks: state.recurrent_banks_bytes,
             prepared_programs: crate::AttestedPrograms::DEVICE_BYTES,

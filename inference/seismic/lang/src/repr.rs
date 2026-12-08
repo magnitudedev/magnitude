@@ -1324,13 +1324,27 @@ impl DecodeRecipe {
         domain: &mut D,
         target: DecodeComponent,
     ) -> Result<D::Value, D::Error> {
+        let mut values = Vec::with_capacity(self.steps.len());
+        self.decode_with_scratch(domain, target, &mut values)
+    }
+
+    /// As [`Self::decode`], reusing `values` as scratch across elements.
+    pub fn decode_with_scratch<D: DecodeDomain>(
+        &self,
+        domain: &mut D,
+        target: DecodeComponent,
+        values: &mut Vec<D::Value>,
+    ) -> Result<D::Value, D::Error> {
         let target = match target {
             DecodeComponent::Constant(value) => return domain.constant(value),
             DecodeComponent::Temporary(temp) => self.ordinal(temp),
         };
         // Sealing proved every temporary is defined by the step at its
         // ordinal and read only after it.
-        let mut values: Vec<D::Value> = Vec::with_capacity(self.steps.len());
+        values.clear();
+        if values.capacity() < self.steps.len() {
+            values.reserve(self.steps.len() - values.len());
+        }
         for step in &self.steps {
             let get = |temp: DecodeTemp| &values[temp.ordinal as usize];
             let value = match step {

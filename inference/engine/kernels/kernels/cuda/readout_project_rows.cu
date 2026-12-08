@@ -85,6 +85,14 @@ __global__ void readout_project_rows_finalize(SEISMIC_KERNEL_PARAMS) {
 }
 #endif
 
+#ifdef SEISMIC_FORMING_READOUT_PROJECT_ROWS_GATHER_STAGE
+__global__ void readout_project_rows_gather_stage(SEISMIC_KERNEL_PARAMS) {
+    projection::form_gemv_row(
+        Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES), SEISMIC_FEATURES_STRIDE_0, projection::AllRows{}}},
+        blockIdx.x, SEISMIC_DIM_D, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_OPERANDS));
+}
+#endif
+
 #ifdef SEISMIC_FORMING_READOUT_PROJECT_ROWS_GATHER_CHOICE
 // A selection's logit, or -inf for a selection past the vocabulary (which
 // the GEMV read as row 0).
@@ -103,17 +111,20 @@ struct SelectedLogits {
 
 // Block row y = feature row m's choice (of I): the routed decode GEMV of its
 // one row over the S weight rows it selects, a 16-row tile of them a warp
-// group's, the row formed in the block's shared memory (`shared_row`).
+// group's, the row formed in the block's shared memory (`shared_row`) when it
+// fits, otherwise read directly from global/staged memory.
 template <int GATHER_TPW, int GATHER_KSPLIT>
 __launch_bounds__(routed::DECODE_THREADS) __global__ void readout_project_rows_gather_choice(SEISMIC_KERNEL_PARAMS) {
     using Shape = routed::DecodeShape<GATHER_TPW, GATHER_KSPLIT>;
     __shared__ projection::GemvShared<Shape, projection::SharedRow> shared;
     const projection::u64 m = blockIdx.y / SEISMIC_DIM_I, choice = blockIdx.y % SEISMIC_DIM_I;
     // Block-collective: before any warp leaves.
-    const auto pro = projection::shared_row(
-        Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES) + m * SEISMIC_FEATURES_STRIDE_0 * Element::bytes, SEISMIC_FEATURES_STRIDE_0,
-                projection::AllRows{}}},
-        SEISMIC_DIM_D);
+    constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_D, packets::W0>();
+    const auto pro = projection::one_row_source<USE_SHARED_ROW>(
+        Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_FEATURES) + m * SEISMIC_FEATURES_STRIDE_0 * Element::bytes,
+                SEISMIC_FEATURES_STRIDE_0, projection::AllRows{}}},
+        SEISMIC_DIM_D,
+        Pro::STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_OPERANDS) + m * SEISMIC_DIM_D * 2 : nullptr);
     const int *selected = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_TOKEN_ROWS)) +
                           m * SEISMIC_TOKEN_ROWS_STRIDE_0 + choice * SEISMIC_TOKEN_ROWS_STRIDE_1;
     const element::Out<element::F32> row = SEISMIC_RESULT_0_OUT.offset(m * SEISMIC_RESULT_0_STRIDE_0);

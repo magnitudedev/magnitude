@@ -18,6 +18,7 @@ use anyhow::Context;
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
+use magnitude_engine::assessment::{AssessmentSetup, AssessmentStructure, Measurements};
 use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::ModelInstanceController;
 use magnitude_service_contracts::models::{
@@ -51,15 +52,22 @@ use tokio::sync::{Mutex, watch};
 use crate::assessment::assessor::{EngineHeaderVerdicts, ModelAssessor};
 use crate::assessment::candidates::{ManagedModelCandidates, engine_architectures};
 use crate::assessment::environment::{AssessmentEnvironment, ServingDevice, assessment_structure};
-use crate::assessment::measurement::{self, ServiceMachine};
+use crate::assessment::measurement::{self, MeasurementStatus, ServiceMachine};
 use crate::assessment::{HostDevice, ManagedModelAssessments};
 use crate::configurations::{LoadBounds, ResolvedConfigurations};
 use crate::device_lock::DeviceLock;
 use crate::hardware::HardwareInventory;
-use crate::model_store::{ServedStore, open_served_store};
+use crate::model_store::{ServedStore, ServedVolumes, open_served_store};
 use crate::residency::controller::{MODEL_IDLE_TIMEOUT, ModelInstances, ResidencyEnvironment};
 use crate::serving::ServiceModels;
 use crate::worker_process::WorkerLauncher;
+
+#[cfg(test)]
+struct SwapTestHooks {
+    after_shutdown_entered: Arc<tokio::sync::Notify>,
+    after_shutdown_release: Arc<tokio::sync::Notify>,
+    fail_next_activation: std::sync::atomic::AtomicBool,
+}
 
 /// Immutable server-wide configuration shared across every [`StoreRuntime`] generation.
 #[derive(Clone)]
@@ -75,6 +83,7 @@ pub struct StoreRuntimeConfig {
 pub struct StoreRuntime {
     inventory: Arc<ManagedModelStore>,
     model_downloads: Arc<ManagedModelDownloads>,
+    model_variants: Arc<ModelDomainResolver>,
     model_services: ManagedModelServices,
     assessments: Arc<ManagedModelAssessments>,
     candidates: Arc<ManagedModelCandidates>,
@@ -82,11 +91,250 @@ pub struct StoreRuntime {
     hardware: Arc<HardwareInventory>,
     serving_device: ServingDevice,
     catalog: Arc<seismic::Devices>,
+    volumes: ServedVolumes,
+    measurement: watch::Receiver<MeasurementStatus>,
     hugging_face: Arc<HuggingFaceDiscovery>,
     serving: Arc<ServiceModels>,
     measurement_shutdown_tx: Arc<watch::Sender<bool>>,
     measurement_owner: Mutex<Option<Owner>>,
     resume_task: std::sync::Mutex<Option<Owner>>,
+}
+
+/// Validated store and assessment structure built BEFORE shutting down the active
+/// [`StoreRuntime`].
+///
+/// Building this opens no GPU executor, spawns no worker processes, and does not run the
+/// CPU-heavy cost-graph retrace yet, so validation failures leave the active runtime untouched
+/// while avoiding blocking-pool starvation against the outgoing runtime's assessment pool.
+struct PreparedStructure {
+    inventory: Arc<ManagedModelStore>,
+    catalog: Arc<seismic::Devices>,
+    volumes: ServedVolumes,
+    kernels: PathBuf,
+    storage: PathBuf,
+    release: ReleaseRate,
+    serving_device: ServingDevice,
+    structure: Arc<AssessmentStructure>,
+    model_downloads: Arc<ManagedModelDownloads>,
+}
+
+type SettledMeasurementKey = (seismic::Revision, seismic::ExecutorSelector, PathBuf, PathBuf);
+
+impl PreparedStructure {
+    async fn build(
+        served: ServedStore,
+        existing_downloads: Option<Arc<ManagedModelDownloads>>,
+        hub_token: Option<String>,
+        device_preference: Option<SetHardwareDevicesRequest>,
+    ) -> anyhow::Result<Self> {
+        let ServedStore {
+            store: inventory,
+            devices: catalog,
+            volumes,
+        } = served;
+        if let Some(token) = hub_token {
+            inventory
+                .configure_hub_credential(Some(token))
+                .context("failed to restore Hugging Face credential")?;
+        }
+        let kernels = inventory.derived_cache().kernel_directory();
+        let storage = inventory.root().to_owned();
+        let release = ReleaseRate::of_machine(Some((kernels.as_path(), &*catalog.topology())));
+        let (serving_device, structure) = {
+            let catalog = Arc::clone(&catalog);
+            let kernels = kernels.clone();
+            magnitude_service_utils::blocking::run(move || {
+                let serving_device =
+                    ServingDevice::select_with(&catalog, device_preference.as_ref())?;
+                let structure = Arc::new(assessment_structure(
+                    &catalog,
+                    &serving_device,
+                    Some(kernels.as_path()),
+                )?);
+                anyhow::Ok((serving_device, structure))
+            })
+            .await
+            .context("failed to establish the assessment structure")?
+        };
+        let model_downloads = match existing_downloads {
+            Some(downloads) => downloads,
+            None => Arc::new(
+                ManagedModelDownloads::open(inventory.clone())
+                    .await
+                    .context("failed to initialize model downloads")?,
+            ),
+        };
+        Ok(Self {
+            inventory,
+            catalog,
+            volumes,
+            kernels,
+            storage,
+            release,
+            serving_device,
+            structure,
+            model_downloads,
+        })
+    }
+
+    async fn activate(
+        self,
+        config: &StoreRuntimeConfig,
+        reused_measurements: Option<Measurements>,
+        initial_instances_revision: u64,
+        initial_local_generation: u64,
+    ) -> anyhow::Result<StoreRuntime> {
+        let Self {
+            inventory,
+            catalog,
+            volumes,
+            kernels,
+            storage,
+            release,
+            serving_device,
+            structure,
+            model_downloads,
+        } = self;
+        let stored = match reused_measurements {
+            Some(measurements) => AssessmentSetup {
+                structure: Arc::clone(&structure),
+                measurements,
+            },
+            None => {
+                let structure = Arc::clone(&structure);
+                let (kernels, storage) = (kernels.clone(), storage.clone());
+                magnitude_service_utils::blocking::run(move || structure.stored(&kernels, &storage))
+                    .await
+            }
+        };
+        let assessment_environment = Arc::new(
+            AssessmentEnvironment::new(Arc::clone(&stored.structure), stored.measurements.clone())
+                .context("failed to establish the assessment environment")?,
+        );
+        let device = DeviceLock::default();
+        let host = HostDevice::new(
+            &device,
+            serving_device.selector().backend() == seismic::BackendName::Cpu,
+        );
+        let (measurement_shutdown_tx, measurement_shutdown_rx) = watch::channel(false);
+        let measurement_shutdown_tx = Arc::new(measurement_shutdown_tx);
+        let (measurement, measurement_owner) = measurement::start(
+            Arc::new(ServiceMachine::new(
+                structure,
+                config.worker_launcher.clone(),
+                inventory.served_paths(),
+                kernels.clone(),
+                storage,
+            )),
+            stored,
+            device.clone(),
+            host.settled(),
+            measurement_shutdown_rx,
+        );
+        let model_variants = ModelDomainResolver::with_initial_generation(
+            inventory.clone(),
+            config.release_catalog.catalog().clone(),
+            initial_local_generation,
+        );
+        let assessor = Arc::new(ModelAssessor::new(
+            inventory.clone(),
+            model_variants.clone(),
+            config.release_catalog.clone(),
+            assessment_environment,
+        ));
+        let instances = ModelInstances::start_with_revision(
+            ResidencyEnvironment {
+                models: inventory.clone(),
+                model_variants: model_variants.clone(),
+                configurations: Arc::new(ResolvedConfigurations::new(
+                    inventory.clone(),
+                    kernels,
+                    release,
+                    serving_device.clone(),
+                    config.bounds,
+                )),
+                assessor: Some(assessor.clone()),
+                catalog: catalog.clone(),
+                idle_timeout: MODEL_IDLE_TIMEOUT,
+                launcher: config.worker_launcher.clone(),
+                device,
+                measurement: measurement.clone(),
+                instance_id_namespace: config.instance_id.clone(),
+            },
+            initial_instances_revision,
+        );
+        let instances = Arc::new(instances);
+        let model_services = managed_model_services(
+            model_variants.clone(),
+            model_downloads.clone(),
+            Arc::clone(&instances) as _,
+            Arc::clone(&instances) as _,
+        )
+        .context("failed to initialize model domains")?;
+        let architectures = engine_architectures();
+        let lineage = CatalogLineage::new(inventory.clone(), config.release_catalog.catalog().clone());
+        let candidates = ManagedModelCandidates::new(
+            assessor.clone(),
+            lineage.clone(),
+            architectures.clone(),
+            model_services.local.clone(),
+            host.clone(),
+        );
+        candidates.start_enrichment(model_variants.clone());
+        instances.attach_auto_drafter_settler(candidates.clone());
+        model_downloads.set_model_acquisition(candidates.clone());
+        let resume_task = magnitude_service_utils::owner::spawn("the requested downloads' resumption", {
+            let downloads = model_downloads.clone();
+            async move { downloads.resume_requested_downloads().await }
+        });
+        let assessments = ManagedModelAssessments::start(
+            assessor,
+            model_services.explore.clone(),
+            model_services.local.clone(),
+            measurement.clone(),
+            host,
+        );
+        if config.bounds == LoadBounds::default() {
+            instances.attach_assessments(assessments.clone());
+        }
+        let hugging_face = Arc::new(HuggingFaceDiscovery::new(
+            inventory.clone(),
+            architectures,
+            Arc::new(EngineHeaderVerdicts),
+            lineage,
+            candidates.clone(),
+            candidates.clone(),
+        ));
+        let hardware = Arc::new(
+            HardwareInventory::new(
+                Arc::clone(catalog.inventory()),
+                volumes.clone(),
+                serving_device.clone(),
+                Arc::clone(&instances) as _,
+            )
+            .map_err(anyhow::Error::msg)?,
+        );
+        let serving = Arc::new(ServiceModels::new((*instances).clone()));
+        Ok(StoreRuntime {
+            inventory,
+            model_downloads,
+            model_variants,
+            model_services,
+            assessments,
+            candidates,
+            instances,
+            hardware,
+            serving_device,
+            catalog,
+            volumes,
+            measurement,
+            hugging_face,
+            serving,
+            measurement_shutdown_tx,
+            measurement_owner: Mutex::new(Some(measurement_owner)),
+            resume_task: std::sync::Mutex::new(Some(resume_task)),
+        })
+    }
 }
 
 impl StoreRuntime {
@@ -116,176 +364,93 @@ impl StoreRuntime {
         open_served_store(inventory_config).await
     }
 
-    async fn start(
-        config: &StoreRuntimeConfig,
-        served: ServedStore,
-        hub_token: Option<String>,
-        device_preference: Option<SetHardwareDevicesRequest>,
-    ) -> anyhow::Result<Self> {
-        let ServedStore {
-            store: inventory,
-            devices: catalog,
-            volumes,
-        } = served;
-        if let Some(token) = hub_token {
-            inventory
-                .configure_hub_credential(Some(token))
-                .context("failed to restore Hugging Face credential")?;
+    fn served_store(&self) -> ServedStore {
+        ServedStore {
+            store: Arc::clone(&self.inventory),
+            devices: Arc::clone(&self.catalog),
+            volumes: self.volumes.clone(),
         }
-        let kernels = inventory.derived_cache().kernel_directory();
-        let storage = inventory.root().to_owned();
-        let release = ReleaseRate::of_machine(Some((kernels.as_path(), &*catalog.topology())));
-        let (serving_device, structure, stored) = {
-            let catalog = Arc::clone(&catalog);
-            let (kernels, storage) = (kernels.clone(), storage.clone());
-            magnitude_service_utils::blocking::run(move || {
-                let serving_device =
-                    ServingDevice::select_with(&catalog, device_preference.as_ref())?;
-                let structure = Arc::new(assessment_structure(
-                    &catalog,
-                    &serving_device,
-                    Some(kernels.as_path()),
-                )?);
-                let stored = structure.stored(&kernels, &storage);
-                anyhow::Ok((serving_device, structure, stored))
-            })
-            .await
-            .context("failed to establish the assessment structure")?
-        };
-        let assessment_environment = Arc::new(
-            AssessmentEnvironment::new(Arc::clone(&stored.structure), stored.measurements.clone())
-                .context("failed to establish the assessment environment")?,
-        );
-        let device = DeviceLock::default();
-        let host = HostDevice::new(
-            &device,
-            serving_device.selector().backend() == seismic::BackendName::Cpu,
-        );
-        let (measurement_shutdown_tx, measurement_shutdown_rx) = watch::channel(false);
-        let measurement_shutdown_tx = Arc::new(measurement_shutdown_tx);
-        let (measurement, measurement_owner) = measurement::start(
-            Arc::new(ServiceMachine::new(
-                structure,
-                config.worker_launcher.clone(),
-                inventory.served_paths(),
-                kernels.clone(),
-                storage,
-            )),
-            stored,
-            device.clone(),
-            host.settled(),
-            measurement_shutdown_rx,
-        );
-        let model_downloads = Arc::new(
-            ManagedModelDownloads::open(inventory.clone())
-                .await
-                .context("failed to initialize model downloads")?,
-        );
-        let model_variants =
-            ModelDomainResolver::new(inventory.clone(), config.release_catalog.catalog().clone());
-        let assessor = Arc::new(ModelAssessor::new(
-            inventory.clone(),
-            model_variants.clone(),
-            config.release_catalog.clone(),
-            assessment_environment,
-        ));
-        let instances = ModelInstances::start(ResidencyEnvironment {
-            models: inventory.clone(),
-            model_variants: model_variants.clone(),
-            configurations: Arc::new(ResolvedConfigurations::new(
-                inventory.clone(),
-                kernels,
-                release,
-                serving_device.clone(),
-                config.bounds,
-            )),
-            assessor: Some(assessor.clone()),
-            catalog: catalog.clone(),
-            idle_timeout: MODEL_IDLE_TIMEOUT,
-            launcher: config.worker_launcher.clone(),
-            device,
-            measurement: measurement.clone(),
-            instance_id_namespace: config.instance_id.clone(),
-        });
-        let instances = Arc::new(instances);
-        let model_services = managed_model_services(
-            model_variants.clone(),
-            model_downloads.clone(),
-            Arc::clone(&instances) as _,
-            Arc::clone(&instances) as _,
+    }
+
+    fn measurement_key(&self) -> SettledMeasurementKey {
+        (
+            self.catalog.topology().revision(),
+            self.serving_device.selector(),
+            self.inventory.derived_cache().kernel_directory(),
+            self.inventory.root().to_path_buf(),
         )
-        .context("failed to initialize model domains")?;
-        let architectures = engine_architectures();
-        let lineage = CatalogLineage::new(inventory.clone(), config.release_catalog.catalog().clone());
-        let candidates = ManagedModelCandidates::new(
-            assessor.clone(),
-            lineage.clone(),
-            architectures.clone(),
-            model_services.local.clone(),
-            host.clone(),
-        );
-        candidates.start_enrichment(model_variants.clone());
-        instances.attach_auto_drafter_settler(candidates.clone());
-        model_downloads.set_model_acquisition(candidates.clone());
-        let resume_task = magnitude_service_utils::owner::spawn("the requested downloads' resumption", {
-            let downloads = model_downloads.clone();
-            async move { downloads.resume_requested_downloads().await }
-        });
-        let assessments = ManagedModelAssessments::start(
-            assessor,
-            model_services.explore.clone(),
-            model_services.local.clone(),
-            measurement,
-            host,
-        );
-        if config.bounds == LoadBounds::default() {
-            instances.attach_assessments(assessments.clone());
+    }
+
+    /// Reuses the outgoing runtime's measurements when switching GPU selection on the exact same
+    /// primary executor, topology revision, kernel cache, and model store, avoiding a redundant
+    /// full cost-graph retrace.
+    fn reusable_measurements(
+        &self,
+        candidate: &ServingDevice,
+        kernels: &Path,
+        storage: &Path,
+    ) -> Option<Measurements> {
+        if candidate.selector() != self.serving_device.selector()
+            || kernels != self.inventory.derived_cache().kernel_directory().as_path()
+            || storage != self.inventory.root()
+        {
+            return None;
         }
-        let hugging_face = Arc::new(HuggingFaceDiscovery::new(
-            inventory.clone(),
-            architectures,
-            Arc::new(EngineHeaderVerdicts),
-            lineage,
-            candidates.clone(),
-            candidates.clone(),
-        ));
-        let hardware = Arc::new(
-            HardwareInventory::new(
-                Arc::clone(catalog.inventory()),
-                volumes,
-                serving_device.clone(),
-                Arc::clone(&instances) as _,
+        let status = self.measurement.borrow();
+        if status.measurements.structure.topology.revision() != self.catalog.topology().revision()
+            || status.measurements.structure.selected.info.selector() != candidate.selector()
+        {
+            return None;
+        }
+        matches!(
+            status.measurements.measurements,
+            Measurements::Measured { .. } | Measurements::Pending(_)
+        )
+        .then(|| status.measurements.measurements.clone())
+    }
+
+    fn settled_measurements(&self) -> Option<(SettledMeasurementKey, Measurements)> {
+        let status = self.measurement.borrow();
+        matches!(
+            status.measurements.measurements,
+            Measurements::Measured { pending: false, .. }
+        )
+        .then(|| {
+            (
+                self.measurement_key(),
+                status.measurements.measurements.clone(),
             )
-            .map_err(anyhow::Error::msg)?,
-        );
-        let serving = Arc::new(ServiceModels::new((*instances).clone()));
-        Ok(Self {
-            inventory,
-            model_downloads,
-            model_services,
-            assessments,
-            candidates,
-            instances,
-            hardware,
-            serving_device,
-            catalog,
-            hugging_face,
-            serving,
-            measurement_shutdown_tx,
-            measurement_owner: Mutex::new(Some(measurement_owner)),
-            resume_task: std::sync::Mutex::new(Some(resume_task)),
         })
     }
 
-    async fn shutdown(&self) {
-        if let Some(task) = self
+    async fn start(
+        config: &StoreRuntimeConfig,
+        served: ServedStore,
+        existing_downloads: Option<Arc<ManagedModelDownloads>>,
+        initial_local_generation: u64,
+        hub_token: Option<String>,
+        device_preference: Option<SetHardwareDevicesRequest>,
+    ) -> anyhow::Result<Self> {
+        PreparedStructure::build(served, existing_downloads, hub_token, device_preference)
+            .await?
+            .activate(config, None, 0, initial_local_generation)
+            .await
+    }
+
+    /// Stops compute-bound subsystems (assessments, candidates, residency, measurement, and
+    /// device-bound kernel optimizations) while leaving the model store and active file downloads
+    /// running for handoff to a replacement compute runtime during `set_devices`.
+    async fn shutdown_compute(&self) {
+        let resume_task = self
             .resume_task
             .lock()
             .expect("resume task lock poisoned")
-            .take()
-        {
+            .take();
+        if let Some(task) = resume_task {
             task.abort();
+            task.ended().await;
         }
+        self.model_downloads.pause_optimizations().await;
         self.assessments.shutdown();
         self.candidates.shutdown();
         self.instances.shutdown();
@@ -293,6 +458,14 @@ impl StoreRuntime {
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
         }
+    }
+
+    /// Full teardown when the store itself is being closed (process exit or `set_root`). Cancels
+    /// any active downloads without discarding partial files or persisted requests so checkpoints
+    /// are flushed and repository locks are released cleanly.
+    async fn shutdown(&self) {
+        self.shutdown_compute().await;
+        self.model_downloads.shutdown().await;
     }
 }
 
@@ -302,10 +475,13 @@ struct SwappableRuntimeInner {
     swap_gate: Mutex<()>,
     generation_tx: watch::Sender<u64>,
     generation_counter: AtomicU64,
+    settled_measurements: std::sync::Mutex<std::collections::HashMap<SettledMeasurementKey, Measurements>>,
+    #[cfg(test)]
+    test_hooks: std::sync::Mutex<Option<Arc<SwapTestHooks>>>,
 }
 
-/// Facade over the active [`StoreRuntime`] that allows live-swapping the model store root without
-/// restarting the inference server or dropping SSE watchers.
+/// Facade over the active [`StoreRuntime`] that allows live-swapping the model store root or active
+/// GPU selection without restarting the inference server or dropping SSE watchers.
 #[derive(Clone)]
 pub struct SwappableRuntime(Arc<SwappableRuntimeInner>);
 
@@ -317,7 +493,7 @@ impl SwappableRuntime {
         initial_devices: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
         let served = StoreRuntime::open_store(&config, initial_root, initial_local_models).await?;
-        let runtime = StoreRuntime::start(&config, served, None, initial_devices).await?;
+        let runtime = StoreRuntime::start(&config, served, None, 0, None, initial_devices).await?;
         let (generation_tx, _) = watch::channel(0u64);
         Ok(Self(Arc::new(SwappableRuntimeInner {
             config,
@@ -325,6 +501,9 @@ impl SwappableRuntime {
             swap_gate: Mutex::new(()),
             generation_tx,
             generation_counter: AtomicU64::new(0),
+            settled_measurements: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            test_hooks: std::sync::Mutex::new(None),
         })))
     }
 
@@ -336,6 +515,186 @@ impl SwappableRuntime {
                 .read()
                 .expect("swappable runtime lock poisoned"),
         )
+    }
+
+    /// Runs a multi-step runtime mutation in a detached Tokio task so dropping the caller's HTTP
+    /// request future can never cancel the operation mid-flight.
+    fn run_detached<T, Fut>(fut: Fut) -> BoxFuture<'static, Result<T, InventoryError>>
+    where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = Result<T, InventoryError>> + Send + 'static,
+    {
+        Box::pin(async move {
+            let handle = tokio::spawn(fut);
+            handle.await.map_err(|error| {
+                InventoryError::Internal(format!("runtime operation task panicked: {error}"))
+            })?
+        })
+    }
+
+    fn install(&self, next: StoreRuntime) -> Arc<StoreRuntime> {
+        let next = Arc::new(next);
+        *self
+            .0
+            .current
+            .write()
+            .expect("swappable runtime lock poisoned") = Arc::clone(&next);
+        let next_generation = self
+            .0
+            .generation_counter
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        self.0.generation_tx.send_replace(next_generation);
+        next
+    }
+
+    /// Shuts down `old`, activates `prepared`, and atomically installs it into `self.0.current`.
+    ///
+    /// When `reuse_downloads` is `true` (during `set_devices`), only compute-bound subsystems are
+    /// shut down so in-flight downloads continue streaming uninterrupted on the single
+    /// [`ManagedModelDownloads`] owner. When `false` (during `set_root`), the full store teardown
+    /// cancels active downloads cleanly before switching roots.
+    ///
+    /// Running shutdown before cost-graph retracing frees all CPU cores from `old`'s background
+    /// assessment pool and measurement worker. If activation fails after shutdown, this restarts a
+    /// healthy runtime from `old`'s store and device preference so `self.0.current` is never left
+    /// pointing at a shut-down runtime.
+    async fn commit_swap(
+        &self,
+        old: &Arc<StoreRuntime>,
+        prepared: PreparedStructure,
+        allow_measurement_reuse: bool,
+        reuse_downloads: bool,
+        old_instances_revision: u64,
+        failure_context: &str,
+    ) -> Result<Arc<StoreRuntime>, InventoryError> {
+        let next_revision = old_instances_revision.saturating_add(1);
+        let next_local_generation = if reuse_downloads {
+            old.model_variants.local_generation().saturating_add(1)
+        } else {
+            0
+        };
+        let fallback_hub_token = old.inventory.hub_token();
+        let fallback_device_preference = old.serving_device.as_preference();
+        if reuse_downloads {
+            old.shutdown_compute().await;
+        } else {
+            old.shutdown().await;
+        }
+
+        if let Some((key, settled)) = old.settled_measurements() {
+            self.0
+                .settled_measurements
+                .lock()
+                .expect("settled measurements lock poisoned")
+                .insert(key, settled);
+        }
+
+        let reused_measurements = if allow_measurement_reuse {
+            old.reusable_measurements(&prepared.serving_device, &prepared.kernels, &prepared.storage)
+                .or_else(|| {
+                    let key = (
+                        prepared.catalog.topology().revision(),
+                        prepared.serving_device.selector(),
+                        prepared.kernels.clone(),
+                        prepared.storage.clone(),
+                    );
+                    self.0
+                        .settled_measurements
+                        .lock()
+                        .expect("settled measurements lock poisoned")
+                        .get(&key)
+                        .cloned()
+                })
+        } else {
+            None
+        };
+
+        #[cfg(test)]
+        let injected_failure = {
+            let hooks = self
+                .0
+                .test_hooks
+                .lock()
+                .expect("test hooks lock poisoned")
+                .clone();
+            if let Some(hooks) = hooks {
+                hooks.after_shutdown_entered.notify_one();
+                hooks.after_shutdown_release.notified().await;
+                hooks
+                    .fail_next_activation
+                    .swap(false, Ordering::AcqRel)
+            } else {
+                false
+            }
+        };
+        #[cfg(not(test))]
+        let injected_failure = false;
+
+        let activated = if injected_failure {
+            Err(anyhow::anyhow!("injected activation failure"))
+        } else {
+            prepared
+                .activate(
+                    &self.0.config,
+                    reused_measurements,
+                    next_revision,
+                    next_local_generation,
+                )
+                .await
+        };
+
+        match activated {
+            Ok(next) => Ok(self.install(next)),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    context = failure_context,
+                    "failed to activate next runtime after shutting down previous runtime; restoring previous configuration"
+                );
+                let reused = old.reusable_measurements(
+                    &old.serving_device,
+                    &old.inventory.derived_cache().kernel_directory(),
+                    old.inventory.root(),
+                );
+                let fallback_downloads = reuse_downloads.then(|| Arc::clone(&old.model_downloads));
+                match PreparedStructure::build(
+                    old.served_store(),
+                    fallback_downloads,
+                    fallback_hub_token,
+                    Some(fallback_device_preference),
+                )
+                .await
+                {
+                    Ok(recovered) => match recovered
+                        .activate(
+                            &self.0.config,
+                            reused,
+                            next_revision,
+                            next_local_generation,
+                        )
+                        .await
+                    {
+                        Ok(recovered) => {
+                            self.install(recovered);
+                        }
+                        Err(recovery_error) => {
+                            tracing::error!(
+                                %recovery_error,
+                                "failed to restore previous inference runtime after failed swap"
+                            );
+                        }
+                    },
+                    Err(recovery_error) => {
+                        tracing::error!(
+                            %recovery_error,
+                            "failed to rebuild previous inference runtime after failed swap"
+                        );
+                    }
+                }
+                Err(InventoryError::Internal(format!("{failure_context}: {error}")))
+            }
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -467,7 +826,7 @@ impl ModelStoreController for SwappableRuntime {
         request: SetModelStoreRequest,
     ) -> BoxFuture<'_, Result<ModelStoreLocation, InventoryError>> {
         let runtime = self.clone();
-        Box::pin(async move {
+        Self::run_detached(async move {
             let _guard = runtime.0.swap_gate.lock().await;
             let raw = request.root.clone();
             let resolved = magnitude_service_utils::blocking::run(move || {
@@ -522,10 +881,10 @@ impl ModelStoreController for SwappableRuntime {
 
             let local_models = old.model_services.local.configuration().await?;
             let hub_token = old.inventory.hub_token();
-            let device_preference = Some(old.serving_device.as_preference());
+            let device_preference = old.serving_device.as_preference();
 
-            // Open and validate the new store BEFORE shutting down the old runtime so any failure
-            // leaves the running service untouched.
+            // Open, validate, and build the new structure BEFORE shutting down the old runtime so
+            // any validation failure leaves the running service untouched.
             let served = StoreRuntime::open_store(&runtime.0.config, resolved.clone(), local_models)
                 .await
                 .map_err(|error| {
@@ -534,35 +893,37 @@ impl ModelStoreController for SwappableRuntime {
                         resolved.display()
                     ))
                 })?;
+            let prepared = PreparedStructure::build(
+                served,
+                None,
+                hub_token.clone(),
+                Some(device_preference.clone()),
+            )
+            .await
+            .map_err(|error| {
+                InventoryError::Internal(format!(
+                    "Failed to prepare inference runtime on {}: {error}",
+                    resolved.display()
+                ))
+            })?;
 
             tracing::info!(
                 previous = %old_root.display(),
                 next = %resolved.display(),
                 "switching model store root live"
             );
-            old.shutdown().await;
-
-            let next =
-                StoreRuntime::start(&runtime.0.config, served, hub_token, device_preference)
-                    .await
-                    .map_err(|error| {
-                        InventoryError::Internal(format!(
-                            "Failed to start inference runtime on {}: {error}",
-                            resolved.display()
-                        ))
-                    })?;
+            let failure_context = format!("Failed to start inference runtime on {}", resolved.display());
+            let next = runtime
+                .commit_swap(
+                    &old,
+                    prepared,
+                    false,
+                    false,
+                    instances_snapshot.revision,
+                    &failure_context,
+                )
+                .await?;
             let active_root = next.inventory.root().to_string_lossy().into_owned();
-            *runtime
-                .0
-                .current
-                .write()
-                .expect("swappable runtime lock poisoned") = Arc::new(next);
-            let next_generation = runtime
-                .0
-                .generation_counter
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            runtime.0.generation_tx.send_replace(next_generation);
             Ok(ModelStoreLocation { root: active_root })
         })
     }
@@ -579,7 +940,7 @@ impl HardwareDeviceController for SwappableRuntime {
         request: SetHardwareDevicesRequest,
     ) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>> {
         let runtime = self.clone();
-        Box::pin(async move {
+        Self::run_detached(async move {
             let _guard = runtime.0.swap_gate.lock().await;
             let old = runtime.active();
 
@@ -619,8 +980,38 @@ impl HardwareDeviceController for SwappableRuntime {
                 return Ok(old.serving_device.as_contract());
             }
 
-            // Stop any active model instances cleanly so their VRAM is freed before re-initializing.
             let instances_snapshot = old.instances.instances().await?;
+            let has_active_instance = instances_snapshot.instances.iter().any(|instance| {
+                matches!(
+                    instance.lifecycle,
+                    ModelInstanceLifecycle::Loading { .. }
+                        | ModelInstanceLifecycle::Ready { .. }
+                        | ModelInstanceLifecycle::Stopping { .. }
+                )
+            });
+
+            // Reuse the open store, device catalog, served volumes, and single download owner
+            // directly: changing GPU selection does not change the model storage root or machine
+            // topology, so in-flight downloads continue streaming uninterrupted with live progress
+            // and zero repository-lock contention. Validate and build the new structure BEFORE
+            // unloading models or shutting down the old compute runtime.
+            let served = old.served_store();
+            let downloads = Arc::clone(&old.model_downloads);
+            let prepared = PreparedStructure::build(
+                served,
+                Some(downloads),
+                None,
+                Some(request.clone()),
+            )
+            .await
+            .map_err(|error| {
+                InventoryError::Internal(format!(
+                    "Failed to prepare inference runtime with new GPU selection: {error}"
+                ))
+            })?;
+
+            // Stop any active model instances cleanly so their VRAM is freed before activating the
+            // next runtime.
             for instance in &instances_snapshot.instances {
                 if matches!(
                     instance.lifecycle,
@@ -630,47 +1021,29 @@ impl HardwareDeviceController for SwappableRuntime {
                     let _ = old.instances.stop_instance(instance.id.clone()).await;
                 }
             }
-
-            let root = old.inventory.root().to_path_buf();
-            let local_models = old.model_services.local.configuration().await?;
-            let hub_token = old.inventory.hub_token();
-
-            let served = StoreRuntime::open_store(&runtime.0.config, root.clone(), local_models)
+            let final_revision = old
+                .instances
+                .instances()
                 .await
-                .map_err(|error| {
-                    InventoryError::Io(format!(
-                        "Could not reopen model storage at {}: {error}",
-                        root.display()
-                    ))
-                })?;
+                .map(|snapshot| snapshot.revision)
+                .unwrap_or(instances_snapshot.revision);
 
             tracing::info!(
                 mode = ?request.mode,
                 devices = ?candidate.as_contract().device_ids,
                 "switching active GPU selection live"
             );
-            old.shutdown().await;
-
-            let next = StoreRuntime::start(&runtime.0.config, served, hub_token, Some(request))
-                .await
-                .map_err(|error| {
-                    InventoryError::Internal(format!(
-                        "Failed to restart inference runtime with new GPU selection: {error}"
-                    ))
-                })?;
-            let active_selection = next.serving_device.as_contract();
-            *runtime
-                .0
-                .current
-                .write()
-                .expect("swappable runtime lock poisoned") = Arc::new(next);
-            let next_generation = runtime
-                .0
-                .generation_counter
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            runtime.0.generation_tx.send_replace(next_generation);
-            Ok(active_selection)
+            let next = runtime
+                .commit_swap(
+                    &old,
+                    prepared,
+                    !has_active_instance,
+                    true,
+                    final_revision,
+                    "Failed to restart inference runtime with new GPU selection",
+                )
+                .await?;
+            Ok(next.serving_device.as_contract())
         })
     }
 }
@@ -693,16 +1066,27 @@ impl LocalModels for SwappableRuntime {
         configuration: LocalModelsConfiguration,
     ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
         let active = self.active();
-        Box::pin(async move {
-            let previous_contexts: std::collections::BTreeMap<ModelId, ContextChoice> = active
-                .model_services
-                .local
-                .configuration()
-                .await
+        Self::run_detached(async move {
+            let previous_config = active.model_services.local.configuration().await.ok();
+            let previous_contexts: std::collections::BTreeMap<ModelId, ContextChoice> =
+                previous_config
+                    .as_ref()
+                    .map(|cfg| {
+                        cfg.contexts
+                            .iter()
+                            .map(|entry| (entry.model_id.clone(), entry.context))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let previous_drafters: std::collections::BTreeMap<
+                ModelId,
+                magnitude_service_contracts::models::DrafterChoice,
+            > = previous_config
+                .as_ref()
                 .map(|cfg| {
-                    cfg.contexts
-                        .into_iter()
-                        .map(|entry| (entry.model_id, entry.context))
+                    cfg.drafters
+                        .iter()
+                        .map(|entry| (entry.model_id.clone(), entry.drafter.clone()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -712,7 +1096,15 @@ impl LocalModels for SwappableRuntime {
                 .iter()
                 .map(|entry| (entry.model_id.clone(), entry.context))
                 .collect();
-            let mut changed_models = std::collections::BTreeSet::new();
+            let next_drafters: std::collections::BTreeMap<
+                ModelId,
+                magnitude_service_contracts::models::DrafterChoice,
+            > = updated
+                .drafters
+                .iter()
+                .map(|entry| (entry.model_id.clone(), entry.drafter.clone()))
+                .collect();
+            let mut changed_context_models = std::collections::BTreeSet::new();
             for (model_id, choice) in &previous_contexts {
                 if next_contexts
                     .get(model_id)
@@ -720,7 +1112,7 @@ impl LocalModels for SwappableRuntime {
                     .unwrap_or(ContextChoice::Auto)
                     != *choice
                 {
-                    changed_models.insert(model_id.clone());
+                    changed_context_models.insert(model_id.clone());
                 }
             }
             for (model_id, choice) in &next_contexts {
@@ -730,10 +1122,34 @@ impl LocalModels for SwappableRuntime {
                     .unwrap_or(ContextChoice::Auto)
                     != *choice
                 {
-                    changed_models.insert(model_id.clone());
+                    changed_context_models.insert(model_id.clone());
                 }
             }
-            for model_id in changed_models {
+            let mut drafter_refresh_models = changed_context_models.clone();
+            for (model_id, previous_drafter) in &previous_drafters {
+                let next_drafter = next_drafters
+                    .get(model_id)
+                    .cloned()
+                    .unwrap_or(magnitude_service_contracts::models::DrafterChoice::Auto);
+                if next_drafter == magnitude_service_contracts::models::DrafterChoice::Auto
+                    && *previous_drafter != next_drafter
+                {
+                    drafter_refresh_models.insert(model_id.clone());
+                }
+            }
+            for model_id in &changed_context_models {
+                active.instances.cancel_optimizations_for(model_id);
+            }
+            for model_id in &drafter_refresh_models {
+                if let Err(error) = active.candidates.refresh_context_drafter_fit(model_id).await {
+                    tracing::warn!(
+                        model.id = %model_id.as_str(),
+                        %error,
+                        "synchronous context drafter fit refresh failed"
+                    );
+                }
+            }
+            for model_id in changed_context_models {
                 active.instances.cancel_optimizations_for(&model_id);
                 active.instances.release_idle_model(model_id).await;
             }
@@ -986,5 +1402,224 @@ mod tests {
         let resolved = resolve_requested_root(missing.to_str().unwrap()).expect("resolved");
         assert!(resolved.is_dir());
         ensure_writable(&resolved).expect("writable");
+    }
+
+    async fn test_swappable_runtime(temp: &tempfile::TempDir) -> (SwappableRuntime, PathBuf) {
+        let root_a = temp.path().join("models-a");
+        let cache = temp.path().join("cache");
+        std::fs::create_dir_all(&root_a).expect("root_a");
+        std::fs::create_dir_all(&cache).expect("cache");
+        let catalog = magnitude_service_models::RecommendableModelCatalog {
+            models: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let release_catalog =
+            Arc::new(ReleaseCatalog::without_material(catalog).expect("release catalog"));
+        let config = StoreRuntimeConfig {
+            cache_root: cache,
+            release_catalog,
+            worker_launcher: WorkerLauncher::current().expect("worker launcher"),
+            bounds: LoadBounds::default(),
+            instance_id: "test-swappable-runtime".to_owned(),
+        };
+        let runtime = SwappableRuntime::start(
+            config,
+            root_a.clone(),
+            LocalModelsConfiguration::default(),
+            None,
+        )
+        .await
+        .expect("start swappable runtime");
+        (runtime, root_a)
+    }
+
+    fn install_test_hooks(runtime: &SwappableRuntime, fail_next_activation: bool) -> Arc<SwapTestHooks> {
+        let hooks = Arc::new(SwapTestHooks {
+            after_shutdown_entered: Arc::new(tokio::sync::Notify::new()),
+            after_shutdown_release: Arc::new(tokio::sync::Notify::new()),
+            fail_next_activation: std::sync::atomic::AtomicBool::new(fail_next_activation),
+        });
+        *runtime
+            .0
+            .test_hooks
+            .lock()
+            .expect("test hooks lock poisoned") = Some(Arc::clone(&hooks));
+        hooks
+    }
+
+    fn clear_test_hooks(runtime: &SwappableRuntime) {
+        *runtime
+            .0
+            .test_hooks
+            .lock()
+            .expect("test hooks lock poisoned") = None;
+    }
+
+    #[tokio::test]
+    async fn set_devices_is_cancel_safe_when_dropped_mid_swap() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (runtime, _) = test_swappable_runtime(&temp).await;
+        let initial = HardwareDeviceController::current(&runtime)
+            .await
+            .expect("initial device selection");
+        assert_eq!(initial.mode, DeviceSelectionMode::Automatic);
+        assert!(!initial.device_ids.is_empty());
+        let initial_rev = runtime.instances().await.expect("initial instances").revision;
+
+        let mut generations = runtime.0.generation_tx.subscribe();
+        let hooks = install_test_hooks(&runtime, false);
+        let target = SetHardwareDevicesRequest {
+            mode: DeviceSelectionMode::Custom,
+            device_ids: vec![initial.device_ids[0].clone()],
+        };
+
+        // Start set_devices, wait until old.shutdown().await has completed, then DROP the future
+        // mid-flight (simulating an HTTP client disconnect / timeout -s KILL).
+        {
+            let mut set_fut = runtime.set_devices(target.clone());
+            tokio::select! {
+                _ = &mut set_fut => panic!("set_devices should pause at post-shutdown hook"),
+                () = hooks.after_shutdown_entered.notified() => {}
+            }
+            drop(set_fut);
+        }
+
+        // Release the detached swap task and verify it completes the swap to Custom cleanly.
+        hooks.after_shutdown_release.notify_one();
+        clear_test_hooks(&runtime);
+        generations
+            .changed()
+            .await
+            .expect("detached swap must publish next generation");
+        let after_dropped_swap = HardwareDeviceController::current(&runtime)
+            .await
+            .expect("current selection after dropped swap");
+        assert_eq!(after_dropped_swap.mode, DeviceSelectionMode::Custom);
+        assert_eq!(after_dropped_swap.device_ids, target.device_ids);
+
+        // Subsequent calls must NOT fail with "model residency owner stopped".
+        let back_to_auto = runtime
+            .set_devices(SetHardwareDevicesRequest {
+                mode: DeviceSelectionMode::Automatic,
+                device_ids: Vec::new(),
+            })
+            .await
+            .expect("subsequent set_devices must succeed after mid-swap drop");
+        assert_eq!(back_to_auto.mode, DeviceSelectionMode::Automatic);
+
+        let after = runtime
+            .instances()
+            .await
+            .expect("instances must stay healthy after mid-swap drop");
+        assert!(
+            after.revision > initial_rev,
+            "instances revision must remain strictly monotonic across swaps ({} > {})",
+            after.revision,
+            initial_rev
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_root_is_cancel_safe_when_dropped_mid_swap() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (runtime, _) = test_swappable_runtime(&temp).await;
+        let root_b = temp.path().join("models-b");
+        let root_c = temp.path().join("models-c");
+        let initial_rev = runtime.instances().await.expect("initial instances").revision;
+
+        let mut generations = runtime.0.generation_tx.subscribe();
+        let hooks = install_test_hooks(&runtime, false);
+
+        // Start set_root, wait until old.shutdown().await has completed, then DROP the future.
+        {
+            let mut set_fut = runtime.set_root(SetModelStoreRequest {
+                root: root_b.to_string_lossy().into_owned(),
+            });
+            tokio::select! {
+                _ = &mut set_fut => panic!("set_root should pause at post-shutdown hook"),
+                () = hooks.after_shutdown_entered.notified() => {}
+            }
+            drop(set_fut);
+        }
+
+        hooks.after_shutdown_release.notify_one();
+        clear_test_hooks(&runtime);
+        generations
+            .changed()
+            .await
+            .expect("detached set_root must publish next generation");
+        let after_dropped_swap = ModelStoreController::current(&runtime)
+            .await
+            .expect("current root after dropped swap");
+        assert_eq!(
+            std::fs::canonicalize(&after_dropped_swap.root).expect("canon after_dropped_swap"),
+            std::fs::canonicalize(&root_b).expect("canon root_b")
+        );
+
+        // Subsequent set_root and instances queries must succeed cleanly.
+        let switched = runtime
+            .set_root(SetModelStoreRequest {
+                root: root_c.to_string_lossy().into_owned(),
+            })
+            .await
+            .expect("subsequent set_root must succeed after mid-swap drop");
+        assert_eq!(
+            std::fs::canonicalize(&switched.root).expect("canon switched"),
+            std::fs::canonicalize(&root_c).expect("canon root_c")
+        );
+
+        let after = runtime
+            .instances()
+            .await
+            .expect("instances must stay healthy after set_root drop");
+        assert!(after.revision > initial_rev);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commit_swap_recovers_runtime_when_activation_fails_after_shutdown() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (runtime, _) = test_swappable_runtime(&temp).await;
+        let initial = HardwareDeviceController::current(&runtime)
+            .await
+            .expect("initial device selection");
+
+        let hooks = install_test_hooks(&runtime, true);
+        hooks.after_shutdown_release.notify_one();
+
+        let err = runtime
+            .set_devices(SetHardwareDevicesRequest {
+                mode: DeviceSelectionMode::Custom,
+                device_ids: vec![initial.device_ids[0].clone()],
+            })
+            .await
+            .expect_err("injected activation failure must return Err");
+        assert!(matches!(err, InventoryError::Internal(_)));
+        clear_test_hooks(&runtime);
+
+        // Even after activation failed post-shutdown, the runtime must have recovered cleanly
+        // rather than leaving the shut-down runtime installed.
+        runtime
+            .instances()
+            .await
+            .expect("instances must succeed after activation failure recovery");
+        let recovered = HardwareDeviceController::current(&runtime)
+            .await
+            .expect("current selection after recovery");
+        assert_eq!(recovered, initial);
+
+        let succeeded = runtime
+            .set_devices(SetHardwareDevicesRequest {
+                mode: DeviceSelectionMode::Custom,
+                device_ids: vec![initial.device_ids[0].clone()],
+            })
+            .await
+            .expect("subsequent set_devices must succeed after recovery");
+        assert_eq!(succeeded.mode, DeviceSelectionMode::Custom);
+
+        runtime.shutdown().await;
     }
 }

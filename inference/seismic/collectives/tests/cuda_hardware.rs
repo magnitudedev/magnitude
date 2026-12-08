@@ -918,3 +918,106 @@ fn prefill_in_place_allreduce_skewed_peer_preserves_partials() {
         }
     }
 }
+
+/// Regression test for BUG-033A: multi-GPU `BatchMemOp` (both direct stream
+/// ops and CUDA graph nodes) followed by allocation churn and full primary
+/// CUDA context release (`cuDevicePrimaryCtxRelease_v2`) must never UAF/SIGSEGV
+/// in `libcuda.so` regardless of context teardown order.
+#[test]
+fn batch_mem_op_peer_context_teardown_survives_alloc_churn() {
+    let _guard = gpu_lock();
+    if cuda_gpu_count() < 2 {
+        return;
+    }
+
+    for reverse_release in [false, true] {
+        let keep0 = seismic_cuda::peer::PeerContext::retain(0).unwrap();
+        let keep1 = seismic_cuda::peer::PeerContext::retain(1).unwrap();
+        {
+            let mut group = CollectiveGroup::cuda(CudaCollectiveConfig::new(vec![0, 1])).unwrap();
+            let cuda = group.as_cuda_mut().unwrap();
+            if let seismic_collectives::CollectiveTransport::HostStaged { sync } = cuda.transport() {
+                assert_eq!(
+                    sync,
+                    seismic_collectives::HostSyncMode::BatchMemOp,
+                    "Linux/Windows shared-alias PortableMapped must retain hardware BatchMemOp"
+                );
+            }
+
+            let b0 = cuda.context(0).alloc_device(2 * 1024 * 1024).unwrap();
+            let b1 = cuda.context(1).alloc_device(2 * 1024 * 1024).unwrap();
+            let ptrs = [b0.device_ptr(), b1.device_ptr()];
+
+            // Direct stream BatchMemOp decode AllReduce.
+            let f = cuda.all_reduce_sum(CollectiveDType::Bf16, 4096, &ptrs).unwrap();
+            cuda.drain(f).unwrap();
+
+            // Graphed BatchMemOp decode AllReduce.
+            let graph = cuda
+                .build_decode_graph(CollectiveDType::Bf16, 4096, &ptrs, 4)
+                .unwrap();
+            let gf = cuda.launch_decode_graph(&graph).unwrap();
+            cuda.drain(gf).unwrap();
+            drop(graph);
+
+            // Post-BatchMemOp device and host allocation churn before teardown.
+            for _ in 0..4 {
+                let _d0 = cuda.context(0).alloc_device(512 * 1024).unwrap();
+                let _d1 = cuda.context(1).alloc_device(512 * 1024).unwrap();
+                let _h0 = cuda
+                    .context(0)
+                    .alloc_portable_mapped_write_combined(512 * 1024)
+                    .unwrap();
+                let _h1 = cuda
+                    .context(1)
+                    .alloc_portable_mapped_write_combined(512 * 1024)
+                    .unwrap();
+            }
+        }
+        if reverse_release {
+            drop(keep1);
+            drop(keep0);
+        } else {
+            drop(keep0);
+            drop(keep1);
+        }
+    }
+
+    // Also verify releasing the caller's peer context handle while a
+    // `PortableMapped` allocation is still live tears down cleanly once the
+    // mapping drops.
+    let keep0 = seismic_cuda::peer::PeerContext::retain(0).unwrap();
+    let keep1 = seismic_cuda::peer::PeerContext::retain(1).unwrap();
+    let s1 = keep1.create_stream().unwrap();
+    let flags = keep0.alloc_portable_mapped(512).unwrap();
+    assert!(flags.has_local_peer_mapping());
+    let fl0 = flags.device_pointer_for(&keep0).unwrap();
+    let fl1 = flags.device_pointer_for(&keep1).unwrap();
+    let s0 = keep0.create_stream().unwrap();
+    keep0
+        .stream_batch_mem_op(&s0, &[(seismic_cuda::peer::BatchOpKind::Write, fl0, 7)])
+        .unwrap();
+    keep1
+        .stream_batch_mem_op(
+            &s1,
+            &[
+                (seismic_cuda::peer::BatchOpKind::Write, fl1 + 64, 7),
+                (seismic_cuda::peer::BatchOpKind::WaitGeq, fl1, 7),
+            ],
+        )
+        .unwrap();
+    keep0.stream_synchronize(&s0).unwrap();
+    keep1.stream_synchronize(&s1).unwrap();
+    unsafe {
+        assert_eq!(std::ptr::read_volatile(flags.host_ptr().cast::<u32>()), 7);
+        assert_eq!(
+            std::ptr::read_volatile(flags.host_ptr().add(64).cast::<u32>()),
+            7
+        );
+    }
+    drop(s1);
+    drop(s0);
+    drop(keep1);
+    drop(keep0);
+    drop(flags);
+}

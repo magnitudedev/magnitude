@@ -528,6 +528,10 @@ projection routed for cuda:
     let DECODE_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), TPW), 4 / KSPLIT) for choice | summed
     let GATHER_GROUPS = ceil_div(ceil_div(ceil_div(most(W, N), 16), GATHER_TPW), 4 / GATHER_KSPLIT) for choice | summed
     let INBLOCK_SMEM_LIMIT = max(1, min(device.shared_bytes_per_group, 49152) - 4096) for choice | summed
+    let SHARED_ROW_TABLE_RESERVE = sum(W, form(W, GEMV_RECORDS) * 8192 + (1 - form(W, GEMV_RECORDS)) * form(W, S8_ENTRIES) * 16384) for choice | summed
+    let SHARED_ROW_RESERVE = 8192 + 1024 + SHARED_ROW_TABLE_RESERVE for choice | summed
+    let SHARED_ROW_FITS_ALWAYS = 1 - min(1, (most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / 49153) for choice | summed
+    let SHARED_ROW_FITS = 1 - min(1, (most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2 + SHARED_ROW_RESERVE) / (device.shared_bytes_per_group + 1)) for choice | summed
     let CHOICE_OP_BYTES = ceil_div(most(W, WIDTH) / 2 + most(W, WIDTH) / 16 + 4, 16) * 16 for choice
     let CHOICE_NVFP4 = device.fp4_mma * (1 - min(1, sum(W, min(1, operands(W) / 3)))) * min(1, sum(W, min(1, operands(W)) - min(1, operands(W) / 3))) * (1 - min(1, (8 * CHOICE_OP_BYTES) / (INBLOCK_SMEM_LIMIT + 1))) for choice
     let SUMMED_INBLOCK_SHARED = most(W, device.fp4_mma * (min(1, operands(W)) - min(1, operands(W) / 3)) * (1 - min(1, (8 * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16) / (INBLOCK_SMEM_LIMIT + 1))) * M * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16) for summed
@@ -581,10 +585,10 @@ projection routed for cuda:
     where (OPERAND == 0 or INT8 == 0) for grouped
     where (INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1))) for grouped
     where (K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1))))) for grouped
-    scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
+    scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or SHARED_ROW_FITS_ALWAYS == 0 or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
     each W:
-        scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and M >= 2 and M <= VERIFY_ROWS and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
-        scratch operands bytes (M * WIDTH * 2) when STACKED == 0 and M >= 2 and M <= VERIFY_ROWS and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
+        scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_FITS_ALWAYS == 0) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
+        scratch operands bytes (M * WIDTH * 2) when STACKED == 0 and (M >= 2 and M <= VERIFY_ROWS or SHARED_ROW_FITS_ALWAYS == 0) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
     scratch staged bytes (M * WIDTH * (2 - INT8)) when (STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)) for grouped
     scratch groups bytes (M * WIDTH / 4) when INT8 == 1 for grouped
     scratch product bytes (ceil_div(B, CD) * T * N * 2) when STACKED == 1 and INT8 == 0 for grouped
@@ -601,7 +605,7 @@ projection routed for cuda:
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
     scratch quantize_grid bytes (12) when STACKED == 1 for grouped
     scratch down_grid bytes (12) when STACKED == 1 for grouped
-    launch stage for choice when ((SHARED == 1 and (GATHERED == 0 or M < 2 or M > 8 or PER_ROW == 1 or CHOICE_NVFP4 == 0)) or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (M > 8 or CHOICE_NVFP4 == 0))) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
+    launch stage for choice when ((SHARED == 1 and (GATHERED == 0 or M < 2 or M > 8 or PER_ROW == 1 or CHOICE_NVFP4 == 0)) or (SHARED_ROW_FITS == 0 and (GATHERED == 0 or M < 2 or M > VERIFY_ROWS or PER_ROW == 1)) or (GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 and (M > 8 or CHOICE_NVFP4 == 0))) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -609,7 +613,7 @@ projection routed for cuda:
         reads (TPW, KSPLIT)
         threadgroups (DECODE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2)
+        shared_bytes (SHARED_ROW_FITS * most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2)
     launch gathered for choice when GATHERED == 1 and M >= 2 and M <= 4 and PER_ROW == 0:
         reads (GATHER_KSPLIT, GATHER_TPW)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
@@ -625,7 +629,7 @@ projection routed for cuda:
         alike (gathered)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
-    launch stage for summed when M >= 2 and M <= VERIFY_ROWS and any(W, (operands(W) == 3) or ((operands(W) == 1 or operands(W) == 2) and (M > 8 or device.fp4_mma == 0 or 8 * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16 > INBLOCK_SMEM_LIMIT))):
+    launch stage for summed when (M >= 2 and M <= VERIFY_ROWS and any(W, (operands(W) == 3) or ((operands(W) == 1 or operands(W) == 2) and (M > 8 or device.fp4_mma == 0 or 8 * ceil_div(WIDTH / 2 + WIDTH / 16 + 4, 16) * 16 > INBLOCK_SMEM_LIMIT)))) or (SHARED_ROW_FITS == 0 and (M == 1 or M > VERIFY_ROWS) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         staging
         threadgroups (M * (K + SHARED), 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -633,7 +637,7 @@ projection routed for cuda:
         reads (TPW, KSPLIT)
         threadgroups (DECODE_GROUPS, M * (K + SHARED), 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2)
+        shared_bytes (SHARED_ROW_FITS * most(W, WIDTH) * SHARED_ROW_PAIR_BYTES / 2)
     launch gathered for summed when M > 1 and M <= 8:
         reads (GATHER_KSPLIT, GATHER_TPW)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
@@ -2603,8 +2607,10 @@ fn weight_word(weight: f32) -> i32:
 #
 # Front rows (the step's STEP_FRONT bits): a two-row decode pass's
 # provisional row never waits, and computes only the choices of an expert
-# the step holds or an exact row chooses (`computes`), whose bytes are on
-# the device or read anyway. Any other choice of it takes source -1
+# Tier 0 already holds (`source >= 0`) or an exact row chooses (`computes`),
+# whose bytes are on the device or read anyway (front-only host-tier experts
+# never trigger critical-path Phase A H2D transfers). Any other choice of it
+# takes source -1
 # in the snapshot alone (the routing record keeps its source as resolved),
 # so it contributes nothing (`decode_source`), and its request word names it
 # held (-1 - expert), so the tier wait leaves it. Every choice of a front
@@ -2722,12 +2728,13 @@ fn owned_expert(expert: i32, own_masked: i32, own_start: i32, own_end: i32) -> b
     return own_masked == 0 or (expert >= own_start and expert < own_end)
 
 # Whether choice (row, choice) of `routes`, its expert of source `source`
-# as resolved (-1 absent), is computed: any choice of a row that is not a
-# front row (bit `row` of `rows_front`, STEP_FRONT's); a front row's where
-# the step holds its expert (`source` not -1) or an exact row chooses it.
+# as resolved (-1 absent, <= -2 host-tier resident, >= 0 Tier-0 resident), is
+# computed: any choice of a row that is not a front row (bit `row` of
+# `rows_front`, STEP_FRONT's); a front row's only where Tier 0 holds its
+# expert (`source >= 0`) or an exact row chooses it.
 fn computes[M, K](routes: &tensor[M, K] i32, rows_front: i32, active_rows: i32, row: i32, choice: i32, source: i32) -> bool:
     let mut computed = ((rows_front >> row) & 1) == 0
-    if not computed and source != -1:
+    if not computed and source >= 0:
         computed = true
     if not computed:
         computed = exact_chooses(routes, rows_front, active_rows, routes[row, choice])

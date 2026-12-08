@@ -433,7 +433,8 @@ pub struct Executor {
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
     has_side_queue: bool,
     /// Whether this executor runs under Windows WDDM (`CudaReport::luid.is_some()`
-    /// on CUDA; false on Linux, Windows TCC, and non-CUDA backends).
+    /// on CUDA or non-CPU `VulkanMemory::luid.is_some()` on Vulkan; false on
+    /// Linux, macOS, Windows TCC, and CPU/software executors).
     wddm: bool,
     /// Hardware properties queried from the backend API for contract evaluation
     /// (shared memory, threadgroup size, subgroup width, compute units).
@@ -1134,7 +1135,8 @@ pub(crate) struct ExecutorReport {
     pub(crate) prefers_direct_prefill: bool,
     /// Distinct side queue for async transfers / fill DMA beside compute.
     pub(crate) has_side_queue: bool,
-    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA).
+    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA
+    /// or non-CPU `VulkanMemory::luid.is_some()` on Vulkan).
     pub(crate) wddm: bool,
     /// Hardware properties queried from the backend API, when reported.
     pub(crate) properties: Option<seismic_lang::device::DeviceProperties>,

@@ -24,7 +24,10 @@ use sha2_state::{Digest as StateDigest, Sha256 as StatefulSha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
-use crate::hugging_face::{HubCredential, require_requested_revision, revision_metadata_url};
+use crate::hugging_face::{
+    HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, error_chain, is_proxy_auth_error,
+    is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
+};
 use crate::identity::{content_id, inventory_entry_id};
 use crate::inventory::{DownloadSpace, ManagedModelStore, build_model, hf_repo_dir, now};
 use crate::store_fs::{ensure_owned_directory as ensure_store_directory, lock_repository};
@@ -190,6 +193,15 @@ pub(crate) struct DownloadOperation {
     sender: watch::Sender<ModelDownloadEvent>,
     control: TransferControl,
     discard_partial: AtomicBool,
+    finished: watch::Sender<bool>,
+}
+
+struct FinishOnDrop(watch::Sender<bool>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 impl DownloadOperation {
@@ -198,6 +210,7 @@ impl DownloadOperation {
             sender: watch::channel(initial).0,
             control: TransferControl::new(SOURCE_STALL_TIMEOUT),
             discard_partial: AtomicBool::new(false),
+            finished: watch::channel(false).0,
         }
     }
 
@@ -211,6 +224,11 @@ impl DownloadOperation {
 
     fn is_cancelled(&self) -> bool {
         self.control.is_cancelled()
+    }
+
+    async fn wait_finished(&self) {
+        let mut receiver = self.finished.subscribe();
+        let _ = receiver.wait_for(|done| *done).await;
     }
 
     fn ensure_active(&self) -> Result<(), DownloadError> {
@@ -457,6 +475,7 @@ enum DownloadErrorKind {
     },
     MissingSource,
     Network,
+    ProxyAuthenticationRequired,
     Integrity,
     FileSystem,
     InvalidRequest,
@@ -514,6 +533,9 @@ impl DownloadError {
                 DownloadFailure::SourceUnavailable
             }
             DownloadErrorKind::Network => DownloadFailure::NetworkUnavailable,
+            DownloadErrorKind::ProxyAuthenticationRequired => {
+                DownloadFailure::ProxyAuthenticationRequired
+            }
             DownloadErrorKind::Integrity => DownloadFailure::CorruptDownload,
             DownloadErrorKind::FileSystem => DownloadFailure::LocalStorageFailure,
             DownloadErrorKind::InvalidRequest => DownloadFailure::Internal {
@@ -698,6 +720,21 @@ impl ManagedModelStore {
         Ok(())
     }
 
+    /// Stops every active package download without discarding partial files and waits for every
+    /// task to flush its checkpoint and release its repository lock.
+    pub(crate) async fn cancel_all_downloads_and_wait(&self) {
+        let operations: Vec<Arc<DownloadOperation>> = {
+            let operations = self.operations.lock().await;
+            operations.values().cloned().collect()
+        };
+        for operation in &operations {
+            operation.cancel();
+        }
+        for operation in operations {
+            operation.wait_finished().await;
+        }
+    }
+
     /// Bytes a package still has to write into this store's volume, from each component's source.
     async fn outstanding_bytes(&self, package: &ValidatedDownloadPackage) -> std::io::Result<u64> {
         let (repository, _) = package.repository_revision();
@@ -749,6 +786,7 @@ impl ManagedModelStore {
         operation: Arc<DownloadOperation>,
         admitted_space: SpaceAdmission,
     ) {
+        let _finished = FinishOnDrop(operation.finished.clone());
         let result = self
             .run_download_locked(&operation_id, package, &operation, admitted_space)
             .await;
@@ -2549,6 +2587,14 @@ async fn hub_api_metadata(
     }
     let response = request.send().await.map_err(reqwest_download_error)?;
     let status = response.status();
+    if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return Err(DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: PROXY_AUTH_REQUIRED_MESSAGE.to_owned(),
+            retryable: false,
+            resumable: false,
+        });
+    }
     if !status.is_success() {
         let retryable = status.as_u16() == 429 || status.is_server_error();
         return Err(DownloadError {
@@ -2630,19 +2676,15 @@ async fn resolve_remote_metadata(
     }
 }
 
-/// An error with every cause beneath it, so a log names what failed under a transport's summary.
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
-}
-
 fn reqwest_download_error(error: reqwest::Error) -> DownloadError {
+    if is_proxy_auth_reqwest_error(&error) {
+        return DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: format!("{PROXY_AUTH_REQUIRED_MESSAGE} ({})", error_chain(&error)),
+            retryable: false,
+            resumable: false,
+        };
+    }
     DownloadError {
         kind: DownloadErrorKind::Network,
         message: error_chain(&error),
@@ -2652,6 +2694,20 @@ fn reqwest_download_error(error: reqwest::Error) -> DownloadError {
 }
 
 fn map_hf_error(error: HFError) -> DownloadError {
+    if is_proxy_auth_error(&error)
+        || matches!(
+            &error,
+            HFError::Http { context }
+                if context.status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        )
+    {
+        return DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: format!("{PROXY_AUTH_REQUIRED_MESSAGE} ({})", error_chain(&error)),
+            retryable: false,
+            resumable: false,
+        };
+    }
     let (kind, retryable) = match &error {
         HFError::AuthRequired { .. } => (DownloadErrorKind::CredentialRejected, false),
         HFError::Forbidden { .. } => (
@@ -4610,5 +4666,86 @@ mod tests {
             model: Box::new(model),
         };
         assert_eq!(progress_totals(&event), (u64::MAX, u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn proxy_407_tunnel_error_fails_fast_without_retrying() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let proxy_url = format!("http://{addr}");
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).expect("proxy config"))
+            .build()
+            .expect("reqwest client");
+
+        // HTTPS CONNECT tunnel rejected with 407 -> non-retryable ProxyAuthenticationRequired.
+        let reqwest_err = http
+            .get("https://huggingface.co/api/models/owner/repo/revision/main")
+            .send()
+            .await
+            .expect_err("expected 407 tunnel error");
+        let mapped = reqwest_download_error(reqwest_err);
+        assert!(matches!(
+            mapped.kind,
+            DownloadErrorKind::ProxyAuthenticationRequired
+        ));
+        assert!(!mapped.retryable());
+        assert!(!mapped.resumable());
+        assert_eq!(
+            mapped.to_failure(),
+            Some(DownloadFailure::ProxyAuthenticationRequired)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Plain HTTP 407 status response -> non-retryable ProxyAuthenticationRequired.
+        let plain_client = hf_hub::HFClient::builder()
+            .endpoint(format!("http://{addr}"))
+            .build()
+            .expect("hf client");
+        let control = TransferControl::new(Duration::from_secs(5));
+        let plain_err = resolve_package(
+            &plain_client,
+            None,
+            "owner",
+            "repo",
+            "owner/repo",
+            "main",
+            &[],
+            &control,
+        )
+        .await
+        .expect_err("expected 407 response error");
+        assert!(matches!(
+            plain_err.kind,
+            DownloadErrorKind::ProxyAuthenticationRequired
+        ));
+        assert!(!plain_err.retryable());
+        assert_eq!(
+            plain_err.to_failure(),
+            Some(DownloadFailure::ProxyAuthenticationRequired)
+        );
+        // Must have been attempted once (not retried 5 times): 1 HTTPS + 1 plain HTTP = 2 total hits.
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
     }
 }

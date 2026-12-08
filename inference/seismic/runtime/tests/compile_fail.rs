@@ -34,6 +34,8 @@ fn run_fixture(root: &Path, runtime: &Path) {
         runtime
     );
     fs::write(directory.join("Cargo.toml"), manifest).expect("write fixture manifest");
+    fs::copy(workspace_lockfile(runtime), directory.join("Cargo.lock"))
+        .expect("copy workspace Cargo.lock");
 
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["check", "--quiet", "--offline"])
@@ -50,4 +52,19 @@ fn run_fixture(root: &Path, runtime: &Path) {
         stderr.contains("no method named `submit` found for struct `WorkflowDraftAny`"),
         "workflow draft failed for the wrong reason\n{stderr}"
     );
+}
+
+/// Locates the enclosing workspace `Cargo.lock` so offline fixture checks reuse
+/// the workspace's exact dependency resolution (including yanked crates).
+fn workspace_lockfile(manifest_dir: &Path) -> PathBuf {
+    manifest_dir
+        .ancestors()
+        .map(|directory| directory.join("Cargo.lock"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "workspace Cargo.lock not found in ancestors of {}",
+                manifest_dir.display()
+            )
+        })
 }

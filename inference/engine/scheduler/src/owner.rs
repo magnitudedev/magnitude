@@ -55,17 +55,27 @@ fn make_resident_excluded(uses_drafter: bool, needs_vision: bool) -> &'static [C
 }
 
 /// Cache kinds that must not be evicted while relieving a prompt group's own
-/// `provision()` / `submit_group()` capacity shortfall: a mandatory 1-place
-/// `IdleClass` (`CacheKind::GraphSlots`) would only be reallocated identically
-/// on retry and livelock.
+/// `provision()` / `submit_group()` capacity shortfall:
+/// - a mandatory 1-place `IdleClass` (`CacheKind::GraphSlots`) would only be
+///   reallocated identically on retry and livelock;
+/// - when binding/restoring an unbound optional drafter head fails ledger
+///   admission, `Ledger::admit_or_reclaim` already accounted for all
+///   `Reclaim::Backed` `CacheKind::Bank` bytes, so excluding `CacheKind::Bank`
+///   avoids thrashing hot expert slots when `free + Bank < drafter_bytes`
+///   while still letting `Prefix` / `Spare` / `Vision` relief run and retry
+///   `admit_or_reclaim` (which synchronously reclaims `Bank` once total room
+///   suffices).
 fn group_provision_excluded<F: ProgramFamily>(
     domain: &ExecutorDomain<F>,
     operations: &[Operation],
 ) -> &'static [CacheKind] {
-    if domain.idle_class_required_by(operations) {
-        &[CacheKind::GraphSlots]
-    } else {
-        &[]
+    let protect_graph = domain.idle_class_required_by(operations);
+    let skip_bank = !domain.head_is_bound() && magnitude_executor::operations_require_head(operations);
+    match (protect_graph, skip_bank) {
+        (true, true) => &[CacheKind::GraphSlots, CacheKind::Bank],
+        (true, false) => &[CacheKind::GraphSlots],
+        (false, true) => &[CacheKind::Bank],
+        (false, false) => &[],
     }
 }
 use std::{
@@ -446,6 +456,10 @@ struct PrefixParticipation {
     /// The most recent cached prefix entry retained (or refreshed) by this
     /// request, tracked in O(1) so `held_entries` never rescans prefix tokens.
     last_retained: Option<u64>,
+    /// Every prefix cache entry retained (or refreshed) by this request, so
+    /// failing (for example on non-finite sampling) evicts every entry this
+    /// request may have tainted instead of poisoning repeat prompts.
+    retained: Vec<u64>,
     prefill_retained: bool,
     terminal_retention: TerminalRetention,
     /// Planned branch points, in prompt order: where this request diverges
@@ -463,6 +477,7 @@ impl PrefixParticipation {
         Self {
             source: None,
             last_retained: None,
+            retained: Vec::new(),
             prefill_retained: false,
             terminal_retention: TerminalRetention::Pending,
             branches,
@@ -1331,6 +1346,10 @@ enum Provisioned {
     Split(OperationGroup, OperationGroup),
     /// It waits on memory: its requests wait.
     Short(OperationGroup, Wait),
+    /// Optional drafter work (or binding/restoring the drafter head) hit a
+    /// capacity shortfall after cache relief: degrade its drafting requests
+    /// to target-only (`Plain`) decoding rather than failing them.
+    DegradeDrafter(OperationGroup, magnitude_executor::CapacityError),
     /// Over budget once every release was tried and it holds one operation:
     /// its requests fail at once with the typed capacity error.
     Refused(OperationGroup, RequestError),
@@ -2769,7 +2788,7 @@ trait MemoryStep: MemoryHost + Sized {
                 )
             }
             // Nothing changed: no resize of the holding is recorded.
-            BankResized::Stopped { holding, at } => {
+            BankResized::Stopped { holding, at, .. } => {
                 tracing::info!(?holding, at, store = ?store, reading, term, read_before, figures = ?figures, moved = ?moved, "the expert bank's growth stopped before its first slot")
             }
             // Only a growth needs memory: a shrink's refusal broke the bank,
@@ -3551,6 +3570,12 @@ impl<F: ProgramFamily> Service<F> {
                     self.park(&mut round, group_, wait);
                     continue;
                 }
+                Ok(Provisioned::DegradeDrafter(group_, capacity)) => {
+                    submit_retries = 0;
+                    submit_exhausted.clear();
+                    self.degrade_drafter(&mut round, group_, &capacity);
+                    continue;
+                }
                 Ok(Provisioned::Refused(group_, error)) => {
                     submit_retries = 0;
                     submit_exhausted.clear();
@@ -3660,6 +3685,10 @@ impl<F: ProgramFamily> Service<F> {
                             }
                             submit_retries = 0;
                             submit_exhausted.clear();
+                            if self.head_optional_shortfall(&group_) {
+                                self.degrade_drafter(&mut round, group_, &capacity);
+                                continue;
+                            }
                             self.refuse(
                                 &mut round,
                                 &group_,
@@ -3692,6 +3721,16 @@ impl<F: ProgramFamily> Service<F> {
     /// cache taken freeing off this thread); where none can come, its
     /// requests fail, a request's state alone past what the load can give
     /// it with [`RequestError::ContextExceedsMemory`].
+    /// Whether a capacity shortfall while provisioning or submitting `group_`
+    /// is caused by optional speculative drafting (`DomainLane::Head`, or a
+    /// target group whose primed/chained operations failed to bind/restore the
+    /// optional drafter head) rather than mandatory target or vision work.
+    fn head_optional_shortfall(&self, group_: &OperationGroup) -> bool {
+        group_.lane() == crate::domain::DomainLane::Head
+            || (magnitude_executor::operations_require_head(group_.operations())
+                && !self.domain.head_is_bound())
+    }
+
     fn provision(
         &mut self,
         bindings: &mut StateBindings,
@@ -3716,13 +3755,32 @@ impl<F: ProgramFamily> Service<F> {
                 current = self.fits(bindings, round, &group_);
             }
         }
+        // Optional drafter binding/work relieves cache only — never preempt
+        // another live request to restore a speculative accelerator.
+        let optional_head = self.head_optional_shortfall(&group_);
         let Relieved { mut current, mut pending } = self.relieve_excluding(
             bindings,
             current,
-            true,
+            !optional_head,
             |this| group_provision_excluded(&this.domain, group_.operations()),
             |this, bindings| Ok(this.fits(bindings, round, &group_)),
         )?;
+        let optional_head = self.head_optional_shortfall(&group_);
+        if optional_head {
+            if let Err(DomainError::Capacity(capacity)) = current {
+                let _ = self.domain.close_unchained_group();
+                if pending {
+                    return Ok(Provisioned::Short(group_, Wait { at: self.epoch, on: WaitsOn::Memory }));
+                }
+                if self.domain.head_is_bound() {
+                    group_ = match group_.split_last() {
+                        Ok((leading, trailing)) => return Ok(Provisioned::Split(leading, trailing)),
+                        Err(whole) => whole,
+                    };
+                }
+                return Ok(Provisioned::DegradeDrafter(group_, capacity));
+            }
+        }
         // A request's state growing short with nothing else to free: the
         // round's other members stand beside it only until they leave the
         // round. They leave it now, ready, so the relief may preempt them,
@@ -3789,6 +3847,68 @@ impl<F: ProgramFamily> Service<F> {
             let _ = self.domain.close_unchained_group();
         }
         checked
+    }
+
+    /// Gracefully degrade drafting requests in `group_` to target-only
+    /// (`Plain`) decoding when binding/restoring the optional drafter head (or
+    /// provisioning head work) hits a capacity shortfall. Plain operations
+    /// sharing `group_` stay in `round.groups`, while degraded requests keep
+    /// their accepted target state and immediately continue target-only
+    /// decoding on the next selection without error.
+    fn degrade_drafter(
+        &mut self,
+        round: &mut Round,
+        group_: OperationGroup,
+        capacity: &magnitude_executor::CapacityError,
+    ) {
+        let (head_ops, plain_ops): (Vec<_>, Vec<_>) = group_
+            .into_operations()
+            .into_iter()
+            .partition(|op| magnitude_executor::operations_require_head(std::slice::from_ref(op)));
+        let degraded: BTreeSet<RequestId> = head_ops.iter().map(Operation::request).collect();
+        if degraded.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            requests = ?degraded,
+            resource = ?capacity.resource,
+            required = capacity.required,
+            available = capacity.available,
+            head_parked = self.domain.head_is_parked(),
+            "insufficient device memory for optional drafter; falling back to target-only decode"
+        );
+        for &request in &degraded {
+            if let Some(Member { record, state }) = round.members.remove(&request) {
+                let mut generation = match state {
+                    Membership::Generation(generation) => generation,
+                    Membership::Started(started) => started.abandon(),
+                };
+                generation.degrade_to_plain();
+                self.domain.clear_drafting_flags(request);
+                round.members.insert(
+                    request,
+                    Member {
+                        record,
+                        state: Membership::Generation(generation),
+                    },
+                );
+            }
+        }
+        let remaining_groups = std::mem::take(&mut round.groups);
+        let mut kept = Vec::new();
+        for queued in remaining_groups {
+            kept.extend(
+                queued
+                    .into_operations()
+                    .into_iter()
+                    .filter(|op| !degraded.contains(&op.request())),
+            );
+        }
+        round.groups = group(&self.domain, kept).into_iter().collect();
+        for plain_group in group(&self.domain, plain_ops).into_iter().rev() {
+            round.groups.push_front(plain_group);
+        }
+        self.epoch.advance();
     }
 
     /// Fail every request of a group the domain refused with `error`: what
@@ -4267,11 +4387,40 @@ impl<F: ProgramFamily> Service<F> {
             );
         }
         for id in ids {
+            if self
+                .requests
+                .get(&id)
+                .is_some_and(|request| request.record.error.is_some())
+            {
+                self.invalidate_failed_prefixes(id);
+                continue;
+            }
             self.retain_branch_point(id)?;
             self.retain_prefill_boundary(id)?;
             self.retain_terminal(id)?;
         }
         self.publish_ready()
+    }
+
+    /// Evict (or taint while in flight) every prefix cache entry a failed
+    /// request resumed from or retained (`source`, `Branch`, `UserBranch`,
+    /// `PromptBoundary`), preventing corrupt KV/recurrent state from poisoning
+    /// repeat prompts after non-finite sampling or execution failures (#395).
+    fn invalidate_failed_prefixes(&mut self, id: RequestId) {
+        let Some(prefix) = self
+            .requests
+            .get_mut(&id)
+            .and_then(|request| request.record.prefix.as_mut())
+        else {
+            return;
+        };
+        let source = prefix.source.take();
+        let retained = std::mem::take(&mut prefix.retained);
+        prefix.last_retained = None;
+        prefix.branches.clear();
+        for entry_id in source.into_iter().chain(retained) {
+            self.prefix_cache.invalidate(entry_id);
+        }
     }
 
     /// A request whose composed work is complete: its record and generation.
@@ -4357,6 +4506,9 @@ impl<F: ProgramFamily> Service<F> {
                 .and_then(|request| request.record.prefix.as_mut())
             {
                 prefix.last_retained = Some(retained_id);
+                if !prefix.retained.contains(&retained_id) {
+                    prefix.retained.push(retained_id);
+                }
             }
         }
         if outcome.inserted() {
@@ -4533,6 +4685,13 @@ impl<F: ProgramFamily> Service<F> {
 
     /// Close a terminal request's executor state and forget it.
     fn retire(&mut self, id: RequestId) -> Result<(), RequestError> {
+        if self
+            .requests
+            .get(&id)
+            .is_some_and(|request| request.record.error.is_some())
+        {
+            self.invalidate_failed_prefixes(id);
+        }
         self.domain.close(id).map_err(invariant("request retirement"))?;
         let request = self.requests.remove(&id).expect("retiring a terminal request");
         request.record.retirement.retire();
@@ -5458,14 +5617,14 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     }
 
     /// A drafting load whose drafter was released with nothing resident
-    /// serves a drafting request with every byte of room taken: the
-    /// drafter's reload is refused for memory while that request's group
-    /// provisions, so the request fails on its own, and the owner, never
-    /// stopping, serves the next request once the room is free again. Each
-    /// request draws the load's request slot in turn, so none of them needs
-    /// room to open.
+    /// serves a drafting request with every byte of room taken: speculative
+    /// drafting is an optional accelerator, so when the drafter's reload hits
+    /// a memory shortfall while that request's group provisions, the scheduler
+    /// gracefully falls back to target-only (`Plain`) decoding and completes
+    /// the request cleanly with zero error. Once room is free again, the next
+    /// drafting request reloads the drafter and drafts normally.
     #[test]
-    fn a_drafter_reload_refused_for_memory_fails_its_request_alone() {
+    fn a_drafter_reload_refused_for_memory_falls_back_to_target_only_decode() {
         use std::task::{Context, Poll, Waker};
         let (directory, definition, domain, bindings) = fixtures::loaded::drafted("refused-drafter-reload");
         let vocabulary = definition.decoder.vocabulary as usize;
@@ -5493,16 +5652,169 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             let Owner { service, pipeline: Pipeline::Idle(bindings) } = owner.as_mut().unwrap() else { panic!("an idle owner") };
             // With nothing resident, the drafter is released, as the ledger takes it.
             service.domain.release_idle_optional_components(bindings, &[magnitude_executor::OptionalComponent::Drafter]).unwrap();
+            assert!(!service.domain.head_is_bound());
             take_room(service);
         }
         let mut drafting = admit(&mut owner, MethodChoice::Mtp { proposals: 2 });
+        match serve(&mut owner, &mut drafting) {
+            Publication::Completed { usage, .. } => {
+                assert_eq!(usage.completion_tokens, 2, "target-only fallback must emit all requested tokens");
+                assert_eq!(usage.draft_n, 0, "degraded request must complete via target-only decode");
+            }
+            other => panic!("drafting request with unavailable drafter must fall back to target-only decode, got {other:?}"),
+        }
         assert!(
-            matches!(serve(&mut owner, &mut drafting), Publication::Failed(RequestError::Capacity(_))),
-            "the drafting request fails for memory on its own"
+            !owner.as_ref().unwrap().service.domain.head_is_bound(),
+            "drafter stays unbound while room is exhausted"
         );
         owner.as_mut().unwrap().service.domain.release_measurement_room();
-        let mut next = admit(&mut owner, MethodChoice::Plain);
-        assert!(matches!(serve(&mut owner, &mut next), Publication::Completed { .. }), "the owner serves the next request");
+        let mut recovered = admit(&mut owner, MethodChoice::Mtp { proposals: 2 });
+        assert!(
+            matches!(serve(&mut owner, &mut recovered), Publication::Completed { .. }),
+            "subsequent drafting request completes once memory frees"
+        );
+        assert!(
+            owner.as_ref().unwrap().service.domain.head_is_bound(),
+            "drafter reloads once room is free again"
+        );
+        drop(owner);
+        std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
+    }
+
+    /// BUG-056 end-to-end scheduler regression test: when a deferred-priming
+    /// drafting request (matching `DFlash` / `Mtp` with deferred prefill
+    /// priming) completes target prefill and then hits a device-memory
+    /// capacity shortfall trying to bind/restore the optional drafter head
+    /// for its `Operation::Head` priming/drafting launch, `Owner` MUST NOT
+    /// abort the active generation — it degrades that request cleanly to
+    /// target-only (`Plain`) decode, finishes generating all tokens with zero
+    /// error, and binds the drafter cleanly on the next request once memory
+    /// frees up.
+    #[test]
+    fn deferred_priming_head_restore_oom_falls_back_to_target_only_decode_and_recovers() {
+        use std::task::{Context, Poll, Waker};
+        let (directory, definition, domain, bindings) =
+            fixtures::loaded::drafted("bug056-deferred-head-fallback");
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let mut owner = Some(Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap());
+        let now = std::cell::Cell::new(0u64);
+        let serve = |owner: &mut Option<Owner<magnitude_executor::NativeFamily>>,
+                     receiver: &mut PublicationReceiver| loop {
+            let (ran, _) = owner
+                .take()
+                .expect("the owner is between runs")
+                .run(now.get())
+                .unwrap_or_else(|error| panic!("the owner stopped: {error}"));
+            *owner = Some(ran);
+            now.set(now.get() + 1_000_000);
+            while let Poll::Ready(publication) =
+                receiver.poll_next(&mut Context::from_waker(Waker::noop()))
+            {
+                match publication.expect("a request ends with a terminal publication") {
+                    Publication::Output(_) => {}
+                    terminal => return terminal,
+                }
+            }
+        };
+        let deferred_drafting = || {
+            let factory: Arc<dyn magnitude_generation::Method> = Arc::new(
+                magnitude_generation::Mtp::new("fixture", 2)
+                    .unwrap()
+                    .with_deferred_prefill_priming(4),
+            );
+            Generation::new_with_method(
+                vec![TokenId(1), TokenId(2), TokenId(3), TokenId(4)],
+                InputLayout::new(4, vec![]).unwrap(),
+                Options {
+                    max_tokens: 3,
+                    output_capacity: 4,
+                    context_limit: 8,
+                    vocabulary,
+                    stop_tokens: BTreeSet::new(),
+                    suppressed_tokens: BTreeSet::new(),
+                    sampling: Sampling::Greedy,
+                    shaping: Shaping { temperature: 0.0, ..Default::default() },
+                    seed: 0,
+                    forced_quantum: 0,
+                    method: MethodChoice::Mtp { proposals: 2 },
+                    end_of_generation: EndOfGeneration::Stop,
+                    reasoning_budget: None,
+                },
+                None,
+                factory,
+            )
+            .unwrap()
+        };
+
+        // Release idle drafter and exhaust device room beyond the request slot.
+        {
+            let Owner { service, pipeline: Pipeline::Idle(bindings) } = owner.as_mut().unwrap() else {
+                panic!("an idle owner");
+            };
+            service
+                .domain
+                .release_idle_optional_components(bindings, &[magnitude_executor::OptionalComponent::Drafter])
+                .unwrap();
+            assert!(!service.domain.head_is_bound());
+            take_room(service);
+        }
+
+        // Prefill completes target-only, then `Operation::Head` priming hits
+        // capacity shortfall -> graceful fallback to target-only decode!
+        let mut req1 = owner
+            .as_mut()
+            .unwrap()
+            .admit(
+                deferred_drafting(),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                4,
+                now.get(),
+            )
+            .unwrap()
+            .1;
+        match serve(&mut owner, &mut req1) {
+            Publication::Completed { usage, .. } => {
+                assert_eq!(usage.completion_tokens, 3, "must generate all 3 tokens via target-only fallback");
+                assert_eq!(usage.draft_n, 0, "degraded request must not report draft proposals");
+            }
+            other => panic!("deferred-priming request must survive head-restore OOM via target-only fallback, got {other:?}"),
+        }
+        assert!(
+            !owner.as_ref().unwrap().service.domain.head_is_bound(),
+            "drafter stays unbound while room is exhausted"
+        );
+
+        // Once memory frees up, the next deferred-priming request binds the
+        // drafter cleanly and completes with drafting enabled.
+        owner.as_mut().unwrap().service.domain.release_measurement_room();
+        let mut req2 = owner
+            .as_mut()
+            .unwrap()
+            .admit(
+                deferred_drafting(),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                now.get(),
+            )
+            .unwrap()
+            .1;
+        match serve(&mut owner, &mut req2) {
+            Publication::Completed { usage, .. } => {
+                assert_eq!(usage.completion_tokens, 3);
+            }
+            other => panic!("recovered request must complete cleanly, got {other:?}"),
+        }
+        assert!(
+            owner.as_ref().unwrap().service.domain.head_is_bound(),
+            "drafter must rebind cleanly once VRAM frees up"
+        );
+
         drop(owner);
         std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
     }
@@ -5926,6 +6238,109 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(selectable.contains(&waiter), "waiter releases immediately when its real producer exits");
         assert!(matches!(owner.service.requests[&waiter].state, State::Between(_, Stage::NonResident(None))));
         assert!(selectable.contains(&unrelated));
+    }
+
+    /// When a request retains a `PromptBoundary` (or `Branch`) during prefill
+    /// and then fails (for example, `sampling distribution is nonfinite`), its
+    /// retained and resumed prefix cache entries are invalidated immediately so
+    /// repeat requests with the same prompt do not resume from poisoned state.
+    #[test]
+    fn failed_request_invalidates_retained_and_source_prefix_entries() {
+        use crate::prefix_cache::{PrefixCacheCapacity, PrefixPath};
+        const PROMPT: usize = MIN_PREFIX_HIT + 8;
+        let (directory, definition, domain, bindings) =
+            fixtures::loaded::chaining("nonfinite-prefix-invalidation", 2 * PROMPT as u64, 3);
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let capacity = PrefixCacheCapacity { max_entries: 8, workload_state_bytes: u64::MAX };
+        let mut owner = Some(Box::new(
+            Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap(),
+        ));
+        #[inline(never)]
+        fn run_step(owner: Box<Owner>, now: u64) -> Box<Owner> {
+            let (ran, _) = (*owner).run(now).unwrap();
+            Box::new(ran)
+        }
+        let make_gen = |tokens: Vec<TokenId>| {
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 1,
+                context_limit: 2 * PROMPT,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(tokens, InputLayout::new(PROMPT, vec![]).unwrap(), options, None).unwrap()
+        };
+        let prompt = vec![TokenId(7); PROMPT];
+        // Hold `output_capacity = 1` without draining `_rx1` so `first` retains
+        // `PromptBoundary` and stays between rounds in `service.requests`.
+        let (first, _rx1) = owner
+            .as_mut()
+            .unwrap()
+            .admit(
+                make_gen(prompt.clone()),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain { cache_points: Vec::new(), user_branch: None, partition: None },
+                1,
+                0,
+            )
+            .unwrap();
+        let mut now = 0u64;
+        for _ in 0..64 {
+            let ran = run_step(owner.take().unwrap(), now);
+            now += 1_000_000;
+            owner = Some(ran);
+            let cur = owner.as_ref().unwrap();
+            if cur.service.prefix_cache.len() > 0 && cur.service.requests.contains_key(&first) {
+                break;
+            }
+        }
+        let owner_ref = owner.as_mut().unwrap();
+        assert!(
+            owner_ref.service.prefix_cache.len() >= 1,
+            "prefill must retain PromptBoundary before sampling"
+        );
+        assert!(
+            owner_ref.service.requests.contains_key(&first),
+            "request remains active while awaiting publication credit"
+        );
+
+        // Simulate a non-finite sampling failure on `first` and retire it.
+        {
+            let request = owner_ref.service.requests.get_mut(&first).expect("request active");
+            if let State::Between(generation, _) = &mut request.state {
+                fail_generation(
+                    &mut request.record,
+                    generation,
+                    invariant("generation round")("sampling distribution is nonfinite".into()),
+                );
+            }
+        }
+        owner_ref.service.retire(first).unwrap();
+        assert_eq!(
+            owner_ref.service.prefix_cache.len(),
+            0,
+            "failed request must evict its tainted PromptBoundary entry"
+        );
+        let check = make_gen(prompt);
+        assert!(
+            owner_ref
+                .service
+                .prefix_cache
+                .lookup(PrefixPath::of(&check), PROMPT)
+                .unwrap()
+                .is_none(),
+            "repeat request must not hit evicted tainted prefix"
+        );
+        drop(owner);
+        std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
     }
 
     /// Two callers send the same prompt at once under different partitions:
@@ -6454,7 +6869,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 service.check_no_unwakeable_wait();
                 panic!("must not park a lone request on unshrinkable OOM");
             }
-            Provisioned::Fits(_) | Provisioned::Split(..) => {
+            Provisioned::Fits(_) | Provisioned::Split(..) | Provisioned::DegradeDrafter(..) => {
                 panic!("expected refusal on unshrinkable OOM");
             }
         }

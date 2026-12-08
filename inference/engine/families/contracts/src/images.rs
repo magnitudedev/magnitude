@@ -351,9 +351,6 @@ impl ModelInputAdapter for SequentialImageInput {
         let layout = InputLayout::new(continuation, spans)
             .map_err(|_| InputPreparationError::InputAlignment)?;
         let plan = TokenPlan::new(expanded, layout)?;
-        if vision_inputs.is_empty() {
-            return PreparedModelInput::from_text_coordinates(plan, coordinates);
-        }
         PreparedModelInput::new(
             definition,
             plan,

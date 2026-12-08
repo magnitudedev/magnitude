@@ -99,7 +99,7 @@ __device__ __forceinline__ Best scan_partition(
     return best;
 }
 
-extern "C" __global__ void sample_rows_partition(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(SEISMIC_TUNE_WIDTH) sample_rows_partition(SEISMIC_KERNEL_PARAMS) {
     const float *logits = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_LOGITS));
     const u32 *mask = reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_MASK));
     const u32 *draws = reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_DRAWS));

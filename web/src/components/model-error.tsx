@@ -37,6 +37,7 @@ export const downloadNotice = (failure: ModelAcquisitionFailure): NoticeContent 
     case "InsufficientDiskSpace": return { title: "Not enough disk space", description: `Free up ${formatStorageSize(Math.max(0, failure.requiredBytes - failure.availableBytes))} on the drive where your models are stored, then try again.` }
     case "SourceUnavailable": return { title: "This download is unavailable", description: "The model source no longer provides the required files. Choose another model." }
     case "NetworkUnavailable": return { title: "Can’t reach the model source", description: "Check your internet connection, then try the download again." }
+    case "ProxyAuthenticationRequired": return { title: "Proxy authentication required", description: "Your network proxy rejected the download. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again." }
     case "LocalStorageFailure": return { title: "Couldn’t save the model", description: "Check that your model folder is writable and its drive is connected, then try again." }
     case "CorruptDownload": return { title: "The download couldn’t be verified", description: "Try downloading the model again." }
     case "Internal": return { title: "The download couldn’t finish", description: "Try the download again." }

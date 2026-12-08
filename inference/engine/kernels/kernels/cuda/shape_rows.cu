@@ -85,7 +85,7 @@ __device__ __forceinline__ u32 *row_scratch(unsigned char *scratch, u64 row) {
 
 #define COUNT_CAP 4096u
 
-extern "C" __global__ void shape_rows_prepare(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(SEISMIC_TUNE_WIDTH) shape_rows_prepare(SEISMIC_KERNEL_PARAMS) {
     const element::Out<element::F32> logits = SEISMIC_OUT_LOGITS;
     const float *params = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_PARAMS));
     const int *history = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_HISTORY));
@@ -511,7 +511,7 @@ __device__ bool select_key_from(const Survivor &survivor, u64 target, int start_
     return true;
 }
 
-extern "C" __global__ void shape_rows_select(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(1024) shape_rows_select(SEISMIC_KERNEL_PARAMS) {
     const float *params = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_PARAMS));
     const element::Out<element::F32> logits = SEISMIC_OUT_LOGITS;
     __shared__ SelectScratch smem;
@@ -698,7 +698,7 @@ extern "C" __global__ void shape_rows_select(SEISMIC_KERNEL_PARAMS) {
     }
 }
 
-extern "C" __global__ void shape_rows_apply(SEISMIC_KERNEL_PARAMS) {
+extern "C" __global__ void __launch_bounds__(SEISMIC_TUNE_WIDTH) shape_rows_apply(SEISMIC_KERNEL_PARAMS) {
     const float *params = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_PARAMS));
     const element::Out<element::F32> logits = SEISMIC_OUT_LOGITS;
     const u64 row = blockIdx.y;

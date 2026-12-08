@@ -13,6 +13,8 @@ export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): s
     case "HuggingFaceAccessRequired": return huggingFaceAccessMessage(failure.access)
     case "NetworkUnavailable":
       return "Couldn’t reach the model source. Check your connection and try again."
+    case "ProxyAuthenticationRequired":
+      return "Proxy authentication required. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again."
     case "CorruptDownload": return "The downloaded file couldn’t be verified. Try the download again."
     case "LocalStorageFailure":
       return "Magnitude couldn’t write the model to disk. Check disk access and try again."

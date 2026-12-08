@@ -94,6 +94,10 @@ pub(super) struct Read {
     /// The store's total physical bytes (`Reading::total`), without a wired
     /// GPU ceiling subtracted.
     total: u64,
+    /// OS-unmanaged device-dedicated bytes folded into `total` and
+    /// `immediate_supply` via `Reading::with_dedicated` (Windows APUs with
+    /// BIOS carve-outs); `0` everywhere else.
+    dedicated: u64,
     /// The store's supply, others' cold pages in it only once harm is
     /// judged ([`Boundary::judges`]).
     supply: i64,
@@ -411,6 +415,39 @@ impl Estimate {
         self.pinned_budget().saturating_sub(self.held().saturating_add(self.shed))
     }
 
+    /// Room a new elastic bank holding may take within [`Self::bank_budget`]:
+    /// `bank_budget` less everything held and what cache shed to a shortage
+    /// still releases.
+    pub fn bank_free(&self) -> u64 {
+        self.bank_budget().saturating_sub(self.held().saturating_add(self.shed))
+    }
+
+    /// Non-bank cache bytes (`GraphSlots`, `Prefix`) that currently yield to
+    /// `CacheKind::Bank` under the ledger's per-byte value comparison.
+    pub(crate) fn yielding_cache(&self) -> u64 {
+        let graph_slots = if self.graph_slots_yield_to_bank {
+            self.cache_of(CacheKind::GraphSlots)
+        } else {
+            0
+        };
+        let prefix = if self.prefix_yields_to_bank {
+            self.cache_of(CacheKind::Prefix)
+        } else {
+            0
+        };
+        graph_slots.saturating_add(prefix)
+    }
+
+    /// Holdings that compete with the elastic bank against `bank_budget()` /
+    /// `pinned_budget()` / `cap()`: total `held()` less non-bank caches that
+    /// currently yield to `CacheKind::Bank` ([`Self::yielding_cache`]),
+    /// matching `hold_room()` / `grow_room()`'s `beside + bank` accounting so
+    /// yielding `GraphSlots` or `Prefix` neither falsely triggers bank shrink
+    /// nor blocks bank growth into their reclaimed room.
+    pub(crate) fn held_non_yielding(&self) -> u64 {
+        self.held().saturating_sub(self.yielding_cache())
+    }
+
     /// The one bound on an allocation (Seismic's, through an entry): the
     /// bytes the budget leaves beside what the process has allocated,
     /// releasing bytes included. A claim that took cache in process
@@ -482,16 +519,20 @@ impl Estimate {
         u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64")
     }
 
-    /// Effective budget ceiling for elastic bank holdings (`hold_room`):
+    /// Effective budget ceiling for elastic bank holdings (`hold_room`,
+    /// `grow_room`, `import_room`, and runtime shrink derivation):
     /// - on a wired GPU ceiling (`HostGrant::Wired`, e.g. Apple Silicon Metal),
     ///   bank buffers are unreclaimable wired host memory (`Wiring::Wired`), so
     ///   they obey the same physical law as pinned host tiers
     ///   ([`Self::pinned_supply_budget`]: never spending `cold_reclaimable` and
     ///   always preserving `pinned_reserve` = `reclaim_band + unit`), bounded by
     ///   `grant - unit` (where `grant` already excludes `Ceiling::execution_reserve()`);
-    /// - elsewhere (pageable unified or discrete VRAM), subtracts any
-    ///   `cache_reserve` from `budget()`.
-    fn bank_budget(&self) -> u64 {
+    /// - on unwired unified GPU host stores, bounds by `immediate_supply` minus
+    ///   `cache_reserve` and one `unit` cushion;
+    /// - on discrete stores with `pressure_cache_reserve` (discrete Vulkan and
+    ///   Windows WDDM discrete CUDA), enforces `discrete_device_safe_occupancy`;
+    /// - elsewhere, subtracts any `cache_reserve` from `budget()`.
+    pub fn bank_budget(&self) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => self
                 .pinned_supply_budget()
@@ -528,17 +569,7 @@ impl Estimate {
     /// Room available to elastic bank growth under `rise` (host supply pulse)
     /// and `wired_rise` (wired ceiling pulse).
     fn room_for_growth(&self, rise: u64, wired_rise: u64) -> u64 {
-        let graph_slots = if self.graph_slots_yield_to_bank {
-            self.cache_of(CacheKind::GraphSlots)
-        } else {
-            0
-        };
-        let prefix = if self.prefix_yields_to_bank {
-            self.cache_of(CacheKind::Prefix)
-        } else {
-            0
-        };
-        self.room_for_growth_with(rise, wired_rise, graph_slots.saturating_add(prefix))
+        self.room_for_growth_with(rise, wired_rise, self.yielding_cache())
     }
 
     /// Single-owner growth-room calculation under `rise`, `wired_rise`, and
@@ -791,6 +822,13 @@ impl Estimate {
     /// the growth does not double-count itself while still deducting all
     /// competing unrelated unbacked commitments. Delegates to the single-owner
     /// [`Self::unwired_uma_incremental_headroom`].
+    ///
+    /// Does not check `self.read.grows`: `Boundary::admits_growth()` is a
+    /// between-growth gate enforced before starting a resize, whereas an
+    /// in-progress multi-slot growth's own `live_allocated` delta opens
+    /// `Boundary::step` (flipping `read.grows` false) while slots are still
+    /// backing. Per-slot pressure, immediate supply, grant, and standing `cap`
+    /// remain enforced on every slot.
     pub fn live_uma_bank_headroom(
         &self,
         sample: &seismic::HostSample,
@@ -798,11 +836,8 @@ impl Estimate {
         remaining_non_bank_load: u64,
         self_reserved_unbacked: u64,
     ) -> u64 {
-        if !self.read.grows {
-            return 0;
-        }
         self.unwired_uma_incremental_headroom(
-            Reading::host(sample).immediate_supply(),
+            Reading::host(sample).with_dedicated(self.read.dedicated).immediate_supply(),
             sample.pressure,
             self.guarantee(),
             planned_prefill_reserve,
@@ -815,22 +850,25 @@ impl Estimate {
     /// GPU host store (Apple Silicon Metal `HostGrant::Wired`), evaluated
     /// against a fresh `sample` taken before each OS block on the resize
     /// thread:
-    /// - vetoes optional growth when `!self.read.grows` or while macOS reports
-    ///   `Warn` / `Critical` memory pressure;
+    /// - vetoes optional growth while macOS reports `Warn` / `Critical` memory
+    ///   pressure;
     /// - preserves immediate host headroom (`pinned_headroom`, subtracting any
     ///   new OS compression/swap-out savings `sample.evicted_anon -
     ///   self.read.evicted_anon` so XNU compressor refills during growth never
     ///   create phantom room) and competing unbacked ledger commitments;
     /// - bounds by both the live wired ceiling (`limit - wire_count -
     ///   execution_reserve - unit`) and any standing boundary `cap`.
+    ///
+    /// Does not check `self.read.grows`: `Boundary::admits_growth()` is a
+    /// between-growth gate enforced before starting a resize, whereas an
+    /// in-progress multi-slot growth's own `live_allocated` delta opens
+    /// `Boundary::step` (flipping `read.grows` false) inside macOS's 1 s
+    /// `host_statistics64` window.
     pub fn live_wired_bank_headroom(
         &self,
         sample: &seismic::HostSample,
         self_reserved_unbacked: u64,
     ) -> u64 {
-        if !self.read.grows {
-            return 0;
-        }
         if matches!(
             sample.pressure,
             Some(seismic::PressureLevel::Warn | seismic::PressureLevel::Critical)
@@ -888,17 +926,7 @@ impl Estimate {
     }
 
     fn room_in(&self, budget: u64, reserve: u64) -> u64 {
-        let graph_slots = if self.graph_slots_yield_to_bank {
-            self.cache_of(CacheKind::GraphSlots)
-        } else {
-            0
-        };
-        let prefix = if self.prefix_yields_to_bank {
-            self.cache_of(CacheKind::Prefix)
-        } else {
-            0
-        };
-        self.room_in_with(budget, reserve, graph_slots.saturating_add(prefix))
+        self.room_in_with(budget, reserve, self.yielding_cache())
     }
 
     fn room_in_with(&self, budget: u64, reserve: u64, reclaimed_cache: u64) -> u64 {
@@ -1317,6 +1345,7 @@ impl State {
             at,
             capacity: reading.capacity(),
             total: reading.total(),
+            dedicated: reading.dedicated(),
             supply,
             immediate_supply,
             pinned_reserve,

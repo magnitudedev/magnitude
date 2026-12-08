@@ -361,7 +361,11 @@ impl Device {
             );
         }
         let placeholder = Arc::new(crate::direct::HostWord::on(&context, &stores.host.own()).map_err(unavailable)?);
-        let graphs = Arc::new(crate::graph_cost::GraphPool::new(stores.device.own(), context.clone()));
+        let graphs = Arc::new(crate::graph_cost::GraphPool::new(
+            context.ordinal() as u32,
+            stores.device.own(),
+            context.clone(),
+        ));
         let events = Arc::new(EventPool::new(&context).map_err(opening_error)?);
         let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
         let descriptor = crate::profile::describe(context.ordinal() as u32)?;
@@ -470,6 +474,25 @@ impl Device {
     /// ([`crate::graph_cost::GraphPool`]).
     pub(crate) fn graphs(&self) -> &Arc<crate::graph_cost::GraphPool> {
         &self.graphs
+    }
+
+    /// Install the device's resolved [`seismic_compiler::graph_cost::GraphCost`]
+    /// on its retained graph pool so graph instantiation charges at the exact
+    /// same cost as `Device::graph_cost()` even when a cached cost skips
+    /// per-process probing.
+    pub fn set_graph_cost(&self, cost: seismic_compiler::graph_cost::GraphCost) {
+        self.graphs.set_cost(cost);
+    }
+
+    /// The resolved [`seismic_compiler::graph_cost::GraphCost`] recorded on this
+    /// opened device's graph pool, if any.
+    pub(crate) fn resolved_graph_cost(&self) -> Option<seismic_compiler::graph_cost::GraphCost> {
+        self.graphs.resolved_cost()
+    }
+
+    /// Device bytes currently charged to the driver's retained graph pool.
+    pub fn recorded_graph_bytes(&self) -> u64 {
+        self.graphs.peak_bytes()
     }
 
     pub(crate) fn context(&self) -> &Arc<Context> {
@@ -1572,12 +1595,14 @@ mod tests {
     }
 
     #[test]
-    fn small_sync_upload_threshold_covers_grid_and_window_writes() {
-        use crate::driver::{use_sync_small_upload, SMALL_SYNC_UPLOAD_BYTES};
-        assert!(!use_sync_small_upload(0));
-        assert!(use_sync_small_upload(4)); // window index
-        assert!(use_sync_small_upload(12)); // write_blocks [blocks, 0, 1]
-        assert!(use_sync_small_upload(SMALL_SYNC_UPLOAD_BYTES));
-        assert!(!use_sync_small_upload(SMALL_SYNC_UPLOAD_BYTES + 1));
+    fn small_transfer_staging_threshold_covers_record_tables_and_control_writes() {
+        use crate::driver::{use_pinned_transfer_staging, SMALL_TRANSFER_STAGING_BYTES};
+        assert!(!use_pinned_transfer_staging(0));
+        assert!(use_pinned_transfer_staging(4)); // window index
+        assert!(use_pinned_transfer_staging(8)); // single-matrix record table
+        assert!(use_pinned_transfer_staging(12)); // write_blocks [blocks, 0, 1]
+        assert!(use_pinned_transfer_staging(64)); // 8-matrix record table
+        assert!(use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES));
+        assert!(!use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES + 1));
     }
 }

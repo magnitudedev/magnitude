@@ -285,7 +285,19 @@ impl ExecutionPlanDraft {
                 .map_err(PlanError::InvalidDefinition)?,
         );
         *self.programs = self.load.program_plan(definition, self.policy.codec)?;
-        if !choices.is_empty() && budget.fit_whole(&self, &self.memory_charge_for_budget(definition, budget)?)?.short.is_some() {
+        let check_budget = if self.load.bank.as_ref().is_none_or(|bank| bank.whole())
+            && super::bank::routed_experts(definition).unwrap_or(0) > 0
+        {
+            budget.for_streamable_whole()
+        } else {
+            *budget
+        };
+        if !choices.is_empty()
+            && check_budget
+                .fit_whole(&self, &self.memory_charge_for_budget(definition, &check_budget)?)?
+                .short
+                .is_some()
+        {
             return canonical.finalize_readout(definition, &[], budget);
         }
         Ok(self)
@@ -4297,6 +4309,26 @@ fn device_weight_bytes(load: &ModelLoadPlan, split_host: bool) -> Result<u64, Pl
     load.device_weight_bytes(split_host).map_err(PlanError::ResourcePlanning)
 }
 
+/// Single-owner check for whether `selected` can stream routed experts of
+/// `definition` through an [`ExpertBank`](crate::experts::ExpertBank)
+/// (requires a host tier beside device storage and backend bank kernels for
+/// every routed form in `definition`). Opens no device.
+pub fn device_supports_streamed_experts(
+    selected: &SelectedDevice,
+    definition: &ModelDefinition,
+) -> bool {
+    let host = crate::platform::host_tier(&selected.reading.topology, &selected.info);
+    bank_substrate(
+        selected.info.backend(),
+        selected.info.limits().allocations(),
+        host,
+        selected.info.has_side_queue(),
+        selected.info.is_wddm(),
+        definition,
+    )
+    .is_ok()
+}
+
 /// What a bank of `definition`'s experts streams on, of a device of
 /// `backend` making its allocations as `allocations` and holding its host
 /// tier `host`, or why they cannot stream: the
@@ -6069,7 +6101,7 @@ mod tests {
             let charge = candidate.memory_charge(&definition).unwrap();
             assert_eq!(charge.held_pass.get(), places as usize, "resident charge must honor places={places}");
             charge
-                .resident_store_demands(&topology, executor, places > 1)
+                .resident_store_demands(&topology, executor, true)
                 .unwrap()
                 .allocation_bytes()
         };
@@ -9249,6 +9281,108 @@ mod tests {
             "budget between idle_16 ({idle_16}) and idle_16+win_16 ({}) must step pass below 16, got {:?}",
             idle_16 + win_16,
             window_bank.pass
+        );
+    }
+
+    /// Regression for BUG-057: on unified-memory Metal (`unified_host_ram.is_some()`),
+    /// when a streamable MoE's `resident_device` alone fits `budget.device.available`
+    /// by a small margin while `resident_device + host` exceeds `budget.device.available`,
+    /// `ExecutionPlanDraft::placed()` must reject `Whole` (`Placed::Short`) and
+    /// `Unplaced::streamed()` must cleanly select a `Streamed` expert bank instead of
+    /// over-admitting `Resident` and failing `target import in host-ram`.
+    /// Conversely, when `budget.device.available` genuinely covers `resident_device + host`,
+    /// `ExecutionPlanDraft::placed()` admits `Placed::Whole`.
+    #[test]
+    fn bug057_unified_metal_moe_rejects_resident_when_device_plus_host_exceeds_budget_and_selects_streamed() {
+        use crate::planning::fixtures::{
+            LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition,
+        };
+
+        let (topology, _, device) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 4,
+            experts: 64,
+            selected: 4,
+            hidden: 1024,
+            intermediate: 512,
+        });
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        // Measure the exact resident plan's unified `device` and `host` demands on Metal.
+        let resident = draft.held_whole_at(&definition, 1).unwrap();
+        let charge = resident.memory_charge(&definition).unwrap();
+        let crate::StoreDemands::Unified { device: resident_device, host: resident_host } = charge
+            .resident_store_demands(&topology, resident.device().executor(), false)
+            .unwrap()
+        else {
+            panic!("Metal must produce StoreDemands::Unified");
+        };
+        assert!(
+            resident_host > 0,
+            "unified Metal fixture must have non-zero host bytes ({resident_host})"
+        );
+        let resident_total = resident_device + resident_host;
+
+        // 1. Tight wired budget: strictly between `resident_device` (+1 MiB margin)
+        //    and `resident_device + resident_host`, with generous physical host RAM
+        //    (`unified_host_ram = resident_total + 4 GiB`).
+        //    Previously, `for_streamable_whole()` left `unified_host_ram` intact and
+        //    omitted `host`, over-admitting `Resident` by 1 MiB.
+        let tight_wired = resident_device + (1 << 20).min(resident_host / 2);
+        assert!(tight_wired > resident_device && tight_wired < resident_total);
+        let tight_budget = super::MemoryBudget::fixed(tight_wired, None)
+            .with_unified_host_ram(resident_total + (4 << 30))
+            .credit_own_host_footprint(resident_host);
+        let placed = draft
+            .clone()
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &tight_budget)
+            .unwrap();
+        let Placed::Short(unplaced) = placed else {
+            panic!(
+                "tight Metal budget ({tight_wired} < device+host {resident_total}) must reject Whole/Resident and fall back to Streamed"
+            );
+        };
+        let streamed = unplaced
+            .streamed(&definition, &synthetic(), &tight_budget)
+            .expect("streamed fallback must plan cleanly");
+        let bank = streamed
+            .draft()
+            .load()
+            .expert_bank()
+            .expect("streamed fallback must hold an expert bank");
+        assert!(
+            bank.slots < bank.max_slots(),
+            "streamed bank must stream ({} < {} slots)",
+            bank.slots,
+            bank.max_slots()
+        );
+
+        // 2. Roomy wired budget: covers `resident_device + resident_host` cleanly
+        //    -> `placed()` admits `Placed::Whole`.
+        let roomy_budget = super::MemoryBudget::fixed(resident_total + (64 << 20), None)
+            .with_unified_host_ram(resident_total + (4 << 30));
+        let roomy = draft
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &roomy_budget)
+            .unwrap();
+        assert!(
+            matches!(roomy, Placed::Whole(_)),
+            "Metal budget covering device+host ({resident_total}) must admit Whole cleanly"
         );
     }
 }

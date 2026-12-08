@@ -135,6 +135,12 @@ impl<E> Saturation<'_, E> {
     }
 }
 
+/// Upper bound on readings taken by [`settled`]: on stationary readings the
+/// probability of exceeding 32 consecutive range-widening steps is `< 1e-26`,
+/// while a strictly monotonic thermal drift would otherwise widen the range
+/// forever.
+const SETTLED_MAX_READINGS: usize = 32;
+
 /// The level of a saturation whose device is at a sustained clock: readings
 /// taken now, until one adds nothing to their range (the fewest that say
 /// how far the gauge's readings spread within the saturation), in ascending
@@ -148,7 +154,7 @@ fn settled<E>(mut read: impl FnMut() -> Result<f64, E>) -> Result<Vec<f64>, E> {
             || readings.last().is_none_or(|slowest| reading > *slowest);
         let at = readings.partition_point(|taken| *taken <= reading);
         readings.insert(at, reading);
-        if !widens {
+        if !widens || readings.len() >= SETTLED_MAX_READINGS {
             return Ok(readings);
         }
     }
@@ -270,9 +276,10 @@ pub struct Raise {
 ///
 /// The device is saturated in stages, each two readings of one length. The
 /// first stage's readings take `seconds` of device time and each stage's
-/// twice the one before, until `stages` stages are taken; from then on
-/// stages of the last length are taken until one's second reading is not
-/// faster than its first. A reading's passes are those that take its length
+/// twice the one before, until `stages` stages are taken; if the final
+/// stage's second reading is still faster than its first, single readings
+/// of the last length follow until one is not faster than the reading
+/// immediately before it. A reading's passes are those that take its length
 /// at the speed the reading before it showed, so the lengths are of time,
 /// and do not shrink as the device speeds up. Readings of `seconds` follow
 /// until one is not faster than the one before it either: a device that
@@ -331,16 +338,23 @@ fn establish<E>(
         stage += 1;
         length *= 2.;
     }
-    let (first_passes, second_passes) = loop {
-        let (first_passes, first) = reading(length, &mut pass)?;
-        let (second_passes, second) = reading(length, &mut pass)?;
-        if stage < stages {
-            stage += 1;
-            length *= 2.;
-        } else if second >= first {
-            break (first_passes, second_passes);
-        }
-    };
+    while stage < stages {
+        let _ = reading(length, &mut pass)?;
+        let _ = reading(length, &mut pass)?;
+        stage += 1;
+        length *= 2.;
+    }
+    let (mut first_passes, mut first) = reading(length, &mut pass)?;
+    let (mut second_passes, mut second) = reading(length, &mut pass)?;
+    // Once at the final length, check consecutive readings `(first, second)`
+    // rather than disjoint pairs so a steady periodic oscillation (such as
+    // period-2 alternation `A > B, A > B, ...` under pipelined submissions)
+    // terminates on the very next reading instead of looping indefinitely.
+    while second < first {
+        first_passes = second_passes;
+        first = second;
+        (second_passes, second) = reading(length, &mut pass)?;
+    }
     // The same question at the length of a reading, before a level is
     // taken at it: readings of `seconds` until one is not faster than the
     // one before. Skip when the final stage already confirmed `second >= first`
@@ -1234,7 +1248,8 @@ mod tests {
         assert!((Reference::established(settled_vals).median() - 0.501).abs() < 0.003);
 
         // Slow pass still ramping up (2.0 s -> 1.0 s -> 0.5 s -> 0.5 s):
-        // waits until `second >= first` before settling at the sustained 0.5 s level.
+        // waits until consecutive readings stop falling before settling at 0.5 s
+        // (1 initial + 3 final-stage consecutive [1.0, 0.5, 0.5] + 2 settled = 6).
         let mut ramp = [2.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5].into_iter();
         let (passes, settled_vals, taken) = establish(
             |p| Ok::<_, Infallible>(ramp.next().unwrap_or(0.5) * p as f64),
@@ -1244,7 +1259,7 @@ mod tests {
         .unwrap();
         assert_eq!(passes, 1);
         assert_eq!(Reference::established(settled_vals).median(), 0.5);
-        assert_eq!(taken, 7);
+        assert_eq!(taken, 6);
 
         // Fast pass (pass <= SECONDS) still walks every doubling stage identically.
         let mut fast_calls = Vec::new();
@@ -1260,5 +1275,74 @@ mod tests {
         assert_eq!(passes, 2);
         // 1 initial + 2*7 stages + 1 reading-length confirmation + 2 settled = 18 readings.
         assert_eq!(taken, 18, "fast pass stage schedule changed: {fast_calls:?}");
+    }
+
+    /// Steady periodic oscillation (`A > B, A > B, ...` or period-3 `A > B > C`)
+    /// at the sustained clock must terminate in `establish` immediately instead
+    /// of looping forever on disjoint pairs `(A, B)` (BUG-060 regression).
+    #[test]
+    fn establish_terminates_on_periodic_oscillation_and_settled_bounds_drift() {
+        // Exact period-2 alternation matching RTX 4060 `StallAlone` (13.235 ms / 13.195 ms
+        // over 25 passes ≈ 529.4 µs / 527.8 µs per pass) across the real `SECONDS` ramp
+        // (1 -> 2 -> 4 -> 7 -> 13 -> 25 passes), tested from both starting parities.
+        // With disjoint pairs, one parity locked onto `first = 529.4 µs > second = 527.8 µs`
+        // and looped forever.
+        for start in [0usize, 1usize] {
+            let mut idx = start;
+            let mut max_passes = 0usize;
+            let (passes, settled_vals, taken) = establish(
+                |p| {
+                    max_passes = max_passes.max(p);
+                    let per_pass = if idx.is_multiple_of(2) {
+                        529.4e-6
+                    } else {
+                        527.8e-6
+                    };
+                    idx += 1;
+                    assert!(
+                        idx - start < 64,
+                        "establish looped indefinitely on period-2 oscillation (start={start})"
+                    );
+                    Ok::<_, Infallible>(per_pass * p as f64)
+                },
+                SECONDS,
+                STAGES,
+            )
+            .unwrap();
+            assert_eq!(max_passes, 25);
+            assert_eq!(passes, 1);
+            assert!(
+                taken <= 24,
+                "period-2 oscillation took too many readings (start={start}): {taken}"
+            );
+            let med = Reference::established(settled_vals).median();
+            assert!((med - 528.6e-6).abs() < 2e-6, "unexpected median: {med}");
+        }
+
+        // Period-3 descending-then-reset cycle (`A > B > C, A > B > C, ...`).
+        let mut idx3 = 0usize;
+        let cycle = [532e-6, 530e-6, 528e-6];
+        let (_, _, taken3) = establish(
+            |p| {
+                let per_pass = cycle[idx3 % cycle.len()];
+                idx3 += 1;
+                assert!(idx3 < 64, "establish looped indefinitely on period-3 oscillation");
+                Ok::<_, Infallible>(per_pass * p as f64)
+            },
+            500e-6,
+            STAGES,
+        )
+        .unwrap();
+        assert!(taken3 <= 24, "period-3 oscillation took too many readings: {taken3}");
+
+        // Strictly monotonic thermal drift must still terminate `settled()` within
+        // `SETTLED_MAX_READINGS` rather than looping or growing without bound.
+        let mut drift = 1.000;
+        let drifted = settled(|| {
+            drift += 0.001;
+            Ok::<_, Infallible>(drift)
+        })
+        .unwrap();
+        assert_eq!(drifted.len(), SETTLED_MAX_READINGS);
     }
 }

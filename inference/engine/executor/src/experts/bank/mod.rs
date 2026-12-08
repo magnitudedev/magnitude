@@ -205,6 +205,10 @@ pub(crate) struct ExpertBank {
     /// Single-owner device-VRAM mirror of `policy`, `tier`, and `map` words
     /// `0..5` on discrete CUDA (`None` on unified-memory / non-CUDA backends).
     mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
+    /// Per-tier monotonic counter incremented whenever synchronous cache
+    /// reclaim (`ExpertBank::reclaim` or `TableReclaimer::reclaim`) returns
+    /// blocks to the OS outside `advance_expert_bank`.
+    reclaim_epoch: [std::sync::atomic::AtomicU64; crate::planning::BankTier::COUNT],
 }
 
 /// The threads a bank's resizes keep busy beside decode: the host tier's
@@ -274,6 +278,16 @@ impl ExpertBank {
     /// The plan the bank opened with.
     pub fn plan(&self) -> &ExpertBankPlan {
         &self.plan
+    }
+
+    /// Record that synchronous cache reclaim returned blocks on `tier` to the OS.
+    pub(super) fn note_reclaimed(&self, tier: crate::planning::BankTier) {
+        self.reclaim_epoch[tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Current synchronous-reclaim epoch for `tier`.
+    pub(super) fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
+        self.reclaim_epoch[tier.index()].load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A tier copy takes `blocks` from now on (`assessment::TierCopyCosts`,
@@ -514,6 +528,10 @@ impl ExpertBank {
         self.watcher.shared().add_decode_timeline(idx, delta);
     }
 
+    pub(crate) fn decode_timeline_epoch(&self) -> u64 {
+        self.watcher.shared().decode_timeline_epoch()
+    }
+
     /// Each bank group's device convert takes its `lines` from now on
     /// (`assessment::ConvertCosts`, which the job measured): where the bank
     /// places, what a request's landing adds past its last read.
@@ -618,7 +636,13 @@ impl ExpertBank {
                 .map(|tier| {
                     let tier = tier.lock().expect("host tier");
                     let slots = tier.commitment.slots.load(Ordering::Acquire);
-                    HostResidency { slots, ceiling: tier.ceiling, bytes: tier.stores.charged(), last_resize: tier.last_resize }
+                    HostResidency {
+                        slots,
+                        ceiling: tier.ceiling,
+                        bytes: tier.stores.charged(),
+                        backing: tier.commitment.backing_running(),
+                        last_resize: tier.last_resize,
+                    }
                 }),
             cover: self.watcher.shared().cover(),
             // The tables are the served bank's (`ServedBank::residency`).
@@ -927,9 +951,9 @@ impl ExpertBank {
             BankPart::Map => self.mirror.as_ref().map_or(&group.map, |mirror| mirror.map_dev(group_index)),
             BankPart::TierMap => {
                 let rep = self.plan.stack_representative(self.plan.stack_of(index));
-                self.mirror
+                self.layout.layers[rep]
+                    .tier
                     .as_ref()
-                    .map_or(self.layout.layers[rep].tier.as_ref(), |mirror| mirror.tier_dev(rep))
                     .ok_or_else(|| format!("bank part {part:?} of a bank without a host tier"))?
             }
             BankPart::Tier { kind } => self
@@ -1108,6 +1132,14 @@ pub(super) fn land_decode_misses_unified_with(
     signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
 ) -> Result<super::transport::DecodeLanding, String> {
     let shared = watcher.shared();
+    if shared.parks.kept() {
+        // On boundary-parked backends (Vulkan), unified decode gates on
+        // `DecodeReactor`'s timeline rather than `ParkKind::Land`. Reaching
+        // `land_decode_misses_unified_with` proves `DecodeFront` for
+        // `(layer, sequence)` has completed on the GPU and its `file` table
+        // writes are host-visible: expose them to `Look::look` immediately.
+        shared.parks.mark_decode_front_visible(layer, sequence);
+    }
     let park_guard = transport.io_plane().enter_demand_claim(copies::LINK_H2D);
     let pending_prev = std::cell::RefCell::new(Some(prev_landings));
     let retire_prev = || {

@@ -364,9 +364,6 @@ impl ModelInputAdapter for CanvasInput {
         let layout = InputLayout::new(p.tokens.len(), p.spans)
             .map_err(|_| InputPreparationError::InputAlignment)?;
         let plan = TokenPlan::new(p.tokens, layout)?;
-        if p.images.is_empty() {
-            return PreparedModelInput::from_text_coordinates(plan, p.coordinates);
-        }
         PreparedModelInput::new(
             definition,
             plan,

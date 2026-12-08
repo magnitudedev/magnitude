@@ -99,6 +99,12 @@ pub trait ElasticBank {
     /// stops them, as its hold would leave their slots waiting on the
     /// resize thread, and every shrink the claim asks behind them.
     fn stop_growths(&self);
+    /// End any running host-tier growth at its next slot (or immediately if
+    /// sleeping in the idle debounce), leaving device-bank growths untouched:
+    /// called when a request arrives so a host-tier regrowth started during an
+    /// idle gap does not sleep across active serving and hold
+    /// `resize_held.runs()`.
+    fn stop_host_growth(&self);
     /// Hold the bank's own traffic (its promotions' copies, its reads
     /// ahead and their landings) until the returned hold drops: what a
     /// measurement beside the load holds.
@@ -187,6 +193,13 @@ pub trait ElasticBank {
     /// `ResidencyState` or partial <-> whole transitions, never on smooth
     /// partial-residency slot growth/shrink).
     fn structural_regime_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Monotonic per-tier counter incremented whenever synchronous cache
+    /// reclaim returns blocks on `tier` to the OS outside `advance_expert_bank`.
+    fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
+        let _ = tier;
         0
     }
 
@@ -300,6 +313,9 @@ pub struct HostResidency {
     pub slots: u64,
     pub ceiling: u64,
     pub bytes: u64,
+    /// Whether initial background backing (`ExpertBank::begin_host_backing`)
+    /// is still running on the host tier's resize thread.
+    pub backing: bool,
     /// The host slots' last finished resize; none before one.
     pub last_resize: Option<BankResize>,
 }
@@ -385,9 +401,11 @@ pub enum BankResized {
     /// reached (`refused` the storage's refusal of the next slot, where one
     /// cut it short of its target).
     Grown { holding: BankHolding, from: u64, to: u64, grown: u64, refused: Option<seismic::TensorError>, times: ResizeTimes },
-    /// A growth stopped before its first slot joined (a shrink wanted its
-    /// memory, or the bank dropped): the holding serves `at`, as before it.
-    Stopped { holding: BankHolding, at: u64 },
+    /// A growth stopped before its first slot joined: `preempted` is `true`
+    /// when stopped explicitly via `Growing::stop` (shrink, reclaim, drop, or
+    /// request arrival preemption) and `false` when stopped by a live headroom
+    /// refusal (`can_allocate`). The holding serves `at`, as before it.
+    Stopped { holding: BankHolding, at: u64, preempted: bool },
     /// Seismic refused a growth's storage before its first slot (the
     /// device's memory): the holding keeps its storage and serves `at`. Only
     /// a growth is refused: a shrink needs no memory, and its storage's
@@ -696,6 +714,7 @@ impl NativeFamily {
         programs: Rc<AttestedPrograms>,
         resident: ResidentTarget,
         geometry: Decoder,
+        shared_arena_bytes: u64,
         ledgers: &crate::memory::ledger::DeviceLedgers,
         recorded: &mut crate::memory::ledger::Recorded,
     ) -> Result<Self, super::DomainError> {
@@ -706,7 +725,7 @@ impl NativeFamily {
             .binding_constant_bytes()
             .map_err(invariant)?;
         let target = programs
-            .bind_target(charges, resident.clone(), geometry)
+            .bind_target(charges, resident.clone(), geometry, shared_arena_bytes)
             .map_err(|error| invariant(error.to_string()))?;
         assert_eq!(
             target.constant_bytes().map_err(|error| invariant(error.into()))?,

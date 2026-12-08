@@ -1255,6 +1255,68 @@ fn vulkan_discrete_grant_caps_at_wddm_heap_budget_while_keeping_store_capacity()
         Reported::new(WDDM_BUDGET, ReportedBy::VulkanHeapBudget),
         "Vulkan DeviceOnly grant caps at discovery VK_EXT_memory_budget"
     );
+    assert!(
+        !exec.is_wddm(),
+        "Vulkan device without an adapter LUID (Linux) must not report is_wddm()"
+    );
+}
+
+/// Non-CPU Vulkan executors with an OS adapter LUID (`deviceLUIDValid`) run
+/// under Windows WDDM (`Executor::is_wddm() == true`), matching CUDA parity;
+/// Linux Vulkan (`luid: None`) and software CPU Vulkan (`ExecutorKind::Cpu`)
+/// report `is_wddm() == false`.
+#[test]
+fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
+    let luid = [0x9a, 0x6d, 0, 0, 0, 0, 0, 0];
+    let mut reports = rtx3090_host();
+    let uuid = rtx3090_uuid();
+    let mut discrete_vk = rtx3090_vulkan(uuid);
+    discrete_vk.memory.luid = Some(luid);
+    reports.vulkan.push(discrete_vk);
+
+    let mut cpu_vk = rtx3090_vulkan([0xee; 16]);
+    cpu_vk.kind = crate::ExecutorKind::Cpu;
+    cpu_vk.memory_is_host = Some(true);
+    cpu_vk.memory.luid = Some(luid);
+    reports.vulkan.push(cpu_vk);
+
+    let topo = topology(&reports);
+    let discrete = executor(&topo, BackendName::Vulkan, &PhysicalIdentity::Uuid(uuid));
+    assert!(
+        discrete.is_wddm(),
+        "discrete Windows Vulkan GPU with valid adapter LUID must report is_wddm()"
+    );
+    let sw_vk = topo
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Vulkan && exec.kind() == crate::ExecutorKind::Cpu)
+        .expect("CPU Vulkan executor exists");
+    assert!(
+        !sw_vk.is_wddm(),
+        "software CPU Vulkan executor must never report is_wddm()"
+    );
+
+    let strix_win = crate::fixtures::recorded::strix_halo_windows();
+    let integrated_win = strix_win
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Vulkan)
+        .expect("Windows integrated Vulkan executor");
+    assert!(
+        integrated_win.is_wddm(),
+        "integrated Windows Vulkan GPU with valid adapter LUID must report is_wddm()"
+    );
+
+    let linux_rtx = crate::fixtures::recorded::rtx3090();
+    let linux_vk = linux_rtx
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Vulkan)
+        .expect("Linux RTX 3090 Vulkan executor");
+    assert!(
+        !linux_vk.is_wddm(),
+        "Linux Vulkan GPU without adapter LUID must report is_wddm() == false"
+    );
 }
 
 /// Unified Vulkan devices whose heaps report a `VK_EXT_memory_budget` total

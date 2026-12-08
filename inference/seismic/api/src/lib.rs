@@ -789,6 +789,12 @@ impl Device {
     pub fn graph_cost(&self) -> GraphCost {
         self.inner.graph_cost()
     }
+    /// Device bytes currently charged to the driver's retained graph pool
+    /// (non-zero on CUDA after graphs are instantiated; `0` on backends
+    /// whose recorded-graph memory is not pre-charged through a context pool).
+    pub fn recorded_graph_bytes(&self) -> u64 {
+        self.inner.recorded_graph_bytes()
+    }
     /// Complete capability summary acquired from this opened device.
     pub fn capabilities(&self) -> &[String] {
         self.inner.capabilities()
@@ -1279,18 +1285,7 @@ impl Element {
             .iter()
             .map(|extent| usize::try_from(*extent).ok())
             .collect::<Option<Vec<_>>>()?;
-        let data = match &seismic_lang::registry::representation_info(self.0).kind {
-            seismic_lang::registry::RepresentationKind::Dense(dtype) => {
-                seismic_lang::interp::TensorData::dense_from_bytes(*dtype, shape, bytes.to_vec())
-            }
-            seismic_lang::registry::RepresentationKind::Packed(_)
-            | seismic_lang::registry::RepresentationKind::PackedRows(_) => {
-                seismic_lang::interp::TensorData::encoded(self.0, shape, bytes.to_vec())
-            }
-            seismic_lang::registry::RepresentationKind::External(_) => return None,
-        }
-        .ok()?;
-        data.values().ok()
+        seismic_lang::interp::decode_values(self.0, &shape, bytes).ok()
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer
@@ -4708,9 +4703,25 @@ impl NativeGraphPlan {
     pub fn graph_replays(&self) -> GraphReplays {
         self.inner.graph_replays()
     }
+    /// Whether any port of this plan keeps a prewritten value in workspace
+    /// across runs (forbidding shared [`NativeExecutionArena`] placement).
+    pub fn has_prewritten_ports(&self) -> bool {
+        self.inner.has_prewritten_ports()
+    }
     /// A slot of the plan, its storage allocated through `charges`.
     pub fn new_slot(&self, charges: &Charges) -> Result<NativeGraphSlot, TensorError> {
         self.inner.new_slot(charges.inner()).map(|inner| NativeGraphSlot { inner })
+    }
+    /// A slot of the plan whose workspace is the shared `arena`, with its own
+    /// sync and upload regions allocated through `charges`.
+    pub fn new_slot_in(
+        &self,
+        charges: &Charges,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphSlot, WorkflowError> {
+        self.inner
+            .new_slot_in(charges.inner(), &arena.inner)
+            .map(|inner| NativeGraphSlot { inner })
     }
     /// Runs of the plan with `bindings`, on a slot of their own allocated
     /// through `charges`, as [`measure`] times them, each pass one run

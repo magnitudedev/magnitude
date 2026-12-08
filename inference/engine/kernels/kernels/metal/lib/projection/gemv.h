@@ -258,7 +258,7 @@ struct gemv_emit<false> {
                         float total2 = PAIRED ? gemv_group_sum<LANES>(acc2[r][m]) : 0.0f;
                         if (sub == (r * MAXM + m) % LANES && first_row + r < rows) {
                             if constexpr (ahead<PAIRED, R, MAXM, LANES>())
-                                early<decltype(resolved)>::store(resolved, m, first_row + r, total, loaded);
+                                early_store(resolved, m, first_row + r, total, loaded);
                             else
                                 emit<PAIRED>::run(resolved, m, first_row + r, total, total2);
                         }

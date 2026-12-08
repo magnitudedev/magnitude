@@ -1191,15 +1191,16 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
         const bool vec4 = pro_can_vec4(pro, m);
         const u64 step4 = (u64)blockDim.x * 4ull;
         const u32 qlane = threadIdx.x & 3u;
-        if (K <= 4096ull) {
-            // Single-pass coalesced HBM read into registers (<= 4 passes of 4 values/thread),
+        constexpr u32 REG_PASSES = 4u;
+        if (K <= (u64)REG_PASSES * step4) {
+            // Single-pass coalesced HBM read into registers (<= REG_PASSES passes of 4 values/thread),
             // zero 9 KB SMEM buffer, then 4-lane quad quantization with 2-shuffle coalesced
             // uint2 + u8 stores.
-            float v[4][4];
+            float v[REG_PASSES][4];
             float amax = 0.0f;
             const u32 passes = static_cast<u32>((K + step4 - 1ull) / step4);
 #pragma unroll
-            for (u32 p = 0u; p < 4u; ++p) {
+            for (u32 p = 0u; p < REG_PASSES; ++p) {
                 v[p][0] = v[p][1] = v[p][2] = v[p][3] = 0.0f;
                 if (p < passes) {
                     const u64 k = (u64)p * step4 + (u64)threadIdx.x * 4ull;
@@ -1215,7 +1216,7 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
             const float g = packets::nvfp4::global_scale<RECIPE == 2>(reduce::group_peak(amax, scratch));
             const u32 warp_base_thread = threadIdx.x & ~31u;
 #pragma unroll
-            for (u32 p = 0u; p < 4u; ++p) {
+            for (u32 p = 0u; p < REG_PASSES; ++p) {
                 if (p < passes) {
                     const u64 base = (u64)p * step4;
                     if (base + (u64)warp_base_thread * 4ull < K) {
@@ -1269,6 +1270,17 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
                 *reinterpret_cast<uint2 *>(row + block * 8) = codes[i];
                 row[PackedRows::scales(K) + block] = scale_fields[i];
             }
+        }
+        if (threadIdx.x == 0)
+            *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+    } else {
+        const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
+        for (u64 block = threadIdx.x; block < K / 16; block += blockDim.x) {
+            u8 sf;
+            uint2 codes;
+            nvfp4_stage::block_packed_codes<RECIPE == 2>(pro, factors, m, block, g, sf, codes);
+            *reinterpret_cast<uint2 *>(row + block * 8) = codes;
+            row[PackedRows::scales(K) + block] = sf;
         }
         if (threadIdx.x == 0)
             *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;

@@ -1384,10 +1384,9 @@ async fn inspection_groups_versions_and_preserves_presentation_and_engine_verdic
         matches!(drafter("llama-Q4_K_M.gguf"), DrafterVerdict::Bound { .. }),
         "the recommended version is composed with its preselected drafter, as it installs"
     );
-    assert_eq!(
-        drafter("llama-Q8_0.gguf"),
-        DrafterVerdict::None,
-        "another version keeps its plain verdict; its drafters come with its own drafter list"
+    assert!(
+        matches!(drafter("llama-Q8_0.gguf"), DrafterVerdict::Bound { .. }),
+        "other fitting versions sharing the recommended model's fingerprint are composed with the same preselected drafter for like-for-like speed comparison"
     );
     assert_eq!(version(&inspection, "llama-Q4_K_M.gguf").label, "Q4_K_M");
     assert_eq!(
@@ -2690,6 +2689,7 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
         name: None,
         architecture: Some("llama"),
         base_models: &[],
+        context_choice: ContextChoice::Auto,
     };
     let (package_a, package_b) = (package("package_a"), package("package_b"));
     assert_eq!(enrichment.enrich(&facts(&package_a)), result);
@@ -2769,6 +2769,7 @@ fn a_local_enrichment_answers_until_the_hub_reaching_one_and_never_replaces_it()
         name: None,
         architecture: Some("llama"),
         base_models: &[],
+        context_choice: ContextChoice::Auto,
     };
     let env = magnitude_service_contracts::models::AssessmentEnvironmentId("env-1".to_owned());
     assert!(enrichment.record(key.clone(), 1, env.clone(), Local, local.clone()));
@@ -3035,6 +3036,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
         .next_to_model(
             &env,
             &target,
+            ContextChoice::Auto,
             &plain.profile,
             None,
             &crate::assessment::inspection_progress::InspectionProgress::silent(),
@@ -3891,6 +3893,8 @@ struct LiveFixture {
     _directory: tempfile::TempDir,
     _hub: Arc<StubHub>,
     resolver: Arc<ModelDomainResolver>,
+    assessor: Arc<ModelAssessor>,
+    explore: Arc<dyn ExploreCatalog>,
     configurations: crate::configurations::ResolvedConfigurations,
     local: Arc<magnitude_service_models::ManagedLocalModels>,
     _candidates: Arc<ManagedModelCandidates>,
@@ -3999,7 +4003,7 @@ async fn live_fixture_reaching(
     let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release catalog"));
     let assessor = Arc::new(ModelAssessor::new(Arc::clone(&models), resolver.clone(), release.clone(), environment));
     let candidates = ManagedModelCandidates::new(
-        assessor,
+        Arc::clone(&assessor),
         lineage,
         super::engine_architectures(),
         services.local.clone(),
@@ -4018,6 +4022,8 @@ async fn live_fixture_reaching(
         _directory: directory,
         _hub: hub,
         resolver,
+        assessor,
+        explore: services.explore,
         configurations,
         local: services.local,
         _candidates: candidates,
@@ -4404,7 +4410,7 @@ async fn a_projector_appearing_beside_a_model_never_shows_its_drafter_as_none() 
         if fixture
             ._candidates
             .enrichment
-            .knows_key(&now.model_id, &target)
+            .knows_key(&now.model_id, &target, ContextChoice::Auto)
         {
             break;
         }
@@ -5397,7 +5403,13 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
         target.material.target_shards
     );
     let checked = candidates
-        .chosen_candidate(&candidates.assessor.environment(), &target, &dflash_ref, &[])
+        .chosen_candidate(
+            &candidates.assessor.environment(),
+            &target,
+            ContextChoice::Auto,
+            &dflash_ref,
+            &[],
+        )
         .await
         .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
     assert!(
@@ -6422,36 +6434,56 @@ fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
     use magnitude_service_contracts::models::{AssessmentEnvironmentId, DrafterWithheldReason};
     use magnitude_service_models::CustomModelEnrichment;
     let knows = |enrichment: &super::CandidateEnrichment, model: &ModelId| {
-        CustomModelEnrichment::knows_explore_drafter_fit(enrichment, model)
+        CustomModelEnrichment::knows_explore_drafter_fit(enrichment, model, ContextChoice::Auto)
     };
     let enrichment = super::CandidateEnrichment::default();
     let model = qwen_catalog_id();
     let env_pending = AssessmentEnvironmentId("env-pending".to_owned());
     let env_measured = AssessmentEnvironmentId("env-measured".to_owned());
     assert!(!knows(&enrichment, &model));
-    assert!(enrichment.record_explore_drafter_withheld(model.clone(), env_pending.clone(), None));
+    assert!(enrichment.record_explore_drafter_withheld(
+        model.clone(),
+        env_pending.clone(),
+        ContextChoice::Auto,
+        None,
+    ));
     assert!(knows(&enrichment, &model));
-    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending));
-    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending, ContextChoice::Auto));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
     assert!(!enrichment.record_explore_drafter_withheld(
         model.clone(),
         env_pending.clone(),
+        ContextChoice::Auto,
         None
     ));
     assert!(enrichment.record_explore_drafter_withheld(
         model.clone(),
         env_measured.clone(),
+        ContextChoice::Auto,
         Some(DrafterWithheldReason::NotFasterOnThisMachine)
     ));
-    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
     assert!(CustomModelEnrichment::explore_drafter_withheld(
         &enrichment,
-        &model
+        &model,
+        ContextChoice::Auto,
     ));
     assert_eq!(
-        CustomModelEnrichment::explore_drafter_withheld_reason(&enrichment, &model),
+        CustomModelEnrichment::explore_drafter_withheld_reason(
+            &enrichment,
+            &model,
+            ContextChoice::Auto,
+        ),
         Some(DrafterWithheldReason::NotFasterOnThisMachine)
     );
+    // Changing context choice invalidates the cached Explore fit until recomputed for that choice.
+    let fixed = ContextChoice::Fixed { tokens: 65_536 };
+    assert!(!CustomModelEnrichment::knows_explore_drafter_fit(
+        &enrichment,
+        &model,
+        fixed,
+    ));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, fixed));
 
     let unreachable = super::CandidateEnrichment::default();
     let other = qwen_catalog_id();
@@ -6815,6 +6847,599 @@ fn walk_files(root: &std::path::Path) -> Vec<PathBuf> {
             }
         })
         .collect()
+}
+
+/// Regression test (BUG-054): when `target + auto_drafter` fits at 32K (`Auto`) and only `target`
+/// plain fits at 64K (`Fits · Without DFlash`), `context_candidates`, local model projection,
+/// `ManagedModelAssessments`, drafter candidates, and live load resolution MUST all agree via the
+/// single-owner admission rule:
+/// - Setting explicit context `64K` with `drafter = Auto` sheds the drafter cleanly so assessment
+///   reports `Fits` at `64K` (`DrafterVerdict::None`) and load resolution omits the drafter.
+/// - Resetting context back to `Auto` restores the drafter (`SpeculativeDecoding` at `32K`).
+/// - Explicitly pinning the drafter (`DrafterChoice::Reference`) honestly refuses `64K` across
+///   BOTH `context_candidates` (`fits: false`, no `Withholds`) AND assessment (`DoesNotFit`).
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_context_sheds_auto_drafter_consistently_across_candidates_assessment_and_load() {
+    Box::pin(explicit_context_sheds_auto_drafter_consistently_body()).await;
+}
+
+async fn probe_explicit_context_budget(
+    base_root: magnitude_service_contracts::models::ModelRoot,
+    target_path: &std::path::Path,
+    draft_path: &std::path::Path,
+) -> (ModelId, u32, u64) {
+    let probe_config = LocalModelsConfiguration {
+        roots: vec![base_root],
+        ..LocalModelsConfiguration::default()
+    };
+    let probe = Box::pin(live_fixture_from(
+        probe_config,
+        false,
+        budget_environment(64 * 1024 * 1024 * 1024),
+    ))
+    .await;
+    let probe_listed = probe.local.list_local().await.expect("probe list");
+    let model_id = probe_listed
+        .models
+        .iter()
+        .find(|m| m.files.first().is_some_and(|f| f.path == target_path))
+        .expect("target model discovered")
+        .model_id
+        .clone();
+    let target_mat = Box::pin(probe._candidates.model_target(&model_id, super::Reach::Local))
+        .await
+        .expect("target material")
+        .material;
+    let draft_mat = probe
+        ._candidates
+        .local_drafter(draft_path.to_path_buf())
+        .expect("draft material");
+    let plain_64k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            None,
+            magnitude_engine::options::ModelMethod::Plain,
+            ContextChoice::Fixed { tokens: 65_536 },
+        )
+        .await
+        .expect("plain 64k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("plain 64K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_32k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 32_768 },
+        )
+        .await
+        .expect("drafted 32k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 32K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_48k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 49_152 },
+        )
+        .await
+        .expect("drafted 48k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 48K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_64k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
+        )
+        .await
+        .expect("drafted 64k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 64K should fit in 64 GB probe: {other:?}"),
+    };
+    probe._candidates.shutdown();
+
+    let (expected_auto_rung, lower, upper) = if drafted_32k_bytes.max(plain_64k_bytes) < drafted_48k_bytes {
+        (32_768_u32, drafted_32k_bytes.max(plain_64k_bytes), drafted_48k_bytes)
+    } else {
+        (49_152_u32, drafted_48k_bytes.max(plain_64k_bytes), drafted_64k_bytes)
+    };
+    assert!(
+        lower < upper,
+        "expected lower={lower} < upper={upper} (32K={drafted_32k_bytes}, 48K={drafted_48k_bytes}, 64K={drafted_64k_bytes}, plain64K={plain_64k_bytes})"
+    );
+    (model_id, expected_auto_rung, lower + (upper - lower) / 2)
+}
+
+async fn explicit_context_sheds_auto_drafter_consistently_body() {
+    use magnitude_service_contracts::models::{
+        ContextAttachment, ContextCandidatesRequest, ContextDrafterEffect, DrafterAttachment,
+        DrafterChoice, DrafterWithheldReason, ModelAssessmentDomainSnapshot,
+        ModelAssessmentEntryState, ModelAssessments as _, ModelRoot, ModelRootKind,
+    };
+
+    let folder = tempfile::tempdir().expect("model folder");
+    let mut target_gguf = llama(7, Encoding::Q8_0);
+    target_gguf.set("llama.context_length", Meta::U32(65_536));
+    let (target_bytes, target_len) = target_gguf.bytes();
+    let target_path = folder.path().join("llama-64k-Q8_0.gguf");
+    write_complete_bytes(&target_path, &target_bytes, target_len);
+
+    let (draft_bytes, draft_len) = dflash(HIDDEN).bytes();
+    let draft_path = folder.path().join("llama-dflash.gguf");
+    write_complete_bytes(&draft_path, &draft_bytes, draft_len);
+
+    let base_root = ModelRoot {
+        kind: ModelRootKind::Folder,
+        path: folder.path().to_path_buf(),
+        enabled: true,
+    };
+    let (model_id, expected_auto_rung, budget) =
+        Box::pin(probe_explicit_context_budget(base_root.clone(), &target_path, &draft_path)).await;
+
+    let initial_config = LocalModelsConfiguration {
+        roots: vec![base_root.clone()],
+        ..LocalModelsConfiguration::default()
+    };
+    let fixture = Box::pin(live_fixture_from(
+        initial_config.clone(),
+        false,
+        budget_environment(budget),
+    ))
+    .await;
+    let (_measurement_tx, measurement_rx) = tokio::sync::watch::channel(
+        crate::assessment::measurement::MeasurementStatus::stored(
+            fixture.assessor.environment().setup.clone(),
+        ),
+    );
+    let assessments = crate::assessment::ManagedModelAssessments::start(
+        Arc::clone(&fixture.assessor),
+        Arc::clone(&fixture.explore),
+        fixture.local.clone(),
+        measurement_rx,
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+
+    let wait_assessed = |expected_choice: ContextChoice| {
+        let assessments = Arc::clone(&assessments);
+        let model_id = model_id.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let snapshot = assessments.snapshot().await.expect("snapshot");
+                if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.models
+                    && let Some(entry) = entries.iter().find(|e| e.subject.model_id() == &model_id)
+                    && let ModelAssessmentEntryState::Assessed {
+                        context_choice,
+                        drafter_withheld,
+                        drafter_withheld_reason,
+                        profiles,
+                        ..
+                    } = &entry.state
+                    && *context_choice == expected_choice
+                    && !profiles.is_empty()
+                {
+                    return (
+                        *drafter_withheld,
+                        *drafter_withheld_reason,
+                        profiles[0].clone(),
+                    );
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for assessment at {expected_choice:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+
+    // 1. At Auto + Auto: `expected_auto_rung` fits with DFlash (`Auto`), 64K fits without DFlash (`Withholds`).
+    let contexts = fixture
+        ._candidates
+        .contexts(ContextCandidatesRequest::Model {
+            model_id: model_id.clone(),
+        })
+        .await
+        .expect("context candidates");
+    assert_eq!(
+        contexts.auto_rung,
+        Some(expected_auto_rung),
+        "Auto chooses {expected_auto_rung} with DFlash: {contexts:#?}"
+    );
+    let rung_auto = contexts
+        .rungs
+        .iter()
+        .find(|r| r.tokens == expected_auto_rung)
+        .expect("auto rung");
+    assert!(rung_auto.fits);
+    assert_eq!(rung_auto.drafter_effect, None);
+    let rung_64k = contexts.rungs.iter().find(|r| r.tokens == 65_536).expect("64K rung");
+    assert!(rung_64k.fits, "64K rung fits without DFlash: {rung_64k:#?}");
+    assert_eq!(
+        rung_64k.drafter_effect,
+        Some(ContextDrafterEffect::Withholds {
+            method: SpeculativeMethod::DFlash,
+        })
+    );
+
+    let (withheld_auto, _, assessment_auto) = wait_assessed(ContextChoice::Auto).await;
+    assert!(!withheld_auto);
+    assert!(
+        matches!(
+            assessment_auto,
+            ModelAssessment::Fits {
+                served: ServingProfile {
+                    context_length
+                },
+                drafter: DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                },
+                ..
+            } if context_length == expected_auto_rung
+        ),
+        "Auto assessment fits at {expected_auto_rung} with bound DFlash: {assessment_auto:#?}"
+    );
+    let (_, draft_at_auto) = fixture.load_files(&model_id).await;
+    assert_eq!(draft_at_auto.as_deref(), Some(draft_path.as_path()));
+
+    // 2. User sets explicit context 64K with drafter = Auto:
+    //    Auto drafter MUST be shed consistently across projection, assessment, drafters, and load!
+    let fixed_64k = ContextChoice::Fixed { tokens: 65_536 };
+    let mut cfg_64k = initial_config.clone();
+    cfg_64k.contexts.push(ContextAttachment {
+        model_id: model_id.clone(),
+        context: fixed_64k,
+    });
+    fixture.local.configure(cfg_64k).await.expect("configure 64K");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh context drafter fit");
+
+    let serving_64k = fixture
+        .resolver
+        .serving_configuration(&model_id)
+        .expect("serving config at 64K");
+    assert!(
+        matches!(serving_64k.bundle, ServableModelBundle::Standalone { .. }),
+        "serving bundle at explicit 64K must shed Auto DFlash: {serving_64k:#?}"
+    );
+    let listed_64k = fixture.local.list_local().await.expect("list at 64K");
+    let row_64k = listed_64k
+        .models
+        .iter()
+        .find(|m| m.model_id == model_id)
+        .expect("row at 64K");
+    assert_eq!(row_64k.drafter, None);
+    assert!(row_64k.drafter_withheld);
+    assert_eq!(
+        row_64k.drafter_withheld_reason,
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+
+    let (withheld_64k, withheld_reason_64k, assessment_64k) = wait_assessed(fixed_64k).await;
+    assert!(withheld_64k);
+    assert_eq!(withheld_reason_64k, Some(DrafterWithheldReason::DoesNotFit));
+    assert!(
+        matches!(
+            assessment_64k,
+            ModelAssessment::Fits {
+                served: ServingProfile {
+                    context_length: 65_536
+                },
+                drafter: DrafterVerdict::None,
+                ..
+            }
+        ),
+        "explicit 64K assessment must report Fits without drafter (no HTTP 422 DoesNotFit): {assessment_64k:#?}"
+    );
+    let (_, draft_at_64k) = fixture.load_files(&model_id).await;
+    assert_eq!(
+        draft_at_64k, None,
+        "live load resolution at explicit 64K must omit the shed Auto drafter"
+    );
+    let drafters_64k = fixture
+        ._candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: model_id.clone(),
+            other: None,
+        })
+        .await
+        .expect("drafters at 64K");
+    let dflash_64k = drafters_64k
+        .candidates
+        .iter()
+        .find(|c| c.reference == DrafterReference::Local { path: draft_path.clone() })
+        .expect("DFlash listed at 64K");
+    assert!(is_bound(&dflash_64k.verdict));
+    assert!(!dflash_64k.automatic);
+    assert_eq!(
+        dflash_64k.withheld_reason,
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+
+    // 3. Resetting context back to Auto cleanly restores the Auto drafter!
+    fixture
+        .local
+        .configure(initial_config.clone())
+        .await
+        .expect("reset context to Auto");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh back to Auto");
+    let serving_restored = fixture
+        .resolver
+        .serving_configuration(&model_id)
+        .expect("serving config restored");
+    assert!(
+        matches!(
+            serving_restored.bundle,
+            ServableModelBundle::SpeculativeDecoding {
+                method: SpeculativeMethod::DFlash,
+                ..
+            }
+        ),
+        "resetting context to Auto must restore Auto DFlash: {serving_restored:#?}"
+    );
+    let (withheld_restored, _, assessment_restored) = wait_assessed(ContextChoice::Auto).await;
+    assert!(!withheld_restored);
+    assert!(matches!(
+        assessment_restored,
+        ModelAssessment::Fits {
+            served: ServingProfile {
+                context_length
+            },
+            drafter: DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash,
+                ..
+            },
+            ..
+        } if context_length == expected_auto_rung
+    ));
+    let (_, draft_restored) = fixture.load_files(&model_id).await;
+    assert_eq!(draft_restored.as_deref(), Some(draft_path.as_path()));
+
+    // 4. Explicitly pinned drafter (`DrafterChoice::Reference`) still refuses 64K honestly across
+    //    BOTH `context_candidates` AND assessment!
+    let mut cfg_pinned_64k = initial_config;
+    cfg_pinned_64k.drafters.push(DrafterAttachment {
+        model_id: model_id.clone(),
+        drafter: DrafterChoice::Reference {
+            reference: DrafterReference::Local {
+                path: draft_path.clone(),
+            },
+        },
+    });
+    cfg_pinned_64k.contexts.push(ContextAttachment {
+        model_id: model_id.clone(),
+        context: fixed_64k,
+    });
+    fixture
+        .local
+        .configure(cfg_pinned_64k)
+        .await
+        .expect("configure pinned drafter + 64K");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh pinned");
+
+    let pinned_contexts = fixture
+        ._candidates
+        .contexts(ContextCandidatesRequest::Model {
+            model_id: model_id.clone(),
+        })
+        .await
+        .expect("pinned context candidates");
+    let pinned_64k_rung = pinned_contexts
+        .rungs
+        .iter()
+        .find(|r| r.tokens == 65_536)
+        .expect("pinned 64K rung");
+    assert!(
+        !pinned_64k_rung.fits,
+        "pinned drafter must honestly refuse 64K in context_candidates: {pinned_64k_rung:#?}"
+    );
+    assert_eq!(pinned_64k_rung.drafter_effect, None);
+
+    let (withheld_pinned, _, assessment_pinned) = wait_assessed(fixed_64k).await;
+    assert!(!withheld_pinned);
+    assert!(
+        matches!(
+            assessment_pinned,
+            ModelAssessment::DoesNotFit {
+                drafter: DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                },
+                ..
+            }
+        ),
+        "pinned drafter at 64K must report DoesNotFit: {assessment_pinned:#?}"
+    );
+
+    assessments.shutdown();
+    fixture._candidates.shutdown();
+}
+
+/// Regression test (BUG-054): an uninstalled Explore model's drafter withholding also updates
+/// whenever its configured context choice transitions between `Auto` (fits with DFlash) and an
+/// explicit `Fixed` rung (fits only plain), and back to `Auto`.
+#[tokio::test(flavor = "multi_thread")]
+async fn explore_model_drafter_withholding_updates_on_context_choice_change() {
+    Box::pin(explore_model_drafter_withholding_updates_body()).await;
+}
+
+async fn explore_model_drafter_withholding_updates_body() {
+    use magnitude_service_contracts::models::{ContextAttachment, DrafterWithheldReason};
+
+    let model_id = qwen_catalog_id();
+    let probe = live_fixture_from(
+        LocalModelsConfiguration::default(),
+        true,
+        budget_environment(64 * 1024 * 1024 * 1024),
+    )
+    .await;
+    let matched = probe
+        ._candidates
+        .lineage
+        .variant(&model_id)
+        .expect("Qwen catalog model");
+    let (target, drafter) = probe
+        ._candidates
+        .catalog_bundle_materials(&matched.model.configuration.bundle)
+        .await
+        .expect("catalog materials");
+    let high_rung = 262_144_u32;
+    let plain_high = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            None,
+            magnitude_engine::options::ModelMethod::Plain,
+            ContextChoice::Fixed { tokens: high_rung },
+        )
+        .await
+        .expect("plain high")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected plain high fit: {other:?}"),
+    };
+    let drafted_32k = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            drafter.as_ref(),
+            magnitude_engine::options::ModelMethod::DFlash,
+            ContextChoice::Fixed { tokens: 32_768 },
+        )
+        .await
+        .expect("drafted 32k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected drafted 32K fit: {other:?}"),
+    };
+    let drafted_high = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            drafter.as_ref(),
+            magnitude_engine::options::ModelMethod::DFlash,
+            ContextChoice::Fixed { tokens: high_rung },
+        )
+        .await
+        .expect("drafted high")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected drafted high fit: {other:?}"),
+    };
+    probe._candidates.shutdown();
+
+    let lower = drafted_32k.max(plain_high);
+    assert!(lower < drafted_high);
+    let budget = lower + (drafted_high - lower) / 2;
+
+    let fixture = live_fixture_from(
+        LocalModelsConfiguration::default(),
+        true,
+        budget_environment(budget),
+    )
+    .await;
+    let subject = magnitude_service_contracts::models::ModelAssessmentSubject {
+        model_id: model_id.clone(),
+    };
+
+    // Wait for initial Auto Explore drafter fit to settle (DFlash admitted at Auto).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !fixture.resolver.knows_explore_drafter_fit(&model_id) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(fixture.resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config at Auto")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
+
+    // Configure Fixed(256K): Explore drafter withholding flips to DoesNotFit and bundle becomes Standalone!
+    let fixed_cfg = LocalModelsConfiguration {
+        contexts: vec![ContextAttachment {
+            model_id: model_id.clone(),
+            context: ContextChoice::Fixed { tokens: high_rung },
+        }],
+        ..LocalModelsConfiguration::default()
+    };
+    fixture.local.configure(fixed_cfg).await.expect("configure fixed");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh explore fixed");
+    assert_eq!(
+        fixture.resolver.explore_drafter_withheld_reason(&model_id),
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config at Fixed")
+            .bundle,
+        ServableModelBundle::Standalone { .. }
+    ));
+
+    // Reset back to Auto: Explore drafter is restored!
+    fixture
+        .local
+        .configure(LocalModelsConfiguration::default())
+        .await
+        .expect("reset Auto");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh explore Auto");
+    assert_eq!(fixture.resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config restored Auto")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
+
+    fixture._candidates.shutdown();
 }
 
 #[tokio::test]

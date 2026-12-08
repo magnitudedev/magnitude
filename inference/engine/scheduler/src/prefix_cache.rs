@@ -470,6 +470,11 @@ pub struct CachedPrefix<S> {
     /// since that hit it: what its hit chance is estimated from.
     lookups_at_retain: u64,
     hits: u64,
+    /// Set when a failed request invalidated this entry while another flight
+    /// still held a submitted reference (`submitted > 0`). Tainted entries are
+    /// invisible to lookups/checkpoints and removed as soon as `submitted`
+    /// reaches zero.
+    tainted: bool,
 }
 
 impl<S> CachedPrefix<S> {
@@ -611,6 +616,9 @@ impl<S: PrefixState> PrefixCache<S> {
         let min_hit = self.thresholds.min_prefix_hit;
         let mut best: Option<(usize, usize, u64)> = None;
         for (index, entry) in self.entries.iter().enumerate() {
+            if entry.tainted {
+                continue;
+            }
             let entry_pos = entry.position();
             if entry_pos < min_hit {
                 continue;
@@ -664,7 +672,8 @@ impl<S: PrefixState> PrefixCache<S> {
     /// counting as a use.
     pub fn holds(&self, path: PrefixPath, position: usize) -> bool {
         self.entries.iter().any(|entry| {
-            entry.position() == position
+            !entry.tainted
+                && entry.position() == position
                 && entry.key.partition.as_ref() == path.partition
                 && entry
                     .method
@@ -681,6 +690,7 @@ impl<S> PrefixCache<S> {
     pub fn shared_boundary(&self, path: PrefixPath) -> usize {
         self.entries
             .iter()
+            .filter(|entry| !entry.tainted)
             .map(|entry| path.shared_boundary(&entry.key))
             .max()
             .unwrap_or(0)
@@ -711,7 +721,9 @@ impl<S> PrefixCache<S> {
             .entries
             .iter()
             .position(|entry| {
-                entry.key == key && entry.method.compatibility().subsumes(compatibility)
+                !entry.tainted
+                    && entry.key == key
+                    && entry.method.compatibility().subsumes(compatibility)
             })
         {
             let last_use = self.tick()?;
@@ -741,6 +753,7 @@ impl<S> PrefixCache<S> {
             submitted: 0,
             lookups_at_retain: self.lookups,
             hits: 0,
+            tainted: false,
         });
         while self.entries.len() > self.capacity.max_entries {
             if !self.evict_one_except(id) {
@@ -775,16 +788,38 @@ impl<S> PrefixCache<S> {
     }
 
     pub fn end_submitted(&mut self, id: u64) -> Result<(), String> {
-        let entry = self
+        let index = self
             .entries
-            .iter_mut()
-            .find(|entry| entry.id == id)
+            .iter()
+            .position(|entry| entry.id == id)
             .ok_or("prefix cache entry is no longer cached")?;
+        let entry = &mut self.entries[index];
         entry.submitted = entry
             .submitted
             .checked_sub(1)
             .ok_or("prefix cache entry has no outstanding submitted use")?;
+        if entry.submitted == 0 && entry.tainted {
+            self.remove_entry(index);
+        }
         Ok(())
+    }
+
+    /// Invalidate cached entry `id` after a request that produced or resumed
+    /// from it failed (for example, non-finite sampling). Unsubmitted entries
+    /// are removed immediately; entries with an active flight are marked
+    /// tainted so they become invisible immediately and are removed as soon as
+    /// `end_submitted` releases the last flight.
+    pub fn invalidate(&mut self, id: u64) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        if self.entries[index].submitted == 0 {
+            self.remove_entry(index);
+        } else if !self.entries[index].tainted {
+            self.entries[index].tainted = true;
+            self.refresh_checkpoints();
+        }
+        true
     }
 
     /// The entry worth least without submitted uses ([`Self::worth`]): the
@@ -986,17 +1021,18 @@ impl<S> PrefixCache<S> {
         let latest = |point: CachePoint| {
             self.entries
                 .iter()
-                .filter(|entry| entry.point == point)
+                .filter(|entry| !entry.tainted && entry.point == point)
                 .max_by_key(|entry| entry.id)
         };
         let terminal = latest(CachePoint::Terminal);
         let boundary = latest(CachePoint::PromptBoundary);
-        let path = self.entries.iter().max_by_key(|entry| entry.id);
+        let path = self.entries.iter().filter(|entry| !entry.tainted).max_by_key(|entry| entry.id);
         let branch = path.and_then(|path| {
             self.entries
                 .iter()
                 .filter(|entry| {
-                    entry.point == CachePoint::UserBranch
+                    !entry.tainted
+                        && entry.point == CachePoint::UserBranch
                         && entry.key.is_prefix_of(&path.key)
                 })
                 .max_by_key(|entry| (entry.position(), entry.id))
@@ -1004,7 +1040,8 @@ impl<S> PrefixCache<S> {
                     self.entries
                         .iter()
                         .filter(|entry| {
-                            entry.point == CachePoint::Branch
+                            !entry.tainted
+                                && entry.point == CachePoint::Branch
                                 && entry.key.is_prefix_of(&path.key)
                         })
                         .max_by_key(|entry| (entry.position(), entry.id))
@@ -2577,6 +2614,50 @@ mod tests {
 
         cache.evict_all();
         assert_eq!(mesh.referenced_bytes(), 0);
+    }
+
+    #[test]
+    fn invalidate_removes_unsubmitted_and_hides_submitted_until_release() {
+        let mut cache = PrefixCache::new(capacity(4));
+        let prompt_a = chat(128, 1, 128);
+        let id_a = cache
+            .retain(
+                prompt_a.path(),
+                127,
+                CachePoint::PromptBoundary,
+                rows(0..127),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .id()
+            .expect("retained");
+        assert!(cache.holds(prompt_a.path(), 127));
+        assert!(cache.invalidate(id_a));
+        assert_eq!(cache.len(), 0);
+        assert!(cache.lookup(prompt_a.path(), 128).unwrap().is_none());
+
+        // Submitted entry becomes invisible immediately on invalidate and is
+        // removed as soon as the final flight calls end_submitted.
+        let id_b = cache
+            .retain(
+                prompt_a.path(),
+                127,
+                CachePoint::PromptBoundary,
+                rows(0..127),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .id()
+            .expect("retained");
+        cache.begin_submitted(id_b).unwrap();
+        assert!(cache.invalidate(id_b));
+        assert_eq!(cache.len(), 1, "submitted entry stays allocated until flight finishes");
+        assert!(!cache.holds(prompt_a.path(), 127));
+        assert!(cache.lookup(prompt_a.path(), 128).unwrap().is_none());
+        assert!(cache.peek(prompt_a.path(), 128).is_none());
+        assert_eq!(cache.deepest(prompt_a.path(), 128), 0);
+        cache.end_submitted(id_b).unwrap();
+        assert_eq!(cache.len(), 0, "tainted entry is removed on final end_submitted");
     }
 }
 

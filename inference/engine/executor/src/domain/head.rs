@@ -1076,7 +1076,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 /// windowed layers: a window narrower than the store's widest history,
 /// which keeps reading the rows the narrower windows drop (with every
 /// domain equally wide, skipping leaves nothing to inject).
-pub(super) fn skippable_window(store: &StateStore) -> Option<usize> {
+pub(crate) fn skippable_window(store: &StateStore) -> Option<usize> {
     // A domain's reach: its window, or `None` for a history of every row.
     // An indexer's domains are no attention's.
     let reaches = store

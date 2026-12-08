@@ -355,9 +355,9 @@ impl Machine {
         let shape = crate::experts::derived::BankShape::new(GRANULE, 0, u64::MAX / GRANULE, u64::MAX / GRANULE);
         let held = self.bank.len() as u64;
         let est = self.ledger.estimate();
-        let budget = est.budget();
+        let budget = est.bank_budget();
         let limit = est.cap().map_or(budget, |cap| budget.min(cap));
-        let external_over = est.held().saturating_sub(limit);
+        let external_over = est.held_non_yielding().saturating_sub(limit);
         let slots = crate::experts::derived::held_target_with_pressure(
             est.hold_room(),
             est.target(),

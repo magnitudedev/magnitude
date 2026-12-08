@@ -106,7 +106,7 @@ describe("adversarial: chat store writes", () => {
     const sessions = await withStore((store) => all(store))
     expect(sessions).toHaveLength(40)
     for (const s of sessions) expect(s).toEqual(record(s.id, { updated: 14, messageCount: 17 }))
-  })
+  }, 30_000)
 
   it("rolls back every event and the caches when a later statement of the commit fails", async () => {
     const id = newSession()

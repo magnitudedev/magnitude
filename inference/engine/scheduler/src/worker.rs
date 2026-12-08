@@ -91,6 +91,9 @@ pub enum Reread {
     /// interval across which others' memory was seen to move, none before
     /// one was.
     Stands { cost: Duration, changed: bool, ceiling: Option<Duration> },
+    /// Wake the owner after a bounded delay (e.g. while draining a closing
+    /// worker so a stalled flight cannot prevent graceful exit).
+    After(Duration),
 }
 
 /// The worker's timed reading ([`Reread`]): settled, scheduled for a future
@@ -132,6 +135,13 @@ impl Rereading {
                     _ => cost,
                 };
                 let interval = ceiling.map_or(interval, |ceiling| interval.min(ceiling.max(Duration::from_nanos(1))));
+                match now.checked_add(interval) {
+                    Some(due) => Self::Scheduled { interval, due },
+                    None => Self::Fired { interval },
+                }
+            }
+            Reread::After(delay) => {
+                let interval = delay.max(Duration::from_nanos(1));
                 match now.checked_add(interval) {
                     Some(due) => Self::Scheduled { interval, due },
                     None => Self::Fired { interval },
@@ -931,6 +941,17 @@ mod tests {
             now,
         );
         assert_eq!(reset, Rereading::Scheduled { interval: ns(1), due: now + ns(1) });
+        assert_eq!(
+            Rereading::Settled.after(Reread::After(Duration::from_millis(50)), now),
+            Rereading::Scheduled {
+                interval: Duration::from_millis(50),
+                due: now + Duration::from_millis(50),
+            }
+        );
+        assert_eq!(
+            Rereading::Settled.after(Reread::After(Duration::ZERO), now),
+            Rereading::Scheduled { interval: ns(1), due: now + ns(1) }
+        );
     }
 
     /// The incident's worker half: commands never wait on the owner's state.
