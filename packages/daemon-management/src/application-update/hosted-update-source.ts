@@ -1,4 +1,4 @@
-import { FetchHttpClient, FileSystem, Path } from "@effect/platform"
+import { FetchHttpClient, FileSystem, HttpClient, Path } from "@effect/platform"
 import {
   acquireRelease,
   currentHost,
@@ -26,7 +26,7 @@ import {
   type InstallationOffer,
 } from "@magnitudedev/release/hosted-update"
 import { releaseChannelOf } from "@magnitudedev/release"
-import { Effect, Option } from "effect"
+import { Effect, Layer, Option } from "effect"
 import type { KeyObject } from "node:crypto"
 import { join } from "node:path"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
@@ -111,6 +111,15 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
   const path = yield* Path.Path
   const store = yield* PreparedUpdateStore
   const hardwareSource = yield* UpdateHardwareSource
+  const existingHttpClient = yield* Effect.serviceOption(HttpClient.HttpClient)
+  const customFetch = yield* Effect.serviceOption(FetchHttpClient.Fetch)
+  const httpClientLayer: Layer.Layer<HttpClient.HttpClient> = Option.match(existingHttpClient, {
+    onSome: client => Layer.succeed(HttpClient.HttpClient, client),
+    onNone: () => Option.match(customFetch, {
+      onSome: fetch => FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch))),
+      onNone: () => FetchHttpClient.layer,
+    }),
+  })
   const downloadFromUrl = (
     url: string,
     release: InstallationOffer["release"],
@@ -147,7 +156,7 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
     })),
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.provideService(Path.Path, path),
-    Effect.provide(FetchHttpClient.layer),
+    Effect.provide(httpClientLayer),
   )
 
   return ApplicationUpdateSource.of({
@@ -163,10 +172,10 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
       if (Option.isSome(outcome)) yield* store.markOutcomeReported.pipe(Effect.ignore)
       return candidate
     }).pipe(
-      Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not check for updates." })), Effect.provide(FetchHttpClient.layer),
+      Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not check for updates." })), Effect.provide(httpClientLayer),
     ),
     download: (candidate, progress) => resolveHostedDownload({ ...options, release: candidate }).pipe(
-      Effect.provide(FetchHttpClient.layer),
+      Effect.provide(httpClientLayer),
       Effect.mapError(() => new ApplicationUpdateFailed({ message: `Could not download Magnitude ${candidate.version}.` })),
       Effect.flatMap(url => downloadFromUrl(String(url), candidate, progress)),
     ),
@@ -181,7 +190,7 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
         trustedPublishers: options.trustedPublishers,
         userAgent: options.userAgent,
       }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))
-    }).pipe(Effect.provide(FetchHttpClient.layer)),
+    }).pipe(Effect.provide(httpClientLayer)),
     downloadOffer: (offer, progress) => downloadFromUrl(offer.download, offer.release, progress),
     listVersions: Effect.gen(function* () {
       const target = yield* releaseTargetOf(options.metadata).pipe(
@@ -194,7 +203,7 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
         channel: channel === "unknown" ? "stable" : channel,
         userAgent: options.userAgent,
       }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))
-    }).pipe(Effect.provide(FetchHttpClient.layer)),
+    }).pipe(Effect.provide(httpClientLayer)),
     stage,
   })
 })

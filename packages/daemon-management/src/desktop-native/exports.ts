@@ -41,6 +41,33 @@ export { AppearancePreferences, AppearancePreferencesFailed, makeAppearancePrefe
 export { recoverWindowsUpdateDirectory, WindowsUpdateDirectoryFailed } from "./windows-update-directory"
 
 export { ApplicationRuntime, InstallationLayout, standaloneInstallationRoot, ApplicationProfile, ApplicationRuntimeUnavailable, resolveInstalledApplicationRuntime, resolveApplicationProfile, applicationNativeHostPath, applicationServiceCommand, makeApplicationService } from "./application-bootstrap"
+export {
+  PROXY_ENV_KEYS,
+  LOOPBACK_NO_PROXY_ENTRIES,
+  hasProxyEnvironment,
+  normalizeNoProxyEntry,
+  mergeNoProxy,
+  ensureLoopbackNoProxy,
+  mergeProxyEnvironment,
+  formatProxyUrl,
+  redactProxyUrl,
+  extractProxyCredentials,
+  selectProxyForUrl,
+  macOpenProxyEnvArguments,
+  parseScutilProxy,
+  decodeSecurityBlob,
+  parseSecurityInternetPassword,
+  resolveServiceProxyEnvironment,
+  type ProcessEnvironment,
+  type ProxyResolutionSource,
+  type ProxyEnvironmentResolution,
+  type MacSystemProxyEndpoint,
+  type MacSystemProxyConfig,
+  type KeychainInternetPassword,
+  type ProxyCredentialEntry,
+  type ProxyCommandOutput,
+  type ProxyCommandRunner,
+} from "./proxy-environment"
 export { makeUnixProcessContinuation, ForegroundContinuationFailed } from "./unix-continuation"
 
 export { acquireMacApplicationInstallationLease, nativeMacUpdateAdmission } from "./mac-update-lease"

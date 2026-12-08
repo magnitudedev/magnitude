@@ -82,4 +82,18 @@ describe("application bootstrap selection", () => {
     expect(command.environment.MAGNITUDE_NATIVE_HOST).toBe("/work/Magnitude Source/packages/daemon-management/dist/native/darwin-arm64/desktop-host.node")
     expect(applicationServiceCommand({ ...options, environment: { MAGNITUDE_ICN_PATH: "/external/engine" } }).environment.MAGNITUDE_ICN_PATH).toBe("/external/engine")
   })
+
+  it("preserves loopback addresses in NO_PROXY whenever a proxy variable is configured", () => {
+    const profile = resolveApplicationProfile({ runtime: installed, home: "/home/user", platform: "darwin", acceptance: false, environment: {} })
+    const command = applicationServiceCommand({
+      output: "DiagnosticTail",
+      runtime: installed,
+      profile,
+      platform: "darwin",
+      architecture: "arm64",
+      environment: { HTTPS_PROXY: "http://proxy.corp:8080", NO_PROXY: ".internal" },
+    })
+    expect(command.environment.HTTPS_PROXY).toBe("http://proxy.corp:8080")
+    expect(command.environment.NO_PROXY).toBe(".internal,127.0.0.1,localhost,::1")
+  })
 })

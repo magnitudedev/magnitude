@@ -1,4 +1,4 @@
-import { FileSystem } from "@effect/platform"
+import { FetchHttpClient, FileSystem } from "@effect/platform"
 import { BunContext } from "@effect/platform-bun"
 import { Deferred, Effect, Either, Fiber, Option, Ref, Schema } from "effect"
 import { execFileSync } from "node:child_process"
@@ -440,5 +440,28 @@ describe("hosted update inference engine pre-staging", () => {
       await rm(root, { recursive: true, force: true })
       await rm(scratch, { recursive: true, force: true })
     }
+  })
+
+  it("uses a caller-provided FetchHttpClient.Fetch for update HTTP traffic (e.g. Electron net.fetch)", async () => {
+    const requestedUrls: string[] = []
+    const customFetch = Object.assign(
+      async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+        requestedUrls.push(url)
+        return new Response(JSON.stringify({ versions: [] }), { status: 200, headers: { "content-type": "application/json" } })
+      },
+      { preconnect: () => {} },
+    ) as typeof globalThis.fetch
+
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const source = yield* hostedUpdateSource(options, () => Effect.void).pipe(
+        Effect.provideService(PreparedUpdateStore, store(Option.none(), yield* Ref.make(0))),
+        Effect.provideService(UpdateHardwareSource, hardwareSource(Option.none())),
+        Effect.provideService(FetchHttpClient.Fetch, customFetch),
+      )
+      if (source.listVersions) yield* source.listVersions.pipe(Effect.either)
+    })).pipe(Effect.provide(BunContext.layer)))
+
+    expect(requestedUrls.some(url => url.startsWith("https://example.com/"))).toBe(true)
   })
 })

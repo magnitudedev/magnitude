@@ -1,13 +1,13 @@
 import { dirname, join, resolve } from "node:path"
-import { FileSystem } from "@effect/platform"
+import { FetchHttpClient, FileSystem } from "@effect/platform"
 import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { BunContext } from "@effect/platform-bun"
-import { Deferred, Effect, Option, Ref, Runtime, Schema } from "effect"
+import { Deferred, Effect, Layer, Option, Ref, Runtime, Schema } from "effect"
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
 import { bundledWindowsNative } from "@magnitudedev/daemon-management/bun"
 import { applicationNativeHostPath, applicationOwnershipHeld, applicationStateDirectory, holdContainerData, makeUnixProcessContinuation, nativeHostLayer, observeApplicationOwner, resolveApplicationProfile,
-  isLegacyServerMarked, NativeHost, resolveInstalledApplicationRuntime, runHeadlessApplication, servicePortBound, servicePortLingering, servingBlocker, type ApplicationRuntime } from "@magnitudedev/daemon-management/desktop-native"
+  isLegacyServerMarked, NativeHost, resolveInstalledApplicationRuntime, resolveServiceProxyEnvironment, runHeadlessApplication, selectProxyForUrl, servicePortBound, servicePortLingering, servingBlocker, type ApplicationRuntime } from "@magnitudedev/daemon-management/desktop-native"
 import { containerImage } from "@magnitudedev/daemon-management/application-update"
 import { isDevelopmentBuild } from "../runtime/environment"
 import { CLI_VERSION } from "../version"
@@ -52,13 +52,30 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
     : Option.none()
   const updateHooks = Option.isSome(idle) ? { installWhenIdle: idle.value.installWhenIdle, startupFailed: idle.value.startupFailed }
     : runtime._tag === "Installed" && !container ? { updateReady: yield* makeDownloadedNotice(notify) } : {}
+  const proxyResolution = yield* resolveServiceProxyEnvironment({
+    environment: process.env,
+    platform: process.platform,
+    allowKeychain: owner !== "service" && !process.env.SSH_CONNECTION && !process.env.SSH_TTY,
+  })
+  const updateFetchLayer = proxyResolution.source === "macos-system"
+    ? Layer.succeed(FetchHttpClient.Fetch, Object.assign(
+      ((input: RequestInfo | URL, init?: RequestInit) => {
+        const target = typeof input === "string" || input instanceof URL ? input : input.url
+        const proxy = selectProxyForUrl(target, proxyResolution.environment)
+        return proxy
+          ? globalThis.fetch(input, { ...init, proxy } as RequestInit)
+          : globalThis.fetch(input, init)
+      }) as typeof globalThis.fetch,
+      { preconnect: globalThis.fetch.preconnect },
+    ))
+    : Layer.empty
   const availableNotice = yield* makeAvailableNotice(notify, runtime._tag === "Installed" && runtime.layout === "Standalone")
-  const initializeUpdates = runtime._tag === "Installed" && container
+  const initializeUpdates = (runtime._tag === "Installed" && container
     ? initializeContainerUpdates(runtime, profile, addon, owner, yield* makeImageNotice(notify))
     : initializeServeUpdates(runtime, profile, addon, owner).pipe(Effect.tap(updates => Effect.all([
         announceAvailableUpdates(updates, availableNotice),
         announceFailedUpdates(updates, notify),
-      ], { concurrency: "unbounded", discard: true }).pipe(Effect.forkScoped)))
+      ], { concurrency: "unbounded", discard: true }).pipe(Effect.forkScoped)))).pipe(Effect.provide(updateFetchLayer))
   const fs = yield* FileSystem.FileSystem
   const scope = yield* Effect.scope
   const native = process.platform === "win32" ? bundledWindowsNative.host : nativeHostLayer(addon)
@@ -106,7 +123,7 @@ export const runServe = () => Effect.runPromise(Effect.scoped(Effect.gen(functio
     onReplacedByDesktop: notify("The desktop app replaced this CLI-only installation. Restarting with its command.").pipe(Effect.zipRight(restartAsDesktop)),
     onBeforeAttempt: Ref.set(ready, false),
     runAttempt: runHeadlessApplication({
-      runtime, profile, stateDirectory, home: homedir(), environment: process.env,
+      runtime, profile, stateDirectory, home: homedir(), environment: proxyResolution.environment,
       prepareStartup: prepareServeStartup(runtime, profile, stateDirectory).pipe(
         Effect.provide(process.platform === "win32" ? bundledWindowsNative.host : nativeHostLayer(addon))),
       initializeUpdates, ...(container ? { container: { image: containerImage(CLI_VERSION) } } : {}),
