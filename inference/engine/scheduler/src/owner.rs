@@ -456,6 +456,10 @@ struct PrefixParticipation {
     /// The most recent cached prefix entry retained (or refreshed) by this
     /// request, tracked in O(1) so `held_entries` never rescans prefix tokens.
     last_retained: Option<u64>,
+    /// Every prefix cache entry retained (or refreshed) by this request, so
+    /// failing (for example on non-finite sampling) evicts every entry this
+    /// request may have tainted instead of poisoning repeat prompts.
+    retained: Vec<u64>,
     prefill_retained: bool,
     terminal_retention: TerminalRetention,
     /// Planned branch points, in prompt order: where this request diverges
@@ -473,6 +477,7 @@ impl PrefixParticipation {
         Self {
             source: None,
             last_retained: None,
+            retained: Vec::new(),
             prefill_retained: false,
             terminal_retention: TerminalRetention::Pending,
             branches,
@@ -4382,11 +4387,40 @@ impl<F: ProgramFamily> Service<F> {
             );
         }
         for id in ids {
+            if self
+                .requests
+                .get(&id)
+                .is_some_and(|request| request.record.error.is_some())
+            {
+                self.invalidate_failed_prefixes(id);
+                continue;
+            }
             self.retain_branch_point(id)?;
             self.retain_prefill_boundary(id)?;
             self.retain_terminal(id)?;
         }
         self.publish_ready()
+    }
+
+    /// Evict (or taint while in flight) every prefix cache entry a failed
+    /// request resumed from or retained (`source`, `Branch`, `UserBranch`,
+    /// `PromptBoundary`), preventing corrupt KV/recurrent state from poisoning
+    /// repeat prompts after non-finite sampling or execution failures (#395).
+    fn invalidate_failed_prefixes(&mut self, id: RequestId) {
+        let Some(prefix) = self
+            .requests
+            .get_mut(&id)
+            .and_then(|request| request.record.prefix.as_mut())
+        else {
+            return;
+        };
+        let source = prefix.source.take();
+        let retained = std::mem::take(&mut prefix.retained);
+        prefix.last_retained = None;
+        prefix.branches.clear();
+        for entry_id in source.into_iter().chain(retained) {
+            self.prefix_cache.invalidate(entry_id);
+        }
     }
 
     /// A request whose composed work is complete: its record and generation.
@@ -4472,6 +4506,9 @@ impl<F: ProgramFamily> Service<F> {
                 .and_then(|request| request.record.prefix.as_mut())
             {
                 prefix.last_retained = Some(retained_id);
+                if !prefix.retained.contains(&retained_id) {
+                    prefix.retained.push(retained_id);
+                }
             }
         }
         if outcome.inserted() {
@@ -4648,6 +4685,13 @@ impl<F: ProgramFamily> Service<F> {
 
     /// Close a terminal request's executor state and forget it.
     fn retire(&mut self, id: RequestId) -> Result<(), RequestError> {
+        if self
+            .requests
+            .get(&id)
+            .is_some_and(|request| request.record.error.is_some())
+        {
+            self.invalidate_failed_prefixes(id);
+        }
         self.domain.close(id).map_err(invariant("request retirement"))?;
         let request = self.requests.remove(&id).expect("retiring a terminal request");
         request.record.retirement.retire();
@@ -6194,6 +6238,109 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(selectable.contains(&waiter), "waiter releases immediately when its real producer exits");
         assert!(matches!(owner.service.requests[&waiter].state, State::Between(_, Stage::NonResident(None))));
         assert!(selectable.contains(&unrelated));
+    }
+
+    /// When a request retains a `PromptBoundary` (or `Branch`) during prefill
+    /// and then fails (for example, `sampling distribution is nonfinite`), its
+    /// retained and resumed prefix cache entries are invalidated immediately so
+    /// repeat requests with the same prompt do not resume from poisoned state.
+    #[test]
+    fn failed_request_invalidates_retained_and_source_prefix_entries() {
+        use crate::prefix_cache::{PrefixCacheCapacity, PrefixPath};
+        const PROMPT: usize = MIN_PREFIX_HIT + 8;
+        let (directory, definition, domain, bindings) =
+            fixtures::loaded::chaining("nonfinite-prefix-invalidation", 2 * PROMPT as u64, 3);
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let capacity = PrefixCacheCapacity { max_entries: 8, workload_state_bytes: u64::MAX };
+        let mut owner = Some(Box::new(
+            Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap(),
+        ));
+        #[inline(never)]
+        fn run_step(owner: Box<Owner>, now: u64) -> Box<Owner> {
+            let (ran, _) = (*owner).run(now).unwrap();
+            Box::new(ran)
+        }
+        let make_gen = |tokens: Vec<TokenId>| {
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 1,
+                context_limit: 2 * PROMPT,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(tokens, InputLayout::new(PROMPT, vec![]).unwrap(), options, None).unwrap()
+        };
+        let prompt = vec![TokenId(7); PROMPT];
+        // Hold `output_capacity = 1` without draining `_rx1` so `first` retains
+        // `PromptBoundary` and stays between rounds in `service.requests`.
+        let (first, _rx1) = owner
+            .as_mut()
+            .unwrap()
+            .admit(
+                make_gen(prompt.clone()),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain { cache_points: Vec::new(), user_branch: None, partition: None },
+                1,
+                0,
+            )
+            .unwrap();
+        let mut now = 0u64;
+        for _ in 0..64 {
+            let ran = run_step(owner.take().unwrap(), now);
+            now += 1_000_000;
+            owner = Some(ran);
+            let cur = owner.as_ref().unwrap();
+            if cur.service.prefix_cache.len() > 0 && cur.service.requests.contains_key(&first) {
+                break;
+            }
+        }
+        let owner_ref = owner.as_mut().unwrap();
+        assert!(
+            owner_ref.service.prefix_cache.len() >= 1,
+            "prefill must retain PromptBoundary before sampling"
+        );
+        assert!(
+            owner_ref.service.requests.contains_key(&first),
+            "request remains active while awaiting publication credit"
+        );
+
+        // Simulate a non-finite sampling failure on `first` and retire it.
+        {
+            let request = owner_ref.service.requests.get_mut(&first).expect("request active");
+            if let State::Between(generation, _) = &mut request.state {
+                fail_generation(
+                    &mut request.record,
+                    generation,
+                    invariant("generation round")("sampling distribution is nonfinite".into()),
+                );
+            }
+        }
+        owner_ref.service.retire(first).unwrap();
+        assert_eq!(
+            owner_ref.service.prefix_cache.len(),
+            0,
+            "failed request must evict its tainted PromptBoundary entry"
+        );
+        let check = make_gen(prompt);
+        assert!(
+            owner_ref
+                .service
+                .prefix_cache
+                .lookup(PrefixPath::of(&check), PROMPT)
+                .unwrap()
+                .is_none(),
+            "repeat request must not hit evicted tainted prefix"
+        );
+        drop(owner);
+        std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
     }
 
     /// Two callers send the same prompt at once under different partitions:
