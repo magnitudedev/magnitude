@@ -141,15 +141,26 @@ const program = Effect.scoped(Effect.gen(function* () {
   const run = (effect: Effect.Effect<unknown>) => { Runtime.runFork(runtime)(effect) }
   requestQuit = () => run(Queue.offer(quit, "Quit"))
   if (earlyQuitRequested) yield* Queue.offer(quit, "Quit")
-  const resolvedShellEnvironment = yield* Fiber.join(harnessEnvironment)
-  const proxyResolution = yield* resolveServiceProxyEnvironment({
-    environment: process.env,
-    fallbackEnvironment: resolvedShellEnvironment,
-    platform: process.platform,
-    allowKeychain: true,
-  })
-  yield* configureElectronProxy({ session: session.defaultSession, app, resolution: proxyResolution })
-  const updateFetch = Layer.succeed(FetchHttpClient.Fetch, electronNetFetch(net))
+  // Resolve login-shell and OS/Keychain proxy settings in the background so tray, control socket,
+  // and window initialization never stall behind a slow shell rc file.
+  let resolveProxyConfigured!: () => void
+  const proxyConfigured = new Promise<void>(resolve => { resolveProxyConfigured = resolve })
+  const proxyReady = yield* Effect.gen(function* () {
+    const resolvedShellEnvironment = yield* Fiber.join(harnessEnvironment)
+    const proxyResolution = yield* resolveServiceProxyEnvironment({
+      environment: process.env,
+      fallbackEnvironment: resolvedShellEnvironment,
+      platform: process.platform,
+      allowKeychain: true,
+    })
+    yield* configureElectronProxy({ session: session.defaultSession, app, resolution: proxyResolution })
+    return proxyResolution
+  }).pipe(Effect.ensuring(Effect.sync(resolveProxyConfigured)), Effect.forkScoped)
+  const netFetch = electronNetFetch(net)
+  const updateFetch = Layer.succeed(FetchHttpClient.Fetch, (async (input: RequestInfo | URL, init?: RequestInit) => {
+    await proxyConfigured
+    return netFetch(input, init)
+  }) as typeof globalThis.fetch)
   const updateConfiguration = yield* readUpdateConfiguration.pipe(Effect.option)
   let startupFailure: Effect.Effect<void> = Effect.void
   const updates = Option.isNone(updateConfiguration) ? unavailableApplicationUpdate("SetupFailed", "Application update configuration is invalid.")
@@ -381,7 +392,8 @@ const program = Effect.scoped(Effect.gen(function* () {
     },
   }
   const service = yield* makeApplicationService({ owner: ownerAgent, output: "DiagnosticTail", admission: "Supervised", runtime: applicationRuntime, profile,
-    takeOverPort: !profile.isolated, stateDirectory: stateDir, home: homedir(), environment: proxyResolution.environment }).pipe(Effect.provide([NodeSqliteDriverLayer, NodeContext.layer]))
+    takeOverPort: !profile.isolated, stateDirectory: stateDir, home: homedir(), environment: process.env,
+    resolveEnvironment: Fiber.join(proxyReady).pipe(Effect.map(resolution => resolution.environment)) }).pipe(Effect.provide([NodeSqliteDriverLayer, NodeContext.layer]))
   const snapshot = Effect.all({ service: service.state, tray: tray.state }).pipe(Effect.map(value => ({ version: 1 as const, pid: process.pid, endpoint, service: value.service, owner: { _tag: "Desktop" as const, tray: value.tray } })))
   const snapshots = Stream.zipLatest(service.changes, tray.changes).pipe(Stream.map(([service, tray]) => ({ version: 1 as const, pid: process.pid, endpoint, service, owner: { _tag: "Desktop" as const, tray } })))
   yield* service.changes.pipe(Stream.runForEach(current => Ref.set(state, current).pipe(Effect.zipRight(refreshTray))), Effect.forkScoped)
@@ -542,8 +554,11 @@ const program = Effect.scoped(Effect.gen(function* () {
     window = undefined
   }))
   const cliLink = process.platform === "darwin" && app.isPackaged && !isolatedProfile && app.isInApplicationsFolder()
-    ? yield* makeMacCliRegistration({ home: homedir(), resourcesDirectory: process.resourcesPath, environment: resolvedShellEnvironment }).pipe(Effect.provide(NodeContext.layer)) : undefined
-  const installCli: Effect.Effect<void, Effect.Effect.Error<NonNullable<typeof cliLink>["install"]>> = cliLink?.install ?? Effect.void
+    ? yield* Fiber.join(harnessEnvironment).pipe(
+      Effect.flatMap(environment => makeMacCliRegistration({ home: homedir(), resourcesDirectory: process.resourcesPath, environment })),
+      Effect.provide(NodeContext.layer),
+      Effect.forkScoped,
+    ) : undefined
   const cliResult = <A, E>(operation: Effect.Effect<A, E>) => operation.pipe(
     Effect.tapError(Effect.logError),
     Effect.catchAll(() => showNotice({ title: "Couldn’t install the command-line tool", description: "Magnitude couldn’t register its terminal command. Check that your application is installed in a writable location." })),
@@ -551,8 +566,8 @@ const program = Effect.scoped(Effect.gen(function* () {
   Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenu(process.platform, {
     open: page => run(show(page)), quit: requestQuit,
     ...(cliLink ? { commandLine: {
-      install: () => run(cliResult(installCli)),
-      remove: () => run(cliResult(cliLink.remove)),
+      install: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.install)))),
+      remove: () => run(cliResult(Fiber.join(cliLink).pipe(Effect.flatMap(link => link.remove)))),
     } } : {}),
   })))
   yield* loadRenderer()
@@ -561,9 +576,11 @@ const program = Effect.scoped(Effect.gen(function* () {
   app.on("activate", activate)
   yield* Effect.addFinalizer(() => Effect.sync(() => app.removeListener("activate", activate)))
   if (wantsWindow) yield* show()
-  if (cliLink && wantsWindow && !startupUpdateDeferred) yield* installCli.pipe(
+  if (cliLink && wantsWindow && !startupUpdateDeferred) yield* Fiber.join(cliLink).pipe(
+    Effect.flatMap(link => link.install),
     Effect.catchAll(error => Effect.logWarning("Could not install the magnitude command", error.message)),
-  ).pipe(Effect.forkScoped)
+    Effect.forkScoped,
+  )
   for (;;) {
     const intent = yield* Queue.take(quit)
     reopenAfterUpdate = BrowserWindow.getAllWindows().some(window => window.isVisible())

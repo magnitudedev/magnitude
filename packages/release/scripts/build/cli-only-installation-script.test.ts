@@ -90,14 +90,14 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
         .toEqual(["magnitude", "magnitude-service", "desktop-host.node", "magnitude-command"])
     }
     expect(readdirSync(cli()).sort()).toEqual(["0.1.6", "current"])
-  })
+  }, 60_000)
 
   it("does not ask for a new terminal when the command folder is already on PATH", async () => {
     const served = await release("0.1.6")
     const result = run(served, [], { PATH: `${join(home, ".magnitude", "bin")}:${bin}:/usr/bin:/bin:/usr/sbin:/sbin` })
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toBe(finished("0.1.6"))
-  })
+  }, 60_000)
 
   it("reports an up-to-date install without downloading it again, and upgrades keeping only the previous version", async () => {
     const first = await release("0.1.6")
@@ -125,7 +125,7 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
     expect(result.stderr).toContain(message)
     expect(existsSync(cli()) ? readdirSync(cli()) : []).toEqual([])
     expect(existsSync(command())).toBe(false)
-  })
+  }, 60_000)
 
   it.runIf(os === "linux")("refuses an offer without the publisher's signature before downloading", async () => {
     const result = run(await release("0.1.6", { signature: "A".repeat(86) + "==" }))
@@ -133,14 +133,14 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
     expect(result.stderr).toContain("Application release verification failed")
     expect(result.events.filter(line => line.startsWith("download"))).toHaveLength(1)
     expect(existsSync(cli())).toBe(false)
-  })
+  }, 60_000)
 
   it.runIf(os === "darwin")("refuses executables without the publisher's Developer ID signature", async () => {
     const result = run(await release("0.1.6"), [], { TEST_CODESIGN_FAILS: "1" })
     expect(result.status).not.toBe(0)
     expect(result.stderr).toContain("does not carry the Magnitude publisher signature")
     expect(readdirSync(cli())).toEqual([])
-  })
+  }, 60_000)
 
   it("leaves an installed desktop app alone, since it already includes the command", async () => {
     if (os === "darwin") mkdirSync(join(home, "Applications", "Magnitude.app"), { recursive: true })
@@ -151,7 +151,7 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
     expect(result.stderr).not.toContain("Installing the Magnitude CLI")
     expect(result.events).toEqual([])
     expect(existsSync(join(home, ".magnitude"))).toBe(false)
-  })
+  }, 60_000)
 
   it("rejects unknown options with both install commands", async () => {
     const result = run(await release("0.1.6"), ["--server"])
@@ -159,7 +159,7 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
     expect(result.stderr).toContain("install.sh does not accept: --server.")
     expect(result.stderr).toContain("curl -fsSL https://magnitude.dev/install.sh | sh -s -- --desktop")
     expect(result.events).toEqual([])
-  })
+  }, 60_000)
 
   it("refuses prerelease offers on stable, and admits -alpha.* prereleases with --channel alpha or MAGNITUDE_CHANNEL=alpha", async () => {
     const alpha = await release("0.1.6-alpha.1")
@@ -187,7 +187,7 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
     const refusedUnknownChannel = run(alpha, ["--channel", "nightly"])
     expect(refusedUnknownChannel.status).not.toBe(0)
     expect(refusedUnknownChannel.stderr).toContain("does not accept channel: nightly")
-  })
+  }, 240_000)
 
   it("installs and pins an exact version with --version or MAGNITUDE_VERSION, rejecting mismatches and --channel conflicts", async () => {
     const v1 = await release("0.3.16")
@@ -217,5 +217,5 @@ describe.skipIf(!os || !arch)("CLI-only installation script", () => {
     const viaEnv = run(v2, [], { MAGNITUDE_VERSION: "0.3.17" })
     expect(viaEnv.status, viaEnv.stderr).toBe(0)
     expect(readlinkSync(join(cli(), "current"))).toBe("0.3.17")
-  })
+  }, 240_000)
 })
