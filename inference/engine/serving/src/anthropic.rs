@@ -935,7 +935,10 @@ struct StreamProjector {
     model: String,
     request_id: String,
     sender: SseSender,
-    blocks: Vec<OpenBlock>,
+    /// Blocks started so far: the next block's index.
+    started: usize,
+    /// Started blocks not yet stopped, with their indices, in index order.
+    open: Vec<(usize, OpenBlock)>,
 }
 
 impl StreamProjector {
@@ -973,8 +976,13 @@ impl StreamProjector {
         .await
     }
 
+    fn open_position(&self, kind: OpenBlock) -> Option<usize> {
+        self.open.iter().position(|&(_, open)| open == kind)
+    }
+
     fn block_index(&self, kind: OpenBlock) -> Option<usize> {
-        self.blocks.iter().position(|&block| block == kind)
+        self.open_position(kind)
+            .map(|position| self.open[position].0)
     }
 
     async fn begin_block(
@@ -982,7 +990,16 @@ impl StreamProjector {
         kind: OpenBlock,
         block: StreamContentBlock,
     ) -> Result<usize, Disconnected> {
-        let index = self.blocks.len();
+        // Output never returns to an earlier phase, so reasoning and text are
+        // over once a later block starts; a call stops when it finishes.
+        while let Some(position) = self
+            .open
+            .iter()
+            .position(|(_, open)| !matches!(open, OpenBlock::ToolUse { .. }))
+        {
+            self.stop_block(position).await?;
+        }
+        let index = self.started;
         self.send(
             "content_block_start",
             &StreamEvent::ContentBlockStart {
@@ -991,8 +1008,28 @@ impl StreamProjector {
             },
         )
         .await?;
-        self.blocks.push(kind);
+        self.started += 1;
+        self.open.push((index, kind));
         Ok(index)
+    }
+
+    /// Stop the open block at `position`, a thinking block with its signature.
+    async fn stop_block(&mut self, position: usize) -> Result<(), Disconnected> {
+        let (index, kind) = self.open.remove(position);
+        if kind == OpenBlock::Thinking {
+            self.delta(
+                index,
+                StreamDelta::SignatureDelta {
+                    signature: LOCAL_THINKING_SIGNATURE.to_owned(),
+                },
+            )
+            .await?;
+        }
+        self.send(
+            "content_block_stop",
+            &StreamEvent::ContentBlockStop { index },
+        )
+        .await
     }
 
     async fn delta(&self, index: usize, delta: StreamDelta) -> Result<(), Disconnected> {
@@ -1005,7 +1042,17 @@ impl StreamProjector {
 
     async fn observe(&mut self, event: OutputEvent) -> Result<(), ProjectionError> {
         match event {
-            OutputEvent::Started | OutputEvent::ToolCallFinished { .. } => {}
+            OutputEvent::Started => {}
+            OutputEvent::ToolCallFinished { index } => {
+                let position = self
+                    .open_position(OpenBlock::ToolUse { tool_index: index })
+                    .ok_or_else(|| {
+                        ProjectionError::Failed(ServingError::Internal(
+                            "tool call finished before tool start".into(),
+                        ))
+                    })?;
+                self.stop_block(position).await?;
+            }
             OutputEvent::ReasoningDelta(thinking) => {
                 let index = match self.block_index(OpenBlock::Thinking) {
                     Some(index) => index,
@@ -1069,22 +1116,10 @@ impl StreamProjector {
         Ok(())
     }
 
-    async fn finish(&self, completion: &Completion) -> Result<(), Disconnected> {
-        for (index, block) in self.blocks.iter().enumerate() {
-            if matches!(block, OpenBlock::Thinking) {
-                self.delta(
-                    index,
-                    StreamDelta::SignatureDelta {
-                        signature: LOCAL_THINKING_SIGNATURE.to_owned(),
-                    },
-                )
-                .await?;
-            }
-            self.send(
-                "content_block_stop",
-                &StreamEvent::ContentBlockStop { index },
-            )
-            .await?;
+    async fn finish(&mut self, completion: &Completion) -> Result<(), Disconnected> {
+        // The last block, and any call the output limit cut off.
+        while !self.open.is_empty() {
+            self.stop_block(0).await?;
         }
         let (stop_reason, stop_sequence) = stop(&completion.termination);
         self.send(
@@ -1308,7 +1343,8 @@ async fn messages(
         model: response_model,
         request_id,
         sender,
-        blocks: Vec::new(),
+        started: 0,
+        open: Vec::new(),
     };
     tokio::spawn(async move {
         if projector.start(input_tokens).await.is_ok() {
