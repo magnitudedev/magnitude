@@ -642,8 +642,13 @@ pub(crate) fn apply_invocation_counts(
         } else {
             let longest = contexts.last().expect("a point").0;
             // Keep all declared numerical witnesses, but time only the
-            // explicit empty, short and longest history representatives.
-            contexts.retain(|(context, _)| matches!(*context, 0 | 4096) || *context == longest);
+            // explicit empty, workload-policy (4096, 65536), and longest
+            // history representatives. Retaining 65536 prevents 256K/1M
+            // context limits from discarding 65536 and interpolating
+            // workload launches (which are <= 65536) onto c262144/c1048576.
+            contexts.retain(|(context, _)| {
+                matches!(*context, 0 | 4096 | 65536) || *context == longest
+            });
             let history = launch.history.min(longest);
             let upper = contexts
                 .iter()

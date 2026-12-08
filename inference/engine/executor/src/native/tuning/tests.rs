@@ -176,6 +176,43 @@ fn launches_reach_the_points_at_their_rows_sequences_and_histories() {
     );
 }
 
+#[test]
+fn apply_invocation_counts_retains_65536_without_timing_262144_witness() {
+    use crate::programs::invocation_demand::{InvocationCounts, Launch};
+    let limits = TuningLimits {
+        context_tokens: 262144,
+        ..LIMITS
+    };
+    let mut objective = Objective::new(workload::terms(limits, &[], false));
+    objective.measured = vec![1.; objective.terms.len()];
+    let mut counts = InvocationCounts::default();
+    counts.launch(
+        Launch {
+            term: 0,
+            rows: 512,
+            sequences: 1,
+            history: 65536,
+            projected: 512,
+        },
+        1.,
+    );
+    let mut points = with_contexts(limits, None, vec![row_point(512, 1.)]);
+    apply_invocation_counts(&mut points, &counts, &objective);
+    let weight_of = |label: &str| {
+        points
+            .iter()
+            .find(|point| point.label == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .weight
+    };
+    assert!(weight_of("m512-c65536") > 0., "workload max history 65536 must be timed directly");
+    assert_eq!(
+        weight_of("m512-c262144"),
+        0.,
+        "262144 context witness must not receive timing weight from <= 65536 workload launches"
+    );
+}
+
 /// The requirement of the test units: `margin_bits` over `bf16` weights and
 /// `bf16` activations.
 fn steps(margin_bits: f64) -> seismic::NumericalRequirement {
