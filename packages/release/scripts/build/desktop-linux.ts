@@ -366,7 +366,10 @@ export const buildLinuxDesktopInstaller = (options: LinuxInstallerOptions) => Ef
   const payload = join(stage, "application")
   yield* fs.copy(resolve(options.app), payload)
   // The package's glibc floor holds only while no payload binary needs a newer symbol version.
-  yield* Effect.tryPromise(() => verifyLinuxElfDirectory(options.arch === "arm64" ? "linux-arm64-gnu" : "linux-x64-gnu", payload))
+  yield* Effect.tryPromise({
+    try: () => verifyLinuxElfDirectory(options.arch === "arm64" ? "linux-arm64-gnu" : "linux-x64-gnu", payload),
+    catch: cause => new DesktopBuildFailed({ message: cause instanceof Error ? cause.message : String(cause) }),
+  })
   yield* fs.writeFileString(join(payload, "resources/update-package.json"), yield* Schema.encode(Schema.parseJson(Schema.Struct({ format: LinuxPackageFormat })))({ format: options.format }))
   yield* fs.copyFile(join(root, "packages/release/resources/linux/launch.sh"), join(payload, "launch"))
   yield* fs.chmod(join(payload, "launch"), 0o755)

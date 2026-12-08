@@ -3,6 +3,7 @@
  * Stay alive after command exit until the parent has drained output and closes fd 3.
  */
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -23,8 +24,20 @@ static void retire(void) {
     snprintf(path, sizeof(path), "/proc/self/task/%ld/children", (long)getpid());
     FILE *children = fopen(path, "r");
     if (children) {
-      long pid;
-      while (fscanf(children, "%ld", &pid) == 1) if (pid > 0) kill((pid_t)pid, SIGKILL);
+      int ch;
+      long pid = 0;
+      int in_digits = 0;
+      while ((ch = fgetc(children)) != EOF) {
+        if (ch >= '0' && ch <= '9') {
+          if (pid <= (LONG_MAX - 9) / 10) pid = pid * 10 + (ch - '0');
+          in_digits = 1;
+        } else if (in_digits) {
+          if (pid > 0) kill((pid_t)pid, SIGKILL);
+          pid = 0;
+          in_digits = 0;
+        }
+      }
+      if (in_digits && pid > 0) kill((pid_t)pid, SIGKILL);
       fclose(children);
     }
     int status;
