@@ -13,6 +13,8 @@ export const cardClass = "rounded-xl border border-slate-200 bg-white dark:borde
 
 export const formatSpeed = (speed: number) => speed < 1 ? "<1 tok/s" : `${Math.round(speed)} tok/s`
 
+export const formatEstSpeed = (speed: number) => `Est. ${formatSpeed(speed)}`
+
 export const formatDownloads = (count: number): string => {
   if (count >= 1_000_000) {
     const value = count / 1_000_000
@@ -50,7 +52,7 @@ export const fitLabel = (quant: QuantView) => quant.measuring ? "Measuring…" :
 /** An estimate, so it stays small and muted. */
 export function Speed({ quant }: { quant: QuantView }) {
   if (!quant.fits || quant.speed === null) return <span className="text-xs text-slate-500">{fitLabel(quant)}</span>
-  return <span title={`Estimated decode speed in a long agent conversation.${quant.phrase ? ` ${quant.phrase}.` : ""}`} className="whitespace-nowrap text-xs tabular-nums text-slate-500">~{formatSpeed(quant.speed)}</span>
+  return <span title={`Estimated decode speed in a long agent conversation.${quant.phrase ? ` ${quant.phrase}.` : ""}`} className="whitespace-nowrap text-xs tabular-nums text-slate-500">{formatEstSpeed(quant.speed)}</span>
 }
 
 /** Context, with a quiet icon + ActionTooltip when custom or limited by this machine. */
@@ -111,6 +113,20 @@ const tierColor: Record<PlacementTier["kind"], string> = {
   Disk: "bg-slate-300 dark:bg-slate-600",
   Lookup: "border border-dashed border-slate-400 dark:border-slate-500",
 }
+const tierHoverColor: Record<PlacementTier["kind"], string> = {
+  Device: "bg-blue-500 ring-2 ring-blue-400/40 dark:bg-blue-300",
+  Unified: "bg-blue-500 ring-2 ring-blue-400/40 dark:bg-blue-300",
+  Host: "bg-blue-400 ring-2 ring-blue-400/35 dark:bg-blue-500",
+  Disk: "bg-slate-400 ring-2 ring-slate-300/30 dark:bg-slate-450",
+  Lookup: "border border-dashed border-slate-300 bg-slate-200/70 ring-2 ring-slate-400/25 dark:border-slate-300 dark:bg-slate-700/60",
+}
+const tierDotColor: Record<PlacementTier["kind"], string> = {
+  Device: "bg-blue-600 dark:bg-blue-400",
+  Unified: "bg-blue-600 dark:bg-blue-400",
+  Host: "bg-blue-300 dark:bg-blue-700",
+  Disk: "bg-slate-300 dark:bg-slate-500",
+  Lookup: "border border-dashed border-slate-400",
+}
 const tierPhrase: Record<PlacementTier["kind"], string> = {
   Device: "held in GPU",
   Unified: "held in memory",
@@ -120,6 +136,100 @@ const tierPhrase: Record<PlacementTier["kind"], string> = {
 }
 const tierHint: Partial<Record<PlacementTier["kind"], string>> = {
   Lookup: "Kept on SSD to save memory. Each token reads only a tiny part of it, so it barely affects speed.",
+}
+
+/**
+ * Compact proportional placement bar for summary cards: hovering any segment subtly lifts and
+ * highlights it, dims sibling segments, and reveals a tooltip with exact bytes and tier phrase.
+ */
+export function InteractiveMiniPlacementBar({
+  tiers,
+  gpuCount,
+  className,
+  onClick,
+}: {
+  tiers: readonly PlacementTier[]
+  gpuCount?: number | undefined
+  className?: string
+  onClick?: () => void
+}) {
+  const [hovered, setHovered] = useState<PlacementTier["kind"] | null>(null)
+  const nonZero = tiers.filter(tier => tier.bytes > 0)
+  const total = nonZero.reduce((sum, tier) => sum + tier.bytes, 0)
+  if (total === 0) return null
+  const multiGpu = (gpuCount ?? 1) > 1
+  const phraseFor = (kind: PlacementTier["kind"]) =>
+    kind === "Device" && multiGpu ? `held across ${gpuCount} GPUs` : tierPhrase[kind]
+
+  return (
+    <div
+      className={cn("relative z-10 flex items-center gap-0.5 py-1", className)}
+      onMouseLeave={() => setHovered(null)}
+      onClick={onClick}
+    >
+      {nonZero.map((tier, index) => {
+        const isHovered = hovered === tier.kind
+        const dimmed = hovered !== null && !isHovered
+        const widthPct = (tier.bytes / total) * 100
+        const alignClass = nonZero.length === 1
+          ? "left-1/2 -translate-x-1/2"
+          : index === 0
+            ? "left-0"
+            : index === nonZero.length - 1
+              ? "right-0"
+              : "left-1/2 -translate-x-1/2"
+        return (
+          <div
+            key={tier.kind}
+            data-placement-segment={tier.kind}
+            style={{ width: `${widthPct}%` }}
+            onMouseEnter={() => setHovered(tier.kind)}
+            className="relative flex min-w-2 cursor-pointer items-center py-1"
+          >
+            <div
+              className={cn(
+                "h-1.5 w-full rounded-full transition-all duration-150",
+                isHovered ? tierHoverColor[tier.kind] : tierColor[tier.kind],
+                isHovered && "scale-y-125",
+                dimmed && "opacity-40",
+              )}
+            />
+            {isHovered && (
+              <div
+                role="tooltip"
+                className={cn(
+                  "pointer-events-none absolute bottom-full z-30 mb-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-925",
+                  alignClass,
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                  <span className={cn("size-2 shrink-0 rounded-full", tierDotColor[tier.kind])} />
+                  <span>{formatStorageSize(tier.bytes)}</span>
+                  <span className="font-normal text-slate-400">{phraseFor(tier.kind)}</span>
+                </span>
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** Subtle numeric rank badge (`1`, `2`, `3`) for Magnitude Picks. */
+export function RankBadge({ rank, active = false }: { rank: number; active?: boolean }) {
+  return (
+    <span
+      className={cn(
+        "inline-flex size-5 shrink-0 items-center justify-center rounded-md font-mono text-[11px] font-semibold tabular-nums",
+        active
+          ? "bg-blue-600 text-white dark:bg-blue-500/30 dark:text-blue-300"
+          : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300",
+      )}
+    >
+      {rank}
+    </span>
+  )
 }
 
 /**
@@ -240,9 +350,9 @@ export function QuantLadder({ quants, selected, recommended, owned, limit, onSel
         : quant.measuring
           ? <span aria-label="Measuring" title="Measuring speed on this computer" className="inline-flex items-center gap-1.5 text-slate-400 dark:text-slate-500"><CircleNotchIcon className="size-3.5 motion-safe:animate-spin" /></span>
           : quant.fits && quant.speed !== null
-            ? `~${formatSpeed(quant.speed)}`
+            ? formatEstSpeed(quant.speed)
             : tightOnly && quant.tightFitContext!.speed !== null
-              ? `~${formatSpeed(quant.tightFitContext!.speed)}`
+              ? formatEstSpeed(quant.tightFitContext!.speed)
               : fitLabel(quant)
       return <button key={quant.key} type="button" disabled={!selectable} onClick={() => onSelect(quant.key)} title={quant.quality ?? undefined}
         className={cn("flex min-w-0 flex-col items-start rounded-lg border px-3 py-2.5 text-left", (!selectable && !quant.measuring) && "opacity-40", active ? "border-blue-600 bg-blue-50/60 ring-1 ring-blue-600/30 dark:border-blue-400 dark:bg-slate-800" : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-750 dark:bg-slate-850")}>
@@ -275,7 +385,7 @@ export function QuantList({ quants, selected, recommended, owned, onSelect }: {
       const tightOnly = !quant.fits && !quant.measuring && quant.tightFitContext != null
       const selectable = (quant.fits || tightOnly) && !quant.measuring
       // The whole row chooses the size, from a button laid over it; only the icon beside the name opens Hugging Face.
-      return <div key={quant.key} className={cn("relative grid w-full grid-cols-[52px_minmax(0,1fr)_auto_84px_64px] items-center gap-3 px-3 py-2 text-left text-[13px]", active ? "bg-blue-50/60 dark:bg-slate-800" : "hover:bg-slate-50 dark:hover:bg-slate-800/50", !selectable && !quant.measuring && "opacity-40")}>
+      return <div key={quant.key} className={cn("relative grid w-full grid-cols-[52px_minmax(0,1fr)_auto_96px_64px] items-center gap-3 px-3 py-2 text-left text-[13px]", active ? "bg-blue-50/60 dark:bg-slate-800" : "hover:bg-slate-50 dark:hover:bg-slate-800/50", !selectable && !quant.measuring && "opacity-40")}>
         <button type="button" aria-label={bits ? `${bits} ${source}` : source} aria-pressed={active} disabled={!selectable} onClick={() => onSelect(quant.key)}
           className="absolute inset-0 cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-default" />
         <span className={cn("font-medium", active && "text-blue-700 dark:text-blue-400")}>{bits ?? "—"}</span>
@@ -285,14 +395,14 @@ export function QuantList({ quants, selected, recommended, owned, onSelect }: {
             : recommended === quant.key ? <Badge tone="blue">Best</Badge>
             : tightOnly && <Badge>{formatContext(quant.tightFitContext!.tokens)} context</Badge>}
         </span>
-        <span className="text-right text-xs tabular-nums text-slate-700 dark:text-slate-300">
+        <span className="whitespace-nowrap text-right text-xs tabular-nums text-slate-700 dark:text-slate-300">
           {quant.fits && quant.speed !== null
-            ? `~${formatSpeed(quant.speed)}`
+            ? formatEstSpeed(quant.speed)
             : tightOnly && quant.tightFitContext!.speed !== null
-              ? `~${formatSpeed(quant.tightFitContext!.speed)}`
+              ? formatEstSpeed(quant.tightFitContext!.speed)
               : fitLabel(quant)}
         </span>
-        <span className="text-right text-xs tabular-nums text-slate-500">{formatStorageSize(quant.sizeBytes)}</span>
+        <span className="whitespace-nowrap text-right text-xs tabular-nums text-slate-500">{formatStorageSize(quant.sizeBytes)}</span>
       </div>
     })}
   </div>
@@ -585,9 +695,9 @@ export function ModelCardShell({ lab, title, badge, note, detail, quant, sizeLab
         <span className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate text-xs text-slate-500">{detail}</span>
       </span>
       <span className="flex items-center gap-4">
-        <span className="grid grid-cols-[84px_minmax(64px,120px)] gap-4 text-right">
-          <span><span className="block text-[15px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{quant.fits && quant.speed !== null ? `~${formatSpeed(quant.speed)}` : "—"}</span><span className="block whitespace-nowrap text-[11px] text-slate-500">{quant.phrase ?? fitLabel(quant)}</span></span>
-          <span className="min-w-0"><span className="block text-[15px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{formatStorageSize(quant.sizeBytes)}</span><span className="block truncate whitespace-nowrap text-[11px] text-slate-500">{sizeLabel}</span></span>
+        <span className="grid grid-cols-[96px_minmax(80px,130px)] gap-4 text-right">
+          <span><span className="block whitespace-nowrap text-[14px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{quant.fits && quant.speed !== null ? formatEstSpeed(quant.speed) : "—"}</span><span className="block whitespace-nowrap text-[11px] text-slate-500">{quant.phrase ?? fitLabel(quant)}</span></span>
+          <span className="min-w-0"><span className="block whitespace-nowrap text-[14px] font-medium tabular-nums text-slate-900 dark:text-slate-100">{formatStorageSize(quant.sizeBytes)}</span><span className="block truncate whitespace-nowrap text-[11px] text-slate-500">{sizeLabel}</span></span>
         </span>
         {disclosure === "chevron"
           ? <CaretDownIcon aria-hidden="true" className={cn("size-4 shrink-0 text-slate-400 transition-transform", active && "rotate-180 text-blue-600 dark:text-blue-400")} />

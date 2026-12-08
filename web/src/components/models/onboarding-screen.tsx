@@ -64,5 +64,7 @@ export function OnboardingScreen() {
     storage={<ModelStorageInline freeDiskBytes={machine?.freeDiskBytes ?? null} />}
     onDownload={(_, quant) => { install(quant.key as HuggingFaceFormModelId); recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
     onUse={quant => { recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
+    onUseExisting={() => { recordOnboardingCompleted(true); complete({ download: Option.none(), destination: "models" }) }}
+    onExploreHuggingFace={() => { recordOnboardingCompleted(true); complete({ download: Option.none(), destination: "explore" }) }}
     onFinish={() => { recordOnboardingCompleted(true); complete(Option.none()) }} />
 }

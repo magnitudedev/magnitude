@@ -179,6 +179,21 @@ describe("host actions", () => {
     }), { current: "Pending" }, models)
   })
 
+  it("opens Models or Explore directly when onboarding exits choose Existing or Hugging Face", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(ready))
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      registry.set(session.completeOnboarding, { download: Option.none(), destination: "models" })
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.addModelRequest)).toEqual(Option.none())
+
+      registry.set(session.completeOnboarding, { download: Option.none(), destination: "explore" })
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.addModelRequest)).toEqual(Option.some({ _tag: "Search", query: "" }))
+    }), { current: "Pending" }, models)
+  })
+
   it("starts on Chat until the service answers, and stays there if it never does", () => withSession([], (session, registry) => Effect.gen(function* () {
     expect(registry.get(session.onboardingPending)).toEqual(Option.some(false))
     yield* Effect.sleep("20 millis")
