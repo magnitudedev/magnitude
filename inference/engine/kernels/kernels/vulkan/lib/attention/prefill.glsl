@@ -153,7 +153,7 @@ uint prefill_round_tiles(uint parts) {
 #if SEISMIC_HAS_MATRIX
     const uint64_t per_unit = 2097152ul;
 #else
-    const uint64_t per_unit = 131072ul;
+    const uint64_t per_unit = 262144ul;
 #endif
     const uint64_t budget = uint64_t(SEISMIC_DEVICE_UNITS) * per_unit;
     const uint64_t passes = uint64_t((ATTENTION_W + PREFILL_WINDOW - 1u) / PREFILL_WINDOW);
@@ -1188,61 +1188,95 @@ void prefill_attend(attention_history h, prefill_scratch scratch_planes) {
             }
         }
 #else
-        if (valid) {
-            const uint64_t out_head = uint64_t(kv_head * G + lane_row % G);
-            const uint col_base = column0 + (lane / 16u) * (width / 2u);
-#ifdef PREFILL_DECODE
-            const uint64_t slot = (token * heads + out_head) * PREFILL_PARTS + part;
-            if (col_base == 0u) {
-                element_f32_put(statistics + slot * 8ul, maximum);
-                element_f32_put(statistics + slot * 8ul + 4ul, denominator);
-            }
-            const uint64_t partial_row = partials + (slot * W + col_base) * 4ul;
-            [[unroll]] for (uint q = 0u; q < PREFILL_WINDOW / 2u; ++q) {
-                if (q >= width / 2u)
-                    break;
-                element_f32_put(partial_row + uint64_t(q) * 4ul, o.c[q]);
-            }
-#else
-            const uint64_t slot = (uint64_t(part) * rows + token) * heads + out_head;
-            float out_max = maximum;
-            float out_den = denominator;
-            float a = 0.0;
-            float b = 1.0;
-            if (!is_first_round) {
-                out_max = max(prev_max, maximum);
-                const bool seen = out_max > -ATTENTION_INF;
-                a = seen ? exp2(prev_max - out_max) : 0.0;
-                b = seen ? exp2(maximum - out_max) : 0.0;
-                out_den = seismic_fma_rn(prev_den, a, denominator * b);
-            }
-            const uint64_t partial_row = partials + (slot * W + col_base) * 4ul;
-            if (!is_last_round || used > 1u || PREFILL_PICKS) {
-                if (col_base == 0u) {
-                    element_f32_put(statistics + slot * 8ul, out_max);
-                    element_f32_put(statistics + slot * 8ul + 4ul, out_den);
-                }
-                [[unroll]] for (uint q = 0u; q < PREFILL_WINDOW / 2u; ++q) {
-                    if (q >= width / 2u)
-                        break;
-                    const float out_value = is_first_round
-                        ? o.c[q]
-                        : seismic_fma_rn(element_f32_at(partial_row + uint64_t(q) * 4ul), a, o.c[q] * b);
-                    element_f32_put(partial_row + uint64_t(q) * 4ul, out_value);
-                }
-            } else {
-                const float inv = attention_inv_divisor(out_max, out_den, out_head);
-                [[unroll]] for (uint q = 0u; q < PREFILL_WINDOW / 2u; ++q) {
-                    if (q >= width / 2u)
-                        break;
-                    const float out_value = is_first_round
-                        ? o.c[q]
-                        : seismic_fma_rn(element_f32_at(partial_row + uint64_t(q) * 4ul), a, o.c[q] * b);
-                    attention_store_gated(query, ATTENTION_GATE_BUFFER, gated, token, out_head, col_base + q,
-                        out_value * inv);
-                }
-            }
+        const uint rq = lane % 4u, cq = lane / 4u;
+        const uint groups = width / 16u;
+        float row_max[4], row_den[4];
+#ifndef PREFILL_DECODE
+        float row_prev_max[4], row_prev_den[4];
 #endif
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint sr = rq + 4u * i;
+            row_max[i] = seismic_shuffle(maximum, sr);
+            row_den[i] = seismic_shuffle(denominator, sr);
+#ifndef PREFILL_DECODE
+            row_prev_max[i] = is_first_round ? -ATTENTION_INF : seismic_shuffle(prev_max, sr);
+            row_prev_den[i] = is_first_round ? 0.0 : seismic_shuffle(prev_den, sr);
+#endif
+        }
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const uint r = block_row + rq + 4u * i;
+            const uint64_t out_token = tile_first + r / G;
+            if (r < PREFILL_QT * G && out_token < rows) {
+                const uint64_t out_head = uint64_t(kv_head * G + r % G);
+#ifdef PREFILL_DECODE
+                const uint64_t slot = (out_token * heads + out_head) * PREFILL_PARTS + part;
+                if (column0 == 0u && cq == 0u) {
+                    element_f32_put(statistics + slot * 8ul, row_max[i]);
+                    element_f32_put(statistics + slot * 8ul + 4ul, row_den[i]);
+                }
+                const uint64_t partial_row = partials + (slot * W + column0 + 2u * cq) * 4ul;
+                [[unroll]] for (uint g = 0u; g < PREFILL_WINDOW / 16u; ++g) {
+                    if (g >= groups)
+                        break;
+                    const uint at = 8u * g + 2u * i;
+                    element_f32_put(partial_row + uint64_t(16u * g) * 4ul, o.c[at]);
+                    element_f32_put(partial_row + uint64_t(16u * g + 1u) * 4ul, o.c[at + 1u]);
+                }
+#else
+                const uint64_t slot = (uint64_t(part) * rows + out_token) * heads + out_head;
+                float out_max = row_max[i];
+                float out_den = row_den[i];
+                float a = 0.0;
+                float b = 1.0;
+                if (!is_first_round) {
+                    out_max = max(row_prev_max[i], row_max[i]);
+                    const bool seen = out_max > -ATTENTION_INF;
+                    a = seen ? exp2(row_prev_max[i] - out_max) : 0.0;
+                    b = seen ? exp2(row_max[i] - out_max) : 0.0;
+                    out_den = seismic_fma_rn(row_prev_den[i], a, row_den[i] * b);
+                }
+                const uint64_t partial_row = partials + (slot * W + column0 + 2u * cq) * 4ul;
+                if (!is_last_round || used > 1u || PREFILL_PICKS) {
+                    if (column0 == 0u && cq == 0u) {
+                        element_f32_put(statistics + slot * 8ul, out_max);
+                        element_f32_put(statistics + slot * 8ul + 4ul, out_den);
+                    }
+                    [[unroll]] for (uint g = 0u; g < PREFILL_WINDOW / 16u; ++g) {
+                        if (g >= groups)
+                            break;
+                        const uint at = 8u * g + 2u * i;
+                        const uint64_t p0 = partial_row + uint64_t(16u * g) * 4ul;
+                        const float v0 = is_first_round
+                            ? o.c[at]
+                            : seismic_fma_rn(element_f32_at(p0), a, o.c[at] * b);
+                        const float v1 = is_first_round
+                            ? o.c[at + 1u]
+                            : seismic_fma_rn(element_f32_at(p0 + 4ul), a, o.c[at + 1u] * b);
+                        element_f32_put(p0, v0);
+                        element_f32_put(p0 + 4ul, v1);
+                    }
+                } else {
+                    const float inv = attention_inv_divisor(out_max, out_den, out_head);
+                    [[unroll]] for (uint g = 0u; g < PREFILL_WINDOW / 16u; ++g) {
+                        if (g >= groups)
+                            break;
+                        const uint at = 8u * g + 2u * i;
+                        const uint col = column0 + 16u * g + 2u * cq;
+                        const uint64_t p0 = partial_row + uint64_t(16u * g) * 4ul;
+                        const float v0 = is_first_round
+                            ? o.c[at]
+                            : seismic_fma_rn(element_f32_at(p0), a, o.c[at] * b);
+                        const float v1 = is_first_round
+                            ? o.c[at + 1u]
+                            : seismic_fma_rn(element_f32_at(p0 + 4ul), a, o.c[at + 1u] * b);
+                        attention_store_gated(query, ATTENTION_GATE_BUFFER, gated, out_token, out_head, col,
+                            v0 * inv);
+                        attention_store_gated(query, ATTENTION_GATE_BUFFER, gated, out_token, out_head, col + 1u,
+                            v1 * inv);
+                    }
+                }
+#endif
+            }
         }
 #endif
     }

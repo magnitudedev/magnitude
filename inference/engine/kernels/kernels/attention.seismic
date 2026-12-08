@@ -1172,8 +1172,8 @@ native attention_prefill for vulkan from "vulkan/attention_prefill.comp":
         arithmetic SLICES in [1, 2, 4, 8, 16, 32, 64] default least where VECTOR == 0 or (G % SLICES == 0 and ((G / SLICES) * ((2 * P + S) / 32) <= 32 or SLICES == G)))
     let VECTOR = VK * (1 - min(KS, 1)) * max(1 - min(64 % G, 1), 1 - min(G * ((2 * P + S) / 32) / 33, 1)) * (1 - min((2 * P + S) / 2048, 1))
     let PREFILL_PARTS = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, max(1, ROWS / G)) * KV))
-    let FLASH_WINDOW = 64 + 192 * device.matrix * device.wide_accumulators
-    let ROUND_BUDGET = device.units * (131072 + device.matrix * 1966080)
+    let FLASH_WINDOW = 64 + 192 * (device.matrix * device.wide_accumulators + (1 - device.matrix) * (1 - min(1, device.subgroup_width / 64)))
+    let ROUND_BUDGET = device.units * (262144 + device.matrix * 1835008)
     let ROUND_TILES = max(4, ROUND_BUDGET / max(1, M * KV * G * ((2 * P + S) / 32) * ceil_div(2 * P + S, FLASH_WINDOW) * PREFILL_PARTS))
     let ROUNDS = max(1, MATRIX * ceil_div(ceil_div(T + M, 32), PREFILL_PARTS * ROUND_TILES))
     where KR <= 1 and (KS == 0 or B == 0) and NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or (2 * P + S) == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK <= 1 and SK <= 1 and (I == 0 or I == (2 * P + S)) and (U == 0 or U == 1 or U == (2 * P + S)) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and P % ((2 * P + S) / 32) == 0 and ((VECTOR == 0 and SLICES == 1) or (VECTOR == 1 and G % SLICES == 0 and ((G / SLICES) * ((2 * P + S) / 32) <= 32 or SLICES == G) and (SLICES == 1 or G % (SLICES / 2) != 0 or (2 * G / SLICES) * ((2 * P + S) / 32) > 32))) and (MATRIX == 1 or (VECTOR == 1 and ROWS == 64 and SPLIT_GROUPS == 256 and SIMDS * (G / SLICES) * 8 + max(SIMDS, ceil_div(G / SLICES, 2)) * (2 * P + S) * 4 <= device.shared_bytes_per_group)) and (MATRIX == 0 or (SPAN == 32 and PARTS == 16 and SIMDS == 4 and ((2 * P + S) <= 64 or (2 * P + S) % 64 == 0) and ((2 * P + S) <= 256 or (2 * P + S) % 256 == 0) and G <= ROWS and ROWS / G <= 32 and 64 * (min((2 * P + S), 256) + 8) + ROWS / 16 * 2048 <= device.shared_bytes_per_group)) and (AB == 0 or MATRIX == 0)
@@ -1948,8 +1948,8 @@ native attention_prefill_k8v4 for vulkan from "vulkan/attention_prefill_k8v4.com
     static (KV, G, P, S, I, U, F, NQ, N, NV, B, KC, KP, VC, VP, SK, RA, RT, RO, VK)
     params (arithmetic ROWS in [64, 128] default 64, arithmetic SPLIT_GROUPS in [256, 128, 512] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512)
     let PREFILL_PARTS = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, ROWS / G) * KV))
-    let FLASH_WINDOW = 64 + 192 * device.matrix * device.wide_accumulators
-    let ROUND_BUDGET = device.units * (131072 + device.matrix * 1966080)
+    let FLASH_WINDOW = 64 + 192 * (device.matrix * device.wide_accumulators + (1 - device.matrix) * (1 - min(1, device.subgroup_width / 64)))
+    let ROUND_BUDGET = device.units * (262144 + device.matrix * 1835008)
     let ROUND_TILES = max(4, ROUND_BUDGET / max(1, M * KV * G * ((2 * P + S) / 32) * ceil_div(2 * P + S, FLASH_WINDOW) * PREFILL_PARTS))
     let ROUNDS = max(1, ceil_div(ceil_div(T + M, 32), PREFILL_PARTS * ROUND_TILES))
     where NQ == N and RA == 0 and RT == 0 and RO == 0 and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S == 32 or 2 * P + S == 64 or 2 * P + S == 128 or 2 * P + S == 256 or 2 * P + S == 512) and P % ((2 * P + S) / 32) == 0 and G <= ROWS and ROWS / G <= 32 and 64 * (min(2 * P + S, 256) + 8) + ROWS / 16 * 2048 <= device.shared_bytes_per_group
