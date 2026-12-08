@@ -591,6 +591,11 @@ impl DeviceInfo {
             target.consistent(),
             "device properties produced an inconsistent formation target: {target:?}"
         );
+        assert_eq!(
+            target.matrix,
+            properties.matrix.holds(),
+            "device.matrix and SEISMIC_HAS_MATRIX must agree (target={target:?}, properties={properties:?})"
+        );
         target
     }
 
@@ -879,6 +884,21 @@ pub(crate) fn describe(
     let nv_shader_sm_count = has_nv_sm
         .then(|| u64::from(nv_sm.shader_sm_count))
         .filter(|&units| units > 0);
+    let has_matrix_path = matrix_path(base.vendor_id, mixed_dot);
+    let has_float16 = on(f12.shader_float16)
+        && on(v12.shader_rounding_mode_rte_float16)
+        && on(v12.shader_signed_zero_inf_nan_preserve_float16);
+    let has_subgroup_32 = matches!(
+        subgroup_width,
+        Some(SubgroupWidth::Required32 | SubgroupWidth::Fixed32)
+    );
+    // Gate cooperative-matrix support at the query layer by the same
+    // path/float16/subgroup-width contract `FormationTarget::of` enforces so
+    // `.seismic` declarations (`device.matrix`) and GLSL (`SEISMIC_HAS_MATRIX`)
+    // always agree — preventing round-count/tile-shape desync on AMD RDNA2
+    // drivers that advertise `VK_KHR_cooperative_matrix` without WMMA hardware.
+    let usable_cooperative_matrix =
+        on(cooperative.cooperative_matrix) && has_matrix_path && has_float16 && has_subgroup_32;
     let queried = Queried {
         device_type,
         amd_compute_units,
@@ -892,8 +912,8 @@ pub(crate) fn describe(
         shader_rounding_mode_rte_float16: on(v12.shader_rounding_mode_rte_float16),
         shader_signed_zero_inf_nan_preserve_float16: on(v12.shader_signed_zero_inf_nan_preserve_float16),
         shader_rounding_mode_rte_float32: on(v12.shader_rounding_mode_rte_float32),
-        cooperative_matrix: on(cooperative.cooperative_matrix),
-        cooperative_matrix_f16_16x16x16: on(cooperative.cooperative_matrix) && matrix_shapes(instance, physical),
+        cooperative_matrix: usable_cooperative_matrix,
+        cooperative_matrix_f16_16x16x16: usable_cooperative_matrix && matrix_shapes(instance, physical),
         integer_dot_product_4x8_mixed_signedness_accelerated: mixed_dot,
         shader_buffer_float32_atomic_add: on(atomic_float.shader_buffer_float32_atomic_add),
         shader_shared_int64_atomics: on(f12.shader_shared_int64_atomics),
@@ -937,7 +957,7 @@ pub(crate) fn describe(
         side_family,
         pipeline_statistics: executables.pipeline_executable_info == vk::TRUE,
         memory_priority: memory_priority.memory_priority == vk::TRUE,
-        matrix_path: matrix_path(base.vendor_id, mixed_dot),
+        matrix_path: has_matrix_path,
         luid: (v11.device_luid_valid == vk::TRUE).then_some(v11.device_luid),
         pci: has_pci_bus_info.then_some(PciLocation {
             domain: pci_bus_info.pci_domain,
@@ -1183,5 +1203,46 @@ mod tests {
             (Some(1), true, Some(1)),
             "non-RADV drivers should keep preferring compute-only family 1"
         );
+    }
+
+    #[test]
+    fn rdna2_without_matrix_path_keeps_properties_and_formation_matrix_in_sync() {
+        use seismic_lang::device::Probes;
+        let has_matrix_path = matrix_path(AMD_VENDOR, false);
+        assert!(!has_matrix_path, "AMD RDNA2 (no mixed_dot) disables the cooperative-matrix path");
+        // Even if the driver advertises VK_KHR_cooperative_matrix (Windows
+        // amdvlk on RDNA2), gating at the query layer keeps device.matrix and
+        // SEISMIC_HAS_MATRIX identically false.
+        let usable = true && has_matrix_path;
+        let queried = Queried {
+            device_type: DeviceType::Discrete,
+            amd_compute_units: Some(72),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Required32),
+            min_subgroup_size: 32,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: true,
+            shader_rounding_mode_rte_float16: true,
+            shader_signed_zero_inf_nan_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: usable,
+            cooperative_matrix_f16_16x16x16: usable,
+            integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            shader_buffer_float32_atomic_add: true,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+        let mut probed = Probed::default();
+        probed.record("cooperative_matrix_f16", seismic_lang::device::ProbeResult::Answer(1)).unwrap();
+        let properties = seismic_lang::device::vulkan::describe(&queried, &probed).unwrap();
+        let target = FormationTarget::of(&properties, has_matrix_path, false, true);
+        assert!(!properties.matrix.holds());
+        assert!(!target.matrix);
+        assert_eq!(properties.matrix.holds(), target.matrix);
     }
 }
