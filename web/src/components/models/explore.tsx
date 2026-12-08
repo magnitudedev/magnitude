@@ -389,6 +389,8 @@ interface ExploreProps {
   readonly memory: ServingMemory
   readonly recommendations: RecommendationsView
   readonly owned: ReadonlySet<string>
+  /** Suppresses live network queries while Explore is occluded (e.g. behind first-run Onboarding). */
+  readonly paused?: boolean
 }
 
 /**
@@ -786,6 +788,7 @@ export function PopularModelsPreloader() {
   const ready = Result.isSuccess(hardware)
     && Result.isSuccess(models)
     && models.value.preparation.measurement._tag === "Measured"
+    && models.value.preparation.assessment.complete
   const memory: ServingMemory = Result.isSuccess(hardware)
     ? deriveHardwareRoles(hardware.value).servingMemory
     : "Device"
@@ -857,6 +860,7 @@ export function Explore(props: ExploreProps) {
   const hovered = useMemo(() => Atom.make<string | null>(null), [])
   const setOpened = useAtomSet(opened)
   const setHovered = useAtomSet(hovered)
+  const paused = props.paused ?? false
   const searching = trimmed !== ""
   const searched = useSearchResults(
     tooLong ? "" : settled,
@@ -866,7 +870,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: searching && !tooLong && settled !== "" },
+    { enabled: !paused && searching && !tooLong && settled !== "" },
   )
   // Keep all 3 Popular tabs mounted with staggered warm-up so switching tabs never resets state or re-fetches.
   const popularFeed = useSearchResults(
@@ -877,7 +881,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    { enabled: !paused && !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
   )
   const popularDone = popularFeedSettled(popularFeed)
   const uncensoredFeed = useSearchResults(
@@ -888,7 +892,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !searching && (popularTab === "uncensored" || popularDone), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    { enabled: !paused && !searching && (popularTab === "uncensored" || popularDone), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
   )
   const uncensoredDone = popularFeedSettled(uncensoredFeed)
   const finetunesFeed = useSearchResults(
@@ -899,7 +903,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !searching && (popularTab === "finetunes" || (popularDone && uncensoredDone)), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+    { enabled: !paused && !searching && (popularTab === "finetunes" || (popularDone && uncensoredDone)), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
   )
   const popularSearched = popularTab === "popular"
     ? popularFeed

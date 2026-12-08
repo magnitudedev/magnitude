@@ -105,7 +105,7 @@ function ThisMachine() {
  * Defaults to `Explore` when 0 models exist on this computer, and `Your models` once at least 1 model is present.
  * Deep links and "Explore other quants" jump straight into `Explore` with the search prefilled.
  */
-function ModelsPage({ observation, backgroundPreload = true }: { observation: ServiceObservation; backgroundPreload?: boolean }) {
+function ModelsPage({ observation, occluded = false }: { observation: ServiceObservation; occluded?: boolean }) {
   const session = useSession()
   const linked = useAtomValue(session.addModelRequest)
   const clearLinked = useAtomSet(useMemo(() => Atom.fn((_: void) => session.clearAddModelRequest), [session]))
@@ -193,10 +193,11 @@ function ModelsPage({ observation, backgroundPreload = true }: { observation: Se
           first={Option.isNone(linkedQuery) && first !== null && first.query === typed ? exploreFirst(first.repository, recommendations.offered) : null}
           owned={new Set(Result.isSuccess(models) ? models.value.models.filter(onThisComputer).map(model => String(model.modelId)) : [])}
           setQuery={next => { if (Option.isSome(linked)) clearLinked(); setTyped(next) }}
+          paused={occluded}
         />
       ) : (
         <>
-          {backgroundPreload && <PopularModelsPreloader />}
+          {!occluded && <PopularModelsPreloader />}
           <ModelsScreen onExplore={openExplore} onOpenFolders={() => setFoldersOpen(true)} />
         </>
       )}
@@ -702,7 +703,7 @@ export function App() {
       : service?._tag === "Failed" || service?._tag === "CleanupFailed" ? <MagnitudeCouldNotStart service={service} canRetry={observation.canRetry} onOpenStatus={() => navigate("settings")} />
       : main === "chat" ? <ChatPage observation={observation} />
       : main === "connections" ? <><h1 className={`${pageLayout.pageTitle} mb-6`}>Connections</h1><Connections serviceReady={service?._tag === "Ready"} selectedModel={Option.none()} /></>
-      : <ModelsPage key={visit} observation={observation} backgroundPreload={!onboarding} />}
+      : <ModelsPage key={visit} observation={observation} occluded={onboarding} />}
     </AppShell>
     {page !== main && <SettingsModal key={page} observation={observation} initial={settingsTabFor(page)} onClose={() => navigate(main)} />}
   </SidebarUpdateProvider></>
