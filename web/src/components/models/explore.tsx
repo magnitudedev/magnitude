@@ -3,7 +3,7 @@ import { Equal, Option } from "effect"
 import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { CheckIcon, CircleNotchIcon, DownloadSimpleIcon, LightningIcon } from "@phosphor-icons/react"
 import { HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES, repositoryDisplayName, type ContextChoice, type DrafterChoice, type HuggingFaceFormModelId, type HuggingFaceRepositoryCheck, type HuggingFaceRepositoryId, type HuggingFaceSearchResponse, type HuggingFaceSearchResult, type LocalModel } from "@magnitudedev/sdk"
-import { SEARCH_BATCH_SIZE, drafterCandidateDownloadBytes, formatContext, formatStorageSize, readSearchChecks, useAgentClient, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
+import { SEARCH_BATCH_SIZE, deriveHardwareRoles, drafterCandidateDownloadBytes, formatContext, formatStorageSize, readSearchChecks, searchResultUnsupportedMessage, useAgentClient, useLocalInferenceHardware, useLocalModelMutations, useLocalModels, type AgentClient, type QuickSearchCheck, type SearchChecksProgress, type ServingMemory } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { useHuggingFaceSignIn, visibleDeviceCode } from "../hugging-face"
 import { labForDeveloper } from "../model-logo"
@@ -12,7 +12,7 @@ import { AUTO_CONTEXT, LiveContextSection } from "./context-picker"
 import { AUTO_DRAFTER, DrafterSection, drafterChoice, useDrafters, type DrafterSelection } from "./drafter-picker"
 import type { QuantView } from "./view"
 import type { OfferedModel } from "./expanding-model"
-import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow } from "./explore-view"
+import { ExploreView, type ExploreHuggingFaceAccess, type ExploreMore, type ExploreResults, type ExploreRow, type PopularHuggingFaceState, type PopularHuggingFaceTab, type UnsupportedSearchResult } from "./explore-view"
 import {
   downloadableRecommendations,
   recommendationsSettled,
@@ -148,6 +148,8 @@ export const searchSchedule = (
     readonly pinnedRepository?: string | null
     readonly opened?: Atom.Atom<string | null>
     readonly hovered?: Atom.Atom<string | null>
+    readonly hideUnchecked?: boolean
+    readonly skipFullPrefetch?: boolean
   },
 ) =>
   Atom.make((get): SearchSchedule => {
@@ -160,9 +162,9 @@ export const searchSchedule = (
     const urgent = options?.opened ? get(options.opened) : null
     const hovered = options?.hovered ? get(options.hovered) : null
     // Only show an unchecked/retry card when the user can act on it (gated repo) or explicitly looked up that one repo;
-    // transient failures/timeouts on general search rows are skipped instead of clogging the top of the list.
+    // ambient browse feeds (Popular on HF) skip unchecked/gated rows so runnable models lead cleanly.
     const showUnchecked = (result: HuggingFaceSearchResult) =>
-      result.gated || result.repository === options?.pinnedRepository || items.length === 1
+      !options?.hideUnchecked && (result.gated || result.repository === options?.pinnedRepository || items.length === 1)
     const progress = readSearchChecks({
       listed: items.map(result => result.repository),
       target: get(target),
@@ -176,12 +178,14 @@ export const searchSchedule = (
         checks.set(key, check)
         return quickState(check, showUnchecked(result))
       },
-      full: (key) => {
-        full.add(key)
-        const result = byKey.get(key)
-        const inspected = get(client.Models.InspectModelCandidate({ reference: inspectReference(key, result?.commit) })).result
-        return !Result.isInitial(inspected) && !inspected.waiting
-      },
+      full: options?.skipFullPrefetch
+        ? () => true
+        : (key) => {
+            full.add(key)
+            const result = byKey.get(key)
+            const inspected = get(client.Models.InspectModelCandidate({ reference: inspectReference(key, result?.commit) })).result
+            return !Result.isInitial(inspected) && !inspected.waiting
+          },
     })
     const releasedKey = options?.releasedFrontier ? get(options.releasedFrontier) : null
     const frontierKey = progress.frontier < items.length ? items[progress.frontier]!.repository : null
@@ -242,20 +246,37 @@ const searchRow = (result: HuggingFaceSearchResult, check: Result.Result<Hugging
 }
 
 /**
- * An opened search result with every quant its repository has, smallest first, each as this machine runs it, from the service's
- * inspection of the repository; until that is done, the quant search offered, marked as still checking. A catalog
- * model, or one not open, is as it is.
+ * An opened search result (or a catalog Pick with `inspectCatalogRepo` enabled) with every quant its repository has,
+ * smallest first, each as this machine runs it, from the service's inspection of the repository; until that is done,
+ * the quant already offered, marked as still checking.
  */
-const useRepositoryQuants = (memory: ServingMemory) => function useOpened(model: OfferedModel, open: boolean): OfferedModel {
+const useRepositoryQuants = (memory: ServingMemory) => function useOpened(
+  model: OfferedModel,
+  open: boolean,
+  inspectCatalogRepo = false,
+): OfferedModel {
   const client = useAgentClient()
-  const reference = !model.catalog && open ? inspectReference(model.key, model.commit) : null
+  const catalogRepo = inspectCatalogRepo
+    ? (model.quants.find(quant => quant.key === model.recommended)?.repository
+      ?? model.quants.find(quant => quant.repository !== null)?.repository
+      ?? null)
+    : null
+  const reference = !open
+    ? null
+    : !model.catalog
+      ? inspectReference(model.key, model.commit)
+      : catalogRepo
   const inspected = useAtomValue(useMemo(() => Atom.make((get) => reference === null
     ? Result.initial()
     : get(client.Models.InspectModelCandidate({ reference })).result),
   [client, reference]))
   if (reference === null) return model
-  if (!Result.isSuccess(inspected)) return { ...model, checking: !Result.isFailure(inspected) }
-  const repository = model.key
+  if (!Result.isSuccess(inspected)) {
+    return inspectCatalogRepo
+      ? { ...model, catalog: false, checking: !Result.isFailure(inspected) }
+      : { ...model, checking: !Result.isFailure(inspected) }
+  }
+  const repository = inspectCatalogRepo ? catalogRepo! : model.key
   const source = inspected.value.source
   const quants = inspected.value.versions.map(version => quantView(
     { key: version.modelId, name: version.label, repository, sizeBytes: version.sizeBytes, downloadBytes: version.downloadBytes, drafterTarget: { _tag: "Candidate", source, files: version.files } },
@@ -265,6 +286,7 @@ const useRepositoryQuants = (memory: ServingMemory) => function useOpened(model:
   const drafter = Option.getOrNull(Option.flatMap(Option.fromNullable(best), version => version.drafter))
   return {
     ...model,
+    catalog: false,
     quants,
     quantCount: quants.length,
     recommended: best?.modelId ?? model.recommended,
@@ -367,6 +389,8 @@ interface ExploreProps {
   readonly memory: ServingMemory
   readonly recommendations: RecommendationsView
   readonly owned: ReadonlySet<string>
+  /** Suppresses live network queries while Explore is occluded (e.g. behind first-run Onboarding). */
+  readonly paused?: boolean
 }
 
 /**
@@ -560,11 +584,16 @@ function useSearchResults(
   opened: Atom.Writable<string | null>,
   hovered: Atom.Writable<string | null>,
   signedIn: boolean,
+  options: { readonly enabled?: boolean; readonly initialBatchSize?: number; readonly hideUnchecked?: boolean; readonly skipFullPrefetch?: boolean } = {},
 ): ExploreResults {
+  const enabled = options.enabled ?? settled !== ""
+  const batchSize = options.initialBatchSize ?? SEARCH_BATCH_SIZE
+  const hideUnchecked = options.hideUnchecked ?? false
+  const skipFullPrefetch = options.skipFullPrefetch ?? false
   const client = useAgentClient()
   const registry = useContext(RegistryContext)
   const pinnedRepository = first?._tag === "Repository" ? first.repository : null
-  const paging = useMemo(() => Atom.make<SearchPaging>(initialPaging("")), [])
+  const paging = useMemo(() => Atom.make<SearchPaging>({ ...initialPaging(""), target: batchSize }), [batchSize])
   const setPaging = useAtomSet(paging)
   const releasedFrontier = useMemo(() => Atom.make<string | null>(null), [])
   const setReleasedFrontier = useAtomSet(releasedFrontier)
@@ -573,27 +602,28 @@ function useSearchResults(
   const wasSignedIn = useRef(signedIn)
 
   useEffect(() => {
-    setPaging(initialPaging(settled))
+    setPaging({ ...initialPaging(settled), target: batchSize })
     setReleasedFrontier(null)
     setOpened(null)
     setHovered(null)
-  }, [settled, setPaging, setReleasedFrontier, setOpened, setHovered])
+  }, [settled, batchSize, setPaging, setReleasedFrontier, setOpened, setHovered])
 
   const search = useMemo(() => {
     const currentAtom = Atom.make((get) => {
       const state = get(paging)
-      return state.query === settled ? state : initialPaging(settled)
+      return state.query === settled ? state : { ...initialPaging(settled), target: batchSize }
     })
     const pageAtom = Atom.make((get) => {
       const current = get(currentAtom)
-      return settled === ""
+      return !enabled
         ? Result.initial<HuggingFaceSearchResponse>()
         : get(client.Models.SearchHuggingFaceModels({ query: settled, limit: Option.none(), cursor: current.cursor })).result
     })
-    const pinnedAtom = Atom.make((get) => pinnedRepository === null || settled === ""
+    const pinnedAtom = Atom.make((get) => !enabled || pinnedRepository === null || settled === ""
       ? Result.initial<HuggingFaceSearchResponse>()
       : get(client.Models.SearchHuggingFaceModels({ query: pinnedRepository, limit: Option.some(5), cursor: Option.none() })).result)
     const listedAtom = Atom.make((get) => {
+      if (!enabled) return NO_RESULTS
       const current = get(currentAtom)
       const page = get(pageAtom)
       const pinnedPage = get(pinnedAtom)
@@ -604,7 +634,7 @@ function useSearchResults(
       return dedupeResults(listedFirst([...current.shown, ...(pageValue?.results ?? [])], pinned))
     })
     const targetAtom = Atom.make((get) => get(currentAtom).target)
-    const scheduleAtom = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, pinnedRepository, opened, hovered })
+    const scheduleAtom = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, pinnedRepository, opened, hovered, hideUnchecked, skipFullPrefetch })
     return Atom.make((get) => ({
       current: get(currentAtom),
       page: get(pageAtom),
@@ -612,7 +642,7 @@ function useSearchResults(
       listed: get(listedAtom),
       schedule: get(scheduleAtom),
     }))
-  }, [client, settled, pinnedRepository, paging, releasedFrontier, opened, hovered])
+  }, [client, enabled, settled, batchSize, hideUnchecked, skipFullPrefetch, pinnedRepository, paging, releasedFrontier, opened, hovered])
 
   const { current, page, pinnedPage, listed, schedule } = useAtomValue(search)
   const pageLoading = Result.isInitial(page) || page.waiting
@@ -627,18 +657,18 @@ function useSearchResults(
 
   useEffect(() => {
     setReleasedFrontier(null)
-    if (frontierKey === null || !checking || !frontierStarted) return
+    if (!enabled || frontierKey === null || !checking || !frontierStarted) return
     const timer = setTimeout(() => setReleasedFrontier(frontierKey), FRONTIER_GRACE_MS)
     return () => clearTimeout(timer)
-  }, [frontierKey, checking, frontierStarted, setReleasedFrontier])
+  }, [enabled, frontierKey, checking, frontierStarted, setReleasedFrontier])
 
   const consecutiveEmpty = revealedCount > current.shownBeforePage ? 0 : current.emptyPages + 1
-  const canAutoAdvance = !loading && exhausted && Option.isSome(nextCursor) && consecutiveEmpty < MAX_AUTO_EMPTY_PAGES
+  const canAutoAdvance = enabled && !loading && exhausted && Option.isSome(nextCursor) && consecutiveEmpty < MAX_AUTO_EMPTY_PAGES
 
   useEffect(() => {
     if (!canAutoAdvance || !pageValue || Option.isNone(nextCursor)) return
     setPaging((state) => {
-      const base = state.query === settled ? state : initialPaging(settled)
+      const base = state.query === settled ? state : { ...initialPaging(settled), target: batchSize }
       if (Option.isSome(base.cursor) && base.cursor.value === nextCursor.value) return state
       return {
         ...base,
@@ -648,10 +678,10 @@ function useSearchResults(
         shownBeforePage: revealedCount,
       }
     })
-  }, [canAutoAdvance, pageValue, nextCursor, settled, revealedCount, setPaging])
+  }, [canAutoAdvance, pageValue, nextCursor, settled, batchSize, revealedCount, setPaging])
 
   useEffect(() => {
-    if (signedIn && !wasSignedIn.current) {
+    if (enabled && signedIn && !wasSignedIn.current) {
       const resultsByKey = new Map<string, HuggingFaceSearchResult>(listed.map(result => [result.repository, result]))
       for (const key of schedule.revealed) {
         const result = resultsByKey.get(key)
@@ -663,11 +693,11 @@ function useSearchResults(
       }
     }
     wasSignedIn.current = signedIn
-  }, [signedIn, listed, schedule, registry, client])
+  }, [enabled, signedIn, listed, schedule, registry, client])
 
   const loadMore = () => {
     setPaging((state) => {
-      const base = state.query === settled ? state : initialPaging(settled)
+      const base = state.query === settled ? state : { ...initialPaging(settled), target: batchSize }
       const nextTarget = revealedCount + SEARCH_BATCH_SIZE
       if (frontier < listed.length || !pageValue || Option.isNone(nextCursor)) {
         return { ...base, target: nextTarget, emptyPages: 0 }
@@ -683,6 +713,7 @@ function useSearchResults(
     })
   }
 
+  if (!enabled) return { _tag: "Idle" }
   if (query !== settled || (loading && current.shown.length === 0)) return { _tag: "Searching" }
   if (Result.isFailure(page) && current.shown.length === 0) {
     return { _tag: "Failed", message: "Hugging Face search failed. Check your connection and try again." }
@@ -690,7 +721,7 @@ function useSearchResults(
 
   const byKey = new Map<string, HuggingFaceSearchResult>(listed.map(result => [result.repository, result]))
   const showUnchecked = (result: HuggingFaceSearchResult) =>
-    result.gated || result.repository === pinnedRepository || listed.length === 1
+    !hideUnchecked && (result.gated || result.repository === pinnedRepository || listed.length === 1)
   const rows: ExploreRow[] = schedule.revealed.flatMap((key) => {
     const result = byKey.get(key)
     const check = schedule.checks.get(key)
@@ -699,6 +730,17 @@ function useSearchResults(
     const row = searchRow(result, check, schedule.full.has(key), showUnchecked(result), retry, memory)
     return row ? [row] : []
   })
+  const unsupported: UnsupportedSearchResult[] = []
+  for (const result of listed) {
+    const check = schedule.checks.get(result.repository)
+    if (!check || !Result.isSuccess(check) || check.value._tag !== "Model") continue
+    if (Option.isNone(check.value.unsupported)) continue
+    unsupported.push({
+      repository: result.repository,
+      name: result.displayName,
+      reason: searchResultUnsupportedMessage(check.value.unsupported.value),
+    })
+  }
 
   const hasMoreLocal = frontier < listed.length
   const hasMoreRemote = Option.isSome(nextCursor)
@@ -709,10 +751,85 @@ function useSearchResults(
       : hasMoreRemote ? (exhausted ? { _tag: "Manual", onMore: loadMore } : { _tag: "Auto", onMore: loadMore })
       : null
 
-  return { _tag: "Results", rows, more }
+  return { _tag: "Results", rows, unsupported, more }
 }
 
-/** Explore models on the service's data: curated Magnitude Picks in idle & matching search, plus Hugging Face search. */
+const POPULAR_TAB_QUERY: Record<PopularHuggingFaceTab, string> = {
+  popular: "",
+  uncensored: "uncensored",
+  finetunes: "distill",
+}
+
+const POPULAR_INITIAL_BATCH = 8
+
+const popularFeedSettled = (searched: ExploreResults): boolean =>
+  searched._tag === "Failed"
+  || (searched._tag === "Results" && searched.more?._tag !== "Loading" && searched.more?._tag !== "Checking")
+
+const popularStateOf = (searched: ExploreResults): PopularHuggingFaceState => {
+  if (searched._tag === "Searching" || searched._tag === "Idle") return { _tag: "Loading" }
+  if (searched._tag === "Failed") return { _tag: "Failed", message: searched.message }
+  return {
+    _tag: "Ready",
+    rows: searched.rows,
+    checking: searched.more?._tag === "Loading" || searched.more?._tag === "Checking",
+    more: searched.more,
+  }
+}
+
+/**
+ * Quietly warms the Popular / Uncensored / Finetunes Hugging Face feeds into the shared query cache once the service
+ * is ready and hardware measurement has finished, so opening Explore and switching tabs is instant. Runs quick checks
+ * only and staggers tabs sequentially to stay within the browser's connection budget.
+ */
+export function PopularModelsPreloader() {
+  const models = useLocalModels()
+  const hardware = useLocalInferenceHardware()
+  const ready = Result.isSuccess(hardware)
+    && Result.isSuccess(models)
+    && models.value.preparation.measurement._tag === "Measured"
+    && models.value.preparation.assessment.complete
+  const memory: ServingMemory = Result.isSuccess(hardware)
+    ? deriveHardwareRoles(hardware.value).servingMemory
+    : "Device"
+  const noopOpened = useMemo(() => Atom.make<string | null>(null), [])
+  const noopHovered = useMemo(() => Atom.make<string | null>(null), [])
+  const popular = useSearchResults(
+    POPULAR_TAB_QUERY.popular,
+    POPULAR_TAB_QUERY.popular,
+    null,
+    memory,
+    noopOpened,
+    noopHovered,
+    false,
+    { enabled: ready, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, skipFullPrefetch: true },
+  )
+  const popularDone = popularFeedSettled(popular)
+  const uncensored = useSearchResults(
+    POPULAR_TAB_QUERY.uncensored,
+    POPULAR_TAB_QUERY.uncensored,
+    null,
+    memory,
+    noopOpened,
+    noopHovered,
+    false,
+    { enabled: ready && popularDone, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, skipFullPrefetch: true },
+  )
+  const uncensoredDone = popularFeedSettled(uncensored)
+  useSearchResults(
+    POPULAR_TAB_QUERY.finetunes,
+    POPULAR_TAB_QUERY.finetunes,
+    null,
+    memory,
+    noopOpened,
+    noopHovered,
+    false,
+    { enabled: ready && popularDone && uncensoredDone, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, skipFullPrefetch: true },
+  )
+  return null
+}
+
+/** Explore models on the service's data: curated Magnitude Picks + Popular on Hugging Face in idle, and live Hugging Face search. */
 export function Explore(props: ExploreProps) {
   const client = useAgentClient()
   const account = useAtomValue(client.HuggingFace.GetHuggingFaceAccount({})).result
@@ -735,6 +852,7 @@ export function Explore(props: ExploreProps) {
     onCopyCode: copyCode,
     onOpenVerification: openVerification,
   }
+  const [popularTab, setPopularTab] = useState<PopularHuggingFaceTab>("popular")
   const trimmed = props.query.trim()
   const settled = useDebounced(trimmed, 350)
   const tooLong = new TextEncoder().encode(settled).length > HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES
@@ -742,7 +860,56 @@ export function Explore(props: ExploreProps) {
   const hovered = useMemo(() => Atom.make<string | null>(null), [])
   const setOpened = useAtomSet(opened)
   const setHovered = useAtomSet(hovered)
-  const searched = useSearchResults(tooLong ? "" : settled, trimmed, props.first, props.memory, opened, hovered, hfState === "SignedIn")
+  const paused = props.paused ?? false
+  const searching = trimmed !== ""
+  const searched = useSearchResults(
+    tooLong ? "" : settled,
+    trimmed,
+    props.first,
+    props.memory,
+    opened,
+    hovered,
+    hfState === "SignedIn",
+    { enabled: !paused && searching && !tooLong && settled !== "" },
+  )
+  // Keep all 3 Popular tabs mounted with staggered warm-up so switching tabs never resets state or re-fetches.
+  const popularFeed = useSearchResults(
+    POPULAR_TAB_QUERY.popular,
+    POPULAR_TAB_QUERY.popular,
+    null,
+    props.memory,
+    opened,
+    hovered,
+    hfState === "SignedIn",
+    { enabled: !paused && !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+  )
+  const popularDone = popularFeedSettled(popularFeed)
+  const uncensoredFeed = useSearchResults(
+    POPULAR_TAB_QUERY.uncensored,
+    POPULAR_TAB_QUERY.uncensored,
+    null,
+    props.memory,
+    opened,
+    hovered,
+    hfState === "SignedIn",
+    { enabled: !paused && !searching && (popularTab === "uncensored" || popularDone), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+  )
+  const uncensoredDone = popularFeedSettled(uncensoredFeed)
+  const finetunesFeed = useSearchResults(
+    POPULAR_TAB_QUERY.finetunes,
+    POPULAR_TAB_QUERY.finetunes,
+    null,
+    props.memory,
+    opened,
+    hovered,
+    hfState === "SignedIn",
+    { enabled: !paused && !searching && (popularTab === "finetunes" || (popularDone && uncensoredDone)), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
+  )
+  const popularSearched = popularTab === "popular"
+    ? popularFeed
+    : popularTab === "uncensored"
+      ? uncensoredFeed
+      : finetunesFeed
   const [selections, setSelections] = useState<Readonly<Record<string, DrafterSelection>>>({})
   const [contextSelections, setContextSelections] = useState<Readonly<Record<string, ContextChoice>>>({})
   const download = useDownload(selections, contextSelections)
@@ -758,11 +925,12 @@ export function Explore(props: ExploreProps) {
     [trimmed, props.recommendations.offered, props.owned, props.first],
   )
   const results: ExploreResults = trimmed === ""
-    ? { _tag: "Idle", picks: idlePicks, loadingPicks: !recommendationsSettled(props.recommendations) }
+    ? { _tag: "Idle", picks: idlePicks, loadingPicks: !recommendationsSettled(props.recommendations), popular: popularStateOf(popularSearched) }
     : tooLong ? { _tag: "Failed", picks: matchedPicks, message: "This search is longer than Hugging Face accepts. Shorten it." }
+    : trimmed !== settled ? { _tag: "Searching", picks: matchedPicks }
     : { ...searched, picks: matchedPicks }
   const useOpened = useMemo(() => useRepositoryQuants(props.memory), [props.memory])
   return <ExploreView query={props.query} setQuery={props.setQuery} families={props.recommendations.families} owned={props.owned}
     results={results} download={download} drafters={drafters} contexts={contexts} notices={notices} useOpened={useOpened} huggingFace={huggingFace}
-    onExpand={setOpened} onPrefetch={setHovered} />
+    onExpand={setOpened} onPrefetch={setHovered} popularTab={popularTab} onPopularTabChange={setPopularTab} />
 }

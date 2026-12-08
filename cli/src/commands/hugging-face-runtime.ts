@@ -78,7 +78,7 @@ const baseLabel = (result: HuggingFaceSearchResult): string => Option.match(resu
   onSome: ({ repository, relation }) => {
     switch (relation) {
       case "Quantized": return `Quant of ${repository}`
-      case "Finetune": return `Fine-tune of ${repository}`
+      case "Finetune": return `Finetune of ${repository}`
       case "Merge": return `Merge of ${repository}`
       case "Adapter": return `Adapter for ${repository}`
       case "Unknown": return `Based on ${repository}`

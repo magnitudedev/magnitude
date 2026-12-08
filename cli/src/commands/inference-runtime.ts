@@ -271,7 +271,7 @@ const familyStatus = (status: LocalModelFamily["status"]): string => status === 
 export const renderFamilies = (families: readonly LocalModelFamily[]): string => families.length === 0
   ? "Magnitude lists no model families.\n"
   : ensureTrailingNewline([
-      "Model families Magnitude runs; their fine-tunes run too",
+      "Model families Magnitude runs; their finetunes run too",
       "",
       renderTable(families, [
         { heading: "FAMILY", value: ({ name }) => name },

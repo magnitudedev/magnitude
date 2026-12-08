@@ -15,7 +15,7 @@ if (process.argv.includes('--stdio-fixture-child')) {
 } else if (process.argv.includes('--owned-fixture-child')) {
   const ownerNative = require(process.env.MAGNITUDE_FIXTURE_NATIVE_ADDON);
   ownerNative.guardParent(0);
-  assert.throws(() => ownerNative.guardParent(0), /already validated/);
+  assert.equal(ownerNative.guardParent(0), undefined);
   process.stdout.write(JSON.stringify({ pid: process.pid, argument: process.argv.at(-1), empty: process.env.MAGNITUDE_FIXTURE_EMPTY, unicode: process.env.MAGNITUDE_FIXTURE_UNICODE }) + '\n');
   setInterval(() => {}, 1000);
 } else {

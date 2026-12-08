@@ -179,6 +179,47 @@ describe("host actions", () => {
     }), { current: "Pending" }, models)
   })
 
+  it("opens Models or Explore directly when onboarding exits choose Existing or Hugging Face", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(ready))
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      registry.set(session.completeOnboarding, { download: Option.none(), destination: "models" })
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.addModelRequest)).toEqual(Option.none())
+
+      registry.set(session.completeOnboarding, { download: Option.none(), destination: "explore" })
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.addModelRequest)).toEqual(Option.some({ _tag: "Search", query: "" }))
+    }), { current: "Pending" }, models)
+  })
+
+  it("opens Models and tracks onboardingDownload when downloading from onboarding even if another model is already ready", () => {
+    const targetId = "hf:other/pick-2.gguf" as LocalModel["modelId"]
+    const mixed: LocalModelsState = { ...ready, models: [...ready.models, { ...downloading.models[0]!, modelId: targetId }] }
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(mixed))
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      registry.set(session.completeOnboarding, { download: Option.some(targetId), destination: "models" })
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.some(targetId))
+    }), { current: "Pending" }, models)
+  })
+
+  it("navigates and persists completion even when the caller unmounts immediately after dismissing onboarding", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(ready))
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      expect(registry.get(session.page)).toBe("chat")
+      // Mirror OnboardingScreen unmounting immediately when onboardingPending flips false.
+      const unmount = registry.mount(session.completeOnboarding)
+      registry.set(session.completeOnboarding, { download: Option.none(), destination: "models" })
+      unmount()
+      yield* Effect.sleep("20 millis")
+      expect(registry.get(session.onboardingPending)).toEqual(Option.some(false))
+      expect(registry.get(session.page)).toBe("models")
+    }), { current: "Pending" }, models)
+  })
+
   it("starts on Chat until the service answers, and stays there if it never does", () => withSession([], (session, registry) => Effect.gen(function* () {
     expect(registry.get(session.onboardingPending)).toEqual(Option.some(false))
     yield* Effect.sleep("20 millis")
