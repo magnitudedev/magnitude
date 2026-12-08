@@ -615,6 +615,7 @@ mod schema {
         #[serde(rename_all = "camelCase")]
         SourceUnavailable,
         NetworkUnavailable,
+        ProxyAuthenticationRequired,
         LocalStorageFailure,
         CorruptDownload,
         #[serde(rename_all = "camelCase")]

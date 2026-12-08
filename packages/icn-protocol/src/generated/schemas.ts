@@ -934,6 +934,7 @@ export const DownloadFailure = S.Union(
   ),
   S.extend(S.TaggedStruct("SourceUnavailable", {}), S.Record({ key: S.String, value: JsonValue })),
   S.extend(S.TaggedStruct("NetworkUnavailable", {}), S.Record({ key: S.String, value: JsonValue })),
+  S.extend(S.TaggedStruct("ProxyAuthenticationRequired", {}), S.Record({ key: S.String, value: JsonValue })),
   S.extend(S.TaggedStruct("LocalStorageFailure", {}), S.Record({ key: S.String, value: JsonValue })),
   S.extend(S.TaggedStruct("CorruptDownload", {}), S.Record({ key: S.String, value: JsonValue })),
   S.extend(
