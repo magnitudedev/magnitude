@@ -194,6 +194,18 @@ describe("host actions", () => {
     }), { current: "Pending" }, models)
   })
 
+  it("opens Models and tracks onboardingDownload when downloading from onboarding even if another model is already ready", () => {
+    const targetId = "hf:other/pick-2.gguf" as LocalModel["modelId"]
+    const mixed: LocalModelsState = { ...ready, models: [...ready.models, { ...downloading.models[0]!, modelId: targetId }] }
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(mixed))
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      registry.set(session.completeOnboarding, { download: Option.some(targetId), destination: "models" })
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.some(targetId))
+    }), { current: "Pending" }, models)
+  })
+
   it("navigates and persists completion even when the caller unmounts immediately after dismissing onboarding", () => {
     const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(ready))
     return withSession([], (session, registry) => Effect.gen(function* () {

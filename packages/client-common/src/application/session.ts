@@ -189,6 +189,7 @@ const makeApplicationSession = Effect.gen(function* () {
     mainPage: router.mainPage,
     visit: router.visit,
     onboardingPending: onboardingPending as Atom.Atom<Option.Option<boolean>>,
+    onboardingDownload: onboardingDownload as Atom.Atom<Option.Option<ModelId>>,
     navigate,
     completeOnboarding,
     notices: notices as Atom.Atom<ReadonlyArray<HostNotice>>,

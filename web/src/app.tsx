@@ -108,6 +108,7 @@ function ThisMachine() {
 function ModelsPage({ observation, occluded = false }: { observation: ServiceObservation; occluded?: boolean }) {
   const session = useSession()
   const linked = useAtomValue(session.addModelRequest)
+  const onboardingDownloading = Option.isSome(useAtomValue(session.onboardingDownload))
   const clearLinked = useAtomSet(useMemo(() => Atom.fn((_: void) => session.clearAddModelRequest), [session]))
   const hardware = useLocalInferenceHardware()
   const models = useLocalModels()
@@ -124,11 +125,12 @@ function ModelsPage({ observation, occluded = false }: { observation: ServiceObs
   const ownedCount = Result.isSuccess(models) ? modelsOnComputer(models.value) : null
 
   // Lock the initial landing tab once local inventory resolves, so starting a download from Explore doesn't yank the user away.
+  // If Onboarding just started a download, land on Your models so the active download progress is visible right away.
   useEffect(() => {
     if (initialDefault === null && ownedCount !== null) {
-      setInitialDefault(ownedCount === 0 ? "explore" : "yours")
+      setInitialDefault(ownedCount === 0 && !onboardingDownloading ? "explore" : "yours")
     }
-  }, [initialDefault, ownedCount])
+  }, [initialDefault, ownedCount, onboardingDownloading])
 
   const activeTab: "yours" | "explore" =
     ready && Option.isSome(linkedQuery)
