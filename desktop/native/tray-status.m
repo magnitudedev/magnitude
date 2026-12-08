@@ -272,8 +272,67 @@ static napi_value Update(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+// BrowserWindow.getAllWindows() omits AppKit panels such as About Magnitude.
+// Keep the app in the Dock until the last user window is dismissed.
+static id waitingForWindows;
+static NSTimer *pendingDockHide;
+static NSTimeInterval lastDockShow;
+
+static void stopWaitingForWindows(void) {
+  [pendingDockHide invalidate];
+  pendingDockHide = nil;
+  if (waitingForWindows) {
+    [NSNotificationCenter.defaultCenter removeObserver:waitingForWindows];
+    waitingForWindows = nil;
+  }
+}
+
+static void hideFromDockIfWindowless(NSWindow *closing) {
+  for (NSWindow *window in NSApp.windows) {
+    if (window != closing && window.canBecomeKeyWindow && (window.visible || window.miniaturized)) return;
+  }
+  // The Dock processes promotion asynchronously. Electron's DockHide uses the same
+  // one-second settling interval; keep the close pending so the final request wins.
+  NSTimeInterval remaining = lastDockShow + 1 - NSProcessInfo.processInfo.systemUptime;
+  if (remaining > 0) {
+    if (!pendingDockHide) {
+      pendingDockHide = [NSTimer scheduledTimerWithTimeInterval:remaining repeats:NO block:^(NSTimer * __unused timer) {
+        pendingDockHide = nil;
+        hideFromDockIfWindowless(nil);
+      }];
+    }
+    return;
+  }
+  stopWaitingForWindows();
+  [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+}
+
+static napi_value SetMainWindowOpen(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg;
+  bool open;
+  if (napi_get_cb_info(env, info, &argc, &arg, NULL, NULL) != napi_ok || argc != 1 ||
+      napi_get_value_bool(env, arg, &open) != napi_ok) {
+    napi_throw_type_error(env, NULL, "setMainWindowOpen expects a boolean");
+    return NULL;
+  }
+  stopWaitingForWindows();
+  if (open) {
+    if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
+      [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+      lastDockShow = NSProcessInfo.processInfo.systemUptime;
+    }
+  } else {
+    waitingForWindows = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
+        object:nil queue:nil usingBlock:^(NSNotification *note) { hideFromDockIfWindowless(note.object); }];
+    hideFromDockIfWindowless(nil);
+  }
+  return NULL;
+}
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor methods[] = {
+    {"setMainWindowOpen", NULL, SetMainWindowOpen, NULL, NULL, NULL, napi_default, NULL},
     {"configureTrayStatus", NULL, Configure, NULL, NULL, NULL, napi_default, NULL},
     {"expectTrayStatus", NULL, Expect, NULL, NULL, NULL, napi_default, NULL},
     {"updateTrayStatus", NULL, Update, NULL, NULL, NULL, napi_default, NULL},
