@@ -134,21 +134,54 @@ impl RowCache {
         rows: &[i64],
         first: usize,
     ) -> Result<&[u8], HostTableError> {
+        let indices = rows
+            .iter()
+            .map(|&row| table.row_index(row))
+            .collect::<Result<Vec<_>, _>>()?;
         let row_bytes = self.row_bytes;
-        for (slot, row) in (first..).zip(rows) {
-            let index = table.row_index(*row)?;
-            let destination = slot * row_bytes;
-            match self.slots.use_slot(index) {
-                Some(source) => {
-                    let source = source as usize;
-                    self.bytes
-                        .copy_within(source * row_bytes..(source + 1) * row_bytes, destination);
-                    self.slots.release(source);
+        // `[first, first + rows.len())` are free slots (`free_adjacent`), so we
+        // can batch-read all distinct misses into their destination slots before
+        // mutating `self.slots`: an I/O error leaves the cache directory untouched.
+        let mut first_seen: Vec<(u64, usize)> = Vec::with_capacity(indices.len());
+        let mut misses: Vec<Option<u64>> = vec![None; indices.len()];
+        let mut duplicate_of: Vec<Option<usize>> = vec![None; indices.len()];
+        for (offset, &index) in indices.iter().enumerate() {
+            if let Some(&(_, earlier_offset)) =
+                first_seen.iter().find(|&&(seen, _)| seen == index)
+            {
+                duplicate_of[offset] = Some(earlier_offset);
+                continue;
+            }
+            first_seen.push((index, offset));
+            if self.slots.slot(index).is_none() {
+                misses[offset] = Some(index);
+            }
+        }
+        let window = &mut self.bytes[first * row_bytes..(first + rows.len()) * row_bytes];
+        table.gather_into(
+            window
+                .chunks_exact_mut(row_bytes)
+                .zip(&misses)
+                .filter_map(|(dst, &miss)| miss.map(|index| (index, dst))),
+        )?;
+        for (offset, index) in indices.into_iter().enumerate() {
+            let slot = first + offset;
+            if let Some(earlier_offset) = duplicate_of[offset] {
+                let earlier_slot = first + earlier_offset;
+                self.bytes.copy_within(
+                    earlier_slot * row_bytes..(earlier_slot + 1) * row_bytes,
+                    slot * row_bytes,
+                );
+                if let Some(source) = self.slots.use_slot(index) {
+                    self.slots.release(source as usize);
                 }
-                None => table.gather(
-                    std::slice::from_ref(row),
-                    &mut self.bytes[destination..destination + row_bytes],
-                )?,
+            } else if let Some(source) = self.slots.use_slot(index) {
+                let source = source as usize;
+                self.bytes.copy_within(
+                    source * row_bytes..(source + 1) * row_bytes,
+                    slot * row_bytes,
+                );
+                self.slots.release(source);
             }
             self.slots.hold(index, slot, true);
         }
@@ -161,22 +194,55 @@ impl RowCache {
     /// Where a step names more rows than the buffer holds: more than its
     /// launch's row class.
     fn assemble(&mut self, table: &HostTable, rows: &[i64]) -> Result<&[u8], HostTableError> {
+        let indices = rows
+            .iter()
+            .map(|&row| table.row_index(row))
+            .collect::<Result<Vec<_>, _>>()?;
         let row_bytes = self.row_bytes;
         let (held, buffer) = self.bytes.split_at_mut(self.slot_bytes);
         let holds = buffer.len() / row_bytes;
         let assembled = buffer.get_mut(..rows.len() * row_bytes).unwrap_or_else(|| {
             panic!("invariant violated: a step assembles {} rows in a buffer of {holds}", rows.len())
         });
-        for (row, destination) in rows.iter().zip(assembled.chunks_exact_mut(row_bytes)) {
-            let index = table.row_index(*row)?;
-            if let Some(slot) = self.slots.use_slot(index) {
-                let slot = slot as usize;
-                destination.copy_from_slice(&held[slot * row_bytes..(slot + 1) * row_bytes]);
+        // Copy any rows currently in `held` upfront (before later misses in the
+        // same batch can evict them from small caches) and deduplicate misses so
+        // one `gather_into` call fetches every distinct uncached row at queue depth.
+        let mut first_seen: Vec<(u64, usize)> = Vec::with_capacity(indices.len());
+        let mut misses: Vec<Option<u64>> = vec![None; indices.len()];
+        let mut duplicate_of: Vec<Option<usize>> = vec![None; indices.len()];
+        for (pos, &index) in indices.iter().enumerate() {
+            if let Some(&(_, earlier_pos)) = first_seen.iter().find(|&&(seen, _)| seen == index) {
+                duplicate_of[pos] = Some(earlier_pos);
                 continue;
             }
-            table.gather(std::slice::from_ref(row), destination)?;
+            first_seen.push((index, pos));
+            if let Some(slot) = self.slots.slot(index) {
+                let slot = slot as usize;
+                assembled[pos * row_bytes..(pos + 1) * row_bytes]
+                    .copy_from_slice(&held[slot * row_bytes..(slot + 1) * row_bytes]);
+            } else {
+                misses[pos] = Some(index);
+            }
+        }
+        table.gather_into(
+            assembled
+                .chunks_exact_mut(row_bytes)
+                .zip(&misses)
+                .filter_map(|(dst, &miss)| miss.map(|index| (index, dst))),
+        )?;
+        for (pos, index) in indices.into_iter().enumerate() {
+            if let Some(earlier_pos) = duplicate_of[pos] {
+                assembled.copy_within(
+                    earlier_pos * row_bytes..(earlier_pos + 1) * row_bytes,
+                    pos * row_bytes,
+                );
+            }
+            if self.slots.use_slot(index).is_some() {
+                continue;
+            }
             if let Some((slot, _)) = self.slots.free(|_| false) {
-                held[slot * row_bytes..(slot + 1) * row_bytes].copy_from_slice(destination);
+                held[slot * row_bytes..(slot + 1) * row_bytes]
+                    .copy_from_slice(&assembled[pos * row_bytes..(pos + 1) * row_bytes]);
                 self.slots.hold(index, slot, true);
             }
         }
@@ -284,6 +350,42 @@ mod tests {
             }
             assert!(streamed.gather(&[8], <[u8]>::to_vec).is_err());
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_streamed_table_batches_missed_rows_into_one_reader_request() {
+        let (path, table) = table("batched-misses");
+        let entry: Arc<dyn Entry> =
+            Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+
+        // Both `place` (cached_rows = 8, cold step of 5 distinct rows + 1 duplicate)
+        // and `assemble` (cached_rows = 2, step of 5 misses) must issue exactly 1
+        // batched `Reader::read_at` call per step instead of N serial QD=1 calls.
+        for cached_rows in [8, 2] {
+            let rows = &[7, 5, 3, 5, 1, 0];
+            let mut expected = vec![0; rows.len() * table.row_bytes()];
+            table.gather(rows, &mut expected).unwrap();
+
+            let streamed =
+                StreamedTable::caching(table.clone(), cached_rows, ROWS as usize, &entry).unwrap();
+            let before_step = table.read_calls();
+            let gathered = streamed.gather(rows, <[u8]>::to_vec).unwrap();
+            let step_calls = table.read_calls() - before_step;
+            assert_eq!(gathered, expected);
+            assert_eq!(
+                step_calls, 1,
+                "cached_rows={cached_rows}: expected 1 batched Reader call for 5 distinct misses, got {step_calls}",
+            );
+        }
+
+        // All-hit step on warm cache issues zero Reader calls.
+        let warm = StreamedTable::caching(table.clone(), 8, ROWS as usize, &entry).unwrap();
+        let _ = warm.gather(&[2, 4, 6], <[u8]>::to_vec).unwrap();
+        let before_hit = table.read_calls();
+        let _ = warm.gather(&[6, 2, 4, 2], <[u8]>::to_vec).unwrap();
+        assert_eq!(table.read_calls() - before_hit, 0);
+
         std::fs::remove_file(path).unwrap();
     }
 }
