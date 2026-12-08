@@ -146,12 +146,10 @@ export function InteractiveMiniPlacementBar({
   tiers,
   gpuCount,
   className,
-  onClick,
 }: {
   tiers: readonly PlacementTier[]
   gpuCount?: number | undefined
   className?: string
-  onClick?: () => void
 }) {
   const [hovered, setHovered] = useState<PlacementTier["kind"] | null>(null)
   const nonZero = tiers.filter(tier => tier.bytes > 0)
@@ -162,10 +160,9 @@ export function InteractiveMiniPlacementBar({
     kind === "Device" && multiGpu ? `held across ${gpuCount} GPUs` : tierPhrase[kind]
 
   return (
-    <div
-      className={cn("relative z-10 flex items-center gap-0.5 py-1", className)}
+    <span
+      className={cn("relative flex w-full items-center gap-0.5 py-1", className)}
       onMouseLeave={() => setHovered(null)}
-      onClick={onClick}
     >
       {nonZero.map((tier, index) => {
         const isHovered = hovered === tier.kind
@@ -179,23 +176,23 @@ export function InteractiveMiniPlacementBar({
               ? "right-0"
               : "left-1/2 -translate-x-1/2"
         return (
-          <div
+          <span
             key={tier.kind}
             data-placement-segment={tier.kind}
             style={{ width: `${widthPct}%` }}
             onMouseEnter={() => setHovered(tier.kind)}
             className="relative flex min-w-2 cursor-pointer items-center py-1"
           >
-            <div
+            <span
               className={cn(
-                "h-1.5 w-full rounded-full transition-all duration-150",
+                "block h-1.5 w-full rounded-full transition-all duration-150",
                 isHovered ? tierHoverColor[tier.kind] : tierColor[tier.kind],
                 isHovered && "scale-y-125",
                 dimmed && "opacity-40",
               )}
             />
             {isHovered && (
-              <div
+              <span
                 role="tooltip"
                 className={cn(
                   "pointer-events-none absolute bottom-full z-30 mb-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-925",
@@ -207,12 +204,12 @@ export function InteractiveMiniPlacementBar({
                   <span>{formatStorageSize(tier.bytes)}</span>
                   <span className="font-normal text-slate-400">{phraseFor(tier.kind)}</span>
                 </span>
-              </div>
+              </span>
             )}
-          </div>
+          </span>
         )
       })}
-    </div>
+    </span>
   )
 }
 

@@ -31,9 +31,10 @@ function DetailItems({ items }: { items: readonly (ReactNode | null | false | un
 }
 
 /** A model that opens in place to its quant ladder and how the chosen quant runs here. */
-export function ExpandingModel({ model, note, featured = false, expanded, onToggle, quantChoice, onQuantChoice, owned, notice, drafter, context, footer }: {
+export function ExpandingModel({ model, note, featured = false, expanded, onToggle, quantChoice, onQuantChoice, owned, headerExtra, notice, drafter, context, footer }: {
   model: OfferedModel; note?: string | undefined; featured?: boolean; expanded: boolean; onToggle: () => void
   quantChoice: string | null; onQuantChoice: (key: string) => void; owned: ReadonlySet<string>
+  headerExtra?: ReactNode | undefined
   notice?: ((quant: QuantView) => ReactNode) | undefined
   drafter?: ((quant: QuantView) => ReactNode) | undefined
   context?: ((quant: QuantView) => ReactNode) | undefined
@@ -85,6 +86,7 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
   return <ModelCardShell lab={model.lab} title={model.name} badge={badge} note={note} quant={current} sizeLabel={sizeLabel}
     disclosure={model.catalog && !featured ? "check" : "chevron"} featured={featured} active={expanded} onSelect={onToggle} detail={detail}>
     {expanded && <div className="border-t border-slate-200 bg-slate-50/60 px-4 py-4 dark:border-slate-750 dark:bg-slate-900/40">
+      {headerExtra}
       {model.catalog
         ? <QuantLadder quants={model.quants} selected={current.key} recommended={model.recommended} owned={owned} limit={model.contextLimit} onSelect={onQuantChoice} />
         : <QuantList quants={model.quants} selected={current.key} recommended={model.recommended} owned={owned} onSelect={onQuantChoice} />}

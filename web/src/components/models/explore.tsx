@@ -148,6 +148,7 @@ export const searchSchedule = (
     readonly pinnedRepository?: string | null
     readonly opened?: Atom.Atom<string | null>
     readonly hovered?: Atom.Atom<string | null>
+    readonly hideUnchecked?: boolean
   },
 ) =>
   Atom.make((get): SearchSchedule => {
@@ -160,9 +161,9 @@ export const searchSchedule = (
     const urgent = options?.opened ? get(options.opened) : null
     const hovered = options?.hovered ? get(options.hovered) : null
     // Only show an unchecked/retry card when the user can act on it (gated repo) or explicitly looked up that one repo;
-    // transient failures/timeouts on general search rows are skipped instead of clogging the top of the list.
+    // ambient browse feeds (Popular on HF) skip unchecked/gated rows so runnable models lead cleanly.
     const showUnchecked = (result: HuggingFaceSearchResult) =>
-      result.gated || result.repository === options?.pinnedRepository || items.length === 1
+      !options?.hideUnchecked && (result.gated || result.repository === options?.pinnedRepository || items.length === 1)
     const progress = readSearchChecks({
       listed: items.map(result => result.repository),
       target: get(target),
@@ -578,10 +579,11 @@ function useSearchResults(
   opened: Atom.Writable<string | null>,
   hovered: Atom.Writable<string | null>,
   signedIn: boolean,
-  options: { readonly enabled?: boolean; readonly initialBatchSize?: number } = {},
+  options: { readonly enabled?: boolean; readonly initialBatchSize?: number; readonly hideUnchecked?: boolean } = {},
 ): ExploreResults {
   const enabled = options.enabled ?? settled !== ""
   const batchSize = options.initialBatchSize ?? SEARCH_BATCH_SIZE
+  const hideUnchecked = options.hideUnchecked ?? false
   const client = useAgentClient()
   const registry = useContext(RegistryContext)
   const pinnedRepository = first?._tag === "Repository" ? first.repository : null
@@ -626,7 +628,7 @@ function useSearchResults(
       return dedupeResults(listedFirst([...current.shown, ...(pageValue?.results ?? [])], pinned))
     })
     const targetAtom = Atom.make((get) => get(currentAtom).target)
-    const scheduleAtom = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, pinnedRepository, opened, hovered })
+    const scheduleAtom = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, pinnedRepository, opened, hovered, hideUnchecked })
     return Atom.make((get) => ({
       current: get(currentAtom),
       page: get(pageAtom),
@@ -634,7 +636,7 @@ function useSearchResults(
       listed: get(listedAtom),
       schedule: get(scheduleAtom),
     }))
-  }, [client, enabled, settled, batchSize, pinnedRepository, paging, releasedFrontier, opened, hovered])
+  }, [client, enabled, settled, batchSize, hideUnchecked, pinnedRepository, paging, releasedFrontier, opened, hovered])
 
   const { current, page, pinnedPage, listed, schedule } = useAtomValue(search)
   const pageLoading = Result.isInitial(page) || page.waiting
@@ -713,7 +715,7 @@ function useSearchResults(
 
   const byKey = new Map<string, HuggingFaceSearchResult>(listed.map(result => [result.repository, result]))
   const showUnchecked = (result: HuggingFaceSearchResult) =>
-    result.gated || result.repository === pinnedRepository || listed.length === 1
+    !hideUnchecked && (result.gated || result.repository === pinnedRepository || listed.length === 1)
   const rows: ExploreRow[] = schedule.revealed.flatMap((key) => {
     const result = byKey.get(key)
     const check = schedule.checks.get(key)
@@ -749,7 +751,7 @@ function useSearchResults(
 const POPULAR_TAB_QUERY: Record<PopularHuggingFaceTab, string> = {
   popular: "",
   uncensored: "uncensored",
-  finetunes: "finetune",
+  finetunes: "distill",
 }
 
 const POPULAR_INITIAL_BATCH = 6
@@ -816,7 +818,7 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !searching, initialBatchSize: POPULAR_INITIAL_BATCH },
+    { enabled: !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true },
   )
   const [selections, setSelections] = useState<Readonly<Record<string, DrafterSelection>>>({})
   const [contextSelections, setContextSelections] = useState<Readonly<Record<string, ContextChoice>>>({})

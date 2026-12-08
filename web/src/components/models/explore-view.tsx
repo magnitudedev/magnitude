@@ -17,7 +17,7 @@ import { Button, buttonVariants } from "../ui/button"
 import { Input } from "../ui/input"
 import { DeviceCodePanel, type DeviceCode } from "../hugging-face"
 import type { NoticeContent } from "../error-notice"
-import { HuggingFaceLogo, LabLogo, type ModelLab } from "../model-logo"
+import { HuggingFaceLogo, type ModelLab } from "../model-logo"
 import {
   Badge,
   InteractiveMiniPlacementBar,
@@ -112,7 +112,7 @@ export function SupportedFamiliesDropdown({
                     key={family.models}
                     className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-[13px] text-slate-500"
                   >
-                    {family.lab && <LabLogo lab={family.lab} className="size-4 opacity-70" />}
+                    <LabMark lab={family.lab} className="size-4 opacity-70" />
                     <span className="min-w-0 flex-1 truncate">{family.models}</span>
                     <Badge tone="amber">Coming soon</Badge>
                   </div>
@@ -136,7 +136,7 @@ export function SupportedFamiliesDropdown({
                       : "text-slate-700 dark:text-slate-300",
                   )}
                 >
-                  {family.lab && <LabLogo lab={family.lab} className="size-4" />}
+                  <LabMark lab={family.lab} className="size-4" />
                   <span className="min-w-0 flex-1 truncate">{family.models}</span>
                   <span
                     className={cn(
@@ -234,7 +234,9 @@ function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafte
   contexts: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
   notices: ((model: OfferedModel, quant: QuantView) => ReactNode) | undefined
 }) {
-  const opened = useOpened(model, expanded || prefetched)
+  const [showAllRepoQuants, setShowAllRepoQuants] = useState(false)
+  const canViewAllRepoQuants = model.catalog && model.quants.some(quant => quant.repository !== null)
+  const opened = useOpened(model, model.catalog ? (expanded && showAllRepoQuants) : (expanded || prefetched), model.catalog && showAllRepoQuants)
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancelHover = () => {
     if (hoverTimer.current !== null) {
@@ -243,6 +245,7 @@ function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafte
     }
   }
   useEffect(() => cancelHover, [])
+  useEffect(() => { if (!expanded) setShowAllRepoQuants(false) }, [expanded])
   const warm = () => {
     if (model.catalog || expanded || prefetched || !onPrefetch) return
     cancelHover()
@@ -258,6 +261,17 @@ function OfferedCard({ model, expanded, prefetched, onPrefetch, download, drafte
   }
   return <div onPointerEnter={warm} onPointerLeave={cancelHover} onFocus={warmNow}>
     <ExpandingModel {...rest} model={opened} expanded={expanded}
+      headerExtra={canViewAllRepoQuants ? (
+        <div className="mb-2.5 flex justify-end">
+          <button
+            type="button"
+            onClick={() => setShowAllRepoQuants(value => !value)}
+            className="cursor-pointer text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+          >
+            {showAllRepoQuants ? "Show recommended quants" : "View all repo quants"}
+          </button>
+        </div>
+      ) : undefined}
       notice={notices && (quant => notices(opened, quant))}
       drafter={drafters && (quant => drafters(opened, quant))}
       context={contexts && (quant => contexts(opened, quant))}
@@ -448,69 +462,61 @@ function MagnitudePicksSection({
           const bits = bitWidthLabel(best.bits)
           const drafterLabel = model.drafter && !best.drafterWithheld ? `${model.drafter.method} drafter` : null
           return (
-            <div
+            <button
               key={model.key}
+              type="button"
+              aria-expanded={isExpanded}
+              onClick={() => onTogglePick(model.key)}
               className={cn(
-                "relative flex flex-col justify-between rounded-xl border bg-white p-4 text-left transition-colors dark:bg-slate-850",
+                "relative flex cursor-pointer flex-col justify-between rounded-xl border bg-white p-4 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 dark:bg-slate-850",
                 isExpanded
                   ? "border-blue-500 ring-1 ring-blue-500/30 dark:border-blue-400"
                   : "border-slate-200 hover:border-slate-300 dark:border-slate-750 dark:hover:border-slate-600",
               )}
             >
-              <button
-                type="button"
-                aria-expanded={isExpanded}
-                aria-label={model.name}
-                onClick={() => onTogglePick(model.key)}
-                className="absolute inset-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500"
-              />
-              <div>
-                <div className="flex items-start gap-2.5">
+              <span className="block w-full">
+                <span className="flex items-start gap-2.5">
                   <LabMark lab={model.lab} className="mt-0.5 size-8" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="truncate text-[14px] font-medium text-slate-900 dark:text-slate-100">{model.name}</p>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[14px] font-medium text-slate-900 dark:text-slate-100">{model.name}</span>
                       <RankBadge rank={index + 1} active={isExpanded} />
-                    </div>
-                    <p className="mt-0.5 truncate text-xs text-slate-600 dark:text-slate-300">
+                    </span>
+                    <span className="mt-0.5 block truncate text-xs text-slate-600 dark:text-slate-300">
                       {bits ? `${bits} ` : ""}
                       <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{best.name}</span>
-                    </p>
-                  </div>
-                </div>
+                    </span>
+                  </span>
+                </span>
 
                 {best.fits && best.placement.length > 0 ? (
-                  <div className="my-2.5">
-                    <InteractiveMiniPlacementBar
-                      tiers={best.placement}
-                      gpuCount={best.gpuCount}
-                      onClick={() => onTogglePick(model.key)}
-                    />
-                  </div>
+                  <span className="my-2.5 block">
+                    <InteractiveMiniPlacementBar tiers={best.placement} gpuCount={best.gpuCount} />
+                  </span>
                 ) : (
-                  <div className="my-3 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800" />
+                  <span className="my-3 block h-1.5 rounded-full bg-slate-100 dark:bg-slate-800" />
                 )}
-              </div>
+              </span>
 
-              <div className="grid grid-cols-2 items-end gap-2 border-t border-slate-200 pt-2.5 tabular-nums dark:border-slate-750">
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-medium text-slate-900 dark:text-slate-100">
+              <span className="grid w-full grid-cols-2 items-end gap-2 border-t border-slate-200 pt-2.5 tabular-nums dark:border-slate-750">
+                <span className="min-w-0">
+                  <span className="block truncate text-xs font-medium text-slate-900 dark:text-slate-100">
                     {best.fits && best.speed !== null ? formatEstSpeed(best.speed) : fitLabel(best)}
-                  </p>
-                  <p className="truncate text-[11px] text-slate-500">
+                  </span>
+                  <span className="block truncate text-[11px] text-slate-500">
                     {drafterLabel ?? (owned.has(best.key) ? "Downloaded" : "\u00A0")}
-                  </p>
-                </div>
-                <div className="min-w-0 text-right">
-                  <p className="truncate text-xs font-medium text-slate-900 dark:text-slate-100">
+                  </span>
+                </span>
+                <span className="min-w-0 text-right">
+                  <span className="block truncate text-xs font-medium text-slate-900 dark:text-slate-100">
                     {formatStorageSize(best.sizeBytes)}
-                  </p>
-                  <p className="truncate text-[11px] text-slate-500">
+                  </span>
+                  <span className="block truncate text-[11px] text-slate-500">
                     {best.phrase ?? fitLabel(best)}
-                  </p>
-                </div>
-              </div>
-            </div>
+                  </span>
+                </span>
+              </span>
+            </button>
           )
         })}
       </div>

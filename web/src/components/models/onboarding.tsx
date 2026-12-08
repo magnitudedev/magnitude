@@ -182,7 +182,7 @@ export function OnboardingSurface({
           <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-heading text-sm font-semibold text-slate-900 dark:text-slate-100">Recommended for your machine</h2>
             {!measuring && recommendations.length > 1 && (
-              <div role="tablist" aria-label="Recommended picks" className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-0.5 text-xs dark:border-slate-750 dark:bg-slate-850">
+              <div role="tablist" aria-label="Recommended picks" className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-slate-200 bg-white p-0.5 text-xs dark:border-slate-750 dark:bg-slate-850">
                 {recommendations.map(({ model }, index) => {
                   const isActive = picked?.key === model.key
                   return (
@@ -193,7 +193,7 @@ export function OnboardingSurface({
                       aria-selected={isActive}
                       onClick={() => { if (!isActive) selection.toggle(model.key) }}
                       className={cn(
-                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors",
+                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 transition-colors",
                         isActive
                           ? "bg-blue-50 font-medium text-blue-700 dark:bg-slate-800 dark:text-blue-400"
                           : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200",
@@ -315,7 +315,7 @@ export function OnboardingSurface({
 export function Onboarding(props: OnboardingProps) {
   const body = useRef<HTMLDivElement>(null)
   return <Dialog open onOpenChange={open => { if (!open) props.onFinish() }} disablePointerDismissal>
-    <DialogContent showCloseButton={false} initialFocus={body} className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+    <DialogContent showCloseButton={false} initialFocus={body} className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl">
       <OnboardingSurface {...props} bodyRef={body} inDialog />
     </DialogContent>
   </Dialog>
