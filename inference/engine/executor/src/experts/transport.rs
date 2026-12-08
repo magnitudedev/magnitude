@@ -2204,6 +2204,27 @@ struct PrefillRendezvous {
     ended: Option<String>,
 }
 
+/// Lock-free progress snapshot of [`crate::experts::bank::DecodeReactor`] for
+/// watchdog liveness monitoring and `SIGUSR1` diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeReactorProgress {
+    pub submitted: u64,
+    pub settled: u64,
+    pub completed: u64,
+    pub cursor: u64,
+    pub phase: u32,
+}
+
+impl DecodeReactorProgress {
+    /// Whether the reactor has submitted flights not yet proven complete on the
+    /// GPU or not yet settled on the host.
+    pub(crate) fn is_active(self) -> bool {
+        self.submitted > self.settled || self.submitted > self.completed
+    }
+}
+
+type DecodeReactorProbe = Arc<dyn Fn() -> DecodeReactorProgress + Send + Sync>;
+
 /// Unified Copy-Engine-First `ExpertTransport`.
 pub(crate) struct ExpertTransport {
     registry: Mutex<Registry>,
@@ -2219,6 +2240,8 @@ pub(crate) struct ExpertTransport {
     /// drops here so it never triggers synchronous CUDA `Allocation::drop`
     /// (`Context::changing_memory`) while main holds `active_host_gated > 0`.
     decode_drop_sink: Mutex<Option<std::sync::mpsc::Sender<DecodeDropGarbage>>>,
+    /// Non-blocking liveness probe registered by [`DecodeReactor`] while active.
+    decode_reactor_probe: Mutex<Option<DecodeReactorProbe>>,
     /// Number of active `land_decode_misses` flights currently in flight
     /// between `DecodeFront` and `DecodeBack` release/completion.
     demand_in_flight: AtomicUsize,
@@ -2271,6 +2294,7 @@ impl ExpertTransport {
             pass_tracker: Mutex::default(),
             decode: None,
             decode_drop_sink: Mutex::new(None),
+            decode_reactor_probe: Mutex::new(None),
             demand_in_flight: AtomicUsize::new(0),
             ended: std::sync::atomic::AtomicBool::new(false),
             transfers_issued: AtomicU64::new(0),
@@ -2289,6 +2313,7 @@ impl ExpertTransport {
             pass_tracker: Mutex::default(),
             decode,
             decode_drop_sink: Mutex::new(None),
+            decode_reactor_probe: Mutex::new(None),
             demand_in_flight: AtomicUsize::new(0),
             ended: std::sync::atomic::AtomicBool::new(false),
             transfers_issued: AtomicU64::new(0),
@@ -2805,6 +2830,15 @@ impl ExpertTransport {
         self.decode.as_ref().map_or(0, |dma| dma.slots.len())
     }
 
+    /// Whether bank record `(group, slot)` has no pending slab-adoption copy
+    /// (`Slots::adopt`) queued on the compute queue (`Tensor::is_adopted`).
+    /// Returns `true` when decode DMA is inactive (unit tests without stores).
+    pub(crate) fn is_bank_slot_adopted(&self, group: usize, slot: usize) -> bool {
+        self.decode
+            .as_ref()
+            .is_none_or(|dma| dma.bank_stores.is_adopted(group, slot))
+    }
+
     /// Acquire a free [`DecodeSourceLease`], waiting on `pool_freed` while
     /// earlier flights in the async `DecodeReactor` pipeline still hold all
     /// source slots. Fails immediately if serving has ended or every slot is
@@ -3299,6 +3333,44 @@ impl ExpertTransport {
             .decode_drop_sink
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(in crate::experts) fn install_decode_reactor_probe(&self, probe: DecodeReactorProbe) {
+        *self
+            .decode_reactor_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(probe);
+    }
+
+    pub(in crate::experts) fn clear_decode_reactor_probe(&self) {
+        *self
+            .decode_reactor_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn decode_reactor_progress(&self) -> Option<DecodeReactorProgress> {
+        let probe = self
+            .decode_reactor_probe
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.clone())?;
+        Some(probe())
+    }
+
+    pub(crate) fn decode_reactor_active(&self) -> bool {
+        self.decode_reactor_progress()
+            .is_some_and(DecodeReactorProgress::is_active)
+    }
+
+    pub(crate) fn describe_decode_reactor(&self) -> String {
+        match self.decode_reactor_progress() {
+            Some(p) => format!(
+                "submitted={}, settled={}, completed={}, cursor={}, phase={}",
+                p.submitted, p.settled, p.completed, p.cursor, p.phase
+            ),
+            None => "inactive".into(),
+        }
     }
 
     fn defer_drop(&self, garbage: DecodeDropGarbage) {
@@ -4256,9 +4328,9 @@ impl ExpertTransport {
                             {
                                 if raw.regions.len() == repack_regions.len()
                                     && (0..repack_regions.len()).all(|r| {
-                                        dma.bank_stores.view(group, r, slot).is_some()
+                                        dma.bank_stores.adopted_view(group, r, slot).is_some()
                                             && (repack_regions[r].kernel.is_none()
-                                                || dma.bank_stores.view(group, r, stage_base_slot).is_some())
+                                                || dma.bank_stores.adopted_view(group, r, stage_base_slot).is_some())
                                     })
                                 {
                                     raw_landed.items.push((slot, raw, true));
@@ -4294,8 +4366,8 @@ impl ExpertTransport {
                                     continue;
                                 }
                                 let (Some(src), Some(dst)) = (
-                                    dma.host_stores.view(group, region, tier_record),
-                                    dma.bank_stores.view(group, region, slot),
+                                    dma.host_stores.adopted_view(group, region, tier_record),
+                                    dma.bank_stores.adopted_view(group, region, slot),
                                 ) else {
                                     complete = false;
                                     break;
@@ -4311,6 +4383,7 @@ impl ExpertTransport {
                                 backing.truncate_deferred(before_backing);
                                 run_bytes.truncate(before_runs);
                                 aborted.push((group, slot));
+                                overflow_experts += 1;
                             }
                         }
                         super::directory::DemandSlotClaim::Overflow { .. } => {
@@ -4321,7 +4394,7 @@ impl ExpertTransport {
                                 {
                                     if raw.regions.len() == repack_regions.len()
                                         && (0..repack_regions.len()).all(|r| {
-                                            dma.bank_stores.view(group, r, tail_slot).is_some()
+                                            dma.bank_stores.adopted_view(group, r, tail_slot).is_some()
                                                 && (repack_regions[r].kernel.is_none()
                                                     || !repack_regions[r].stage_views.is_empty())
                                         })
@@ -4359,8 +4432,8 @@ impl ExpertTransport {
                                         continue;
                                     }
                                     let (Some(src), Some(dst)) = (
-                                        dma.host_stores.view(group, region, tier_record),
-                                        dma.bank_stores.view(group, region, tail_slot),
+                                        dma.host_stores.adopted_view(group, region, tier_record),
+                                        dma.bank_stores.adopted_view(group, region, tail_slot),
                                     ) else {
                                         complete = false;
                                         break;
@@ -4439,7 +4512,7 @@ impl ExpertTransport {
                 for (slot, raw, _) in &raw_landed.items {
                     for (r, reg) in raw.regions.iter().enumerate() {
                         backing.vec.push(reg.tensor.clone());
-                        if let Some(dst) = dma.bank_stores.view(group, r, *slot) {
+                        if let Some(dst) = dma.bank_stores.adopted_view(group, r, *slot) {
                             backing.vec.push(dst);
                         }
                     }
@@ -4502,7 +4575,7 @@ impl ExpertTransport {
                                         bytes: reg_src.bytes,
                                     }));
                                 } else {
-                                    let Some(dst_view) = dma.bank_stores.view(group, r, *slot) else {
+                                    let Some(dst_view) = dma.bank_stores.adopted_view(group, r, *slot) else {
                                         let err = seismic::ExecutionError::SubmissionFailed(format!(
                                             "missing dst bank view for group={group} region={r} slot={slot}"
                                         ));
@@ -4648,8 +4721,8 @@ impl ExpertTransport {
                                 continue;
                             }
                             match (
-                                dma.bank_stores.view(group, r, *slot),
-                                dma.host_stores.view(group, r, raw.tier_record),
+                                dma.bank_stores.adopted_view(group, r, *slot),
+                                dma.host_stores.adopted_view(group, r, raw.tier_record),
                             ) {
                                 (Some(src), Some(dst)) => {
                                     d2h_pairs.vec.push(src);

@@ -345,6 +345,22 @@ impl Stores {
         self.group(group).slab_region(record, region).expect("a record and region lie in their group's store")
     }
 
+    /// Non-blocking variant of [`Self::view`] returning `Some` only when any
+    /// pending slab-adoption copy (`Slots::adopt`) has already settled
+    /// (`Tensor::is_adopted`). Callers on gate-answering paths (such as
+    /// `DecodeReactor`) MUST use this so unordered transfer-queue copies never
+    /// block on `wait_adopted()` behind a parked compute-queue host gate.
+    pub(in crate::experts) fn adopted_view(&self, group: usize, region: usize, record: usize) -> Option<Tensor> {
+        self.view(group, region, record).filter(Tensor::is_adopted)
+    }
+
+    /// Whether `record` in `group` is backed and has no pending slab-adoption
+    /// copy (`Slots::adopt`) queued on the compute queue. Lock-free after the
+    /// `Slots::slabs` leaf lookup; all regions of a slab share one `SlabHold`.
+    pub(in crate::experts) fn is_adopted(&self, group: usize, record: usize) -> bool {
+        self.view(group, 0, record).is_some_and(|tensor| tensor.is_adopted())
+    }
+
     /// Single-record slab view of `record` in group `group`'s region `region`,
     /// bound through the region's existing slab address table (zero allocation).
     pub(in crate::experts) fn slab_record_view(&self, group: usize, region: usize, record: usize) -> Result<Tensor, String> {

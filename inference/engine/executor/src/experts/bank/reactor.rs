@@ -311,6 +311,28 @@ impl DecodeReactor {
                 return Err(format!("failed to spawn decode-dma-reactor thread: {err}"));
             }
         };
+        {
+            let probe_shared = Arc::clone(&shared);
+            let probe_completed = gates.completed_gen.clone();
+            shared.transport.install_decode_reactor_probe(Arc::new(move || {
+                let submitted = probe_shared.ring.submitted(Ordering::Acquire);
+                let settled = probe_shared
+                    .state
+                    .try_lock()
+                    .map(|s| s.settled_gen)
+                    .unwrap_or(0);
+                let completed = probe_completed.current().unwrap_or(0);
+                let cursor = probe_shared.cursor_gen.load(Ordering::Acquire);
+                let phase = probe_shared.phase.load(Ordering::Acquire);
+                crate::experts::transport::DecodeReactorProgress {
+                    submitted,
+                    settled,
+                    completed,
+                    cursor,
+                    phase,
+                }
+            }));
+        }
         Ok(Self {
             gates,
             shared,
@@ -378,6 +400,7 @@ impl DecodeReactor {
                     let prev_gate = prev_mode.final_gate(&self.gates);
                     let started = Instant::now();
                     let spin_budget = self.shared.spin_budget();
+                    let mut yields = 0u32;
                     let mut warned = false;
                     loop {
                         match prev_gate.signalled(prev_submitted) {
@@ -416,7 +439,22 @@ impl DecodeReactor {
                                     "DecodeReactor::prepare_flight stalled >5s waiting for prior flight final gate"
                                 );
                             }
-                            std::thread::yield_now();
+                            if yields < 64 {
+                                yields += 1;
+                                std::thread::yield_now();
+                            } else {
+                                let guard =
+                                    self.shared.state.lock().expect("decode reactor state");
+                                if !self.shared.closed.load(Ordering::Acquire)
+                                    && !self.shared.transport.is_ended()
+                                {
+                                    let _ = self
+                                        .shared
+                                        .cv
+                                        .wait_timeout(guard, Duration::from_micros(500))
+                                        .expect("decode reactor state");
+                                }
+                            }
                         }
                     }
                 }
@@ -451,6 +489,7 @@ impl DecodeReactor {
         if prev_gen > 0 {
             let started = Instant::now();
             let spin_budget = self.shared.spin_budget();
+            let mut yields = 0u32;
             let mut warned = false;
             loop {
                 match self.shared.ring.slot_reusable(slot, &self.gates.completed_gen) {
@@ -502,7 +541,21 @@ impl DecodeReactor {
                             "DecodeReactor::prepare_flight stalled >5s waiting for slot reuse"
                         );
                     }
-                    std::thread::yield_now();
+                    if yields < 64 {
+                        yields += 1;
+                        std::thread::yield_now();
+                    } else {
+                        let guard = self.shared.state.lock().expect("decode reactor state");
+                        if !self.shared.closed.load(Ordering::Acquire)
+                            && !self.shared.transport.is_ended()
+                        {
+                            let _ = self
+                                .shared
+                                .cv
+                                .wait_timeout(guard, Duration::from_micros(500))
+                                .expect("decode reactor state");
+                        }
+                    }
                 }
             }
         }
@@ -834,6 +887,7 @@ impl Drop for DecodeReactor {
             landing.quarantine("decode reactor dropped before GPU completed_gen");
         }
         retire_landings(&self.shared, proven_complete, false);
+        self.shared.transport.clear_decode_reactor_probe();
         self.shared.transport.clear_decode_drop_sink();
         if let Some(release_worker) = self.release_worker.take() {
             let _ = release_worker.join();

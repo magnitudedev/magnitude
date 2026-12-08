@@ -1507,6 +1507,7 @@ impl Watcher {
             for (idx, &tier_record) in tier_records.iter().enumerate() {
                 let claim = directory.claim_demand_landing(group, tier_record, lending, |slot| {
                     can_reuse(crate::experts::transport::DestSlot { group, slot })
+                        && transport.is_bank_slot_adopted(group, slot)
                 });
                 match claim {
                     crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
@@ -1533,7 +1534,10 @@ impl Watcher {
                         group,
                         tier_records[claim_idx],
                         lending,
-                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
+                        |slot| {
+                            can_reuse(crate::experts::transport::DestSlot { group, slot })
+                                && transport.is_bank_slot_adopted(group, slot)
+                        },
                     );
                     match claim {
                         crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
@@ -1560,7 +1564,10 @@ impl Watcher {
                         park,
                         progress,
                         is_served,
-                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
+                        |slot| {
+                            can_reuse(crate::experts::transport::DestSlot { group, slot })
+                                && transport.is_bank_slot_adopted(group, slot)
+                        },
                     )
                 });
                 for (claim_idx, staged, slot) in reclaimed {

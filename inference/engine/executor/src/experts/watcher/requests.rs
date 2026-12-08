@@ -300,8 +300,8 @@ impl Requests {
         let should_poll = (!self.shared.parks.kept
             && steps.in_flight() > 0
             && (!residency.all_resolved() || steps.scratch_running()))
-            || (residency.core.extents.tier_copy_dma
-                && ((steps.in_flight() > 0 && steps.scratch_running()) || residency.scratch.clearing()));
+            || residency.scratch.clearing()
+            || (residency.core.extents.tier_copy_dma && steps.in_flight() > 0 && steps.scratch_running());
         if !should_poll {
             return Poll::Off;
         }

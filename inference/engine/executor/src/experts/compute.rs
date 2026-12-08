@@ -896,11 +896,18 @@ fn work(inner: &Inner, worker: usize) {
             }
             #[cfg(not(target_os = "macos"))]
             {
+                const WORKER_YIELD_LIMIT: u32 = 64;
                 idle_spins = idle_spins.saturating_add(1);
                 if idle_spins <= WORKER_SPIN_LIMIT {
                     std::hint::spin_loop();
-                } else {
+                } else if idle_spins <= WORKER_SPIN_LIMIT + WORKER_YIELD_LIMIT {
                     std::thread::yield_now();
+                } else {
+                    let rest = inner.rest.lock().expect("compute rest");
+                    let _ = inner
+                        .wake
+                        .wait_timeout(rest, std::time::Duration::from_micros(50))
+                        .expect("compute rest");
                 }
             }
             continue;

@@ -233,7 +233,9 @@ pub(crate) fn wait_host_done_with(
     mut check_reached: impl FnMut() -> Result<bool, String>,
     current_for_warn: impl Fn() -> u64,
 ) -> Result<(), String> {
+    const YIELD_LIMIT: u32 = 64;
     let started = Instant::now();
+    let mut yields = 0u32;
     let mut warned = false;
     loop {
         if check_reached()? {
@@ -255,7 +257,17 @@ pub(crate) fn wait_host_done_with(
                     "FlightGates::wait_host_done stalled >5s waiting for Wave 1 DecodeBack_Host"
                 );
             }
-            std::thread::yield_now();
+            if yields < YIELD_LIMIT {
+                yields += 1;
+                std::thread::yield_now();
+            } else {
+                let pause = if elapsed >= Duration::from_millis(5) {
+                    Duration::from_micros(500)
+                } else {
+                    Duration::from_micros(100)
+                };
+                std::thread::sleep(pause);
+            }
         }
     }
 }
