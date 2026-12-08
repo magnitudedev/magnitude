@@ -93,7 +93,7 @@ describe("Explore models", () => {
     expect(html).toContain("2-bit")
     expect(html).toContain("IQ2_XXS")
     expect(html).toContain("Est. 24 tok/s")
-    expect(html).toContain("DFlash 2 drafter")
+    expect(html).toContain("DFlash 2")
     expect(html).toContain("170 GB")
     expect(html).toContain("Streams from SSD")
     expect(html).toContain('data-placement-segment="Unified"')

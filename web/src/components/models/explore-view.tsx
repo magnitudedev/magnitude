@@ -460,7 +460,7 @@ function MagnitudePicksSection({
           if (!best) return null
           const isExpanded = expandedKey === model.key
           const bits = bitWidthLabel(best.bits)
-          const drafterLabel = model.drafter && !best.drafterWithheld ? `${model.drafter.method} drafter` : null
+          const drafterMethod = model.drafter && !best.drafterWithheld ? model.drafter.method : null
           return (
             <button
               key={model.key}
@@ -474,45 +474,48 @@ function MagnitudePicksSection({
                   : "border-slate-200 hover:border-slate-300 dark:border-slate-750 dark:hover:border-slate-600",
               )}
             >
-              <span className="block w-full">
-                <span className="flex items-start gap-2.5">
-                  <LabMark lab={model.lab} className="mt-0.5 size-8" />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[14px] font-medium text-slate-900 dark:text-slate-100">{model.name}</span>
-                      <RankBadge rank={index + 1} active={isExpanded} />
-                    </span>
-                    <span className="mt-0.5 block truncate text-xs text-slate-600 dark:text-slate-300">
-                      {bits ? `${bits} ` : ""}
-                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{best.name}</span>
-                    </span>
+              <span className="flex w-full items-start gap-2.5">
+                <LabMark lab={model.lab} className="mt-0.5 size-8" />
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[14px] font-medium text-slate-900 dark:text-slate-100">{model.name}</span>
+                    <RankBadge rank={index + 1} active={isExpanded} />
+                  </span>
+                  <span className="mt-0.5 block truncate text-xs text-slate-600 dark:text-slate-300">
+                    {bits ? `${bits} ` : ""}
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{best.name}</span>
+                    {owned.has(best.key) && (
+                      <span className="text-[11px] text-green-600 dark:text-green-400">
+                        <span aria-hidden="true" className="mx-1 text-slate-300 dark:text-slate-600">·</span>Downloaded
+                      </span>
+                    )}
                   </span>
                 </span>
-
-                {best.fits && best.placement.length > 0 ? (
-                  <span className="my-2.5 block">
-                    <InteractiveMiniPlacementBar tiers={best.placement} gpuCount={best.gpuCount} />
-                  </span>
-                ) : (
-                  <span className="my-3 block h-1.5 rounded-full bg-slate-100 dark:bg-slate-800" />
-                )}
               </span>
 
-              <span className="grid w-full grid-cols-2 items-end gap-2 border-t border-slate-200 pt-2.5 tabular-nums dark:border-slate-750">
-                <span className="min-w-0">
-                  <span className="block truncate text-xs font-medium text-slate-900 dark:text-slate-100">
-                    {best.fits && best.speed !== null ? formatEstSpeed(best.speed) : fitLabel(best)}
+              <span className="mt-3.5 block w-full">
+                {best.fits && best.placement.length > 0 ? (
+                  <InteractiveMiniPlacementBar tiers={best.placement} gpuCount={best.gpuCount} />
+                ) : (
+                  <span className="my-1 block h-1.5 rounded-full bg-slate-100 dark:bg-slate-800" />
+                )}
+
+                <span className="mt-1.5 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 tabular-nums">
+                  <span className="min-w-0 whitespace-nowrap">
+                    <span className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                      {best.fits && best.speed !== null ? formatEstSpeed(best.speed) : fitLabel(best)}
+                    </span>
+                    {drafterMethod && (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        <span aria-hidden="true" className="mx-1 text-slate-300 dark:text-slate-600">·</span>
+                        {drafterMethod}
+                      </span>
+                    )}
                   </span>
-                  <span className="block truncate text-[11px] text-slate-500">
-                    {drafterLabel ?? (owned.has(best.key) ? "Downloaded" : "\u00A0")}
-                  </span>
-                </span>
-                <span className="min-w-0 text-right">
-                  <span className="block truncate text-xs font-medium text-slate-900 dark:text-slate-100">
-                    {formatStorageSize(best.sizeBytes)}
-                  </span>
-                  <span className="block truncate text-[11px] text-slate-500">
-                    {best.phrase ?? fitLabel(best)}
+                  <span className="ml-auto whitespace-nowrap text-right text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>{best.phrase ?? fitLabel(best)}</span>
+                    <span aria-hidden="true" className="mx-1 text-slate-300 dark:text-slate-600">·</span>
+                    <span className="font-medium text-slate-700 dark:text-slate-300">{formatStorageSize(best.sizeBytes)}</span>
                   </span>
                 </span>
               </span>
