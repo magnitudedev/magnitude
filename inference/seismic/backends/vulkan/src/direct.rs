@@ -9,7 +9,7 @@
 //! tables buffer's.
 
 use crate::device::{
-    barrier, call, cmd_update_buffer, memory_call, Device, Handed, QuerySlice, Recording, Retired,
+    barrier, cmd_update_buffer, memory_call, Device, Handed, QuerySlice, Recording, Retired,
     RetiredCommand, ARGUMENT_CHUNK_BYTES,
 };
 use crate::formation::DirectModule;
@@ -679,7 +679,9 @@ impl Stamps {
     pub fn new(device: &Device, marks: usize) -> Result<Self, ExecutionError> {
         let marks = u32::try_from(marks).map_err(|_| ExecutionError::SubmissionFailed("too many timestamp marks".into()))?;
         let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(marks.max(1));
-        let pool = call(unsafe { device.inner.device.create_query_pool(&info, None) }, "vkCreateQueryPool")?;
+        let pool = device.inner.vk("vkCreateQueryPool", |raw| unsafe {
+            raw.create_query_pool(&info, None)
+        })?;
         Ok(Self { device: device.clone(), pool, marks })
     }
 
@@ -970,15 +972,12 @@ impl<S: Side> HostTimeline<S> {
         let mut timeline = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
-        let semaphore = call(
-            unsafe {
-                device.inner.device.create_semaphore(
-                    &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
-                    None,
-                )
-            },
-            "vkCreateSemaphore",
-        )?;
+        let semaphore = device.inner.vk("vkCreateSemaphore", |raw| unsafe {
+            raw.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
+                None,
+            )
+        })?;
         Ok(Self {
             device: device.clone(),
             semaphore,
@@ -1371,10 +1370,9 @@ impl<T: Timing> DirectBatch<T> {
             );
         }
         let stamps = self.timing.end(raw, self.command);
-        let ended = call(
-            unsafe { raw.end_command_buffer(self.command) },
-            "vkEndCommandBuffer",
-        );
+        let ended = device.inner.vk("vkEndCommandBuffer", |raw| unsafe {
+            raw.end_command_buffer(self.command)
+        });
         drop(recording);
         ended?;
         let handed = Handed::default();
@@ -1642,17 +1640,16 @@ impl<T: HasTimestamps> DirectSubmission<T> {
         let pool = T::pool(&self.stamps);
         let first = T::first_query(&self.stamps);
         let mut values = vec![0u64; count as usize];
-        call(
-            unsafe {
-                self.device.inner.device.get_query_pool_results(
+        self.device
+            .inner
+            .vk("vkGetQueryPoolResults", |raw| unsafe {
+                raw.get_query_pool_results(
                     pool,
                     first,
                     &mut values,
                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
                 )
-            },
-            "vkGetQueryPoolResults",
-        )?;
+            })?;
         Ok(values)
     }
 

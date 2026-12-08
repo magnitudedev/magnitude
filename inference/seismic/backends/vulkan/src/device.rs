@@ -486,15 +486,58 @@ pub(crate) struct Queue {
     /// The queue refused the submission of this value: it and every later
     /// one fail with its refusal's error.
     refused: Option<(u64, Refusal)>,
+    /// Ranges `(from, through, error)` that failed with a transient capacity
+    /// refusal (`ExecutionError::DeviceRefused`, e.g. `vkQueueSubmit2` OOM)
+    /// and were never handed to Vulkan. Waiters for values in `from..=through`
+    /// observe `error` once `from - 1` completes, without poisoning subsequent
+    /// submissions `> through` after VRAM relief.
+    transient_refusals: Vec<(u64, u64, ExecutionError)>,
 }
 
 impl Queue {
     /// The queue's refusal of `value`, where it refused it or one before
     /// it held ([`Inner::refuse`]).
     fn refused(&self, value: u64) -> Result<(), ExecutionError> {
-        match &self.refused {
-            Some((from, refusal)) if *from <= value => Err(refusal.error().clone()),
-            _ => Ok(()),
+        if let Some((from, refusal)) = &self.refused {
+            if *from <= value {
+                return Err(refusal.error().clone());
+            }
+        }
+        if let Some((_, _, error)) = self
+            .transient_refusals
+            .iter()
+            .find(|(from, through, _)| *from <= value && value <= *through)
+        {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    /// The highest timeline value `<= value` actually handed to Vulkan (not
+    /// part of any transient capacity-refused range). Waiting for this value
+    /// guarantees every prior submission has completed without requiring a
+    /// dummy `vkQueueSubmit2` under OOM.
+    fn wait_target(&self, value: u64) -> u64 {
+        let mut target = value;
+        while let Some(&(from, _, _)) = self
+            .transient_refusals
+            .iter()
+            .find(|&&(from, through, _)| from <= target && target <= through)
+        {
+            target = from.saturating_sub(1);
+        }
+        target
+    }
+
+    /// Record a transient capacity refusal covering `value..queue.next` and
+    /// drop any held submissions behind it without permanently poisoning the
+    /// queue for later retries.
+    fn record_transient_refusal(&mut self, value: u64, error: ExecutionError) {
+        self.held.clear();
+        self.waiting = None;
+        let through = self.next.saturating_sub(1);
+        if value <= through {
+            self.transient_refusals.push((value, through, error));
         }
     }
 
@@ -709,9 +752,27 @@ impl Inner {
         self.lose_locked(&mut queue, error)
     }
 
+    /// Classify one Vulkan error code with this logical device's memory budget
+    /// and object limits: device loss stays `DeviceLost`, memory/object
+    /// exhaustion (`ERROR_OUT_OF_DEVICE_MEMORY`, `ERROR_OUT_OF_HOST_MEMORY`,
+    /// `ERROR_MEMORY_MAP_FAILED`, `ERROR_TOO_MANY_OBJECTS`) maps to
+    /// `DeviceRefused`, and any other error maps to `SubmissionFailed`.
+    pub(crate) fn classify(&self, error: vk::Result, what: &str) -> ExecutionError {
+        classify_vk_error(
+            error,
+            what,
+            0,
+            || self.memory.memory_budget(),
+            || (self.memory.object_limit(), self.memory.objects()),
+            ExecutionError::SubmissionFailed,
+        )
+    }
+
     /// Execute one Vulkan call against this logical device, enforcing the
-    /// single device-wide lost state on entry and transitioning to lost on
-    /// `VK_ERROR_DEVICE_LOST`. Must not be called while holding `self.queue`.
+    /// single device-wide lost state on entry, transitioning to lost on
+    /// `VK_ERROR_DEVICE_LOST`, and classifying memory/object exhaustion as
+    /// `ExecutionError::DeviceRefused`. Must not be called while holding
+    /// `self.queue`.
     pub(crate) fn vk<T>(
         &self,
         what: &str,
@@ -724,7 +785,22 @@ impl Inner {
                 let error = ExecutionError::DeviceLost(format!("{what}: {}", vk::Result::ERROR_DEVICE_LOST));
                 Err(self.lose(error))
             }
-            Err(other) => Err(ExecutionError::SubmissionFailed(format!("{what} failed: {other}"))),
+            Err(other) => Err(self.classify(other, what)),
+        }
+    }
+
+    /// Variant of [`Self::vk`] safe to call while `self.queue` is already held
+    /// (does not re-lock `self.queue`; callers route `DeviceLost` to
+    /// [`Self::lose_locked`] / [`Self::refuse`]).
+    fn vk_locked<T>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&ash::Device) -> Result<T, vk::Result>,
+    ) -> Result<T, ExecutionError> {
+        self.check_lost()?;
+        match f(&self.device) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self.classify(error, what)),
         }
     }
 
@@ -757,9 +833,7 @@ impl Inner {
                 ));
                 Err(self.lose(error))
             }
-            Err(other) => Err(ExecutionError::SubmissionFailed(format!(
-                "vkWaitSemaphores failed: {other}"
-            ))),
+            Err(other) => Err(self.classify(other, "vkWaitSemaphores")),
         }
     }
 
@@ -778,14 +852,20 @@ impl Inner {
                 let _ = notify.send(());
             }
         }
-        self.handover
+        let queue = self
+            .handover
             .wait_while(queue, |queue| {
                 !self.is_lost() && queue.held.front().is_some_and(|held| held.value <= value)
             })
-            .expect("queue lock is never poisoned")
-            .lost(value)?;
+            .expect("queue lock is never poisoned");
+        queue.lost(value)?;
+        let target = queue.wait_target(value);
+        drop(queue);
+        if target == 0 {
+            return Ok(());
+        }
         let semaphores = [self.timeline];
-        let values = [value];
+        let values = [target];
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
@@ -819,10 +899,9 @@ impl Inner {
             opening,
             |gates| {
                 for &(semaphore, value) in gates {
-                    let reached = call(
-                        unsafe { self.device.get_semaphore_counter_value(semaphore) },
-                        "vkGetSemaphoreCounterValue",
-                    )?;
+                    let reached = self.vk_locked("vkGetSemaphoreCounterValue", |device| unsafe {
+                        device.get_semaphore_counter_value(semaphore)
+                    })?;
                     if reached < value {
                         return Ok(false);
                     }
@@ -868,10 +947,9 @@ impl Inner {
             .wait_semaphore_infos(&wait)
             .signal_semaphore_infos(&signal);
         let handing = Instant::now();
-        call(
-            unsafe { self.device.queue_submit2(raw, &[submit], vk::Fence::null()) },
-            "vkQueueSubmit2",
-        )?;
+        self.vk_locked("vkQueueSubmit2", |device| unsafe {
+            device.queue_submit2(raw, &[submit], vk::Fence::null())
+        })?;
         held.handed
             .handed
             .set((handing, Instant::now()))
@@ -893,6 +971,15 @@ impl Inner {
     fn refuse(&self, queue: &mut Queue, value: u64, refused: ExecutionError) {
         if matches!(refused, ExecutionError::DeviceLost(_)) {
             self.lose_locked(queue, refused);
+            return;
+        }
+        if matches!(refused, ExecutionError::DeviceRefused { .. }) {
+            // Transient capacity refusal (e.g. RADV `vkQueueSubmit2` ENOMEM):
+            // avoid issuing a dummy `vkQueueSubmit2` (which would also OOM and
+            // falsely poison the device as lost) and keep the queue usable for
+            // retries after VRAM reclamation.
+            queue.record_transient_refusal(value, refused);
+            self.handover.notify_all();
             return;
         }
         queue.held.clear();
@@ -1571,6 +1658,7 @@ impl Device {
         handed: Handed,
     ) -> Result<u64, ExecutionError> {
         let mut queue = self.queue();
+        self.inner.check_lost()?;
         if let Some((_, refusal)) = &queue.refused {
             return Err(refusal.error().clone());
         }
@@ -1587,7 +1675,20 @@ impl Device {
         // Taking a submission raises no gate: one found raised here was
         // raised by a signal whose own release saw it first.
         self.inner.release(&mut queue, GateOpening::Signalled);
-        queue.refused(value).map(|()| value)
+        if let Err(err) = queue.refused(value) {
+            if matches!(err, ExecutionError::DeviceRefused { .. })
+                && queue
+                    .transient_refusals
+                    .last()
+                    .is_some_and(|&(from, through, _)| from == value && through == value)
+                && queue.next == value + 1
+            {
+                queue.transient_refusals.pop();
+                queue.next = value;
+            }
+            return Err(err);
+        }
+        Ok(value)
     }
 
     /// Submit the held submissions whose gates the host has raised, in
@@ -1614,8 +1715,12 @@ impl Device {
     /// `Ok(false)` while it runs; its error where the queue refused it or
     /// one before it held ([`Self::submit_with`]), or the device is lost.
     pub(crate) fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
-        self.queue().lost(value)?;
-        if self.completed()? < value {
+        let target = {
+            let queue = self.queue();
+            queue.lost(value)?;
+            queue.wait_target(value)
+        };
+        if target > 0 && self.completed()? < target {
             return Ok(false);
         }
         self.queue().refused(value).map(|()| true)
@@ -2157,6 +2262,7 @@ impl Inner {
                 held: std::collections::VecDeque::new(),
                 waiting: None,
                 refused: None,
+                transient_refusals: Vec::new(),
             }),
             handover: Condvar::new(),
             lost: OnceLock::new(),
@@ -2304,20 +2410,16 @@ impl Inner {
 
     fn create_staging(&self, pools: &DevicePools, stores: &MemoryStores) -> Result<Staging, ExecutionError> {
         let device = &self.device;
-        let pool = call(
-            unsafe {
-                device.create_command_pool(&command_pool_info(self.info.queue_family), None)
-            },
-            "vkCreateCommandPool",
-        )?;
+        let pool = self.vk("vkCreateCommandPool", |device| unsafe {
+            device.create_command_pool(&command_pool_info(self.info.queue_family), None)
+        })?;
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let command = match call(
-            unsafe { device.allocate_command_buffers(&info) },
-            "vkAllocateCommandBuffers",
-        ) {
+        let command = match self.vk("vkAllocateCommandBuffers", |device| unsafe {
+            device.allocate_command_buffers(&info)
+        }) {
             Ok(commands) => commands[0],
             Err(error) => {
                 unsafe { device.destroy_command_pool(pool, None) };
@@ -2416,18 +2518,23 @@ impl Inner {
         // the fence, each kept only once all are formed (`Drop` destroys a
         // formed pool and fence).
         if side.fence == vk::Fence::null() {
-            let pool = call(
-                unsafe { device.create_command_pool(&command_pool_info(self.info.side_family.expect("a second queue has a family")), None) },
-                "vkCreateCommandPool",
-            )?;
+            let side_family = self.info.side_family.expect("a second queue has a family");
+            let pool = self.vk("vkCreateCommandPool", |device| unsafe {
+                device.create_command_pool(&command_pool_info(side_family), None)
+            })?;
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(1);
-            let formed = call(unsafe { device.allocate_command_buffers(&info) }, "vkAllocateCommandBuffers")
+            let formed = self
+                .vk("vkAllocateCommandBuffers", |device| unsafe {
+                    device.allocate_command_buffers(&info)
+                })
                 .and_then(|commands| {
-                    call(unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }, "vkCreateFence")
-                        .map(|fence| (commands[0], fence))
+                    self.vk("vkCreateFence", |device| unsafe {
+                        device.create_fence(&vk::FenceCreateInfo::default(), None)
+                    })
+                    .map(|fence| (commands[0], fence))
                 });
             match formed {
                 Ok((command, fence)) => (side.pool, side.command, side.fence) = (pool, command, fence),
@@ -2863,6 +2970,7 @@ mod reconcile_tests {
             held: held.into(),
             waiting: None,
             refused: None,
+            transient_refusals: Vec::new(),
         }
     }
 
@@ -3051,5 +3159,98 @@ mod reconcile_tests {
             .expect("device loss must unblock wait_for_held_room");
         assert!(matches!(result, Err(ExecutionError::DeviceLost(_))));
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn vk_submit_oom_classifies_as_device_refused() {
+        let budget = || crate::MemoryBudget {
+            heap_budget_bytes: 4 << 30,
+            heap_usage_bytes: (4 << 30) - (16 << 20),
+        };
+        let dev_oom = classify_vk_error(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            "vkQueueSubmit2",
+            0,
+            budget,
+            || (4096, 128),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(
+            dev_oom,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: seismic_compiler::errors::RefusalReading::HeapBudget { .. }
+            }
+        ));
+        let host_oom = classify_vk_error(
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            "vkQueueSubmit2",
+            0,
+            budget,
+            || (4096, 128),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(
+            host_oom,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: seismic_compiler::errors::RefusalReading::Host
+            }
+        ));
+        let too_many = classify_vk_error(
+            vk::Result::ERROR_TOO_MANY_OBJECTS,
+            "vkCreateCommandPool",
+            0,
+            budget,
+            || (4096, 4096),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(
+            too_many,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: seismic_compiler::errors::RefusalReading::MemoryObjects {
+                    limit: 4096,
+                    held: 4096
+                }
+            }
+        ));
+        let lost = classify_vk_error(
+            vk::Result::ERROR_DEVICE_LOST,
+            "vkQueueSubmit2",
+            0,
+            budget,
+            || (4096, 128),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(lost, ExecutionError::DeviceLost(_)));
+    }
+
+    #[test]
+    fn transient_capacity_refusal_does_not_poison_later_submissions() {
+        let mut queue = test_queue(vec![test_held(5, Vec::new()), test_held(6, Vec::new())]);
+        queue.next = 7;
+        let err = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: seismic_compiler::errors::RefusalReading::Host,
+        };
+        queue.record_transient_refusal(5, err.clone());
+        assert!(queue.held.is_empty());
+        assert!(queue.waiting.is_none());
+        assert!(queue.refused.is_none(), "transient capacity refusal must not permanently poison Queue::refused");
+        assert!(queue.refused(4).is_ok());
+        assert!(matches!(queue.refused(5), Err(ExecutionError::DeviceRefused { .. })));
+        assert!(matches!(queue.refused(6), Err(ExecutionError::DeviceRefused { .. })));
+        assert!(queue.refused(7).is_ok(), "subsequent retry value must not inherit stale refusal");
+        assert_eq!(queue.wait_target(4), 4);
+        assert_eq!(queue.wait_target(5), 4);
+        assert_eq!(queue.wait_target(6), 4);
+        assert_eq!(queue.wait_target(7), 7);
+
+        // Consecutive transient refusal range collapses wait_target back to the last submitted value.
+        queue.next = 9;
+        queue.record_transient_refusal(7, err);
+        assert_eq!(queue.wait_target(8), 4);
+        assert!(queue.refused(9).is_ok());
     }
 }
