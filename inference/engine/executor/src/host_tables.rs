@@ -26,6 +26,8 @@ pub struct HostTable {
     columns: u64,
     row_bytes: usize,
     source: Element,
+    #[cfg(test)]
+    read_calls: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -106,6 +108,8 @@ impl HostTable {
             columns,
             row_bytes,
             source,
+            #[cfg(test)]
+            read_calls: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -170,14 +174,50 @@ impl HostTable {
                 actual: out.len(),
             });
         }
-        let offsets = rows
+        let indices = rows
             .iter()
-            .map(|&row| Ok(self.offset + self.row_index(row)? * self.row_bytes as u64))
-            .collect::<Result<Vec<_>, HostTableError>>()?;
+            .map(|&row| self.row_index(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.gather_into(indices.into_iter().zip(out.chunks_exact_mut(self.row_bytes)))
+    }
+
+    /// Copy the source bytes of each `(index, destination)` table-row pair in
+    /// one request at the link's queue depth.
+    pub fn gather_into<'a>(
+        &self,
+        reads: impl IntoIterator<Item = (u64, &'a mut [u8])>,
+    ) -> Result<(), HostTableError> {
+        let reads = reads.into_iter();
+        let mut requests = Vec::with_capacity(reads.size_hint().0);
+        for (index, out) in reads {
+            if out.len() != self.row_bytes {
+                return Err(HostTableError::Buffer {
+                    expected: self.row_bytes,
+                    actual: out.len(),
+                });
+            }
+            if index >= self.rows {
+                return Err(HostTableError::Row {
+                    row: i64::try_from(index).unwrap_or(i64::MAX),
+                    rows: self.rows,
+                });
+            }
+            requests.push((self.offset + index * self.row_bytes as u64, out));
+        }
+        if requests.is_empty() {
+            return Ok(());
+        }
         // One request of every row, which the link reads at its depth.
+        #[cfg(test)]
+        self.read_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.reader
-            .read_at(offsets.into_iter().zip(out.chunks_exact_mut(self.row_bytes)), Want::now())
+            .read_at(requests, Want::now())
             .map_err(|error| HostTableError::Read(error.into()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_calls(&self) -> u64 {
+        self.read_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

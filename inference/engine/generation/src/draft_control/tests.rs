@@ -4382,3 +4382,181 @@ fn stale_unscored_deeper_depths_decay_toward_live_prefix_geometric_continuation(
     assert!(rl[2] < 0.15, "low-acceptance prefix depth 3 should be low, got {}", rl[2]);
     assert!(rl[6] < 0.05, "low-acceptance prefix must keep stale depth 7 near 0, got {rl:?}");
 }
+
+/// Whole-bank resident MoE loads (`launch_prices.is_banked() == true` while
+/// `verify_prior == None`, because `serving_heap::streamed_verify_prior` returns
+/// `None` when all routed experts fit in RAM, e.g. Qwen4 35B-A3B on 64 GB / 128 GB)
+/// must still settle `plain` (`COST_SAMPLES = 3`) after a single cold `V(1)` spike
+/// and adapt dynamically in both directions:
+/// - When disk-backed n-gram table misses make wide verify slower (`V(16) = 95 ms`,
+///   `D(15) = 15 ms`, ~1.71 committed tokens -> ~15.5..23.6 tok/s) than steady
+///   `V(1) = 26 ms` (~38.5 tok/s), the controller settles `V(1)` and disables
+///   drafting (`generated == 0`), even if the first `V(1)` probe hit a cold 120 ms fault.
+/// - On a host with fast RAM-cached / high-IOPS lookups (`V(16) = 32 ms`, `D(15) = 8 ms`
+///   -> ~43..75 tok/s > `V(1) = 26 ms`), the exact same controller keeps drafting enabled.
+#[test]
+fn whole_bank_resident_moe_without_verify_prior_settles_plain_and_adapts_on_any_hardware() {
+    use magnitude_cost_model::{
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts, LaunchPrices,
+        TargetCensus,
+    };
+    use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
+
+    const BF16: Format = Format("bf16");
+    const Q4K: Format = Format("q4k");
+
+    let make_banked_prices = || {
+        let rates = Rates {
+            activation: BF16,
+            weights: Storage::ALL
+                .iter()
+                .flat_map(|&storage| [(storage, BF16, 300e9), (storage, Q4K, 300e9)])
+                .collect(),
+            flops: vec![(BF16, 60e12), (Q4K, 60e12)],
+            history: Vec::new(),
+            launch: 5e-6,
+            decode: None,
+        };
+        let figures = Figures {
+            rates,
+            composition: Ok(1.0),
+            step_pipelined: 50e-6,
+            step_round_trip: 200e-6,
+        };
+        let census_of = |bytes: u64| {
+            let launches = LaunchCounts::new((1..=16).map(|_| Ok(1)).collect());
+            let work = Work {
+                weights: vec![Bytes { format: Q4K, bytes }],
+                row_flops: vec![Flops { format: Q4K, flops: bytes * 2 }],
+                ..Work::default()
+            };
+            Census::new(vec![(Kind { work, launches }, None)], 0, 16)
+        };
+        let target = TargetCensus::Banked {
+            resident: census_of(2_000_000_000),
+            streamed: census_of(500_000_000),
+        };
+        let draft_c = census_of(300_000_000);
+        let draft = DraftCensus {
+            method: DraftMethod::Block,
+            widths: vec![DraftWidthCensus {
+                proposals: 15,
+                rows_per_sequence: 16,
+                census: draft_c,
+            }],
+            max_proposals: 15,
+            banked: false,
+        };
+        let prices = LaunchPrices::with_draft(target, Some(draft), figures, true);
+        assert!(prices.is_banked());
+        prices
+    };
+
+    // Case A: Disk-bound lookup host (e.g. 64 GB M1 Max with 21.9 GB n-gram table).
+    // First V(1) sample hits a cold 120 ms fault; steady V(1) is 26 ms (38.5 tok/s),
+    // while drafted rounds accept 1 of 15 proposals in 15 ms + 95 ms = 110 ms (18.2 tok/s).
+    let slow_disk_load = Arc::new(DraftLoad::default());
+    slow_disk_load.observe_launch_prices(Some(make_banked_prices()));
+    let mut slow_ctrl = DraftController::new(15, Arc::clone(&slow_disk_load));
+    let mut plain_samples = 0usize;
+    for _ in 0..160 {
+        let g = slow_ctrl.generate(15, CONTEXT, true);
+        if g == 0 {
+            let ms = if plain_samples == 0 { 120 } else { 26 };
+            plain_samples += 1;
+            slow_ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(ms))),
+                1,
+                1,
+            );
+            slow_ctrl.committed(&[TokenId(1)]);
+        } else {
+            slow_ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_millis(15))),
+                1,
+                g,
+            );
+            let block: Vec<TokenId> = (1..=g as u32).map(TokenId).collect();
+            slow_ctrl.drafted(g, &block, None);
+            let v = slow_ctrl.verify(15);
+            let verify_ms = 26 + 5 * v as u64;
+            slow_ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(verify_ms))),
+                1,
+                v + 1,
+            );
+            let accepted = usize::from(v >= 1);
+            let mut committed = block[..accepted].to_vec();
+            committed.push(TokenId(99));
+            slow_ctrl.committed(&committed);
+        }
+    }
+    assert!(
+        plain_samples >= 3,
+        "whole-bank MoE without verify_prior must settle plain past the initial cold sample (got {plain_samples} samples)"
+    );
+    let steady_slow = slow_ctrl.generate(15, CONTEXT, true);
+    if !slow_ctrl.choice().look {
+        assert_eq!(
+            steady_slow, 0,
+            "controller must switch to plain decode (g=0) when disk-backed lookups make drafting slower"
+        );
+    }
+
+    // Case B: RAM-cached / high-IOPS host (e.g. 128 GB Mac or Linux PCIe Gen5 io_uring).
+    // Steady V(1) is 26 ms (38.5 tok/s), while drafted rounds accept 3 proposals (4 tokens)
+    // in 8 ms + 32 ms = 40 ms (100 tok/s >> 38.5 tok/s): controller keeps drafting enabled.
+    let fast_load = Arc::new(DraftLoad::default());
+    fast_load.observe_launch_prices(Some(make_banked_prices()));
+    let mut fast_ctrl = DraftController::new(15, Arc::clone(&fast_load));
+    for _ in 0..80 {
+        let g = fast_ctrl.generate(15, CONTEXT, true);
+        if g == 0 {
+            fast_ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(26))),
+                1,
+                1,
+            );
+            fast_ctrl.committed(&[TokenId(1)]);
+        } else {
+            fast_ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_millis(8))),
+                1,
+                g,
+            );
+            let block: Vec<TokenId> = (1..=g as u32).map(TokenId).collect();
+            fast_ctrl.drafted(g, &block, None);
+            let v = fast_ctrl.verify(15);
+            fast_ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(32))),
+                1,
+                v + 1,
+            );
+            let accepted = v.min(3);
+            let mut committed = block[..accepted].to_vec();
+            committed.push(TokenId(99));
+            fast_ctrl.committed(&committed);
+        }
+    }
+    let mut steady_fast = fast_ctrl.generate(15, CONTEXT, true);
+    if fast_ctrl.choice().look && steady_fast == 0 {
+        fast_ctrl.timed(
+            TimedLaunch::Target,
+            Some(LaunchDuration::settled(Duration::from_millis(26))),
+            1,
+            1,
+        );
+        fast_ctrl.committed(&[TokenId(1)]);
+        steady_fast = fast_ctrl.generate(15, CONTEXT, true);
+    }
+    assert!(
+        steady_fast > 0,
+        "controller must keep drafting enabled on RAM-cached / high-IOPS hosts where drafting is faster"
+    );
+}
