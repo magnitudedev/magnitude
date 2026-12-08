@@ -2532,6 +2532,126 @@ mod group_demand_tests {
             ),
             "VRAM DeviceFree refusal must target DeviceMemory, got {mapped_vram:?}"
         );
+
+        // Issue #402: Vulkan non-device-local shared-heap (`HeapReserve`)
+        // refusal on a split-store discrete GPU must attribute to HostStaging
+        // with `on_host` (never DeviceMemory with `on_device`), while on a
+        // unified 2-heap APU (`split_host == false`) it targets DeviceMemory.
+        let heap_reserve_refusal = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 5 << 20,
+            reading: seismic::RefusalReading::HeapReserve {
+                heap: 1,
+                budget: 16 << 30,
+                usage: (16 << 30) - (512 << 20),
+                reserve: 512 << 20,
+            },
+        });
+        let mapped_split_heap = super::growth_failure(
+            heap_reserve_refusal.clone(),
+            true,
+            on_device,
+            on_host,
+            "a prompt group's class",
+        );
+        assert!(
+            matches!(
+                mapped_split_heap,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::HostStaging
+                        && cap.required == on_host
+                        && cap.available == 0
+            ),
+            "split-store RefusalReading::HeapReserve must target HostStaging with on_host, got {mapped_split_heap:?}"
+        );
+        let mapped_unified_heap = super::growth_failure(
+            heap_reserve_refusal,
+            false,
+            on_device,
+            0,
+            "a prompt group's class",
+        );
+        assert!(
+            matches!(
+                mapped_unified_heap,
+                DomainError::Capacity(ref cap)
+                    if cap.resource == ResourceKind::DeviceMemory
+                        && cap.required == on_device
+                        && cap.available == 0
+            ),
+            "unified 2-heap APU RefusalReading::HeapReserve must target DeviceMemory, got {mapped_unified_heap:?}"
+        );
+    }
+
+    #[test]
+    fn split_store_vulkan_heap_reserve_refusal_reclaims_host_bank_not_device_bank() {
+        use crate::memory::ledger::{CacheKind, CacheReclaimer, Reclaim, ReclaimError, ReliefBoundary};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingReclaimer(Arc<AtomicU64>);
+        impl CacheReclaimer for CountingReclaimer {
+            fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+                self.0.fetch_add(need, Ordering::SeqCst);
+                Ok(need)
+            }
+        }
+
+        let (mut domain, _bindings) = super::super::fixtures::fixture(None);
+        let (split_ledgers, host_ledger) = domain.resources.ledgers().with_split_host_store(16 << 30, 16 << 30);
+        let device_ledger = split_ledgers.device().clone();
+        domain.resources.set_test_ledgers(split_ledgers);
+
+        let dev_reclaimed = Arc::new(AtomicU64::new(0));
+        let host_reclaimed = Arc::new(AtomicU64::new(0));
+        let dev_reclaimer: Arc<dyn CacheReclaimer> = Arc::new(CountingReclaimer(dev_reclaimed.clone()));
+        let host_reclaimer: Arc<dyn CacheReclaimer> = Arc::new(CountingReclaimer(host_reclaimed.clone()));
+        let _dev_bank = device_ledger
+            .cache(CacheKind::Bank, 512 << 20, Reclaim::Backed(Arc::downgrade(&dev_reclaimer)))
+            .expect("device bank cache");
+        let _host_bank = host_ledger
+            .cache(CacheKind::Bank, 4 << 30, Reclaim::Backed(Arc::downgrade(&host_reclaimer)))
+            .expect("host bank cache");
+
+        let on_device = 303_134_724;
+        let on_host = 77_503_640;
+        let err = super::growth_failure(
+            seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+                required: 5 << 20,
+                reading: seismic::RefusalReading::HeapReserve {
+                    heap: 1,
+                    budget: 16 << 30,
+                    usage: (16 << 30) - (512 << 20),
+                    reserve: 512 << 20,
+                },
+            }),
+            domain.resources.ledgers().has_separate_host(),
+            on_device,
+            on_host,
+            "a prompt group's class",
+        );
+        let DomainError::Capacity(cap) = err else {
+            panic!("expected DomainError::Capacity, got {err:?}");
+        };
+        assert_eq!(cap.resource, ResourceKind::HostStaging);
+        assert_eq!(cap.required, on_host);
+
+        // Exercise the exact synchronous reclaim dispatch `claim_group_class` runs.
+        let (reclaim_ledger, reclaim_need) = match cap.resource {
+            ResourceKind::HostStaging => (domain.resources.ledgers().host(), cap.required.max(on_host)),
+            _ => (domain.resources.ledgers().device(), cap.required.max(on_device)),
+        };
+        let freed = reclaim_ledger.reclaim_backed(reclaim_need, ReliefBoundary::Idle);
+        assert_eq!(freed, on_host);
+        assert_eq!(
+            host_reclaimed.load(Ordering::SeqCst),
+            on_host,
+            "Vulkan Heap 1 refusal must synchronously reclaim from the host bank"
+        );
+        assert_eq!(
+            dev_reclaimed.load(Ordering::SeqCst),
+            0,
+            "Vulkan Heap 1 refusal must NEVER touch the device VRAM expert bank"
+        );
     }
 
     #[test]

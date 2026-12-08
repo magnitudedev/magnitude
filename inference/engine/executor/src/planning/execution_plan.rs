@@ -449,7 +449,14 @@ impl ExecutionPlanDraft {
         }
         let bank = self.bank();
         let host_charge = |slots: u64| bank.host_charge(slots).map_err(PlanError::ResourcePlanning);
-        let left = |slots: u64| self.host_left(charge, budget, slots);
+        let prefill_host = bank.prefill_idle_host_bytes;
+        let left = |slots: u64| -> Result<i64, PlanError> {
+            let growth = bank
+                .host_cache(slots)
+                .map_err(PlanError::ResourcePlanning)?
+                .saturating_add(prefill_host);
+            budget.host_left(&self, charge, growth)
+        };
         // The most host memory admits.
         let points = rising(0, ceiling, &host_charge)?;
         let mut most = points[0];
@@ -2209,6 +2216,7 @@ impl ExecutionPlanDraft {
         Ok(settled.map(|(mut draft, charge, confirmed)| {
             draft.load.parks_drafter_for_prefill = parks_drafter_for_prefill;
             draft.bank_mut().prefill_idle_class_bytes = chosen_idle_class;
+            draft.bank_mut().prefill_idle_host_bytes = chosen_idle_host;
             (draft, charge, confirmed)
         }))
     }

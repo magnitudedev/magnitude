@@ -1214,13 +1214,21 @@ impl Memory {
             }
         }
         let room = self.candidate_block_room(pool, &pool.last, &snap);
-        if let Err(error) = admit_last_pool_candidate(least, room, mandatory_submission) {
+        let non_local = if mandatory_submission || self.layout.heaps[pool.last.heap as usize].device_local {
+            None
+        } else {
+            let idx = pool.last.heap as usize;
+            self.non_device_local_room_at(idx, snap.budgets[idx], snap.heap_held[idx])
+                .map(|non_local| (pool.last.heap, non_local))
+        };
+        if let Err(error) = admit_last_pool_candidate(least, room, non_local, mandatory_submission) {
             self.log_terminal_refusal("pool_block", pool.last, least, &snap.budgets, &error);
             return Err(error);
         }
         let holding = match charge(&pool.last, room) {
             Ok(holding) => holding,
             Err(error) => {
+                let error = self.tag_heap_refusal(pool.last.heap, error);
                 if error.capacity_refusal().is_some() {
                     self.log_terminal_refusal("pool_block", pool.last, least, &snap.budgets, &error);
                 }
@@ -1238,6 +1246,7 @@ impl Memory {
         ) {
             Ok(created) => Ok(created),
             Err(error) => {
+                let error = self.tag_heap_refusal(pool.last.heap, error);
                 if error.capacity_refusal().is_some() {
                     let fresh = crate::device::heap_budgets(&self.instance, self.physical);
                     self.log_terminal_refusal("pool_block", pool.last, least, &fresh, &error);
@@ -1372,14 +1381,60 @@ impl Memory {
         ))
     }
 
-    /// Live headroom for additional host-tier pool blocks on a discrete
-    /// device's non-device-local (GTT) heap, or `None` when the device has no
-    /// separate non-device-local host-tier heap.
-    pub(crate) fn host_tier_headroom(&self) -> Option<u64> {
+    /// Live headroom `(available, excess)` for host-tier pool blocks on a
+    /// discrete device's non-device-local (GTT / WDDM shared) heap, or `None`
+    /// when the device has no separate non-device-local host-tier heap.
+    pub(crate) fn host_tier_room(&self) -> Option<(u64, u64)> {
         let heap = self.host_tier_heap?;
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);
         self.non_device_local_room(heap, &budgets)
-            .map(|room| room.available)
+            .map(|room| (room.available, room.excess))
+    }
+
+    /// Whether `heap` is a non-device-local heap distinct from `device_heaps`
+    /// (i.e. a discrete GPU's host/shared heap, not VRAM or a unified GPU's
+    /// shared device heap).
+    pub(crate) fn is_host_only_heap(&self, heap: u32) -> bool {
+        !self.device_heaps.contains(&heap)
+            && !self.layout.heaps[heap as usize].device_local
+    }
+
+    /// Reading for a `VK_ERROR_OUT_OF_DEVICE_MEMORY` refusal targeting `heap`:
+    /// reports `RefusalReading::HeapReserve` for non-device-local heaps (never
+    /// misreporting `device_heaps` VRAM) and `RefusalReading::HeapBudget` over
+    /// `device_heaps` for `DEVICE_LOCAL` heaps.
+    pub(crate) fn heap_refusal_reading(&self, heap: u32) -> RefusalReading {
+        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+        if let Some(room) = self.non_device_local_room(heap, &budgets) {
+            RefusalReading::HeapReserve {
+                heap,
+                budget: room.effective_budget,
+                usage: room.effective_usage,
+                reserve: room.submit_reserve,
+            }
+        } else {
+            let budget = self.memory_budget();
+            RefusalReading::HeapBudget {
+                budget: budget.heap_budget_bytes,
+                usage: budget.heap_usage_bytes,
+            }
+        }
+    }
+
+    /// Preserve store identity for a bare `AllocationCapacity` refusal on a
+    /// discrete GPU's host-only heap so executor callers attribute it to
+    /// `ResourceKind::HostStaging` rather than `ResourceKind::DeviceMemory`.
+    fn tag_heap_refusal(&self, heap: u32, error: ExecutionError) -> ExecutionError {
+        if !self.is_host_only_heap(heap) {
+            return error;
+        }
+        match error {
+            ExecutionError::AllocationCapacity { required, .. } => ExecutionError::DeviceRefused {
+                required: u64::try_from(&required).unwrap_or(u64::MAX),
+                reading: RefusalReading::Host,
+            },
+            other => other,
+        }
     }
 
     /// A block of its own of `bytes` on the first kind of `kinds` that admits
@@ -1452,7 +1507,7 @@ impl Memory {
         let charge = match Charge::take(&change, entry, bytes, Wiring::Pageable) {
             Ok(charge) => charge,
             Err(refused) => {
-                let error = ExecutionError::from(refused);
+                let error = self.tag_heap_refusal(pool.heap, ExecutionError::from(refused));
                 self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
                 return Err(error);
             }
@@ -1468,6 +1523,7 @@ impl Memory {
         ) {
             Ok(created) => created,
             Err(error) => {
+                let error = self.tag_heap_refusal(pool.heap, error);
                 if error.capacity_refusal().is_some() {
                     let fresh = crate::device::heap_budgets(&self.instance, self.physical);
                     self.log_terminal_refusal("granule_block", pool, required, &fresh, &error);
@@ -1645,6 +1701,7 @@ struct NonDeviceLocalRoom {
     effective_usage: u64,
     submit_reserve: u64,
     available: u64,
+    excess: u64,
 }
 
 /// Compute the non-device-local headroom reserved for unallocated future
@@ -1661,15 +1718,30 @@ fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, command_bytes: u6
 /// `least <= room` consistently with `pool.passable` (so a single-type pool
 /// never bypasses the physical heap reserve), while mandatory submission
 /// staging (`mandatory_submission == true`) may proceed to the driver.
+/// Non-device-local refusals emit [`RefusalReading::HeapReserve`] (matching
+/// [`Memory::block_kinds`]) so callers preserve heap/store identity and never
+/// misattribute shared-heap exhaustion to `DEVICE_LOCAL` VRAM.
 fn admit_last_pool_candidate(
     least: u64,
     room: u64,
+    non_local: Option<(u32, NonDeviceLocalRoom)>,
     mandatory_submission: bool,
 ) -> Result<(), ExecutionError> {
     if !mandatory_submission && least > room {
-        return Err(ExecutionError::AllocationCapacity {
-            required: least.into(),
-            available: room,
+        return Err(match non_local {
+            Some((heap, non_local)) => ExecutionError::DeviceRefused {
+                required: least,
+                reading: RefusalReading::HeapReserve {
+                    heap,
+                    budget: non_local.effective_budget,
+                    usage: non_local.effective_usage,
+                    reserve: non_local.submit_reserve,
+                },
+            },
+            None => ExecutionError::AllocationCapacity {
+                required: least.into(),
+                available: room,
+            },
         });
     }
     Ok(())
@@ -1830,14 +1902,15 @@ fn non_device_local_room(
         heap_size
     };
     let effective_usage = heap_usage.max(tracked_usage);
-    let available = effective_budget
-        .saturating_sub(submit_reserve)
-        .saturating_sub(effective_usage);
+    let limit = effective_budget.saturating_sub(submit_reserve);
+    let available = limit.saturating_sub(effective_usage);
+    let excess = effective_usage.saturating_sub(limit);
     NonDeviceLocalRoom {
         effective_budget,
         effective_usage,
         submit_reserve,
         available,
+        excess,
     }
 }
 
@@ -1942,10 +2015,11 @@ fn create_block(
     }
     let bytes = holding.bytes();
     let info = block_buffer_create_info(bytes, shader_addressable, memory_owner.families.as_slice());
-    let buffer = crate::device::memory_call(
+    let buffer = crate::device::memory_call_on_heap(
         unsafe { device.create_buffer(&info, None) },
         "vkCreateBuffer",
         bytes,
+        pool.heap,
         memory_owner,
         ExecutionError::AllocationFailed,
     )?;
@@ -1985,10 +2059,11 @@ fn create_block(
         priority_info = priority_info.priority(priority);
         allocate = allocate.push_next(&mut priority_info);
     }
-    let memory = match crate::device::memory_call(
+    let memory = match crate::device::memory_call_on_heap(
         unsafe { device.allocate_memory(&allocate, None) },
         "vkAllocateMemory",
         bytes,
+        pool.heap,
         memory_owner,
         ExecutionError::AllocationFailed,
     ) {
@@ -1998,18 +2073,20 @@ fn create_block(
             return Err(error);
         }
     };
-    let bound = crate::device::memory_call(
+    let bound = crate::device::memory_call_on_heap(
         unsafe { device.bind_buffer_memory(buffer, memory, 0) },
         "vkBindBufferMemory",
         bytes,
+        pool.heap,
         memory_owner,
         ExecutionError::AllocationFailed,
     );
     let mapped = bound.and_then(|()| match pool.mapped {
-        true => crate::device::memory_call(
+        true => crate::device::memory_call_on_heap(
             unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) },
             "vkMapMemory",
             bytes,
+            pool.heap,
             memory_owner,
             ExecutionError::AllocationFailed,
         )
@@ -2400,14 +2477,39 @@ mod tests {
         assert!(admissible_room < least);
         // A one-type storage pool (`passable` empty, hits `pool.last` directly)
         // must refuse rather than bypass the tracked-usage floor.
-        let err = admit_last_pool_candidate(least, admissible_room, false)
+        let err = admit_last_pool_candidate(least, admissible_room, None, false)
             .expect_err("non-staging single-type pool must refuse when admissible room < least");
         assert!(matches!(
             err,
             ExecutionError::AllocationCapacity { available, .. } if available == admissible_room
         ));
         // Mandatory submission staging is permitted to draw from the reserve.
-        assert!(admit_last_pool_candidate(least, admissible_room, true).is_ok());
+        assert!(admit_last_pool_candidate(least, admissible_room, None, true).is_ok());
+
+        // Non-device-local (shared/GTT) heap refusal must emit `HeapReserve`
+        // carrying the exact heap index and room so discrete-GPU callers route
+        // relief to `HostStaging` rather than `DeviceMemory`.
+        let non_local = non_device_local_room(16 * GIB, 16 * GIB, 0, 16 * GIB - 512 * MIB, 512 * MIB);
+        assert_eq!(non_local.available, 0);
+        assert_eq!(non_local.excess, 0);
+        let shared_err = admit_last_pool_candidate(least, non_local.available, Some((1, non_local)), false)
+            .expect_err("exhausted non-device-local heap must refuse");
+        assert_eq!(shared_err.capacity_refusal(), Some((least, 0)));
+        assert!(matches!(
+            shared_err,
+            ExecutionError::DeviceRefused {
+                required,
+                reading: RefusalReading::HeapReserve { heap: 1, budget, usage, reserve },
+            } if required == least
+                && budget == non_local.effective_budget
+                && usage == non_local.effective_usage
+                && reserve == non_local.submit_reserve
+        ));
+        // When external budget tightens below tracked usage + reserve, `excess`
+        // reports the exact overage so elastic host banks can shrink.
+        let tightened = non_device_local_room(16 * GIB, 12 * GIB, 13 * GIB, 13 * GIB, 512 * MIB);
+        assert_eq!(tightened.available, 0);
+        assert_eq!(tightened.excess, GIB + 512 * MIB);
     }
 
     #[test]
@@ -2446,7 +2548,7 @@ mod tests {
         );
         assert_eq!(coherent_room, unreserved_dip_room - 80 * MIB);
         assert!(coherent_room < least);
-        let err = admit_last_pool_candidate(least, coherent_room, false)
+        let err = admit_last_pool_candidate(least, coherent_room, None, false)
             .expect_err("peak-to-dip transient free bytes must not admit final storage candidate");
         assert!(matches!(
             err,
@@ -2488,7 +2590,7 @@ mod tests {
         );
         assert_eq!(coherent_room, floor_only_room - prior_beyond);
         assert!(coherent_room < least);
-        let err = admit_last_pool_candidate(least, coherent_room, false)
+        let err = admit_last_pool_candidate(least, coherent_room, None, false)
             .expect_err("usage < held must deduct carried unshown_beyond before admitting pool.last");
         assert!(matches!(
             err,

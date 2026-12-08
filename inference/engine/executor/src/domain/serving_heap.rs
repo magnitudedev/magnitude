@@ -1277,7 +1277,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 .expect("invariant violated: a bank plan charges every host size within its ceiling")
                         };
                         let host_est = host_ledger.estimate();
-                        let base_room = host_est.pinned_bank_growth_room(0);
+                        let host_prefill = plan.prefill_idle_host_bytes;
+                        let base_room = host_est.pinned_bank_growth_room(0, false, host_prefill);
                         let current_host = bank.host_slots();
                         let free_base = crate::experts::derived::slots_within(
                             base_room,
@@ -1300,7 +1301,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             let value = if releasable_gs == 0 {
                                 Value::NONE
                             } else {
-                                let with_victim_room = host_est.pinned_bank_growth_room(releasable_gs);
+                                let with_victim_room =
+                                    host_est.pinned_bank_growth_room(releasable_gs, true, host_prefill);
                                 let with_victim_grow = crate::experts::derived::slots_within(
                                     with_victim_room,
                                     (current_host, host_ceiling),

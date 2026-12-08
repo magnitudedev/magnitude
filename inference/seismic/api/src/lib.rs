@@ -28,7 +28,7 @@ pub use seismic_lang::checked::{
 pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
-pub use seismic_runtime::{BatchOpKind, DirectExternalOp};
+pub use seismic_runtime::{BatchOpKind, DirectExternalOp, HostTierHeadroom};
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
@@ -858,11 +858,12 @@ impl Device {
     pub fn mirrors_upload_to_device(&self) -> bool {
         self.inner.mirrors_upload_to_device()
     }
-    /// Live headroom for additional host-tier pool blocks on a discrete
-    /// device's non-device-local (GTT) heap (Vulkan), keeping
-    /// command-submission headroom free; `None` on backends without a separate
-    /// driver-bounded GTT heap.
-    pub fn host_tier_headroom(&self) -> Option<u64> {
+    /// Live headroom for host-tier pool blocks on a discrete device's
+    /// non-device-local / shared system heap (Vulkan GTT / WDDM shared heap, or
+    /// Windows WDDM CUDA DXGI non-local segment), keeping command-submission
+    /// headroom free; `None` on backends without a separate driver-bounded
+    /// host-tier heap.
+    pub fn host_tier_headroom(&self) -> Option<HostTierHeadroom> {
         self.inner.host_tier_headroom()
     }
     /// Ensure the device's command queue can hold at least `count` uncompleted

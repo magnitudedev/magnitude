@@ -815,15 +815,18 @@ pub mod device {
         pub fn is_wddm(&self) -> bool {
             self.info.is_wddm()
         }
-        /// Live headroom for additional host-tier pool blocks on a discrete
-        /// device's non-device-local / shared system heap (Vulkan GTT or
-        /// Windows WDDM CUDA `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping
-        /// command-submission headroom free; `None` on backends or platforms
-        /// without a separate driver-bounded host-tier heap.
-        pub fn host_tier_headroom(&self) -> Option<u64> {
+        /// Live headroom of a discrete device's non-device-local / shared
+        /// system heap (Vulkan GTT / WDDM shared heap, or Windows WDDM CUDA
+        /// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping command-submission
+        /// headroom free; `None` on backends or platforms without a separate
+        /// driver-bounded host-tier heap.
+        pub fn host_tier_headroom(&self) -> Option<crate::HostTierHeadroom> {
             match &self.kind {
                 #[cfg(not(target_os = "macos"))]
-                OpenedKind::Vulkan(opened) => opened.service().host_tier_headroom(),
+                OpenedKind::Vulkan(opened) => opened
+                    .service()
+                    .host_tier_room()
+                    .map(|(available, excess)| crate::HostTierHeadroom { available, excess }),
                 OpenedKind::Cuda(opened) => {
                     let service = opened.service();
                     if service.memory_is_host() {
@@ -831,11 +834,12 @@ pub mod device {
                     }
                     let luid = service.luid()?;
                     let info = seismic_discovery::dxgi_non_local_video_memory(luid)?;
-                    seismic_cuda::wddm_non_local_headroom(
+                    seismic_cuda::wddm_non_local_room(
                         info.budget,
                         info.current_usage,
                         service.registered_host_bytes(),
                     )
+                    .map(|(available, excess)| crate::HostTierHeadroom { available, excess })
                 }
                 _ => None,
             }

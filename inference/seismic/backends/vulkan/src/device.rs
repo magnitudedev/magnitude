@@ -35,6 +35,51 @@ pub(crate) fn memory_call<T>(
     memory: &Memory,
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
+    memory_call_with_reading(
+        result,
+        what,
+        required,
+        memory,
+        || {
+            let budget = memory.memory_budget();
+            seismic_compiler::errors::RefusalReading::HeapBudget {
+                budget: budget.heap_budget_bytes,
+                usage: budget.heap_usage_bytes,
+            }
+        },
+        fallback,
+    )
+}
+
+/// Map a Vulkan memory call targeting a specific Vulkan `heap`: preserves
+/// non-device-local heap identity (`RefusalReading::HeapReserve`) on
+/// `VK_ERROR_OUT_OF_DEVICE_MEMORY` instead of misreporting `device_heaps` VRAM.
+pub(crate) fn memory_call_on_heap<T>(
+    result: Result<T, vk::Result>,
+    what: &str,
+    required: u64,
+    heap: u32,
+    memory: &Memory,
+    fallback: fn(String) -> ExecutionError,
+) -> Result<T, ExecutionError> {
+    memory_call_with_reading(
+        result,
+        what,
+        required,
+        memory,
+        || memory.heap_refusal_reading(heap),
+        fallback,
+    )
+}
+
+fn memory_call_with_reading<T>(
+    result: Result<T, vk::Result>,
+    what: &str,
+    required: u64,
+    memory: &Memory,
+    device_oom_reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
+    fallback: fn(String) -> ExecutionError,
+) -> Result<T, ExecutionError> {
     result.map_err(|error| {
         tracing::debug!(
             call = what,
@@ -48,7 +93,7 @@ pub(crate) fn memory_call<T>(
             error,
             what,
             required,
-            || memory.memory_budget(),
+            device_oom_reading,
             || (memory.object_limit(), memory.objects()),
             fallback,
         )
@@ -59,22 +104,16 @@ fn classify_vk_error(
     error: vk::Result,
     what: &str,
     required: u64,
-    budget: impl FnOnce() -> crate::MemoryBudget,
+    device_oom_reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
     objects: impl FnOnce() -> (u64, u64),
     fallback: fn(String) -> ExecutionError,
 ) -> ExecutionError {
     match error {
         vk::Result::ERROR_DEVICE_LOST => ExecutionError::DeviceLost(format!("{what}: {error}")),
-        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
-            let budget = budget();
-            ExecutionError::DeviceRefused {
-                required,
-                reading: seismic_compiler::errors::RefusalReading::HeapBudget {
-                    budget: budget.heap_budget_bytes,
-                    usage: budget.heap_usage_bytes,
-                },
-            }
-        }
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => ExecutionError::DeviceRefused {
+            required,
+            reading: device_oom_reading(),
+        },
         vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_MEMORY_MAP_FAILED => {
             ExecutionError::DeviceRefused {
                 required,
@@ -762,7 +801,13 @@ impl Inner {
             error,
             what,
             0,
-            || self.memory.memory_budget(),
+            || {
+                let budget = self.memory.memory_budget();
+                seismic_compiler::errors::RefusalReading::HeapBudget {
+                    budget: budget.heap_budget_bytes,
+                    usage: budget.heap_usage_bytes,
+                }
+            },
             || (self.memory.object_limit(), self.memory.objects()),
             ExecutionError::SubmissionFailed,
         )
@@ -2465,12 +2510,12 @@ impl Device {
         self.inner.side.is_some()
     }
 
-    /// Live headroom for additional host-tier pool blocks on a discrete
-    /// device's non-device-local (GTT) heap, keeping command-submission
-    /// headroom free. `None` on unified devices without a separate host-tier
-    /// GTT heap.
-    pub fn host_tier_headroom(&self) -> Option<u64> {
-        self.inner.memory.host_tier_headroom()
+    /// Live headroom `(available, excess)` for host-tier pool blocks on a
+    /// discrete device's non-device-local (GTT / WDDM shared) heap, keeping
+    /// command-submission headroom free. `None` on unified devices without a
+    /// separate host-tier heap.
+    pub fn host_tier_room(&self) -> Option<(u64, u64)> {
+        self.inner.memory.host_tier_room()
     }
 
     /// The device's main compute queue timeline semaphore.
@@ -2751,9 +2796,9 @@ mod reconcile_tests {
     fn classify_vk_error_maps_all_oom_and_device_loss_codes() {
         use seismic_compiler::errors::RefusalReading;
 
-        let budget = || crate::MemoryBudget {
-            heap_budget_bytes: 1000,
-            heap_usage_bytes: 900,
+        let device_reading = || RefusalReading::HeapBudget {
+            budget: 1000,
+            usage: 900,
         };
         let objects = || (4096, 4096);
 
@@ -2761,7 +2806,7 @@ mod reconcile_tests {
             vk::Result::ERROR_DEVICE_LOST,
             "vkCreateBuffer",
             64,
-            budget,
+            device_reading,
             objects,
             ExecutionError::AllocationFailed,
         );
@@ -2771,7 +2816,7 @@ mod reconcile_tests {
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
             "vkAllocateMemory",
             64,
-            budget,
+            device_reading,
             objects,
             ExecutionError::AllocationFailed,
         );
@@ -2784,12 +2829,34 @@ mod reconcile_tests {
             }
         ));
 
+        let shared_heap_oom = classify_vk_error(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            "vkAllocateMemory",
+            64,
+            || RefusalReading::HeapReserve {
+                heap: 1,
+                budget: 16 << 30,
+                usage: (16 << 30) - (512 << 20),
+                reserve: 512 << 20,
+            },
+            objects,
+            ExecutionError::AllocationFailed,
+        );
+        assert_eq!(shared_heap_oom.capacity_refusal(), Some((64, 0)));
+        assert!(matches!(
+            shared_heap_oom,
+            ExecutionError::DeviceRefused {
+                required: 64,
+                reading: RefusalReading::HeapReserve { heap: 1, .. },
+            }
+        ));
+
         for host_code in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_MEMORY_MAP_FAILED] {
             let host_oom = classify_vk_error(
                 host_code,
                 "vkMapMemory",
                 64,
-                budget,
+                device_reading,
                 objects,
                 ExecutionError::AllocationFailed,
             );
@@ -2804,7 +2871,7 @@ mod reconcile_tests {
             vk::Result::ERROR_TOO_MANY_OBJECTS,
             "vkAllocateMemory",
             64,
-            budget,
+            device_reading,
             objects,
             ExecutionError::AllocationFailed,
         );
@@ -2821,7 +2888,7 @@ mod reconcile_tests {
             vk::Result::ERROR_INITIALIZATION_FAILED,
             "vkCreateQueryPool",
             0,
-            budget,
+            device_reading,
             objects,
             ExecutionError::SubmissionFailed,
         );
@@ -3163,15 +3230,15 @@ mod reconcile_tests {
 
     #[test]
     fn vk_submit_oom_classifies_as_device_refused() {
-        let budget = || crate::MemoryBudget {
-            heap_budget_bytes: 4 << 30,
-            heap_usage_bytes: (4 << 30) - (16 << 20),
+        let reading = || seismic_compiler::errors::RefusalReading::HeapBudget {
+            budget: 4 << 30,
+            usage: (4 << 30) - (16 << 20),
         };
         let dev_oom = classify_vk_error(
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
             "vkQueueSubmit2",
             0,
-            budget,
+            reading,
             || (4096, 128),
             ExecutionError::SubmissionFailed,
         );
@@ -3186,7 +3253,7 @@ mod reconcile_tests {
             vk::Result::ERROR_OUT_OF_HOST_MEMORY,
             "vkQueueSubmit2",
             0,
-            budget,
+            reading,
             || (4096, 128),
             ExecutionError::SubmissionFailed,
         );
@@ -3201,7 +3268,7 @@ mod reconcile_tests {
             vk::Result::ERROR_TOO_MANY_OBJECTS,
             "vkCreateCommandPool",
             0,
-            budget,
+            reading,
             || (4096, 4096),
             ExecutionError::SubmissionFailed,
         );
@@ -3219,7 +3286,7 @@ mod reconcile_tests {
             vk::Result::ERROR_DEVICE_LOST,
             "vkQueueSubmit2",
             0,
-            budget,
+            reading,
             || (4096, 128),
             ExecutionError::SubmissionFailed,
         );

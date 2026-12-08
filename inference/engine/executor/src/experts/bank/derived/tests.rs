@@ -615,6 +615,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
                 at: experts_at,
                 owed: owed_experts,
                 prefill_reserve: 0,
+            device_headroom: None,
                 shape: BankShape::new(POOL_BLOCK, experts_floor, 128, 128),
                 charge: Box::new(|slots| slots * DS_SLOT),
             },
@@ -624,6 +625,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
                 at: table_at,
                 owed: owed_table,
                 prefill_reserve: 0,
+            device_headroom: None,
                 shape: BankShape::new(TABLE_BLOCK, table_floor, 23, 23),
                 charge: Box::new(|records| records * TABLE_BLOCK),
             },
@@ -766,6 +768,7 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
             at: slots,
             owed,
             prefill_reserve: 0,
+            device_headroom: None,
             shape: BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS),
             charge: Box::new(|s| s * SLOT_BYTES),
         }];
@@ -941,6 +944,7 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
             at: slots,
             owed: 0,
             prefill_reserve: 0,
+            device_headroom: None,
             shape: BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS),
             charge: Box::new(|s| s * SLOT_BYTES),
         }];
@@ -1102,6 +1106,7 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
         at: bank_at,
         owed: 0,
         prefill_reserve: 0,
+            device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -1251,6 +1256,7 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         at: bank_at,
         owed: 0,
         prefill_reserve: PREFILL_IDLE,
+        device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -1414,6 +1420,7 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         at: BANK_AT,
         owed: 0,
         prefill_reserve: PREFILL_IDLE,
+        device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -1578,6 +1585,7 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         at: BANK_AT,
         owed: 0,
         prefill_reserve: PREFILL_IDLE,
+        device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -1739,6 +1747,7 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         at: BANK_AT,
         owed: 0,
         prefill_reserve: 0,
+            device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -1764,6 +1773,7 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         at: BANK_AT,
         owed: 0,
         prefill_reserve: required_prefill,
+        device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -2238,6 +2248,7 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
             at: BANK_AT,
             owed: 0,
             prefill_reserve: PREFILL_IDLE,
+        device_headroom: None,
             shape: bank_shape,
             charge: Box::new(charge),
         }];
@@ -2343,6 +2354,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
             at: slots,
             owed: 0,
             prefill_reserve: 0,
+            device_headroom: None,
             shape,
             charge: Box::new(|s| s * SLOT_BYTES),
         }];
@@ -2506,6 +2518,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         at: FLOOR_SLOTS,
         owed: 0,
         prefill_reserve: 0,
+            device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -2541,6 +2554,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         at: FLOOR_SLOTS + 2,
         owed: 0,
         prefill_reserve: 0,
+            device_headroom: None,
         shape: bank_shape,
         charge: Box::new(charge),
     }];
@@ -2550,4 +2564,204 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         "parked-drafter growth reserve must leave hold_room untouched and never spuriously shrink held slots"
     );
     drop(bank_cache);
+}
+
+/// Regression for issue #402: on a discrete GPU with a linked host tier,
+/// `derive` must reserve unallocated `prefill_idle_host_bytes` against BOTH the
+/// `HostRam` ledger (`pinned_grow_room`) and any separate driver-bounded
+/// host-tier heap (`device_headroom.available`, e.g. Vulkan Heap 1 / WDDM
+/// shared GPU memory), avoid double-subtracting once `CacheKind::GraphSlots`
+/// physically holds the prompt-group host bytes, and shrink cleanly when
+/// `device_headroom.excess` exceeds a host block (tightening Heap 1 budget).
+#[test]
+fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_excess() {
+    use crate::memory::ledger::{CacheKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample};
+    use seismic::HostTierHeadroom;
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const HOST_SLOT: u64 = 64 * MIB;
+    const CEILING: u64 = 256;
+    const PREFILL_HOST: u64 = 256 * MIB;
+
+    let lag = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
+    let scope = Ledgers::new();
+    let start = Instant::now();
+    let host_sample = |at: Instant| seismic::HostSample {
+        at,
+        page_bytes: 4096,
+        total: 32 * GIB,
+        supply: seismic::Supply {
+            free_beyond_target: (24 * GIB) as i64,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 128 * MIB,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 0, own: Some(0) },
+        evicted_anon: 0,
+        own_reclaimed: None,
+        wired: None,
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: None,
+        lag,
+    };
+    let own_grant = DeviceGrant::Own {
+        capacity: 4 * GIB,
+        free: 2 * GIB,
+        cache_reserve: 0,
+        pressure_cache_reserve: false,
+    };
+    let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
+    let s0 = Sample::scripted(scope.changes(), host_sample(start));
+    let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape).read_granted(&s0, own_grant);
+    let _host_pool = ledgers
+        .host()
+        .pool_block(PoolClass::Records, NonZeroU64::new(HOST_SLOT).unwrap());
+    let at1 = start + Duration::from_secs(1);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at1)), own_grant);
+
+    // Hold 100 host slots (6.4 GiB) on the host ledger.
+    let held_slots = 100u64;
+    let host_bank = ledgers
+        .host()
+        .cached(CacheKind::Bank, held_slots * HOST_SLOT)
+        .expect("host bank cache fits");
+    let host_shape = BankShape::host(HOST_SLOT, CEILING, CEILING, false);
+    let charge = |slots: u64| slots * HOST_SLOT;
+
+    // 1. Vulkan Heap 1 has 300 MiB available: without `prefill_reserve` that
+    //    would grow 100 -> 104 (+256 MiB, leaving only 44 MiB on Heap 1). With
+    //    `prefill_reserve = 256 MiB`, only 44 MiB (< 1 host slot) remains for
+    //    growth so the host tier stays at 100 slots, preserving >= 256 MiB on
+    //    Heap 1 for prompt-group opening!
+    let targets_with_prefill = [HoldingTarget {
+        holding: BankHolding::Host,
+        tier: BankTier::Host,
+        at: held_slots,
+        owed: 0,
+        prefill_reserve: PREFILL_HOST,
+        device_headroom: Some(HostTierHeadroom {
+            available: 300 * MIB,
+            excess: 0,
+        }),
+        shape: host_shape,
+        charge: Box::new(charge),
+    }];
+    assert_eq!(
+        derive(&ledgers, &targets_with_prefill)[0].1,
+        held_slots,
+        "host tier must not grow into unallocated prefill_idle_host_bytes on Vulkan Heap 1"
+    );
+
+    // 2. When Heap 1 has 400 MiB available beside 256 MiB prefill reserve,
+    //    400 - 256 = 144 MiB admits +2 slots (100 -> 102), still leaving
+    //    >= 272 MiB (>= 256 MiB) on Heap 1.
+    let targets_with_surplus = [HoldingTarget {
+        holding: BankHolding::Host,
+        tier: BankTier::Host,
+        at: held_slots,
+        owed: 0,
+        prefill_reserve: PREFILL_HOST,
+        device_headroom: Some(HostTierHeadroom {
+            available: 400 * MIB,
+            excess: 0,
+        }),
+        shape: host_shape,
+        charge: Box::new(charge),
+    }];
+    assert_eq!(
+        derive(&ledgers, &targets_with_surplus)[0].1,
+        held_slots + 2,
+        "surplus above prefill_idle_host_bytes must still allow host tier growth"
+    );
+
+    // 3. Once `CacheKind::GraphSlots` physically holds `PREFILL_HOST` on the
+    //    host ledger:
+    //    - while unvalued (yielding to bank), `unallocated_prefill` remains
+    //      `PREFILL_HOST` so bank growth cannot evict GraphSlots and drain Heap 1;
+    //    - once valued above Bank (`!graph_slots_yield_to_bank()`),
+    //      `unallocated_prefill` drops to 0 so `device_headroom.available = 140 MiB`
+    //      (which already reflects the warm GraphSlots blocks on Heap 1) is not
+    //      double-subtracted.
+    let gs = ledgers
+        .host()
+        .cached(CacheKind::GraphSlots, PREFILL_HOST)
+        .expect("graph slots cache fits");
+    let targets_warm_gs = [HoldingTarget {
+        holding: BankHolding::Host,
+        tier: BankTier::Host,
+        at: held_slots,
+        owed: 0,
+        prefill_reserve: PREFILL_HOST,
+        device_headroom: Some(HostTierHeadroom {
+            available: 140 * MIB,
+            excess: 0,
+        }),
+        shape: host_shape,
+        charge: Box::new(charge),
+    }];
+    assert!(ledgers.host().estimate().graph_slots_yield_to_bank());
+    assert_eq!(
+        derive(&ledgers, &targets_warm_gs)[0].1,
+        held_slots,
+        "yielding GraphSlots must still withhold prefill_idle_host_bytes"
+    );
+    host_bank.value(crate::memory::ledger::Value::per_byte(1.0, NonZeroU64::new(1).unwrap()));
+    gs.value(crate::memory::ledger::Value::per_byte(2.0, NonZeroU64::new(1).unwrap()));
+    let at2 = start + Duration::from_secs(2);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at2)), own_grant);
+    let at3 = start + Duration::from_secs(3);
+    ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at3)), own_grant);
+    assert!(!ledgers.host().estimate().graph_slots_yield_to_bank());
+    assert_eq!(
+        derive(&ledgers, &targets_warm_gs)[0].1,
+        held_slots + 2,
+        "warm non-yielding GraphSlots must not double-subtract prefill_idle_host_bytes"
+    );
+    drop(gs);
+
+    // 4. When external pressure tightens Vulkan Heap 1 below current usage +
+    //    submit_reserve (`excess = 256 MiB >= HOST_SLOT`), `derive` shrinks
+    //    the host tier cleanly by 4 slots (100 -> 96) instead of pinning it at
+    //    `host`! Sub-block jitter (`excess = 32 MiB < HOST_SLOT`) does not thrash.
+    let targets_jitter = [HoldingTarget {
+        holding: BankHolding::Host,
+        tier: BankTier::Host,
+        at: held_slots,
+        owed: 0,
+        prefill_reserve: PREFILL_HOST,
+        device_headroom: Some(HostTierHeadroom {
+            available: 0,
+            excess: 32 * MIB,
+        }),
+        shape: host_shape,
+        charge: Box::new(charge),
+    }];
+    assert_eq!(
+        derive(&ledgers, &targets_jitter)[0].1,
+        held_slots,
+        "sub-block Heap 1 excess must not cause shrink thrashing"
+    );
+    let targets_tightened = [HoldingTarget {
+        holding: BankHolding::Host,
+        tier: BankTier::Host,
+        at: held_slots,
+        owed: 0,
+        prefill_reserve: PREFILL_HOST,
+        device_headroom: Some(HostTierHeadroom {
+            available: 0,
+            excess: 256 * MIB,
+        }),
+        shape: host_shape,
+        charge: Box::new(charge),
+    }];
+    assert_eq!(
+        derive(&ledgers, &targets_tightened)[0].1,
+        held_slots - 4,
+        "tightened Heap 1 budget (excess >= host_block) must shrink host tier"
+    );
+    drop(host_bank);
 }

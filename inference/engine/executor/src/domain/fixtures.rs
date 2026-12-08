@@ -1721,6 +1721,7 @@ impl ElasticBank for FakeBank {
             at,
             owed: self.cache.owed(crate::BankHolding::Experts, at.saturating_sub(1) * unit),
             prefill_reserve: 0,
+            device_headroom: None,
             shape: BankShape::new(unit, 1, rows, rows),
             charge: Box::new(move |slots| slots * unit),
         }];
@@ -1731,6 +1732,7 @@ impl ElasticBank for FakeBank {
                 at: self.host.load(std::sync::atomic::Ordering::Relaxed),
                 owed: self.cache.owed(crate::BankHolding::Host, self.host.load(std::sync::atomic::Ordering::Relaxed)),
                 prefill_reserve: 0,
+                device_headroom: None,
                 shape: BankShape::new(1, 0, self.host_ceiling, self.host_ceiling),
                 charge: Box::new(|slots| slots),
             });

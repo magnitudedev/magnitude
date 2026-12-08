@@ -706,6 +706,19 @@ impl Estimate {
         self.read.ceiling.is_none() && self.read.grant.is_some() && self.read.cache_reserve > 0
     }
 
+    /// Portion of `planned_prefill_reserve` not yet physically held in
+    /// non-yielding `CacheKind::GraphSlots` on this store. Shared single owner
+    /// across unwired UMA bank admission (`unwired_uma_incremental_headroom`)
+    /// and discrete pinned host-tier admission (`clamped_host_slots`,
+    /// `begin_host_backing`, `host_guard`, `derive`, `pinned_bank_growth_room`).
+    pub fn unallocated_prefill_reserve(&self, planned_prefill_reserve: u64) -> u64 {
+        if self.graph_slots_yield_to_bank() {
+            planned_prefill_reserve
+        } else {
+            planned_prefill_reserve.saturating_sub(self.cache_of(CacheKind::GraphSlots))
+        }
+    }
+
     /// Single-owner unwired-UMA HostRam-ledger admission calculation for
     /// optional bank growth across load import (`unwired_uma_import_room`),
     /// runtime derivation (`unwired_uma_grow_room`), and per-OS-block growth
@@ -741,11 +754,7 @@ impl Estimate {
             .held_now()
             .saturating_sub(self.allocated)
             .saturating_sub(self_reserved_unbacked);
-        let unallocated_prefill = if self.graph_slots_yield_to_bank() {
-            planned_prefill_reserve
-        } else {
-            planned_prefill_reserve.saturating_sub(self.cache_of(CacheKind::GraphSlots))
-        };
+        let unallocated_prefill = self.unallocated_prefill_reserve(planned_prefill_reserve);
         let demand = competing_unbacked
             .saturating_add(unallocated_prefill)
             .saturating_add(remaining_non_bank_load);
@@ -1000,14 +1009,26 @@ impl Estimate {
     /// Additional admissible bytes available to pinned host-tier bank growth
     /// above current bank/table/bank-spare holdings if `reclaimed_cache` bytes
     /// of non-bank cache (`GraphSlots`) were evicted, matching
-    /// [`Self::pinned_grow_room`].
-    pub fn pinned_bank_growth_room(&self, reclaimed_cache: u64) -> u64 {
+    /// [`Self::pinned_grow_room`] and preserving unallocated `prefill_reserve`.
+    pub fn pinned_bank_growth_room(
+        &self,
+        reclaimed_cache: u64,
+        evicts_graph_slots: bool,
+        prefill_reserve: u64,
+    ) -> u64 {
         if !self.read.grows {
             return 0;
         }
         let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         let rise = self.read.rise.max(self.read.peak_rise);
-        self.room_in_with(self.pinned_budget(), rise, reclaimed_cache).saturating_sub(held)
+        let unallocated_prefill = if evicts_graph_slots {
+            prefill_reserve
+        } else {
+            self.unallocated_prefill_reserve(prefill_reserve)
+        };
+        self.room_in_with(self.pinned_budget(), rise, reclaimed_cache)
+            .saturating_sub(unallocated_prefill)
+            .saturating_sub(held)
     }
 
     /// Least physical release (whole multiples of `release_unit`, capped at

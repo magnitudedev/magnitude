@@ -147,7 +147,8 @@ impl DomainError {
     /// Classify a `seismic::ExecutionError` capacity or allocation refusal into
     /// a typed [`CapacityError`] targeting the store that refused it:
     /// [`ResourceKind::HostStaging`] when a split-store device's driver
-    /// reported [`seismic::RefusalReading::Host`], else
+    /// reported [`seismic::RefusalReading::Host`] or a non-device-local shared
+    /// heap reserve refusal ([`seismic::RefusalReading::HeapReserve`]), else
     /// [`ResourceKind::DeviceMemory`].
     pub(crate) fn execution_capacity_refusal(
         execution: &seismic::ExecutionError,
@@ -159,7 +160,8 @@ impl DomainError {
             && matches!(
                 execution,
                 seismic::ExecutionError::DeviceRefused {
-                    reading: seismic::RefusalReading::Host,
+                    reading: seismic::RefusalReading::Host
+                        | seismic::RefusalReading::HeapReserve { .. },
                     ..
                 }
             );

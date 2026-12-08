@@ -559,6 +559,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         at: 100,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -568,6 +569,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         at: 146,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 0, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -669,6 +671,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
         at: 57,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -678,6 +681,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
         at: 98,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 0, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -780,6 +784,7 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
         at: 64,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -789,6 +794,7 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
         at: 1,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 1, 8, 8),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -881,6 +887,7 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
         at: 64,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -1012,6 +1019,7 @@ fn host_growth_defers_while_serving_without_starving_experts_or_poisoning_launch
         at: 58,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -1021,6 +1029,7 @@ fn host_growth_defers_while_serving_without_starving_experts_or_poisoning_launch
         at: 340,
         owed: 0,
         prefill_reserve: 0,
+        device_headroom: None,
         shape: BankShape::new(block_bytes, 0, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };

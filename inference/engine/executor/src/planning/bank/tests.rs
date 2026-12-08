@@ -305,6 +305,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         pass_chunk_div: 1,
         pass_experts_shared: false,
         prefill_idle_class_bytes: 0,
+        prefill_idle_host_bytes: 0,
         flights: FlightDepth::PIPELINED,
         tables: Vec::new(),
         sites: BankSites::Unadmitted,
