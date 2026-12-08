@@ -1411,8 +1411,18 @@ impl DirectModule {
             &[],
             vk::PipelineCreateFlags::empty(),
             |vulkan, cache| {
-                unsafe { vulkan.get_pipeline_cache_data(cache) }
-                    .map_err(|error| toolchain(format!("vkGetPipelineCacheData failed: {error}")))
+                crate::instance::enumerate_bounded::<usize, u8>(
+                    "vkGetPipelineCacheData",
+                    |count, data| unsafe {
+                        (vulkan.fp_v1_0().get_pipeline_cache_data)(
+                            vulkan.handle(),
+                            cache,
+                            count,
+                            data.cast(),
+                        )
+                    },
+                )
+                .map_err(|error| toolchain(format!("vkGetPipelineCacheData failed: {error}")))
             },
         )?
         .expect("a creation that may compile never reports that it would have to");
@@ -1622,9 +1632,21 @@ impl DirectModule {
         let text = |raw: Result<&std::ffi::CStr, _>| {
             raw.expect("the driver null-terminates a pipeline executable's text").to_string_lossy().into_owned()
         };
-        let properties = unsafe {
-            executables.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(pipeline))
-        }
+        let pipeline_info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+        let properties = crate::instance::enumerate_bounded::<
+            u32,
+            vk::PipelineExecutablePropertiesKHR<'static>,
+        >(
+            "vkGetPipelineExecutablePropertiesKHR",
+            |count, data| unsafe {
+                (executables.fp().get_pipeline_executable_properties_khr)(
+                    executables.device(),
+                    &pipeline_info,
+                    count,
+                    data,
+                )
+            },
+        )
         .map_err(failed)?;
         let several = properties.len() > 1;
         let mut statistics = Vec::new();
@@ -1632,7 +1654,22 @@ impl DirectModule {
             let prefix = if several { format!("{}: ", text(executable.name_as_c_str())) } else { String::new() };
             let index = u32::try_from(index).expect("a pipeline's executables are counted in u32");
             let info = vk::PipelineExecutableInfoKHR::default().pipeline(pipeline).executable_index(index);
-            for statistic in unsafe { executables.get_pipeline_executable_statistics(&info) }.map_err(failed)? {
+            let executable_stats = crate::instance::enumerate_bounded::<
+                u32,
+                vk::PipelineExecutableStatisticKHR<'static>,
+            >(
+                "vkGetPipelineExecutableStatisticsKHR",
+                |count, data| unsafe {
+                    (executables.fp().get_pipeline_executable_statistics_khr)(
+                        executables.device(),
+                        &info,
+                        count,
+                        data,
+                    )
+                },
+            )
+            .map_err(failed)?;
+            for statistic in executable_stats {
                 // SAFETY: `format` names the union's member the driver wrote.
                 let value = unsafe {
                     match statistic.format {

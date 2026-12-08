@@ -766,20 +766,75 @@ fn text(raw: &[std::ffi::c_char]) -> String {
         .into_owned()
 }
 
+/// Whether a Vulkan `apiVersion` meets the Vulkan 1.3 floor required before
+/// chaining `VkPhysicalDeviceVulkan11*` / `12*` / `13*` structs onto `pNext`.
+fn supports_vulkan_1_3(api_version: u32) -> bool {
+    let major = vk::api_version_major(api_version);
+    let minor = vk::api_version_minor(api_version);
+    major > 1 || (major == 1 && minor >= 3)
+}
+
+/// Outcome of describing one physical device.
+pub(crate) enum Described {
+    /// A Vulkan 1.3+ physical device whose full properties and features were queried.
+    Device(Description),
+    /// A pre-Vulkan 1.3 physical device skipped after the Vulkan 1.0 base
+    /// property query so 1.1/1.2/1.3 `pNext` structs are never passed to it.
+    UnsupportedVersion { name: String, api_version: u32 },
+}
+
 /// Describe one physical device.
 pub(crate) fn describe(
     instance: &Arc<Instance>,
     physical: vk::PhysicalDevice,
-) -> Result<Description, LoaderError> {
+) -> Result<Described, LoaderError> {
     let raw = instance.raw();
-    let extensions = unsafe { raw.enumerate_device_extension_properties(physical) }
-        .map_err(|result| LoaderError::Call {
-            call: "vkEnumerateDeviceExtensionProperties",
-            result,
-        })?
-        .iter()
-        .map(|extension| text(&extension.extension_name))
-        .collect::<Vec<_>>();
+    // Query Vulkan 1.0 core properties first: valid on every Vulkan device and
+    // lets us reject pre-1.3 drivers before touching `vkGetPhysicalDeviceProperties2`
+    // or chaining Vulkan 1.1/1.2/1.3 `pNext` structs (which violates Vulkan
+    // valid usage on pre-1.3 devices).
+    let base = unsafe { raw.get_physical_device_properties(physical) };
+    let name = text(&base.device_name);
+    let api_major = vk::api_version_major(base.api_version);
+    let api_minor = vk::api_version_minor(base.api_version);
+    let api_patch = vk::api_version_patch(base.api_version);
+    tracing::debug!(
+        name = %name,
+        vendor_id = format_args!("{:#06x}", base.vendor_id),
+        device_id = format_args!("{:#06x}", base.device_id),
+        api_version = format_args!("{api_major}.{api_minor}.{api_patch}"),
+        "describing Vulkan physical device"
+    );
+    if !supports_vulkan_1_3(base.api_version) {
+        tracing::debug!(
+            name = %name,
+            api_version = format_args!("{api_major}.{api_minor}.{api_patch}"),
+            "skipping pre-Vulkan 1.3 physical device before querying 1.1/1.2/1.3 properties"
+        );
+        return Ok(Described::UnsupportedVersion {
+            name,
+            api_version: base.api_version,
+        });
+    }
+
+    let extensions = crate::instance::enumerate_bounded::<u32, vk::ExtensionProperties>(
+        "vkEnumerateDeviceExtensionProperties",
+        |count, data| unsafe {
+            (raw.fp_v1_0().enumerate_device_extension_properties)(
+                physical,
+                std::ptr::null(),
+                count,
+                data,
+            )
+        },
+    )
+    .map_err(|result| LoaderError::Call {
+        call: "vkEnumerateDeviceExtensionProperties",
+        result,
+    })?
+    .iter()
+    .map(|extension| text(&extension.extension_name))
+    .collect::<Vec<_>>();
     let has = |name: &CStr| {
         extensions
             .iter()
@@ -809,7 +864,6 @@ pub(crate) fn describe(
         properties = properties.push_next(&mut nv_sm);
     }
     unsafe { raw.get_physical_device_properties2(physical, &mut properties) };
-    let base = properties.properties;
 
     let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default();
     let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
@@ -931,7 +985,7 @@ pub(crate) fn describe(
     let queries_answer = seismic_lang::device::vulkan::describe(&queried, &Probed::default());
     let limits = base.limits;
     let info = DeviceInfo {
-        name: text(&base.device_name),
+        name,
         uuid: v11.device_uuid,
         vendor_id: base.vendor_id,
         device_id: base.device_id,
@@ -978,7 +1032,7 @@ pub(crate) fn describe(
         | vk::SubgroupFeatureFlags::CLUSTERED
         | vk::SubgroupFeatureFlags::QUAD;
     let requirements = [
-        ("Vulkan 1.3", vk::api_version_major(base.api_version) > 1 || vk::api_version_minor(base.api_version) >= 3),
+        ("Vulkan 1.3", supports_vulkan_1_3(base.api_version)),
         ("a compute queue with timestamps", queue_family.is_some()),
         ("bufferDeviceAddress", on(f12.buffer_device_address)),
         ("shaderInt64", on(core.shader_int64)),
@@ -1025,11 +1079,18 @@ pub(crate) fn describe(
         Some((missing, _)) => Err(format!("missing {missing}")),
         None => queries_answer.map(|_| ()).map_err(|unanswered| unanswered.to_string()),
     };
-    Ok(Description {
+    tracing::debug!(
+        name = %info.name,
+        extensions = extensions.len(),
+        floor_ok = floor.is_ok(),
+        floor_err = floor.as_ref().err().map(String::as_str),
+        "described Vulkan physical device"
+    );
+    Ok(Described::Device(Description {
         handle: DeviceHandle { instance: instance.clone(), physical },
         info,
         floor,
-    })
+    }))
 }
 
 /// Select the primary compute queue family and optional side transfer/zeroing
@@ -1107,7 +1168,17 @@ pub(crate) fn memory_layout(properties: &vk::PhysicalDeviceMemoryProperties) -> 
 /// as 16x16x32.)
 fn matrix_shapes(instance: &Instance, physical: vk::PhysicalDevice) -> bool {
     let loader = ash::khr::cooperative_matrix::Instance::new(instance.entry(), instance.raw());
-    let supported = match unsafe { loader.get_physical_device_cooperative_matrix_properties(physical) } {
+    let supported = match crate::instance::enumerate_bounded::<
+        u32,
+        vk::CooperativeMatrixPropertiesKHR<'static>,
+    >(
+        "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
+        |count, data| unsafe {
+            (loader.fp().get_physical_device_cooperative_matrix_properties_khr)(
+                physical, count, data,
+            )
+        },
+    ) {
         Ok(shapes) => Some(shapes.iter().any(|shape| {
             shape.scope == vk::ScopeKHR::SUBGROUP
                 && (shape.m_size, shape.n_size, shape.k_size) == (16, 16, 16)
@@ -1244,5 +1315,17 @@ mod tests {
         assert!(!properties.matrix.holds());
         assert!(!target.matrix);
         assert_eq!(properties.matrix.holds(), target.matrix);
+    }
+
+    #[test]
+    fn supports_vulkan_1_3_rejects_pre_1_3_versions() {
+        assert!(!supports_vulkan_1_3(0));
+        assert!(!supports_vulkan_1_3(vk::make_api_version(0, 1, 0, 0)));
+        assert!(!supports_vulkan_1_3(vk::make_api_version(0, 1, 1, 130)));
+        assert!(!supports_vulkan_1_3(vk::make_api_version(0, 1, 2, 200)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 3, 0)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 3, 280)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 4, 0)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 2, 0, 0)));
     }
 }

@@ -32,23 +32,38 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
         source: DiagnosticSource::Backend(BackendName::Cuda),
         message,
     };
+    tracing::debug!("querying CUDA device count");
     let count = match crate::device_count() {
         Ok(0) => {
+            tracing::debug!("no CUDA devices reported");
             diagnostics.push(Diagnostic::no_device(BackendName::Cuda));
             return Vec::new();
         }
-        Ok(count) => count,
+        Ok(count) => {
+            tracing::debug!(count, "enumerating CUDA devices");
+            count
+        }
         Err(error) => {
+            tracing::debug!(%error, "CUDA device count query failed");
             diagnostics.push(diagnostic(error.to_string()));
             return Vec::new();
         }
     };
     let mut described = Vec::new();
     for ordinal in 0..count {
+        tracing::debug!(ordinal, "describing CUDA device");
         match crate::describe(ordinal) {
-            Ok(descriptor) => described.push(descriptor),
+            Ok(descriptor) => {
+                tracing::debug!(
+                    ordinal,
+                    name = %descriptor.name,
+                    "described CUDA device"
+                );
+                described.push(descriptor);
+            }
             Err(error) => {
-                diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {error}")))
+                tracing::debug!(ordinal, %error, "failed to describe CUDA device");
+                diagnostics.push(diagnostic(format!("device ordinal {ordinal}: {error}")));
             }
         }
     }
@@ -96,6 +111,7 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
             Some(PciLocation { domain, bus, device }),
         ));
     }
+    tracing::debug!(device_count = reports.len(), "described CUDA topology");
     reports
 }
 

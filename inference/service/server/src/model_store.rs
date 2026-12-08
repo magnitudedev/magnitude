@@ -68,9 +68,11 @@ pub async fn open_served_store(config: InventoryConfig) -> anyhow::Result<Served
             .context("failed to initialize model inventory")?,
     );
     let served = store.served_paths();
+    tracing::debug!(served_paths = served.len(), "starting startup device discovery");
     let devices = magnitude_service_utils::blocking::run(move || Devices::discover(&served))
         .await
         .context("device discovery failed")?;
+    tracing::debug!("finished startup device discovery");
     let volumes = magnitude_service_utils::blocking::run(move || {
         let mut volumes = ServedVolumes::new(reserves);
         volumes.tag(&model_store, HardwareVolumeRole::ModelStore)?;

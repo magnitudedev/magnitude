@@ -63,18 +63,32 @@ fn heaps(layout: &crate::MemoryLayout, budgets: Option<&[crate::HeapBudget]>) ->
 pub fn describe(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<(VulkanReport, DeviceHandle, Option<PciLocation>)> {
-    match crate::discover() {
+    tracing::debug!("describing Vulkan topology");
+    match crate::discover_reported() {
         Err(error) => {
+            tracing::debug!(%error, "Vulkan discovery unavailable");
             diagnostics.push(Diagnostic {
                 source: DiagnosticSource::Backend(BackendName::Vulkan),
                 message: error.to_string(),
             });
             Vec::new()
         }
-        Ok(descriptions) => {
-            if descriptions.is_empty() {
+        Ok((descriptions, skipped)) => {
+            let skipped_count = skipped.len();
+            for message in skipped {
+                diagnostics.push(Diagnostic {
+                    source: DiagnosticSource::Backend(BackendName::Vulkan),
+                    message,
+                });
+            }
+            if descriptions.is_empty() && skipped_count == 0 {
                 diagnostics.push(Diagnostic::no_device(BackendName::Vulkan));
             }
+            tracing::debug!(
+                device_count = descriptions.len(),
+                skipped_count,
+                "described Vulkan topology"
+            );
             descriptions
                 .iter()
                 .map(|description| {

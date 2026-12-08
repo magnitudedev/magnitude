@@ -1333,20 +1333,14 @@ impl Device {
     }
 
     fn create_device(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
-        let instance = crate::instance::instance().map_err(OpenError::Loader)?;
-        let description = instance
-            .physical_devices()
-            .map_err(OpenError::Loader)?
-            .into_iter()
-            .map(|physical| device_info::describe(&instance, physical))
-            .collect::<Result<Vec<_>, _>>()
+        let description = crate::discover()
             .map_err(OpenError::Loader)?
             .into_iter()
             .find(|description| description.info.uuid == uuid)
             .ok_or(OpenError::Missing)?;
         let properties = description.properties(probed).map_err(OpenError::Floor)?;
         let Description { handle, info, .. } = description;
-        let inner = Arc::new(Inner::create(instance, handle.physical, info, properties)?);
+        let inner = Arc::new(Inner::create(handle.instance, handle.physical, info, properties)?);
         // The logical device's tables are written once, before it is
         // registered: no other open finds it until they are.
         let device = Self::opening(inner, stores)?;

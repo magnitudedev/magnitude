@@ -56,6 +56,10 @@ impl ServingDevice {
         devices: &Devices,
         preference: Option<&SetHardwareDevicesRequest>,
     ) -> Result<Self, SelectionError> {
+        tracing::debug!(
+            has_preference = preference.is_some(),
+            "selecting serving device from discovered topology"
+        );
         let topology = devices.topology();
         let (mode, active) = match preference {
             Some(pref) if pref.mode == DeviceSelectionMode::Custom && !pref.device_ids.is_empty() => {
@@ -241,6 +245,11 @@ pub fn assessment_structure(
     serving: &ServingDevice,
     kernels: Option<&std::path::Path>,
 ) -> anyhow::Result<AssessmentStructure> {
+    tracing::debug!(
+        device = %serving.selector(),
+        device_count = serving.active_selectors().len(),
+        "establishing assessment structure"
+    );
     let structure = AssessmentStructure::discover_selection(
         devices,
         serving.device_selection(),
