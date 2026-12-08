@@ -423,6 +423,9 @@ const INTEGER_DIVISION: [(u32, &str); 5] = [
 
 /// `OpConvertFToU`, `OpConvertFToS`.
 const FLOAT_TO_INTEGER: [(u32, &str); 2] = [(109, "OpConvertFToU"), (110, "OpConvertFToS")];
+/// `OpConvertUToF`: NVIDIA R570 miscompiles 8-bit unsigned-to-float conversions
+/// (`u8` / `u8vec*`) as signed when `RoundingModeRTE 32` is declared.
+const OP_CONVERT_U_TO_F: u32 = 112;
 
 const STORAGE_PRIVATE: u32 = 6;
 const STORAGE_FUNCTION: u32 = 7;
@@ -465,6 +468,8 @@ struct Declarations<'a> {
     parameters: HashMap<u32, (u32, usize)>,
     /// (Function, position) → the arguments its calls pass there.
     arguments: HashMap<(u32, usize), Vec<u32>>,
+    /// Integer scalar/vector SSA value → its bit width.
+    int_value_widths: HashMap<u32, u32>,
 }
 
 impl<'a> Declarations<'a> {
@@ -481,12 +486,20 @@ impl<'a> Declarations<'a> {
             values: HashMap::new(),
             parameters: HashMap::new(),
             arguments: HashMap::new(),
+            int_value_widths: HashMap::new(),
         };
         let mut function = (0, 0);
+        let mut in_function = false;
         for instruction in instructions {
             let words = &module[instruction.start..instruction.start + instruction.words];
             match instruction.opcode {
-                OP_FUNCTION => function = (words[2], 0),
+                OP_FUNCTION => {
+                    function = (words[2], 0);
+                    in_function = true;
+                }
+                OP_FUNCTION_END => {
+                    in_function = false;
+                }
                 OP_FUNCTION_PARAMETER => {
                     declarations.parameters.insert(words[2], function);
                     function.1 += 1;
@@ -528,6 +541,18 @@ impl<'a> Declarations<'a> {
             if POINTERS.contains(&instruction.opcode) {
                 declarations.pointer_types.insert(words[2], words[1]);
             }
+            let typed_value = words.len() > 2
+                && (in_function
+                    || matches!(
+                        instruction.opcode,
+                        OP_UNDEF | OP_CONSTANT | OP_CONSTANT_COMPOSITE | OP_CONSTANT_NULL
+                    )
+                    || SPEC_CONSTANTS.contains(&instruction.opcode));
+            if typed_value {
+                if let Some(width) = declarations.int_width(words[1]) {
+                    declarations.int_value_widths.insert(words[2], width);
+                }
+            }
             if matches!(
                 instruction.opcode,
                 OP_CONSTANT_TRUE
@@ -552,6 +577,11 @@ impl<'a> Declarations<'a> {
             .get(&ty)
             .map_or(ty, |(component, _)| *component);
         self.int_widths.get(&component).copied()
+    }
+
+    /// The integer element bit width of an SSA value, when it is an integer scalar or vector.
+    fn int_value_width(&self, id: u32) -> Option<u32> {
+        self.int_value_widths.get(&id).copied()
     }
 
     /// The value of `id` if it is a constant, through copies and the
@@ -732,6 +762,11 @@ pub fn contract(module: &[u32]) -> Result<Vec<Violation>, MalformedModule> {
             }
             OP_STORE if declarations.per_invocation(words[1]) && declarations.table(words[2]) => {
                 Some("constant table stored to per-invocation storage".to_owned())
+            }
+            OP_CONVERT_U_TO_F
+                if words.len() > 3 && declarations.int_value_width(words[3]) == Some(8) =>
+            {
+                Some("8-bit unsigned OpConvertUToF (NVIDIA R570 miscompiles as signed under RoundingModeRTE 32)".to_owned())
             }
             opcode => INTEGER_DIVISION
                 .iter()

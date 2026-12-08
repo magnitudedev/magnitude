@@ -20,7 +20,7 @@ use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 4;
+pub const REVISION: u32 = 5;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.

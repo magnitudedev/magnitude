@@ -706,8 +706,11 @@ void packets_detail_split_low1(uint field, out uint even, out uint odd) {
 // values, the latter in logic and adds at their full rate where conversions
 // take a quarter (NVIDIA).
 vec4 packets_detail_unsigned_bytes(uint word, const bool arithmetic) {
+    // Avoid `vec4(unpack8(word))` (`OpConvertUToF` on `u8vec4`): NVIDIA R570
+    // miscompiles 8-bit unsigned-to-float conversion as signed when
+    // `RoundingModeRTE 32` is declared.
     if (!arithmetic)
-        return vec4(unpack8(word));
+        return vec4((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu);
     return uintBitsToFloat(((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - 8388608.0;
 }
 
