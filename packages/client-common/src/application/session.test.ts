@@ -194,6 +194,20 @@ describe("host actions", () => {
     }), { current: "Pending" }, models)
   })
 
+  it("navigates and persists completion even when the caller unmounts immediately after dismissing onboarding", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(ready))
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      expect(registry.get(session.page)).toBe("chat")
+      // Mirror OnboardingScreen unmounting immediately when onboardingPending flips false.
+      const unmount = registry.mount(session.completeOnboarding)
+      registry.set(session.completeOnboarding, { download: Option.none(), destination: "models" })
+      unmount()
+      yield* Effect.sleep("20 millis")
+      expect(registry.get(session.onboardingPending)).toEqual(Option.some(false))
+      expect(registry.get(session.page)).toBe("models")
+    }), { current: "Pending" }, models)
+  })
+
   it("starts on Chat until the service answers, and stays there if it never does", () => withSession([], (session, registry) => Effect.gen(function* () {
     expect(registry.get(session.onboardingPending)).toEqual(Option.some(false))
     yield* Effect.sleep("20 millis")

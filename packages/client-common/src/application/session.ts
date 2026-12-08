@@ -112,19 +112,21 @@ const makeApplicationSession = Effect.gen(function* () {
     | Option.Option<ModelId>
     | { readonly download: Option.Option<ModelId>; readonly destination: "models" | "explore" }
 
-  const completeOnboarding = Atom.fn((completion: OnboardingCompletion) => {
+  const completeOnboarding = Atom.keepAlive(Atom.fn((completion: OnboardingCompletion) => {
     const download = Option.isOption(completion) ? completion : completion.download
     const destination = Option.isOption(completion) ? undefined : completion.destination
-    return Effect.sync(() => registry.set(onboardingDismissed, true)).pipe(
-      Effect.zipRight(Mutation.execute(effectQuery.Configuration.CompleteOnboarding, {}).pipe(provideRegistry)),
-      Effect.zipRight(Effect.sync(() => registry.set(onboardingDownload, download))),
+    return Effect.sync(() => {
+      registry.set(onboardingDismissed, true)
+      registry.set(onboardingDownload, download)
+    }).pipe(
       Effect.zipRight(Effect.suspend(() => destination === "explore"
         ? requestAddModel({ _tag: "Search", query: "" })
         : destination === "models"
           ? navigate("models")
           : navigate(Option.getOrElse(landing(registry.get(models.state)), (): ApplicationPage => "chat")))),
+      Effect.zipRight(Mutation.execute(effectQuery.Configuration.CompleteOnboarding, {}).pipe(provideRegistry, Effect.ignore)),
     )
-  })
+  }))
   yield* Registry.toStream(registry, onboardingDownload).pipe(
     Stream.filterMap((download) => download),
     Stream.flatMap((modelId) => Registry.toStream(registry, models.state).pipe(
