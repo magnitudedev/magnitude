@@ -208,12 +208,24 @@ fn linux_has_connected_drm_display() -> bool {
     false
 }
 
+/// Cost-tracking identity of a Vulkan launch: its pipeline and grid plus
+/// whether it belongs to a multi-round (`repeat (ROUNDS)` with `ROUNDS > 1`)
+/// dispatch. Isolating `repeating` ensures a short-context `ROUNDS == 1` call
+/// (e.g. `m512-c0` during tuning or short-prompt serving) never teaches a tiny
+/// time estimate to a long-context `ROUNDS > 1` call sharing the same pipeline
+/// and grid, which would otherwise pack too many rounds into one submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CostKey {
+    launch: LaunchKind,
+    repeating: bool,
+}
+
 /// A device's recorded graphs of sealed-plan submissions, and the measured
 /// device time of each launch kind they run.
 #[derive(Default)]
 pub(crate) struct VulkanReplays {
     graphs: Replays<Divided>,
-    costs: Arc<LaunchCosts<LaunchKind>>,
+    costs: Arc<LaunchCosts<CostKey>>,
     placement: Mutex<PlacementScratch>,
 }
 
@@ -275,7 +287,7 @@ impl super::graph_replays::RecordedGraph for Divided {
 }
 
 struct Divided {
-    launches: Vec<LaunchKind>,
+    launches: Vec<CostKey>,
     /// ASAP hazard-level schedule of the segment's launches (in recorded order).
     schedule: Vec<LevelLaunch>,
     /// The marks the graph holds, each the scheduled launch it precedes, in order.
@@ -298,7 +310,7 @@ struct Divided {
 /// graph's marks among them, each with the segment it follows.
 struct Part {
     launches: Range<usize>,
-    kinds: Vec<(LaunchKind, u32)>,
+    kinds: Vec<(CostKey, u32)>,
     segments: Range<usize>,
     marks: Vec<(usize, usize)>,
 }
@@ -464,8 +476,11 @@ pub(super) fn encode(
         let marks_in: Vec<usize> = keys.marks(&graphed[index]).collect();
         let (schedule, marks) = hazard::schedule_calls(list, graphed[index].clone(), &encoded, &marks_in);
         let mut launches = Vec::with_capacity(schedule.len());
-        each_scheduled_launch(list, graphed[index].start, &schedule, |launch, _| {
-            launches.push(launch.kind());
+        each_scheduled_launch(list, graphed[index].start, &schedule, |launch, repeating, _| {
+            launches.push(CostKey {
+                launch: launch.kind(),
+                repeating,
+            });
             Ok(())
         })?;
         Ok(Divided {
@@ -504,7 +519,7 @@ pub(super) fn encode(
                             let mut rebind = None;
                             if std::mem::take(&mut divided.stale) {
                                 let mut blocks = Vec::with_capacity(divided.schedule.len());
-                                each_scheduled_launch(list, calls.start, &divided.schedule, |launch, _| {
+                                each_scheduled_launch(list, calls.start, &divided.schedule, |launch, _, _| {
                                     blocks.push(launch.argument_block());
                                     Ok(())
                                 })?;
@@ -557,7 +572,7 @@ impl Divided {
         device: &seismic_vulkan::Device,
         list: &impl DispatchList,
         calls_start: usize,
-        costs: &LaunchCosts<LaunchKind>,
+        costs: &LaunchCosts<CostKey>,
         indirect_deps: &[WeakDep],
     ) -> Result<bool, CallError> {
         let indirect_retired = self.indirect_deps.iter().any(|dep| dep.strong_count() == 0);
@@ -602,7 +617,7 @@ impl Divided {
         let mut builder = DirectGraphBuilder::new(device).map_err(CallError::Execution)?;
         let mut index = 0usize;
         let mut segment = 0usize;
-        each_scheduled_launch(list, calls_start, &self.schedule, |launch, barrier| {
+        each_scheduled_launch(list, calls_start, &self.schedule, |launch, _, barrier| {
             while ends[segment] <= index && segment + 1 < ends.len() {
                 segment += 1;
                 builder.segment()?;
@@ -849,10 +864,10 @@ fn fits_submission(queued: Option<f64>, estimate: Option<f64>) -> bool {
 /// the next part does not fit it, so the device starts on it at once.
 struct Queued<'a> {
     device: &'a seismic_vulkan::Device,
-    costs: &'a LaunchCosts<LaunchKind>,
+    costs: &'a LaunchCosts<CostKey>,
     /// Whether every batch is measured (the run is observed).
     observed: bool,
-    open: Option<(QueueBatch, Option<f64>, Vec<(LaunchKind, u32)>)>,
+    open: Option<(QueueBatch, Option<f64>, Vec<(CostKey, u32)>)>,
     /// Gates the next batch opened waits on.
     gates: Vec<TimelineOperation>,
     /// Device-signalled timeline semaphores the first batch opened waits on
@@ -860,18 +875,18 @@ struct Queued<'a> {
     /// owners until the waiting submission retires.
     device_waits: Vec<DeviceWait>,
     submissions: Issuing,
-    kinds: Vec<Vec<(LaunchKind, u32)>>,
+    kinds: Vec<Vec<(CostKey, u32)>>,
 }
 
 struct QueuedSubmissions {
     submissions: Issuing,
-    kinds: Vec<Vec<(LaunchKind, u32)>>,
+    kinds: Vec<Vec<(CostKey, u32)>>,
 }
 
 impl<'a> Queued<'a> {
     fn new(
         device: &'a seismic_vulkan::Device,
-        costs: &'a LaunchCosts<LaunchKind>,
+        costs: &'a LaunchCosts<CostKey>,
         observed: bool,
         device_waits: Vec<DeviceWait>,
     ) -> Self {
@@ -1066,8 +1081,8 @@ impl Drop for Issuing {
 
 /// What a completed submission teaches its device's launch costs.
 struct Feedback {
-    costs: Arc<LaunchCosts<LaunchKind>>,
-    kinds: Vec<Vec<(LaunchKind, u32)>>,
+    costs: Arc<LaunchCosts<CostKey>>,
+    kinds: Vec<Vec<(CostKey, u32)>>,
 }
 
 /// One unit of native work on Vulkan: either one or more compute queue
@@ -1095,17 +1110,21 @@ enum VulkanSubmissionKind {
 #[allow(clippy::too_many_arguments)]
 fn queue_ungraphed_launch<T: Timing>(
     launch: &DirectLaunch<'_>,
+    repeating: bool,
     barrier: bool,
-    costs: &LaunchCosts<LaunchKind>,
+    costs: &LaunchCosts<CostKey>,
     batch: &mut DirectBatch<T>,
     queued: &mut Option<f64>,
-    kinds: &mut Vec<(LaunchKind, u32)>,
-    batch_kinds: &mut Vec<Vec<(LaunchKind, u32)>>,
+    kinds: &mut Vec<(CostKey, u32)>,
+    batch_kinds: &mut Vec<Vec<(CostKey, u32)>>,
     submissions: &mut Issuing,
     new_batch: &mut impl FnMut() -> Result<DirectBatch<T>, ExecutionError>,
     wrap: &impl Fn(DirectSubmission<T>) -> QueueSubmission,
 ) -> Result<(), ExecutionError> {
-    let kind = launch.kind();
+    let kind = CostKey {
+        launch: launch.kind(),
+        repeating,
+    };
     let estimate = costs.estimate_one(kind);
     if !kinds.is_empty() && !fits_submission(*queued, estimate) {
         let next = new_batch()?;
@@ -1136,13 +1155,13 @@ fn encode_ungraphed<T: Timing>(
     repetitions: usize,
     segments: &[(Range<usize>, usize)],
     encoded: &[Vec<bool>],
-    costs: &LaunchCosts<LaunchKind>,
+    costs: &LaunchCosts<CostKey>,
     use_asap: bool,
     device_waits: &[DeviceWait],
     submissions: &mut Issuing,
     mut new_batch: impl FnMut() -> Result<DirectBatch<T>, ExecutionError>,
     wrap: impl Fn(DirectSubmission<T>) -> QueueSubmission,
-) -> Result<Vec<Vec<(LaunchKind, u32)>>, CallError> {
+) -> Result<Vec<Vec<(CostKey, u32)>>, CallError> {
     let mut batch = new_batch().map_err(CallError::Execution)?;
     for wait in device_waits {
         match &wait.owner {
@@ -1151,8 +1170,8 @@ fn encode_ungraphed<T: Timing>(
         }
     }
     let mut queued: Option<f64> = Some(0.0);
-    let mut kinds: Vec<(LaunchKind, u32)> = Vec::new();
-    let mut batch_kinds: Vec<Vec<(LaunchKind, u32)>> = Vec::new();
+    let mut kinds: Vec<(CostKey, u32)> = Vec::new();
+    let mut batch_kinds: Vec<Vec<(CostKey, u32)>> = Vec::new();
     let schedules: Vec<Vec<LevelLaunch>> = if use_asap {
         segments
             .iter()
@@ -1165,7 +1184,7 @@ fn encode_ungraphed<T: Timing>(
         for (seg_idx, (calls, boundary)) in segments.iter().enumerate() {
             if use_asap {
                 let mut first = true;
-                each_scheduled_launch(list, calls.start, &schedules[seg_idx], |launch, barrier| {
+                each_scheduled_launch(list, calls.start, &schedules[seg_idx], |launch, repeating, barrier| {
                     // The first launch of each segment/repetition must barrier
                     // against any earlier work already recorded in `batch`;
                     // `DirectBatch::launch_with_barrier` elides it when nothing
@@ -1173,6 +1192,7 @@ fn encode_ungraphed<T: Timing>(
                     let barrier = barrier || std::mem::take(&mut first);
                     queue_ungraphed_launch(
                         launch,
+                        repeating,
                         barrier,
                         costs,
                         &mut batch,
@@ -1186,8 +1206,9 @@ fn encode_ungraphed<T: Timing>(
                 })?;
             } else {
                 each_launch(list, calls.clone(), encoded, |launch| match launch {
-                    Some(launch) => queue_ungraphed_launch(
+                    Some((launch, repeating)) => queue_ungraphed_launch(
                         launch,
+                        repeating,
                         true,
                         costs,
                         &mut batch,
@@ -1772,12 +1793,13 @@ fn encoded_launch(
 }
 
 /// Visit every launch of `schedule` (with offsets relative to `base`) in
-/// scheduled order, passing whether a compute barrier must precede it.
+/// scheduled order, passing whether it belongs to a multi-round `repeat`
+/// dispatch (`rounds > 1`) and whether a compute barrier must precede it.
 fn each_scheduled_launch(
     list: &impl DispatchList,
     base: usize,
     schedule: &[LevelLaunch],
-    mut visit: impl FnMut(&DirectLaunch<'_>, bool) -> Result<(), ExecutionError>,
+    mut visit: impl FnMut(&DirectLaunch<'_>, bool, bool) -> Result<(), ExecutionError>,
 ) -> Result<(), CallError> {
     let mut buffers = Vec::new();
     let mut typed = Vec::new();
@@ -1810,7 +1832,7 @@ fn each_scheduled_launch(
             groups: launch.groups,
             grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
         };
-        visit(&direct, barrier).map_err(CallError::Execution)?;
+        visit(&direct, dispatch.rounds > 1, barrier).map_err(CallError::Execution)?;
     }
     Ok(())
 }
@@ -1821,7 +1843,7 @@ fn each_launch(
     list: &impl DispatchList,
     calls: Range<usize>,
     encoded: &[Vec<bool>],
-    mut visit: impl FnMut(Option<&DirectLaunch<'_>>) -> Result<(), ExecutionError>,
+    mut visit: impl FnMut(Option<(&DirectLaunch<'_>, bool)>) -> Result<(), ExecutionError>,
 ) -> Result<(), CallError> {
     let mut buffers = Vec::new();
     let mut typed = Vec::new();
@@ -1841,6 +1863,7 @@ fn each_launch(
             .kernel
             .scalar_slots()
             .map(|slots| (vulkan_buffer(slots), 0));
+        let repeating = dispatch.rounds > 1;
         for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
             let launch = encoded_launch(dispatch.launches[ordinal], encoded, index, ordinal).map(|launch| {
                 let (module, function) = launches.launch(ordinal);
@@ -1854,7 +1877,7 @@ fn each_launch(
                     grid: launch.grid.map(|buffer| typed[dispatch.kernel.argument(buffer)]),
                 }
             });
-            visit(launch.as_ref()).map_err(CallError::Execution)?;
+            visit(launch.as_ref().map(|launch| (launch, repeating))).map_err(CallError::Execution)?;
         }
     }
     Ok(())
@@ -2139,5 +2162,18 @@ mod tests {
             .err()
             .expect("non-Vulkan sync must be rejected");
         assert!(err.to_string().contains("not backed by a Vulkan timeline semaphore"));
+    }
+
+    #[test]
+    fn repeating_cost_key_isolates_single_round_from_multi_round_estimates() {
+        let costs = LaunchCosts::<(u64, bool)>::default();
+        let single = (1u64, false);
+        let repeating = (1u64, true);
+        // A fast single-round call (e.g. m512-c0) must not populate the cost
+        // estimate for multi-round calls sharing the same pipeline and grid.
+        costs.observe(&[(single, 1)], 0.002);
+        assert_eq!(costs.estimate_one(single), Some(0.002));
+        assert_eq!(costs.estimate_one(repeating), None);
+        assert!(!fits_submission_within(Some(0.002), costs.estimate_one(repeating), Some(0.1)));
     }
 }

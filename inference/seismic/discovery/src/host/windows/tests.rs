@@ -406,3 +406,46 @@ fn numa_nodes_come_from_the_relationship_the_build_knows() {
     assert_eq!(on(topology::NUMA_NODE_EX_BUILD), RelationNumaNodeEx);
     assert_eq!(on(26100), RelationNumaNodeEx);
 }
+
+#[test]
+fn retry_insufficient_buffer_succeeds_immediately_and_after_resize() {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    let insufficient = ERROR_INSUFFICIENT_BUFFER as i32;
+
+    let immediate = retry_insufficient_buffer("test_immediate", || Ok::<_, std::io::Error>(42u32));
+    assert_eq!(immediate.unwrap(), 42);
+
+    let mut attempts = 0usize;
+    let resized = retry_insufficient_buffer("test_resize", || {
+        attempts += 1;
+        if attempts < 3 {
+            Err(std::io::Error::from_raw_os_error(insufficient))
+        } else {
+            Ok(vec![1u16, 2u16])
+        }
+    });
+    assert_eq!(attempts, 3);
+    assert_eq!(resized.unwrap(), vec![1u16, 2u16]);
+
+    let mut err_attempts = 0usize;
+    let other_err = retry_insufficient_buffer("test_other_err", || {
+        err_attempts += 1;
+        Err::<(), _>(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+    });
+    assert_eq!(err_attempts, 1);
+    assert_eq!(other_err.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn retry_insufficient_buffer_terminates_on_persistent_error() {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    let insufficient = ERROR_INSUFFICIENT_BUFFER as i32;
+
+    let mut attempts = 0usize;
+    let result = retry_insufficient_buffer("test_spin", || {
+        attempts += 1;
+        Err::<(), _>(std::io::Error::from_raw_os_error(insufficient))
+    });
+    assert_eq!(attempts, MAX_BUFFER_ATTEMPTS);
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(insufficient));
+}

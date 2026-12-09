@@ -4,6 +4,7 @@ import { PreparedUpdateStore } from "../desktop-native/prepared-update"
 import type { MacExclusiveInstallationLease } from "../desktop-native/mac-update-lease"
 import { MacApplicationInstallation } from "../desktop-native/mac-update-installation"
 import { MacUpdateArchiveStager } from "../desktop-native/mac-update-staging"
+import { MAC_UPDATE_PERMISSION_DENIED_MESSAGE } from "../desktop-native/mac-update-filesystem"
 import { openMacUpdateWorkspace, MacUpdateInstallationBusy } from "../desktop-native/mac-update-workspace"
 
 const reconcilePreparation = (workspace: Option.Option.Value<Effect.Effect.Success<ReturnType<typeof openMacUpdateWorkspace>>>) => Effect.gen(function* () {
@@ -54,7 +55,10 @@ export const completeMacPreparedInstallation = (options: {
   return yield* Effect.gen(function* () {
     const installed = yield* workspace.exchange({ previous: options.version, replacement: release.version, architecture: options.architecture })
     if (installed._tag === "Installed") yield* store.complete(release)
-    else yield* store.recordFailure(release, "install", "The installation did not complete. Retry installation explicitly.")
+    else yield* store.recordFailure(release, "install",
+      installed._tag === "Preserved" && installed.reason === "PermissionDenied"
+        ? MAC_UPDATE_PERMISSION_DENIED_MESSAGE
+        : "The installation did not complete. Retry installation explicitly.")
     yield* cleanup
     return installed
   }).pipe(Effect.tapError(error => store.recordFailure(release, "install", error.message)))

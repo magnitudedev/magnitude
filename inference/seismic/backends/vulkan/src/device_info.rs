@@ -591,6 +591,11 @@ impl DeviceInfo {
             target.consistent(),
             "device properties produced an inconsistent formation target: {target:?}"
         );
+        assert_eq!(
+            target.matrix,
+            properties.matrix.holds(),
+            "device.matrix and SEISMIC_HAS_MATRIX must agree (target={target:?}, properties={properties:?})"
+        );
         target
     }
 
@@ -761,20 +766,75 @@ fn text(raw: &[std::ffi::c_char]) -> String {
         .into_owned()
 }
 
+/// Whether a Vulkan `apiVersion` meets the Vulkan 1.3 floor required before
+/// chaining `VkPhysicalDeviceVulkan11*` / `12*` / `13*` structs onto `pNext`.
+fn supports_vulkan_1_3(api_version: u32) -> bool {
+    let major = vk::api_version_major(api_version);
+    let minor = vk::api_version_minor(api_version);
+    major > 1 || (major == 1 && minor >= 3)
+}
+
+/// Outcome of describing one physical device.
+pub(crate) enum Described {
+    /// A Vulkan 1.3+ physical device whose full properties and features were queried.
+    Device(Description),
+    /// A pre-Vulkan 1.3 physical device skipped after the Vulkan 1.0 base
+    /// property query so 1.1/1.2/1.3 `pNext` structs are never passed to it.
+    UnsupportedVersion { name: String, api_version: u32 },
+}
+
 /// Describe one physical device.
 pub(crate) fn describe(
     instance: &Arc<Instance>,
     physical: vk::PhysicalDevice,
-) -> Result<Description, LoaderError> {
+) -> Result<Described, LoaderError> {
     let raw = instance.raw();
-    let extensions = unsafe { raw.enumerate_device_extension_properties(physical) }
-        .map_err(|result| LoaderError::Call {
-            call: "vkEnumerateDeviceExtensionProperties",
-            result,
-        })?
-        .iter()
-        .map(|extension| text(&extension.extension_name))
-        .collect::<Vec<_>>();
+    // Query Vulkan 1.0 core properties first: valid on every Vulkan device and
+    // lets us reject pre-1.3 drivers before touching `vkGetPhysicalDeviceProperties2`
+    // or chaining Vulkan 1.1/1.2/1.3 `pNext` structs (which violates Vulkan
+    // valid usage on pre-1.3 devices).
+    let base = unsafe { raw.get_physical_device_properties(physical) };
+    let name = text(&base.device_name);
+    let api_major = vk::api_version_major(base.api_version);
+    let api_minor = vk::api_version_minor(base.api_version);
+    let api_patch = vk::api_version_patch(base.api_version);
+    tracing::debug!(
+        name = %name,
+        vendor_id = format_args!("{:#06x}", base.vendor_id),
+        device_id = format_args!("{:#06x}", base.device_id),
+        api_version = format_args!("{api_major}.{api_minor}.{api_patch}"),
+        "describing Vulkan physical device"
+    );
+    if !supports_vulkan_1_3(base.api_version) {
+        tracing::debug!(
+            name = %name,
+            api_version = format_args!("{api_major}.{api_minor}.{api_patch}"),
+            "skipping pre-Vulkan 1.3 physical device before querying 1.1/1.2/1.3 properties"
+        );
+        return Ok(Described::UnsupportedVersion {
+            name,
+            api_version: base.api_version,
+        });
+    }
+
+    let extensions = crate::instance::enumerate_bounded::<u32, vk::ExtensionProperties>(
+        "vkEnumerateDeviceExtensionProperties",
+        |count, data| unsafe {
+            (raw.fp_v1_0().enumerate_device_extension_properties)(
+                physical,
+                std::ptr::null(),
+                count,
+                data,
+            )
+        },
+    )
+    .map_err(|result| LoaderError::Call {
+        call: "vkEnumerateDeviceExtensionProperties",
+        result,
+    })?
+    .iter()
+    .map(|extension| text(&extension.extension_name))
+    .collect::<Vec<_>>();
     let has = |name: &CStr| {
         extensions
             .iter()
@@ -804,7 +864,6 @@ pub(crate) fn describe(
         properties = properties.push_next(&mut nv_sm);
     }
     unsafe { raw.get_physical_device_properties2(physical, &mut properties) };
-    let base = properties.properties;
 
     let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default();
     let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
@@ -879,6 +938,21 @@ pub(crate) fn describe(
     let nv_shader_sm_count = has_nv_sm
         .then(|| u64::from(nv_sm.shader_sm_count))
         .filter(|&units| units > 0);
+    let has_matrix_path = matrix_path(base.vendor_id, mixed_dot);
+    let has_float16 = on(f12.shader_float16)
+        && on(v12.shader_rounding_mode_rte_float16)
+        && on(v12.shader_signed_zero_inf_nan_preserve_float16);
+    let has_subgroup_32 = matches!(
+        subgroup_width,
+        Some(SubgroupWidth::Required32 | SubgroupWidth::Fixed32)
+    );
+    // Gate cooperative-matrix support at the query layer by the same
+    // path/float16/subgroup-width contract `FormationTarget::of` enforces so
+    // `.seismic` declarations (`device.matrix`) and GLSL (`SEISMIC_HAS_MATRIX`)
+    // always agree — preventing round-count/tile-shape desync on AMD RDNA2
+    // drivers that advertise `VK_KHR_cooperative_matrix` without WMMA hardware.
+    let usable_cooperative_matrix =
+        on(cooperative.cooperative_matrix) && has_matrix_path && has_float16 && has_subgroup_32;
     let queried = Queried {
         device_type,
         amd_compute_units,
@@ -892,8 +966,8 @@ pub(crate) fn describe(
         shader_rounding_mode_rte_float16: on(v12.shader_rounding_mode_rte_float16),
         shader_signed_zero_inf_nan_preserve_float16: on(v12.shader_signed_zero_inf_nan_preserve_float16),
         shader_rounding_mode_rte_float32: on(v12.shader_rounding_mode_rte_float32),
-        cooperative_matrix: on(cooperative.cooperative_matrix),
-        cooperative_matrix_f16_16x16x16: on(cooperative.cooperative_matrix) && matrix_shapes(instance, physical),
+        cooperative_matrix: usable_cooperative_matrix,
+        cooperative_matrix_f16_16x16x16: usable_cooperative_matrix && matrix_shapes(instance, physical),
         integer_dot_product_4x8_mixed_signedness_accelerated: mixed_dot,
         shader_buffer_float32_atomic_add: on(atomic_float.shader_buffer_float32_atomic_add),
         shader_shared_int64_atomics: on(f12.shader_shared_int64_atomics),
@@ -911,7 +985,7 @@ pub(crate) fn describe(
     let queries_answer = seismic_lang::device::vulkan::describe(&queried, &Probed::default());
     let limits = base.limits;
     let info = DeviceInfo {
-        name: text(&base.device_name),
+        name,
         uuid: v11.device_uuid,
         vendor_id: base.vendor_id,
         device_id: base.device_id,
@@ -937,7 +1011,7 @@ pub(crate) fn describe(
         side_family,
         pipeline_statistics: executables.pipeline_executable_info == vk::TRUE,
         memory_priority: memory_priority.memory_priority == vk::TRUE,
-        matrix_path: matrix_path(base.vendor_id, mixed_dot),
+        matrix_path: has_matrix_path,
         luid: (v11.device_luid_valid == vk::TRUE).then_some(v11.device_luid),
         pci: has_pci_bus_info.then_some(PciLocation {
             domain: pci_bus_info.pci_domain,
@@ -958,7 +1032,7 @@ pub(crate) fn describe(
         | vk::SubgroupFeatureFlags::CLUSTERED
         | vk::SubgroupFeatureFlags::QUAD;
     let requirements = [
-        ("Vulkan 1.3", vk::api_version_major(base.api_version) > 1 || vk::api_version_minor(base.api_version) >= 3),
+        ("Vulkan 1.3", supports_vulkan_1_3(base.api_version)),
         ("a compute queue with timestamps", queue_family.is_some()),
         ("bufferDeviceAddress", on(f12.buffer_device_address)),
         ("shaderInt64", on(core.shader_int64)),
@@ -1005,11 +1079,18 @@ pub(crate) fn describe(
         Some((missing, _)) => Err(format!("missing {missing}")),
         None => queries_answer.map(|_| ()).map_err(|unanswered| unanswered.to_string()),
     };
-    Ok(Description {
+    tracing::debug!(
+        name = %info.name,
+        extensions = extensions.len(),
+        floor_ok = floor.is_ok(),
+        floor_err = floor.as_ref().err().map(String::as_str),
+        "described Vulkan physical device"
+    );
+    Ok(Described::Device(Description {
         handle: DeviceHandle { instance: instance.clone(), physical },
         info,
         floor,
-    })
+    }))
 }
 
 /// Select the primary compute queue family and optional side transfer/zeroing
@@ -1087,7 +1168,17 @@ pub(crate) fn memory_layout(properties: &vk::PhysicalDeviceMemoryProperties) -> 
 /// as 16x16x32.)
 fn matrix_shapes(instance: &Instance, physical: vk::PhysicalDevice) -> bool {
     let loader = ash::khr::cooperative_matrix::Instance::new(instance.entry(), instance.raw());
-    let supported = match unsafe { loader.get_physical_device_cooperative_matrix_properties(physical) } {
+    let supported = match crate::instance::enumerate_bounded::<
+        u32,
+        vk::CooperativeMatrixPropertiesKHR<'static>,
+    >(
+        "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
+        |count, data| unsafe {
+            (loader.fp().get_physical_device_cooperative_matrix_properties_khr)(
+                physical, count, data,
+            )
+        },
+    ) {
         Ok(shapes) => Some(shapes.iter().any(|shape| {
             shape.scope == vk::ScopeKHR::SUBGROUP
                 && (shape.m_size, shape.n_size, shape.k_size) == (16, 16, 16)
@@ -1183,5 +1274,58 @@ mod tests {
             (Some(1), true, Some(1)),
             "non-RADV drivers should keep preferring compute-only family 1"
         );
+    }
+
+    #[test]
+    fn rdna2_without_matrix_path_keeps_properties_and_formation_matrix_in_sync() {
+        use seismic_lang::device::Probes;
+        let has_matrix_path = matrix_path(AMD_VENDOR, false);
+        assert!(!has_matrix_path, "AMD RDNA2 (no mixed_dot) disables the cooperative-matrix path");
+        // Even if the driver advertises VK_KHR_cooperative_matrix (Windows
+        // amdvlk on RDNA2), gating at the query layer keeps device.matrix and
+        // SEISMIC_HAS_MATRIX identically false.
+        let usable = true && has_matrix_path;
+        let queried = Queried {
+            device_type: DeviceType::Discrete,
+            amd_compute_units: Some(72),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Required32),
+            min_subgroup_size: 32,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: true,
+            shader_rounding_mode_rte_float16: true,
+            shader_signed_zero_inf_nan_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: usable,
+            cooperative_matrix_f16_16x16x16: usable,
+            integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            shader_buffer_float32_atomic_add: true,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+        let mut probed = Probed::default();
+        probed.record("cooperative_matrix_f16", seismic_lang::device::ProbeResult::Answer(1)).unwrap();
+        let properties = seismic_lang::device::vulkan::describe(&queried, &probed).unwrap();
+        let target = FormationTarget::of(&properties, has_matrix_path, false, true);
+        assert!(!properties.matrix.holds());
+        assert!(!target.matrix);
+        assert_eq!(properties.matrix.holds(), target.matrix);
+    }
+
+    #[test]
+    fn supports_vulkan_1_3_rejects_pre_1_3_versions() {
+        assert!(!supports_vulkan_1_3(0));
+        assert!(!supports_vulkan_1_3(vk::make_api_version(0, 1, 0, 0)));
+        assert!(!supports_vulkan_1_3(vk::make_api_version(0, 1, 1, 130)));
+        assert!(!supports_vulkan_1_3(vk::make_api_version(0, 1, 2, 200)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 3, 0)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 3, 280)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 4, 0)));
+        assert!(supports_vulkan_1_3(vk::make_api_version(0, 2, 0, 0)));
     }
 }

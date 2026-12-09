@@ -19,7 +19,7 @@ const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u32> = 2..=3;
 /// The version of the rules that derive an inspection's facts and labels from a header. Every
 /// cache of something they derive carries it in its key, so changing it re-derives all of them;
 /// bump it with any change to what an inspection reports.
-pub const RULES: &str = "gguf-rules-v2";
+pub const RULES: &str = "gguf-rules-v3";
 
 /// Header facts of one GGUF file. `header_digest` is the lowercase hex SHA-256 of the first
 /// `header_bytes` bytes, which identifies the file's content without reading tensor data.
@@ -810,11 +810,12 @@ enum FileTypeKind {
     MostlyF8E4M3,
 }
 
-/// What a file's weights are stored as: its declared `general.file_type`, unless its tensors
-/// contradict it, as a file declaring a type none of its tensors is stored in does (a writer's
-/// slip: an MXFP4 file declaring `Q2_0`); then the type most of its weight bytes are stored in. A
-/// split set's shard holds only part of the set and a guessed type declares nothing, so those
-/// stand as declared.
+/// What a file's weights are stored as: its declared `general.file_type`, unless its body
+/// matrices contradict it, as a file declaring a type none of its tensors is stored in does (a
+/// writer's slip: an MXFP4 file declaring `Q2_0`) or a dynamic quantization declaring one type
+/// across every file; then the type most of its body weight bytes are stored in. A guessed type
+/// declares nothing, and a shard without body matrices has none to weigh, so those stand as
+/// declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quantization {
     Declared(FileType),
@@ -823,11 +824,7 @@ enum Quantization {
 
 impl Quantization {
     fn of(directory: &Directory, unknown_types: &[u32], declared: Option<FileType>) -> Option<Self> {
-        let split = directory
-            .value("split.count")
-            .and_then(Value::unsigned)
-            .is_some_and(|count| count > 1);
-        let Some(file_type) = declared.filter(|file_type| !file_type.guessed && !split) else {
+        let Some(file_type) = declared.filter(|file_type| !file_type.guessed) else {
             return declared.map(Self::Declared);
         };
         let declared_type = file_type.kind.weight_type();
@@ -1608,9 +1605,53 @@ mod tests {
             quantization_of(41, false, &[("blk.0.ffn_up.weight", &[256, 64], 42, 4096)]),
             pair("Q2_0", "2-bit")
         );
-        // A split set's shard holds part of the set: its declared type stands.
+        // A split set's shard holding no body matrices keeps its declared type.
         assert_eq!(
             quantization_of(15, true, &[("output.weight", &[256, 256], 14, 256 * 210)]),
+            pair("Q4_K - Medium", "4-bit")
+        );
+        // A metadata-only split shard (0 tensors) also keeps its declared type.
+        let metadata_only = header_with_tensors(
+            |entries| {
+                push_string_entry(entries, "general.architecture", "glm5-next");
+                push_u32_entry(entries, "general.file_type", 7);
+                push_u32_entry(entries, "split.count", 4);
+                3
+            },
+            &[],
+        );
+        let metadata_only = inspect_bytes(&metadata_only).unwrap();
+        assert_eq!(
+            (metadata_only.quantization, metadata_only.quantization_name),
+            pair("Q8_0", "8-bit")
+        );
+        // A multi-shard Unsloth dynamic quant (UD-IQ3_XXS) declaring Q8_0 (file_type = 7) whose
+        // first shard holds body weights mostly in IQ3_XXS (type 18) reports IQ3_XXS / 3-bit.
+        let ud_iq3_xxs_split = quantization_of(
+            7,
+            true,
+            &[
+                ("token_embd.weight", &[256, 4096], 8, 256 * 4096 / 32 * 34),
+                ("blk.0.attn_q.weight", &[256, 64], 8, 256 * 64 / 32 * 34),
+                ("blk.3.ffn_gate_exps.weight", &[256, 4096], 18, 4096 * 98),
+                ("blk.3.ffn_down_exps.weight", &[256, 4096], 18, 4096 * 98),
+            ],
+        );
+        assert_eq!(ud_iq3_xxs_split, pair("IQ3_XXS", "3-bit"));
+        assert_eq!(
+            quantization_label(ud_iq3_xxs_split.0.as_deref().unwrap()),
+            Some("IQ3_XXS")
+        );
+        // A multi-shard standard quant whose shard 1 body matches its declared type keeps it.
+        assert_eq!(
+            quantization_of(
+                15,
+                true,
+                &[
+                    ("blk.0.ffn_up.weight", &[256, 64], 12, 64 * 144),
+                    ("blk.0.attn_v.weight", &[256, 64], 14, 64 * 210),
+                ],
+            ),
             pair("Q4_K - Medium", "4-bit")
         );
     }

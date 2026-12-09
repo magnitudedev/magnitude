@@ -38,7 +38,7 @@ export const unsupportedReasonMessage = (reason: UnsupportedReason): string => {
     case "DraftArchitecture": return `Drafting with a separate ${reason.architecture} file isn't supported yet`
     case "TargetMismatch": return "Its drafter wasn't built for this model"
     case "KernelDomain":
-    case "Backend": return `Its layer sizes aren't supported on this ${backendDevice(reason.backend)}`
+    case "Backend": return `Its format or layer sizes aren't supported on this ${backendDevice(reason.backend)}`
     case "Unreadable": return "Magnitude can't read this file"
     case "UnsupportedFormat": return "Stored in a format Magnitude can't read yet"
     case "Unknown": return reason.detail.trim() === "" ? "Magnitude can't run this model" : `Magnitude can't run this model (${reason.detail.trim()})`

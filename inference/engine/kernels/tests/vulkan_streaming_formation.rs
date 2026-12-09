@@ -304,12 +304,24 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 ("AMD_PROPRIETARY", amd_proprietary),
                 ("MESA_RADV", mesa_radv),
             ] {
+                const OP_NAME: u32 = 5;
                 const OP_MEMORY_MODEL: u32 = 14;
+                const OP_ENTRY_POINT: u32 = 15;
                 const OP_TYPE_INT: u32 = 21;
+                const OP_TYPE_POINTER: u32 = 32;
                 const OP_CONSTANT: u32 = 43;
+                const OP_FUNCTION: u32 = 54;
+                const OP_FUNCTION_END: u32 = 56;
+                const OP_VARIABLE: u32 = 59;
+                const OP_LOAD: u32 = 61;
+                const OP_ACCESS_CHAIN: u32 = 65;
+                const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+                const OP_PTR_ACCESS_CHAIN: u32 = 67;
                 const OP_CONTROL_BARRIER: u32 = 224;
                 const OP_MEMORY_BARRIER: u32 = 225;
                 const MEMORY_MODEL_VULKAN: u32 = 3;
+                const STORAGE_WORKGROUP: u32 = 4;
+                const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
                 const SCOPE_WORKGROUP: u32 = 2;
                 const SCOPE_QUEUE_FAMILY: u32 = 5;
                 const SEM_ACQUIRE_RELEASE: u32 = 0x8;
@@ -319,6 +331,17 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const SEM_MAKE_VISIBLE: u32 = 0x4000;
                 const SHARED_VMM_SEMANTICS: u32 =
                     SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY | SEM_MAKE_AVAILABLE | SEM_MAKE_VISIBLE;
+                const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
+                const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
+                const COHERENT_LOAD_OPERANDS: u32 = MEM_MAKE_POINTER_VISIBLE | MEM_NON_PRIVATE_POINTER;
+                let decode_spv_str = |words: &[u32]| -> String {
+                    let bytes: Vec<u8> = words
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
                 for entry in &formation.program.entries {
                     let module = match seismic_vulkan::formation::form(
                         &formation.program.text,
@@ -336,23 +359,98 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             entry.symbol
                         ));
                     }
+                    let mut names = std::collections::HashMap::<u32, String>::new();
+                    let mut entry_interfaces = std::collections::HashSet::<u32>::new();
+                    let mut ptr_types = std::collections::HashMap::<u32, (u32, u32)>::new();
+                    let mut workgroup_vars = Vec::<(u32, u32)>::new();
+                    let mut psb_ptrs = std::collections::HashSet::<u32>::new();
                     let mut int32_types = std::collections::HashSet::new();
                     let mut u32_constants = std::collections::HashMap::new();
                     let mut at = 5;
                     let mut saw_vmm = false;
                     let mut control_barriers = 0usize;
+                    let mut in_window_copy = false;
+                    let mut window_copy_psb_loads = 0usize;
                     while at < module.len() {
                         let words = (module[at] >> 16) as usize;
                         let opcode = module[at] & 0xffff;
                         match opcode {
+                            OP_NAME if words >= 3 => {
+                                let id = module[at + 1];
+                                let name = decode_spv_str(&module[at + 2..at + words]);
+                                names.insert(id, name);
+                            }
+                            OP_ENTRY_POINT if words >= 4 => {
+                                // Skip execution model, entry id, and NUL-terminated name string.
+                                let mut idx = 3;
+                                while idx < words && (module[at + idx] & 0xff00_0000) != 0
+                                    && (module[at + idx] & 0x00ff_0000) != 0
+                                    && (module[at + idx] & 0x0000_ff00) != 0
+                                    && (module[at + idx] & 0x0000_00ff) != 0
+                                {
+                                    idx += 1;
+                                }
+                                idx += 1;
+                                while idx < words {
+                                    entry_interfaces.insert(module[at + idx]);
+                                    idx += 1;
+                                }
+                            }
                             OP_MEMORY_MODEL if words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN => {
                                 saw_vmm = true;
                             }
                             OP_TYPE_INT if words >= 4 && module[at + 2] == 32 => {
                                 int32_types.insert(module[at + 1]);
                             }
+                            OP_TYPE_POINTER if words >= 4 => {
+                                ptr_types.insert(module[at + 1], (module[at + 2], module[at + 3]));
+                            }
                             OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
                                 u32_constants.insert(module[at + 2], module[at + 3]);
+                            }
+                            OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
+                                workgroup_vars.push((module[at + 2], module[at + 1]));
+                            }
+                            OP_FUNCTION if words >= 5 => {
+                                let fn_id = module[at + 2];
+                                if let Some(name) = names.get(&fn_id) {
+                                    if is_landing
+                                        && (name.starts_with("streaming_barrier(")
+                                            || name.starts_with("streaming_device_barrier(")
+                                            || name.starts_with("streaming_publish_barrier("))
+                                    {
+                                        return Verdict::Failed(format!(
+                                            "[{label}] {} emits non-inlined barrier wrapper `{name}`",
+                                            entry.symbol
+                                        ));
+                                    }
+                                    in_window_copy = name.starts_with("streaming_window_copy(");
+                                }
+                            }
+                            OP_FUNCTION_END => {
+                                in_window_copy = false;
+                            }
+                            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
+                                if words >= 4 =>
+                            {
+                                if ptr_types
+                                    .get(&module[at + 1])
+                                    .is_some_and(|&(sc, _)| sc == STORAGE_PHYSICAL_STORAGE_BUFFER)
+                                {
+                                    psb_ptrs.insert(module[at + 2]);
+                                }
+                            }
+                            OP_LOAD if words >= 4 && is_landing && in_window_copy => {
+                                if psb_ptrs.contains(&module[at + 3]) {
+                                    window_copy_psb_loads += 1;
+                                    let mem_operands = if words >= 5 { module[at + 4] } else { 0 };
+                                    if (mem_operands & COHERENT_LOAD_OPERANDS) != COHERENT_LOAD_OPERANDS {
+                                        return Verdict::Failed(format!(
+                                            "[{label}] {} streaming_window_copy PhysicalStorageBuffer OpLoad missing MakePointerVisible|NonPrivatePointer (operands={mem_operands:#x})",
+                                            entry.symbol
+                                        ));
+                                    }
+                                }
                             }
                             OP_MEMORY_BARRIER if words >= 3 => {
                                 let scope = u32_constants.get(&module[at + 1]).copied();
@@ -406,6 +504,34 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             entry.symbol
                         ));
                     }
+                    if is_landing {
+                        for (var_id, ptr_ty) in &workgroup_vars {
+                            if !entry_interfaces.contains(var_id) {
+                                continue;
+                            }
+                            if let Some(&(_, pointee)) = ptr_types.get(ptr_ty) {
+                                if let Some(ty_name) = names.get(&pointee) {
+                                    if matches!(
+                                        ty_name.as_str(),
+                                        "seismic_shared_uvec4_t"
+                                            | "seismic_shared_u16_t"
+                                            | "seismic_shared_u8_t"
+                                    ) {
+                                        return Verdict::Failed(format!(
+                                            "[{label}] {} uses cross-block Workgroup alias `{ty_name}` (window copy and conversion must share `seismic_shared_u32` alone)",
+                                            entry.symbol
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if !target.inline_calls && window_copy_psb_loads == 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected coherent PhysicalStorageBuffer OpLoads in streaming_window_copy",
+                                entry.symbol
+                            ));
+                        }
+                    }
                 }
             }
             Verdict::Formed
@@ -420,6 +546,12 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
     let q2_u = Element::named("q2g64@rows16").unwrap();
     let nv_s = Element::named("gguf_nvfp4").unwrap();
     let nv_u = Element::named("nvfp4g16a4@rows16").unwrap();
+    let iq1s_s = Element::named("gguf_iq1_s").unwrap();
+    let iq1s_u = Element::named("iq1s@rows16").unwrap();
+    let iq1m_s = Element::named("gguf_iq1_m").unwrap();
+    let iq1m_u = Element::named("iq1m@rows16").unwrap();
+    let iq2s_s = Element::named("gguf_iq2_s").unwrap();
+    let iq2s_u = Element::named("iq2s@rows16").unwrap();
     let b = Element::bf16();
     let requests = vec![
         request(
@@ -440,6 +572,21 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
         request(
             "routed_round",
             &[("SG", nv_s), ("SU", nv_s), ("SD", nv_s), ("UG", nv_u), ("UU", nv_u), ("UD", nv_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", iq1s_s), ("SU", iq1s_s), ("SD", iq1s_s), ("UG", iq1s_u), ("UU", iq1s_u), ("UD", iq1s_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", iq1m_s), ("SU", iq1m_s), ("SD", iq1m_s), ("UG", iq1m_u), ("UU", iq1m_u), ("UD", iq1m_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", iq2s_s), ("SU", iq2s_s), ("SD", iq2s_s), ("UG", iq2s_u), ("UU", iq2s_u), ("UD", iq2s_u)],
             &[],
         ),
         request(

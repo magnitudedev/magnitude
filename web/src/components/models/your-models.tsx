@@ -1,12 +1,12 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
-import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
+import { ArrowRightIcon, CaretDownIcon, CaretRightIcon, CheckIcon, CubeIcon, DotsThreeIcon, EyeIcon, EyeSlashIcon, FolderOpenIcon, FunnelSimpleIcon, MagnifyingGlassIcon, PlusIcon, TrashIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatContext, formatStorageSize } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { Input } from "../ui/input"
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog"
 import { HuggingFaceLogo, LabLogo, modelLabs, type ModelLab } from "../model-logo"
 import { cn } from "@/lib/utils"
-import { ContextText, LabMark, PlacementBar, RepositoryLink, Speed } from "./parts"
+import { ContextText, LabMark, PlacementBar, RepositoryLink, Speed, cardClass } from "./parts"
 import type { QuantView } from "./view"
 import { FailureDetails } from "../failure-details"
 
@@ -246,15 +246,41 @@ export function Hidden({ models, onUnhide }: { models: readonly OwnedModel[]; on
   </div>
 }
 
+/** Calm bottom-of-page kick-out card on Your models leading users directly to Explore on Hugging Face. */
+export function ExploreKickoutCard({ onExplore }: { onExplore: () => void }) {
+  return (
+    <div className={cn(cardClass, "mt-5 flex flex-wrap items-center justify-between gap-4 px-5 py-4")}>
+      <div className="flex min-w-0 items-center gap-3.5">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800">
+          <HuggingFaceLogo className="size-5" />
+        </span>
+        <div className="min-w-0">
+          <p className="text-[13px] font-medium text-slate-900 dark:text-slate-100">
+            Explore more models on Hugging Face
+          </p>
+          <p className="text-xs text-slate-500">
+            Search any GGUF quant, finetune, or uncensored variant — assessed for your machine
+          </p>
+        </div>
+      </div>
+      <Button variant="outline" size="sm" onClick={onExplore}>
+        Explore
+        <ArrowRightIcon aria-hidden="true" />
+      </Button>
+    </div>
+  )
+}
+
 /**
  * The user's visible models: one row each, opened in place, with search and filters for this list only. It is shown
  * only while some model is visible, so "No models match." means the search or filters left none.
  */
-export function YourModels({ models, action, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, defaultOpen = null }: {
+export function YourModels({ models, action, onExploreQuants, onRemove, onDrafter, onContext, onQuickContext, onOpenFolders, defaultOpen = null }: {
   models: readonly OwnedModel[]; action: (model: OwnedModel) => ReactNode; onExploreQuants: (model: OwnedModel) => void
   onRemove: (model: OwnedModel) => void; onDrafter: (model: OwnedModel) => void
   onContext?: (model: OwnedModel) => void
   onQuickContext?: (model: OwnedModel, tokens: number) => void
+  onOpenFolders?: () => void
   defaultOpen?: string | null
 }) {
   const [open, setOpen] = useState<string | null>(defaultOpen)
@@ -266,6 +292,12 @@ export function YourModels({ models, action, onExploreQuants, onRemove, onDrafte
     <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-500">
       <span className="tabular-nums">{shown.length === 1 ? "1 downloaded model" : `${shown.length} downloaded models`}</span>
       <div className="flex items-center gap-1">
+        {onOpenFolders && (
+          <Button size="sm" variant="ghost" onClick={onOpenFolders} className="h-7 gap-1.5 px-2 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200">
+            <FolderOpenIcon aria-hidden="true" className="size-3.5" />
+            Model folders
+          </Button>
+        )}
         <FindToggle value={find} onChange={setFind} placeholder="Find in your models" />
         <FilterMenu filters={filters} setFilters={setFilters} labs={labs} />
       </div>
@@ -276,7 +308,7 @@ export function YourModels({ models, action, onExploreQuants, onRemove, onDrafte
         const isOpen = open === model.modelId
         return <div key={model.modelId} className={cn("first:rounded-t-xl last:rounded-b-xl", isOpen && "bg-slate-50 dark:bg-slate-800/40")}>
           {/* The row's opener spans its first columns, so its actions sit beside it rather than inside it. */}
-          <div className="grid grid-cols-[28px_minmax(0,1fr)_64px_72px_auto_28px] items-center gap-4 rounded-[inherit] px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 max-lg:grid-cols-[28px_minmax(0,1fr)_64px_auto_28px]">
+          <div className="grid grid-cols-[28px_minmax(0,1fr)_64px_96px_auto_28px] items-center gap-4 rounded-[inherit] px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 max-lg:grid-cols-[28px_minmax(0,1fr)_64px_auto_28px]">
             <button type="button" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : model.modelId)}
               className="col-span-4 grid cursor-pointer grid-cols-subgrid items-center rounded-md text-left focus-visible:outline-2 focus-visible:outline-blue-500 max-lg:col-span-3">
               <LabMark lab={model.lab} className="size-7" />

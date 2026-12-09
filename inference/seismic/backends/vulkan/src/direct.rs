@@ -1127,15 +1127,18 @@ impl<T: Timing> DirectBatch<T> {
         if begun.is_ok() {
             let raw = &device.inner.device;
             batch.timing.reset(raw, command);
-            // After every earlier submission's writes (whose trailing
-            // barrier reaches only the host), for every read and write of
-            // this one, an indirect grid's included.
+            // After every earlier submission's and host's writes (whose
+            // trailing barrier reaches only the host; host writes to mapped
+            // `Contract::Shared` / `Upload` / `Words` pool ranges need explicit
+            // `HOST | HOST_WRITE` visibility so GPU L0/L1/L2 caches do not
+            // serve stale lines), for every read and write of this batch, an
+            // indirect grid's included.
             unsafe {
                 barrier(
                     raw,
                     command,
-                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                    vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                    vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER
                         | vk::PipelineStageFlags2::TRANSFER
                         | vk::PipelineStageFlags2::DRAW_INDIRECT,

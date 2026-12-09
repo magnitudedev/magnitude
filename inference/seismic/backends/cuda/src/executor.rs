@@ -541,16 +541,30 @@ impl Device {
     }
 
     /// Wait until every launch queued so far on the device's native streams
-    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]).
+    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]) and
+    /// then retiring stream-level state via `cuStreamSynchronize` so
+    /// [`Self::idle`] (`cuStreamQuery`) observes an idle stream on WDDM.
     pub fn drain(&self) -> Result<(), ExecutionError> {
         self.stream.synchronize().map_err(submission_error)?;
-        self.fill.synchronize().map_err(submission_error)
+        self.stream.synchronize_direct().map_err(submission_error)?;
+        self.fill.synchronize().map_err(submission_error)?;
+        self.fill.synchronize_direct().map_err(submission_error)
+    }
+
+    /// Whether every launch queued on `(compute, fill)` streams has completed,
+    /// as of now: it waits for nothing.
+    pub fn idle_streams(&self) -> Result<(bool, bool), ExecutionError> {
+        Ok((
+            self.stream.query().map_err(submission_error)?,
+            self.fill.query().map_err(submission_error)?,
+        ))
     }
 
     /// Whether every launch queued on the device's native streams has
     /// completed, as of now: it waits for nothing.
     pub fn idle(&self) -> Result<bool, ExecutionError> {
-        Ok(self.stream.query().map_err(submission_error)? && self.fill.query().map_err(submission_error)?)
+        let (compute, fill) = self.idle_streams()?;
+        Ok(compute && fill)
     }
 
     /// Pinned host memory mapped into the device address space, for inputs
@@ -1352,22 +1366,34 @@ fn opening_error(error: DriverError) -> TargetError {
 /// `CurrentUsage` counter lag right after `cuMemHostRegister`.
 ///
 /// Returns `None` when `budget == 0` (no non-local cap reported).
-pub fn wddm_non_local_headroom(
+/// Live `(available, excess)` headroom on a Windows WDDM non-local shared GPU
+/// memory segment (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping a bounded
+/// submission reserve free and guarding against lagging `CurrentUsage` via
+/// `tracked_registered`.
+pub fn wddm_non_local_room(
     budget: u64,
     current_usage: u64,
     tracked_registered: u64,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     if budget == 0 {
         return None;
     }
     const MIB: u64 = 1 << 20;
     let reserve = (budget / 16).clamp(256 * MIB, 1024 * MIB).min(budget);
     let effective_usage = current_usage.max(tracked_registered);
-    Some(
-        budget
-            .saturating_sub(reserve)
-            .saturating_sub(effective_usage),
-    )
+    let limit = budget.saturating_sub(reserve);
+    Some((
+        limit.saturating_sub(effective_usage),
+        effective_usage.saturating_sub(limit),
+    ))
+}
+
+pub fn wddm_non_local_headroom(
+    budget: u64,
+    current_usage: u64,
+    tracked_registered: u64,
+) -> Option<u64> {
+    wddm_non_local_room(budget, current_usage, tracked_registered).map(|(available, _)| available)
 }
 
 fn transfer_error(

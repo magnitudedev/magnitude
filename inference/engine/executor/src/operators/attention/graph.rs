@@ -16,7 +16,8 @@
 //! bound once with the weights.
 
 use crate::operators::output::{
-    CheckedTailEntries, PostNorm, PostNormShape, TailEntries, gated_post_norm, post_norm,
+    CheckedTailEntries, GatedPostNormEntries, PostNorm, PostNormEntries, PostNormShape,
+    TailEntries, gated_post_norm, post_norm, project_output_rows,
 };
 use crate::operators::{InputForm, Join, SublayerInput, scalar};
 use crate::programs::graph::{
@@ -513,6 +514,21 @@ fn admit_lane_roundings(binding: AttentionBinding, backend: seismic::BackendName
 }
 
 impl CheckedAttentionEntries {
+    pub(crate) fn project_elements(binding: AttentionBinding) -> [(&'static str, Element); 10] {
+        [
+            ("NW", binding.norm),
+            ("QW", binding.query_segment()),
+            ("GW", binding.gate_segment()),
+            ("KW", binding.key_segment()),
+            ("VW", binding.value_segment()),
+            ("IQW", binding.indexer_query_segment()),
+            ("IKW", binding.indexer_key_segment()),
+            ("A", binding.activation),
+            ("Y", binding.activation),
+            ("IY", binding.indexer_key_output()),
+        ]
+    }
+
     pub(crate) fn new(
         binding: AttentionBinding,
         backend: seismic::BackendName,
@@ -546,18 +562,7 @@ impl CheckedAttentionEntries {
             selection: binding
                 .selection
                 .map(|selection| CheckedSelectionEntries::new(binding, selection, backend)),
-            project: [
-                ("NW", binding.norm),
-                ("QW", binding.query_segment()),
-                ("GW", binding.gate_segment()),
-                ("KW", binding.key_segment()),
-                ("VW", binding.value_segment()),
-                ("IQW", binding.indexer_query_segment()),
-                ("IKW", binding.indexer_key_segment()),
-                ("A", binding.activation),
-                ("Y", binding.activation),
-                ("IY", binding.indexer_key_output()),
-            ],
+            project: Self::project_elements(binding),
             mix: [("A", binding.activation)],
             output: [("OW", binding.output), ("A", binding.activation)],
             // The grouped products feed the output projection in A.
@@ -1425,11 +1430,12 @@ impl AttentionWeights {
             grouped: (attends && numbers.grouped.is_some())
                 .then(|| packed_weight(graph, planned, scope, WeightKind::AttentionOutputGrouped, ports, constants))
                 .transpose()?,
-            post_norm: topology
-                .post_norm
-                .is_some()
-                .then(|| weight(graph, planned, scope, WeightKind::PostNorm, ports))
-                .transpose()?,
+            post_norm: matches!(
+                topology.post_norm,
+                Some(PostNorm::Scaled { .. } | PostNorm::Gated { .. })
+            )
+            .then(|| weight(graph, planned, scope, WeightKind::PostNorm, ports))
+            .transpose()?,
             residual_scale: matches!(topology.post_norm, Some(PostNorm::Gated { .. }))
                 .then(|| weight(graph, planned, scope, WeightKind::ResidualScale, ports))
                 .transpose()?,
@@ -2093,6 +2099,24 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             )?;
             constants.push(out_rows);
             mixed
+        }
+        (
+            TailEntries::PostNorm(PostNormEntries { project, .. })
+            | TailEntries::GatedPostNorm(GatedPostNormEntries { project, .. }),
+            None,
+            None,
+            Some(PostNorm::ProjectOnly),
+        ) => {
+            let inputs = q * w;
+            project_output_rows(
+                graph,
+                project,
+                (&attended.reshape(&[rows.clone(), inputs.clone()])).into(),
+                output_weight,
+                &rows,
+                &inputs,
+                &hidden,
+            )?
         }
         _ => return Err("attention output entries disagree with its post-norm weight".into()),
     };

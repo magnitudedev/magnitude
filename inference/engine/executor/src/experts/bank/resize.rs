@@ -889,12 +889,18 @@ impl ExpertBank {
     }
 
     /// Most host slots in `[0, limit]` that fit within the host tier's current
-    /// charged bytes plus `device_room` additional bytes on the device's
-    /// host-tier heap.
-    pub(super) fn device_host_slots(&self, limit: u64, device_room: u64) -> u64 {
+    /// charged bytes adjusted by the device host-tier heap's `device_room`
+    /// (`available` less unallocated `prefill_reserve`, minus any `excess`).
+    pub(super) fn device_host_slots(
+        &self,
+        limit: u64,
+        device_room: seismic::HostTierHeadroom,
+        prefill_reserve: u64,
+    ) -> u64 {
         let above_floor = self
             .host_charged()
-            .saturating_add(device_room)
+            .saturating_add(device_room.available.saturating_sub(prefill_reserve))
+            .saturating_sub(device_room.excess)
             .saturating_sub(self.counts.host_charge(0));
         let shape = crate::experts::derived::BankShape::new(
             self.plan.tier_block_bytes(BankTier::Host),
@@ -907,8 +913,9 @@ impl ExpertBank {
 
     /// Start background backing of the linked host tier after startup/domain
     /// allocation, clamped to what the fresh `HostRam` reading and any
-    /// device-side host-tier heap budget (such as Vulkan's GTT heap) admit.
-    /// Shared single owner for both `P = 1` (`ServedBank`) and `P >= 2`
+    /// device-side host-tier heap budget (such as Vulkan's GTT heap) admit
+    /// while preserving unallocated `prefill_idle_host_bytes`. Shared single
+    /// owner for both `P = 1` (`ServedBank`) and `P >= 2`
     /// (`ShardedMeshExecutor`). Idempotent and a no-op when no host tier is
     /// planned.
     pub(crate) fn begin_host_backing(
@@ -924,10 +931,11 @@ impl ExpertBank {
         }
         let host_estimate = ledgers.host().estimate();
         let planned = self.plan.host_slots;
+        let prefill_host = host_estimate.unallocated_prefill_reserve(self.plan.prefill_idle_host_bytes);
         let device_room = self.device.host_tier_headroom();
         let mut clamped = crate::experts::derived::clamped_host_slots(&host_estimate, &self.plan);
         if let Some(device_room) = device_room {
-            clamped = clamped.min(self.device_host_slots(planned, device_room));
+            clamped = clamped.min(self.device_host_slots(planned, device_room, prefill_host));
         }
         if self.cache.host_opened() {
             self.cache.fit(BankHolding::Host, self.above_floor(BankTier::Host, clamped));
@@ -936,9 +944,7 @@ impl ExpertBank {
             let ledger = ledgers.host();
             while clamped > 0 {
                 let bytes = self.above_floor(BankTier::Host, clamped);
-                match ledger.change(|keeping| {
-                    ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)
-                }) {
+                match ledger.change(|keeping| ledger.backing_pinned(&keeping.claims(), bytes)) {
                     Ok(claim) => {
                         self.cache.open_host(clamped, Some(claim));
                         break;
@@ -950,7 +956,8 @@ impl ExpertBank {
         if clamped < planned {
             tracing::info!(
                 "host tier backing clamped from {planned} to {clamped} host slots after domain allocation \
-                 (live pinned host import room {} bytes, device host-tier headroom {:?} bytes)",
+                 (live pinned host import room {} bytes, device host-tier headroom {:?}, \
+                  prefill host reserve {prefill_host} bytes)",
                 host_estimate.pinned_import_room(),
                 device_room,
             );
@@ -1031,6 +1038,7 @@ impl ExpertBank {
         let changes = self.cache.changes().clone();
         let device = self.device.clone();
         let prefill_idle_class_bytes = self.plan.prefill_idle_class_bytes;
+        let prefill_idle_host_bytes = self.plan.prefill_idle_host_bytes;
         let done = thread.run(wake, move || {
             let slot = || shared.backing_slot(&stopping, yield_active_steps);
             // For `BankTier::Host`, check live pinned HostRam headroom through
@@ -1038,8 +1046,8 @@ impl ExpertBank {
             // device-side host-tier heap budget such as Vulkan GTT) before each
             // slot that requires a new OS block so pinned host allocations
             // never outrun live `HostRam` headroom, OS/container reserve,
-            // `guarantee`, standing `cap`, or driver GTT submission headroom
-            // while the owner thread is busy.
+            // `guarantee`, standing `cap`, unallocated `prefill_idle_host_bytes`,
+            // or driver GTT submission headroom while the owner thread is busy.
             let host_guard = |at: u64| {
                 let delta = counts.host_charge(at).saturating_sub(stores.charged());
                 if delta == 0 {
@@ -1050,8 +1058,13 @@ impl ExpertBank {
                     .as_ref()
                     .expect("invariant violated: host tier growth without HostRam ledger")
                     .estimate();
-                let host_headroom = estimate.live_pinned_headroom(&sample);
-                let device_headroom = device.host_tier_headroom();
+                let prefill_host = estimate.unallocated_prefill_reserve(prefill_idle_host_bytes);
+                let host_headroom = estimate
+                    .live_pinned_headroom(&sample)
+                    .saturating_sub(prefill_host);
+                let device_headroom = device
+                    .host_tier_headroom()
+                    .map(|room| room.available.saturating_sub(prefill_host));
                 let headroom = device_headroom.map_or(host_headroom, |room| host_headroom.min(room));
                 let fits = headroom >= delta;
                 if !fits {
@@ -1059,6 +1072,7 @@ impl ExpertBank {
                         "host tier growth stopped before slot {at} of {to}: live pinned headroom \
                          ({headroom} bytes; host_headroom={host_headroom} bytes, \
                          device_host_headroom={device_headroom:?} bytes, \
+                         prefill_host_reserve={prefill_host} bytes, \
                          free_beyond_target={} bytes, clean_cache={} bytes, \
                          pinned_reserve={} bytes, guarantee={} bytes) cannot back {delta} more bytes",
                         sample.supply.free_beyond_target,
@@ -1069,21 +1083,26 @@ impl ExpertBank {
                 }
                 fits
             };
-            // For `BankTier::Bank` on unified GPU host stores — both unwired
-            // Linux/Windows UMA (`is_unwired_unified_host`) and wired Apple
-            // Silicon Metal (`wired_limit().is_some()`) — bank slabs draw
-            // unswappable physical pages from shared host RAM. Check live
-            // headroom and OS pressure before each new OS block so background
-            // growth stops cleanly instead of driving the host into compression
-            // storms, swap, or the wired ceiling.
-            let uma_bank_guard = |at: u64| {
+            // For `BankTier::Bank`:
+            // - On unified GPU host stores — unwired Linux/Windows UMA
+            //   (`is_unwired_unified_host`) and wired Apple Silicon Metal
+            //   (`wired_limit().is_some()`) — bank slabs draw unswappable
+            //   physical pages from shared host RAM, so check live host
+            //   headroom and OS pressure before each new OS block.
+            // - On Windows WDDM discrete devices (`is_wddm_local`), VidMm can
+            //   momentarily bump `DXGI.Budget` and snap it back mid-grow; query
+            //   live device local headroom before each new OS block and stop
+            //   immediately with 0 overshoot slots when
+            //   `live_left - wddm_local_cache_reserve(live_budget) - guarantee < delta`.
+            let device_bank_guard = |at: u64| {
                 let Some(ledger) = tier_ledger.as_ref() else {
                     return true;
                 };
                 let estimate = ledger.estimate();
                 let unwired_uma = estimate.is_unwired_unified_host();
                 let wired_uma = !unwired_uma && estimate.wired_limit().is_some();
-                if !unwired_uma && !wired_uma {
+                let wddm_local = !unwired_uma && !wired_uma && estimate.is_wddm_local();
+                if !unwired_uma && !wired_uma && !wddm_local {
                     return true;
                 }
                 let delta = counts.resident_charge(at).saturating_sub(stores.charged());
@@ -1093,6 +1112,29 @@ impl ExpertBank {
                 let self_reserved_unbacked = counts
                     .resident_charge(to)
                     .saturating_sub(stores.charged().max(counts.resident_charge(from)));
+                if wddm_local {
+                    let Some(live) = device.device_local_headroom() else {
+                        return true;
+                    };
+                    let headroom = estimate.live_wddm_bank_headroom(
+                        live.budget,
+                        live.left,
+                        self_reserved_unbacked,
+                    );
+                    let fits = headroom >= delta;
+                    if !fits {
+                        tracing::warn!(
+                            "WDDM local bank growth stopped before slot {at} of {to}: live WDDM headroom \
+                             ({headroom} bytes; live_budget={} bytes, live_left={} bytes, \
+                             wddm_reserve={} bytes, guarantee={} bytes) cannot back {delta} more bytes",
+                            live.budget,
+                            live.left,
+                            crate::memory::supply::wddm_local_cache_reserve(live.budget),
+                            estimate.guarantee(),
+                        );
+                    }
+                    return fits;
+                }
                 let sample = seismic::host_sample();
                 let headroom = if unwired_uma {
                     estimate.live_uma_bank_headroom(
@@ -1125,7 +1167,7 @@ impl ExpertBank {
             };
             let guard: Option<&dyn Fn(u64) -> bool> = match tier {
                 BankTier::Host => Some(&host_guard),
-                BankTier::Bank => Some(&uma_bank_guard),
+                BankTier::Bank => Some(&device_bank_guard),
             };
             grow_by_slots_gated(
                 &stores,

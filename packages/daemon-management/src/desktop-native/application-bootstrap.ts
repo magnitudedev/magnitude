@@ -2,7 +2,7 @@ import { Effect, Layer, Option, Schema } from "effect"
 import { FileSystem } from "@effect/platform"
 import { posix, win32 } from "node:path"
 import { MAGNITUDE_RPC_VERSION } from "@magnitudedev/sdk"
-import { nativeWindowsJobOwnerLayer, nativeWindowsPrivatePipesLayer } from "@magnitudedev/utils/windows-native"
+import { mergeWindowsEnvironment, nativeWindowsJobOwnerLayer, nativeWindowsPrivatePipesLayer } from "@magnitudedev/utils/windows-native"
 import { makeUnixOwnedChildSpawner, OwnedChildSpawner, OwnedChildSpawnFailed, type OwnedChildCommand } from "./owned-child"
 import { makeWindowsOwnedChildSpawner } from "./windows-owned-child"
 import { makeOwnedService, type OwnerAgent } from "./owned-service"
@@ -80,6 +80,15 @@ export const applicationServiceCommand = (options: {
 }): OwnedChildCommand => {
   const { runtime, profile, environment, platform, architecture } = options
   const path = paths(platform)
+  const overrides = {
+    MAGNITUDE_NATIVE_HOST: applicationNativeHostPath(runtime, platform, architecture),
+    ...(runtime._tag === "Installed" || environment.MAGNITUDE_ICN_PATH ? {} : {
+      MAGNITUDE_ICN_PATH: path.join(runtime.repository, "inference/target/development/installation.json"),
+    }),
+  }
+  const mergedEnvironment = platform === "win32"
+    ? mergeWindowsEnvironment(environment, overrides)
+    : { ...environment, ...overrides }
   return {
     output: options.output,
     logFile: Option.some(path.join(profile.dataDirectory, "logs", "service.log")),
@@ -88,10 +97,7 @@ export const applicationServiceCommand = (options: {
       : environment.MAGNITUDE_BUN_PATH ?? "bun",
     arguments: [...(runtime._tag === "Installed" ? [] : [path.join(runtime.repository, "packages/acn/src/binary.ts")]),
       "serve", "--data-dir", profile.dataDirectory, "--port", String(profile.port)],
-    environment: ensureLoopbackNoProxy({ ...environment, MAGNITUDE_NATIVE_HOST: applicationNativeHostPath(runtime, platform, architecture),
-      ...(runtime._tag === "Installed" || environment.MAGNITUDE_ICN_PATH ? {} : {
-        MAGNITUDE_ICN_PATH: path.join(runtime.repository, "inference/target/development/installation.json"),
-      }) }),
+    environment: ensureLoopbackNoProxy(mergedEnvironment, platform),
   }
 }
 
@@ -99,6 +105,8 @@ export const applicationServiceCommand = (options: {
 export const makeApplicationService = (options: {
   readonly runtime: ApplicationRuntime; readonly profile: ApplicationProfile
   readonly stateDirectory: string; readonly home: string; readonly environment: Environment
+  /** Optional lazy environment resolver (e.g. async shell/proxy resolution) awaited in the supervisor spawn fiber so UI startup never blocks. */
+  readonly resolveEnvironment?: Effect.Effect<Environment>
   readonly output: ChildOutputMode
   readonly admission: "Immediate" | "Supervised"
   readonly owner: OwnerAgent
@@ -121,10 +129,15 @@ export const makeApplicationService = (options: {
   }
   const checked = yield* requireServicePort(options.profile.port).pipe(Effect.provideService(OwnedChildSpawner, spawner))
   const takeOver = options.takeOverPort ? takeOverServicePort(options.profile.port) : Effect.void
-  const admitted = OwnedChildSpawner.of({ spawn: command => (options.admission === "Supervised" ? upgrade : Effect.void).pipe(
-    Effect.mapError(error => new OwnedChildSpawnFailed({ executable: command.executable, message: error.message })),
+  const resolveCommand = (base: OwnedChildCommand) => options.resolveEnvironment
+    ? options.resolveEnvironment.pipe(Effect.map(environment =>
+        applicationServiceCommand({ ...options, environment, platform: process.platform, architecture: process.arch })))
+    : Effect.succeed(base)
+  const admitted = OwnedChildSpawner.of({ spawn: base => (options.admission === "Supervised" ? upgrade : Effect.void).pipe(
+    Effect.mapError(error => new OwnedChildSpawnFailed({ executable: base.executable, message: error.message })),
     Effect.zipRight(takeOver),
-    Effect.zipRight(checked.spawn(command)),
+    Effect.zipRight(resolveCommand(base)),
+    Effect.flatMap(checked.spawn),
   ) })
   return yield* makeOwnedService(command, MAGNITUDE_RPC_VERSION, options.owner)
     .pipe(Effect.provideService(OwnedChildSpawner, admitted))

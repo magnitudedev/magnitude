@@ -81,7 +81,7 @@ pub enum PlanError {
     /// A kernel call of the load's programs at statics outside its kernel's
     /// domain on the backend, found while charging the load's memory: the
     /// model's shapes are beyond what the engine's kernels execute.
-    KernelDomain(seismic::KernelDomainViolation),
+    KernelDomain(Box<seismic::KernelDomainViolation>),
     Resource(CapacityError),
     /// The load's weight bound (a cap or a device room) is below the
     /// weights a load holds with its expert bank at its minimum: each group's least records, what its steps need

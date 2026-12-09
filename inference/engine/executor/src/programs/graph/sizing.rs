@@ -1556,23 +1556,32 @@ pub(crate) struct SizingDraft {
 fn contract_error(
     entry: &'static str,
     backend: BackendName,
+    elements: &[(&str, Element)],
     statics: &[&'static str],
     dims: &[(&str, u64)],
     error: ContractError,
 ) -> GraphError {
     match error {
-        ContractError::DomainViolation => GraphError::KernelDomain(KernelDomainViolation {
-            entry,
-            backend,
-            statics: statics
+        ContractError::DomainViolation => {
+            let mut bound_statics: Vec<(String, u64)> = statics
                 .iter()
                 .filter_map(|&name| {
                     dims.iter()
                         .find(|(candidate, _)| *candidate == name)
                         .map(|(_, value)| (name.to_owned(), *value))
                 })
-                .collect(),
-        }),
+                .collect();
+            bound_statics.sort_by(|a, b| a.0.cmp(&b.0));
+            GraphError::KernelDomain(Box::new(KernelDomainViolation {
+                entry,
+                backend,
+                elements: elements
+                    .iter()
+                    .map(|(name, element)| ((*name).to_owned(), element.name().to_owned()))
+                    .collect(),
+                statics: bound_statics,
+            }))
+        }
         ContractError::MissingConditionWord { word, index } => GraphError::Invalid(format!(
             "`{entry}`: launch condition reads `{word}[{index}]`, which was not supplied"
         )),
@@ -1765,7 +1774,7 @@ fn cached_param_spec<E: EntryContract>(
             })
         },
     )
-    .map_err(|error| contract_error(E::NAME, backend, &[], dims, error))
+    .map_err(|error| contract_error(E::NAME, backend, elements, &[], dims, error))
 }
 
 impl SizingDraft {
@@ -1856,9 +1865,9 @@ impl SizingDraft {
                     &heap_dims
                 };
                 let shape = E::contract_node_shape(self.backend)
-                    .map_err(|error| contract_error(E::NAME, self.backend, &[], dims, error))?;
+                    .map_err(|error| contract_error(E::NAME, self.backend, elements, &[], dims, error))?;
                 let scratch_meta = E::contract_scratch_meta(self.backend)
-                    .map_err(|error| contract_error(E::NAME, self.backend, shape.statics, dims, error))?;
+                    .map_err(|error| contract_error(E::NAME, self.backend, elements, shape.statics, dims, error))?;
                 let encoded = E::encode_workflow(args);
                 let activation = elements
                     .iter()
@@ -2240,7 +2249,7 @@ fn eval_concrete_node(
                 }) {
                     return found
                         .clone()
-                        .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error));
+                        .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error));
                 }
             }
         }
@@ -2291,7 +2300,7 @@ fn eval_concrete_node(
             };
             match cached_configs {
                 Some(found) => found
-                    .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?,
+                    .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?,
                 None => {
                     let computed = eval_with_device(backend, |dev| {
                         eval_configs(backend, Some(dev), elements, dims)
@@ -2312,7 +2321,7 @@ fn eval_concrete_node(
                         }
                     }
                     computed
-                        .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?
+                        .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?
                 }
             }
         };
@@ -2338,7 +2347,7 @@ fn eval_concrete_node(
                 );
             }
         }
-        evaluated.map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))
+        evaluated.map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))
     })?;
     let results: Vec<Option<u64>> = shape
         .result_ranks
@@ -2365,7 +2374,7 @@ fn eval_concrete_node(
                     eval_launch_configs(backend, Some(dev), elements, dims)
                 })
                 .map_err(|error| {
-                    contract_error(entry_name, backend, shape.statics, dims, error)
+                    contract_error(entry_name, backend, elements, shape.statics, dims, error)
                 })?;
                 slot.insert(computed)
             }
@@ -2376,7 +2385,7 @@ fn eval_concrete_node(
                 let mask = eval_with_device(backend, |dev| {
                     eval_launch_mask(backend, Some(dev), elements, dims, config)
                 })
-                .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?;
+                .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?;
                 launch_mask |= mask;
             }
             launch_mask
@@ -2386,7 +2395,7 @@ fn eval_concrete_node(
                 let count = eval_with_device(backend, |dev| {
                     eval_launch_mask(backend, Some(dev), elements, dims, config)
                 })
-                .map_err(|error| contract_error(entry_name, backend, shape.statics, dims, error))?;
+                .map_err(|error| contract_error(entry_name, backend, elements, shape.statics, dims, error))?;
                 max_launches = max_launches.max(count);
             }
             if max_launches > 0 {
@@ -2649,7 +2658,7 @@ impl SizingBoundsDraft {
             &heap_dims
         };
         let shape = E::contract_node_shape(self.group.backend)
-            .map_err(|error| contract_error(E::NAME, self.group.backend, &[], dims, error))?;
+            .map_err(|error| contract_error(E::NAME, self.group.backend, elements, &[], dims, error))?;
         let (node_results, node_scratch_bytes, active_launches) = eval_concrete_node(
             self.group.backend,
             E::NAME,
@@ -3239,7 +3248,7 @@ impl GraphDraft for AxisProbeDraft {
             self.hasher.write_u64(d.clone().into().fixed());
         }
         let shape = E::contract_node_shape(self.backend)
-            .map_err(|error| contract_error(E::NAME, self.backend, &[], &[], error))?;
+            .map_err(|error| contract_error(E::NAME, self.backend, &[], &[], &[], error))?;
         let ord = self.nodes;
         self.nodes += 1;
         let pending = PendingWorkflowResults::new(

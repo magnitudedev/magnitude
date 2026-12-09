@@ -116,17 +116,20 @@ struct flash_output {
 };
 
 void flash_rescale(uint scratch, float alpha, inout flash_output o) {
-    if (subgroupAll(alpha == 1.0))
-        return;
-    [[unroll]] for (uint i = 0u; i < 8u; ++i)
-        shared_f32[scratch + FLASH_FACTORS + (LANE % 16u) * 16u + 8u * (LANE / 16u) + i] = alpha;
+    const bool grew = !subgroupAll(alpha == 1.0);
+    if (grew) {
+        [[unroll]] for (uint i = 0u; i < 8u; ++i)
+            shared_f32[scratch + FLASH_FACTORS + (LANE % 16u) * 16u + 8u * (LANE / 16u) + i] = alpha;
+    }
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    FRAGMENT_C factors;
-    coopMatLoad(factors, shared_f32, scratch + FLASH_FACTORS, 16u, gl_CooperativeMatrixLayoutRowMajor);
-    [[unroll]] for (uint d = 0u; d < FLASH_MAX_W / 16u; ++d)
-        if (d < W / 16u)
-            o.c[d] = o.c[d] * factors;
+    if (grew) {
+        FRAGMENT_C factors;
+        coopMatLoad(factors, shared_f32, scratch + FLASH_FACTORS, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint d = 0u; d < FLASH_MAX_W / 16u; ++d)
+            if (d < W / 16u)
+                o.c[d] = o.c[d] * factors;
+    }
     subgroupBarrier();
 }
 

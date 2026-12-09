@@ -21,4 +21,15 @@ export { runMacInstallerCommand, MacInstallerRequest } from "./mac-installer-com
 export { runMacArchiveInstallerCommand } from "./mac-archive-installer-command"
 export { verifyWindowsInstallationDownload } from "./verify-installation-download"
 export { startMacForegroundInstallation } from "./mac-foreground-installation"
+export {
+  MAC_INSTALL_PREPARED_UPDATE_ARG,
+  macUpdateHandoffEnvArguments,
+  macUpdateHandoffOpenArguments,
+  macGuiSessionAvailable,
+  runMacLaunchServicesUpdateHandoff,
+  reconcileMacHandoffOutcome,
+  type MacHandoffCommandResult,
+  type MacHandoffCommandRunner,
+  type MacLaunchServicesHandoffResult,
+} from "./mac-launch-services-handoff"
 export { prepareMacForegroundStartup, macStartupUpdateOperation } from "./mac-startup-update"

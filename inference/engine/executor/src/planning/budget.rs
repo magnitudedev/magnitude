@@ -90,6 +90,15 @@ pub struct MemoryBudget {
     /// compressed/swapped pages (`cold_reclaimable`) when it can stream cleanly
     /// within immediate supply. `None` on static budgets and non-wired stores.
     wired_immediate_available: Option<u64>,
+    /// Elastic-bank device ceiling (`bank_budget()` / `import_room()` on live
+    /// ledgers, or `DiscreteCacheReservePolicy::safe_occupancy` on static and
+    /// device-free live status budgets) for discrete GPUs whose elastic bank
+    /// reserve sits below full resident `device.available` (e.g. Windows WDDM
+    /// `WddmLocal` and Linux Vulkan `TtmSpill`). Used by
+    /// [`Self::for_elastic_bank`] so `settle_bank_at` and
+    /// `fit_bank_slots_at_paths` bound elastic slots above the bank floor
+    /// without restricting resident or bank-floor admissibility.
+    bank_device_available: Option<u64>,
     /// Worker process's already-resident untracked host footprint
     /// (`phys_footprint - ledger_allocated`) at the reading, bounded per
     /// charge to the subset of `host_process` that can already be resident
@@ -210,12 +219,15 @@ impl MemoryBudget {
         });
         let wired_immediate_available = (unified_host && at.device.wired_limit().is_some())
             .then(|| at.device.pinned_room().saturating_add(held).min(device_available));
+        let bank_device_available = (!unified_host && at.device.bank_budget() < at.device.budget())
+            .then(|| at.device.import_room().saturating_add(held).min(device_available));
         let max_allocation_bytes = executor.limits().max_allocation.bytes();
         Self {
             device,
             host,
             unified_host_ram,
             wired_immediate_available,
+            bank_device_available,
             own_host_credit: 0,
             programs_prepared: false,
             max_allocation_bytes,
@@ -240,6 +252,7 @@ impl MemoryBudget {
             }),
             unified_host_ram: None,
             wired_immediate_available: None,
+            bank_device_available: None,
             own_host_credit: 0,
             programs_prepared: false,
             max_allocation_bytes: device,
@@ -249,6 +262,13 @@ impl MemoryBudget {
     /// Override the single-allocation ceiling for unit tests.
     pub fn with_max_allocation_bytes(mut self, bytes: u64) -> Self {
         self.max_allocation_bytes = bytes;
+        self
+    }
+
+    /// Override the elastic-bank device ceiling for unit tests.
+    #[cfg(test)]
+    pub fn with_bank_device_available(mut self, bytes: u64) -> Self {
+        self.bank_device_available = Some(bytes);
         self
     }
 
@@ -447,12 +467,27 @@ impl MemoryBudget {
                     .min(device_available)
             }),
         };
+        let bank_device_available = if unified_host {
+            None
+        } else {
+            let policy =
+                crate::memory::supply::DiscreteCacheReservePolicy::for_discrete_executor(executor);
+            match policy {
+                crate::memory::supply::DiscreteCacheReservePolicy::Fixed => None,
+                crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal
+                | crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill => {
+                    let others = device_capacity.saturating_sub(device_available);
+                    Some(policy.safe_occupancy(device_capacity, others, device_available, 0))
+                }
+            }
+        };
         let max_allocation_bytes = executor.limits().max_allocation.bytes();
         Ok(Self {
             device,
             host,
             unified_host_ram,
             wired_immediate_available,
+            bank_device_available,
             own_host_credit: 0,
             programs_prepared: false,
             max_allocation_bytes,
@@ -487,6 +522,21 @@ impl MemoryBudget {
         if bounded.unified_host_ram.is_some() {
             bounded.unified_host_ram = None;
             bounded.own_host_credit = 0;
+        }
+        bounded
+    }
+
+    /// Budget for sizing elastic expert-bank slots above the mandatory bank
+    /// floor (`settle_bank_at` and `fit_bank_slots_at_paths`), bounding
+    /// `device.available` by the discrete elastic-bank ceiling
+    /// (`bank_device_available`: `DiscreteCacheReservePolicy::safe_occupancy`
+    /// on static/status budgets and `Estimate::import_room()` on live ledgers)
+    /// while leaving resident and bank-floor admissibility against full
+    /// `self.device.available` untouched.
+    pub fn for_elastic_bank(&self) -> Self {
+        let mut bounded = *self;
+        if let Some(bank_avail) = self.bank_device_available {
+            bounded.device.available = bounded.device.available.min(bank_avail);
         }
         bounded
     }
@@ -918,6 +968,8 @@ pub struct MeshBudget {
     pub unified_host_ram: Option<StoreBudget>,
     /// Live immediate-supply wired headroom on unified Metal (`P == 1` only).
     wired_immediate_available: Option<u64>,
+    /// Per-rank elastic-bank device ceiling (`len == devices.len()`).
+    bank_device_available: Vec<Option<u64>>,
     /// Own untracked host footprint credit (`P == 1` only).
     own_host_credit: u64,
     /// Whether `prepare_programs` has completed (`P == 1` only).
@@ -935,6 +987,7 @@ impl MeshBudget {
             host: budget.host,
             unified_host_ram: budget.unified_host_ram,
             wired_immediate_available: budget.wired_immediate_available,
+            bank_device_available: vec![budget.bank_device_available],
             own_host_credit: budget.own_host_credit,
             programs_prepared: budget.programs_prepared,
             max_allocation_bytes: vec![budget.max_allocation_bytes],
@@ -952,6 +1005,7 @@ impl MeshBudget {
             ));
         }
         let devices = budgets.iter().map(|b| b.device).collect();
+        let bank_device_available = budgets.iter().map(|b| b.bank_device_available).collect();
         let max_allocation_bytes = budgets.iter().map(|b| b.max_allocation_bytes).collect();
         let host = budgets.iter().filter_map(|b| b.host).reduce(|a, b| StoreBudget {
             store: a.store.or(b.store),
@@ -979,6 +1033,7 @@ impl MeshBudget {
             host,
             unified_host_ram,
             wired_immediate_available,
+            bank_device_available,
             own_host_credit,
             programs_prepared,
             max_allocation_bytes,
@@ -993,6 +1048,7 @@ impl MeshBudget {
                 "mesh budget requires at least one device".into(),
             ));
         }
+        let bank_device_available = vec![None; devices.len()];
         let max_allocation_bytes = devices.clone();
         Ok(Self {
             devices: devices
@@ -1012,6 +1068,7 @@ impl MeshBudget {
             }),
             unified_host_ram: None,
             wired_immediate_available: None,
+            bank_device_available,
             own_host_credit: 0,
             programs_prepared: false,
             max_allocation_bytes,
@@ -1051,6 +1108,7 @@ impl MeshBudget {
             wired_immediate_available: (self.devices.len() == 1)
                 .then_some(self.wired_immediate_available)
                 .flatten(),
+            bank_device_available: self.bank_device_available.get(rank).copied().flatten(),
             own_host_credit: if self.devices.len() == 1 { self.own_host_credit } else { 0 },
             programs_prepared: self.devices.len() == 1 && self.programs_prepared,
             max_allocation_bytes,
@@ -1100,5 +1158,112 @@ impl MeshBudget {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod elastic_bank_budget_tests {
+    use super::*;
+    use seismic::{BackendName, Contract};
+
+    /// Issue #413 (Issue C): `MemoryBudget::stable` and `live_status` on
+    /// Windows WDDM discrete CUDA must keep full `device.available` for
+    /// resident/bank-floor admissibility while bounding `for_elastic_bank()`
+    /// via `DiscreteCacheReservePolicy::WddmLocal::safe_occupancy`; Linux
+    /// discrete CUDA leaves `for_elastic_bank()` unchanged.
+    #[test]
+    fn memory_budget_for_elastic_bank_matches_wddm_policy_and_leaves_linux_cuda_full() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let luid = [0x40, 0x80, 0x16, 0x00, 0, 0, 0, 0];
+        let dxgi_budget = 14_720 * MIB;
+
+        let mut reports = seismic::fixtures::rtx3090();
+        reports.cuda[0].luid = Some(luid);
+        reports.cuda[0].total = 16 * GIB;
+        reports.cuda[0].max_allocation = 16 * GIB;
+        reports.vulkan.clear();
+        let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
+        adapter.luid = luid;
+        adapter.dedicated = 16 * GIB;
+        adapter.local_budget = Some(dxgi_budget);
+        reports.adapters.push(adapter);
+        let topology = seismic::fixtures::topology(&reports);
+        let cuda = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cuda)
+            .expect("WDDM CUDA executor");
+        assert!(cuda.is_wddm());
+        let path_id = cuda.paths(Contract::DeviceOnly)[0];
+        let now = std::time::Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 64 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: (32 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            lag: seismic::Lag {
+                release: std::time::Duration::ZERO,
+                growth: std::time::Duration::ZERO,
+            },
+        };
+        let status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host,
+                volumes: Vec::new(),
+                executors: vec![cuda.id()],
+                grants: vec![(
+                    path_id,
+                    Ok(seismic::Reported::new(dxgi_budget, seismic::ReportedBy::DxgiLocalBudget)),
+                )],
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+
+        let stable = MemoryBudget::stable(&topology, cuda, &status).expect("stable budget");
+        let elastic_stable = stable.for_elastic_bank();
+        assert_eq!(stable.device.available, dxgi_budget, "resident/floor budget untouched");
+        assert_eq!(
+            elastic_stable.device.available,
+            dxgi_budget - crate::memory::supply::wddm_local_cache_reserve(dxgi_budget),
+            "elastic bank budget applies WddmLocal reserve"
+        );
+
+        let live = MemoryBudget::live_status(&topology, cuda, &status).expect("live budget");
+        assert_eq!(live.for_elastic_bank().device.available, elastic_stable.device.available);
+
+        // Linux discrete CUDA (`!is_wddm()`): `for_elastic_bank()` keeps full budget.
+        let linux_top = seismic::fixtures::recorded::rtx3090();
+        let linux_cuda = linux_top
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cuda)
+            .expect("Linux RTX 3090 CUDA executor");
+        assert!(!linux_cuda.is_wddm());
+        let linux_status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: status.sample.host,
+                volumes: Vec::new(),
+                executors: vec![linux_cuda.id()],
+                grants: Vec::new(),
+            },
+            runtime: seismic::RuntimeStatus::default(),
+        };
+        let linux_stable = MemoryBudget::stable(&linux_top, linux_cuda, &linux_status).expect("linux stable");
+        assert_eq!(linux_stable.for_elastic_bank().device.available, linux_stable.device.available);
     }
 }

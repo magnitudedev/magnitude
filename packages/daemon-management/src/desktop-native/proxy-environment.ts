@@ -65,14 +65,43 @@ const nonEmpty = (value: string | undefined): string | undefined => {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+const hasOwnKey = (env: ProcessEnvironment, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(env, key)
+
+/**
+ * Inspects own enumerable entries rather than property lookups so Windows' case-insensitive
+ * `process.env` Proxy never aliases uppercase keys onto lowercase lookups.
+ */
+const envValuesCaseInsensitive = (env: ProcessEnvironment, upperKey: string): readonly string[] => {
+  const values: string[] = []
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upperKey && value !== undefined) values.push(value)
+  }
+  return values
+}
+
+const firstNonEmptyCaseInsensitive = (env: ProcessEnvironment, upperKey: string): string | undefined => {
+  let lower: string | undefined
+  let fallback: string | undefined
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== upperKey) continue
+    const trimmed = nonEmpty(value)
+    if (trimmed === undefined) continue
+    if (key === upperKey) return trimmed
+    if (key === upperKey.toLowerCase()) lower ??= trimmed
+    else fallback ??= trimmed
+  }
+  return lower ?? fallback
+}
+
 const hasHttpProxy = (env: ProcessEnvironment): boolean =>
-  nonEmpty(env.HTTP_PROXY) !== undefined || nonEmpty(env.http_proxy) !== undefined
+  firstNonEmptyCaseInsensitive(env, "HTTP_PROXY") !== undefined
 
 const hasHttpsProxy = (env: ProcessEnvironment): boolean =>
-  nonEmpty(env.HTTPS_PROXY) !== undefined || nonEmpty(env.https_proxy) !== undefined
+  firstNonEmptyCaseInsensitive(env, "HTTPS_PROXY") !== undefined
 
 const hasAllProxy = (env: ProcessEnvironment): boolean =>
-  nonEmpty(env.ALL_PROXY) !== undefined || nonEmpty(env.all_proxy) !== undefined
+  firstNonEmptyCaseInsensitive(env, "ALL_PROXY") !== undefined
 
 export const hasProxyEnvironment = (env: ProcessEnvironment): boolean =>
   hasHttpProxy(env) || hasHttpsProxy(env) || hasAllProxy(env)
@@ -131,14 +160,25 @@ export const mergeNoProxy = (
 /**
  * Ensures local ACN/ICN loopback RPC never routes through a proxy whenever any proxy variable is active.
  * Returns the original environment unchanged when no proxy variable is set.
+ * On Windows, collapses any case variants of `NO_PROXY` into a single canonical `NO_PROXY` entry.
  */
-export const ensureLoopbackNoProxy = (env: ProcessEnvironment): ProcessEnvironment => {
+export const ensureLoopbackNoProxy = (
+  env: ProcessEnvironment,
+  platform: string = process.platform,
+): ProcessEnvironment => {
   if (!hasProxyEnvironment(env)) return env
-  const merged = mergeNoProxy([env.NO_PROXY, env.no_proxy])
+  const merged = mergeNoProxy(envValuesCaseInsensitive(env, "NO_PROXY"))
+  if (platform === "win32") {
+    const cleaned = Object.fromEntries(
+      Object.entries(env).filter(([key]) => key.toUpperCase() !== "NO_PROXY"),
+    )
+    return { ...cleaned, NO_PROXY: merged }
+  }
+  const hasLowerNoProxy = hasOwnKey(env, "no_proxy") && env.no_proxy !== undefined
   return {
     ...env,
     NO_PROXY: merged,
-    ...(env.no_proxy !== undefined ? { no_proxy: merged } : {}),
+    ...(hasLowerNoProxy ? { no_proxy: merged } : {}),
   }
 }
 
@@ -149,30 +189,50 @@ export const ensureLoopbackNoProxy = (env: ProcessEnvironment): ProcessEnvironme
 export const mergeProxyEnvironment = (
   primary: ProcessEnvironment,
   fallback?: ProcessEnvironment,
+  platform: string = process.platform,
 ): ProcessEnvironment => {
   if (!fallback) return primary
+  if (platform === "win32") {
+    const additions: Record<string, string> = {}
+    const replaced = new Set<string>()
+    for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] as const) {
+      if (firstNonEmptyCaseInsensitive(primary, key) !== undefined) continue
+      const value = firstNonEmptyCaseInsensitive(fallback, key)
+      if (value !== undefined) {
+        additions[key] = value
+        replaced.add(key)
+      }
+    }
+    if (replaced.size === 0) return primary
+    const cleaned = Object.fromEntries(
+      Object.entries(primary).filter(([key]) => !replaced.has(key.toUpperCase())),
+    )
+    return { ...cleaned, ...additions }
+  }
   const additions: Record<string, string> = {}
+  const ownNonEmpty = (env: ProcessEnvironment, key: string): string | undefined =>
+    hasOwnKey(env, key) ? nonEmpty(env[key]) : undefined
   if (!hasHttpProxy(primary)) {
-    const upper = nonEmpty(fallback.HTTP_PROXY)
-    const lower = nonEmpty(fallback.http_proxy)
+    const upper = ownNonEmpty(fallback, "HTTP_PROXY")
+    const lower = ownNonEmpty(fallback, "http_proxy")
     if (upper !== undefined) additions.HTTP_PROXY = upper
     if (lower !== undefined) additions.http_proxy = lower
   }
   if (!hasHttpsProxy(primary)) {
-    const upper = nonEmpty(fallback.HTTPS_PROXY)
-    const lower = nonEmpty(fallback.https_proxy)
+    const upper = ownNonEmpty(fallback, "HTTPS_PROXY")
+    const lower = ownNonEmpty(fallback, "https_proxy")
     if (upper !== undefined) additions.HTTPS_PROXY = upper
     if (lower !== undefined) additions.https_proxy = lower
   }
   if (!hasAllProxy(primary)) {
-    const upper = nonEmpty(fallback.ALL_PROXY)
-    const lower = nonEmpty(fallback.all_proxy)
+    const upper = ownNonEmpty(fallback, "ALL_PROXY")
+    const lower = ownNonEmpty(fallback, "all_proxy")
     if (upper !== undefined) additions.ALL_PROXY = upper
     if (lower !== undefined) additions.all_proxy = lower
   }
-  if (nonEmpty(primary.NO_PROXY) === undefined && nonEmpty(primary.no_proxy) === undefined) {
-    const upper = nonEmpty(fallback.NO_PROXY)
-    const lower = nonEmpty(fallback.no_proxy)
+  if (firstNonEmptyCaseInsensitive(primary, "NO_PROXY") === undefined) {
+    const upper = ownNonEmpty(fallback, "NO_PROXY")
+    const lower = ownNonEmpty(fallback, "no_proxy")
     if (upper !== undefined) additions.NO_PROXY = upper
     if (lower !== undefined) additions.no_proxy = lower
   }
@@ -261,7 +321,7 @@ export const selectProxyForUrl = (
   if (url.protocol !== "http:" && url.protocol !== "https:") return undefined
   const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase()
   const port = url.port || (url.protocol === "https:" ? "443" : "80")
-  const noProxyRaw = nonEmpty(env.NO_PROXY) ?? nonEmpty(env.no_proxy)
+  const noProxyRaw = firstNonEmptyCaseInsensitive(env, "NO_PROXY")
   if (noProxyRaw) {
     for (const part of noProxyRaw.split(",")) {
       const rule = part.trim().toLowerCase()
@@ -284,9 +344,9 @@ export const selectProxyForUrl = (
     }
   }
   if (url.protocol === "https:") {
-    return nonEmpty(env.HTTPS_PROXY) ?? nonEmpty(env.https_proxy) ?? nonEmpty(env.ALL_PROXY) ?? nonEmpty(env.all_proxy)
+    return firstNonEmptyCaseInsensitive(env, "HTTPS_PROXY") ?? firstNonEmptyCaseInsensitive(env, "ALL_PROXY")
   }
-  return nonEmpty(env.HTTP_PROXY) ?? nonEmpty(env.http_proxy) ?? nonEmpty(env.ALL_PROXY) ?? nonEmpty(env.all_proxy)
+  return firstNonEmptyCaseInsensitive(env, "HTTP_PROXY") ?? firstNonEmptyCaseInsensitive(env, "ALL_PROXY")
 }
 
 const matchesNoProxyHost = (host: string, rule: string): boolean => {
@@ -487,12 +547,12 @@ export const resolveServiceProxyEnvironment = (options: {
   const platform = options.platform ?? process.platform
   const timeout = options.timeoutMilliseconds ?? 5_000
   const runCommand = options.runCommand ?? defaultCommandRunner
-  const merged = mergeProxyEnvironment(options.environment, options.fallbackEnvironment)
+  const merged = mergeProxyEnvironment(options.environment, options.fallbackEnvironment, platform)
   const hadEnvProxy = hasProxyEnvironment(merged)
 
   if (platform !== "darwin" || hasAllProxy(merged) || (hasHttpProxy(merged) && hasHttpsProxy(merged))) {
     return {
-      environment: ensureLoopbackNoProxy(merged),
+      environment: ensureLoopbackNoProxy(merged, platform),
       source: hadEnvProxy ? "environment" : "none",
     }
   }
@@ -500,7 +560,7 @@ export const resolveServiceProxyEnvironment = (options: {
   const scutil = yield* runCommand("/usr/sbin/scutil", ["--proxy"], timeout)
   if (!scutil || scutil.code !== 0) {
     return {
-      environment: ensureLoopbackNoProxy(merged),
+      environment: ensureLoopbackNoProxy(merged, platform),
       source: hadEnvProxy ? "environment" : "none",
     }
   }
@@ -536,17 +596,18 @@ export const resolveServiceProxyEnvironment = (options: {
 
   if (!usedMacSystemProxy) {
     return {
-      environment: ensureLoopbackNoProxy(merged),
+      environment: ensureLoopbackNoProxy(merged, platform),
       source: hadEnvProxy ? "environment" : "none",
     }
   }
 
-  const noProxy = mergeNoProxy([merged.NO_PROXY, merged.no_proxy], systemProxy.exceptions)
+  const noProxy = mergeNoProxy(envValuesCaseInsensitive(merged, "NO_PROXY"), systemProxy.exceptions)
+  const hasLowerNoProxy = hasOwnKey(merged, "no_proxy") && merged.no_proxy !== undefined
   const resolved: ProcessEnvironment = {
     ...merged,
     ...additions,
     NO_PROXY: noProxy,
-    ...(merged.no_proxy !== undefined ? { no_proxy: noProxy } : {}),
+    ...(hasLowerNoProxy ? { no_proxy: noProxy } : {}),
   }
 
   return {

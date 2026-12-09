@@ -21,6 +21,7 @@ spirv-tools = "=0.13.3"
 [dev-dependencies]
 # The recorded devices, whose heaps and memory types the backend is held to.
 seismic-topology = { workspace = true, features = ["fixtures"] }
+seismic-native-cpu.workspace = true
 
 [build-dependencies]
 # The formation build identity (`toolchain::FORMATION_BUILD`).

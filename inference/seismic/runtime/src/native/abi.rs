@@ -1985,8 +1985,9 @@ const CODING_AXES: [(&str, fn(&Coded) -> String); 32] = [
 /// Vulkan sources (`render_representation`): `<prefix>(F)` =
 /// `F(<TUPLE_AXES>, <CODING_AXES>)`, its representation's identity
 /// (its registry key, nonzero), its form (`SEISMIC_FORM_*`), a dense form's
-/// dtype (`SEISMIC_DTYPE_*`), its storage group (`_LOGICAL_GROUP`), whether
-/// products over it take NVFP4 activation rows (`_OPERANDS_NVFP4`, 0 or 1),
+/// dtype (`SEISMIC_DTYPE_*`), its storage group (`_LOGICAL_GROUP`), its
+/// operand recipe (`OPERAND_RECIPE`: 0 rounded, 1 NVFP4 amax/6, 2 NVFP4
+/// four-over-six MAE, 3 MXFP8),
 /// its layout (`SEISMIC_LAYOUT_*`) and a row form's decode axes, 0 where it
 /// has none. A selector `SEISMIC_AXIS_<AXIS>`
 /// takes one of them, and `SEISMIC_AXES_NONE(F)` is the tuple of no tensor
@@ -2017,7 +2018,7 @@ fn render_axes_tuple(out: &mut String, prefix: &str, info: &registry::Representa
     out.push_str(&format!(
         "#define {prefix}(F) F({id}, {}, {dtype}, {prefix}_LOGICAL_GROUP, {}, {}, {})\n",
         form.constant(),
-        u32::from(info.operands == registry::OperandRecipe::Nvfp4Rows),
+        info.operands.code(),
         info.layout.constant(),
         axes.join(", ")
     ));
@@ -2026,7 +2027,7 @@ fn render_axes_tuple(out: &mut String, prefix: &str, info: &registry::Representa
 /// The leading axes of a tensor's axes tuple (`render_axes_tuple`), before
 /// its decode axes.
 #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
-const TUPLE_AXES: [&str; 6] = ["ID", "FORM", "DTYPE", "LOGICAL_GROUP", "OPERANDS_NVFP4", "LAYOUT"];
+const TUPLE_AXES: [&str; 6] = ["ID", "FORM", "DTYPE", "LOGICAL_GROUP", "OPERAND_RECIPE", "LAYOUT"];
 
 /// The axis values every native source defines (storage forms, dtypes, code
 /// interpretations, coefficient structures and scale encodings), which a

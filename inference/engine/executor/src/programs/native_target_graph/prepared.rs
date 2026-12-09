@@ -86,6 +86,10 @@ pub struct PreparedTargetGraphs {
     /// Largest 1-place prefill block workspace (`rows > VERIFY_ROWS`,
     /// `OnceStage::Fill`, or 1-place `OnceStage::Pass`).
     prefill_floor_workspace_bytes: u64,
+    /// Per-row-bucket 1-place prefill block workspaces keyed by sealed row
+    /// bucket (`class.0`), with key `0` holding row-independent 1-place
+    /// `OnceStage::Fill` and 1-place `OnceStage::Pass` workspaces.
+    prefill_workspaces: BTreeMap<u64, u64>,
     /// Multi-launch `OnceStage::Pass` workspace bytes (`pass_rows > passes.region`),
     /// keyed by `pass_rows`.
     pass_workspaces: BTreeMap<u64, u64>,
@@ -1256,6 +1260,27 @@ impl PreparedTargetGraphs {
     }
 
     /// Unified elastic prefill workspace arena bytes required for a prompt
+    /// group of `places` places (and optional 1-place `max_rows` ceiling)
+    /// beyond `covered_workspace_bytes`, or `0` when every prefill graph
+    /// fits in the covered arena.
+    pub(super) fn prefill_arena_bytes_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+        covered_workspace_bytes: u64,
+    ) -> u64 {
+        super::certify::prefill_arena_bytes_for(
+            covered_workspace_bytes,
+            self.prefill_floor_workspace_bytes,
+            &self.prefill_workspaces,
+            self.passes,
+            &self.pass_workspaces,
+            places,
+            max_rows,
+        )
+    }
+
+    /// Unified elastic prefill workspace arena bytes required for a prompt
     /// group of `places` places beyond `covered_workspace_bytes`, or `0` when
     /// every prefill graph up to `places` fits in the covered arena.
     pub(super) fn prefill_arena_bytes_beyond(
@@ -1263,21 +1288,17 @@ impl PreparedTargetGraphs {
         places: usize,
         covered_workspace_bytes: u64,
     ) -> u64 {
-        super::certify::prefill_arena_bytes(
-            covered_workspace_bytes,
-            self.prefill_floor_workspace_bytes,
-            self.passes,
-            &self.pass_workspaces,
-            places,
-        )
+        self.prefill_arena_bytes_for(places, None, covered_workspace_bytes)
     }
 
     /// Per-contract demand a prompt group of `places` places' own buffers,
-    /// unified elastic prefill workspace arena beyond `covered_workspace_bytes`,
-    /// and BlockAttnRes group scratch hold beside the floor's (`GroupRows::group_demand`).
-    pub fn group_demand_beyond(
+    /// unified elastic prefill workspace arena beyond `covered_workspace_bytes`
+    /// (row-bucketed when `places == 1` and `max_rows.is_some()`), and
+    /// BlockAttnRes group scratch hold beside the floor's.
+    pub fn group_demand_for_beyond(
         &self,
         places: usize,
+        max_rows: Option<u64>,
         covered_workspace_bytes: u64,
     ) -> Result<crate::memory::ClaimDemand, String> {
         let buffers = self.group.group_demand(&self.served, places)?;
@@ -1293,7 +1314,7 @@ impl PreparedTargetGraphs {
             None => 0,
         };
         let extra_device = self
-            .prefill_arena_bytes_beyond(places, covered_workspace_bytes)
+            .prefill_arena_bytes_for(places, max_rows, covered_workspace_bytes)
             .checked_add(bar_group_bytes)
             .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())?;
         buffers
@@ -1302,6 +1323,17 @@ impl PreparedTargetGraphs {
                 ..Default::default()
             })
             .ok_or_else(|| "group bytes overflow".to_owned())
+    }
+
+    /// Per-contract demand a prompt group of `places` places' own buffers,
+    /// unified elastic prefill workspace arena beyond `covered_workspace_bytes`,
+    /// and BlockAttnRes group scratch hold beside the floor's (`GroupRows::group_demand`).
+    pub fn group_demand_beyond(
+        &self,
+        places: usize,
+        covered_workspace_bytes: u64,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        self.group_demand_for_beyond(places, None, covered_workspace_bytes)
     }
 
     /// Per-contract demand a prompt group of `places` places' own buffers,
@@ -1487,6 +1519,7 @@ impl PreparedTargetGraphs {
                 family,
                 floor_workspace_bytes,
                 prefill_floor_workspace_bytes: 0,
+                prefill_workspaces: BTreeMap::new(),
                 pass_workspaces: BTreeMap::new(),
                 max_output_bytes,
                 taps: vec![BlockTaps::default(); geometry.blocks.len()],
@@ -1958,6 +1991,7 @@ impl PreparedTargetGraphs {
             .max()
             .unwrap_or(0);
         let mut prefill_floor_workspace_bytes: u64 = 0;
+        let mut prefill_workspaces: BTreeMap<u64, u64> = BTreeMap::new();
         let mut pass_workspaces: BTreeMap<u64, u64> = BTreeMap::new();
         for graphs in &blocks_by_class {
             for &((class, stage), ref block) in &graphs.runs {
@@ -1966,6 +2000,14 @@ impl PreparedTargetGraphs {
                     || matches!(stage, Stage::Once(_));
                 if is_prefill {
                     prefill_floor_workspace_bytes = prefill_floor_workspace_bytes.max(ws);
+                    let bucket = match stage {
+                        Stage::Once(_) => 0,
+                        Stage::Run(_) => class.0,
+                    };
+                    prefill_workspaces
+                        .entry(bucket)
+                        .and_modify(|cur| *cur = (*cur).max(ws))
+                        .or_insert(ws);
                 } else {
                     floor_workspace_bytes = floor_workspace_bytes.max(ws);
                 }
@@ -1974,6 +2016,10 @@ impl PreparedTargetGraphs {
                 let ws = block.plan.workspace_bytes();
                 if !crate::programs::graph::RowForm::of(class.0).is_decode() {
                     prefill_floor_workspace_bytes = prefill_floor_workspace_bytes.max(ws);
+                    prefill_workspaces
+                        .entry(class.0)
+                        .and_modify(|cur| *cur = (*cur).max(ws))
+                        .or_insert(ws);
                 } else {
                     floor_workspace_bytes = floor_workspace_bytes.max(ws);
                 }
@@ -1987,9 +2033,18 @@ impl PreparedTargetGraphs {
                         .or_insert(ws);
                 } else {
                     prefill_floor_workspace_bytes = prefill_floor_workspace_bytes.max(ws);
+                    prefill_workspaces
+                        .entry(0)
+                        .and_modify(|cur| *cur = (*cur).max(ws))
+                        .or_insert(ws);
                 }
             }
         }
+        assert_eq!(
+            prefill_workspaces.values().copied().max().unwrap_or(0),
+            prefill_floor_workspace_bytes,
+            "invariant violated: row-bucketed prefill workspaces disagree with prefill_floor_workspace_bytes",
+        );
         assert_eq!(
             floor_workspace_bytes,
             certificate.resources.storage.workspace,
@@ -2050,6 +2105,7 @@ impl PreparedTargetGraphs {
             family,
             floor_workspace_bytes,
             prefill_floor_workspace_bytes,
+            prefill_workspaces,
             pass_workspaces,
             max_output_bytes,
             taps: outline.tapped,
@@ -2553,6 +2609,7 @@ impl PreparedTargetGraphs {
             family,
             floor_workspace_bytes: 0,
             prefill_floor_workspace_bytes: 0,
+            prefill_workspaces: BTreeMap::new(),
             pass_workspaces: BTreeMap::new(),
             max_output_bytes: max_rows * geometry.hidden * 4,
             taps: vec![BlockTaps::default(); geometry.blocks.len()],

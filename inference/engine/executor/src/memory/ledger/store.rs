@@ -558,13 +558,12 @@ impl DeviceLedgers {
                     host: None,
                 }
             }
-            (false, DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }) => {
+            (false, DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }) => {
                 let host = self.host.read_after(at, Reading::host(sample.host()), after_idle);
                 let lag = own_lag(&self.device.store.identity, sample.host());
-                let mut reading = Reading::device(capacity, free, lag).with_cache_reserve(cache_reserve);
-                if pressure_cache_reserve {
-                    reading = reading.with_pressure_cache_reserve();
-                }
+                let reading = Reading::device(capacity, free, lag)
+                    .with_cache_reserve(cache_reserve)
+                    .with_reserve_policy(reserve_policy);
                 let device = self.device.read_after(at, reading, after_idle);
                 DeviceReading { device, host: Some(host) }
             }
@@ -984,7 +983,12 @@ pub enum DeviceGrant {
     /// leaves, read in step with what the ledger counts, plus an elastic-cache
     /// reserve kept free for external contexts (e.g. CUDA primary context
     /// creation) without reducing `budget()` or resident admission.
-    Own { capacity: u64, free: u64, cache_reserve: u64, pressure_cache_reserve: bool },
+    Own {
+        capacity: u64,
+        free: u64,
+        cache_reserve: u64,
+        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy,
+    },
 }
 
 /// Each store's estimate as one reading of a device's stores left it
@@ -1431,18 +1435,18 @@ pub(crate) fn device_grant(
                 let capacity = granted_capacity(store_id, &grant);
                 let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
                 let used = capacity.saturating_sub(free);
-                let (cache_reserve, pressure_cache_reserve) =
+                let (cache_reserve, reserve_policy) =
                     discrete_own_cache_reserve(executor, store_id, capacity, free, used, false);
-                DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
+                DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
             }
             seismic::GrantKind::DeviceOpened => {
                 let store_id = first.store();
                 let capacity = granted_capacity(store_id, &grant);
                 let free = grant_from_status().min(capacity);
                 let used = capacity.saturating_sub(free);
-                let (cache_reserve, pressure_cache_reserve) =
+                let (cache_reserve, reserve_policy) =
                     discrete_own_cache_reserve(executor, store_id, capacity, free, used, true);
-                DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
+                DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
             }
         },
     }
@@ -1451,15 +1455,16 @@ pub(crate) fn device_grant(
 /// Single-owner elastic cache reserve policy for discrete device stores
 /// (`DeviceGrant::Own`).
 ///
-/// - Discrete Vulkan (AMDGPU/RADV TTM) and Windows WDDM discrete CUDA
-///   (`executor.is_wddm()`, VidMm commit/residency/page-table/submission cliff)
-///   enable the smooth projected-occupancy reserve
-///   (`discrete_device_cache_reserve` / `discrete_device_safe_occupancy`) so
-///   post-startup settle and elastic bank growth never fill VRAM right up to
-///   the eviction/OOM cliff.
-/// - Non-WDDM discrete CUDA (Linux / Windows TCC) retains full VRAM
-///   utilization, reserving only the measured CUDA primary-context overhead
-///   (`cuda_primary_ctx_reserve`).
+/// - Windows WDDM discrete CUDA and Vulkan (`DiscreteCacheReservePolicy::WddmLocal`)
+///   keep [`wddm_local_cache_reserve`] below `process_budget` without
+///   double-counting `others` already deducted from `DXGI.Budget`.
+/// - Non-WDDM discrete Vulkan (`DiscreteCacheReservePolicy::TtmSpill`, Linux
+///   AMDGPU/RADV TTM) enables the smooth projected-occupancy reserve around the
+///   75% TTM spill point (`discrete_device_cache_reserve` /
+///   `discrete_device_safe_occupancy`).
+/// - Non-WDDM discrete CUDA (`DiscreteCacheReservePolicy::Fixed`, Linux /
+///   Windows TCC) retains full VRAM utilization, reserving only the measured
+///   CUDA primary-context overhead (`cuda_primary_ctx_reserve`).
 fn discrete_own_cache_reserve(
     executor: &seismic::Executor,
     store_id: seismic::StoreId,
@@ -1467,26 +1472,28 @@ fn discrete_own_cache_reserve(
     free: u64,
     used: u64,
     opened: bool,
-) -> (u64, bool) {
-    match executor.backend() {
-        seismic::BackendName::Vulkan => (
-            crate::memory::supply::discrete_device_cache_reserve(capacity, used),
-            true,
-        ),
-        seismic::BackendName::Cuda if executor.is_wddm() => (
-            crate::memory::supply::discrete_device_cache_reserve(capacity, used),
-            true,
-        ),
-        seismic::BackendName::Cuda => {
-            let reserve = if opened {
-                measure_cuda_opened_reserve(store_id, free, capacity)
-            } else {
-                record_cuda_unopened_free(store_id, free)
-            };
-            (reserve, false)
+) -> (u64, crate::memory::supply::DiscreteCacheReservePolicy) {
+    use crate::memory::supply::DiscreteCacheReservePolicy;
+    let policy = DiscreteCacheReservePolicy::for_discrete_executor(executor);
+    let reserve = match policy {
+        DiscreteCacheReservePolicy::TtmSpill => {
+            crate::memory::supply::discrete_device_cache_reserve(capacity, used)
         }
-        _ => (0, false),
-    }
+        DiscreteCacheReservePolicy::WddmLocal => {
+            crate::memory::supply::wddm_local_cache_reserve(capacity)
+        }
+        DiscreteCacheReservePolicy::Fixed => match executor.backend() {
+            seismic::BackendName::Cuda => {
+                if opened {
+                    measure_cuda_opened_reserve(store_id, free, capacity)
+                } else {
+                    record_cuda_unopened_free(store_id, free)
+                }
+            }
+            _ => 0,
+        },
+    };
+    (reserve, policy)
 }
 
 #[cfg(test)]
@@ -1497,13 +1504,13 @@ fn discrete_own_cache_reserve_for_test(
     free: u64,
 ) -> DeviceGrant {
     let used = capacity.saturating_sub(free);
-    let (cache_reserve, pressure_cache_reserve) =
+    let (cache_reserve, reserve_policy) =
         discrete_own_cache_reserve(executor, store_id, capacity, free, used, true);
     DeviceGrant::Own {
         capacity,
         free,
         cache_reserve,
-        pressure_cache_reserve,
+        reserve_policy,
     }
 }
 
@@ -1772,10 +1779,14 @@ mod tests {
         let mut sample = Sample::scripted(scope.changes(), host);
         let low_free = capacity - capacity / 4;
         sample.grant = Some(seismic::memory::Grant { left: low_free });
-        let DeviceGrant::Own { cache_reserve, pressure_cache_reserve, .. } = device_grant(&topology, vulkan, &sample) else {
+        let DeviceGrant::Own { cache_reserve, reserve_policy, .. } = device_grant(&topology, vulkan, &sample) else {
             panic!("expected Own grant for discrete Vulkan");
         };
-        assert!(pressure_cache_reserve, "discrete Vulkan grant must enable projected-occupancy reserve");
+        assert_eq!(
+            reserve_policy,
+            crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
+            "Linux discrete Vulkan grant must select TtmSpill reserve policy",
+        );
         assert_eq!(
             cache_reserve,
             crate::memory::supply::discrete_device_cache_reserve(capacity, capacity - low_free),
@@ -1828,8 +1839,8 @@ mod tests {
         };
         assert_eq!(wddm_cap, dxgi_budget);
 
-        // Verify `device_grant` enables `pressure_cache_reserve` and healthy
-        // non-zero `cache_reserve` on WDDM discrete CUDA even when `free == capacity`.
+        // Verify `device_grant` selects `WddmLocal` with bounded WDDM local
+        // reserve (`wddm_local_cache_reserve`) on Windows WDDM discrete CUDA.
         let scope = Ledgers::new();
         let host = windows_host_sample(32 * GIB, 16 * GIB);
         let mut sample = Sample::scripted(scope.changes(), host);
@@ -1838,29 +1849,30 @@ mod tests {
             capacity,
             free,
             cache_reserve,
-            pressure_cache_reserve,
+            reserve_policy,
         } = super::discrete_own_cache_reserve_for_test(wddm_cuda, wddm_path.store(), wddm_cap, wddm_cap)
         else {
             panic!("expected Own grant");
         };
-        assert!(
-            pressure_cache_reserve,
-            "Windows WDDM discrete CUDA must enable projected-occupancy cache reserve"
+        assert_eq!(
+            reserve_policy,
+            crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal,
+            "Windows WDDM discrete CUDA must select WddmLocal reserve policy"
         );
         assert_eq!(
             cache_reserve,
-            crate::memory::supply::discrete_device_cache_reserve(capacity, 0),
+            crate::memory::supply::wddm_local_cache_reserve(capacity),
         );
         assert!(
-            cache_reserve >= 180 * MIB,
-            "8 GiB WDDM laptop GPU must have a healthy baseline elastic reserve (got {cache_reserve})"
+            cache_reserve >= 512 * MIB,
+            "8 GiB WDDM laptop GPU must have a >= 512 MiB WDDM local elastic reserve (got {cache_reserve})"
         );
 
         // Feed the WDDM grant into a real `DeviceLedgers` and verify resident
         // admission (`budget`, `room`) is untouched while elastic bank sizing
-        // (`import_room`, `hold_room`) stops at `discrete_device_safe_occupancy`,
-        // keeping >= 1 GiB headroom below WDDM's budget so `settle_bank_after_startup`
-        // cannot push VRAM to WDDM's VidMm commit cliff.
+        // (`import_room`, `hold_room`) stops at `WddmLocal::safe_occupancy`,
+        // keeping 512 MiB VidMm headroom below `DXGI.Budget` without imposing
+        // Linux TTM's 3 GiB double-counted spill ramp.
         let (ledgers, reading) = DeviceLedgers::discrete_in(
             &scope,
             Arc::new(LoadShape { stores: Vec::new() }),
@@ -1871,10 +1883,11 @@ mod tests {
                 capacity,
                 free,
                 cache_reserve,
-                pressure_cache_reserve,
+                reserve_policy,
             },
         );
         assert_eq!(reading.device.budget(), capacity, "resident budget must remain full DXGI budget");
+        assert!(reading.device.is_wddm_local(), "WDDM local estimate must report is_wddm_local()");
         let committed = 2 * GIB;
         let _claim = ledgers
             .device()
@@ -1883,17 +1896,18 @@ mod tests {
         let est = ledgers.device().estimate();
         assert_eq!(est.budget(), capacity, "resident admission budget unaffected");
         assert_eq!(est.room(), capacity - committed, "resident admission room unaffected");
-        let safe_ceiling = crate::memory::supply::discrete_device_safe_occupancy(capacity, 0, capacity);
+        let safe_ceiling = reserve_policy.safe_occupancy(capacity, 0, capacity, cache_reserve);
         assert_eq!(est.import_room(), safe_ceiling - committed);
         assert_eq!(est.hold_room(), safe_ceiling - committed);
-        assert!(
-            capacity - safe_ceiling >= GIB,
-            "8 GiB WDDM CUDA elastic ceiling ({safe_ceiling}) must leave >= 1 GiB VidMm headroom below {capacity}"
+        assert_eq!(
+            capacity - safe_ceiling,
+            512 * MIB,
+            "8 GiB WDDM CUDA elastic ceiling ({safe_ceiling}) must leave 512 MiB VidMm headroom below {capacity}"
         );
 
         // Contrast with Linux discrete CUDA (RTX 3090, `!is_wddm()`): retains
-        // full VRAM utilization with `pressure_cache_reserve == false` and only
-        // primary-context reserve.
+        // full VRAM utilization with `DiscreteCacheReservePolicy::Fixed` and
+        // only primary-context reserve.
         let linux_topology = recorded::rtx3090();
         let linux_cuda = linux_topology
             .executors()
@@ -1904,15 +1918,16 @@ mod tests {
         let linux_path = linux_topology.access_path(linux_cuda.paths(Contract::DeviceOnly)[0]).unwrap();
         let linux_cap = linux_topology.store(linux_path.store()).unwrap().capacity().value;
         let DeviceGrant::Own {
-            pressure_cache_reserve: linux_pressure,
+            reserve_policy: linux_policy,
             ..
         } = super::discrete_own_cache_reserve_for_test(linux_cuda, linux_path.store(), linux_cap, linux_cap)
         else {
             panic!("expected Own grant");
         };
-        assert!(
-            !linux_pressure,
-            "Linux discrete CUDA must keep pressure_cache_reserve = false for full VRAM utilization"
+        assert_eq!(
+            linux_policy,
+            crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
+            "Linux discrete CUDA must keep DiscreteCacheReservePolicy::Fixed for full VRAM utilization"
         );
     }
 }

@@ -44,6 +44,8 @@ pub enum UnsupportedReason {
     KernelDomain {
         backend: String,
         entry: String,
+        #[serde(default)]
+        elements: Vec<(String, String)>,
         statics: Vec<(String, u64)>,
     },
     Backend {
@@ -99,9 +101,21 @@ impl fmt::Display for UnsupportedReason {
             Self::KernelDomain {
                 backend,
                 entry,
+                elements,
                 statics,
             } => {
-                write!(formatter, "`{entry}` on {backend} at ")?;
+                write!(formatter, "`{entry}` on {backend}")?;
+                if !elements.is_empty() {
+                    formatter.write_str(" for [")?;
+                    for (index, (name, repr)) in elements.iter().enumerate() {
+                        if index > 0 {
+                            formatter.write_str(", ")?;
+                        }
+                        write!(formatter, "{name}={repr}")?;
+                    }
+                    formatter.write_str("]")?;
+                }
+                formatter.write_str(" at ")?;
                 for (index, (name, value)) in statics.iter().enumerate() {
                     if index > 0 {
                         formatter.write_str(", ")?;

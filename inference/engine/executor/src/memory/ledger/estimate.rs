@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::memory::shortage;
-use crate::memory::supply::{Ceiling, HostGrant, Observed, Reading};
+use crate::memory::supply::{Ceiling, DiscreteCacheReservePolicy, HostGrant, Observed, Reading};
 
 use super::changes::Sampled;
 use super::state::{FoldedReading, State};
@@ -32,6 +32,74 @@ mod m5_estimate_derivation_tests {
         let (hold, half_life) = peak_decay_window(Some(Duration::from_secs(4)), lag);
         assert_eq!(hold, Duration::from_secs(8));
         assert_eq!(half_life, Duration::from_secs(24));
+    }
+
+    /// Issue #413 (Bug B1): when WDDM snaps `DXGI.Budget` back downward mid-grow
+    /// (e.g. `15.76 GB -> 14.72 GB`), `live_wddm_bank_headroom` immediately drops
+    /// below `delta` with 0 overshoot slots, while allowing growth when live
+    /// headroom genuinely exceeds `wddm_local_cache_reserve(live_budget) + guarantee`.
+    #[test]
+    fn live_wddm_bank_headroom_stops_immediately_on_dxgi_budget_snapback() {
+        use crate::memory::ledger::{CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use std::sync::Arc;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let scope = Ledgers::new();
+        let now = Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 64 * GIB,
+            supply: seismic::Supply { free_beyond_target: (32 * GIB) as i64, clean_cache: 0, cold_reclaimable: 0 },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        };
+        let dxgi_bumped = 15_765_368_832u64;
+        let dxgi_normal = 14_720_036_864u64;
+        let sample = Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::discrete_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::Own {
+                    capacity: 16 * GIB,
+                    free: dxgi_bumped,
+                    cache_reserve: crate::memory::supply::wddm_local_cache_reserve(dxgi_bumped),
+                    reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+                },
+            );
+        let ledger = ledgers.device();
+        let held = 13_850_000_000u64;
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, held))
+            .expect("claim fits bumped DXGI budget");
+        ledger
+            .change(|_| claim.entry().take(&claim.entry().change(), held, seismic::memory::Wiring::Pageable))
+            .expect("backed");
+        let est = ledger.estimate();
+        assert!(est.is_wddm_local());
+        let slot_delta = 68 * MIB;
+        // While DXGI reports the bumped 15.76 GB budget (`left = 1.915 GB`),
+        // `live_wddm_bank_headroom` admits growth (`1.915 GB - ~985 MB > 68 MiB`).
+        let bumped_left = dxgi_bumped - held;
+        assert!(
+            est.live_wddm_bank_headroom(dxgi_bumped, bumped_left, 0) >= slot_delta,
+            "must admit slot while live DXGI budget leaves margin above WDDM reserve"
+        );
+        // The instant WDDM snaps DXGI.Budget back to 14.72 GB (`left = 870 MB < ~920 MB reserve`),
+        // `live_wddm_bank_headroom` drops to 0 (< slot_delta) with 0 overshoot slots.
+        let snapped_left = dxgi_normal - held;
+        assert_eq!(
+            est.live_wddm_bank_headroom(dxgi_normal, snapped_left, 0),
+            0,
+            "must stop immediately with 0 overshoot when DXGI.Budget snaps back"
+        );
     }
 }
 
@@ -112,9 +180,9 @@ pub(super) struct Read {
     /// compaction floor); 0 on plain host stores and wired-ceiling Metal.
     /// Never subtracted from `budget()` or resident admission `room()`.
     cache_reserve: u64,
-    /// When true (discrete Vulkan), elastic bank growth evaluates projected
-    /// occupancy (`in_use + proposed_growth`) against the 75% TTM spill point.
-    pressure_cache_reserve: bool,
+    /// Elastic VRAM cache reserve policy for discrete device stores
+    /// (`Fixed`, `WddmLocal`, or `TtmSpill`).
+    reserve_policy: DiscreteCacheReservePolicy,
     /// The store's pool block unit at the reading (`State::unit`).
     unit: u64,
     /// What the process had allocated as the sample shows it (including any
@@ -260,6 +328,12 @@ impl Estimate {
     /// Cache bytes of `kind` held.
     pub fn cache_of(&self, kind: CacheKind) -> u64 {
         self.cache_of[kind.index()]
+    }
+
+    /// Free granules in the records pool (`PoolClass::Records`): the only spare
+    /// cache the elastic bank can grow into.
+    pub fn bank_spare(&self) -> u64 {
+        self.bank_spare
     }
 
     /// What entries hold, committed and cache (yielded releasing cache excluded).
@@ -529,9 +603,10 @@ impl Estimate {
     ///   `grant - unit` (where `grant` already excludes `Ceiling::execution_reserve()`);
     /// - on unwired unified GPU host stores, bounds by `immediate_supply` minus
     ///   `cache_reserve` and one `unit` cushion;
-    /// - on discrete stores with `pressure_cache_reserve` (discrete Vulkan and
-    ///   Windows WDDM discrete CUDA), enforces `discrete_device_safe_occupancy`;
-    /// - elsewhere, subtracts any `cache_reserve` from `budget()`.
+    /// - on discrete stores, delegates to
+    ///   [`DiscreteCacheReservePolicy::safe_occupancy`] (`WddmLocal` reserves
+    ///   [`wddm_local_cache_reserve`] below `budget()`, `TtmSpill` enforces
+    ///   `discrete_device_safe_occupancy`, and `Fixed` subtracts `cache_reserve`).
     pub fn bank_budget(&self) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => self
@@ -555,14 +630,12 @@ impl Estimate {
                 .saturating_sub(self.read.unit);
                 budget.min(immediate_budget)
             }
-            _ if self.read.pressure_cache_reserve => {
-                crate::memory::supply::discrete_device_safe_occupancy(
-                    self.read.total,
-                    self.read.others,
-                    self.budget(),
-                )
-            }
-            _ => self.budget().saturating_sub(self.read.cache_reserve),
+            _ => self.read.reserve_policy.safe_occupancy(
+                self.read.total,
+                self.read.others,
+                self.budget(),
+                self.read.cache_reserve,
+            ),
         }
     }
 
@@ -613,7 +686,13 @@ impl Estimate {
     /// transient `guarantee` derivative a second time (`budget` already
     /// reflects others' growth).
     pub fn hold_room(&self) -> u64 {
-        self.room_in(self.bank_budget(), 0)
+        self.hold_room_with(self.yielding_cache())
+    }
+
+    /// Counterfactual [`Self::hold_room`] if exactly `reclaimed_cache` bytes of
+    /// non-bank cache (`GraphSlots` or `Prefix`) yield to the bank.
+    pub fn hold_room_with(&self, reclaimed_cache: u64) -> u64 {
+        self.room_in_with(self.bank_budget(), 0, reclaimed_cache)
     }
 
     /// OS/container reserve preserved in immediate supply for unreclaimable
@@ -649,7 +728,13 @@ impl Estimate {
     /// slots without subtracting the transient `guarantee` derivative a second
     /// time.
     pub fn pinned_hold_room(&self) -> u64 {
-        self.room_in(self.pinned_budget(), 0)
+        self.pinned_hold_room_with(self.yielding_cache())
+    }
+
+    /// Counterfactual [`Self::pinned_hold_room`] if exactly `reclaimed_cache`
+    /// bytes of non-bank cache yield to the pinned host bank.
+    pub fn pinned_hold_room_with(&self, reclaimed_cache: u64) -> u64 {
+        self.room_in_with(self.pinned_budget(), 0, reclaimed_cache)
     }
 
     /// Runtime growth target for a pinned host bank: [`Self::pinned_import_room`]
@@ -688,6 +773,60 @@ impl Estimate {
         self.read.ceiling.is_none() && self.read.grant.is_some() && self.read.cache_reserve > 0
     }
 
+    /// Whether this store is a Windows WDDM discrete device store
+    /// (`DiscreteCacheReservePolicy::WddmLocal`), whose live `DXGI.Budget` can
+    /// tighten mid-growth and must be checked per slot during elastic bank
+    /// growth ([`Self::live_wddm_bank_headroom`]).
+    pub fn is_wddm_local(&self) -> bool {
+        self.read.reserve_policy == DiscreteCacheReservePolicy::WddmLocal
+    }
+
+    /// Live incremental headroom for `BankTier::Bank` growth on a Windows WDDM
+    /// discrete device store (`Self::is_wddm_local`), evaluated per slot from a
+    /// live device query `(live_budget, live_left)` before allocating a new OS
+    /// block:
+    /// `live_left - wddm_local_cache_reserve(live_budget) - guarantee - competing_unbacked`,
+    /// bounded by any standing `cap`. Stops immediately with 0 overshoot slots
+    /// if WDDM snaps `DXGI.Budget` back downward mid-growth.
+    pub fn live_wddm_bank_headroom(
+        &self,
+        live_budget: u64,
+        live_left: u64,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        let competing_unbacked = self
+            .held_now()
+            .saturating_sub(self.allocated)
+            .saturating_sub(self_reserved_unbacked);
+        let reserve = crate::memory::supply::wddm_local_cache_reserve(live_budget);
+        let mut headroom = live_left
+            .saturating_sub(reserve)
+            .saturating_sub(self.guarantee())
+            .saturating_sub(competing_unbacked);
+        if let Some(cap) = self.read.cap {
+            let cap_room = cap.saturating_sub(
+                self.allocated
+                    .saturating_add(self.read.credited)
+                    .saturating_add(competing_unbacked),
+            );
+            headroom = headroom.min(cap_room);
+        }
+        headroom
+    }
+
+    /// Portion of `planned_prefill_reserve` not yet physically held in
+    /// non-yielding `CacheKind::GraphSlots` on this store. Shared single owner
+    /// across unwired UMA bank admission (`unwired_uma_incremental_headroom`)
+    /// and discrete pinned host-tier admission (`clamped_host_slots`,
+    /// `begin_host_backing`, `host_guard`, `derive`, `pinned_bank_growth_room`).
+    pub fn unallocated_prefill_reserve(&self, planned_prefill_reserve: u64) -> u64 {
+        if self.graph_slots_yield_to_bank() {
+            planned_prefill_reserve
+        } else {
+            planned_prefill_reserve.saturating_sub(self.cache_of(CacheKind::GraphSlots))
+        }
+    }
+
     /// Single-owner unwired-UMA HostRam-ledger admission calculation for
     /// optional bank growth across load import (`unwired_uma_import_room`),
     /// runtime derivation (`unwired_uma_grow_room`), and per-OS-block growth
@@ -723,11 +862,7 @@ impl Estimate {
             .held_now()
             .saturating_sub(self.allocated)
             .saturating_sub(self_reserved_unbacked);
-        let unallocated_prefill = if self.graph_slots_yield_to_bank() {
-            planned_prefill_reserve
-        } else {
-            planned_prefill_reserve.saturating_sub(self.cache_of(CacheKind::GraphSlots))
-        };
+        let unallocated_prefill = self.unallocated_prefill_reserve(planned_prefill_reserve);
         let demand = competing_unbacked
             .saturating_add(unallocated_prefill)
             .saturating_add(remaining_non_bank_load);
@@ -982,14 +1117,53 @@ impl Estimate {
     /// Additional admissible bytes available to pinned host-tier bank growth
     /// above current bank/table/bank-spare holdings if `reclaimed_cache` bytes
     /// of non-bank cache (`GraphSlots`) were evicted, matching
-    /// [`Self::pinned_grow_room`].
-    pub fn pinned_bank_growth_room(&self, reclaimed_cache: u64) -> u64 {
+    /// [`Self::pinned_grow_room`] and preserving unallocated `prefill_reserve`.
+    pub fn pinned_bank_growth_room(
+        &self,
+        reclaimed_cache: u64,
+        evicts_graph_slots: bool,
+        prefill_reserve: u64,
+    ) -> u64 {
         if !self.read.grows {
             return 0;
         }
         let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         let rise = self.read.rise.max(self.read.peak_rise);
-        self.room_in_with(self.pinned_budget(), rise, reclaimed_cache).saturating_sub(held)
+        let unallocated_prefill = if evicts_graph_slots {
+            prefill_reserve
+        } else {
+            self.unallocated_prefill_reserve(prefill_reserve)
+        };
+        self.room_in_with(self.pinned_budget(), rise, reclaimed_cache)
+            .saturating_sub(unallocated_prefill)
+            .saturating_sub(held)
+    }
+
+    /// Least physical release (whole multiples of `release_unit`, capped at
+    /// `victim_bytes`) satisfying a monotone predicate `satisfies(released)`,
+    /// or `None` when even releasing all `victim_bytes` cannot satisfy it.
+    fn min_release_for(
+        victim_bytes: u64,
+        release_unit: u64,
+        satisfies: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        if victim_bytes == 0 || !satisfies(victim_bytes) {
+            return None;
+        }
+        let unit = release_unit.max(1).min(victim_bytes);
+        let max_units = victim_bytes.div_ceil(unit);
+        let release_for = |units: u64| units.saturating_mul(unit).min(victim_bytes);
+        let mut lo = 1u64;
+        let mut hi = max_units;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if satisfies(release_for(mid)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(release_for(lo))
     }
 
     /// Least physical release (whole multiples of `release_unit`, capped at
@@ -1008,26 +1182,30 @@ impl Estimate {
         release_unit: u64,
         prefill_reserve: u64,
     ) -> Option<u64> {
-        if needed_growth == 0 || victim_bytes == 0 {
+        if needed_growth == 0 {
             return None;
         }
-        if self.bank_growth_room(victim_bytes, false, prefill_reserve) < needed_growth {
+        Self::min_release_for(victim_bytes, release_unit, |released| {
+            self.bank_growth_room(released, false, prefill_reserve) >= needed_growth
+        })
+    }
+
+    /// Least physical release (whole multiples of `release_unit`, capped at
+    /// `victim_bytes`) of non-`GraphSlots` cache (`Prefix`) whose counterfactual
+    /// [`Self::hold_room_with`] reaches `target_above_floor`, or `None` when
+    /// even releasing all `victim_bytes` cannot cover `target_above_floor`.
+    pub fn min_prefix_hold_release(
+        &self,
+        target_above_floor: u64,
+        victim_bytes: u64,
+        release_unit: u64,
+    ) -> Option<u64> {
+        if target_above_floor == 0 {
             return None;
         }
-        let unit = release_unit.max(1).min(victim_bytes);
-        let max_units = victim_bytes.div_ceil(unit);
-        let release_for = |units: u64| units.saturating_mul(unit).min(victim_bytes);
-        let mut lo = 1u64;
-        let mut hi = max_units;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.bank_growth_room(release_for(mid), false, prefill_reserve) >= needed_growth {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        Some(release_for(lo))
+        Self::min_release_for(victim_bytes, release_unit, |released| {
+            self.hold_room_with(released) >= target_above_floor
+        })
     }
 
     pub fn target(&self) -> u64 {
@@ -1315,7 +1493,7 @@ impl State {
         let immediate_supply = reading.immediate_supply();
         let pinned_reserve = reading.pinned_reserve(unit);
         let cache_reserve = reading.cache_reserve();
-        let pressure_cache_reserve = reading.pressure_cache_reserve();
+        let reserve_policy = reading.reserve_policy();
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
@@ -1350,7 +1528,7 @@ impl State {
             immediate_supply,
             pinned_reserve,
             cache_reserve,
-            pressure_cache_reserve,
+            reserve_policy,
             unit,
             visible: visible_allocated,
             nonresident,

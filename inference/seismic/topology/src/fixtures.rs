@@ -169,6 +169,13 @@ pub mod recorded {
         super::topology(&super::lunar_lake_windows())
     }
 
+    /// Intel Arrow Lake / Arc 140T on Linux with non-LLC Mesa ANV (#423):
+    /// unified heap with `DL`, `DL|HV|HC` (uncached coherent), and `DL|HV|C`
+    /// (non-coherent cached) — no `HV|HC|C` memory type.
+    pub fn arrow_lake_linux() -> DeviceTopology {
+        super::topology(&super::arrow_lake_linux())
+    }
+
     /// A Ryzen iGPU (report 39430) and an RTX 4070 (report 51857).
     pub fn ryzen_igpu_and_rtx4070() -> DeviceTopology {
         super::topology(&super::ryzen_igpu_and_rtx4070())
@@ -349,6 +356,11 @@ pub const STRIX_HALO_WINDOWS_LAYOUT: Layout<'static> = &[
 /// Report 52450's layout (Lunar Lake): one heap.
 pub const LUNAR_LAKE_LAYOUT: Layout<'static> =
     &[&["DL", "DL|HV|HC", "DL|HV|HC|C", "DL|HV|HC", "DL|HV|HC|C"]];
+/// Intel Meteor Lake / Arrow Lake (`has_llc == false`) on Mesa ANV without
+/// cached-coherent PAT (#423): one unified heap splitting `DL|HV|HC`
+/// (uncached coherent) and `DL|HV|C` (non-coherent cached), with zero
+/// `HV|HC|C` types.
+pub const ARROW_LAKE_ANV_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC", "DL|HV|C"]];
 /// Report 51857's layout (RTX 4070).
 pub const RTX4070_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC"], &["", "HV|HC", "HV|HC|C"]];
 /// The A10-8Q vGPU slice's one heap, as its record gives it.
@@ -719,6 +731,28 @@ pub fn lunar_lake_windows() -> Reports {
     reports
 }
 
+// Intel Arrow Lake / Arc 140T on Ubuntu 24.04 Mesa ANV (#423): `has_llc == false`
+// splits host-visible memory into uncached coherent (`DL|HV|HC`) and cached
+// non-coherent (`DL|HV|C`) on one unified heap.
+pub const ARROW_LAKE_LINUX_HOST: u64 = 32 * GB;
+pub const ARROW_LAKE_LINUX_UUID: &str = "86807D51040000000002000000000000";
+pub const ARROW_LAKE_LINUX_HEAP: u64 = 24 * GB;
+
+pub fn arrow_lake_linux() -> Reports {
+    let mut reports = linux_host(ARROW_LAKE_LINUX_HOST);
+    reports.vulkan.push(vulkan(
+        uuid(ARROW_LAKE_LINUX_UUID),
+        "Intel(R) Graphics (ARL)",
+        "vulkan driver 6 version 25.0.7",
+        true,
+        &[(ARROW_LAKE_LINUX_HEAP, true)],
+        ARROW_LAKE_ANV_LAYOUT,
+        LUNAR_LAKE_MAX_ALLOCATION,
+        None,
+    ));
+    reports
+}
+
 // A Ryzen iGPU, report 39430 (RADV GFX1103_R1, Mesa 24.2.8), and an RTX
 // 4070, report 51857 (NVIDIA 615.71.09, Linux), on the RTX 3090 machine's RAM:
 // no report pairs them with RAM or with the 4070's CUDA view, so the 4070
@@ -944,8 +978,9 @@ pub fn show(row: &str, topology: &DeviceTopology) {
     eprintln!("{row}\n{}", describe(topology));
 }
 
-/// Every path names nodes of its revision, and every placement names the
-/// executor's own access paths.
+/// Every path names nodes of its revision, every placement names the
+/// executor's own access paths, every available executor places every
+/// contract, and no unavailable executor places any contract.
 pub fn assert_consistent(topology: &DeviceTopology) {
     for path in topology.access_paths() {
         assert!(topology.executor(path.executor()).is_some());
@@ -956,7 +991,21 @@ pub fn assert_consistent(topology: &DeviceTopology) {
         assert!(topology.executor(path.by()).is_some());
     }
     for executor in topology.executors() {
+        let available = *executor.availability() == Availability::Available;
         for contract in crate::Contract::ALL {
+            if available {
+                assert!(
+                    !executor.paths(contract).is_empty(),
+                    "available executor {} must place {contract:?}",
+                    executor.selector()
+                );
+            } else {
+                assert!(
+                    executor.paths(contract).is_empty(),
+                    "unavailable executor {} must not place {contract:?}",
+                    executor.selector()
+                );
+            }
             for &id in executor.paths(contract) {
                 assert_eq!(topology.access_path(id).unwrap().executor(), executor.id());
             }

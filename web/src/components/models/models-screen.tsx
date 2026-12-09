@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { Result } from "@effect-atom/atom-react"
-import { CircleNotchIcon, InfoIcon, PlayIcon, StopIcon } from "@phosphor-icons/react"
+import { ArrowRightIcon, CircleNotchIcon, FolderOpenIcon, InfoIcon, PlayIcon, StopIcon } from "@phosphor-icons/react"
 import type { LocalModel } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, modelDownloadFailureMessage, modelFailureLabel, useLocalInferenceHardware, useLocalModelCommandStatuses, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
@@ -9,9 +9,10 @@ import { ActionTooltip, TooltipProvider } from "../ui/tooltip"
 import { ErrorNotice } from "../error-notice"
 import { ModelsSkeleton } from "./skeletons"
 import { cn } from "@/lib/utils"
-import { Badge, fitLabel } from "./parts"
+import { Badge, cardClass, fitLabel } from "./parts"
 import { ownedModel, transferLabel, unrunnableFile } from "./data"
-import { Hidden, Unrunnable, YourModels, type OwnedModel, type UnrunnableFile } from "./your-models"
+import { ExploreKickoutCard, Hidden, Unrunnable, YourModels, type OwnedModel, type UnrunnableFile } from "./your-models"
+import { HuggingFaceLogo } from "../model-logo"
 import { DrafterDialog } from "./drafter-picker"
 import { LiveContextDialog } from "./context-picker"
 
@@ -129,8 +130,12 @@ export function OwnedModels({ list, empty, hidden, unrunnable, onUnhide }: {
   </TooltipProvider>
 }
 
-/** Models: the user's models, or `empty` while none is visible. */
-export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { readonly query: string; readonly first: string | null }) => void; empty: ReactNode }) {
+/** Models: the user's models, or a calm empty prompt with direct paths to Explore or Model folders. */
+export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
+  onExplore: (search: { readonly query: string; readonly first: string | null }) => void
+  onOpenFolders?: () => void
+  empty?: ReactNode
+}) {
   const models = useLocalModels()
   const hardware = useLocalInferenceHardware()
   const mutations = useLocalModelMutations()
@@ -171,15 +176,40 @@ export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { reado
   }
   const choosing = picking === null ? undefined : byId.get(picking.modelId)
   const choosingContext = pickingContext === null ? undefined : byId.get(pickingContext.modelId)
+  const defaultEmpty = (
+    <div className={cn(cardClass, "flex flex-col items-center gap-3 px-6 py-12 text-center")}>
+      <span className="flex size-10 items-center justify-center rounded-xl bg-slate-100 dark:bg-slate-800">
+        <HuggingFaceLogo className="size-6" />
+      </span>
+      <div className="space-y-1">
+        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">No models on this computer yet</p>
+        <p className="text-xs text-slate-500">Download a Magnitude Pick, search Hugging Face, or point to an existing GGUF folder</p>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+        <Button size="sm" onClick={() => onExplore({ query: "", first: null })}>
+          Explore models
+          <ArrowRightIcon aria-hidden="true" />
+        </Button>
+        {onOpenFolders && (
+          <Button size="sm" variant="outline" onClick={onOpenFolders}>
+            <FolderOpenIcon aria-hidden="true" />
+            Model folders
+          </Button>
+        )}
+      </div>
+    </div>
+  )
   return <div>
     <OwnedModels list={owned.length === 0 ? null : <YourModels models={owned} action={action}
         onExploreQuants={view => onExplore(quantSearch(view))} onRemove={remove} onDrafter={setPicking}
         onContext={setPickingContext}
+        onOpenFolders={onOpenFolders}
         onQuickContext={(view, tokens) => {
           const model = byId.get(view.modelId)
           if (model) mutations.setContext(model.modelId, { _tag: "Fixed", tokens })
         }} />}
-      empty={empty} hidden={hidden} unrunnable={models.value.unsupported.map(unrunnableFile)} onUnhide={unhide} />
+      empty={empty ?? defaultEmpty} hidden={hidden} unrunnable={models.value.unsupported.map(unrunnableFile)} onUnhide={unhide} />
+    {owned.length > 0 && <ExploreKickoutCard onExplore={() => onExplore({ query: "", first: null })} />}
     {picking && choosing && <DrafterDialog model={choosing} bits={picking.quant.bits} onClose={() => setPicking(null)}
       onChoose={choice => mutations.setDrafter(choosing.modelId, choice)} />}
     {pickingContext && choosingContext && <LiveContextDialog model={choosingContext} bits={pickingContext.quant.bits} memory={memory}

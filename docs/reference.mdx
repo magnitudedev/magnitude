@@ -73,15 +73,18 @@ Harness IDs: `pi`, `opencode`, `hermes`, `openclaw`, `codex`, `claude-code`, `oh
 
 | Command | Purpose |
 | --- | --- |
-| `magnitude update` or `magnitude update check` | Check for a newer Magnitude release. |
+| `magnitude update` | Check for, download, and install the latest Magnitude release (stops inference and restarts Desktop if running). |
+| `magnitude update <version>` | Switch to and pin a specific version. |
+| `magnitude update check` | Check for a newer Magnitude release without installing. |
 | `magnitude update status` | Read update state without starting the app. |
-| `magnitude update download` | Download the available update and wait until it is ready to install. |
-| `magnitude update install` | Install a prepared update; stop inference and restart Desktop if it was running. |
+| `magnitude update download` | Download an available update without installing yet. |
 | `magnitude update discard` | Remove a retained update download. |
+| `magnitude update pin [version]` | Pin the current (or specified) version to pause automatic updates. |
+| `magnitude update unpin` | Unpin and resume normal channel updates. |
 
 These commands update Desktop and its CLI together, or the CLI-only install. Checking, downloading, inspecting, or discarding an update does not open Desktop.
 
-A CLI-only install updates itself while `magnitude serve` runs: it downloads updates, waits until no inference request is running, then installs and restarts in place. With `autoDownloadUpdates` set to `false`, run `magnitude update install` to install one. Failed attempts require an explicit `update install` retry. Desktop installation on Linux may require administrator authorization.
+A CLI-only install updates itself while `magnitude serve` runs: it downloads updates, waits until no inference request is running, then installs and restarts in place. With `autoDownloadUpdates` set to `false`, run `magnitude update` to install one. Failed attempts require an explicit `magnitude update` retry. Desktop installation on Linux may require administrator authorization.
 
 ## Help
 

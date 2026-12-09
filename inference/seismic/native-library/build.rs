@@ -552,8 +552,8 @@ fn producers_header(backend: &str, decl: &producer_decl::Declaration, device: &s
 /// hold. GLSL has no templates: the library reaches a bound slot's axes in
 /// `#if` alone, so the predicates are macros, not functions. Its forms
 /// (`DECODED`) are admission's (`forms`), which no library reads. With them,
-/// the NVFP4-operand query `PACKETS_OPERANDS_NVFP4(P)` of an element at
-/// prefix `P`, Metal's and CUDA's `ELEMENT_HAS(P, _OPERANDS_NVFP4)`.
+/// the operand-recipe query `PACKETS_OPERAND_RECIPE(P)` of an element at
+/// prefix `P` (0 rounded, 1 NVFP4 amax/6, 2 NVFP4 four-over-six MAE, 3 MXFP8).
 fn producers_glsl(decl: &producer_decl::Declaration) -> String {
     const KINDS: [&str; 7] = ["UNSIGNED", "TWOS", "OFFSET", "ODD", "TABLE", "GRID", "E4M3"];
     let axis = |name: producer_decl::Axis| format!("AXES(SEISMIC_AXIS_{})", name.name());
@@ -602,9 +602,10 @@ fn producers_glsl(decl: &producer_decl::Declaration) -> String {
         let body = std::iter::once(format!("({patterns})")).chain(requires).collect::<Vec<_>>().join(" \\\n    && ");
         writeln!(text, "#define PRODUCERS_{}(AXES) ({body})", producer.name.to_uppercase()).unwrap();
     }
-    text += "\n// Whether products over the element at prefix `P` take NVFP4 activation rows\n\
-             // (the registry's operand recipe): its axes tuple's `OPERANDS_NVFP4`.\n\
-             #define PACKETS_OPERANDS_NVFP4(P) (P(SEISMIC_AXIS_OPERANDS_NVFP4) != 0)\n";
+    text += "\n// The operand recipe of products over the element at prefix `P`\n\
+             // (0 rounded, 1 NVFP4 amax/6, 2 NVFP4 four-over-six MAE, 3 MXFP8):\n\
+             // its axes tuple's `OPERAND_RECIPE`.\n\
+             #define PACKETS_OPERAND_RECIPE(P) P(SEISMIC_AXIS_OPERAND_RECIPE)\n";
     text
 }
 

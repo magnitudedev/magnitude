@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use super::admission::{AdmitPolicy, Over, Reclaim, Short};
+use super::admission::{AdmitBudget, AdmitPolicy, Over, Reclaim, Short};
 use super::changes::{Claiming, Keeping};
 use super::charges::Holder;
 use super::estimate::Estimate;
@@ -86,6 +86,7 @@ impl Ledger {
             bytes,
             exact_alloc: None,
             of: |_| true,
+            budget: AdmitBudget::Store,
             within_boundary: false,
             allow_guarantee: true,
         })?;
@@ -162,30 +163,45 @@ impl Ledger {
                 bytes,
                 exact_alloc: None,
                 of: |_| true,
+                budget: AdmitBudget::Store,
                 within_boundary: false,
                 allow_guarantee: true,
             })?,
-            PoolClass::Records => {
-                let (reclaim_graph, reclaim_prefix) = {
-                    let state = self.state();
-                    (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
-                };
-                self.admit_or_reclaim(AdmitPolicy {
-                    at: None,
-                    kind,
-                    bytes,
-                    exact_alloc: None,
-                    of: |ck: CacheKind| {
-                        ck == CacheKind::Spare
-                            || (reclaim_graph && ck == CacheKind::GraphSlots)
-                            || (reclaim_prefix && ck == CacheKind::Prefix)
-                    },
-                    within_boundary: false,
-                    allow_guarantee: false,
-                })?
-            }
+            PoolClass::Records => self.admit_records_backing(bytes, AdmitBudget::Bank)?,
         };
         Ok(Claim::held(self.clone(), id, kind))
+    }
+
+    /// Hold `bytes` as a pinned host-tier [`CommittedKind::Backing`] claim in
+    /// [`PoolClass::Records`], enforcing [`Estimate::pinned_budget`] and any
+    /// standing boundary `cap` so pinned host bank growth never raids the
+    /// OS/container reserve band.
+    pub fn backing_pinned(&self, claiming: &Claiming, bytes: u64) -> Result<Claim, Short> {
+        claiming.of_scope(&self.store.changes);
+        let kind = CommittedKind::Backing(PoolClass::Records);
+        let id = self.admit_records_backing(bytes, AdmitBudget::Pinned)?;
+        Ok(Claim::held(self.clone(), id, kind))
+    }
+
+    fn admit_records_backing(&self, bytes: u64, budget: AdmitBudget) -> Result<EntryId, Short> {
+        let (reclaim_graph, reclaim_prefix) = {
+            let state = self.state();
+            (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
+        };
+        self.admit_or_reclaim(AdmitPolicy {
+            at: None,
+            kind: CommittedKind::Backing(PoolClass::Records),
+            bytes,
+            exact_alloc: None,
+            of: |ck: CacheKind| {
+                ck == CacheKind::Spare
+                    || (reclaim_graph && ck == CacheKind::GraphSlots)
+                    || (reclaim_prefix && ck == CacheKind::Prefix)
+            },
+            budget,
+            within_boundary: true,
+            allow_guarantee: false,
+        })
     }
 
     /// Bytes `class`'s pool lacks in pooled holdings before allocating `bytes`
@@ -291,6 +307,48 @@ impl Claim {
         }
         state.entry(self.id()).reserved_floor = if kept > 0 { target } else { 0 };
         kept
+    }
+
+    /// The non-shrinking reservation floor set by
+    /// [`Self::fit_allocated_with_reserve`], or `0` when none is held.
+    pub fn reserved_floor(&self) -> u64 {
+        self.ledger().state().entry(self.id()).reserved_floor
+    }
+
+    /// Re-establish a non-shrinking reservation floor of at least `floor`
+    /// bytes on this claim (e.g. when an idle optional component becomes
+    /// active again after releasing its unallocated runtime-scratch reserve
+    /// on idle). Any shortfall above `entry.bytes` is admitted through the
+    /// ledger as a committed claim of this claim's kind (reclaiming cache
+    /// if needed) and merged into this entry in place.
+    pub fn restore_reserve(&mut self, claiming: &Claiming, floor: u64) -> Result<(), Short> {
+        let ledger = self.ledger().clone();
+        claiming.of_scope(&ledger.store.changes);
+        assert!(
+            !Holding::Committed(self.kind).pooled(),
+            "invariant violated: a {:?} claim restores a reserve; the pool's entry allocates its granules",
+            self.kind
+        );
+        let current = ledger.state().entry(self.id()).bytes;
+        let lack = floor.saturating_sub(current);
+        if lack > 0 {
+            let taken = ledger.admit_or_reclaim(AdmitPolicy {
+                at: None,
+                kind: self.kind,
+                bytes: lack,
+                exact_alloc: None,
+                of: |_| true,
+                budget: AdmitBudget::Store,
+                within_boundary: false,
+                allow_guarantee: true,
+            })?;
+            let mut state = ledger.state();
+            state.merge(taken, self.id());
+        }
+        let mut state = ledger.state();
+        let entry = state.entry(self.id());
+        entry.reserved_floor = entry.reserved_floor.max(floor.min(entry.bytes));
+        Ok(())
     }
 
     /// Its entry, which Seismic charges what it allocates for the claim

@@ -412,30 +412,85 @@ float projection_row_maximum(projection_prologue in_, uint m, float inverse) {
     return uintBitsToFloat(reduce_group_max_u32(amax, 0u));
 }
 
+// Store up to eight staged activation values at `x` element offset `row + i`.
+void projection_stage_store8(const int act, uint64_t x, uint64_t row, uint i, uint width, bool vector,
+    vec4 even, vec4 odd) {
+    if (vector && i + 8u <= width) {
+        element_uvec4_put(x + (row + i) * 2ul, element_pack8(act, even, odd));
+    } else {
+        for (uint j = 0u; j < 8u && i + j < width; ++j)
+            element_put(act, x, row + i + j, (j & 1u) != 0u ? odd[j >> 1] : even[j >> 1]);
+    }
+}
+
 // Workgroup `m` stores row m's prologue output (an Rms prologue's normalized
 // by the row's inverse) as its weights' operands (`projection_operands`), in
 // A, at x[m * columns ..]. The GEMM launches then read `x` as a Plain
 // operand. Shared: one float per subgroup at float 0.
 void projection_stage(projection_prologue in_, uint m, uint64_t x, uint columns) {
-    const uint thread = gl_LocalInvocationIndex, threads = gl_WorkGroupSize.x;
+    const uint thread = SEISMIC_THREAD, threads = PROJECTION_THREADS;
     const uint width = in_.columns;
     float inverse = 0.0;
     if (in_.kind == PROJECTION_RMS)
         inverse = projection_stage_inverse(in_, m, 0u, width);
-    const float g = in_.operands == PROJECTION_OPERANDS_NVFP4
-        ? nvfp4_global_scale(projection_row_maximum(in_, m, inverse))
-        : 0.0;
     const uint64_t row = uint64_t(m) * columns;
-    const bool vector = (columns & 7u) == 0u;
+    const bool vector = (columns & 7u) == 0u && (x & 15ul) == 0ul;
+#if PACKETS_ANY_OPERAND_RECIPE(3)
+    if (in_.operands == PROJECTION_OPERANDS_MXFP8) {
+        for (uint block = 32u * thread; block < width; block += 32u * threads) {
+            vec4 e0, o0, e1, o1, e2, o2, e3, o3;
+            projection_load8(in_, m, block, inverse, e0, o0);
+            projection_load8(in_, m, block + 8u, inverse, e1, o1);
+            projection_load8(in_, m, block + 16u, inverse, e2, o2);
+            projection_load8(in_, m, block + 24u, inverse, e3, o3);
+            uint amax = nvfp4_peak(0u, e0, o0);
+            amax = nvfp4_peak(amax, e1, o1);
+            amax = nvfp4_peak(amax, e2, o2);
+            amax = nvfp4_peak(amax, e3, o3);
+            const float s = mxfp8_block_scale(amax);
+            projection_stage_store8(in_.act, x, row, block, width, vector, mxfp8_values(e0, s), mxfp8_values(o0, s));
+            if (block + 8u < width)
+                projection_stage_store8(in_.act, x, row, block + 8u, width, vector,
+                    mxfp8_values(e1, s), mxfp8_values(o1, s));
+            if (block + 16u < width)
+                projection_stage_store8(in_.act, x, row, block + 16u, width, vector,
+                    mxfp8_values(e2, s), mxfp8_values(o2, s));
+            if (block + 24u < width)
+                projection_stage_store8(in_.act, x, row, block + 24u, width, vector,
+                    mxfp8_values(e3, s), mxfp8_values(o3, s));
+        }
+        return;
+    }
+#endif
+#if PACKETS_ANY_OPERAND_RECIPE(1) || PACKETS_ANY_OPERAND_RECIPE(2)
+    if (projection_operands_need_global(in_.operands)) {
+        const float amax = projection_row_maximum(in_, m, inverse);
+        const float g = in_.operands == PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE
+            ? nvfp4_global_scale_46(amax)
+            : nvfp4_global_scale(amax);
+        for (uint block = 16u * thread; block < width; block += 16u * threads) {
+            vec4 e0, o0, e1, o1;
+            projection_load8(in_, m, block, inverse, e0, o0);
+            projection_load8(in_, m, block + 8u, inverse, e1, o1);
+            float d;
+#if PACKETS_ANY_OPERAND_RECIPE(2)
+            if (in_.operands == PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE)
+                d = nvfp4_fouroversix_scale(e0, o0, e1, o1, g);
+            else
+#endif
+                d = nvfp4_scale(max(nvfp4_magnitude(e0, o0), nvfp4_magnitude(e1, o1)), g);
+            projection_stage_store8(in_.act, x, row, block, width, vector, nvfp4_values(e0, d), nvfp4_values(o0, d));
+            if (block + 8u < width)
+                projection_stage_store8(in_.act, x, row, block + 8u, width, vector,
+                    nvfp4_values(e1, d), nvfp4_values(o1, d));
+        }
+        return;
+    }
+#endif
     for (uint i = 8u * thread; i < width; i += 8u * threads) {
         vec4 even, odd;
-        projection_operand_load8(in_, m, i, inverse, g, even, odd);
-        if (vector && i + 8u <= width) {
-            element_uvec4_put(x + (row + i) * 2ul, element_pack8(in_.act, even, odd));
-        } else {
-            for (uint j = 0u; j < 8u && i + j < width; ++j)
-                element_put(in_.act, x, row + i + j, (j & 1u) != 0u ? odd[j >> 1] : even[j >> 1]);
-        }
+        projection_load8(in_, m, i, inverse, even, odd);
+        projection_stage_store8(in_.act, x, row, i, width, vector, even, odd);
     }
 }
 
@@ -463,24 +518,68 @@ float projection_stage_stream(projection_prologue in_, uint m, uint stream, uint
 }
 
 // The A row (of element kind `act`) at `row`, `columns` values, formed in
-// place as NVFP4 operands by the workgroup: each invocation reads and
-// rewrites whole 16-value blocks, so none reads a value another has
-// rewritten (the grouped expert products a down projection takes). Shared:
-// one float per subgroup at float 0. The blocks are numbered by
-// `SEISMIC_THREAD`: `projection_row_maximum` reads the row in lane order.
-void projection_form_in_place(const int act, uint64_t row, uint columns) {
+// place as `recipe` operands by the workgroup: each invocation reads and
+// rewrites whole blocks (16 values for NVFP4 recipes 1/2, 32 values for MXFP8
+// recipe 3), so none reads a value another has rewritten (the grouped expert
+// products a down projection takes). Shared: one float per subgroup at float 0
+// (NVFP4 recipes 1/2 only; recipe 3 skips `projection_row_maximum`). The blocks
+// are numbered by `SEISMIC_THREAD`: `projection_row_maximum` reads the row in
+// lane order.
+void projection_form_in_place(const int act, uint64_t row, uint columns, const int recipe) {
     const uint thread = SEISMIC_THREAD, threads = PROJECTION_THREADS;
-    const projection_prologue in_ = projection_operands(projection_plain(act, row, 0ul, 1ul, columns, 0ul),
-        PROJECTION_OPERANDS_NVFP4);
-    const float g = nvfp4_global_scale(projection_row_maximum(in_, 0u, 0.0));
-    for (uint block = 16u * thread; block < columns; block += 16u * threads) {
-        vec4 even[2], odd[2];
-        projection_operand_load8(in_, 0u, block, 0.0, g, even[0], odd[0]);
-        projection_operand_load8(in_, 0u, block + 8u, 0.0, g, even[1], odd[1]);
-        for (uint j = 0u; j < 16u && block + j < columns; ++j)
-            element_put(act, row, uint64_t(block + j),
-                (j & 1u) != 0u ? odd[j >> 3][(j & 7u) >> 1] : even[j >> 3][(j & 7u) >> 1]);
+    const projection_prologue in_ = projection_operands(projection_plain(act, row, 0ul, 1ul, columns, 0ul), recipe);
+    const bool vector = (columns & 7u) == 0u && (row & 15ul) == 0ul;
+#if PACKETS_ANY_OPERAND_RECIPE(3)
+    if (recipe == PROJECTION_OPERANDS_MXFP8) {
+        for (uint block = 32u * thread; block < columns; block += 32u * threads) {
+            vec4 e0, o0, e1, o1, e2, o2, e3, o3;
+            projection_load8(in_, 0u, block, 0.0, e0, o0);
+            projection_load8(in_, 0u, block + 8u, 0.0, e1, o1);
+            projection_load8(in_, 0u, block + 16u, 0.0, e2, o2);
+            projection_load8(in_, 0u, block + 24u, 0.0, e3, o3);
+            uint amax = nvfp4_peak(0u, e0, o0);
+            amax = nvfp4_peak(amax, e1, o1);
+            amax = nvfp4_peak(amax, e2, o2);
+            amax = nvfp4_peak(amax, e3, o3);
+            const float s = mxfp8_block_scale(amax);
+            projection_stage_store8(act, row, 0ul, block, columns, vector, mxfp8_values(e0, s), mxfp8_values(o0, s));
+            if (block + 8u < columns)
+                projection_stage_store8(act, row, 0ul, block + 8u, columns, vector,
+                    mxfp8_values(e1, s), mxfp8_values(o1, s));
+            if (block + 16u < columns)
+                projection_stage_store8(act, row, 0ul, block + 16u, columns, vector,
+                    mxfp8_values(e2, s), mxfp8_values(o2, s));
+            if (block + 24u < columns)
+                projection_stage_store8(act, row, 0ul, block + 24u, columns, vector,
+                    mxfp8_values(e3, s), mxfp8_values(o3, s));
+        }
+        return;
     }
+#endif
+#if PACKETS_ANY_OPERAND_RECIPE(1) || PACKETS_ANY_OPERAND_RECIPE(2)
+    if (projection_operands_need_global(recipe)) {
+        const float amax = projection_row_maximum(in_, 0u, 0.0);
+        const float g = recipe == PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE
+            ? nvfp4_global_scale_46(amax)
+            : nvfp4_global_scale(amax);
+        for (uint block = 16u * thread; block < columns; block += 16u * threads) {
+            vec4 e0, o0, e1, o1;
+            projection_load8(in_, 0u, block, 0.0, e0, o0);
+            projection_load8(in_, 0u, block + 8u, 0.0, e1, o1);
+            float d;
+#if PACKETS_ANY_OPERAND_RECIPE(2)
+            if (recipe == PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE)
+                d = nvfp4_fouroversix_scale(e0, o0, e1, o1, g);
+            else
+#endif
+                d = nvfp4_scale(max(nvfp4_magnitude(e0, o0), nvfp4_magnitude(e1, o1)), g);
+            projection_stage_store8(act, row, 0ul, block, columns, vector, nvfp4_values(e0, d), nvfp4_values(o0, d));
+            if (block + 8u < columns)
+                projection_stage_store8(act, row, 0ul, block + 8u, columns, vector,
+                    nvfp4_values(e1, d), nvfp4_values(o1, d));
+        }
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -519,10 +618,10 @@ void projection_form_in_place(const int act, uint64_t row, uint columns) {
 #define PROJECTION_GEMV_GLOBALS_BYTES 32
 
 // The first uvec4 of the staging: after the squares, and the global scales
-// of NVFP4 operand rows.
+// of NVFP4 operand rows (recipes 1 and 2).
 uint projection_gemv_stage_word(projection_prologue in_) {
     return (PROJECTION_GEMV_SQUARES_BYTES
-               + (in_.operands == PROJECTION_OPERANDS_NVFP4 ? PROJECTION_GEMV_GLOBALS_BYTES : 0)) / 16u;
+               + (projection_operands_need_global(in_.operands) ? PROJECTION_GEMV_GLOBALS_BYTES : 0)) / 16u;
 }
 
 // A staged packet's bytes a row: its values in A storage, or as F32 where
@@ -628,11 +727,12 @@ float projection_gemv_norm_inverse(projection_prologue in_, const int norm, uint
     return norm == PROJECTION_NORM_SHARED ? projection_gemv_inverse(in_, m) : 0.0;
 }
 
-// The global scales of the workgroup's NVFP4 operand rows into the shared
-// region: after a barrier that publishes the row-norm squares (and orders
-// the previous call's staging reads), subgroup sg reduces rows sg, sg + SG,
-// ... The staging's opening barrier publishes them.
+// The global scales of the workgroup's NVFP4 operand rows (recipes 1 and 2)
+// into the shared region: after a barrier that publishes the row-norm squares
+// (and orders the previous call's staging reads), subgroup sg reduces rows
+// sg, sg + SG, ... The staging's opening barrier publishes them.
 void projection_gemv_globals(projection_prologue in_, const int norm, uint m_rows) {
+#if PACKETS_ANY_OPERAND_RECIPE(1) || PACKETS_ANY_OPERAND_RECIPE(2)
     barrier();
     // As `projection_gemv_squares` takes its items.
     bool held;
@@ -646,14 +746,20 @@ void projection_gemv_globals(projection_prologue in_, const int norm, uint m_row
             amax = nvfp4_peak(amax, even, odd);
         }
         amax = seismic_redux_max_u32(amax);
-        if (held && SEISMIC_LANE == 0u)
-            seismic_shared_f32[PROJECTION_GEMV_GLOBALS + m] = nvfp4_global_scale(uintBitsToFloat(amax));
+        if (held && SEISMIC_LANE == 0u) {
+            const float peak = uintBitsToFloat(amax);
+            seismic_shared_f32[PROJECTION_GEMV_GLOBALS + m] =
+                in_.operands == PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE
+                    ? nvfp4_global_scale_46(peak)
+                    : nvfp4_global_scale(peak);
+        }
     }
+#endif
 }
 
 // The staged prologue output of x[m, k..k+8), as the prologue's operands.
 void projection_gemv_prologue8(projection_prologue in_, const int norm, uint m, uint k, out vec4 even, out vec4 odd) {
-    const float g = in_.operands == PROJECTION_OPERANDS_NVFP4 ? seismic_shared_f32[PROJECTION_GEMV_GLOBALS + m] : 0.0;
+    const float g = projection_operands_need_global(in_.operands) ? seismic_shared_f32[PROJECTION_GEMV_GLOBALS + m] : 0.0;
     projection_operand_load8(in_, m, k, projection_gemv_norm_inverse(in_, norm, m), g, even, odd);
 }
 
@@ -678,10 +784,33 @@ void projection_gemv_stage(projection_prologue in_, const int norm, const uint m
         // Under the bound 1 every packet is of row 0, without a division.
         const uint m = maxm == 1u ? 0u : packet / count;
         const uint local = maxm == 1u ? packet : packet - m * count;
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+#if PACKETS_ANY_OPERAND_RECIPE(3)
+        if (in_.operands == PROJECTION_OPERANDS_MXFP8) {
+            uint peak = 0u;
+            if (item < items) {
+                projection_load8(in_, m, 32u * (first + local) + 8u * step,
+                    projection_gemv_norm_inverse(in_, norm, m), even, odd);
+                peak = nvfp4_peak(0u, even, odd);
+            }
+            // Four adjacent lanes (`step` = 0..3) own the 32 elements of one
+            // packet (one MXFP8 block); shuffle outside `if (item < items)` so
+            // every lane participates uniformly on Wave32/Wave64 with or without
+            // maximal reconvergence.
+            peak = max(peak, subgroupShuffleXor(peak, 1u));
+            peak = max(peak, subgroupShuffleXor(peak, 2u));
+            if (item < items) {
+                const float s = mxfp8_block_scale(peak);
+                even = mxfp8_values(even, s);
+                odd = mxfp8_values(odd, s);
+            }
+        } else
+#endif
+        if (item < items) {
+            projection_gemv_prologue8(in_, norm, m, 32u * (first + local) + 8u * step, even, odd);
+        }
         float sum = 0.0;
         if (item < items) {
-            vec4 even, odd;
-            projection_gemv_prologue8(in_, norm, m, 32u * (first + local) + 8u * step, even, odd);
             const uint at = projection_gemv_x_word(f32, word, m, step, chunk, local);
             if (f32) {
                 vec4 e, o;
@@ -835,7 +964,7 @@ void projection_gemv_sums(const int wk, const int uk, const bool paired, const u
     // LANES of them.
     const uint staged = projection_gemv_stage_packets(in_, f32) / maxm;
     const uint chunk = staged >= packets ? packets : staged / lanes * lanes;
-    if (in_.operands == PROJECTION_OPERANDS_NVFP4)
+    if (projection_operands_need_global(in_.operands))
         projection_gemv_globals(in_, norm, m_rows);
     float acc[PROJECTION_GEMV_SUMS], acc2[PROJECTION_GEMV_SUMS];
     [[unroll]] for (uint r = 0u; r < r_rows; ++r) {

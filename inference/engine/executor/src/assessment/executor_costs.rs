@@ -1462,12 +1462,30 @@ impl ProgramSet {
                 (0..set.converts.len()).map(Job::Convert).collect()
             };
             let formed = measuring.run(|| {
-                seismic::Workers::of_the_host().each(&jobs, |job| {
-                    let Some(_compiling) = forming.formation.begin() else {
-                        return;
-                    };
-                    forming.form(&set, &device, *job);
-                })
+                if let Some((first, rest)) = jobs.split_first() {
+                    if set.walk.is_some() {
+                        // Form the probe's kernel first, completely uncontended and outside
+                        // `Compiles::begin()`, so `walk.probe` can hold background formation
+                        // while its own kernel compiles and establishes the sustained clock
+                        // without starving behind ~35-40 unrelated compiles.
+                        if !forming.formation.is_closed() {
+                            forming.form(&set, &device, *first);
+                        }
+                        seismic::Workers::of_the_host().each(rest, |job| {
+                            let Some(_compiling) = forming.formation.begin() else {
+                                return;
+                            };
+                            forming.form(&set, &device, *job);
+                        });
+                    } else {
+                        seismic::Workers::of_the_host().each(&jobs, |job| {
+                            let Some(_compiling) = forming.formation.begin() else {
+                                return;
+                            };
+                            forming.form(&set, &device, *job);
+                        });
+                    }
+                }
             });
             if let Err(panic) = formed {
                 forming.abandon(&panic);
@@ -1670,6 +1688,11 @@ impl Compiles {
         }
     }
 
+    /// Whether the job's walks are done (`Self::close` was called).
+    fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
     /// The job's walks are done: no program begins forming from here, so
     /// the formation ends with the compiles running.
     fn close(&self) {
@@ -1865,6 +1888,10 @@ struct Share {
     /// regardless of its share of the budget (e.g. scaling baselines like the
     /// probe and composition chain).
     bounded: bool,
+    /// Whether this point is the walk's probe ([`Step::probe`]): holds
+    /// background formation of all other ~35-40 kernels until the probe has
+    /// compiled uncontended and established the device's sustained clock.
+    probe: bool,
 }
 
 /// What sampling a point is forecast to take: the seconds of one pass of
@@ -1892,7 +1919,13 @@ impl Share {
     /// No forecast, of itself or of the points after it. A point nothing
     /// forecasts (one before the probe, the launch graph's, a figure's other
     /// than the walk's) reserves none of the budget.
-    const UNFORECAST: Self = Self { forecast: None, after: Forecast::NONE, host: false, bounded: false };
+    const UNFORECAST: Self = Self {
+        forecast: None,
+        after: Forecast::NONE,
+        host: false,
+        bounded: false,
+        probe: false,
+    };
 
     /// This share where reading its point is forecast as `forecast`.
     fn forecast(self, forecast: Forecast) -> Self {
@@ -1912,6 +1945,11 @@ impl Share {
     /// This share of a point whose median must be bounded ([`Self::bounded`]).
     fn bounded(self) -> Self {
         Self { bounded: true, ..self }
+    }
+
+    /// This share of the walk's probe ([`Self::probe`]).
+    fn for_probe(self) -> Self {
+        Self { probe: true, ..self }
     }
 }
 
@@ -2221,8 +2259,12 @@ impl Times for Measured<'_, '_> {
         // timed while no program forms beside it and no backing is being
         // released: once it is made, the releases begun end, and the
         // formation is held once its own kernels are formed, until it is
-        // timed.
-        let (mut quiet, mut made) = (None, None);
+        // timed. The walk's probe holds background formation of the remaining
+        // kernels even before its own kernel finishes forming, so it compiles
+        // uncontended and establishes the sustained clock without starving
+        // behind ~35-40 unrelated compiles.
+        let quiet = std::cell::RefCell::new(None);
+        let mut made = None;
         let mut outcomes = self.measurer.measure_all(
             vec![(key, || {
                 let formed = &formed.get_or_init(|| program_set.form(device)).programs;
@@ -2230,7 +2272,9 @@ impl Times for Measured<'_, '_> {
                 if formed.touches_host(share.host) {
                     backings.settle();
                 }
-                quiet = formed.quiet(share.host);
+                if quiet.borrow().is_none() {
+                    *quiet.borrow_mut() = formed.quiet(share.host);
+                }
                 made = Some(std::time::Instant::now());
                 Ok(point)
             })],
@@ -2238,7 +2282,10 @@ impl Times for Measured<'_, '_> {
             seismic::measure::Deadline::new(Some(ends)),
             self.records.store,
             &mut |key| {
-                formed.get_or_init(|| program_set.form(device));
+                let formed = &formed.get_or_init(|| program_set.form(device)).programs;
+                if share.probe {
+                    *quiet.borrow_mut() = Some(formed.formation.hold());
+                }
                 host(key)
             },
         );
@@ -4406,7 +4453,7 @@ impl Walk<'_> {
             self.cache,
             true,
             times,
-            share.bounded(),
+            share.bounded().for_probe(),
         )
     }
 
@@ -5961,17 +6008,16 @@ mod tests {
         }
     }
 
-    /// Formats unconditionally refuted by a backend's `dense_expand` contract
-    /// (such as `nvfp4g16a4f@rows16` and `mxfp8g32a8@rows16` on Vulkan, where
-    /// `where each(W, operands(W) <= 1)` rejects recipes 2 and 3) are excluded
-    /// from `measured_formats(backend)` while admitted backends keep them.
+    /// Every backend's `dense_expand` contract admits recipes 1 (`nvfp4g16a4`),
+    /// 2 (`nvfp4g16a4f`), and 3 (`mxfp8g32a8`), so `measured_formats(backend)`
+    /// includes all three on CPU, Metal, CUDA, and Vulkan.
     #[test]
     fn measured_formats_excludes_elements_refuted_by_backend_dense_expand() {
         let vulkan = measured_formats(seismic::BackendName::Vulkan);
         let a4f_rows16 = Element::named("nvfp4g16a4f@rows16").unwrap();
         let a8_rows16 = Element::named("mxfp8g32a8@rows16").unwrap();
-        assert!(!vulkan.contains(&a4f_rows16), "Vulkan dense_expand rejects nvfp4g16a4f@rows16");
-        assert!(!vulkan.contains(&a8_rows16), "Vulkan dense_expand rejects mxfp8g32a8@rows16");
+        assert!(vulkan.contains(&a4f_rows16), "Vulkan dense_expand admits nvfp4g16a4f@rows16 (operands == 2)");
+        assert!(vulkan.contains(&a8_rows16), "Vulkan dense_expand admits mxfp8g32a8@rows16 (operands == 3)");
         assert!(
             vulkan.contains(&Element::named("nvfp4g16a4@rows16").unwrap()),
             "Vulkan dense_expand admits nvfp4g16a4@rows16 (operands == 1)"
@@ -5980,6 +6026,7 @@ mod tests {
             (seismic::BackendName::Cpu, "rows16"),
             (seismic::BackendName::Metal, "rows16"),
             (seismic::BackendName::Cuda, "mma16"),
+            (seismic::BackendName::Vulkan, "rows16"),
         ] {
             let formats = measured_formats(backend);
             assert!(
@@ -5989,6 +6036,117 @@ mod tests {
             assert!(
                 formats.iter().any(|e| e.name().starts_with("mxfp8g32a8@")),
                 "{backend:?} ({suffix}) must measure mxfp8g32a8"
+            );
+        }
+    }
+
+    /// Issue #400: Ergo's dense and routed entries must be admissible on Vulkan
+    /// for recipes 2 (`nvfp4g16a4f@rows16`) and 3 (`mxfp8g32a8@rows16`).
+    #[test]
+    fn vulkan_admits_ergo_operand_recipes_in_assessment_domain() {
+        use magnitude_kernels::{
+            attention_output, attention_project, dense_expand, dense_output, dense_up,
+            routed_down, routed_experts_up, routed_up,
+        };
+        use seismic::{BackendName, NativeSpecialization};
+
+        let bf16 = Element::bf16();
+        let f32_el = Element::f32();
+        let floor = seismic::device::BackendFloor(BackendName::Vulkan);
+
+        for weight_name in ["nvfp4g16a4f@rows16", "mxfp8g32a8@rows16"] {
+            let w = Element::named(weight_name).unwrap();
+            let s = u64::from(weight_name.starts_with("nvfp4"));
+            let check = |name: &str,
+                         imp: std::sync::Arc<seismic::NativeImplementation>,
+                         statics: &[(&str, u64)]| {
+                let on_dev = imp.at_device(&floor);
+                let spec = statics
+                    .iter()
+                    .fold(NativeSpecialization::new(), |sp, (k, v)| sp.with_static(*k, *v));
+                on_dev.admits(&spec).unwrap_or_else(|err| {
+                    panic!("Vulkan {name} rejected {weight_name}: {err}");
+                });
+            };
+            check(
+                "dense_expand",
+                seismic::generated::native_implementation_at::<dense_expand::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("NW", f32_el), ("GW", w), ("UW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("PT", 1), ("NM", 2048), ("F", 4096), ("GS", s), ("US", s), ("LB", 0)],
+            );
+            check(
+                "dense_up",
+                seismic::generated::native_implementation_at::<dense_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("NW", f32_el), ("UW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("F", 4096), ("US", s)],
+            );
+            check(
+                "dense_output",
+                seismic::generated::native_implementation_at::<dense_output::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("DW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("SN", 1), ("IN", 0), ("F", 4096), ("DS", s)],
+            );
+            check(
+                "attention_project",
+                seismic::generated::native_implementation_at::<attention_project::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", f32_el), ("QW", w), ("GW", w), ("KW", w), ("VW", w), ("IQW", w), ("IKW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+            );
+            check(
+                "attention_output",
+                seismic::generated::native_implementation_at::<attention_output::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("OW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s)],
+            );
+            check(
+                "routed_up",
+                seismic::generated::native_implementation_at::<routed_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("EUW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("K", 8), ("F", 512), ("US", s)],
+            );
+            check(
+                "routed_down",
+                seismic::generated::native_implementation_at::<routed_down::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("R", f32_el), ("EDW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("K", 8), ("F", 512)],
+            );
+            check(
+                "routed_experts_up",
+                seismic::generated::native_implementation_at::<routed_experts_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("EUW", w), ("EDW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("F", 512), ("US", s), ("RHT", 1)],
             );
         }
     }
@@ -6252,5 +6410,54 @@ mod tests {
             weak.upgrade().is_none(),
             "ExecutorCosts::stored must release its PlanningSession pin on return"
         );
+    }
+
+    /// Holding `Compiles` during the probe lets the probe's kernel form
+    /// uncontended while keeping background `rest` compiles paused until the
+    /// probe finishes and drops its `Quiet` hold, then immediately runs them.
+    #[test]
+    fn probe_formation_completes_uncontended_before_background_compiles_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let compiles = Arc::new(Compiles::default());
+        let probe_ready = Pending::<&'static str>::new();
+        let background_started = Arc::new(AtomicUsize::new(0));
+
+        // Probe acquires the hold immediately (as `Measured::time` does when `share.probe`).
+        let probe_hold = compiles.hold();
+
+        let thread = {
+            let compiles = Arc::clone(&compiles);
+            let probe_ready = Arc::clone(&probe_ready);
+            let background_started = Arc::clone(&background_started);
+            std::thread::spawn(move || {
+                // Probe kernel forms outside `Compiles::begin()`, so it is never blocked by `probe_hold`.
+                if !compiles.is_closed() {
+                    probe_ready.set("probe-formed");
+                }
+                // Background kernels gate on `Compiles::begin()` and pause until `probe_hold` drops.
+                for _ in 0..4 {
+                    let Some(_compiling) = compiles.begin() else {
+                        return;
+                    };
+                    background_started.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+
+        assert_eq!(*probe_ready.wait(), "probe-formed");
+        // Give the formation thread a brief window to reach `compiles.begin()`;
+        // no background compile may start while the probe holds `probe_hold`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            background_started.load(Ordering::SeqCst),
+            0,
+            "background compiles must not run while the probe holds formation"
+        );
+
+        // Once the probe drops its hold, all background compiles run to completion.
+        drop(probe_hold);
+        thread.join().unwrap();
+        assert_eq!(background_started.load(Ordering::SeqCst), 4);
     }
 }

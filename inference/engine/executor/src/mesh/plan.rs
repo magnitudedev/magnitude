@@ -83,6 +83,15 @@ pub(crate) fn validate_sharded_definition(
             }
         }
         routed.expert_down.shape[0] = routed.experts;
+        if let Some(norm) = &mut routed.expert_output_norm {
+            if norm.weight.shape.first().copied() != Some(expected_local_e) {
+                return Err(format!(
+                    "ExpertOwned expert_output_norm leading dim {:?} does not match authorized owned_experts {expected_local_e}",
+                    norm.weight.shape.first()
+                ));
+            }
+            norm.weight.shape[0] = routed.experts;
+        }
         Ok(())
     };
     for block in &mut normalized.decoder.blocks {
@@ -179,6 +188,20 @@ impl ExpertShard {
         AxisSlice::Rows {
             start: self.intermediate.start,
             len: self.intermediate.len(),
+        }
+    }
+
+    /// Leading row slice for `WeightKind::ExpertOutputNorm` (`[E, H]`):
+    /// physically sliced to `[owned.len(), H]` under resident `ExpertOwned`,
+    /// replicated (`AxisSlice::Full`) under streamed EP or unsharded/F-split.
+    pub fn expert_output_norm_slice(&self) -> AxisSlice {
+        if let Some(range) = self.physical_owned_experts() {
+            AxisSlice::Rows {
+                start: range.start,
+                len: range.len(),
+            }
+        } else {
+            AxisSlice::Full
         }
     }
 
@@ -886,6 +909,7 @@ impl MeshShardPlan {
         let mut first_attn: Option<(u64, u64, u64)> = None;
         let mut dense_intermediate: Option<u64> = None;
         let mut routed_dims: Option<(u64, u64, Option<u64>)> = None;
+        let mut routed_forbids_feature_split = false;
         let mut attention_ops: Vec<(AttentionScopeKey, &magnitude_family_contracts::Attention)> =
             Vec::new();
         for (block_idx, block) in decoder.blocks.iter().enumerate() {
@@ -914,6 +938,12 @@ impl MeshShardPlan {
                             }
                         }
                         Operator::RoutedFfn(routed) => {
+                            if routed.expert_output_norm.is_some()
+                                || routed.shared.as_ref().is_some_and(|s| s.output_norm.is_some())
+                                || routed.input_basis.is_some()
+                            {
+                                routed_forbids_feature_split = true;
+                            }
                             if routed_dims.is_none() {
                                 routed_dims = Some((
                                     routed.experts,
@@ -1026,7 +1056,8 @@ impl MeshShardPlan {
                 },
             ) => {
                 let p = plan.ranks.len();
-                let allow_sharding = !plan.is_single() && !plan.full_model_overlap_funded;
+                let allow_sharding =
+                    !plan.is_single() && !plan.full_model_overlap_funded && !routed_forbids_feature_split;
                 if allow_sharding {
                     placement.expert_placement.validate(total_experts, p)?;
                     if total_shared.is_some() && shared_owner.is_none() {
@@ -1101,7 +1132,8 @@ impl MeshShardPlan {
                         }
                     })
                     .collect();
-                let allow_sharding = !plan.is_single() && !plan.full_model_overlap_funded;
+                let allow_sharding =
+                    !plan.is_single() && !plan.full_model_overlap_funded && !routed_forbids_feature_split;
                 let expert_ranges = if allow_sharding {
                     partition_aligned(total_inter, &rank_weights, expert_k_align)
                 } else {
@@ -1383,6 +1415,7 @@ impl MeshShardPlan {
                 | WeightKind::SharedUp
                 | WeightKind::SharedDown
                 | WeightKind::SharedRouter
+                | WeightKind::SharedOutputNorm
         ) && r.expert.as_ref().is_some_and(|e| !e.owns_shared)
         {
             return Some(None);
@@ -1579,6 +1612,10 @@ impl MeshShardPlan {
                 .expert
                 .as_ref()
                 .map_or(AxisSlice::Full, ExpertShard::expert_down_slice),
+            WeightKind::ExpertOutputNorm => r
+                .expert
+                .as_ref()
+                .map_or(AxisSlice::Full, ExpertShard::expert_output_norm_slice),
             WeightKind::SharedGate | WeightKind::SharedUp => r
                 .expert
                 .as_ref()

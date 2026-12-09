@@ -8,10 +8,12 @@
 mod common;
 
 use magnitude_kernels::{
-    attention_output, attention_rel_bias, constants, dense_expand, dense_up, project_rows,
-    project_segments, routed_experts, routed_experts_up,
+    attention_output, attention_prefill, attention_project, attention_rel_bias, constants,
+    dense_expand, dense_output, dense_up, per_layer_gate, project_rows, project_segments,
+    readout_head_rows, routed_down, routed_expand, routed_experts, routed_experts_up,
+    routed_gate_up, routed_output,
 };
-use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
+use seismic::coverage::{form_requests, form_requests_on_bases, InProcess, Progress, Toolchain};
 use seismic::{BackendName, Charges, Element, Entry as _, EntryContract, KernelRequest, NativeSpecialization};
 use seismic_lang::registry::{self, Layout};
 
@@ -1014,4 +1016,329 @@ fn routed_gate_up_part_late_4_matches_sourced_non_hits() {
     assert_eq!(&part[f..2 * f], &whole[f..2 * f], "late=4 must compute landed miss choice 1");
     assert_eq!(&part[2 * f..3 * f], &whole[2 * f..3 * f], "late=4 must compute tier-held choice 2");
     assert_eq!(&part[3 * f..4 * f], &vec![sentinel; f][..], "late=4 must not touch record==-1 choice 3");
+}
+
+/// Offline SPIR-V formation regression (#400): dynamic activation operand
+/// recipes 1 (`nvfp4g16a4@rows16`), 2 (`nvfp4g16a4f@rows16`), and 3
+/// (`mxfp8g32a8@rows16`) must form across dense and routed Vulkan entries on
+/// every base Vulkan target (Wave32/Wave64, `MATRIX=0/1`,
+/// `MAXIMAL_RECONVERGENCE=0/1`).
+#[test]
+fn vulkan_operand_recipes_form_across_targets() {
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let recipes = [
+        Element::named("nvfp4g16a4@rows16").unwrap(),
+        Element::named("nvfp4g16a4f@rows16").unwrap(),
+        Element::named("mxfp8g32a8@rows16").unwrap(),
+    ];
+
+    let make_req = |entry: &'static str, elements: &[(&str, Element)], statics: &[(&str, u64)]| {
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry,
+            elements: elements.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+            statics: statics.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+        }
+    };
+
+    let mut requests = Vec::new();
+    for weight in recipes {
+        let is_nvfp4 = weight.name().starts_with("nvfp4");
+        let s = u64::from(is_nvfp4);
+        requests.push(make_req(
+            dense_expand::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("GW", weight), ("UW", weight)],
+            &[("H", 256), ("PT", 1), ("NM", 256), ("F", 128), ("GS", s), ("US", s), ("LB", 0)],
+        ));
+        requests.push(make_req(
+            dense_output::Entry::NAME,
+            &[("A", bf16), ("DW", weight)],
+            &[("H", 256), ("SN", 1), ("IN", 0), ("F", 128), ("DS", s)],
+        ));
+        requests.push(make_req(
+            dense_up::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("UW", weight)],
+            &[("H", 256), ("F", 128), ("US", s)],
+        ));
+        requests.push(make_req(
+            project_rows::Entry::NAME,
+            &[("A", bf16), ("W", weight), ("Y", bf16)],
+            &[("G", 1), ("K", 256), ("N", 128), ("WS", s)],
+        ));
+        requests.push(make_req(
+            project_segments::Entry::NAME,
+            &[("A", bf16), ("Y", bf16), ("W0", weight), ("W1", weight), ("W2", weight), ("W3", weight)],
+            &[("K", 256), ("N0", 64), ("N1", 64), ("N2", 64), ("N3", 64), ("WS0", s), ("WS1", s), ("WS2", s), ("WS3", s)],
+        ));
+        requests.push(make_req(
+            attention_project::Entry::NAME,
+            &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", f32_el), ("QW", weight), ("GW", weight), ("KW", weight), ("VW", weight), ("IQW", weight), ("IKW", weight)],
+            &[("D", 256), ("PT", 1), ("NM", 256), ("Q", 128), ("GR", 0), ("K", 64), ("V", 64), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+        ));
+        requests.push(make_req(
+            attention_output::Entry::NAME,
+            &[("A", bf16), ("OW", weight)],
+            &[("D", 256), ("SN", 1), ("IN", 0), ("Q", 4), ("W", 64), ("OS", s)],
+        ));
+        requests.push(make_req(
+            readout_head_rows::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("OW", weight)],
+            &[("V", 128), ("D", 256), ("PT", 1), ("NM", 256), ("WS", s)],
+        ));
+        requests.push(make_req(
+            per_layer_gate::Entry::NAME,
+            &[("A", bf16), ("GW", weight)],
+            &[("D", 256), ("L", 2), ("P", 128), ("GS", s)],
+        ));
+        requests.push(make_req(
+            routed_experts::Entry::NAME,
+            &[("A", bf16), ("EGW", weight), ("EUW", weight), ("EDW", weight)],
+            &[("H", 256), ("F", 128), ("GS", s), ("US", s), ("LB", 0)],
+        ));
+        requests.push(make_req(
+            routed_experts_up::Entry::NAME,
+            &[("A", bf16), ("EUW", weight), ("EDW", weight)],
+            &[("H", 256), ("F", 256), ("US", s), ("RHT", u64::from(!is_nvfp4))],
+        ));
+        requests.push(make_req(
+            routed_expand::Entry::NAME,
+            &[("A", bf16), ("EGW", weight), ("EUW", weight), ("SGW", weight), ("SUW", weight)],
+            &[("H", 256), ("K", 4), ("F", 128), ("S", 128), ("GS", s), ("US", s)],
+        ));
+        requests.push(make_req(
+            routed_gate_up::Entry::NAME,
+            &[("A", bf16), ("EGW", weight), ("EUW", weight)],
+            &[("H", 256), ("K", 4), ("F", 128), ("GS", s), ("US", s), ("LB", 0)],
+        ));
+        requests.push(make_req(
+            routed_down::Entry::NAME,
+            &[("A", bf16), ("R", f32_el), ("EDW", weight)],
+            &[("H", 256), ("K", 4), ("F", 128)],
+        ));
+        requests.push(make_req(
+            routed_output::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("EDW", weight), ("SDW", weight)],
+            &[("H", 256), ("SN", 1), ("IN", 0), ("K", 4), ("F", 128), ("S", 128)],
+        ));
+    }
+
+    let results = form_requests_on_bases(&module, &toolchain, &InProcess, &requests, &Progress::default());
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Vulkan operand recipe formation failures across Wave32/Wave64/MATRIX/MAXIMAL_RECONVERGENCE:\n{failed:#?}"
+    );
+}
+
+#[test]
+fn vulkan_attention_prefill_vector_parts_scales_scratch_and_forms() {
+    let bf16 = Element::bf16();
+    let implementation =
+        seismic::generated::native_implementation_for_backend::<attention_prefill::Entry>(
+            BackendName::Vulkan,
+        )
+        .unwrap()
+        .expect("attention_prefill has a Vulkan implementation");
+    // AMD Radeon Pro W7800 32 GB RADV: 70 CUs, 64 KiB shared memory per group.
+    let w7800 = OverrideDevice {
+        backend: BackendName::Vulkan,
+        overrides: &[("units", 70), ("shared_bytes_per_group", 65_536)],
+    };
+    let at_w7800 = implementation.at_device(&w7800);
+    let vector_launch = at_w7800
+        .launches
+        .iter()
+        .find(|l| l.kernel == "attention_prefill_vector")
+        .expect("Vulkan attention_prefill has attention_prefill_vector launch");
+    let partials_scratch = at_w7800
+        .scratch
+        .iter()
+        .find(|s| s.name == "partials")
+        .expect("Vulkan attention_prefill has partials scratch");
+    let statistics_scratch = at_w7800
+        .scratch
+        .iter()
+        .find(|s| s.name == "statistics")
+        .expect("Vulkan attention_prefill has statistics scratch");
+
+    let eval_at = |statics: &[(&str, u64)], m: u64| {
+        let mut all_dims = Vec::with_capacity(statics.len() + 5);
+        all_dims.extend_from_slice(&[("M", m), ("T", 4096), ("R", 1), ("BR", 1), ("TS", 0)]);
+        all_dims.extend_from_slice(statics);
+        let resolved = attention_prefill::Entry::contract_default_params(
+            BackendName::Vulkan,
+            Some(&w7800),
+            &[("A", bf16)],
+            &all_dims,
+        )
+        .expect("default specialization resolves");
+        let dims = |name: &str| all_dims.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        let params = |name: &str| resolved.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        let vector_parts = vector_launch.groups[1].evaluate(&dims, &params).unwrap();
+        let partials_bytes = partials_scratch.bytes.evaluate(&dims, &params).unwrap();
+        let statistics_bytes = statistics_scratch.bytes.evaluate(&dims, &params).unwrap();
+        // Also verify contract_sizing matches CheckedModule partials + statistics
+        // (inactive `when MATRIX == 1` scratch slots are 1-byte placeholders).
+        let sizing = attention_prefill::Entry::contract_sizing(
+            BackendName::Vulkan,
+            Some(&w7800),
+            &[("A", bf16)],
+            &all_dims,
+            &resolved,
+        )
+        .expect("contract_sizing succeeds");
+        let active_scratch: Vec<u64> = sizing
+            .scratch
+            .iter()
+            .map(|s| s.bytes)
+            .filter(|&b| b > 1)
+            .collect();
+        assert_eq!(
+            active_scratch,
+            vec![partials_bytes, statistics_bytes],
+            "contract_sizing active scratch must match partials + statistics for MATRIX=0"
+        );
+        (resolved, vector_parts, partials_bytes, statistics_bytes)
+    };
+    let param_of = |params: &[(&str, u64)], name: &str| {
+        params.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+    };
+
+    // DeepSeek V4.1 (`AB = 0`) and GLM-5-Next (`AB = 1`): KV=1, G=64, W=512, VK=1, KS=0.
+    // Both select MATRIX = 0, SLICES = 32, PARTS = 128 on 70-CU W7800.
+    for (label, ab, ro, sk) in [("deepseek41", 0u64, 1u64, 1u64), ("glm5-next", 1u64, 0u64, 0u64)] {
+        let statics = [
+            ("KV", 1u64),
+            ("G", 64),
+            ("P", 32),
+            ("S", 448),
+            ("I", 0),
+            ("U", 0),
+            ("F", 1),
+            ("NQ", 0),
+            ("N", 1),
+            ("NV", 0),
+            ("B", 0),
+            ("SK", sk),
+            ("RA", 0),
+            ("RT", 0),
+            ("RO", ro),
+            ("VK", 1),
+            ("KR", 0),
+            ("AB", ab),
+            ("KS", 0),
+        ];
+        let (spec_m1, vp_m1, partials_m1, stats_m1) = eval_at(&statics, 1);
+        assert_eq!(param_of(&spec_m1, "MATRIX"), Some(0), "{label}: MATRIX=0 default");
+        assert_eq!(param_of(&spec_m1, "SLICES"), Some(32), "{label}: SLICES=32 default");
+        assert_eq!(param_of(&spec_m1, "PARTS"), Some(128), "{label}: PARTS=128 default");
+        assert_eq!(vp_m1, 4, "{label} M=1: VECTOR_PARTS = ceil(128 / (1 * 32)) = 4");
+        assert_eq!(partials_m1, 4 * 1 * 64 * 512 * 4, "{label} M=1 partials");
+        assert_eq!(stats_m1, 4 * 1 * 64 * 8, "{label} M=1 statistics");
+
+        let (_, vp_m4, partials_m4, _) = eval_at(&statics, 4);
+        assert_eq!(vp_m4, 1, "{label} M=4: VECTOR_PARTS = ceil(128 / (4 * 32)) = 1");
+        assert_eq!(partials_m4, 4 * 64 * 512 * 4, "{label} M=4 partials");
+
+        let (_, vp_m512, partials_m512, stats_m512) = eval_at(&statics, 512);
+        assert_eq!(vp_m512, 1, "{label} M=512: VECTOR_PARTS = 1");
+        assert_eq!(
+            partials_m512,
+            64 << 20,
+            "{label} M=512 partials must be 64 MiB (not 8 GiB)"
+        );
+        assert_eq!(stats_m512, 256 << 10, "{label} M=512 statistics must be 256 KiB");
+    }
+
+    // Small head group (SLICES = 1): KV=1, G=4, W=128, VK=1, KS=0 -> PARTS=128 on W7800.
+    let small_statics = [
+        ("KV", 1u64),
+        ("G", 4),
+        ("P", 32),
+        ("S", 64),
+        ("I", 0),
+        ("U", 0),
+        ("F", 1),
+        ("NQ", 0),
+        ("N", 1),
+        ("NV", 0),
+        ("B", 0),
+        ("SK", 0),
+        ("RA", 0),
+        ("RT", 0),
+        ("RO", 0),
+        ("VK", 1),
+        ("KR", 0),
+        ("AB", 0),
+        ("KS", 0),
+    ];
+    let (spec_small, vp_small_m1, _, _) = eval_at(&small_statics, 1);
+    assert_eq!(param_of(&spec_small, "SLICES"), Some(1));
+    assert_eq!(vp_small_m1, 128);
+    assert_eq!(eval_at(&small_statics, 64).1, 2);
+    assert_eq!(eval_at(&small_statics, 512).1, 1);
+
+    // Form Vulkan SPIR-V for both deepseek41 (AB=0, RO=1, SK=1) and glm5-next (AB=1).
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let requests: Vec<KernelRequest> = [(0u64, 1u64, 1u64), (1u64, 0u64, 0u64)]
+        .into_iter()
+        .map(|(ab, ro, sk)| {
+            let values = [
+                ("KV", 1u64),
+                ("G", 64),
+                ("P", 32),
+                ("S", 448),
+                ("I", 0),
+                ("U", 0),
+                ("F", 1),
+                ("NQ", 0),
+                ("N", 1),
+                ("NV", 0),
+                ("B", 0),
+                ("SK", sk),
+                ("RA", 0),
+                ("RT", 0),
+                ("RO", ro),
+                ("VK", 1),
+                ("KR", 0),
+                ("AB", ab),
+                ("KS", 0),
+            ];
+            let statics = implementation
+                .statics
+                .iter()
+                .map(|name| {
+                    let (_, v) = values
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .unwrap_or_else(|| panic!("missing static `{name}`"));
+                    (name.clone(), *v)
+                })
+                .collect();
+            KernelRequest {
+                backend: BackendName::Vulkan,
+                entry: attention_prefill::Entry::NAME,
+                elements: [("A".to_owned(), bf16)].into_iter().collect(),
+                statics,
+            }
+        })
+        .collect();
+    let results = form_requests(&module, &toolchain, &InProcess, &requests, &Progress::default());
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Vulkan attention_prefill VECTOR_PARTS formation failures: {failed:#?}"
+    );
 }

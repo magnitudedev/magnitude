@@ -304,7 +304,10 @@ pub fn discover_and_measure_group_links(
     };
     let file_store = manifest.kernel_cache.as_deref().map(|cache_dir| {
         let store_path = cache_dir.join("mesh_links");
-        seismic::measure::JsonFileStore::new(&store_path)
+        seismic::measure::JsonFileStore::scoped_unobtainable(
+            &store_path,
+            magnitude_executor::executor_build(),
+        )
     });
     let held_store = seismic::measure::HeldStore::default();
 
@@ -7165,57 +7168,41 @@ mod tests {
             epsilon: 1e-6,
         };
 
-        // PostNorm is gated before multi-device selection / link probing.
+        // PostNorm, ScaledPostNorm, and GatedPostNorm are now supported by ShardedMeshExecutor.
         manifest.definition.decoder.blocks[0].sublayers[0].output =
             OutputForm::PostNorm(norm.clone());
-        assert_eq!(
-            sharded_mesh_unsupported_feature(&manifest.definition),
-            Some("PostNorm")
-        );
-        let links = discover_and_measure_group_links(
-            &catalog,
-            &manifest,
-            &[sel0.clone(), sel1.clone()],
-            &[d0.clone(), d1.clone()],
-        )
-        .unwrap();
-        assert!(links.is_empty(), "PostNorm must skip multi-device link discovery");
+        assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
 
-        // ScaledPostNorm is also gated before multi-device selection / link probing.
         manifest.definition.decoder.blocks[0].sublayers[0].output = OutputForm::ScaledPostNorm {
             norm: norm.clone(),
             layer_scale: WeightDescriptor::stored("blk.0.layer_scale.weight", vec![1]),
         };
-        assert_eq!(
-            sharded_mesh_unsupported_feature(&manifest.definition),
-            Some("ScaledPostNorm")
-        );
-        let links = discover_and_measure_group_links(
-            &catalog,
-            &manifest,
-            &[sel0.clone(), sel1.clone()],
-            &[d0.clone(), d1.clone()],
-        )
-        .unwrap();
-        assert!(links.is_empty(), "ScaledPostNorm must skip multi-device link discovery");
+        assert_eq!(sharded_mesh_unsupported_feature(&manifest.definition), None);
 
-        // GatedPostNorm is also gated before multi-device selection / link probing.
         manifest.definition.decoder.blocks[0].sublayers[0].output = OutputForm::GatedPostNorm {
             norm,
             residual_scale: WeightDescriptor::stored("blk.0.residual_scale.weight", vec![hidden]),
         };
         assert_eq!(
             crate::planning::sharded_mesh_unsupported_output_form(&manifest.definition),
-            Some("GatedPostNorm")
+            None
         );
+
+        // Genuinely unsupported features (e.g. HyperConnections(LowRankGated)) must still
+        // skip multi-device link discovery cleanly.
+        let mut gated_manifest = manifest.clone();
+        gated_manifest.definition = qwen4_def;
         let links = discover_and_measure_group_links(
             &catalog,
-            &manifest,
+            &gated_manifest,
             &[sel0, sel1],
             &[d0, d1],
         )
         .unwrap();
-        assert!(links.is_empty(), "GatedPostNorm must skip multi-device link discovery");
+        assert!(
+            links.is_empty(),
+            "HyperConnections(LowRankGated) must skip multi-device link discovery"
+        );
     }
 
     #[test]
@@ -7255,7 +7242,7 @@ mod tests {
                 capacity: 8 << 30,
                 free: 8 << 30,
                 cache_reserve: 256 << 20,
-                pressure_cache_reserve: true,
+                reserve_policy: magnitude_executor::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
             },
         );
         let cap_error = magnitude_executor::DomainError::Capacity(

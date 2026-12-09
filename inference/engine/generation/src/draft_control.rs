@@ -2562,11 +2562,15 @@ impl DraftController {
         // or a machine since freed, would otherwise price it for good.
         let round = state.rounds;
         let plain = costs.own_target().and_then(|own| own.pure_verify(costs.sequences));
-        // On streamed/banked MoE (`verify_prior.is_some()` or `launch_prices.is_banked()`),
-        // `derived_plain_prior()` already prices `V(1)` in the current regime: do not
-        // hijack active drafting rounds into back-to-back M = 1 plain decode bursts.
-        let streamed_target = costs.verify_prior.is_some()
-            || costs.launch_prices.is_some_and(LaunchPrices::is_banked);
+        // On streamed MoE (`verify_prior.is_some()`), `derived_plain_prior()`
+        // already prices `V(1)` in the current regime: do not hijack active
+        // drafting rounds into back-to-back M = 1 plain decode bursts. Whole-bank
+        // resident MoE loads (`launch_prices.is_banked() && verify_prior.is_none()`,
+        // where `serving_heap::streamed_verify_prior` returns `None` because all
+        // routed experts fit in memory) have no streamed regime prior, so they
+        // must still settle unproven `V(1)` samples (`plain_unsettled`) and run
+        // periodic `plain_look` probes to adapt to live disk-backed table latency.
+        let streamed_target = costs.verify_prior.is_some();
         let plain_unsettled = fastest > 0
             && !streamed_target
             && plain.is_some_and(|plain| !plain.proven());

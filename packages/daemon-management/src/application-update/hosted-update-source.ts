@@ -149,6 +149,7 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
     }
     return downloaded.destination
   }).pipe(
+    Effect.tapError(error => Effect.logWarning(`Update download failed for Magnitude ${release.version}.`, error)),
     Effect.mapError(error => new ApplicationUpdateFailed({
       message: error._tag === "ArtifactDownloadError" && error.phase === "integrity"
         ? `The download of Magnitude ${release.version} did not match its signed size and checksum, so it was not installed.`
@@ -172,10 +173,12 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
       if (Option.isSome(outcome)) yield* store.markOutcomeReported.pipe(Effect.ignore)
       return candidate
     }).pipe(
+      Effect.tapError(error => Effect.logWarning("Application update check failed.", error)),
       Effect.mapError(() => new ApplicationUpdateFailed({ message: "Could not check for updates." })), Effect.provide(httpClientLayer),
     ),
     download: (candidate, progress) => resolveHostedDownload({ ...options, release: candidate }).pipe(
       Effect.provide(httpClientLayer),
+      Effect.tapError(error => Effect.logWarning(`Could not resolve download URL for Magnitude ${candidate.version}.`, error)),
       Effect.mapError(() => new ApplicationUpdateFailed({ message: `Could not download Magnitude ${candidate.version}.` })),
       Effect.flatMap(url => downloadFromUrl(String(url), candidate, progress)),
     ),

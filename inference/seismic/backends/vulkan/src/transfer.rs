@@ -248,6 +248,14 @@ impl TransferQueue {
             })
             .and_then(|()| {
                 unsafe {
+                    barrier(
+                        raw,
+                        command,
+                        vk::PipelineStageFlags2::HOST,
+                        vk::AccessFlags2::HOST_WRITE,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                    );
                     for step in &regions {
                         match *step {
                             Command::Copy(source, destination, region) => {

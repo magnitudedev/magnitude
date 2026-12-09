@@ -51,9 +51,12 @@
 
 // `rows` spans of `span` bytes, from device address `from` (a row each
 // `stride` bytes) to group-memory byte `to` (16-byte aligned; a row each
-// `pitch` bytes), by the workgroup's invocations at once: in units of the
-// widest load (to 16 bytes) every row's start admits, then each row's tail
-// bytes.
+// `pitch` bytes, a multiple of 4 whenever `rows > 1u`), by the workgroup's
+// invocations at once: reads staged bytes through coherent references
+// (bypassing stale L0/L1 lines on recycled host-shared memory) in the widest
+// aligned loads (to 16 bytes) every row's start admits, and writes every word
+// through `seismic_shared_u32` alone so window copies and `_place_shared`
+// conversions share one Workgroup block without cross-block aliasing.
 void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, uint span, uint rows) {
     const uint tid = gl_LocalInvocationIndex, threads = gl_WorkGroupSize.x;
     const uint64_t starts = from | (rows > 1u ? stride | uint64_t(pitch) : 0ul);
@@ -62,29 +65,57 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
         : (starts & 3ul) == 0ul              ? 4u
         : (starts & 1ul) == 0ul              ? 2u
                                              : 1u;
-    const uint units = span / unit;
-    for (uint i = tid; i < rows * units; i += threads) {
-        const uint row = i / units, byte = i % units * unit;
-        const uint64_t at = from + uint64_t(row) * stride + uint64_t(byte);
-        const uint place = to + row * pitch + byte;
-        if (unit == 16u) {
-            seismic_shared_uvec4[place / 16u] = seismic_uvec4(at).v;
-        } else if (unit == 8u) {
-            const uvec2 pair = seismic_uvec2(at).v;
-            seismic_shared_u32[place / 4u] = pair.x;
-            seismic_shared_u32[place / 4u + 1u] = pair.y;
-        } else if (unit == 4u) {
-            seismic_shared_u32[place / 4u] = seismic_u32(at).v;
-        } else if (unit == 2u) {
-            seismic_shared_u16[place / 2u] = seismic_u16(at).v;
-        } else {
-            seismic_shared_u8[place] = seismic_u8(at).v;
+    if (unit >= 4u) {
+        const uint units = span / unit;
+        for (uint i = tid; i < rows * units; i += threads) {
+            const uint row = i / units, byte = i % units * unit;
+            const uint64_t at = from + uint64_t(row) * stride + uint64_t(byte);
+            const uint word = (to + row * pitch + byte) >> 2u;
+            if (unit == 16u) {
+                const uvec4 v = streaming_coherent_uvec4_t(at).v;
+                seismic_shared_u32[word] = v.x;
+                seismic_shared_u32[word + 1u] = v.y;
+                seismic_shared_u32[word + 2u] = v.z;
+                seismic_shared_u32[word + 3u] = v.w;
+            } else if (unit == 8u) {
+                const uvec2 pair = streaming_coherent_uvec2_t(at).v;
+                seismic_shared_u32[word] = pair.x;
+                seismic_shared_u32[word + 1u] = pair.y;
+            } else {
+                seismic_shared_u32[word] = streaming_coherent_u32_t(at).v;
+            }
         }
-    }
-    const uint tail = span - units * unit;
-    for (uint i = tid; i < rows * tail; i += threads) {
-        const uint row = i / tail, byte = units * unit + i % tail;
-        seismic_shared_u8[to + row * pitch + byte] = seismic_u8(from + uint64_t(row) * stride + uint64_t(byte)).v;
+        const uint tail_start = units * unit;
+        const uint tail = span - tail_start;
+        const uint tail_words = (tail + 3u) >> 2u;
+        for (uint i = tid; i < rows * tail_words; i += threads) {
+            const uint row = i / tail_words, byte = tail_start + (i % tail_words) * 4u;
+            const uint64_t row_from = from + uint64_t(row) * stride;
+            uint packed = 0u;
+            [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                if (byte + b < span)
+                    packed |= uint(streaming_coherent_u8_t(row_from + uint64_t(byte + b)).v) << (8u * b);
+            }
+            seismic_shared_u32[(to + row * pitch + byte) >> 2u] = packed;
+        }
+    } else {
+        const uint words = (span + 3u) >> 2u;
+        for (uint i = tid; i < rows * words; i += threads) {
+            const uint row = i / words, byte = (i % words) * 4u;
+            const uint64_t row_from = from + uint64_t(row) * stride;
+            uint packed = 0u;
+            if (unit == 2u && byte + 4u <= span) {
+                const uint lo = uint(streaming_coherent_u16_t(row_from + uint64_t(byte)).v);
+                const uint hi = uint(streaming_coherent_u16_t(row_from + uint64_t(byte + 2u)).v);
+                packed = lo | (hi << 16u);
+            } else {
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    if (byte + b < span)
+                        packed |= uint(streaming_coherent_u8_t(row_from + uint64_t(byte + b)).v) << (8u * b);
+                }
+            }
+            seismic_shared_u32[(to + row * pitch + byte) >> 2u] = packed;
+        }
     }
 }
 
@@ -135,7 +166,7 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
         return !NAME##_planar() ? 0u : (most * uint(REPACK_GROUP(S)) + columns - 1u) / columns + 1u; \
     } \
     uint NAME##_scale_pitch() { \
-        return NAME##_scales_per_row() * uint(REPACK_GRID_SCALE_BYTES(S)); \
+        return (NAME##_scales_per_row() * uint(REPACK_GRID_SCALE_BYTES(S)) + 3u) / 4u * 4u; \
     } \
     uint NAME##_scale_area() { \
         return (NAME##_scale_rows() * NAME##_scale_pitch() + 15u) / 16u * 16u; \
@@ -238,8 +269,12 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
         const uint row_step = gl_WorkGroupSize.x / uint(K), column_step = gl_WorkGroupSize.x % uint(K); \
         for (uint e = gl_LocalInvocationIndex; e < count; e += gl_WorkGroupSize.x) { \
             const uint64_t n = uint64_t(row), k = uint64_t(column); \
+            const uint64_t src_at = record + (n * REPACK_STRIDE_1(SRC) + k * REPACK_STRIDE_2(SRC)) * uint64_t(NAME##_element()); \
+            const uint src_bits = ELEMENT_OF(S) == ELEMENT_F32 \
+                ? streaming_coherent_u32_t(src_at).v \
+                : uint(streaming_coherent_u16_t(src_at).v); \
             element_put(ELEMENT_OF(U), destination, n * REPACK_STRIDE_1(D) + k * REPACK_STRIDE_2(D), \
-                element_at(ELEMENT_OF(S), record, n * REPACK_STRIDE_1(SRC) + k * REPACK_STRIDE_2(SRC))); \
+                element_load(ELEMENT_OF(S), src_bits)); \
             row += row_step; \
             column += column_step; \
             if (column >= uint(K)) { \

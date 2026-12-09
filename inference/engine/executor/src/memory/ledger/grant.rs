@@ -2,7 +2,7 @@
 //! footprint credited against it at each reading so that growth is never
 //! read as others' (§3.1).
 
-use super::admission::{AdmitPolicy, Short};
+use super::admission::{AdmitBudget, AdmitPolicy, Short};
 use super::changes::Claiming;
 use super::claims::Claim;
 use super::state::{EntryId, State};
@@ -72,6 +72,7 @@ impl Ledger {
             bytes,
             exact_alloc: None,
             of: |_| true,
+            budget: AdmitBudget::Store,
             within_boundary: true,
             allow_guarantee: false,
         })?;

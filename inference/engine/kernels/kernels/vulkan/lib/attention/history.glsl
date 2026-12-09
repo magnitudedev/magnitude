@@ -354,13 +354,21 @@ uvec4 history_piece_dense(Stored row_stored, uint c) {
     return bits;
 }
 #else
+// Four unsigned bytes from a 32-bit word as exact f32 values.
+// Uses the IEEE-754 mantissa bit-trick rather than `vec4(unpack8(word))`
+// because NVIDIA R570 miscompiles 8-bit `OpConvertUToF` (`u8vec4 -> vec4`)
+// as signed when `RoundingModeRTE 32` is declared.
+vec4 history_unpack_u8(uint word) {
+    return uintBitsToFloat(((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - 8388608.0;
+}
+
 uvec4 history_piece_affine(const uint b, uint64_t code_row, Stored pair_row, uint c) {
     const vec2 sz = stored_at2(pair_row, 2ul * uint64_t(c / HISTORY_GROUP));
     const uint64_t word = code_row + uint64_t((c * b) / 32u) * 4ul;
     if (b == HISTORY_KEY_BITS) {
         const uvec2 pair = element_uvec2_at(word);
-        const vec4 lo = vec4(unpack8(pair.x));
-        const vec4 hi = vec4(unpack8(pair.y));
+        const vec4 lo = history_unpack_u8(pair.x);
+        const vec4 hi = history_unpack_u8(pair.y);
         vec4 even = vec4(lo.x, lo.z, hi.x, hi.z);
         vec4 odd = vec4(lo.y, lo.w, hi.y, hi.w);
         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
@@ -370,8 +378,8 @@ uvec4 history_piece_affine(const uint b, uint64_t code_row, Stored pair_row, uin
         return element_pack8(ELEMENT_F16, even, odd);
     } else {
         const uint w0 = element_u32_at(word);
-        vec4 even = vec4(unpack8(w0 & 0x0f0f0f0fu));
-        vec4 odd = vec4(unpack8((w0 >> 4u) & 0x0f0f0f0fu));
+        vec4 even = history_unpack_u8(w0 & 0x0f0f0f0fu);
+        vec4 odd = history_unpack_u8((w0 >> 4u) & 0x0f0f0f0fu);
         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             even[i] = seismic_fma_rn(even[i], sz.x, sz.y);
             odd[i] = seismic_fma_rn(odd[i], sz.x, sz.y);
@@ -512,7 +520,7 @@ void history_keywise_group(uint group, uvec4 low, uvec4 high, vec2 sz, uint quer
         const uvec4 words = piece == 0u ? low : high;
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             const uint column = group * HISTORY_GROUP + piece * 16u + j * 4u;
-            const vec4 k = vec4(unpack8(words[j]));
+            const vec4 k = history_unpack_u8(words[j]);
             [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
                 const vec4 q = attention_keywise_query(queries, head0 + g, column);
                 float d = dot[g];

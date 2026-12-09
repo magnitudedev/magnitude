@@ -306,6 +306,7 @@ fn chain(
 fn prepared(device: &Device, graph: driver::Graph) -> Result<driver::GraphExec, ExecutionError> {
     let exec = graph.instantiate().map_err(failure)?;
     exec.upload(device.stream()).map_err(failure)?;
+    device.stream().synchronize_direct().map_err(failure)?;
     Ok(exec)
 }
 

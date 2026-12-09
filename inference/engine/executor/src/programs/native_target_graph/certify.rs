@@ -672,10 +672,57 @@ pub(super) fn prefill_arena_bytes(
     pass_workspaces: &BTreeMap<u64, u64>,
     places: usize,
 ) -> u64 {
+    prefill_arena_bytes_for(
+        floor_workspace,
+        prefill_floor_workspace,
+        &BTreeMap::new(),
+        passes,
+        pass_workspaces,
+        places,
+        None,
+    )
+}
+
+/// Row-bucketed variant of [`prefill_arena_bytes`]: when `places == 1` and
+/// `max_rows` is `Some(rows)` with a populated `prefill_workspaces` table
+/// (keyed by sealed prefill row bucket, with key `0` holding row-independent
+/// 1-place `OnceStage::Fill` / `OnceStage::Pass` workspaces), sizes the
+/// elastic prefill arena to the smallest sealed prefill row bucket `>= rows`
+/// (covering every smaller bucket and key `0`) instead of allocating the
+/// worst-case `max_launch_rows` workspace for a short 20–62 token turn.
+///
+/// For `places >= 2`, `max_rows == None`, or rows beyond the largest sealed
+/// bucket, preserves exact worst-case `prefill_floor_workspace` /
+/// `pass_workspaces` sizing.
+pub(super) fn prefill_arena_bytes_for(
+    floor_workspace: u64,
+    prefill_floor_workspace: u64,
+    prefill_workspaces: &BTreeMap<u64, u64>,
+    passes: Passes,
+    pass_workspaces: &BTreeMap<u64, u64>,
+    places: usize,
+    max_rows: Option<u64>,
+) -> u64 {
     if places == 0 {
         return 0;
     }
-    let mut needed = prefill_floor_workspace;
+    let mut needed = if places == 1 {
+        match max_rows {
+            Some(rows) if !prefill_workspaces.is_empty() => {
+                match prefill_workspaces.range(rows..).next().map(|(&bucket, _)| bucket) {
+                    Some(bucket) => prefill_workspaces
+                        .range(..=bucket)
+                        .map(|(_, &ws)| ws)
+                        .max()
+                        .unwrap_or(0),
+                    None => prefill_floor_workspace,
+                }
+            }
+            _ => prefill_floor_workspace,
+        }
+    } else {
+        prefill_floor_workspace
+    };
     if places >= 2 {
         let max_rows = passes.of_chain(places);
         let max_pass_ws = pass_workspaces
@@ -689,6 +736,64 @@ pub(super) fn prefill_arena_bytes(
         needed
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod prefill_arena_bucket_tests {
+    use super::*;
+
+    /// Issue #413 (Bug B2): 1-place short prompts (e.g. 20 or 62 tokens) must
+    /// size the elastic `prefill_arena` to their ceiling sealed row bucket
+    /// (plus key `0` row-independent `OnceStage` workspace) rather than
+    /// allocating the worst-case 2048-row `prefill_floor_workspace` (554 MB),
+    /// while `places >= 2` and `max_rows == None` preserve worst-case sizing.
+    #[test]
+    fn prefill_arena_bytes_for_buckets_short_single_place_prompts_and_preserves_worst_case() {
+        const MIB: u64 = 1 << 20;
+        let floor_ws = 24 * MIB;
+        let prefill_floor_ws = 554 * MIB;
+        let mut prefill_ws = BTreeMap::new();
+        prefill_ws.insert(0, 16 * MIB); // 1-place Fill / Pass fits in floor_ws
+        prefill_ws.insert(32, 20 * MIB); // <= floor_ws -> 0 extra arena!
+        prefill_ws.insert(64, 48 * MIB); // 48 MiB instead of 554 MiB
+        prefill_ws.insert(512, 180 * MIB);
+        prefill_ws.insert(2048, 554 * MIB);
+        let mut pass_ws = BTreeMap::new();
+        pass_ws.insert(4096, 700 * MIB);
+        let passes = Passes { region: 2048, launches: 2 };
+
+        // 20-token prompt -> bucket 32 (20 MiB <= 24 MiB floor) -> 0 bytes!
+        assert_eq!(
+            prefill_arena_bytes_for(floor_ws, prefill_floor_ws, &prefill_ws, passes, &pass_ws, 1, Some(20)),
+            0
+        );
+        // 62-token prompt -> bucket 64 -> 48 MiB (not 554 MiB!).
+        assert_eq!(
+            prefill_arena_bytes_for(floor_ws, prefill_floor_ws, &prefill_ws, passes, &pass_ws, 1, Some(62)),
+            48 * MIB
+        );
+        // 715-token prompt -> bucket 2048 -> 554 MiB (transparent upgrade).
+        assert_eq!(
+            prefill_arena_bytes_for(floor_ws, prefill_floor_ws, &prefill_ws, passes, &pass_ws, 1, Some(715)),
+            554 * MIB
+        );
+        // `max_rows = None` (worst-case certification) -> 554 MiB unchanged.
+        assert_eq!(
+            prefill_arena_bytes_for(floor_ws, prefill_floor_ws, &prefill_ws, passes, &pass_ws, 1, None),
+            554 * MIB
+        );
+        // `places >= 2` -> full worst-case `prefill_floor_ws.max(pass_ws)` unchanged.
+        assert_eq!(
+            prefill_arena_bytes_for(floor_ws, prefill_floor_ws, &prefill_ws, passes, &pass_ws, 2, Some(20)),
+            700 * MIB
+        );
+        // Row-independent key `0` (e.g. large 1-place `OnceStage::Pass`) is always covered.
+        prefill_ws.insert(0, 64 * MIB);
+        assert_eq!(
+            prefill_arena_bytes_for(floor_ws, prefill_floor_ws, &prefill_ws, passes, &pass_ws, 1, Some(20)),
+            64 * MIB
+        );
     }
 }
 

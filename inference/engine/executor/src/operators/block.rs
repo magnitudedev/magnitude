@@ -80,7 +80,7 @@ use seismic::{
 
 /// The post-norm tail of a sublayer ending in `output`, at the layer's
 /// output `scale`; none of a residual tail.
-fn post_norm(output: &OutputForm, scale: f32) -> Option<PostNorm<f64>> {
+pub(crate) fn post_norm(output: &OutputForm, scale: f32) -> Option<PostNorm<f64>> {
     match output {
         OutputForm::PostNorm(norm) | OutputForm::ScaledPostNorm { norm, .. } => {
             Some(PostNorm::Scaled {

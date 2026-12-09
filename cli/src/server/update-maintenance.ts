@@ -1,12 +1,13 @@
 import { Command } from "@effect/platform"
 import { BunContext } from "@effect/platform-bun"
 import { Effect, Layer, Option, Schema } from "effect"
+import { dirname } from "node:path"
 import { release } from "node:os"
 import { ApplicationUpdateControlFailed, type ApplicationUpdateAction } from "@magnitudedev/sdk/desktop-host"
 import { bundledWindowsNative } from "@magnitudedev/daemon-management/bun"
 import { acquireApplicationMaintenance, acquireUpdateInstallationLease, isUpdateInstallationActive, applicationNativeHostPath, nativeHostLayer, resolveInstalledApplicationRuntime,
   PreparedUpdateStore, UpdatePreferences, standaloneInstallationRoot, unixPrivateFilePermissions, windowsPrivateFilePermissions, recoverWindowsUpdateDirectory, nodeTerminalCommand } from "@magnitudedev/daemon-management/desktop-native"
-import { ApplicationUpdateSource, makeInstalledUpdatePreparation, readPreparedUpdateState, discardPreparedUpdate, runFiniteUpdatePreparation, runFiniteVersionPreparation, setFiniteUpdatePin, completeLinuxForegroundUpdate, startMacForegroundInstallation, UpdateHardwareSource, unavailableUpdateHardware,
+import { ApplicationUpdateSource, makeInstalledUpdatePreparation, readPreparedUpdateState, discardPreparedUpdate, runFiniteUpdatePreparation, runFiniteVersionPreparation, setFiniteUpdatePin, completeLinuxForegroundUpdate, startMacForegroundInstallation, runMacLaunchServicesUpdateHandoff, reconcileMacHandoffOutcome, UpdateHardwareSource, unavailableUpdateHardware,
   completeStandaloneUpdate, nativeStandaloneCodeVerifier, pinnedUpdateRefusal, containerUpdateRefusal, containerImage } from "@magnitudedev/daemon-management/application-update"
 import { runWindowsInstalledUpdate } from "./windows-startup-update"
 import { isContainer } from "./container"
@@ -40,42 +41,58 @@ export const runLocalUpdateMaintenance = (options: {
     : release()
   return yield* Effect.gen(function* () {
     const standalone = runtime.layout === "Standalone"
+    const makePreparation = () => makeInstalledUpdatePreparation({ resources: runtime.resourcesDirectory, layout: runtime.layout, addonPath: addon,
+      dataDirectory: options.dataDirectory, version: CLI_VERSION, osVersion, platform, architecture, isolated: options.isolated, owner: "headless" })
     const windowsDesktopInstall = options.action === "install" && platform === "win32" && !standalone
     if (windowsDesktopInstall && Option.isNone(targetVersion)) {
-      const preparation = yield* makeInstalledUpdatePreparation({ resources: runtime.resourcesDirectory, layout: runtime.layout, addonPath: addon,
-        dataDirectory: options.dataDirectory, version: CLI_VERSION, osVersion, platform, architecture, isolated: options.isolated, owner: "headless" })
-      const current = yield* readPreparedUpdateState.pipe(
-        Effect.provideService(PreparedUpdateStore, preparation.store),
-        Effect.provideService(UpdatePreferences, preparation.preferences),
-      )
-      const pinned = current.preference._tag === "Known" ? current.preference.pinnedVersion : Option.none<string>()
-      const explicitReady = (current.transfer._tag === "Ready" || current.transfer._tag === "InstallationFailed") && current.transfer.explicit
-      if (Option.isSome(pinned) && !explicitReady) {
-        return yield* new ApplicationUpdateControlFailed({ message: pinnedUpdateRefusal(pinned.value) })
-      }
+      const prepared = yield* Effect.scoped(Effect.gen(function* () {
+        yield* acquireApplicationMaintenance(options.stateDirectory)
+        yield* recoverWindowsUpdateDirectory(addon, options.dataDirectory)
+        const preparation = yield* makePreparation()
+        const current = yield* readPreparedUpdateState.pipe(
+          Effect.provideService(PreparedUpdateStore, preparation.store),
+          Effect.provideService(UpdatePreferences, preparation.preferences),
+        )
+        const pinned = current.preference._tag === "Known" ? current.preference.pinnedVersion : Option.none<string>()
+        const explicitReady = (current.transfer._tag === "Ready" || current.transfer._tag === "InstallationFailed") && current.transfer.explicit
+        if (Option.isSome(pinned) && !explicitReady) {
+          return yield* new ApplicationUpdateControlFailed({ message: pinnedUpdateRefusal(pinned.value) })
+        }
+        if (current.transfer._tag !== "Ready" && current.transfer._tag !== "InstallationFailed") {
+          const downloaded = yield* preparation.makeSource.pipe(
+            Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
+            Effect.flatMap(source => runFiniteUpdatePreparation("download").pipe(
+              Effect.provideService(ApplicationUpdateSource, source),
+              Effect.provideService(PreparedUpdateStore, preparation.store),
+              Effect.provideService(UpdatePreferences, preparation.preferences),
+            )),
+          )
+          if (downloaded.transfer._tag !== "Ready") return { _tag: "Done" as const, state: downloaded }
+        }
+        return { _tag: "Install" as const, preparation }
+      }))
+      if (prepared._tag === "Done") return prepared.state
       yield* runWindowsInstalledUpdate(runtime, options, options.stateDirectory)
       return yield* readPreparedUpdateState.pipe(
-        Effect.provideService(PreparedUpdateStore, preparation.store),
-        Effect.provideService(UpdatePreferences, preparation.preferences),
+        Effect.provideService(PreparedUpdateStore, prepared.preparation.store),
+        Effect.provideService(UpdatePreferences, prepared.preparation.preferences),
       )
     }
     if (windowsDesktopInstall && Option.isSome(targetVersion)) {
       if (targetVersion.value === CLI_VERSION) {
         return yield* Effect.scoped(Effect.gen(function* () {
           yield* acquireApplicationMaintenance(options.stateDirectory)
-          const preparation = yield* makeInstalledUpdatePreparation({ resources: runtime.resourcesDirectory, layout: runtime.layout, addonPath: addon,
-            dataDirectory: options.dataDirectory, version: CLI_VERSION, osVersion, platform, architecture, isolated: options.isolated, owner: "headless" })
+          const preparation = yield* makePreparation()
           return yield* setFiniteUpdatePin(Option.some(CLI_VERSION)).pipe(
             Effect.provideService(PreparedUpdateStore, preparation.store),
             Effect.provideService(UpdatePreferences, preparation.preferences),
           )
         }))
       }
-      yield* Effect.scoped(Effect.gen(function* () {
+      const preparation = yield* Effect.scoped(Effect.gen(function* () {
         yield* acquireApplicationMaintenance(options.stateDirectory)
         yield* recoverWindowsUpdateDirectory(addon, options.dataDirectory)
-        const preparation = yield* makeInstalledUpdatePreparation({ resources: runtime.resourcesDirectory, layout: runtime.layout, addonPath: addon,
-          dataDirectory: options.dataDirectory, version: CLI_VERSION, osVersion, platform, architecture, isolated: options.isolated, owner: "headless" })
+        const preparation = yield* makePreparation()
         yield* preparation.makeSource.pipe(
           Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
           Effect.flatMap(source => runFiniteVersionPreparation(targetVersion.value).pipe(
@@ -84,21 +101,84 @@ export const runLocalUpdateMaintenance = (options: {
             Effect.provideService(UpdatePreferences, preparation.preferences),
           )),
         )
+        return preparation
       }))
       yield* runWindowsInstalledUpdate(runtime, options, options.stateDirectory)
-      const preparation = yield* makeInstalledUpdatePreparation({ resources: runtime.resourcesDirectory, layout: runtime.layout, addonPath: addon,
-        dataDirectory: options.dataDirectory, version: CLI_VERSION, osVersion, platform, architecture, isolated: options.isolated, owner: "headless" })
       return yield* readPreparedUpdateState.pipe(
         Effect.provideService(PreparedUpdateStore, preparation.store),
         Effect.provideService(UpdatePreferences, preparation.preferences),
       )
     }
+    const macDesktopInstall = options.action === "install" && platform === "darwin" && !standalone
+    if (macDesktopInstall) {
+      const prepared = yield* Effect.scoped(Effect.gen(function* () {
+        yield* acquireApplicationMaintenance(options.stateDirectory)
+        const preparation = yield* makePreparation()
+        if (Option.isSome(targetVersion)) {
+          if (targetVersion.value === CLI_VERSION) {
+            return {
+              _tag: "Done" as const,
+              state: yield* setFiniteUpdatePin(Option.some(CLI_VERSION)).pipe(
+                Effect.provideService(PreparedUpdateStore, preparation.store),
+                Effect.provideService(UpdatePreferences, preparation.preferences),
+              ),
+            }
+          }
+          yield* preparation.makeSource.pipe(
+            Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
+            Effect.flatMap(source => runFiniteVersionPreparation(targetVersion.value).pipe(
+              Effect.provideService(ApplicationUpdateSource, source),
+              Effect.provideService(PreparedUpdateStore, preparation.store),
+              Effect.provideService(UpdatePreferences, preparation.preferences),
+            )),
+          )
+          return { _tag: "Install" as const, preparation }
+        }
+        const current = yield* readPreparedUpdateState.pipe(
+          Effect.provideService(PreparedUpdateStore, preparation.store),
+          Effect.provideService(UpdatePreferences, preparation.preferences),
+        )
+        const pinned = current.preference._tag === "Known" ? current.preference.pinnedVersion : Option.none<string>()
+        const explicitReady = (current.transfer._tag === "Ready" || current.transfer._tag === "InstallationFailed") && current.transfer.explicit
+        if (Option.isSome(pinned) && !explicitReady) {
+          return yield* new ApplicationUpdateControlFailed({ message: pinnedUpdateRefusal(pinned.value) })
+        }
+        if (current.transfer._tag !== "Ready" && current.transfer._tag !== "InstallationFailed") {
+          const downloaded = yield* preparation.makeSource.pipe(
+            Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
+            Effect.flatMap(source => runFiniteUpdatePreparation("download").pipe(
+              Effect.provideService(ApplicationUpdateSource, source),
+              Effect.provideService(PreparedUpdateStore, preparation.store),
+              Effect.provideService(UpdatePreferences, preparation.preferences),
+            )),
+          )
+          if (downloaded.transfer._tag !== "Ready") return { _tag: "Done" as const, state: downloaded }
+        }
+        return { _tag: "Install" as const, preparation }
+      }))
+      if (prepared._tag === "Done") return prepared.state
+      // Release maintenance ownership before LaunchServices handoff so Magnitude.app can acquire it
+      // and self-update under its own TCC identity without requiring App Management on the terminal.
+      const bundle = dirname(dirname(runtime.resourcesDirectory))
+      const handoff = yield* runMacLaunchServicesUpdateHandoff({ bundle, environment: process.env })
+      if (handoff._tag === "Completed") {
+        const after = yield* readPreparedUpdateState.pipe(
+          Effect.provideService(PreparedUpdateStore, prepared.preparation.store),
+          Effect.provideService(UpdatePreferences, prepared.preparation.preferences),
+        )
+        return yield* reconcileMacHandoffOutcome(after)
+      }
+      yield* acquireApplicationMaintenance(options.stateDirectory)
+      yield* acquireUpdateInstallationLease(options.stateDirectory)
+      return yield* startMacForegroundInstallation({ resources: runtime.resourcesDirectory,
+        stateDirectory: options.stateDirectory, dataDirectory: options.dataDirectory, version: CLI_VERSION, architecture,
+        operation: "Install", continuation: { _tag: "None" } })
+    }
     if (options.action !== "status") {
       yield* acquireApplicationMaintenance(options.stateDirectory)
       if (platform === "win32") yield* recoverWindowsUpdateDirectory(addon, options.dataDirectory)
     }
-    const preparation = yield* makeInstalledUpdatePreparation({ resources: runtime.resourcesDirectory, layout: runtime.layout, addonPath: addon,
-      dataDirectory: options.dataDirectory, version: CLI_VERSION, osVersion, platform, architecture, isolated: options.isolated, owner: "headless" })
+    const preparation = yield* makePreparation()
     const prepare = (action: "check" | "download") => preparation.makeSource.pipe(Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
       Effect.flatMap(source => runFiniteUpdatePreparation(action).pipe(Effect.provideService(ApplicationUpdateSource, source))))
     const prepareVersion = (version: string) => preparation.makeSource.pipe(Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
@@ -130,9 +210,9 @@ export const runLocalUpdateMaintenance = (options: {
           if (Option.isSome(pinned) && !explicitReady) {
             return yield* new ApplicationUpdateControlFailed({ message: pinnedUpdateRefusal(pinned.value) })
           }
-          if (standalone && prepared.transfer._tag !== "Ready" && prepared.transfer._tag !== "InstallationFailed") {
+          if (prepared.transfer._tag !== "Ready" && prepared.transfer._tag !== "InstallationFailed") {
             const downloaded = yield* prepare("download")
-            if (downloaded.transfer._tag !== "Ready") return yield* new ApplicationUpdateControlFailed({ message: "Magnitude is up to date." })
+            if (downloaded.transfer._tag !== "Ready") return downloaded
           }
         }
         if (standalone) {
@@ -142,9 +222,6 @@ export const runLocalUpdateMaintenance = (options: {
           return yield* readPreparedUpdateState
         }
         yield* acquireUpdateInstallationLease(options.stateDirectory)
-        if (platform === "darwin") return yield* startMacForegroundInstallation({ resources: runtime.resourcesDirectory,
-          stateDirectory: options.stateDirectory, dataDirectory: options.dataDirectory, version: CLI_VERSION, architecture,
-          operation: "Install", continuation: { _tag: "None" } })
         yield* completeLinuxForegroundUpdate(options.dataDirectory, process.stdin.isTTY && process.stderr.isTTY ? "Terminal" : "Unattended", CLI_VERSION).pipe(Effect.provide(nodeTerminalCommand))
         return yield* readPreparedUpdateState
       }

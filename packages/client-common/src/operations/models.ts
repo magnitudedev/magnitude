@@ -166,14 +166,14 @@ const PreviewSlotLoad = query(
 const SearchHuggingFaceModels = query(
   Rpcs.searchHuggingFaceModels,
   (client) => client.models.searchHuggingFaceModels,
-  { staleTime: "1 minute" }
+  { staleTime: "5 minutes", gcTime: "10 minutes" }
 );
 
 /** A listed repository's check, kept while its commit is the one listed: a commit's files never change. */
 const CheckHuggingFaceRepository = query(
   Rpcs.checkHuggingFaceRepository,
   (client) => client.models.checkHuggingFaceRepository,
-  { staleTime: "5 minutes", gcTime: "5 minutes" }
+  { staleTime: "10 minutes", gcTime: "15 minutes" }
 );
 
 /**

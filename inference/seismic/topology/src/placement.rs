@@ -76,7 +76,12 @@ pub(crate) fn is_window(kind: &KindReport) -> bool {
 
 /// Whether the contract's agents reach `kind`'s bytes as it requires. A
 /// `DeviceOnly` buffer of a device whose memory is its own lies in that
-/// memory.
+/// memory. `Upload`, `Shared`, and `Words` require a coherent host mapping
+/// (`Reach::Mapped { .. }`); [`place`] restricts `Shared` and `Words` to
+/// [`HostReads::Cached`] whenever any cached kind is present, falling back to
+/// coherent [`HostReads::Uncached`] only on devices without cached-coherent
+/// memory (e.g., Intel Meteor Lake / Arrow Lake non-LLC ANV or single-heap
+/// vGPUs).
 fn reachable(
     kind: &KindReport,
     memory_is_host: bool,
@@ -84,12 +89,8 @@ fn reachable(
 ) -> bool {
     match contract {
         Contract::DeviceOnly => memory_is_host || lies(kind) == Lies::Own,
-        Contract::Upload => matches!(kind.reach, Reach::Mapped { .. }),
-        Contract::Shared | Contract::Words => {
-            kind.reach
-                == (Reach::Mapped {
-                    reads: HostReads::Cached,
-                })
+        Contract::Upload | Contract::Shared | Contract::Words => {
+            matches!(kind.reach, Reach::Mapped { .. })
         }
     }
 }
@@ -99,10 +100,17 @@ fn reachable(
 /// own, on the heaps their memory names (none on another backend); an
 /// allocation lands on the first with room. Empty when no kind is admitted.
 ///
-/// 1. The least reach the contract needs: `DeviceOnly` takes kinds the host
+/// 1. `Shared` and `Words` restrict to [`HostReads::Cached`] kinds whenever
+///    any exist, falling back to coherent [`HostReads::Uncached`] only when
+///    none exist.
+/// 2. The least reach the contract needs: `DeviceOnly` takes kinds the host
 ///    cannot map first.
-/// 2. The device's own memory first, then host RAM, then a small window.
-/// 3. Ties keep the backend's order.
+/// 3. Locality: normally the device's own memory first, then host RAM, then a
+///    small window. On a discrete device (`!memory_is_host`) falling back to
+///    uncached `Shared` or `Words`, host RAM is preferred over the device's
+///    own memory (then a small window) so shared buffers stay in host RAM
+///    when a host heap exists instead of occupying ReBAR VRAM.
+/// 4. Ties keep the backend's order.
 ///
 /// One kind is kept per memory: a device whose memory is its own has the
 /// first, and one whose memory is the host's the first on each heap.
@@ -115,10 +123,27 @@ pub fn place(
         .iter()
         .filter(|kind| reachable(kind, memory_is_host, contract))
         .collect::<Vec<_>>();
+    let prefers_cached = matches!(contract, Contract::Shared | Contract::Words);
+    let has_cached = prefers_cached
+        && placed
+            .iter()
+            .any(|kind| kind.reach == Reach::Mapped { reads: HostReads::Cached });
+    if has_cached {
+        placed.retain(|kind| kind.reach == Reach::Mapped { reads: HostReads::Cached });
+    }
+    let uncached_discrete_shared = prefers_cached && !has_cached && !memory_is_host;
     placed.sort_by_key(|kind| {
+        let locality = match (uncached_discrete_shared, lies(kind)) {
+            (true, Lies::Host) => 0,
+            (true, Lies::Own) => 1,
+            (true, Lies::Window) => 2,
+            (false, Lies::Own) => 0,
+            (false, Lies::Host) => 1,
+            (false, Lies::Window) => 2,
+        };
         (
             contract == Contract::DeviceOnly && kind.reach != Reach::Device,
-            lies(kind),
+            locality,
         )
     });
     if !memory_is_host {

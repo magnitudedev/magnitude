@@ -921,6 +921,7 @@ fn a_kernel_call_outside_its_domain_names_the_kernel_and_its_statics() {
     let [UnsupportedReason::KernelDomain {
         backend,
         entry,
+        elements,
         statics,
     }] = refusal.reasons.as_slice()
     else {
@@ -928,6 +929,7 @@ fn a_kernel_call_outside_its_domain_names_the_kernel_and_its_statics() {
     };
     assert_eq!(backend, "cpu");
     assert!(!entry.is_empty());
+    assert!(!elements.is_empty());
     assert!(!statics.is_empty());
 }
 

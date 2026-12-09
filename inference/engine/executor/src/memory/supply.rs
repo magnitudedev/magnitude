@@ -109,6 +109,67 @@ mod m5_supply_derivation_tests {
         assert_eq!(exogenous_relief_tolerance(unit, 8 << 20), unit);
         assert_eq!(calm_probe_bytes(unit, 8 << 20), unit);
     }
+
+    #[test]
+    fn wddm_local_cache_reserve_is_monotone_continuous_and_bounded() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // 8 GiB WDDM laptop GPU (~6-7.2 GiB DXGI budget): 512 MiB floor.
+        assert_eq!(wddm_local_cache_reserve(6 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_cache_reserve(7_200 * MIB), 512 * MIB);
+        assert_eq!(wddm_local_cache_reserve(8 * GIB), 512 * MIB);
+        // 16 GiB WDDM desktop GPU (14.72 GB ≈ 14_038 MiB DXGI budget): linear budget / 16 (~877 MiB).
+        let dxgi_16g = 14_720_000_000u64;
+        assert_eq!(wddm_local_cache_reserve(dxgi_16g), dxgi_16g / 16);
+        assert!(wddm_local_cache_reserve(dxgi_16g) > 512 * MIB);
+        assert!(wddm_local_cache_reserve(dxgi_16g) < 1024 * MIB);
+        // 24-32 GiB desktop GPU: capped at 1024 MiB (1 GiB).
+        assert_eq!(wddm_local_cache_reserve(16 * GIB), 1024 * MIB);
+        assert_eq!(wddm_local_cache_reserve(24 * GIB), 1024 * MIB);
+        assert_eq!(wddm_local_cache_reserve(32 * GIB), 1024 * MIB);
+        // Synthetic tiny budget never underflows.
+        assert_eq!(wddm_local_cache_reserve(256 * MIB), 256 * MIB);
+
+        // Continuity & monotonicity across clamping boundaries (512 MiB, 8 GiB, 16 GiB).
+        let samples = [
+            0,
+            256 * MIB,
+            512 * MIB - 1,
+            512 * MIB,
+            512 * MIB + 1,
+            8 * GIB - 1,
+            8 * GIB,
+            8 * GIB + 1,
+            12 * GIB,
+            16 * GIB - 1,
+            16 * GIB,
+            16 * GIB + 1,
+            24 * GIB,
+        ];
+        for pair in samples.windows(2) {
+            let (lo, hi) = (pair[0], pair[1]);
+            let r_lo = wddm_local_cache_reserve(lo);
+            let r_hi = wddm_local_cache_reserve(hi);
+            assert!(r_lo <= r_hi, "reserve must be non-decreasing across {lo} -> {hi}");
+            assert!(
+                lo - r_lo <= hi - r_hi,
+                "safe occupancy must be non-decreasing across {lo} -> {hi}"
+            );
+        }
+
+        // Issue #413 regression: WddmLocal must NOT double-count `others` already
+        // deducted from DXGI.Budget (unlike TtmSpill).
+        let total_16g = 16 * GIB;
+        let others_wddm = 2_104_365_056u64;
+        let dxgi_budget = total_16g - others_wddm;
+        let wddm_safe = DiscreteCacheReservePolicy::WddmLocal.safe_occupancy(total_16g, others_wddm, dxgi_budget, 0);
+        let ttm_safe = DiscreteCacheReservePolicy::TtmSpill.safe_occupancy(total_16g, others_wddm, dxgi_budget, 0);
+        assert_eq!(wddm_safe, dxgi_budget - wddm_local_cache_reserve(dxgi_budget));
+        assert!(
+            wddm_safe >= ttm_safe + 2_000_000_000,
+            "WddmLocal ({wddm_safe}) must reclaim >= 2.0 GB vs double-counted TtmSpill ({ttm_safe}) on 16 GB WDDM GPU"
+        );
+    }
 }
 
 /// Minimum elapsed time across consecutive thrashing spans (>= 2 spans) before
@@ -169,16 +230,16 @@ pub(crate) fn cuda_primary_ctx_reserve(
 }
 
 /// Elastic VRAM cache reserve for discrete devices whose memory manager needs
-/// projected-occupancy eviction / residency headroom (discrete Vulkan under
-/// AMDGPU/RADV TTM and Windows WDDM discrete CUDA under VidMm), evaluated at
-/// `projected_used` (live heap usage plus proposed elastic cache growth).
+/// projected-occupancy eviction / residency headroom (non-WDDM discrete Vulkan
+/// under AMDGPU/RADV TTM), evaluated at `projected_used` (live heap usage plus
+/// proposed elastic cache growth).
 ///
 /// Below the 75% spill point (`projected_used <= 3 * capacity / 4`), reserves
 /// only the baseline `(capacity / 32).min(512 MiB)` (256 MiB at 8 GiB), so
 /// banks that fit comfortably below the spill point are never shrunk. Above
 /// the spill point, ramps smoothly at `2 * (projected_used - 3 * capacity / 4)`
-/// (capped at `2560 MiB`) so saturating elastic bank import leaves TTM / WDDM
-/// VidMm residency, page-table, and submission headroom before one-shot import
+/// (capped at `2560 MiB`) so saturating elastic bank import leaves TTM
+/// residency, page-table, and submission headroom before one-shot import
 /// or post-startup settle fills VRAM. Both the reserve and `capacity - reserve`
 /// are continuous and strictly monotone in `capacity`.
 ///
@@ -216,6 +277,72 @@ pub(crate) fn discrete_device_safe_occupancy(capacity: u64, external_used: u64, 
     let ramp = u64::try_from(rhs / 3).unwrap_or(u64::MAX);
     let capped = max_with_base.saturating_sub(2560 * MIB);
     ramp.max(capped).min(max_with_base)
+}
+
+/// Elastic VRAM cache reserve for Windows WDDM discrete devices
+/// (`DiscreteCacheReservePolicy::WddmLocal`).
+///
+/// Windows DXGI `Budget` (`IDXGIAdapter3::QueryVideoMemoryInfo`) already
+/// excludes other processes' allocations (`others`), so subtracting Linux TTM's
+/// `external_used`-amplified 3 GiB spill ramp double-counts WDDM's ~2.1 GB
+/// desktop haircut and caps a 16 GB desktop GPU at ~10.94 GiB. Keeping a
+/// bounded VidMm residency/page-table/submission margin of
+/// `(process_budget / 16).clamp(512 MiB, 1024 MiB).min(process_budget)` below
+/// `process_budget` is $C^0$-continuous and strictly monotone in
+/// `process_budget`, protects 8 GiB WDDM laptop GPUs with 512 MiB headroom,
+/// and lets 16–32 GiB WDDM desktop GPUs hold ~13.8–30 GiB without thrashing.
+pub(crate) fn wddm_local_cache_reserve(process_budget: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    (process_budget / 16).clamp(512 * MIB, 1024 * MIB).min(process_budget)
+}
+
+/// Single-owner elastic VRAM cache reserve policy for discrete device stores
+/// (`DeviceGrant::Own`, `Reading`, `Estimate::bank_budget`, and
+/// `MemoryBudget::for_elastic_bank`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscreteCacheReservePolicy {
+    /// Non-WDDM discrete CUDA (Linux / Windows TCC) and discrete Metal:
+    /// subtract only the measured fixed primary-context reserve.
+    #[default]
+    Fixed,
+    /// Windows WDDM discrete CUDA and Vulkan: reserve
+    /// [`wddm_local_cache_reserve`] below `process_budget` without
+    /// double-counting `others`.
+    WddmLocal,
+    /// Non-WDDM discrete Vulkan (Linux AMDGPU/RADV TTM): enforce
+    /// projected-occupancy eviction headroom around the 75% TTM spill point
+    /// ([`discrete_device_safe_occupancy`]).
+    TtmSpill,
+}
+
+impl DiscreteCacheReservePolicy {
+    /// Derive the discrete elastic-cache reserve policy once from `executor`.
+    pub fn for_discrete_executor(executor: &seismic::Executor) -> Self {
+        match executor.backend() {
+            seismic::BackendName::Cuda | seismic::BackendName::Vulkan if executor.is_wddm() => {
+                Self::WddmLocal
+            }
+            seismic::BackendName::Vulkan => Self::TtmSpill,
+            _ => Self::Fixed,
+        }
+    }
+
+    /// Largest safe elastic-bank VRAM occupancy under this policy given
+    /// physical store `total`, competing processes' usage `others`, this
+    /// process's `process_budget`, and any measured `fixed_reserve`.
+    pub fn safe_occupancy(
+        self,
+        total: u64,
+        others: u64,
+        process_budget: u64,
+        fixed_reserve: u64,
+    ) -> u64 {
+        match self {
+            Self::Fixed => process_budget.saturating_sub(fixed_reserve),
+            Self::WddmLocal => process_budget.saturating_sub(wddm_local_cache_reserve(process_budget)),
+            Self::TtmSpill => discrete_device_safe_occupancy(total, others, process_budget),
+        }
+    }
 }
 
 /// Parse Linux `/proc/zoneinfo` `high` watermarks plus `/proc/sys/vm/min_free_kbytes`
@@ -350,10 +477,9 @@ pub struct Reading {
     /// `0` on host stores. Never subtracted from `budget()` or resident
     /// admission `room()`.
     cache_reserve: u64,
-    /// When true (discrete Vulkan), elastic bank growth evaluates
-    /// `discrete_device_cache_reserve(total, projected_used)` including
-    /// proposed growth rather than using a fixed reserve.
-    pressure_cache_reserve: bool,
+    /// Elastic VRAM cache reserve policy for discrete device stores
+    /// (`Fixed`, `WddmLocal`, or `TtmSpill`).
+    reserve_policy: DiscreteCacheReservePolicy,
     /// A unified device's grant over host RAM (§4.3).
     grant: Option<HostGrant>,
     /// Host RAM's paging signals, where the store is host RAM.
@@ -440,7 +566,7 @@ impl Reading {
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
-            pressure_cache_reserve: false,
+            reserve_policy: DiscreteCacheReservePolicy::Fixed,
             grant: None,
             paging: Some(Paging {
                 harm: sample.harm,
@@ -557,7 +683,7 @@ impl Reading {
     pub fn device(capacity: u64, free: u64, lag: seismic::Lag) -> Self {
         assert!(free <= capacity, "invariant violated: a device's grant leaves {free} of its {capacity} bytes");
         let supply = seismic::Supply { free_beyond_target: i64::try_from(free).expect("a store's bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
-        Self { total: capacity, dedicated: 0, supply, reclaim_band: 0, cache_reserve: 0, pressure_cache_reserve: false, grant: None, paging: None, own_reclaimed: None, lag }
+        Self { total: capacity, dedicated: 0, supply, reclaim_band: 0, cache_reserve: 0, reserve_policy: DiscreteCacheReservePolicy::Fixed, grant: None, paging: None, own_reclaimed: None, lag }
     }
 
     /// Attach an elastic-cache-only headroom reserve to a discrete device
@@ -567,16 +693,15 @@ impl Reading {
         self
     }
 
-    /// Mark this discrete device reading as using projected-occupancy TTM /
-    /// WDDM VidMm headroom (`discrete_device_cache_reserve` /
-    /// `discrete_device_safe_occupancy`).
-    pub fn with_pressure_cache_reserve(mut self) -> Self {
-        self.pressure_cache_reserve = true;
+    /// Attach an elastic VRAM cache reserve policy to a discrete device reading
+    /// (`DiscreteCacheReservePolicy::WddmLocal` or `TtmSpill`).
+    pub fn with_reserve_policy(mut self, policy: DiscreteCacheReservePolicy) -> Self {
+        self.reserve_policy = policy;
         self
     }
 
-    pub(crate) fn pressure_cache_reserve(&self) -> bool {
-        self.pressure_cache_reserve
+    pub(crate) fn reserve_policy(&self) -> DiscreteCacheReservePolicy {
+        self.reserve_policy
     }
 
     /// Elastic-cache-only headroom reserved below `budget()`:

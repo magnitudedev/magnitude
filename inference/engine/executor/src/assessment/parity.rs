@@ -1504,3 +1504,194 @@ fn vulkan_long_context_repeat_prefill_prepares_target_graphs_on_device() {
             .unwrap_or_else(|e| panic!("Vulkan {codec:?}: prepare_target_graphs failed: {e}"));
     }
 }
+
+/// Regression test for Issue #425: `deepseek41` and `glm5-next` on AMD Radeon
+/// Pro W7800 32 GB Vulkan RADV (`units = 70`, `max_allocation_bytes = 4 GiB - 4`)
+/// must scale `attention_prefill` vector partitions (`VECTOR_PARTS`) by `M * SLICES`
+/// so `prefill_arena` fits well under both RADV's `4 GiB - 4` and Windows AMD's
+/// `2 GiB` single-allocation ceilings instead of demanding ~8.7 GiB.
+#[test]
+fn vulkan_w7800_radv_deepseek41_and_glm5_next_prefill_arena_fits_allocation_limits() {
+    use super::catalog::{LIMITS, SELECTION};
+    use crate::programs::graph::sizing::SizingScope;
+    use crate::{ModelLoadPlan, ResourceCapacity, ResourcePlanner, TensorOperations, resident_layout};
+    use seismic::device::{DeviceProperties, Probes, vulkan};
+
+    struct W7800Radv;
+    impl vulkan::Queries for W7800Radv {
+        fn amd_compute_units(&self) -> Option<u64> { Some(70) }
+        fn nv_shader_sm_count(&self) -> Option<u64> { None }
+        fn fallback_units(&self) -> Option<u64> { Some(70) }
+        fn required_subgroup_32(&self) -> Option<u64> { Some(32) }
+        fn fixed_subgroup_size(&self) -> Option<u64> { Some(32) }
+        fn max_compute_work_group_invocations(&self) -> Option<u64> { Some(1024) }
+        fn max_compute_shared_memory_size(&self) -> Option<u64> { Some(65_536) }
+        fn max_compute_work_group_count_x(&self) -> Option<u64> { Some(65_535) }
+        fn max_compute_work_group_count_y(&self) -> Option<u64> { Some(65_535) }
+        fn max_compute_work_group_count_z(&self) -> Option<u64> { Some(65_535) }
+        fn shader_float16(&self) -> Option<bool> { Some(true) }
+        fn shader_rounding_mode_rte_float16(&self) -> Option<bool> { Some(true) }
+        fn shader_signed_zero_inf_nan_preserve_float16(&self) -> Option<bool> { Some(true) }
+        fn cooperative_matrix(&self) -> Option<bool> { Some(true) }
+        fn cooperative_matrix_f16_16x16x16(&self) -> Option<bool> { Some(true) }
+        fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> { Some(true) }
+        fn shader_buffer_float32_atomic_add(&self) -> Option<bool> { Some(true) }
+        fn shader_shared_int64_atomics(&self) -> Option<bool> { Some(true) }
+        fn shader_denorm_preserve_float32(&self) -> Option<bool> { Some(true) }
+        fn shader_fma_float32(&self) -> Option<bool> { Some(true) }
+        fn shader_rounding_mode_rte_float32(&self) -> Option<bool> { Some(true) }
+        fn shader_subgroup_uniform_control_flow(&self) -> Option<bool> { Some(true) }
+        fn shader_maximal_reconvergence(&self) -> Option<bool> { Some(true) }
+    }
+
+    let mut probed = vulkan::Probed::default();
+    let _ = probed.record("cooperative_matrix_f16", seismic::device::ProbeResult::Answer(1));
+    let w7800 = DeviceProperties::Vulkan(vulkan::describe(&W7800Radv, &probed).unwrap());
+
+    const RADV_MAX_ALLOCATION_BYTES: u64 = (4u64 << 30) - 4;
+    const WINDOWS_AMD_MAX_ALLOCATION_BYTES: u64 = 2u64 << 30;
+    const EXPECTED_PREFILL_ARENA_CEILING: u64 = 512u64 << 20;
+
+    let make_mla_target = |label: &str, absorbed: bool| {
+        use magnitude_family_contracts::{
+            Attention, AttentionGate, AttentionSinks, HeadNorm, HistoryRows, HistorySource,
+            MediaRowAttention, Operator, OutputProjection, ProjectedRows, QueryKeys,
+            QueryProjection, RmsNorm, Rotary, RowProducer, RowRounding, TokenDomain, ValueNorm,
+            ValueSource, WeightDescriptor,
+        };
+        let mut definition = crate::planning::fixtures::fixture_definition();
+        let hidden = definition.decoder.hidden;
+        definition.decoder.context_limit = 4096;
+        const HEADS: u64 = 64;
+        const WIDTH: u64 = 512;
+        const LATENT_HEAD: u64 = 128;
+        let desc = |name: &str, shape: &[u64]| WeightDescriptor::stored(name, shape);
+        let attention = Attention {
+            heads: HEADS,
+            kv_heads: 1,
+            width: WIDTH,
+            query: QueryProjection::Full(desc(
+                "q",
+                &[HEADS * if absorbed { LATENT_HEAD } else { WIDTH }, hidden],
+            )),
+            query_keys: if absorbed {
+                QueryKeys::Absorbed {
+                    weight: desc("k_b", &[HEADS * WIDTH, LATENT_HEAD]),
+                    width: LATENT_HEAD,
+                }
+            } else {
+                QueryKeys::Direct
+            },
+            gate: AttentionGate::None,
+            query_norm: HeadNorm::None,
+            history: vec![HistorySource::visible(HistoryRows::Own(RowProducer::Projected(
+                ProjectedRows {
+                    key: desc("k", &[WIDTH, hidden]),
+                    value: ValueSource::StoredKey,
+                    key_norm: HeadNorm::Rms(RmsNorm {
+                        weight: desc("kn", &[WIDTH]),
+                        epsilon: 1e-6,
+                    }),
+                    value_norm: ValueNorm::None,
+                    key_conv: None,
+                    value_conv: None,
+                    domain: TokenDomain::Token,
+                    rounding: RowRounding::None,
+                },
+            )))],
+            rotary: Rotary::None,
+            relative_bias: None,
+            scale: 1.0 / (WIDTH as f64).sqrt(),
+            log_scale: None,
+            media_rows: MediaRowAttention::Causal,
+            sinks: AttentionSinks::None,
+            output: if absorbed {
+                OutputProjection::GroupedLowRank {
+                    groups: HEADS,
+                    rank: LATENT_HEAD,
+                    a: desc("v_b", &[HEADS * LATENT_HEAD, WIDTH]),
+                    b: desc("o", &[hidden, HEADS * LATENT_HEAD]),
+                }
+            } else {
+                OutputProjection::Full(desc("o", &[hidden, HEADS * WIDTH]))
+            },
+        };
+        definition.decoder.blocks[0].sublayers[0].op = Operator::Attention(Box::new(attention));
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        (label.to_owned(), definition, manifest)
+    };
+
+    let targets = [
+        make_mla_target("deepseek41-mla (VK=1, AB=0, G=64, W=512)", false),
+        make_mla_target("glm5-next-mla (VK=1, AB=1, G=64, W=512)", true),
+    ];
+
+    for (name, definition, manifest) in targets {
+        let layout = resident_layout(ExecutionPath::Native, BackendName::Vulkan);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            SELECTION,
+            layout,
+            PlannedMethod::Plain,
+            LIMITS,
+        )
+        .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: derive failed: {e}"));
+        let program = load
+            .program_plan(&definition, KvCodec::Dense)
+            .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: program_plan failed: {e}"));
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+            ResourceCapacity {
+                domain_bytes: 32u64 << 30,
+                tensor_operations: TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: state_plan failed: {e}"));
+
+        let _scope = SizingScope::enter_with_device(Some(w7800));
+        let checked = crate::programs::native_target_graph::checked_target_family(
+            BackendName::Vulkan,
+            &load,
+            &definition.decoder,
+            &state,
+            program.target(),
+            LIMITS,
+            load.pass(LIMITS),
+        )
+        .unwrap_or_else(|e| panic!("{name} on W7800 Vulkan: checked_target_family failed: {e}"));
+        let prefill_arena = *checked.prefill_arena.at(crate::PassLaunches::FLOOR);
+        eprintln!(
+            "{name} on W7800 RADV Vulkan: prefill_arena = {} bytes ({:.2} MiB)",
+            prefill_arena,
+            prefill_arena as f64 / (1024.0 * 1024.0)
+        );
+        assert!(
+            prefill_arena < EXPECTED_PREFILL_ARENA_CEILING,
+            "{name} on W7800 Vulkan: prefill_arena {prefill_arena} B exceeds 512 MiB ceiling \
+             (RADV max={RADV_MAX_ALLOCATION_BYTES}, Windows AMD max={WINDOWS_AMD_MAX_ALLOCATION_BYTES})"
+        );
+        assert!(prefill_arena <= WINDOWS_AMD_MAX_ALLOCATION_BYTES);
+        assert!(prefill_arena <= RADV_MAX_ALLOCATION_BYTES);
+
+        let (differences, _, _) = crate::programs::native_target_graph::target_outline_differences(
+            BackendName::Vulkan,
+            &load,
+            &definition.decoder,
+            &state,
+            program.target(),
+            LIMITS,
+            load.pass(LIMITS),
+        );
+        assert!(
+            differences.is_empty(),
+            "{name} on W7800 Vulkan: SizingOutline and NativeGraphLayout must match:\n{}",
+            differences.join("\n"),
+        );
+    }
+}

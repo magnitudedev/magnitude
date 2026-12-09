@@ -568,6 +568,23 @@ pub trait ProgramFamily: 'static {
         Ok(Default::default())
     }
 
+    /// Row-bucketed variant of [`Self::group_demand`]: sizes the 1-place
+    /// elastic prefill arena to `max_rows` when `places == 1` and
+    /// `max_rows.is_some()`.
+    fn group_demand_for(
+        &self,
+        places: usize,
+        _max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        self.group_demand(places)
+    }
+
+    /// Elastic prefill arena bytes required for `(places, max_rows)`, or `0`
+    /// when the shared startup arena covers it.
+    fn prefill_arena_bytes_for(&self, _places: usize, _max_rows: Option<u64>) -> u64 {
+        0
+    }
+
     /// Hold a prompt group of `places` places' buffers in place of any held
     /// now; the floor's, of one place, are always held. The caller holds a
     /// heap claim for `group_demand`; a failure keeps the buffers held
@@ -580,6 +597,17 @@ pub trait ProgramFamily: 'static {
         _quiet: super::Quiet,
     ) -> Result<(), crate::resources::AllocationError> {
         Ok(())
+    }
+
+    /// Row-bucketed variant of [`Self::hold_group`].
+    fn hold_group_for(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        _max_rows: Option<u64>,
+        quiet: super::Quiet,
+    ) -> Result<(), crate::resources::AllocationError> {
+        self.hold_group(charges, places, quiet)
     }
 
     /// Detach a group's buffers and elastic prefill arena synchronously,
@@ -972,6 +1000,29 @@ impl ProgramFamily for NativeFamily {
             .ok_or_else(|| "a group's demand overflows".to_owned())
     }
 
+    fn group_demand_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let bank = match &self.resident.bank {
+            Some(bank) if places > 1 => bank.placed_demand(places_of(places)?)?,
+            _ => Default::default(),
+        };
+        let stagings = self.device_tables().iter().try_fold(0u64, |bytes, table| {
+            let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
+            bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
+        })?;
+        let target = self.target.group_demand_for(places, max_rows)?;
+        bank.checked_plus(target)
+            .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
+            .ok_or_else(|| "a group's demand overflows".to_owned())
+    }
+
+    fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
+        self.target.prefill_arena_bytes_for(places, max_rows)
+    }
+
     /// Hold a group's graph buffers and its places' bank words, each
     /// allocated first, so a failure of either keeps both held before; the
     /// bank's words are the steps' once the buffers are held.
@@ -979,6 +1030,16 @@ impl ProgramFamily for NativeFamily {
         &self,
         charges: &seismic::Charges,
         places: std::num::NonZeroUsize,
+        quiet: super::Quiet,
+    ) -> Result<(), crate::resources::AllocationError> {
+        self.hold_group_for(charges, places, None, quiet)
+    }
+
+    fn hold_group_for(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        max_rows: Option<u64>,
         _quiet: super::Quiet,
     ) -> Result<(), crate::resources::AllocationError> {
         let invariant = |detail: String| {
@@ -1002,7 +1063,7 @@ impl ProgramFamily for NativeFamily {
         } else {
             Vec::new()
         };
-        self.target.hold_group(charges, places)?;
+        self.target.hold_group(charges, places, max_rows)?;
         if let Some((bank, placed)) = placed {
             if let Err(detail) = bank.hold_places(placed) {
                 self.target.release_group();

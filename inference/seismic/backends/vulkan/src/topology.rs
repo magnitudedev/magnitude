@@ -63,18 +63,32 @@ fn heaps(layout: &crate::MemoryLayout, budgets: Option<&[crate::HeapBudget]>) ->
 pub fn describe(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<(VulkanReport, DeviceHandle, Option<PciLocation>)> {
-    match crate::discover() {
+    tracing::debug!("describing Vulkan topology");
+    match crate::discover_reported() {
         Err(error) => {
+            tracing::debug!(%error, "Vulkan discovery unavailable");
             diagnostics.push(Diagnostic {
                 source: DiagnosticSource::Backend(BackendName::Vulkan),
                 message: error.to_string(),
             });
             Vec::new()
         }
-        Ok(descriptions) => {
-            if descriptions.is_empty() {
+        Ok((descriptions, skipped)) => {
+            let skipped_count = skipped.len();
+            for message in skipped {
+                diagnostics.push(Diagnostic {
+                    source: DiagnosticSource::Backend(BackendName::Vulkan),
+                    message,
+                });
+            }
+            if descriptions.is_empty() && skipped_count == 0 {
                 diagnostics.push(Diagnostic::no_device(BackendName::Vulkan));
             }
+            tracing::debug!(
+                device_count = descriptions.len(),
+                skipped_count,
+                "described Vulkan topology"
+            );
             descriptions
                 .iter()
                 .map(|description| {
@@ -174,6 +188,7 @@ mod tests {
             (fixtures::strix_halo_linux_vulkan(), fixtures::RADV_LAYOUT),
             (only(fixtures::strix_halo_windows()), fixtures::STRIX_HALO_WINDOWS_LAYOUT),
             (only(fixtures::lunar_lake()), fixtures::LUNAR_LAKE_LAYOUT),
+            (only(fixtures::arrow_lake_linux()), fixtures::ARROW_LAKE_ANV_LAYOUT),
             (ryzen_igpu, fixtures::RADV_LAYOUT),
             (rtx4070, fixtures::RTX4070_LAYOUT),
             (only(fixtures::a10_8q()), fixtures::A10_8Q_LAYOUT),

@@ -83,7 +83,8 @@ int routed_expert_slot(const int expert) {
 void routed_experts_stage() {
     projection_stage(projection_operands(projection_plain(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
         SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), 0ul),
-        PROJECTION_OPERANDS_NVFP4), uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_FIRST))) + gl_WorkGroupID.x,
+        PACKETS_OPERAND_RECIPE(SEISMIC_EXPERT_GATE)),
+        uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_FIRST))) + gl_WorkGroupID.x,
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), uint(SEISMIC_DIM_H));
 }
 
@@ -94,7 +95,8 @@ void routed_experts_quantize() {
     if (EXPERTS_SLOT(expert) == -1)
         return;
     projection_form_in_place(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)
-        + (block * SEISMIC_DIM_T + tile_row) * SEISMIC_DIM_F * uint64_t(ELEMENT_BYTES(ROUTED_ACT)), uint(SEISMIC_DIM_F));
+        + (block * SEISMIC_DIM_T + tile_row) * SEISMIC_DIM_F * uint64_t(ELEMENT_BYTES(ROUTED_ACT)),
+        uint(SEISMIC_DIM_F), PACKETS_OPERAND_RECIPE(SEISMIC_EXPERT_DOWN));
 }
 
 void routed_experts_expand() {
@@ -111,7 +113,7 @@ void routed_experts_expand() {
     const uint hidden = uint(SEISMIC_DIM_H);
     const uint span_rows = span_blocks * uint(tile_rows);
     const uint64_t order = SEISMIC_PTR(SEISMIC_BUFFER_ORDER) + block * SEISMIC_ORDER_STRIDE_0 * 4ul;
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_EXPERT_GATE)
+#if PACKETS_OPERAND_RECIPE(SEISMIC_EXPERT_GATE) != 0
     const projection_prologue x = projection_grouped(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED),
         SEISMIC_DIM_H, 1ul, hidden, order, SEISMIC_ORDER_STRIDE_1);
 #else

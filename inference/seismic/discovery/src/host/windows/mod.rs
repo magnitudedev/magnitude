@@ -87,6 +87,43 @@ fn last_error<T>(what: &str) -> Option<T> {
     read(what, Err(std::io::Error::last_os_error()))
 }
 
+/// Maximum attempts for a Win32 size-then-fill buffer query that returns
+/// `ERROR_INSUFFICIENT_BUFFER` when the required size changes between calls
+/// (preventing an unbounded spin if the API persistently requests more space).
+const MAX_BUFFER_ATTEMPTS: usize = 8;
+
+/// Run a Win32 buffer-fill attempt with a bounded retry limit on
+/// `ERROR_INSUFFICIENT_BUFFER`.
+fn retry_insufficient_buffer<T>(
+    what: &str,
+    mut attempt_fn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    let insufficient = ERROR_INSUFFICIENT_BUFFER as i32;
+    let mut last_error = std::io::Error::from_raw_os_error(insufficient);
+    for attempt in 1..=MAX_BUFFER_ATTEMPTS {
+        match attempt_fn() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.raw_os_error() == Some(insufficient) => {
+                tracing::debug!(
+                    call = what,
+                    attempt,
+                    max_attempts = MAX_BUFFER_ATTEMPTS,
+                    "Win32 buffer query returned ERROR_INSUFFICIENT_BUFFER; retrying"
+                );
+                last_error = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    tracing::warn!(
+        call = what,
+        attempts = MAX_BUFFER_ATTEMPTS,
+        "Win32 buffer query persistently returned ERROR_INSUFFICIENT_BUFFER; aborting retry loop"
+    );
+    Err(last_error)
+}
+
 /// A Win32 call that answers on every Windows: `answered` true, or an
 /// invariant violation naming `what`.
 fn always(what: &str, answered: bool) {
@@ -200,6 +237,7 @@ impl Sys for LiveSys {
     ) -> Option<topology::ProcessorRecords> {
         use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
         use windows_sys::Win32::System::SystemInformation::GetLogicalProcessorInformationEx;
+        let what = format!("GetLogicalProcessorInformationEx({relationship})");
         let mut length = 0u32;
         if unsafe {
             GetLogicalProcessorInformationEx(relationship, std::ptr::null_mut(), &mut length)
@@ -209,9 +247,9 @@ impl Sys for LiveSys {
         }
         let first_err = std::io::Error::last_os_error();
         if first_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-            return read(format!("GetLogicalProcessorInformationEx({relationship})"), Err(first_err));
+            return read(&what, Err(first_err));
         }
-        loop {
+        match retry_insufficient_buffer(&what, || {
             let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
             if unsafe {
                 GetLogicalProcessorInformationEx(
@@ -221,14 +259,16 @@ impl Sys for LiveSys {
                 )
             } != 0
             {
-                let byte_len = length as usize;
+                let byte_len = (length as usize).min(buffer.len().saturating_mul(8));
                 buffer.truncate(byte_len.div_ceil(8));
-                return Some(topology::ProcessorRecords::new(buffer, byte_len));
+                Ok(topology::ProcessorRecords::new(buffer, byte_len))
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-                return read(format!("GetLogicalProcessorInformationEx({relationship})"), Err(error));
-            }
+        }) {
+            Ok(records) => Some(records),
+            Err(error) if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) => None,
+            Err(error) => read(&what, Err(error)),
         }
     }
 
@@ -270,16 +310,18 @@ impl Sys for LiveSys {
         if first_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return read("GetProcessGroupAffinity", Err(first_err));
         }
-        loop {
+        match retry_insufficient_buffer("GetProcessGroupAffinity", || {
             let mut groups = vec![0u16; usize::from(count)];
             if unsafe { GetProcessGroupAffinity(process, &mut count, groups.as_mut_ptr()) } != 0 {
                 groups.truncate(usize::from(count));
-                return Some(groups);
+                Ok(groups)
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-                return read("GetProcessGroupAffinity", Err(error));
-            }
+        }) {
+            Ok(groups) => Some(groups),
+            Err(error) if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) => None,
+            Err(error) => read("GetProcessGroupAffinity", Err(error)),
         }
     }
 

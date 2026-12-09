@@ -277,6 +277,18 @@ pub struct MoeGeometry {
     /// `FeatureSplit` on price instead of early-returning on fit.
     #[serde(default)]
     pub feature_split_fidelity_excluded: bool,
+    /// Optional explicit per-rank minimum VRAM reserve (bytes) for a streamed
+    /// `ExpertBank` floor (`0` uses `selected_experts * expert_bytes`).
+    #[serde(default)]
+    pub min_streamed_bank_bytes: u64,
+    /// Number of weight matrices per routed expert (`0` or `3` for SwiGLU
+    /// gate+up+down; `2` for plain up+down such as squared-ReLU).
+    #[serde(default)]
+    pub expert_matrices: u64,
+    /// Optional explicit per-expert intermediate width `F_expert` (`0` derives
+    /// from `expert_bytes` and `weight_bytes_per_elem`).
+    #[serde(default)]
+    pub expert_intermediate_override: u64,
 }
 
 /// Default conservative host-to-device transfer bandwidth (bytes/sec) used to
@@ -318,6 +330,18 @@ impl MoeGeometry {
             allow_streamed_experts: false,
             streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: Self::ROUTED_PARTIALS_NARROWED,
+            min_streamed_bank_bytes: 0,
+            expert_matrices: 3,
+            expert_intermediate_override: expert_intermediate,
+        }
+    }
+
+    /// Effective number of weight matrices per routed expert (`2` for plain, `3` for gated).
+    pub const fn effective_matrices(&self) -> u64 {
+        if self.expert_matrices == 0 {
+            3
+        } else {
+            self.expert_matrices
         }
     }
 
@@ -342,10 +366,13 @@ impl MoeGeometry {
             && self.candidate_unique_slots == 0
     }
 
-    /// Derived SwiGLU intermediate width per routed expert (`F_expert`) from
-    /// `expert_bytes = 3 * hidden * F_expert * weight_bytes_per_elem`.
+    /// Intermediate width per routed expert (`F_expert`), using the explicit
+    /// override when present or deriving from `expert_bytes`.
     pub fn expert_intermediate(&self, hidden: u64, weight_bytes_per_elem: f64) -> u64 {
-        let denom = 3.0 * hidden as f64 * weight_bytes_per_elem;
+        if self.expert_intermediate_override > 0 {
+            return self.expert_intermediate_override;
+        }
+        let denom = self.effective_matrices() as f64 * hidden as f64 * weight_bytes_per_elem;
         if denom <= 0.0 {
             0
         } else {
@@ -354,8 +381,31 @@ impl MoeGeometry {
     }
 
     /// Per-layer, per-token-row matmul FLOPs for one routed expert (`2 * params`).
-    pub fn expert_flops_per_row(&self, weight_bytes_per_elem: f64) -> f64 {
+    pub fn expert_flops_per_row(&self, hidden: u64, weight_bytes_per_elem: f64) -> f64 {
+        if self.expert_intermediate_override > 0 && hidden > 0 {
+            return 2.0
+                * self.effective_matrices() as f64
+                * hidden as f64
+                * self.expert_intermediate_override as f64;
+        }
         2.0 * (self.expert_bytes as f64 / weight_bytes_per_elem.max(0.125))
+    }
+
+    /// Stored bytes per layer for a shared expert of width `shared_intermediate`
+    /// with `matrices` weight matrices (`2` for plain, `3` for gated).
+    pub fn shared_expert_bytes_per_layer_with_matrices(
+        hidden: u64,
+        shared_intermediate: u64,
+        weight_bytes_per_elem: f64,
+        matrices: u64,
+    ) -> u64 {
+        if shared_intermediate == 0 {
+            0
+        } else {
+            let m = if matrices == 0 { 3 } else { matrices };
+            (m as f64 * hidden as f64 * shared_intermediate as f64 * weight_bytes_per_elem).ceil()
+                as u64
+        }
     }
 
     /// Stored bytes per layer for a SwiGLU shared expert of width `shared_intermediate`.
@@ -364,16 +414,27 @@ impl MoeGeometry {
         shared_intermediate: u64,
         weight_bytes_per_elem: f64,
     ) -> u64 {
-        if shared_intermediate == 0 {
-            0
-        } else {
-            (3.0 * hidden as f64 * shared_intermediate as f64 * weight_bytes_per_elem).ceil() as u64
-        }
+        Self::shared_expert_bytes_per_layer_with_matrices(
+            hidden,
+            shared_intermediate,
+            weight_bytes_per_elem,
+            3,
+        )
+    }
+
+    /// Per-layer, per-token-row matmul FLOPs for a shared expert (`2 * matrices * H * F_shared`).
+    pub fn shared_expert_flops_per_row_with_matrices(
+        hidden: u64,
+        shared_intermediate: u64,
+        matrices: u64,
+    ) -> f64 {
+        let m = if matrices == 0 { 3 } else { matrices };
+        2.0 * m as f64 * hidden as f64 * shared_intermediate as f64
     }
 
     /// Per-layer, per-token-row matmul FLOPs for a SwiGLU shared expert (`6 * H * F_shared`).
     pub fn shared_expert_flops_per_row(hidden: u64, shared_intermediate: u64) -> f64 {
-        6.0 * hidden as f64 * shared_intermediate as f64
+        Self::shared_expert_flops_per_row_with_matrices(hidden, shared_intermediate, 3)
     }
 }
 
@@ -1144,6 +1205,21 @@ pub struct ModelGeometry {
     /// `(q_heads, kv_heads, effective_head_dim())`.
     #[serde(default)]
     pub attention_layers: Vec<AttentionLayerGeometry>,
+    /// Number of weight matrices per dense FFN layer (`0` or `3` for SwiGLU, `2` for plain).
+    #[serde(default)]
+    pub ffn_matrices: u64,
+    /// Number of weight matrices per shared MoE expert layer (`0` or `3` for SwiGLU, `2` for plain).
+    #[serde(default)]
+    pub moe_shared_matrices: u64,
+    /// Extra replicated non-sharded decoder weights held on every rank (e.g.
+    /// MoE routers `[E, H]`, per-expert output norms `[E, H]` in streamed EP,
+    /// and sublayer/head RMSNorm weights).
+    #[serde(default)]
+    pub extra_replicated_weight_bytes: u64,
+    /// Rank-0-only auxiliary resident weights (e.g. speculative drafter or
+    /// vision projector weights owned exclusively by rank 0).
+    #[serde(default)]
+    pub rank0_auxiliary_weight_bytes: u64,
 }
 
 impl ModelGeometry {
@@ -1179,6 +1255,28 @@ impl ModelGeometry {
             dense_ffn_layers: None,
             physical_weight_layers: None,
             attention_layers: Vec::new(),
+            ffn_matrices: 3,
+            moe_shared_matrices: 3,
+            extra_replicated_weight_bytes: 0,
+            rank0_auxiliary_weight_bytes: 0,
+        }
+    }
+
+    /// Effective number of weight matrices per dense FFN layer (`2` for plain, `3` for gated).
+    pub const fn effective_ffn_matrices(&self) -> u64 {
+        if self.ffn_matrices == 0 {
+            3
+        } else {
+            self.ffn_matrices
+        }
+    }
+
+    /// Effective number of weight matrices per shared MoE expert layer (`2` for plain, `3` for gated).
+    pub const fn effective_moe_shared_matrices(&self) -> u64 {
+        if self.moe_shared_matrices == 0 {
+            3
+        } else {
+            self.moe_shared_matrices
         }
     }
 
@@ -1234,15 +1332,15 @@ impl ModelGeometry {
     }
 
     /// Stored bytes per single FFN intermediate column across one layer
-    /// (SwiGLU: gate + up + down = `3 * hidden` weights).
+    /// (`matrices * hidden * weight_bytes_per_elem`).
     pub fn ffn_column_bytes_per_layer(&self) -> f64 {
-        3.0 * self.hidden as f64 * self.weight_bytes_per_elem
+        self.effective_ffn_matrices() as f64 * self.hidden as f64 * self.weight_bytes_per_elem
     }
 
     /// FLOPs per token row per single FFN intermediate column across one layer
-    /// (`2 * 3 * hidden = 6 * hidden`).
+    /// (`2 * matrices * hidden`).
     pub fn ffn_column_flops_per_layer(&self) -> f64 {
-        6.0 * self.hidden as f64
+        2.0 * self.effective_ffn_matrices() as f64 * self.hidden as f64
     }
 
     /// Total stored FFN weight bytes across all unique physical dense FFN layers.
@@ -1281,11 +1379,14 @@ impl ModelGeometry {
             * self.ffn_column_bytes_per_layer())
         .ceil() as u64;
         let shared = if self.moe.is_some() && self.moe_shared_intermediate > 0 {
-            self.layers.saturating_mul(MoeGeometry::shared_expert_bytes_per_layer(
-                self.hidden,
-                self.moe_shared_intermediate,
-                self.weight_bytes_per_elem,
-            ))
+            self.layers.saturating_mul(
+                MoeGeometry::shared_expert_bytes_per_layer_with_matrices(
+                    self.hidden,
+                    self.moe_shared_intermediate,
+                    self.weight_bytes_per_elem,
+                    self.effective_moe_shared_matrices(),
+                ),
+            )
         } else {
             0
         };
@@ -1338,12 +1439,14 @@ impl ModelGeometry {
         if self.moe.is_none() || self.moe_shared_intermediate == 0 {
             return 0;
         }
-        self.moe_shared_weight_layers()
-            .saturating_mul(MoeGeometry::shared_expert_bytes_per_layer(
+        self.moe_shared_weight_layers().saturating_mul(
+            MoeGeometry::shared_expert_bytes_per_layer_with_matrices(
                 self.hidden,
                 self.moe_shared_intermediate,
                 self.weight_bytes_per_elem,
-            ))
+                self.effective_moe_shared_matrices(),
+            ),
+        )
     }
 
     /// Whether step compute/memory pricing replaces dense FFN with MoE active
@@ -1364,7 +1467,9 @@ impl ModelGeometry {
         let non_ffn = self
             .total_attention_bytes()
             .saturating_add(self.lm_head_bytes())
-            .saturating_add(self.embed_bytes());
+            .saturating_add(self.embed_bytes())
+            .saturating_add(self.extra_replicated_weight_bytes)
+            .saturating_add(self.rank0_auxiliary_weight_bytes);
         if let Some(moe_bytes) = self.moe_resident_bytes() {
             non_ffn.saturating_add(moe_bytes)
         } else {
@@ -1384,14 +1489,19 @@ impl ModelGeometry {
         let layers = self.layers as f64;
         let e_total = moe.routed_experts.max(1) as f64;
         let k = moe.selected_experts.min(moe.routed_experts.max(1)) as f64;
-        let shared_b_layer = MoeGeometry::shared_expert_bytes_per_layer(
+        let shared_m = self.effective_moe_shared_matrices();
+        let shared_b_layer = MoeGeometry::shared_expert_bytes_per_layer_with_matrices(
             self.hidden,
             self.moe_shared_intermediate,
             self.weight_bytes_per_elem,
+            shared_m,
         ) as f64;
-        let shared_f_layer =
-            MoeGeometry::shared_expert_flops_per_row(self.hidden, self.moe_shared_intermediate);
-        let expert_f_layer = moe.expert_flops_per_row(self.weight_bytes_per_elem);
+        let shared_f_layer = MoeGeometry::shared_expert_flops_per_row_with_matrices(
+            self.hidden,
+            self.moe_shared_intermediate,
+            shared_m,
+        );
+        let expert_f_layer = moe.expert_flops_per_row(self.hidden, self.weight_bytes_per_elem);
         let dec_b = layers * (k * moe.expert_bytes as f64 + shared_b_layer);
         let dec_f = layers * (k * expert_f_layer + shared_f_layer);
 
@@ -1429,9 +1539,10 @@ impl ModelGeometry {
             let w = self.step_dense_weight_bytes() as f64;
             let shared_f = if self.moe.is_some() {
                 self.layers as f64
-                    * MoeGeometry::shared_expert_flops_per_row(
+                    * MoeGeometry::shared_expert_flops_per_row_with_matrices(
                         self.hidden,
                         self.moe_shared_intermediate,
+                        self.effective_moe_shared_matrices(),
                     )
             } else {
                 0.0
@@ -2707,14 +2818,19 @@ pub fn price_expert_owned(
     let e_total = e_total_u64 as f64;
     let k = moe.selected_experts.min(e_total_u64);
     let expert_bytes = moe.expert_bytes as f64;
-    let expert_flops = moe.expert_flops_per_row(model.weight_bytes_per_elem);
-    let shared_bytes = MoeGeometry::shared_expert_bytes_per_layer(
+    let expert_flops = moe.expert_flops_per_row(model.hidden, model.weight_bytes_per_elem);
+    let shared_m = model.effective_moe_shared_matrices();
+    let shared_bytes = MoeGeometry::shared_expert_bytes_per_layer_with_matrices(
         model.hidden,
         model.moe_shared_intermediate,
         model.weight_bytes_per_elem,
+        shared_m,
     ) as f64;
-    let shared_flops =
-        MoeGeometry::shared_expert_flops_per_row(model.hidden, model.moe_shared_intermediate);
+    let shared_flops = MoeGeometry::shared_expert_flops_per_row_with_matrices(
+        model.hidden,
+        model.moe_shared_intermediate,
+        shared_m,
+    );
     let layers = model.layers as f64;
     let wire_bytes = model
         .activation_bytes_per_elem
@@ -3197,14 +3313,19 @@ fn price_uniform_routed_moe(
     let e_total = moe.routed_experts.max(1) as f64;
     let k = moe.selected_experts.min(moe.routed_experts.max(1)) as f64;
     let expert_bytes = moe.expert_bytes as f64;
-    let expert_flops = moe.expert_flops_per_row(model.weight_bytes_per_elem);
-    let shared_bytes = MoeGeometry::shared_expert_bytes_per_layer(
+    let expert_flops = moe.expert_flops_per_row(model.hidden, model.weight_bytes_per_elem);
+    let shared_m = model.effective_moe_shared_matrices();
+    let shared_bytes = MoeGeometry::shared_expert_bytes_per_layer_with_matrices(
         model.hidden,
         model.moe_shared_intermediate,
         model.weight_bytes_per_elem,
+        shared_m,
     ) as f64;
-    let shared_flops =
-        MoeGeometry::shared_expert_flops_per_row(model.hidden, model.moe_shared_intermediate);
+    let shared_flops = MoeGeometry::shared_expert_flops_per_row_with_matrices(
+        model.hidden,
+        model.moe_shared_intermediate,
+        shared_m,
+    );
     let layers = model.layers as f64;
     let prefill_rows = workload.prefill_rows.max(1);
 
@@ -3336,10 +3457,11 @@ fn evaluate_candidate_with_modes(
         None
     };
     let shared_bytes_all_layers = model.moe_shared_weight_layers().checked_mul(
-        MoeGeometry::shared_expert_bytes_per_layer(
+        MoeGeometry::shared_expert_bytes_per_layer_with_matrices(
             model.hidden,
             model.moe_shared_intermediate,
             model.weight_bytes_per_elem,
+            model.effective_moe_shared_matrices(),
         ),
     )?;
 
@@ -3425,7 +3547,15 @@ fn evaluate_candidate_with_modes(
             let ffn_b =
                 (static_ffn_ranges[r].len() as f64 * ffn_col_bytes_all_layers).ceil() as u64;
             let owned_shared = if model.moe.is_some() && shared_bytes_all_layers > 0 {
-                if p > 1 {
+                if p > 1 && model.moe.as_ref().is_some_and(|m| m.is_bank_streamed()) {
+                    // Streamed EP (`MeshShardPlan::apply_streamed_bank`) pins
+                    // shared experts strictly to rank 0; ranks 1..P drop them.
+                    if r == 0 {
+                        shared_bytes_all_layers
+                    } else {
+                        0
+                    }
+                } else if p > 1 {
                     if let Some((_, _, ref shared_ranges)) = feature_split_partition.as_ref().filter(
                         |_| {
                             !model
@@ -3460,23 +3590,26 @@ fn evaluate_candidate_with_modes(
                 * model.weight_bytes_per_elem)
                 .ceil() as u64
         };
+        let rank0_aux = if r == 0 {
+            model.rank0_auxiliary_weight_bytes
+        } else {
+            0
+        };
         let base_non_attn = ffn_or_moe_bytes
             .checked_add(lm_b)?
-            .checked_add(embed_per_device)?;
+            .checked_add(embed_per_device)?
+            .checked_add(model.extra_replicated_weight_bytes)?
+            .checked_add(rank0_aux)?;
         extra_recurrent_per_rank.push(extra_recurrent_bytes);
         non_attn_base_bytes.push(base_non_attn);
         non_attn_weight_bytes.push(base_non_attn.checked_add(extra_recurrent_bytes)?);
     }
 
-    let (mut attention_placement, attn_weight_bytes) = solve_attention(
-        &active_caps,
-        model,
-        input.target_kv_budget_bytes,
-        &non_attn_weight_bytes,
-    )?;
-
-    // 3. Per-rank mandatory VRAM feasibility gate (checked_sub: reject on any overflow).
-    //    Bank-streamed MoE also requires room for at least one active top-K expert window.
+    // Bank-streamed MoE requires per-rank VRAM room for at least one active
+    // top-K expert window (or explicit bank floor). Account for this floor
+    // when partitioning attention + KV heads so VRAM-headroom shifting moves
+    // heads away from a heavy rank 0 (carrying shared experts / drafter) rather
+    // than leaving rank 0 below the streamed bank floor.
     let min_streamed_bank_bytes = model
         .moe
         .as_ref()
@@ -3485,7 +3618,21 @@ fn evaluate_candidate_with_modes(
             moe.selected_experts
                 .min(moe.routed_experts)
                 .saturating_mul(moe.expert_bytes)
+                .max(moe.min_streamed_bank_bytes)
         });
+    let non_attn_plus_bank_floor: Vec<u64> = non_attn_weight_bytes
+        .iter()
+        .map(|&w| w.checked_add(min_streamed_bank_bytes))
+        .collect::<Option<Vec<_>>>()?;
+
+    let (mut attention_placement, attn_weight_bytes) = solve_attention(
+        &active_caps,
+        model,
+        input.target_kv_budget_bytes,
+        &non_attn_plus_bank_floor,
+    )?;
+
+    // 3. Per-rank mandatory VRAM feasibility gate (checked_sub: reject on any overflow).
     let mut base_rank_weight_bytes = Vec::with_capacity(p);
     let mut device_weight_bytes = Vec::with_capacity(p);
     let mut spare_vram_per_rank = Vec::with_capacity(p);
@@ -5737,6 +5884,9 @@ mod tests {
             allow_streamed_experts: false,
             streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: false,
+            min_streamed_bank_bytes: 0,
+            expert_matrices: 3,
+            expert_intermediate_override: 0,
         });
 
         // First compute exact mandatory bytes per rank on roomy 2x 32 GiB GPUs.
@@ -5822,6 +5972,9 @@ mod tests {
             allow_streamed_experts: false,
             streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: false,
+            min_streamed_bank_bytes: 0,
+            expert_matrices: 3,
+            expert_intermediate_override: 0,
         });
 
         let link = LinkCurve::two_regime(
@@ -6421,7 +6574,7 @@ mod tests {
         );
         // At M=512 (mean = 16 tokens/expert < 32), T=32 padding must charge > 1.9x unpadded FLOPs.
         let unpadded_512 = 40.0
-            * (512.0 * 8.0 * 0.5 * moe.expert_flops_per_row(model.weight_bytes_per_elem))
+            * (512.0 * 8.0 * 0.5 * moe.expert_flops_per_row(model.hidden, model.weight_bytes_per_elem))
             / slow_compute.compute_flops_per_sec;
         assert!(
             pre_512 > unpadded_512 * 1.9,
@@ -6856,13 +7009,12 @@ mod tests {
         assert_eq!(streamed_plan.device_weight_bytes.len(), 2);
         assert_eq!(streamed_plan.sublayers.ffn.overlap_columns, 0);
         assert_eq!(streamed_plan.sublayers.ffn.overlap_vram_bytes, 0);
-        // Embed table and shared MoE expert (when feature_split_fidelity_excluded)
-        // are replicated on each rank, while zero phantom dense FFN bytes are charged.
+        // Embed table is replicated on each rank, while bank-streamed MoE pins
+        // shared experts strictly to rank 0 (matching `apply_streamed_bank`),
+        // and zero phantom dense FFN bytes are charged.
         assert_eq!(
             streamed_plan.device_weight_bytes[0] + streamed_plan.device_weight_bytes[1],
-            pure_streamed.resident_weight_bytes()
-                + pure_streamed.embed_bytes()
-                + pure_streamed.moe_shared_bytes()
+            pure_streamed.resident_weight_bytes() + pure_streamed.embed_bytes()
         );
 
         // 2. Replacing (not saturating_sub) dense FFN bytes with MoE bytes so
@@ -7914,6 +8066,112 @@ mod tests {
                     &plan.sublayers.attention,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ergo_iq2_xxs_4x_rtx_a4500_streamed_moe_monotonic_placement() {
+        const MIB: u64 = 1024 * 1024;
+        // Issue #412 regression: 4x NVIDIA RTX A4500 (20 GB VRAM each = 80 GB total,
+        // PCIe Gen4 P2P) + 256 GB host RAM running Ergo 1.1T IQ2_XXS (D=8192, L=64:
+        // 1 dense + 63 MoE, E=1024, K=16, plain 2-matrix F_exp=2048 & S=2048) with
+        // mixed-precision non-routed weights (~1.5 B/elem), replicated routers +
+        // expert_output_norm (~2.5 GiB), and optional 6.48 GiB BF16 drafter on rank 0.
+        let rtx_a4500 = DeviceCapability::measured(384e9, 47e12, 19_500 * MIB, 25e-6);
+        let pcie_p2p = LinkCurve::single_regime(InterconnectKind::PcieP2p, 12e-6, 14e9, 20e-6);
+
+        let build_ergo_geom = |drafter_bytes: u64| -> ModelGeometry {
+            let mut g = ModelGeometry::dense(8192, 32768, 8, 64, 64, 131_072, 1.5, 256);
+            g.head_dim = Some(128);
+            g.dense_ffn_layers = Some(1);
+            g.ffn_matrices = 2;
+            g.moe_shared_intermediate = 2048;
+            g.moe_shared_matrices = 2;
+            g.extra_replicated_weight_bytes = 2560 * MIB;
+            g.rank0_auxiliary_weight_bytes = drafter_bytes;
+            let mut moe = MoeGeometry::resident(1024, 16, 8192, 2048, 0.28);
+            moe.expert_matrices = 2;
+            moe.expert_intermediate_override = 2048;
+            moe.expert_bytes = 4_600_000;
+            moe.allow_streamed_experts = true;
+            moe.streamed_transfer_bytes_per_sec = 12e9;
+            moe.min_streamed_bank_bytes = 2 * GIB;
+            g.moe = Some(moe);
+            g
+        };
+
+        let make_n_gpu_input = |n: usize, model: ModelGeometry| -> PlacementInput {
+            let devices = vec![rtx_a4500.clone(); n];
+            let mut group_links = BTreeMap::new();
+            for k in 2..=n {
+                group_links.insert((0..k).collect(), pcie_p2p);
+            }
+            PlacementInput {
+                devices,
+                group_links,
+                model,
+                target_kv_budget_bytes: GIB,
+                workload: WorkloadPrior::interactive(512),
+            }
+        };
+
+        // 1. Without drafter: 1 GPU cannot fit (~27+ GiB > 19.5 GiB), while 4 GPUs fit
+        //    cleanly in streamed multi-GPU mode with per-rank weights well under 19.5 GiB.
+        let geom_no_draft = build_ergo_geom(0);
+        assert!(
+            solve_placement(&make_n_gpu_input(1, geom_no_draft.clone())).is_err(),
+            "Ergo IQ2_XXS must not fit on a single 20 GB RTX A4500"
+        );
+        let plan_4_no_draft = solve_placement(&make_n_gpu_input(4, geom_no_draft))
+            .expect("Ergo IQ2_XXS without drafter must fit across 4x RTX A4500 via streamed MoE");
+        assert!(plan_4_no_draft.streamed_experts);
+        assert!(
+            plan_4_no_draft.active_devices.len() >= 2,
+            "expected multi-GPU placement, got {:?}",
+            plan_4_no_draft.active_devices
+        );
+        for (r, &w) in plan_4_no_draft.device_weight_bytes.iter().enumerate() {
+            let kv = plan_4_no_draft.device_kv_bytes[r];
+            assert!(
+                w + kv <= rtx_a4500.vram_available_bytes,
+                "rank {r} weight({w}) + kv({kv}) exceeds RTX A4500 VRAM ({})",
+                rtx_a4500.vram_available_bytes
+            );
+        }
+
+        // 2. With 6.48 GiB DSpark BF16 drafter on rank 0: 1 GPU and 2 GPUs cannot fit,
+        //    while 4 GPUs fit cleanly with rank 0 carrying shared experts + drafter and
+        //    ranks 1..P holding significantly lower non-banked weight floor (no shared/drafter).
+        let drafter_bytes = 6_635 * MIB; // ~6.48 GiB
+        let geom_with_draft = build_ergo_geom(drafter_bytes);
+        assert!(
+            solve_placement(&make_n_gpu_input(1, geom_with_draft.clone())).is_err(),
+            "Ergo IQ2_XXS + DSpark must not fit on 1x RTX A4500"
+        );
+        assert!(
+            solve_placement(&make_n_gpu_input(2, geom_with_draft.clone())).is_err(),
+            "Ergo IQ2_XXS + DSpark rank 0 exceeds 2x RTX A4500"
+        );
+        let plan_4_draft = solve_placement(&make_n_gpu_input(4, geom_with_draft))
+            .expect("Ergo IQ2_XXS + DSpark must fit across 4x RTX A4500 via streamed MoE");
+        assert!(plan_4_draft.streamed_experts);
+        assert!(
+            plan_4_draft.active_devices.len() >= 3,
+            "expected >= 3 active GPUs with drafter, got {:?}",
+            plan_4_draft.active_devices
+        );
+        assert!(
+            plan_4_draft.device_weight_bytes[0] > plan_4_draft.device_weight_bytes[1],
+            "rank 0 (shared + drafter) should carry more non-banked bytes than rank 1: {:?}",
+            plan_4_draft.device_weight_bytes
+        );
+        for (r, &w) in plan_4_draft.device_weight_bytes.iter().enumerate() {
+            let kv = plan_4_draft.device_kv_bytes[r];
+            assert!(
+                w + kv <= rtx_a4500.vram_available_bytes,
+                "rank {r} with drafter weight({w}) + kv({kv}) exceeds RTX A4500 VRAM ({})",
+                rtx_a4500.vram_available_bytes
+            );
         }
     }
 }

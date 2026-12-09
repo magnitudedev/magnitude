@@ -21,11 +21,7 @@
 #define ROUTED_ACT ACTIVATION_A
 // The down weight's operand row (the product row, or NVFP4 operands), which
 // each choice's GEMV forms while staging it.
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_EXPERT_DOWN)
-#define DOWN_OPERANDS PROJECTION_OPERANDS_NVFP4
-#else
-#define DOWN_OPERANDS PROJECTION_OPERANDS_ROUNDED
-#endif
+#define DOWN_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_EXPERT_DOWN)
 
 #define DOWN_R SEISMIC_TUNE_ROWS
 // Lanes a weight row: a down row is short (20 packets at Flash Next's 640

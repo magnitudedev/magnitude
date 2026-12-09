@@ -30,9 +30,9 @@
 // which defines `PACKETS_W0` (the slot's kind), `PACKETS_W0_ROWS` (its
 // `packets_rows16`, a dense tensor's rows its axis 0) and
 // `PACKETS_W0_STACKED_ROWS` (that of one matrix of a stacked [B, N, K]
-// tensor, such as one expert's). Slots W0..W3 exist. Whether products over
-// a weight `P` take NVFP4 operands is `PACKETS_OPERANDS_NVFP4(P)`
-// (<seismic/producers.glsl>), a preprocessor condition over its prefix.
+// tensor, such as one expert's). Slots W0..W7 exist. The operand recipe of
+// products over a weight `P` is `PACKETS_OPERAND_RECIPE(P)`
+// (<seismic/producers.glsl>), a preprocessor integer (0..3) over its prefix.
 // Names with the prefix `packets_detail_`/`PACKETS_DETAIL_` are this file's
 // own, which no kernel names. Code that loads or
 // decodes an axis value, here and in the libraries over this file, is a
@@ -224,6 +224,17 @@
 // (`packets_bias`).
 #define PACKETS_DETAIL_BIASED(AXES) (AXES(SEISMIC_AXIS_COEFF_BIAS) != 0 || AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_OFFSET)
 #define PACKETS_ANY_BIASED PACKETS_DETAIL_SOME(PACKETS_DETAIL_BIASED)
+// Whether any bound weight slot takes operand recipe `R` (1, 2 or 3). Unbound
+// slots expand via `SEISMIC_AXES_NONE` to 0, so no `defined()` is needed inside
+// `#if PACKETS_ANY_OPERAND_RECIPE(R)`.
+#define PACKETS_ANY_OPERAND_RECIPE(R) (PACKETS_DETAIL_W0_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
+    || PACKETS_DETAIL_W1_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
+    || PACKETS_DETAIL_W2_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
+    || PACKETS_DETAIL_W3_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
+    || PACKETS_DETAIL_W4_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
+    || PACKETS_DETAIL_W5_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
+    || PACKETS_DETAIL_W6_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R) \
+    || PACKETS_DETAIL_W7_AXES(SEISMIC_AXIS_OPERAND_RECIPE) == (R))
 
 // Staged tables. A grid code's points and a codebook code's values are read
 // at an index each lane forms from its own codes: from the device's tables
@@ -706,8 +717,11 @@ void packets_detail_split_low1(uint field, out uint even, out uint odd) {
 // values, the latter in logic and adds at their full rate where conversions
 // take a quarter (NVIDIA).
 vec4 packets_detail_unsigned_bytes(uint word, const bool arithmetic) {
+    // Avoid `vec4(unpack8(word))` (`OpConvertUToF` on `u8vec4`): NVIDIA R570
+    // miscompiles 8-bit unsigned-to-float conversion as signed when
+    // `RoundingModeRTE 32` is declared.
     if (!arithmetic)
-        return vec4(unpack8(word));
+        return vec4((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu);
     return uintBitsToFloat(((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - 8388608.0;
 }
 

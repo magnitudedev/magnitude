@@ -568,6 +568,7 @@ impl ElasticBank for ServedBank {
             at,
             owed: owed_for(BankHolding::Experts, self.above_floor(BankHolding::Experts, at)?, bank_block),
             prefill_reserve: plan.prefill_idle_class_bytes,
+            device_headroom: None,
             shape: BankShape::new(bank_block, floor, plan.ceiling, plan.ceiling),
             charge: Box::new(move |slots| counts.resident_charge(slots)),
         }];
@@ -575,19 +576,17 @@ impl ElasticBank for ServedBank {
             assert!(plan.tiered(), "invariant violated: a host tier beside a plan without its pool");
             let host_block = plan.tier_block_bytes(BankTier::Host);
             let sat = counts.host_saturation_at(at);
-            let mut bound = match self.bank.host_backing() {
+            let bound = match self.bank.host_backing() {
                 true => host,
                 false => ceiling.min(sat),
             };
-            if let Some(device_room) = self.bank.device.host_tier_headroom() {
-                bound = bound.min(self.bank.device_host_slots(ceiling, device_room).max(host));
-            }
             targets.push(HoldingTarget {
                 holding: BankHolding::Host,
                 tier: self.storage(BankHolding::Host)?,
                 at: host,
                 owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?, host_block),
-                prefill_reserve: 0,
+                prefill_reserve: plan.prefill_idle_host_bytes,
+                device_headroom: self.bank.device.host_tier_headroom(),
                 shape: BankShape::host(host_block, ceiling, bound, plan.whole_at(at)),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
@@ -605,6 +604,7 @@ impl ElasticBank for ServedBank {
                 at: records,
                 owed: owed_for(holding, self.above_floor(holding, records)?, block.held),
                 prefill_reserve: 0,
+                device_headroom: None,
                 shape: BankShape::new(block.held, table_floor, ceiling, ceiling),
                 charge: Box::new(move |records| {
                     crate::planning::BankTable::charge(block, granule, records).expect("invariant violated: a table's charge fits u64 at every size it holds")
@@ -674,7 +674,10 @@ impl ElasticBank for ServedBank {
         let from = self.holding_charge(holding, at)?;
         let bytes = self.holding_charge(holding, to)? - from;
         let ledger = ledgers.of(tier);
-        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)) else {
+        let Ok(claim) = ledger.change(|keeping| match tier {
+            BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
+            BankTier::Bank => ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes),
+        }) else {
             return Ok(BankStep::Deferred);
         };
         // Held before the growth begins: each slot's backing is charged to

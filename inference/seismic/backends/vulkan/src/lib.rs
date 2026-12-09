@@ -47,14 +47,40 @@ pub use memory::{Buffer, MemoryStores};
 /// properties alone: discovery opens no logical device. GPUs come first, so
 /// the first device of the backend is a GPU when there is one.
 pub fn discover() -> Result<Vec<Description>, LoaderError> {
+    discover_reported().map(|(descriptions, _)| descriptions)
+}
+
+/// Enumerate every Vulkan 1.3+ physical device alongside diagnostic messages
+/// for devices skipped (pre-1.3 drivers or per-device query failures) so one
+/// unusable physical device cannot prevent discovering healthy ones.
+pub(crate) fn discover_reported() -> Result<(Vec<Description>, Vec<String>), LoaderError> {
     let instance = instance::instance()?;
-    let mut descriptions = instance
-        .physical_devices()?
-        .into_iter()
-        .map(|physical| device_info::describe(&instance, physical))
-        .collect::<Result<Vec<_>, _>>()?;
+    let physical_devices = instance.physical_devices()?;
+    let mut descriptions = Vec::with_capacity(physical_devices.len());
+    let mut skipped = Vec::new();
+    for (index, physical) in physical_devices.into_iter().enumerate() {
+        match device_info::describe(&instance, physical) {
+            Ok(device_info::Described::Device(description)) => descriptions.push(description),
+            Ok(device_info::Described::UnsupportedVersion { name, api_version }) => {
+                skipped.push(format!(
+                    "{name}: supports Vulkan {}.{}.{}; Vulkan 1.3 is required",
+                    vk::api_version_major(api_version),
+                    vk::api_version_minor(api_version),
+                    vk::api_version_patch(api_version),
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    index,
+                    %error,
+                    "failed to describe Vulkan physical device; skipping"
+                );
+                skipped.push(format!("physical device {index}: {error}"));
+            }
+        }
+    }
     descriptions.sort_by_key(|description| !description.info.is_gpu());
-    Ok(descriptions)
+    Ok((descriptions, skipped))
 }
 
 /// One tally, bounding nothing, as every store of a device of `info`: a

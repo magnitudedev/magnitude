@@ -3672,7 +3672,7 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
         vk_ledger.sampled(vk_t0),
         Reading::device(vk_cap, vk_cap, NOW)
             .with_cache_reserve(discrete_device_cache_reserve(vk_cap, 0))
-            .with_pressure_cache_reserve(),
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
     );
     let _vk_weights = commit(&vk_ledger, vk_committed);
     let vk_est = vk_ledger.estimate();
@@ -3695,7 +3695,7 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
         ext_ledger.sampled(ext_t0),
         Reading::device(vk_cap, vk_cap - vk_external, NOW)
             .with_cache_reserve(discrete_device_cache_reserve(vk_cap, vk_external))
-            .with_pressure_cache_reserve(),
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
     );
     let _ext_weights = commit(&ext_ledger, vk_committed);
     let vk_ext_est = ext_ledger.estimate();
@@ -4716,4 +4716,205 @@ fn windows_uma_16gb_radeon_780m_import_and_strix_halo_live_growth_are_bounded() 
         live > 60 * GB,
         "Strix Halo live_uma_bank_headroom ({live}) must preserve 96 GiB BIOS carve-out instead of stalling at 20 GiB OS RAM"
     );
+}
+
+/// Regression test for Issue #409:
+/// `Ledger::backing(PoolClass::Records)` must enforce `bank_budget()` (and any
+/// standing boundary `cap`) rather than raiding the `budget() - bank_budget()`
+/// reserve band when `Reclaim::Deferred` `CacheKind::Prefix` has not yet been
+/// evicted; `Ledger::backing_pinned` must enforce `pinned_budget()`; and
+/// `restore_claimed` for `PoolClass::Records` must likewise respect
+/// `bank_budget()`.
+#[test]
+fn records_backing_and_restore_enforce_bank_budget_and_pinned_budget() {
+    const MIB: u64 = 1 << 20;
+    let total = 8 * GB;
+    let (_scope, ledger, _pools) = host();
+    let mut clock = Clock::new();
+    let read_wddm = |available: u64, clock: &mut Clock| {
+        ledger.read(
+            ledger.sampled(clock.next()),
+            Reading::device(total, available, NOW)
+                .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
+        )
+    };
+    let e0 = read_wddm(total, &mut clock);
+    let bank_budget = e0.bank_budget();
+    assert!(
+        bank_budget < e0.budget(),
+        "pressure_cache_reserve must open a gap between bank_budget ({bank_budget}) and budget ({})",
+        e0.budget()
+    );
+
+    // Fill right up to `bank_budget` with committed weights + bank cache +
+    // `Reclaim::Deferred` Prefix cache (leaving `budget - bank_budget` free).
+    // Note `host()` uses `1 GB` pool blocks (`PoolClass::Records`), so size
+    // `prefix_bytes` and the backing request to one whole pool block (`1 GB`).
+    let prefix_bytes = GB;
+    let bank_bytes = GB;
+    let committed_bytes = bank_budget - prefix_bytes - bank_bytes;
+    let _weights = commit(&ledger, committed_bytes);
+    let bank = ledger
+        .cache(CacheKind::Bank, bank_bytes, Reclaim::Unbacked)
+        .expect("bank cache fits");
+    let prefix = ledger
+        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Deferred)
+        .expect("prefix cache fits");
+    bank.value(Value::per_byte(10.0, NonZeroU64::new(bank_bytes).unwrap()));
+    prefix.value(Value::per_byte(0.01, NonZeroU64::new(prefix_bytes).unwrap()));
+    read_wddm(total - committed_bytes, &mut clock);
+
+    let est = ledger.estimate();
+    assert!(est.prefix_yields_to_bank(), "precondition: Prefix yields to Bank");
+    assert!(
+        est.free() >= GB,
+        "precondition: reserve band budget - bank_budget has >= 1 GiB free"
+    );
+    assert_eq!(est.bank_free(), 0, "precondition: bank_budget is full");
+
+    // 1. `backing(PoolClass::Records)` MUST refuse instead of raiding the
+    //    `budget() - bank_budget()` WDDM reserve while Deferred Prefix stands.
+    assert!(
+        ledger
+            .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, GB))
+            .is_err(),
+        "Records backing must not raid budget - bank_budget while Deferred Prefix is still held"
+    );
+
+    // 2. Once Prefix is actually evicted, `backing(PoolClass::Records)` admits
+    //    cleanly inside `bank_budget()` — including heterogeneous multi-pool
+    //    charges (`768 MiB` on a `1 GiB` representative `pool.block`) without
+    //    fabricating phantom `div_ceil(pool.block)` inflation.
+    drop(prefix);
+    let sub_block = 768 * MIB;
+    let claim = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, sub_block))
+        .expect("Records backing admits exact multi-pool charge inside bank_budget once Prefix is evicted");
+    assert!(
+        ledger.estimate().held_now() <= ledger.estimate().bank_budget(),
+        "held_now must stay within bank_budget after Records backing"
+    );
+    drop(claim);
+    drop(bank);
+
+    // 3. `hold_room_with` and `min_prefix_hold_release` price retention
+    //    continuously when Prefix sits inside `budget() - bank_budget()`.
+    let _bank_full = ledger
+        .cache(CacheKind::Bank, bank_budget - committed_bytes, Reclaim::Unbacked)
+        .expect("full bank fits bank_budget");
+    let _over_prefix = ledger
+        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Deferred)
+        .expect("prefix fits inside budget - bank_budget");
+    let over_est = ledger.estimate();
+    assert_eq!(
+        over_est.hold_room_with(0),
+        bank_budget - committed_bytes - prefix_bytes
+    );
+    assert_eq!(
+        over_est.hold_room_with(prefix_bytes),
+        bank_budget - committed_bytes
+    );
+    assert_eq!(
+        over_est.min_prefix_hold_release(bank_budget - committed_bytes, prefix_bytes, 128 * MIB),
+        Some(prefix_bytes)
+    );
+
+    // 4. `backing_pinned` enforces `pinned_budget()` (preserving `reclaim_band + unit`).
+    let (_scope2, host_ledger, _host_pools) = host();
+    let mut clock2 = Clock::new();
+    let mut sample = host_sample(16 * GB, 16 * GB);
+    sample.reclaim_band = 2 * GB;
+    host_ledger.read(host_ledger.sampled(clock2.next()), Reading::host(&sample));
+    let pinned_budget = host_ledger.estimate().pinned_budget();
+    assert!(pinned_budget < host_ledger.estimate().budget());
+    assert!(
+        host_ledger
+            .change(|keeping| host_ledger.backing_pinned(&keeping.claims(), pinned_budget + 512 * MIB))
+            .is_err(),
+        "backing_pinned must not raid pinned_reserve"
+    );
+    let pinned_ok = host_ledger
+        .change(|keeping| host_ledger.backing_pinned(&keeping.claims(), pinned_budget))
+        .expect("backing_pinned admits up to pinned_budget");
+    drop(pinned_ok);
+}
+
+/// A `CommittedKind::Component` claim with an intentional unallocated
+/// `reserved_floor` (`fit_allocated_with_reserve`) can strip its reserve via
+/// `fit_allocated()`, idle as `CacheKind::Drafter`, be kept again, and restore
+/// its `reserved_floor` via `Claim::restore_reserve` — reclaiming room from
+/// cache that grew while it was idle.
+#[test]
+fn component_claim_restore_reserve_reclaims_bank_cache_after_idle_round_trip() {
+    const MIB: u64 = 1 << 20;
+    const BUDGET: u64 = 512 * MIB;
+    const ALLOC: u64 = 100 * MIB;
+    const RESERVE: u64 = 120 * MIB;
+    const FLOOR: u64 = ALLOC + RESERVE;
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([7; 16])),
+        shape(),
+    );
+    let _records_pool = ledger
+        .pool_block(PoolClass::Records, NonZeroU64::new(64 * MIB).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    let mut claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Component, FLOOR + 32 * MIB))
+        .expect("component claim fits");
+    let entry = claim.entry();
+    ledger
+        .change(|_| entry.take(&entry.change(), ALLOC, Pageable))
+        .expect("component allocates");
+    assert_eq!(claim.fit_allocated_with_reserve(RESERVE), RESERVE);
+    assert_eq!(claim.reserved_floor(), FLOOR);
+    assert_eq!(claim.bytes(), FLOOR);
+
+    // Strip reserve before entering cache.
+    let saved_floor = claim.reserved_floor();
+    claim.fit_allocated();
+    assert_eq!(claim.reserved_floor(), 0);
+    assert_eq!(claim.bytes(), ALLOC);
+    let idle = ledger.change(|_| claim.into_cache(CacheKind::Drafter, super::Reclaim::Deferred));
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Drafter), ALLOC);
+    assert_eq!(ledger.estimate().free(), BUDGET - ALLOC);
+
+    // While idle, Bank cache grows to fill the released reserve room.
+    let bank = ledger
+        .cache(CacheKind::Bank, BUDGET - ALLOC, super::Reclaim::Unbacked)
+        .expect("bank fills free room while drafter is idle");
+    assert_eq!(ledger.estimate().free(), 0);
+
+    // Keep the idle drafter and restore its reserve: must reclaim from Bank.
+    let restored = ledger.change(|keeping| {
+        let mut kept = keeping
+            .keep(vec![idle], CommittedKind::Component)
+            .ok()
+            .expect("idle drafter kept whole");
+        let claiming = keeping.claims();
+        kept[0]
+            .restore_reserve(&claiming, saved_floor)
+            .expect("restore_reserve reclaims unbacked bank cache");
+        kept.pop().unwrap()
+    });
+    assert_eq!(restored.bytes(), FLOOR);
+    assert_eq!(restored.allocated_bytes(), ALLOC);
+    assert_eq!(restored.reserved_floor(), FLOOR);
+    assert_eq!(bank.bytes(), BUDGET - FLOOR);
+
+    // Subsequent lazy allocation inside the restored reserve succeeds.
+    ledger
+        .change(|_| entry.take(&entry.change(), RESERVE, Pageable))
+        .expect("lazy scratch allocates inside restored reserve");
+    assert_eq!(restored.allocated_bytes(), FLOOR);
+
+    ledger.change(|_| entry.freed(&entry.change(), FLOOR, Pageable));
+    drop(entry);
+    drop(restored);
+    drop(bank);
+    assert_eq!(ledger.estimate().free(), BUDGET);
 }

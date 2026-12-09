@@ -127,8 +127,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut reservation = changes
             .change(|keeping| {
                 self.keep_components(&keeping, needs_vision);
-                match self.resources.ledgers().device().reserve(&keeping.claims(), &self.request_slot, request, reserved) {
-                    Ok(reservation) => Ok(reservation),
+                let claiming = keeping.claims();
+                match self.resources.ledgers().device().reserve(&claiming, &self.request_slot, request, reserved) {
+                    Ok(reservation) => {
+                        self.restore_kept_reserves(&claiming);
+                        Ok(reservation)
+                    }
                     Err(short) => {
                         self.idle_kept();
                         Err(short)

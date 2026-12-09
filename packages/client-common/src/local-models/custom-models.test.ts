@@ -93,8 +93,8 @@ describe("unsupported reasons in the UI", () => {
       "Uses a tied output layer, which Magnitude doesn't support yet",
       "Drafting with a separate nemotron_h_moe file isn't supported yet",
       "Its drafter wasn't built for this model",
-      "Its layer sizes aren't supported on this GPU",
-      "Its layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this GPU",
       "Magnitude can't read this file",
       "Stored in a format Magnitude can't read yet",
     ])
@@ -107,10 +107,10 @@ describe("unsupported reasons in the UI", () => {
       { _tag: "Backend", backend: "cuda" },
       { _tag: "Backend", backend: "native" },
     ].map((value) => unsupportedReasonMessage(reason(value)))).toEqual([
-      "Its layer sizes aren't supported on this CPU",
-      "Its layer sizes aren't supported on this CPU",
-      "Its layer sizes aren't supported on this GPU",
-      "Its layer sizes aren't supported on this computer",
+      "Its format or layer sizes aren't supported on this CPU",
+      "Its format or layer sizes aren't supported on this CPU",
+      "Its format or layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this computer",
     ])
   })
 
@@ -136,7 +136,7 @@ describe("unsupported reasons in the UI", () => {
     expect(unsupportedReasonMessages([
       reason({ _tag: "KernelDomain", backend: "metal", entry: "a", statics: [] }),
       reason({ _tag: "Backend", backend: "metal" }),
-    ])).toEqual(["Its layer sizes aren't supported on this GPU"])
+    ])).toEqual(["Its format or layer sizes aren't supported on this GPU"])
   })
 
   it("says many unrecognized parts once, with how many there are", () => {

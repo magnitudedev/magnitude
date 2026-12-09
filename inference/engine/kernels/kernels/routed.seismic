@@ -787,10 +787,12 @@ projection routed for cuda:
 # Vulkan device reads a host write across a submission boundary.
 projection routed for vulkan:
     let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for choice
-    let CHOICE_SHARED = 256 + 32 * most(W, operands(W)) + min(8 * ceil_div(WIDTH, 32), 288) * 72 for choice
+    let CHOICE_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for choice
+    let CHOICE_SHARED = 256 + 32 * CHOICE_GLOBALS + min(8 * ceil_div(WIDTH, 32), 288) * 72 for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for summed
-    let SUMMED_SHARED = 256 + 32 * most(W, operands(W)) + min(ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
-    let GATHERED_SUMMED_SHARED = 256 + 32 * most(W, operands(W)) + min(8 * ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
+    let SUMMED_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3))) for summed
+    let SUMMED_SHARED = 256 + 32 * SUMMED_GLOBALS + min(ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
+    let GATHERED_SUMMED_SHARED = 256 + 32 * SUMMED_GLOBALS + min(8 * ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
     let ROW_TILES = STACKED * B * ceil_div(T, TILE_M) + (1 - STACKED) * ceil_div(M, TILE_M) for grouped
     let GEMM_THREADS = TILE_M * TILE_N * 32 / (SUB_M * SUB_N) for grouped
     let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * device.matrix) for grouped
@@ -815,7 +817,6 @@ projection routed for vulkan:
     where TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION for grouped
     where GEMM_REGION <= device.shared_bytes_per_group for grouped
     where each(W, form(W, DECODED) == 1)
-    where each(W, operands(W) <= 1)
     scratch worklist bytes (16 + M * K * (16 + 2 * VERIFY_ROWS * 4)) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 for choice
     scratch gather_grid bytes (12) when PER_ROW == 0 for choice
     scratch worklist bytes (16 + M * K * (16 + 2 * VERIFY_ROWS * 4)) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS for summed

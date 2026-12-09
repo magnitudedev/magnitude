@@ -59,6 +59,7 @@ pub(crate) struct Natives {
 /// are read from `store` and run only where it lacks them, and a discrete
 /// CUDA device's usable memory, which needs its context (once per process).
 pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gathered, DiscoveryError> {
+    tracing::debug!(served_paths = paths.len(), "starting host discovery");
     let HostReports {
         host,
         cpu_model,
@@ -69,12 +70,22 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
     } = host_reports(&host::LiveSys);
     let page = seismic_memory::host_page().map_err(|error| DiscoveryError::HostPage(error.to_string()))?;
     let mut diagnostics = host::diagnostics(&host::LiveSys);
+    tracing::debug!(
+        os_build = %os_build,
+        cpu_model = %cpu_model,
+        host_ram_bytes = host.value,
+        page_bytes = page,
+        "finished host discovery"
+    );
 
     #[cfg(target_os = "macos")]
     let (metal, natives) = {
-        let (metal, handles) = seismic_metal::topology::describe(&mut diagnostics, store)
-            .into_iter()
-            .unzip();
+        tracing::debug!("starting Metal device discovery");
+        let (metal, handles): (Vec<_>, Vec<_>) =
+            seismic_metal::topology::describe(&mut diagnostics, store)
+                .into_iter()
+                .unzip();
+        tracing::debug!(device_count = metal.len(), "finished Metal device discovery");
         (metal, Natives { metal: handles })
     };
     #[cfg(not(target_os = "macos"))]
@@ -84,7 +95,8 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
     #[cfg(not(target_os = "macos"))]
     let metal = Vec::new();
 
-    let cuda = seismic_cuda::topology::describe(&mut diagnostics)
+    tracing::debug!("starting CUDA device discovery");
+    let cuda: Vec<_> = seismic_cuda::topology::describe(&mut diagnostics)
         .into_iter()
         .map(|(mut report, pci)| {
             report.host_node = pci.map_or(HostNode::Any, |location| {
@@ -93,15 +105,17 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
             report
         })
         .collect();
+    tracing::debug!(device_count = cuda.len(), "finished CUDA device discovery");
 
     #[cfg(not(target_os = "macos"))]
     let vulkan = {
+        tracing::debug!("starting Vulkan device discovery");
         let described = seismic_vulkan::topology::describe(&mut diagnostics);
         natives.vulkan = described
             .iter()
             .map(|(report, handle, _)| (report.uuid, handle.clone()))
             .collect();
-        described
+        let reports: Vec<_> = described
             .into_iter()
             .map(|(mut report, _, pci)| {
                 report.host_node = pci.map_or(HostNode::Any, |location| {
@@ -109,7 +123,9 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
                 });
                 report
             })
-            .collect()
+            .collect();
+        tracing::debug!(device_count = reports.len(), "finished Vulkan device discovery");
+        reports
     };
     // Vulkan is not built on macOS (MoltenVK is not supported).
     #[cfg(target_os = "macos")]
@@ -124,20 +140,28 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
     };
 
     #[cfg(windows)]
-    let adapters = match crate::adapters::adapters() {
-        Ok(adapters) => adapters,
-        Err(message) => {
-            diagnostics.push(seismic_topology::Diagnostic {
-                source: seismic_topology::DiagnosticSource::Adapters,
-                message,
-            });
-            Vec::new()
-        }
+    let adapters = {
+        tracing::debug!("starting Windows DXGI adapter discovery");
+        let adapters = match crate::adapters::adapters() {
+            Ok(adapters) => adapters,
+            Err(message) => {
+                diagnostics.push(seismic_topology::Diagnostic {
+                    source: seismic_topology::DiagnosticSource::Adapters,
+                    message,
+                });
+                Vec::new()
+            }
+        };
+        tracing::debug!(
+            adapter_count = adapters.len(),
+            "finished Windows DXGI adapter discovery"
+        );
+        adapters
     };
     #[cfg(not(windows))]
     let adapters = Vec::new();
 
-    let volumes = paths
+    let volumes: Vec<_> = paths
         .iter()
         .map(|path| {
             let failed = |error: std::io::Error| DiscoveryError::Volume {
@@ -151,6 +175,11 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
             })
         })
         .collect::<Result<_, DiscoveryError>>()?;
+    tracing::debug!(
+        volume_count = volumes.len(),
+        diagnostic_count = diagnostics.len(),
+        "finished machine discovery"
+    );
 
     Ok(Gathered {
         reports: Reports {

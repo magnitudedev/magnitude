@@ -20,6 +20,16 @@
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer streaming_word_t { int v; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) coherent volatile buffer streaming_pair_t { uint64_t v; };
+// Coherent read-only references for host-staged streaming payloads
+// (`Contract::Shared` conveyors and host-tier records): under the Vulkan
+// memory model these emit `MakePointerVisible|NonPrivatePointer` at queue-family
+// scope so streaming reads bypass stale per-CU/per-SA L0/L1 cache lines on
+// recycled host-shared pool blocks.
+layout(buffer_reference, scalar, buffer_reference_align = 1) coherent readonly buffer streaming_coherent_u8_t { uint8_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) coherent readonly buffer streaming_coherent_u16_t { uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent readonly buffer streaming_coherent_u32_t { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) coherent readonly buffer streaming_coherent_uvec2_t { uvec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) coherent readonly buffer streaming_coherent_uvec4_t { uvec4 v; };
 
 #define STREAMING_FN
 #define STREAMING_WORDS_PARAM
@@ -133,32 +143,34 @@ void streaming_system_fence() {
 
 void streaming_spin_pause() {}
 
-void streaming_barrier() {
-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
-}
+// Inline barrier macros: emit `OpControlBarrier` / `OpMemoryBarrier` directly
+// in the caller's function body rather than behind a non-inlined helper call
+// on drivers with `inline_calls = false` (e.g. `AMD_PROPRIETARY` LLPC).
+#define streaming_barrier() \
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, \
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible)
 
-void streaming_device_barrier() {
-    memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
-}
+#define streaming_device_barrier() \
+    do { \
+        memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, \
+            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible); \
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, \
+            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible); \
+    } while (false)
 
-void streaming_publish_barrier() {
-    streaming_device_barrier();
-}
+#define streaming_publish_barrier() streaming_device_barrier()
 
 // Copies `bytes` device bytes from `from` to `to`, unit `u` by lane
 // `u % lanes` of `lanes` (the caller's `lane`): 16-byte units when every
-// address admits them, then the tail bytes. Its counters are 32-bit
-// (streaming/contract.hpp).
+// address admits them, then the tail bytes. Source reads go through coherent
+// references because `from` may lie in host-shared memory (`Contract::Shared`).
+// Its counters are 32-bit (streaming/contract.hpp).
 void streaming_copy_bytes(uint64_t from, uint64_t to, uint64_t bytes, uint64_t lane, uint64_t lanes) {
     const uint vectors = ((from | to) & 15ul) == 0ul ? uint(bytes >> 4ul) : 0u;
     for (uint v = uint(lane); v < vectors; v += uint(lanes))
-        seismic_uvec4(to + uint64_t(v) * 16ul).v = seismic_uvec4(from + uint64_t(v) * 16ul).v;
+        seismic_uvec4(to + uint64_t(v) * 16ul).v = streaming_coherent_uvec4_t(from + uint64_t(v) * 16ul).v;
     for (uint b = vectors * 16u + uint(lane); b < uint(bytes); b += uint(lanes))
-        seismic_u8(to + uint64_t(b)).v = seismic_u8(from + uint64_t(b)).v;
+        seismic_u8(to + uint64_t(b)).v = streaming_coherent_u8_t(from + uint64_t(b)).v;
 }
 
 #include "../../../streaming/contract.hpp"

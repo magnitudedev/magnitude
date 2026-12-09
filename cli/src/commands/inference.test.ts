@@ -310,7 +310,7 @@ describe("recommendations, families, and assessment progress", () => {
       { name: "DeepSeek", developer: { lab: LabIdSchema.make("deepseek"), name: "DeepSeek", country: CountryCodeSchema.make("CN") }, architectures: ["deepseek4"] as const, status: "ComingSoon" as const },
     ]
     expect(renderFamilies(families)).toBe([
-      "Model families Magnitude runs; their fine-tunes run too",
+      "Model families Magnitude runs; their finetunes run too",
       "",
       "FAMILY    DEVELOPER  COUNTRY  ARCHITECTURES    STATUS",
       "Qwen      Alibaba    CN       qwen3, qwen3moe  Supported",
@@ -410,8 +410,8 @@ describe("Hugging Face search", () => {
     expect(output).toBe([
       "Hugging Face models matching \"qwen test\"",
       "",
-      "MODEL                 BASE MODEL                   QUANT                  SIZE     SPEED      PLACEMENT    DOWNLOADS  REPOSITORY",
-      "Qwen Test Uncensored  Fine-tune of Qwen/Qwen-Test  4-bit HauhauCS Q4_K_P  23.4 GB  ~24 tok/s  Fits in GPU  48K        HauhauCS/Qwen-Test-Uncensored-GGUF",
+      "MODEL                 BASE MODEL                  QUANT                  SIZE     SPEED      PLACEMENT    DOWNLOADS  REPOSITORY",
+      "Qwen Test Uncensored  Finetune of Qwen/Qwen-Test  4-bit HauhauCS Q4_K_P  23.4 GB  ~24 tok/s  Fits in GPU  48K        HauhauCS/Qwen-Test-Uncensored-GGUF",
       "",
       "Not checked in time",
       "",

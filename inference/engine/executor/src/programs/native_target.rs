@@ -1616,8 +1616,25 @@ impl NativeTargetProgram {
         self.graphs.group_demand(places)
     }
 
-    pub(crate) fn hold_group(&self, charges: &seismic::Charges, places: std::num::NonZeroUsize) -> Result<(), crate::resources::AllocationError> {
-        self.graphs.hold_group(charges, places)
+    pub(crate) fn group_demand_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        self.graphs.group_demand_for(places, max_rows)
+    }
+
+    pub(crate) fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
+        self.graphs.prefill_arena_bytes_for(places, max_rows)
+    }
+
+    pub(crate) fn hold_group(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        max_rows: Option<u64>,
+    ) -> Result<(), crate::resources::AllocationError> {
+        self.graphs.hold_group(charges, places, max_rows)
     }
 
     /// Detach a group's buffers and elastic prefill arena synchronously for

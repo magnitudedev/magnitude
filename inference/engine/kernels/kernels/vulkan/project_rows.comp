@@ -20,11 +20,7 @@
 #define PROJECT_ACT ACTIVATION_A
 // The weight's operand rows (the source rows, or NVFP4 operands): the GEMV
 // forms them while staging, the stage launch into the scratch the GEMM reads.
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_WEIGHT)
-#define PROJECT_OPERANDS PROJECTION_OPERANDS_NVFP4
-#else
-#define PROJECT_OPERANDS PROJECTION_OPERANDS_ROUNDED
-#endif
+#define PROJECT_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_WEIGHT)
 
 
 #define PROJECTION_SINGLE
@@ -51,7 +47,7 @@ projection_prologue projected_input(uint g) { return projection_operands(project
 // The rows the GEMM reads: the source rows, or the operands the stage launch
 // formed (one group).
 projection_prologue projected_rows(uint g) {
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_WEIGHT)
+#if PACKETS_OPERAND_RECIPE(SEISMIC_WEIGHT) != 0
     return projection_plain(PROJECT_ACT, PROJECTION_STAGED, SEISMIC_DIM_K, 1ul, uint(SEISMIC_DIM_K), 0ul);
 #else
     return project_rows_source(g);

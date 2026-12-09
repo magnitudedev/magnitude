@@ -18,6 +18,10 @@ static const napi_type_tag directory_tag = { UINT64_C(0xd5226c719d3447df), UINT6
 static napi_value fail(napi_env env) {
   napi_throw_error(env, NULL, "The macOS update filesystem operation could not be completed safely."); return NULL;
 }
+static napi_value fail_permission_denied(napi_env env) {
+  napi_throw_error(env, "MAC_UPDATE_PERMISSION_DENIED",
+    "Permission to replace the macOS application bundle was denied."); return NULL;
+}
 static napi_value nothing(napi_env env) { napi_value value; napi_get_undefined(env, &value); return value; }
 static int same(struct stat a, struct stat b) { return a.st_dev == b.st_dev && a.st_ino == b.st_ino; }
 static int string(napi_env env, napi_value value, char *output, size_t capacity) {
@@ -336,8 +340,12 @@ static napi_value publish(napi_env env, napi_callback_info info) {
       fstatat(staging->fd, staged_name, &staged, AT_SYMLINK_NOFOLLOW) ||
       !S_ISDIR(staged.st_mode) || staged.st_uid != geteuid()) return fail(env);
   identity_text(staged, actual); if (strcmp(actual, expected)) return fail(env);
-  if (renameatx_np(staging->fd, staged_name, installed->fd, installed_name, RENAME_EXCL) ||
-      fstatat(installed->fd, installed_name, &observed, AT_SYMLINK_NOFOLLOW) || !same(observed, staged) ||
+  if (renameatx_np(staging->fd, staged_name, installed->fd, installed_name, RENAME_EXCL)) {
+    int error = errno;
+    if (error == EPERM || error == EACCES) return fail_permission_denied(env);
+    return fail(env);
+  }
+  if (fstatat(installed->fd, installed_name, &observed, AT_SYMLINK_NOFOLLOW) || !same(observed, staged) ||
       fsync(installed->fd) || fsync(staging->fd)) return fail(env);
   return nothing(env);
 }
@@ -359,6 +367,7 @@ static napi_value exchange(napi_env env, napi_callback_info info) {
   if (renameatx_np(left->fd, left_name, right->fd, right_name, RENAME_SWAP)) {
     int error = errno;
     fprintf(stderr, "macOS application replacement failed: %s (%d).\n", strerror(error), error);
+    if (error == EPERM || error == EACCES) return fail_permission_denied(env);
     return fail(env);
   }
   if (fstatat(left->fd, left_name, &observed, AT_SYMLINK_NOFOLLOW) || !same(observed, right_st) ||

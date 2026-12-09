@@ -1458,9 +1458,11 @@ impl DirectGraphBuilder {
         }
         exec.upload(self.device.stream()).map_err(refused)?;
         // `cuGraphUpload` enqueues asynchronous work on the device stream;
-        // finish it before returning so back-to-back graph recordings
-        // (`cuda::record_run`) still observe an idle device.
+        // finish it with `cuStreamSynchronize` after blocking wait so
+        // back-to-back graph recordings (`cuda::record_run`) observe
+        // `cuStreamQuery == CUDA_SUCCESS` on WDDM.
         self.device.stream().synchronize().map_err(refused)?;
+        self.device.stream().synchronize_direct().map_err(refused)?;
         let launched = Event::new(self.device.context()).map_err(refused)?;
         self.device.graphs().instantiated(&change, census)?;
         let exec = Arc::new(GraphExecOwner {
@@ -4150,5 +4152,49 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         submission.finish().expect("finish explicit DAG graph");
         assert_eq!(flag.load(), 1);
         assert_eq!(done.load(), 1);
+    }
+
+    #[test]
+    fn device_stays_idle_after_drain_and_back_to_back_graph_instantiations() {
+        let Some((
+            _exclusive,
+            crate::OpenedCuda {
+                service: device,
+                ..
+            },
+        )) = crate::test_device()
+        else {
+            return;
+        };
+        assert_eq!(
+            device.idle_streams().expect("idle_streams after open"),
+            (true, true),
+            "device streams must be idle after opening (including graph_cost::measure)"
+        );
+        let word = std::sync::Arc::new(HostWord::new(&device).expect("host word"));
+        let mut graphs = Vec::new();
+        for iter in 0..16u32 {
+            device.drain().expect("drain before graph build");
+            assert_eq!(
+                device.idle_streams().expect("idle_streams after drain"),
+                (true, true),
+                "iter {iter}: device streams must be idle immediately after drain()"
+            );
+            let mut builder = DirectGraphBuilder::new(&device).expect("graph builder");
+            builder
+                .push_batch_mem_op_deps(
+                    &[(BatchOpKind::Write, word.device_address(), iter + 1)],
+                    &[],
+                )
+                .expect("write op");
+            let graph = builder.instantiate().expect("instantiate graph");
+            assert_eq!(
+                device.idle_streams().expect("idle_streams after instantiate"),
+                (true, true),
+                "iter {iter}: device streams must be idle immediately after DirectGraphBuilder::instantiate()"
+            );
+            graphs.push(graph);
+        }
+        drop(graphs);
     }
 }

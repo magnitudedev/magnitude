@@ -615,7 +615,26 @@ impl BoundTargetGraphs {
     /// floor's (`hold_group`): none of one place when no block splits and the
     /// shared startup arena already covers 1-place prefill workspace.
     pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
-        self.prepared.group_demand_beyond(places, self.covered_workspace_bytes)
+        self.group_demand_for(places, None)
+    }
+
+    /// Row-bucketed variant of [`Self::group_demand`]: sizes the 1-place
+    /// elastic prefill arena to `max_rows` when `places == 1` and
+    /// `max_rows.is_some()`.
+    pub(crate) fn group_demand_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        self.prepared
+            .group_demand_for_beyond(places, max_rows, self.covered_workspace_bytes)
+    }
+
+    /// Elastic prefill arena bytes required for `(places, max_rows)` beyond
+    /// `covered_workspace_bytes`, or `0` when the shared startup arena covers it.
+    pub(crate) fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
+        self.prepared
+            .prefill_arena_bytes_for(places, max_rows, self.covered_workspace_bytes)
     }
 
     /// Workspace bytes already covered by every target slot's shared startup
@@ -634,13 +653,18 @@ impl BoundTargetGraphs {
     /// Hold a group of `places` places' buffers and unified elastic prefill
     /// workspace arena in place of any held now (`group_bytes`). A failure
     /// keeps the buffers held before.
-    pub(crate) fn hold_group(&self, charges: &seismic::Charges, places: std::num::NonZeroUsize) -> Result<(), AllocationError> {
+    pub(crate) fn hold_group(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        max_rows: Option<u64>,
+    ) -> Result<(), AllocationError> {
         let held = (places.get() > 1 || self.split_layers.is_some())
             .then(|| GroupBuffers::new(&self.prepared, charges, places.get(), self.split_layers.as_ref()).map(Arc::new))
             .transpose()?;
         let arena_bytes = self
             .prepared
-            .prefill_arena_bytes_beyond(places.get(), self.covered_workspace_bytes);
+            .prefill_arena_bytes_for(places.get(), max_rows, self.covered_workspace_bytes);
         let prefill_arena = if arena_bytes > 0 {
             let reusable = self
                 .prefill_arena
@@ -658,7 +682,7 @@ impl BoundTargetGraphs {
                 )),
             }
         } else {
-            None
+            self.prefill_arena.borrow().clone()
         };
         if let Some(bar) = &self.block_attn_res {
             bar.hold_group(charges, places)?;

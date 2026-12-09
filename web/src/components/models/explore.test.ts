@@ -18,7 +18,11 @@ const makeResults = (names: readonly string[], gated = false) =>
   names.map(repository => ({ repository, commit: "c", architecture: Option.none(), gated, private: false }) as unknown as HuggingFaceSearchResult)
 const listed = makeResults(repositories)
 
-const setup = (initialTarget = 10, initialListed: readonly HuggingFaceSearchResult[] = listed) => {
+const setup = (
+  initialTarget = 10,
+  initialListed: readonly HuggingFaceSearchResult[] = listed,
+  scheduleOptions: { readonly skipFullPrefetch?: boolean; readonly hideUnchecked?: boolean } = {},
+) => {
   const checks = new Map<string, Atom.Writable<CheckState>>(initialListed.map(item => [item.repository, Atom.make<CheckState>({ result: Result.initial(true), isStale: false })]))
   const inspected = new Map<string, Atom.Writable<{ readonly result: Result.Result<unknown, unknown> }>>(initialListed.map(item => [inspectReference(item.repository, item.commit), Atom.make({ result: Result.initial() as Result.Result<unknown, unknown> })]))
   const inspectedRefs: string[] = []
@@ -41,7 +45,7 @@ const setup = (initialTarget = 10, initialListed: readonly HuggingFaceSearchResu
   const openedAtom = Atom.make<string | null>(null)
   const hoveredAtom = Atom.make<string | null>(null)
   const registry = Registry.make()
-  const schedule = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, opened: openedAtom, hovered: hoveredAtom })
+  const schedule = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, opened: openedAtom, hovered: hoveredAtom, ...scheduleOptions })
   const passes: unknown[] = []
   registry.subscribe(schedule, value => passes.push(value), { immediate: true })
   return { registry, checks, inspected, inspectedRefs, listedAtom, targetAtom, releasedFrontier, openedAtom, hoveredAtom, schedule, passes }
@@ -86,6 +90,18 @@ describe("Explore's search schedule", () => {
     registry.set(checks.get("owner/a")!, { result: Result.success(runnable("a")), isStale: false })
     expect(registry.get(schedule).revealed).toEqual(["owner/b", "owner/c", "owner/a"])
     expect(registry.get(schedule).checks.has("owner/c")).toBe(true)
+  })
+
+  it("skips full candidate inspections when skipFullPrefetch is enabled for background preloading", () => {
+    const { registry, checks, inspectedRefs, schedule } = setup(10, listed, { skipFullPrefetch: true, hideUnchecked: true })
+    registry.set(checks.get("owner/a")!, { result: Result.success(runnable("a")), isStale: false })
+    registry.set(checks.get("owner/b")!, { result: Result.success(unsupported()), isStale: false })
+    registry.set(checks.get("owner/c")!, { result: Result.success(runnable("c")), isStale: false })
+    registry.set(checks.get("owner/d")!, { result: Result.success(unsupported()), isStale: false })
+    const settled = registry.get(schedule)
+    expect(settled.revealed).toEqual(["owner/a", "owner/c"])
+    expect(settled.full.size).toBe(0)
+    expect(inspectedRefs).toEqual([])
   })
 
   it("hides non-gated failed or timed-out repos from multi-result searches instead of showing broken cards", () => {

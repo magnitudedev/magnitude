@@ -1,5 +1,69 @@
 # @magnitudedev/cli
 
+## 0.3.23
+
+### Patch Changes
+
+- [`600deb5`](https://github.com/magnitudedev/magnitude/commit/600deb5eaaa839f1a5b11d77019ef1da590a8c03) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Desktop in-app updater downloads failing with `"Could not download Magnitude ..."` across macOS, Windows, and Linux by executing `redirect: "manual"` requests through Electron's `net.request` (returning the real `3xx` `Response` and `Location` header instead of `net.fetch` throwing `Error: Redirect was cancelled`), while preserving Electron's proxy and Keychain authentication stack and logging underlying update transfer failures.
+
+## 0.3.22
+
+### Patch Changes
+
+- [`d55e0b3`](https://github.com/magnitudedev/magnitude/commit/d55e0b301857fac8f44dfac7db367a4d32c02b81) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a Windows WDDM CUDA load-time panic ("a graph is recorded only with no device work queued") by retiring stream-level state with `cuStreamSynchronize` in `Device::drain`, after `cuGraphUpload` in `DirectGraphBuilder::instantiate`, and during graph cost calibration ([#427](https://github.com/magnitudedev/magnitude/issues/427)).
+
+- [`859bdab`](https://github.com/magnitudedev/magnitude/commit/859bdab1061695d79a3c95aaf70e1ad5d663537f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support multi-GPU execution for `PostNorm`, `ScaledPostNorm`, and `GatedPostNorm` models (including Ergo) and enable pooled multi-GPU streamed-MoE admission backed by host RAM with accurate mixed-quantization and rank-0 auxiliary/shared-expert pricing ([#412](https://github.com/magnitudedev/magnitude/issues/412)).
+
+- [`903d132`](https://github.com/magnitudedev/magnitude/commit/903d1329df880d6a98e52efd6f391b26bd8a8712) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent permanent cross-upgrade measurement cache poisoning and `walk.probe` hangs on streamed (>VRAM) models: scope `Record::Unobtainable` and attempt markers to the engine build while preserving valid `Measured` records, capture worker diagnostics and active `PointKey` on hung/failed jobs, bound clock-stabilization descent loops and form `walk.probe` uncontended before background kernel compiles, surface unavailable measurements as `device_unavailable` instead of `load_preview_failed`, and add connect/request timeouts plus capped exponential retry backoff for Hub metadata checks ([#424](https://github.com/magnitudedev/magnitude/issues/424)).
+
+- [`937d8d9`](https://github.com/magnitudedev/magnitude/commit/937d8d9e49dfa5524aa370253c10c41396de2214) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan streamed-MoE (`routed_round` / `routed_land`) qualification byte corruption on Windows AMD `AMD_PROPRIETARY` (`amdvlk64.dll` LLPC) GPUs: add `HOST | HOST_WRITE` synchronization to Vulkan batch/transfer leading barriers, read host-shared `conveyor` buffers via coherent `PhysicalStorageBuffer` loads (`MakePointerVisible | NonPrivatePointer`), eliminate cross-block `WorkgroupMemoryExplicitLayoutKHR` shared-memory type-punning by unifying window writes and `GlslShared` reads on `seismic_shared_u32`, and inline streaming barrier macros ([#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`88dadd6`](https://github.com/magnitudedev/magnitude/commit/88dadd653fb2f4fb86fd691715b28c8a5cf0cc02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Scale Vulkan vector `attention_prefill` (`MATRIX = 0`) partition scratch by `M * SLICES` (`VECTOR_PARTS`) so `deepseek41` and `glm5-next` no longer allocate 8.00 GiB of temporary partials and hit Linux RADV 4 GiB / Windows AMD 2 GiB single-allocation `DoesNotFit` limits, and detect body-matrix quantization for split-shard GGUFs ([#425](https://github.com/magnitudedev/magnitude/issues/425)).
+
+- [`859bdab`](https://github.com/magnitudedev/magnitude/commit/859bdab1061695d79a3c95aaf70e1ad5d663537f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support Ergo models on Vulkan by implementing dynamic activation operand recipes `nvfp4g16a4f` (FourOverSix MAE) and `mxfp8g32a8` across Vulkan projection and routed-MoE kernels, and include bound element representations in `KernelDomain` diagnostics ([#400](https://github.com/magnitudedev/magnitude/issues/400)).
+
+- [`9d7f5ba`](https://github.com/magnitudedev/magnitude/commit/9d7f5ba5c4f98a2884dffdcd3f933753bef45c24) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix load-time SIGABRT (`an opened executor places every contract` at `seismic/runtime/src/memory.rs:187`) on Intel Arrow Lake / Meteor Lake iGPUs (and other Vulkan devices without a combined `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory type) by falling back to coherent uncached `HOST_VISIBLE | HOST_COHERENT` memory for `Shared`/`Words` when no cached coherent type exists, and enforce complete contract placement before marking any executor `Available` ([#423](https://github.com/magnitudedev/magnitude/issues/423)).
+
+- [`859bdab`](https://github.com/magnitudedev/magnitude/commit/859bdab1061695d79a3c95aaf70e1ad5d663537f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Reclaim expert-bank VRAM headroom on Windows WDDM CUDA and Vulkan GPUs by replacing the Linux TTM 75% double-reserve with a bounded `WddmLocal` reserve policy, adding a live per-slot DXGI headroom guard during bank growth, aligning planner/assessment elastic-bank sizing with runtime reserves, and bucketing `prefill_arena` workspaces by prompt length ([#413](https://github.com/magnitudedev/magnitude/issues/413)).
+
+- [`5685ec5`](https://github.com/magnitudedev/magnitude/commit/5685ec53aab05de2656a59cdc0e6a17d2f92a1d5) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows service startup failure (`ERROR_INVALID_PARAMETER` / "Could not create the owned Windows process") when proxy or case-duplicate environment variables (such as `NO_PROXY` + `no_proxy` or `HTTP_PROXY` + `http_proxy`) are present ([#419](https://github.com/magnitudedev/magnitude/issues/419)).
+
+## 0.3.21
+
+### Patch Changes
+
+- [#397](https://github.com/magnitudedev/magnitude/pull/397) [`a004a3b`](https://github.com/magnitudedev/magnitude/commit/a004a3bbd5b05d64cda78ee023817353a36b1b7e) Thanks [@HEOJUNFO](https://github.com/HEOJUNFO)! - Stop each streamed Anthropic Messages content block before the next one starts, as the Anthropic API does, so Anthropic SDK clients report each thinking, text and tool-use block when it ends instead of the last block repeated.
+
+- [`ae19a83`](https://github.com/magnitudedev/magnitude/commit/ae19a8300bdf623625c3d8c61d621796cf5c80e1) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support system and authenticated HTTP/HTTPS proxies across Desktop, CLI, and auto-updates by resolving macOS System Settings/Keychain and shell proxy configuration and failing fast with a typed `ProxyAuthenticationRequired` error on HTTP 407 ([#392](https://github.com/magnitudedev/magnitude/issues/392)).
+
+- [`2cd26f8`](https://github.com/magnitudedev/magnitude/commit/2cd26f847196c1bbe9efa67274850d60e3ed04f8) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix startup invariant panic (`Claim::into_cache`) on RNN DSpark drafters (e.g. `inkling-2-small:gguf:iq2`) by stripping intentional unallocated runtime-scratch reserves (`reserved_floor`) when an optional component idles into cache and restoring them via `Claim::restore_reserve` when re-activated.
+
+- [#386](https://github.com/magnitudedev/magnitude/pull/386) [`104b75b`](https://github.com/magnitudedev/magnitude/commit/104b75b21a20fe0136d94338efbb4b2f84410d95) Thanks [@apdurden](https://github.com/apdurden)! - Fix MTP head priming projection elements for mixed-quant selected-read models
+
+- [`ae19a83`](https://github.com/magnitudedev/magnitude/commit/ae19a8300bdf623625c3d8c61d621796cf5c80e1) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix streamed-MoE decode throughput regression on Windows WDDM CUDA and reserve-bounded GPUs by eliminating continuous expert-bank grow/shrink thrashing: enforce `bank_budget` on expert-bank backing, continuously value `PrefixCache` and `GraphSlots` across hold and growth counterfactuals, and evict yielding caches cleanly before growth ([#409](https://github.com/magnitudedev/magnitude/issues/409)).
+
+- [`ae19a83`](https://github.com/magnitudedev/magnitude/commit/ae19a8300bdf623625c3d8c61d621796cf5c80e1) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan stability, AMD RDNA2/Polaris performance and load timeouts, low-VRAM long-prompt 503s, and GPU discovery hangs:
+
+  - Eliminate AMD RDNA2/Polaris Vulkan GPU hangs and driver timeouts during model load tuning and long-context prefill (e.g. RX 6800 XT, RX 580) by keeping a 65K tuning witness instead of interpolating onto 256K+ contexts, keeping `device.matrix` and `SEISMIC_HAS_MATRIX` in sync on RDNA2, isolating single- vs multi-round launch cost keys, and scaling prefill watchdog rounds ([#385](https://github.com/magnitudedev/magnitude/issues/385), [#393](https://github.com/magnitudedev/magnitude/issues/393), [#395](https://github.com/magnitudedev/magnitude/issues/395)).
+  - Accelerate non-matrix Vulkan GEMM and flash attention (up to 6.8x faster long-context prefill on RDNA2) via 2D outer-product blocking, Wave32 256-col windows, unrolled GEMM blocks, `unpackHalf2x16`, branchless RTE f16, and bounded attention VGPRs, and fix vision attention tail out-of-bounds reads ([#385](https://github.com/magnitudedev/magnitude/issues/385), [#395](https://github.com/magnitudedev/magnitude/issues/395)).
+  - Break the Vulkan streamed-MoE decode-reactor/adopt deadlock, classify `vkQueueSubmit2` OOM as a recoverable capacity refusal instead of poisoning the queue, extend the worker watchdog to resize/reactor stalls with bounded shutdown drain, and invalidate retained prefix-cache entries after failed requests ([#395](https://github.com/magnitudedev/magnitude/issues/395), [#396](https://github.com/magnitudedev/magnitude/issues/396)).
+  - Fix 503 capacity failures on prompts over ~1K tokens on low-VRAM Vulkan GPUs (e.g. GTX 1650 4 GB) by attributing non-device-local heap refusals to the host store and reserving prompt-group host headroom in the host expert bank ([#402](https://github.com/magnitudedev/magnitude/issues/402)).
+  - Bound Vulkan `VK_INCOMPLETE` and Windows `ERROR_INSUFFICIENT_BUFFER` enumeration loops against legacy drivers, check Vulkan 1.3 support before chaining 1.1–1.3 `pNext` structs, and add debug breadcrumbs around startup device discovery ([#408](https://github.com/magnitudedev/magnitude/issues/408)).
+
+- [`e1af998`](https://github.com/magnitudedev/magnitude/commit/e1af998c6d93add55740d4ae40989f5b465b03c4) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan numerical corruption and false-negative cooperative-matrix probing on NVIDIA R570 drivers:
+
+  - Replace `vec4(unpack8(uint))` (8-bit `OpConvertUToF`) in Vulkan K8V4 KV-cache attention (`history.glsl`) and `packets.glsl`, and forbid 8-bit `OpConvertUToF` in `seismic-vulkan`'s SPIR-V contract (`seal::contract`), preventing NVIDIA R570 from miscompiling unsigned 8-bit unpacks as signed under `RoundingModeRTE 32`.
+  - Remove the subgroup-divergent early return before `subgroupBarrier()` in `wide_accumulators.glsl` and bump the Vulkan probe revision so NVIDIA R570 devices correctly pass `cooperative_matrix_f16` and `wide_accumulators` probing.
+
+- [#414](https://github.com/magnitudedev/magnitude/pull/414) [`fa8d72a`](https://github.com/magnitudedev/magnitude/commit/fa8d72a274972a1ec134378602bb5d24892a2b47) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Redesign first-run onboarding and unify the Models hub around curated Magnitude Picks and live Hugging Face discovery:
+
+  - Streamline first-run onboarding into a single ranked hero pick with an inline `1 · 2 · 3` switcher, explicit `Est. XX tok/s` speeds, borderless header exits (`Existing (N) →`, `Hugging Face →`, `Skip`), and direct routing to **Your models** when starting a download.
+  - Unify the Models page with a top-right **`Your models (N)` / `Explore`** toggle, add a **`Model folders`** modal trigger and calm bottom Explore kick-out card on **Your models**, and add an independent **Supported families** search dropdown.
+  - Upgrade **Explore** with interactive hoverable mini placement bars on ranked **Magnitude Picks** cards (expanding in-place with live **View all repo quants** and **Explore finetunes & uncensored versions →**), a live **Popular on Hugging Face** feed (`Popular` / `Uncensored` / `Finetunes`) preloaded in the background, and a collapsible disclosure for unsupported architectures in search results.
+  - Support empty-query Hugging Face trending GGUFs and direct catalog repository lookups in the inference service, and accept schemeless `hf.co/...`, `@rev`, and `.gguf` references in the CLI.
+
+- [#405](https://github.com/magnitudedev/magnitude/pull/405) [`1b3a2dc`](https://github.com/magnitudedev/magnitude/commit/1b3a2dc085e08b96fb7d59a8bf09a7f1b807d800) Thanks [@mehmetnadir](https://github.com/mehmetnadir)! - Allow whole-bank resident MoE loads without a `StreamedVerifyPrior` to settle and periodically probe plain decode (`V(1)`) in `DraftController`, and batch `StreamedTable` missed-row gathers into a single multi-offset reader request per step.
+
 ## 0.3.20
 
 ### Patch Changes

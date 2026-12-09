@@ -57,6 +57,22 @@ impl DxgiVideoMemory {
     }
 }
 
+/// Query live WDDM local (dedicated VRAM) video memory budget and current
+/// usage for the DXGI adapter matching `luid`
+/// (`DXGI_MEMORY_SEGMENT_GROUP_LOCAL`). Returns `None` outside Windows or when
+/// the adapter cannot be queried.
+pub fn dxgi_local_video_memory(luid: [u8; 8]) -> Option<DxgiVideoMemory> {
+    #[cfg(windows)]
+    {
+        adapters::local_video_memory(luid).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = luid;
+        None
+    }
+}
+
 /// Query live WDDM non-local (shared GPU / system) video memory budget and
 /// current usage for the DXGI adapter matching `luid`
 /// (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`). Returns `None` outside Windows or

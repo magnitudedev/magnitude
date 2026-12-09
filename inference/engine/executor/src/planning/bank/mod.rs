@@ -257,6 +257,15 @@ pub struct ExpertBankPlan {
     /// so bank slots never consume the RAM that the first wide prefill pass must
     /// claim before slots can be surrendered.
     pub prefill_idle_class_bytes: u64,
+    /// Incremental host-store bytes (`upload + shared + park_host`) claimed
+    /// when opening a `pass`-place prompt group beyond the 1-place startup
+    /// slots (`chosen_idle_host`, settled by `ExecutionPlanDraft::settle_bank`;
+    /// `0` when `pass == PassLaunches::FLOOR`). Reserved on discrete linked
+    /// host tiers (`with_host_tier`, `clamped_host_slots`, `begin_host_backing`,
+    /// `host_guard`, and runtime `derive`) so host expert backing never
+    /// exhausts the shared/GTT heap or host RAM headroom that prompt-group
+    /// opening requires.
+    pub prefill_idle_host_bytes: u64,
     /// The in-flight depth its steps fly at: the routed kernels' `FLIGHT`
     /// ([`FlightDepth::steps`]) and every exchange table's slots follow it.
     pub flights: FlightDepth,

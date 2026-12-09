@@ -28,7 +28,7 @@ pub use seismic_lang::checked::{
 pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
-pub use seismic_runtime::{BatchOpKind, DirectExternalOp};
+pub use seismic_runtime::{BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom};
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
@@ -233,17 +233,12 @@ pub mod coverage {
         seismic_runtime::native::coverage::form_bases(module.checked(), toolchain, forming, progress)
     }
 
-    /// Form every kernel request at its default specialization on
-    /// `toolchain`'s base configuration, in parallel through `forming`;
-    /// results in request order. `progress` counts the requests formed.
-    pub fn form_requests(
+    fn lower_requests(
         module: &Module,
         toolchain: &Toolchain,
-        forming: &dyn Forming,
         requests: &[KernelRequest],
-        progress: &Progress,
-    ) -> Vec<Result<(), RequestFailure>> {
-        let requests = requests
+    ) -> Vec<seismic_runtime::native::coverage::Request> {
+        requests
             .iter()
             .map(|request| {
                 assert_eq!(
@@ -268,8 +263,41 @@ pub mod coverage {
                         }),
                 }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    /// Form every kernel request at its default specialization on
+    /// `toolchain`'s base configuration, in parallel through `forming`;
+    /// results in request order. `progress` counts the requests formed.
+    pub fn form_requests(
+        module: &Module,
+        toolchain: &Toolchain,
+        forming: &dyn Forming,
+        requests: &[KernelRequest],
+        progress: &Progress,
+    ) -> Vec<Result<(), RequestFailure>> {
+        let requests = lower_requests(module, toolchain, requests);
         seismic_runtime::native::coverage::form_requests(
+            module.checked(),
+            toolchain,
+            forming,
+            &requests,
+            progress,
+        )
+    }
+
+    /// Like [`form_requests`], forming each request across every base device
+    /// configuration of `toolchain` (on Vulkan: Wave32/Wave64, `MATRIX=0/1`,
+    /// `MAXIMAL_RECONVERGENCE=0/1`).
+    pub fn form_requests_on_bases(
+        module: &Module,
+        toolchain: &Toolchain,
+        forming: &dyn Forming,
+        requests: &[KernelRequest],
+        progress: &Progress,
+    ) -> Vec<Result<(), RequestFailure>> {
+        let requests = lower_requests(module, toolchain, requests);
+        seismic_runtime::native::coverage::form_requests_on_bases(
             module.checked(),
             toolchain,
             forming,
@@ -858,12 +886,18 @@ impl Device {
     pub fn mirrors_upload_to_device(&self) -> bool {
         self.inner.mirrors_upload_to_device()
     }
-    /// Live headroom for additional host-tier pool blocks on a discrete
-    /// device's non-device-local (GTT) heap (Vulkan), keeping
-    /// command-submission headroom free; `None` on backends without a separate
-    /// driver-bounded GTT heap.
-    pub fn host_tier_headroom(&self) -> Option<u64> {
+    /// Live headroom for host-tier pool blocks on a discrete device's
+    /// non-device-local / shared system heap (Vulkan GTT / WDDM shared heap, or
+    /// Windows WDDM CUDA DXGI non-local segment), keeping command-submission
+    /// headroom free; `None` on backends without a separate driver-bounded
+    /// host-tier heap.
+    pub fn host_tier_headroom(&self) -> Option<HostTierHeadroom> {
         self.inner.host_tier_headroom()
+    }
+    /// Live local VRAM budget and remaining headroom on a Windows WDDM
+    /// discrete device; `None` on non-WDDM or unified devices.
+    pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
+        self.inner.device_local_headroom()
     }
     /// Ensure the device's command queue can hold at least `count` uncompleted
     /// command buffers at once. On Metal, sizes or grows the idle
@@ -3288,30 +3322,44 @@ impl fmt::Display for NativeGraphMetadataError {
     }
 }
 
-/// An entry call whose statics lie outside its implementation's domain on
-/// a backend: no configuration satisfies the implementation's `where`.
+/// An entry call whose statics or bound elements lie outside its
+/// implementation's domain on a backend: no configuration satisfies the
+/// implementation's `where`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelDomainViolation {
     pub entry: &'static str,
     pub backend: BackendName,
+    /// The call's bound element representations, by parameter name.
+    pub elements: Vec<(String, String)>,
     /// The call's static dimensions, by name.
     pub statics: Vec<(String, u64)>,
 }
 
 impl fmt::Display for KernelDomainViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` has no admissible {} configuration",
+            self.entry,
+            self.backend.as_str()
+        )?;
+        if !self.elements.is_empty() {
+            f.write_str(" for [")?;
+            for (index, (name, repr)) in self.elements.iter().enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{name}={repr}")?;
+            }
+            f.write_str("]")?;
+        }
         let statics = self
             .statics
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
             .join(", ");
-        write!(
-            f,
-            "`{}` has no admissible {} configuration at {statics}",
-            self.entry,
-            self.backend.as_str()
-        )
+        write!(f, " at {statics}")
     }
 }
 
@@ -4216,6 +4264,7 @@ fn check_node(
                 KernelDomainViolation {
                     entry,
                     backend,
+                    elements: checked.elements().to_vec(),
                     statics: statics
                         .statics()
                         .iter()
@@ -6510,6 +6559,8 @@ pub mod generated {
         implementation: Arc<NativeImplementation>,
         /// The lengths of the vectors a sealed node calling the entry holds.
         sealed_node: seismic_runtime::native::graph::SealedNodeShape,
+        /// The bound element representations `(parameter_name, repr_name)`.
+        elements: Arc<[(String, String)]>,
     }
 
     impl NativeGraphCheckedEntry {
@@ -6536,6 +6587,10 @@ pub mod generated {
                 Ok(contract) => contract,
                 Err(error) => return Ok(Err(error.to_string())),
             };
+            let element_names: Arc<[(String, String)]> = elements
+                .iter()
+                .map(|(name, element)| ((*name).to_owned(), element.name().to_owned()))
+                .collect();
             Ok(Ok(Self {
                 shapes,
                 sealed_node: seismic_runtime::native::graph::SealedNodeShape::of(
@@ -6543,11 +6598,16 @@ pub mod generated {
                     &implementation,
                 ),
                 implementation,
+                elements: element_names,
             }))
         }
 
         pub fn implementation(&self) -> &NativeImplementation {
             &self.implementation
+        }
+
+        pub fn elements(&self) -> &[(String, String)] {
+            &self.elements
         }
 
         pub(crate) fn sealed_node(&self) -> &seismic_runtime::native::graph::SealedNodeShape {

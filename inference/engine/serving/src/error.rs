@@ -342,6 +342,9 @@ fn load_class(error: &LoadError) -> Class {
         LoadError::PricesPending { .. } => {
             (StatusCode::SERVICE_UNAVAILABLE, SERVER, "prices_pending", true)
         }
+        LoadError::PricesUnavailable { .. } => {
+            (StatusCode::CONFLICT, MODEL, "device_unavailable", false)
+        }
         LoadError::WorkerLost { .. } => {
             (StatusCode::INTERNAL_SERVER_ERROR, SERVER, "worker_exited", true)
         }

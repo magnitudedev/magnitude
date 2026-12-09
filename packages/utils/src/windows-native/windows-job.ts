@@ -9,9 +9,14 @@ export class WindowsJobFailed extends Schema.TaggedError<WindowsJobFailed>()("Wi
   message: Schema.String,
   win32Code: Schema.optionalWith(Schema.Int, { as: "Option", exact: true }),
 }) {}
-const failure = (message: string, error?: unknown) => new WindowsJobFailed({ message, win32Code: Option.fromNullable(
-  typeof error === "object" && error !== null && "win32Code" in error && typeof error.win32Code === "number" && Number.isInteger(error.win32Code) ? error.win32Code : undefined,
-) })
+const failure = (message: string, error?: unknown) => {
+  const code = typeof error === "object" && error !== null && "win32Code" in error && typeof error.win32Code === "number" && Number.isInteger(error.win32Code)
+    ? error.win32Code : undefined
+  return new WindowsJobFailed({
+    message: code !== undefined ? `${message} (Win32 error ${code})` : message,
+    win32Code: Option.fromNullable(code),
+  })
+}
 const uint32 = Schema.Int.pipe(Schema.between(0, 0xffffffff))
 export interface WindowsJobBindings {
   readonly spawnOwnedProcess: (executable: string, commandLine: string, environment: string, outputName: string) => object
