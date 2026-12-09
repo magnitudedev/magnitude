@@ -2838,6 +2838,28 @@ mod tests {
     }
 
     #[test]
+    fn resolve_memory_type_on_arrow_lake_anv_never_uses_non_coherent_cached_for_mapped() {
+        use crate::device_info::{MemoryHeap, MemoryLayout, MemoryType};
+        const GIB: u64 = 1 << 30;
+        // Intel Arrow Lake / Meteor Lake non-LLC Mesa ANV (#423):
+        // type 0 = DL, type 1 = DL|HV|HC (uncached coherent), type 2 = DL|HV|C (non-coherent).
+        let layout = MemoryLayout {
+            heaps: vec![MemoryHeap { bytes: 24 * GIB, device_local: true }],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true },
+            ],
+        };
+
+        let shared = pool_type(&layout, 1, 0b111).unwrap();
+        assert_eq!(shared, PoolType { kind: 1, memory_type: 1, heap: 0, mapped: true });
+
+        // Even if type 1's bit is clear, must never fall back to non-coherent type 2.
+        assert!(pool_type(&layout, 1, 0b101).is_err());
+    }
+
+    #[test]
     fn charged_with_first_avoids_double_charging_own_and_tolerates_padding() {
         const MIB: u64 = 1 << 20;
         let identity = seismic_topology::StoreIdentity::HostRam;

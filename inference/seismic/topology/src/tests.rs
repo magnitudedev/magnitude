@@ -3,11 +3,12 @@
 //! recorded machines and their sources are `crate::fixtures`'.
 
 use crate::fixtures::{
-    a10_8q, assert_consistent, executor, gb10, linux_host, lunar_lake, lunar_lake_windows, m4_pro,
-    m4_pro_without_unified_memory, placement, rtx3090, rtx3090_cuda, rtx3090_granting, rtx3090_host,
-    rtx3090_most_granted, rtx3090_uuid, rtx3090_volume, rtx3090_vulkan, ryzen_igpu_and_rtx4070,
-    show, strix_halo_linux, strix_halo_windows, topology, uuid, volume, vulkan, windows_host,
-    A10_8Q_CUDA_USABLE, A10_8Q_VULKAN_HEAP, GB, GB10_CUDA_TOTAL, GB10_UUID, GB10_VULKAN_HEAP,
+    a10_8q, arrow_lake_linux, assert_consistent, executor, gb10, linux_host, lunar_lake,
+    lunar_lake_windows, m4_pro, m4_pro_without_unified_memory, placement, rtx3090, rtx3090_cuda,
+    rtx3090_granting, rtx3090_host, rtx3090_most_granted, rtx3090_uuid, rtx3090_volume,
+    rtx3090_vulkan, ryzen_igpu_and_rtx4070, show, strix_halo_linux, strix_halo_windows, topology,
+    uuid, volume, vulkan, windows_host, A10_8Q_CUDA_USABLE, A10_8Q_VULKAN_HEAP,
+    ARROW_LAKE_LINUX_HEAP, ARROW_LAKE_LINUX_UUID, GB, GB10_CUDA_TOTAL, GB10_UUID, GB10_VULKAN_HEAP,
     LUNAR_LAKE_HEAP, LUNAR_LAKE_MAX_ALLOCATION, LUNAR_LAKE_UUID, LUNAR_LAKE_WINDOWS_DEDICATED,
     LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY, M4_PRO_WORKING_SET,
     RTX3090_CUDA_TOTAL, RTX3090_CUDA_USABLE, RTX3090_HOST, RTX3090_VULKAN_DRIVER,
@@ -1468,4 +1469,178 @@ fn pairwise_gpu_transfer_paths_carry_interconnect_kind() {
         .transfer_paths()
         .iter()
         .all(|p| p.interconnect().is_none()));
+}
+
+/// Intel Arrow Lake / Meteor Lake non-LLC Mesa ANV (#423): memory types split
+/// into `DL` (type 0), `DL|HV|HC` (type 1, uncached coherent), and `DL|HV|C`
+/// (type 2, non-coherent cached) with zero `HV|HC|C` types. Every contract
+/// places, `Shared` and `Words` fall back to coherent uncached `DL|HV|HC`
+/// (never non-coherent `DL|HV|C`), and the executor is `Available`.
+#[test]
+fn arrow_lake_anv_without_cached_coherent_places_all_contracts_on_coherent_uncached() {
+    let topo = topology(&arrow_lake_linux());
+    show("Arrow Lake / Arc 140T Linux ANV (#423)", &topo);
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(uuid(ARROW_LAKE_LINUX_UUID));
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert_eq!(*vk.availability(), Availability::Available);
+
+    // Type 0 = DL (Reach::Device), type 1 = DL|HV|HC (Mapped Uncached),
+    // type 2 = DL|HV|C (non-coherent -> Reach::Device, never mapped).
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [1]);
+
+    for contract in [Contract::Upload, Contract::Shared, Contract::Words] {
+        let kind = topo.kind(vk.placement(contract)[0]).unwrap();
+        assert_eq!(
+            kind.reach(),
+            crate::Reach::Mapped {
+                reads: crate::HostReads::Uncached,
+            },
+            "{contract:?} must use coherent uncached memory, never non-coherent DL|HV|C"
+        );
+    }
+    for contract in Contract::ALL {
+        assert_eq!(
+            placement(&topo, vk, contract),
+            [(
+                StoreKind::HostRam,
+                grant(
+                    ARROW_LAKE_LINUX_HEAP,
+                    ReportedBy::VulkanHeaps,
+                    GrantKind::HostBudget,
+                )
+            )]
+        );
+    }
+    assert!(topo.shared_ranges_lie_in_device_memory(vk));
+}
+
+/// Discrete Vulkan GPU without any `HOST_CACHED` type, exposing both a
+/// device-local ReBAR heap (`DL`, `DL|HV|HC`) and a host heap (`HV|HC`):
+/// `Upload` stays on ReBAR VRAM (`Lies::Own`), while `Shared` and `Words`
+/// prefer host RAM (`Lies::Host`) over ReBAR VRAM so `shared_ranges_lie_in_device_memory`
+/// remains false and host-tier allocations land on the host heap.
+#[test]
+fn discrete_gpu_without_cached_prefers_host_over_own_for_shared_and_words() {
+    let gpu_uuid = [0x99; 16];
+    let vram = 16 * GB;
+    let host_heap = 32 * GB;
+    let mut reports = rtx3090_host();
+    reports.vulkan.push(vulkan(
+        gpu_uuid,
+        "Discrete GPU without HOST_CACHED",
+        "vulkan driver 1",
+        false,
+        &[(vram, true), (host_heap, false)],
+        &[&["DL", "DL|HV|HC"], &["HV|HC"]],
+        vram,
+        None,
+    ));
+
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(gpu_uuid);
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert_eq!(*vk.availability(), Availability::Available);
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [2]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [2]);
+
+    assert_eq!(
+        placement(&topo, vk, Contract::Shared),
+        [(StoreKind::HostRam, None)]
+    );
+    assert_eq!(
+        placement(&topo, vk, Contract::Words),
+        [(StoreKind::HostRam, None)]
+    );
+    assert!(!topo.shared_ranges_lie_in_device_memory(vk));
+}
+
+/// Single-heap discrete vGPU (`a10_8q`: `&[&["DL", "DL|HV|HC"]]`, no host
+/// heap and no `HOST_CACHED` type) places all 4 contracts cleanly on Vulkan,
+/// falling back to `DL|HV|HC` (`Lies::Own`) for `Shared` and `Words`.
+#[test]
+fn a10_8q_vulkan_places_all_four_contracts() {
+    let topo = topology(&a10_8q());
+    assert_consistent(&topo);
+
+    let slice = PhysicalIdentity::Uuid(rtx3090_uuid());
+    let vk = executor(&topo, BackendName::Vulkan, &slice);
+    assert_eq!(*vk.availability(), Availability::Available);
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [1]);
+}
+
+/// Regression: every recorded Vulkan GPU that exposes a `HOST_CACHED` coherent
+/// memory type (`HV|HC|C`) keeps bit-for-bit identical `Cached` placements for
+/// `Shared` and `Words` (never mixing in uncached types).
+#[test]
+fn gpus_with_cached_coherent_memory_keep_exact_cached_placements() {
+    let cases: [(&str, DeviceTopology, PhysicalIdentity, [Vec<u32>; 4]); 6] = [
+        (
+            "strix_halo_linux",
+            topology(&strix_halo_linux()),
+            PhysicalIdentity::Uuid(uuid(STRIX_HALO_LINUX_UUID)),
+            // Heap 0 = GTT [HV|HC, HV|HC|C, ...], Heap 1 = DL [DL, DL, DL|HV|HC, ...]
+            [vec![5, 0], vec![7, 0], vec![1], vec![1]],
+        ),
+        (
+            "strix_halo_windows",
+            topology(&strix_halo_windows()),
+            PhysicalIdentity::Uuid(uuid(STRIX_HALO_WINDOWS_UUID)),
+            // Heap 0 = Shared [HV|HC, HV|HC|C, ...], Heap 1 = DL [DL, DL|HV|HC, ...]
+            [vec![8, 0], vec![9, 0], vec![1], vec![1]],
+        ),
+        (
+            "rtx3090",
+            topology(&rtx3090()),
+            PhysicalIdentity::Uuid(rtx3090_uuid()),
+            [vec![0], vec![2], vec![5], vec![5]],
+        ),
+        (
+            "gb10",
+            topology(&gb10()),
+            PhysicalIdentity::Uuid(GB10_UUID),
+            [vec![0], vec![2], vec![3], vec![3]],
+        ),
+        (
+            "lunar_lake",
+            topology(&lunar_lake()),
+            PhysicalIdentity::Uuid(uuid(LUNAR_LAKE_UUID)),
+            [vec![0], vec![1], vec![2], vec![2]],
+        ),
+        (
+            "rtx4070",
+            topology(&ryzen_igpu_and_rtx4070()),
+            PhysicalIdentity::Uuid(uuid(RTX4070_UUID)),
+            [vec![0], vec![1], vec![4], vec![4]],
+        ),
+    ];
+
+    for (label, topo, gpu, expected) in cases {
+        assert_consistent(&topo);
+        let vk = executor(&topo, BackendName::Vulkan, &gpu);
+        let actual = Contract::ALL.map(|contract| natives(&topo, vk, contract));
+        assert_eq!(actual, expected, "{label} placements changed");
+        for contract in [Contract::Shared, Contract::Words] {
+            for &kind_id in vk.placement(contract) {
+                assert_eq!(
+                    topo.kind(kind_id).unwrap().reach(),
+                    crate::Reach::Mapped {
+                        reads: crate::HostReads::Cached,
+                    },
+                    "{label} {contract:?} must stay Cached"
+                );
+            }
+        }
+    }
 }

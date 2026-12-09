@@ -518,8 +518,8 @@ impl Executor {
     }
     /// The kinds a buffer of `contract` is allocated from, in order: an
     /// allocation lands on the first with room along its paths
-    /// (`placement::place`). Empty when no kind is admitted, and for an
-    /// unavailable executor.
+    /// (`placement::place`). Non-empty for every available executor; empty
+    /// for an unavailable executor.
     pub fn placement(&self, contract: Contract) -> &[KindId] {
         &self.placed[contract as usize].kinds
     }
@@ -1116,6 +1116,17 @@ impl Builder {
     }
 
     pub(crate) fn finish(self) -> DeviceTopology {
+        for executor in &self.topology.executors {
+            if executor.availability == Availability::Available {
+                for contract in Contract::ALL {
+                    assert!(
+                        !executor.paths(contract).is_empty(),
+                        "invariant violated: available executor {} places no kind for {contract:?}",
+                        executor.selector
+                    );
+                }
+            }
+        }
         self.topology
     }
 }

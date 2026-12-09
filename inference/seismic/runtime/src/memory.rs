@@ -547,4 +547,27 @@ mod tests {
             ProcessFootprint::Unobserved,
         );
     }
+
+    /// Regression for #423: opening an Intel Arrow Lake / Arc 140T iGPU under
+    /// non-LLC Mesa ANV (zero `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`
+    /// memory types) must construct `DeviceStores` without panicking on empty
+    /// `Shared` or `Words` placements.
+    #[test]
+    fn device_stores_opens_arrow_lake_anv_without_cached_coherent_memory() {
+        let topology = seismic_topology::fixtures::recorded::arrow_lake_linux();
+        let gpu = PhysicalIdentity::Uuid(seismic_topology::fixtures::uuid(
+            seismic_topology::fixtures::ARROW_LAKE_LINUX_UUID,
+        ));
+        let executor = seismic_topology::fixtures::executor(
+            &topology,
+            seismic_lang::registry::BackendName::Vulkan,
+            &gpu,
+        );
+        let stores: Vec<Arc<dyn Store>> = vec![Arc::new(Tally::unbounded(StoreIdentity::HostRam))];
+        let device_stores = DeviceStores::new(&topology, executor, stores, false);
+        assert_eq!(device_stores.kinds(Contract::DeviceOnly), &[0]);
+        assert_eq!(device_stores.kinds(Contract::Upload), &[1]);
+        assert_eq!(device_stores.kinds(Contract::Shared), &[1]);
+        assert_eq!(device_stores.kinds(Contract::Words), &[1]);
+    }
 }

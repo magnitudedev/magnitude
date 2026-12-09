@@ -188,6 +188,7 @@ mod tests {
             (fixtures::strix_halo_linux_vulkan(), fixtures::RADV_LAYOUT),
             (only(fixtures::strix_halo_windows()), fixtures::STRIX_HALO_WINDOWS_LAYOUT),
             (only(fixtures::lunar_lake()), fixtures::LUNAR_LAKE_LAYOUT),
+            (only(fixtures::arrow_lake_linux()), fixtures::ARROW_LAKE_ANV_LAYOUT),
             (ryzen_igpu, fixtures::RADV_LAYOUT),
             (rtx4070, fixtures::RTX4070_LAYOUT),
             (only(fixtures::a10_8q()), fixtures::A10_8Q_LAYOUT),
