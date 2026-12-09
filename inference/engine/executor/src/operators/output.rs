@@ -227,7 +227,7 @@ pub(crate) fn gated_post_norm_tail<'a, G: GraphDraft + 'a, D: Into<Dim>>(
 /// Project `source` (`[out, inputs]` activation rows) through the
 /// `[outputs, inputs]` output projection `weight` into F32 `[out, outputs]`
 /// rows for a post-norm tail.
-fn project_output_rows<'a, G: GraphDraft + 'a>(
+pub(crate) fn project_output_rows<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     entry: G::Ranged<'a, project_rows::Entry>,
     source: WorkflowTensorRef<'_>,
@@ -372,6 +372,9 @@ pub(crate) fn gated_post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
 pub(crate) enum PostNorm<R = Argument<f64>> {
     Scaled { epsilon: R, scale: R },
     Gated { epsilon: R },
+    /// Project the sublayer output into raw F32 `[out, outputs]` rows without
+    /// applying the post-norm or residual add (for sharded TP before AllReduce).
+    ProjectOnly,
 }
 
 impl<R> Numbers<R> for PostNorm<R> {
@@ -385,6 +388,7 @@ impl<R> Numbers<R> for PostNorm<R> {
             Self::Gated { epsilon } => PostNorm::Gated {
                 epsilon: f(epsilon),
             },
+            Self::ProjectOnly => PostNorm::ProjectOnly,
         }
     }
 }

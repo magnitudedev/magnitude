@@ -1107,7 +1107,7 @@ fn expand<'a, G: GraphDraft + 'a>(
                 ("B", blocks.clone()),
                 ("T", Dim::from(TILE_ROWS)),
                 ("H", shape.expert_hidden.clone()),
-                ("E", shape.experts.clone()),
+                ("E", reads.stacks_rows.clone()),
             ];
             if let Some((into, stored)) = output_into {
                 graph.enqueue(
@@ -1209,6 +1209,7 @@ fn decode_down_norm_unsited<'a, 't, G: GraphDraft + 'a>(
     base_onto: &WorkflowTensor,
     weights: &WorkflowTensor,
     norm_weight: &WorkflowTensor,
+    norm_experts: &Dim,
     norm_epsilon: Argument<f32>,
     rows: &Dim,
     shape: &GeneralRoutedNumbers,
@@ -1238,7 +1239,7 @@ fn decode_down_norm_unsited<'a, 't, G: GraphDraft + 'a>(
                 ("M", rows.clone()),
                 ("H", shape.expert_hidden.clone()),
                 ("K", shape.selected.clone()),
-                ("E", shape.experts.clone()),
+                ("E", norm_experts.clone()),
             ],
             routed_down_norm_combine::WorkflowArgs {
                 base: base_onto.into(),
@@ -1984,6 +1985,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 &base.onto,
                 route_weights.tensor(),
                 norm_weight,
+                &shape.experts,
                 norm_eps.f32(),
                 rows,
                 shape,
@@ -2901,6 +2903,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                                     &base.onto,
                                     &weights_tensor,
                                     norm_weight,
+                                    &shape.experts,
                                     norm_eps,
                                     rows,
                                     shape,
@@ -2910,6 +2913,15 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                         (sequence, routed)
                     }
                     None => {
+                        let resident_norm_experts = if let Some(own) = owned {
+                            if own.rebase {
+                                Dim::from(own.end - own.start)
+                            } else {
+                                shape.experts.clone()
+                            }
+                        } else {
+                            shape.experts.clone()
+                        };
                         let empty_routing = GraphConstant::empty_of(
                             graph,
                             Element::i32(),
@@ -2942,6 +2954,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                             &base.onto,
                             &weights_tensor,
                             norm_weight,
+                            &resident_norm_experts,
                             norm_eps,
                             rows,
                             shape,

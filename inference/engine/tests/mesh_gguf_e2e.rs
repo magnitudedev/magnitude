@@ -7271,7 +7271,7 @@ fn write_synthetic_deepseek41_gguf(
 }
 
 /// Shared P=1 vs P=2 parity + throughput + VRAM harness for synthetic geometry
-/// fixtures (`inkling2`, `deepseek41`, and constrained-VRAM streamed
+/// fixtures (`inkling2`, `deepseek41`, `ergo`, and constrained-VRAM streamed
 /// `MeshExpertBank` MoE).
 #[allow(clippy::too_many_arguments)]
 fn run_synthetic_2gpu_parity_and_bench(
@@ -7286,6 +7286,37 @@ fn run_synthetic_2gpu_parity_and_bench(
     vocab: u64,
     weight_bound: Option<magnitude_executor::WeightBound>,
     require_streamed_misses: bool,
+) {
+    run_synthetic_2gpu_parity_and_bench_with_experts(
+        label,
+        gguf_path,
+        layers,
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        ffn_intermediate,
+        vocab,
+        weight_bound,
+        require_streamed_misses,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_synthetic_2gpu_parity_and_bench_with_experts(
+    label: &str,
+    gguf_path: &std::path::Path,
+    layers: u64,
+    hidden: u64,
+    q_heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    ffn_intermediate: u64,
+    vocab: u64,
+    weight_bound: Option<magnitude_executor::WeightBound>,
+    require_streamed_misses: bool,
+    resident_expert_owned_count: Option<u64>,
 ) {
     let require_multi_gpu = std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1");
     let Some(devices) = open_cuda_devices(false) else {
@@ -7603,8 +7634,15 @@ fn run_synthetic_2gpu_parity_and_bench(
         WorkloadPrior::default(),
     ))
     .expect("solve 2-GPU placement");
-    let sym_placement =
+    let mut sym_placement =
         build_custom_placement(&solved, q_heads, kv_heads, ffn_intermediate, vocab, 0.5);
+    if let Some(experts) = resident_expert_owned_count.filter(|_| weight_bound.is_none()) {
+        let mid = experts / 2;
+        sym_placement.expert_placement = magnitude_cost_model::ExpertPlacement::ExpertOwned {
+            expert_ranges: vec![IndexRange::new(0, mid), IndexRange::new(mid, experts)],
+            shared_owner: Some(0),
+        };
+    }
 
     let mut exec = load_sharded_mesh_executor(
         &resolved.manifest,
@@ -9018,5 +9056,439 @@ fn amd_radv_plus_cpu_mixed_p2_parity_e2e() {
         &reference,
         [vk0, cpu0],
         mixed_devices,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_synthetic_ergo_gguf(
+    path: &std::path::Path,
+    layers: u64,
+    hidden: u64,
+    q_heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    dense_inter: u64,
+    experts: u64,
+    selected: u64,
+    expert_inter: u64,
+    shared_inter: u64,
+    vocab: u64,
+) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+
+    assert!(layers >= 2);
+    assert_eq!(hidden % 256, 0);
+    assert_eq!(dense_inter % 256, 0);
+    assert_eq!(expert_inter % 256, 0);
+    assert_eq!(shared_inter % 256, 0);
+
+    let q2k_bytes = |shape: &[u64]| -> u64 {
+        let total_elems: u64 = shape.iter().product();
+        assert_eq!(
+            total_elems % 256,
+            0,
+            "Q2_K tensor shape {shape:?} not multiple of 256"
+        );
+        (total_elems / 256) * 84
+    };
+    let f32_bytes = |shape: &[u64]| -> u64 { shape.iter().product::<u64>() * 4 };
+
+    // Tensor kinds:
+    // 0 = Q2_K weights
+    // 1 = F32 ones (input/qk/output norms)
+    // 2 = F32 small deterministic (routers / biases)
+    // 3 = F32 varied positive (post-norms / expert & shared output norms ~0.75..1.25)
+    // 4 = F32 varied signed (post_*_res_scale ~-0.6..0.6 for spherical skip + sigmoid)
+    let mut tensors: Vec<(String, Vec<u64>, u8, u64)> = Vec::new();
+    let mut add = |name: String, shape: Vec<u64>, kind: u8| {
+        let nbytes = if kind == 0 {
+            q2k_bytes(&shape)
+        } else {
+            f32_bytes(&shape)
+        };
+        tensors.push((name, shape, kind, nbytes));
+    };
+
+    add("token_embd.weight".into(), vec![vocab, hidden], 0);
+    add("output_norm.weight".into(), vec![hidden], 1);
+    add("output.weight".into(), vec![vocab, hidden], 0);
+
+    for l in 0..layers {
+        add(format!("blk.{l}.attn_norm.weight"), vec![hidden], 1);
+        add(
+            format!("blk.{l}.attn_q.weight"),
+            vec![q_heads * head_dim, hidden],
+            0,
+        );
+        add(format!("blk.{l}.attn_q_norm.weight"), vec![head_dim], 1);
+        add(
+            format!("blk.{l}.attn_k.weight"),
+            vec![kv_heads * head_dim, hidden],
+            0,
+        );
+        add(format!("blk.{l}.attn_k_norm.weight"), vec![head_dim], 1);
+        add(
+            format!("blk.{l}.attn_v.weight"),
+            vec![kv_heads * head_dim, hidden],
+            0,
+        );
+        add(
+            format!("blk.{l}.attn_output.weight"),
+            vec![hidden, q_heads * head_dim],
+            0,
+        );
+        add(format!("blk.{l}.post_attention_norm.weight"), vec![hidden], 3);
+        add(
+            format!("blk.{l}.post_attention_res_scale.weight"),
+            vec![hidden],
+            4,
+        );
+
+        add(format!("blk.{l}.ffn_norm.weight"), vec![hidden], 1);
+        if l == 0 {
+            add(
+                format!("blk.{l}.ffn_up.weight"),
+                vec![dense_inter, hidden],
+                0,
+            );
+            add(
+                format!("blk.{l}.ffn_down.weight"),
+                vec![hidden, dense_inter],
+                0,
+            );
+        } else {
+            add(format!("blk.{l}.ffn_gate_inp.weight"), vec![experts, hidden], 2);
+            add(format!("blk.{l}.exp_probs_b.bias"), vec![experts], 2);
+            add(
+                format!("blk.{l}.ffn_up_exps.rht256.weight"),
+                vec![experts, expert_inter, hidden],
+                0,
+            );
+            add(
+                format!("blk.{l}.ffn_down_exps.rht256.weight"),
+                vec![experts, hidden, expert_inter],
+                0,
+            );
+            add(
+                format!("blk.{l}.ffn_exp_out_norm.weight"),
+                vec![experts, hidden],
+                3,
+            );
+            add(
+                format!("blk.{l}.ffn_up_shexp.weight"),
+                vec![shared_inter, hidden],
+                0,
+            );
+            add(
+                format!("blk.{l}.ffn_down_shexp.weight"),
+                vec![hidden, shared_inter],
+                0,
+            );
+            add(
+                format!("blk.{l}.ffn_shexp_out_norm.weight"),
+                vec![hidden],
+                3,
+            );
+        }
+        add(format!("blk.{l}.post_ffw_norm.weight"), vec![hidden], 3);
+        add(format!("blk.{l}.post_ffw_res_scale.weight"), vec![hidden], 4);
+    }
+
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(buf, v);
+    };
+    let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_u64 = |buf: &mut Vec<u8>, k: &str, v: u64| {
+        push_str(buf, k);
+        buf.extend_from_slice(&10u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_bool = |buf: &mut Vec<u8>, k: &str, v: bool| {
+        push_str(buf, k);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(u8::from(v));
+    };
+    let push_kv_bool_arr = |buf: &mut Vec<u8>, k: &str, vals: &[bool]| {
+        push_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &b in vals {
+            buf.push(u8::from(b));
+        }
+    };
+
+    let kv_count = 35u64;
+    let mut hdr = Vec::with_capacity(4 << 20);
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&kv_count.to_le_bytes());
+
+    push_kv_str(&mut hdr, "general.architecture", "ergo");
+    push_kv_str(&mut hdr, "general.name", "synthetic-ergo-rht256");
+    push_kv_u32(&mut hdr, "ergo.block_count", layers as u32);
+    push_kv_u32(&mut hdr, "ergo.context_length", 4096);
+    push_kv_u32(&mut hdr, "ergo.embedding_length", hidden as u32);
+    push_kv_u32(&mut hdr, "ergo.feed_forward_length", dense_inter as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.head_count", q_heads as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.head_count_kv", kv_heads as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.key_length", head_dim as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.value_length", head_dim as u32);
+    push_kv_f32(&mut hdr, "ergo.attention.layer_norm_rms_epsilon", 1e-6);
+    push_kv_u32(&mut hdr, "ergo.attention.sliding_window", 256);
+    let swa_pattern: Vec<bool> = (0..layers).map(|l| (l + 1) % 4 != 0).collect();
+    push_kv_bool_arr(&mut hdr, "ergo.attention.sliding_window_pattern", &swa_pattern);
+    push_kv_f32(&mut hdr, "ergo.attention.global_scale", 1.15);
+    push_kv_f32(&mut hdr, "ergo.rope.freq_base", 10_000.0);
+    push_kv_u32(&mut hdr, "ergo.rope.dimension_count", head_dim as u32);
+    let layer_is_moe: Vec<bool> = (0..layers).map(|l| l > 0).collect();
+    push_kv_bool_arr(&mut hdr, "ergo.layer_is_moe", &layer_is_moe);
+    push_kv_u32(&mut hdr, "ergo.leading_dense_block_count", 1);
+    push_kv_u32(&mut hdr, "ergo.expert_count", experts as u32);
+    push_kv_u32(&mut hdr, "ergo.expert_used_count", selected as u32);
+    push_kv_u32(&mut hdr, "ergo.expert_feed_forward_length", expert_inter as u32);
+    push_kv_u32(
+        &mut hdr,
+        "ergo.expert_shared_feed_forward_length",
+        shared_inter as u32,
+    );
+    push_kv_f32(&mut hdr, "ergo.expert_weights_scale", 1.0);
+    push_kv_bool(&mut hdr, "ergo.expert_weights_norm", true);
+    push_kv_u32(&mut hdr, "ergo.expert_gating_func", 2);
+    push_kv_u64(&mut hdr, "magnitude.input_basis.version", 1);
+    push_kv_str(&mut hdr, "magnitude.input_basis.kind", "rht256");
+    push_kv_u64(&mut hdr, "magnitude.input_basis.seed", 0x4120_E260);
+
+    // Minimal GPT-2 byte-level vocabulary
+    let mut alphabet: Vec<u8> = Vec::new();
+    for b in 33u8..=126 {
+        alphabet.push(b);
+    }
+    for b in 161u8..=172 {
+        alphabet.push(b);
+    }
+    for b in 174u8..=255 {
+        alphabet.push(b);
+    }
+    let mut codes: Vec<u32> = alphabet.iter().map(|&b| b as u32).collect();
+    let mut next_code = 256u32;
+    for b in 0u8..=255 {
+        if !alphabet.contains(&b) {
+            alphabet.push(b);
+            codes.push(next_code);
+            next_code += 1;
+        }
+    }
+    let mut byte_pieces = vec![String::new(); 256];
+    for (b, code) in alphabet.into_iter().zip(codes) {
+        byte_pieces[b as usize] = char::from_u32(code).unwrap().to_string();
+    }
+    push_kv_str(&mut hdr, "tokenizer.ggml.model", "gpt2");
+    push_kv_str(&mut hdr, "tokenizer.ggml.pre", "qwen35");
+    push_str(&mut hdr, "tokenizer.ggml.tokens");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&vocab.to_le_bytes());
+    for i in 0..vocab {
+        if (i as usize) < 256 {
+            push_str(&mut hdr, &byte_pieces[i as usize]);
+        } else if i + 1 == vocab {
+            push_str(&mut hdr, "<|eos|>");
+        } else {
+            push_str(&mut hdr, &format!("t{i}"));
+        }
+    }
+    push_str(&mut hdr, "tokenizer.ggml.token_type");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&5u32.to_le_bytes());
+    hdr.extend_from_slice(&vocab.to_le_bytes());
+    for i in 0..vocab {
+        let ty: i32 = if i + 1 == vocab { 3 } else { 1 };
+        hdr.extend_from_slice(&ty.to_le_bytes());
+    }
+    push_str(&mut hdr, "tokenizer.ggml.merges");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&0u64.to_le_bytes());
+    push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
+    push_kv_str(&mut hdr, "tokenizer.chat_template", "{{ messages[0].content }}");
+
+    let q2k_type = magnitude_artifacts::gguf::Encoding::Q2K as u32;
+    let f32_type = magnitude_artifacts::gguf::Encoding::F32 as u32;
+    let mut offset = 0u64;
+    for (name, shape, kind, nbytes) in &tensors {
+        push_str(&mut hdr, name);
+        hdr.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for &dim in shape.iter().rev() {
+            hdr.extend_from_slice(&dim.to_le_bytes());
+        }
+        hdr.extend_from_slice(&(if *kind == 0 { q2k_type } else { f32_type }).to_le_bytes());
+        hdr.extend_from_slice(&offset.to_le_bytes());
+        offset = (offset + *nbytes).div_ceil(32) * 32;
+    }
+    let aligned_hdr = hdr.len().div_ceil(32) * 32;
+    hdr.resize(aligned_hdr, 0);
+
+    let file = std::fs::File::create(path)?;
+    let mut w = BufWriter::with_capacity(8 << 20, file);
+    w.write_all(&hdr)?;
+
+    let pattern_blocks = 2048usize;
+    let mut q2k_pattern = vec![0u8; pattern_blocks * 84];
+    let mut rng: u64 = 0x4120_e260_9e37_79b9;
+    for blk in 0..pattern_blocks {
+        let base = blk * 84;
+        for b in 0..16 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            q2k_pattern[base + b] = ((rng >> 56) as u8 & 0x03).max(1);
+        }
+        for b in 16..80 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            q2k_pattern[base + b] = (rng >> 56) as u8;
+        }
+        q2k_pattern[base + 80] = 0x00;
+        q2k_pattern[base + 81] = 0x18;
+        q2k_pattern[base + 82] = 0x00;
+        q2k_pattern[base + 83] = 0x00;
+    }
+
+    let f32_ones: Vec<u8> = (0..16384).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+    let mut f32_small = Vec::with_capacity(65536 * 4);
+    let mut f32_pos_varied = Vec::with_capacity(65536 * 4);
+    let mut f32_signed_varied = Vec::with_capacity(65536 * 4);
+    for _ in 0..65536 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let u = ((rng >> 40) as f32) / ((1u64 << 24) as f32);
+        f32_small.extend_from_slice(&((u - 0.5) * 0.02).to_le_bytes());
+        f32_pos_varied.extend_from_slice(&(0.75 + u * 0.5).to_le_bytes());
+        f32_signed_varied.extend_from_slice(&((u - 0.5) * 1.2).to_le_bytes());
+    }
+    let pad_zeros = [0u8; 32];
+
+    for (_, _, kind, nbytes) in &tensors {
+        let mut remaining = *nbytes as usize;
+        let src: &[u8] = match kind {
+            0 => &q2k_pattern,
+            1 => &f32_ones,
+            2 => &f32_small,
+            3 => &f32_pos_varied,
+            _ => &f32_signed_varied,
+        };
+        while remaining > 0 {
+            let chunk = remaining.min(src.len());
+            w.write_all(&src[..chunk])?;
+            remaining -= chunk;
+        }
+        let rem = (*nbytes % 32) as usize;
+        if rem != 0 {
+            w.write_all(&pad_zeros[..32 - rem])?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// Issue #412 E2E hardware proof (Part 1): Ergo (`GatedPostNorm` + `rht256` +
+/// `ffn_exp_out_norm` + `ffn_shexp_out_norm` + local SWA + global NoPE +
+/// leading dense layer) in **resident `ExpertOwned`** P=2 vs P=1 parity
+/// (including 2-microbatch pipelined 128-row prefill).
+#[test]
+fn ergo_gated_post_norm_rht256_2gpu_resident_expert_owned_e2e() {
+    let gguf_path = std::env::temp_dir().join(format!(
+        "magnitude-ergo-resident-2gpu-{}.gguf",
+        std::process::id()
+    ));
+    let _cleanup = TempGgufCleanup(Some(gguf_path.clone()));
+    let (layers, hidden, q_heads, kv_heads, head_dim, dense_inter, experts, selected, expert_inter, shared_inter, vocab) =
+        (4, 1024, 8, 2, 128, 1024, 16, 4, 512, 512, 1024);
+    write_synthetic_ergo_gguf(
+        &gguf_path,
+        layers,
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dense_inter,
+        experts,
+        selected,
+        expert_inter,
+        shared_inter,
+        vocab,
+    )
+    .expect("write synthetic Ergo GGUF");
+    run_synthetic_2gpu_parity_and_bench_with_experts(
+        "Ergo GatedPostNorm+Rht256 Resident ExpertOwned",
+        &gguf_path,
+        layers,
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dense_inter,
+        vocab,
+        None,
+        false,
+        Some(experts),
+    );
+}
+
+/// Issue #412 E2E hardware proof (Part 2): Ergo (`GatedPostNorm` + `rht256` +
+/// `ffn_exp_out_norm` + `ffn_shexp_out_norm` + local SWA + global NoPE +
+/// leading dense layer) in **streamed `MeshExpertBank` Disjoint EP** P=2 vs P=1
+/// parity with forced host misses, `StepRoute::Grouped`, and decode-tail chunking.
+#[test]
+fn ergo_gated_post_norm_rht256_2gpu_streamed_bank_e2e() {
+    let gguf_path = std::env::temp_dir().join(format!(
+        "magnitude-ergo-streamed-2gpu-{}.gguf",
+        std::process::id()
+    ));
+    let _cleanup = TempGgufCleanup(Some(gguf_path.clone()));
+    let (layers, hidden, q_heads, kv_heads, head_dim, dense_inter, experts, selected, expert_inter, shared_inter, vocab) =
+        (4, 1024, 8, 2, 128, 1024, 96, 8, 768, 512, 1024);
+    write_synthetic_ergo_gguf(
+        &gguf_path,
+        layers,
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dense_inter,
+        experts,
+        selected,
+        expert_inter,
+        shared_inter,
+        vocab,
+    )
+    .expect("write synthetic streamed Ergo GGUF");
+    let tight_cap = magnitude_executor::WeightBound::Room(64 << 20);
+    run_synthetic_2gpu_parity_and_bench_with_experts(
+        "Ergo GatedPostNorm+Rht256 Streamed MeshExpertBank",
+        &gguf_path,
+        layers,
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dense_inter,
+        vocab,
+        Some(tight_cap),
+        true,
+        None,
     );
 }

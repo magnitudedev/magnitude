@@ -7,7 +7,10 @@
 //! gathers its rows through `out_rows`; a block that advances every row binds
 //! the identity table as a graph constant, so no run uploads it.
 
-use crate::operators::output::{CheckedTailEntries, PostNorm, PostNormShape, TailEntries, gated_post_norm, post_norm};
+use crate::operators::output::{
+    CheckedTailEntries, GatedPostNormEntries, PostNorm, PostNormEntries, PostNormShape,
+    TailEntries, gated_post_norm, post_norm, project_output_rows,
+};
 use crate::operators::routed::graph::ExpansionEntry;
 use crate::operators::routed::{Expansion, ExpansionForm};
 use crate::operators::{Join, SublayerInput, scalar};
@@ -295,6 +298,19 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
                 epsilon.f32(),
             )?
         }
+        (
+            TailEntries::PostNorm(PostNormEntries { project, .. })
+            | TailEntries::GatedPostNorm(GatedPostNormEntries { project, .. }),
+            Some(PostNorm::ProjectOnly),
+        ) => project_output_rows(
+            graph,
+            project,
+            (&product).into(),
+            &down,
+            rows,
+            &numbers.features,
+            &numbers.hidden,
+        )?,
         _ => return Err("dense output entries disagree with its post-norm tail".into()),
     };
     constants.push(out_rows);

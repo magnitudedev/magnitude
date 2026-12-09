@@ -100,12 +100,17 @@ use std::time::Instant;
 
 /// Returns `Some(label)` when `output` is a decoder sublayer output form not
 /// yet supported by [`ShardedMeshExecutor`].
+///
+/// All decoder output forms (`Residual`, `Scatter`, `BlockCommit`, `PostNorm`,
+/// `ScaledPostNorm`, `GatedPostNorm`) are supported by [`ShardedMeshExecutor`].
 pub const fn sharded_mesh_unsupported_output_form_for(output: &OutputForm) -> Option<&'static str> {
     match output {
-        OutputForm::Residual | OutputForm::Scatter | OutputForm::BlockCommit => None,
-        OutputForm::PostNorm(_) => Some("PostNorm"),
-        OutputForm::ScaledPostNorm { .. } => Some("ScaledPostNorm"),
-        OutputForm::GatedPostNorm { .. } => Some("GatedPostNorm"),
+        OutputForm::Residual
+        | OutputForm::Scatter
+        | OutputForm::BlockCommit
+        | OutputForm::PostNorm(_)
+        | OutputForm::ScaledPostNorm { .. }
+        | OutputForm::GatedPostNorm { .. } => None,
     }
 }
 
@@ -117,6 +122,9 @@ pub fn sharded_mesh_unsupported_feature(definition: &ModelDefinition) -> Option<
     use magnitude_family_contracts::{
         HistoryReads, HistoryRows, HyperConnectionMixing, ResidualForm, RowProducer,
     };
+    if definition.decoder.entry.per_layer.is_some() {
+        return Some("PerLayerEmbedding");
+    }
     let is_hyper = match &definition.decoder.residual {
         ResidualForm::HyperConnections(hc) => {
             if matches!(hc.mixing, HyperConnectionMixing::LowRankGated { .. }) {
@@ -133,8 +141,13 @@ pub fn sharded_mesh_unsupported_feature(definition: &ModelDefinition) -> Option<
             }
             match &sublayer.op {
                 Operator::Parallel(_) => return Some("ParallelSublayer"),
+                Operator::ShortConv(_) => return Some("ShortConv"),
+                Operator::StateSpace(_) => return Some("StateSpace"),
                 Operator::GatedDelta(_) if is_hyper => {
                     return Some("HyperConnections(GatedDelta)");
+                }
+                Operator::GatedDelta(_) if !matches!(sublayer.output, OutputForm::Residual) => {
+                    return Some("PostNorm(GatedDelta)");
                 }
                 Operator::Attention(attn) => {
                     if attn.history.iter().any(|h| {
@@ -359,6 +372,9 @@ fn shard_operator(
                         }
                     }
                     routed.expert_down.shape[0] = new_e;
+                    if let Some(norm) = &mut routed.expert_output_norm {
+                        norm.weight.shape[0] = new_e;
+                    }
                 } else if !exp.streamed_bank {
                     let new_f = exp.intermediate.len();
                     routed.intermediate = new_f;
@@ -798,6 +814,22 @@ fn make_shared_slot(
     }
 }
 
+fn materialize_post_norm(
+    pn: ShardedPostNormGraph<()>,
+    charges: &Charges,
+    arena: &seismic::NativeExecutionArena,
+) -> Result<ShardedPostNormGraph, String> {
+    let slot = make_shared_slot(&pn.plan, charges, arena, "post norm")?;
+    Ok(ShardedPostNormGraph {
+        plan: pn.plan,
+        bound: pn.bound,
+        slot,
+        outputs: pn.outputs,
+        residual_in: pn.residual_in,
+        residual_out: pn.residual_out,
+    })
+}
+
 fn materialize_hc_join(
     j: ShardedHcJoinGraph<()>,
     charges: &Charges,
@@ -855,10 +887,18 @@ fn materialize_row_class_slots(
     }
     for layer in &layers {
         match &layer.mixer {
-            ShardedMixerGraph::Attention { plan, hc_join, .. } => {
+            ShardedMixerGraph::Attention {
+                plan,
+                hc_join,
+                post_norm,
+                ..
+            } => {
                 max_ws = max_ws.max(shared_workspace_requirement(plan));
                 if let Some(j) = hc_join {
                     max_ws = max_ws.max(shared_workspace_requirement(&j.plan));
+                }
+                if let Some(pn) = post_norm {
+                    max_ws = max_ws.max(shared_workspace_requirement(&pn.plan));
                 }
             }
             ShardedMixerGraph::Recurrent { plan, .. } => {
@@ -873,6 +913,9 @@ fn materialize_row_class_slots(
                     if let Some(j) = &w.hc_join {
                         max_ws = max_ws.max(shared_workspace_requirement(&j.plan));
                     }
+                    if let Some(pn) = &w.post_norm {
+                        max_ws = max_ws.max(shared_workspace_requirement(&pn.plan));
+                    }
                 }
                 ShardedFfnGraph::GroupedStreamed(g) => {
                     max_ws = max_ws
@@ -882,6 +925,9 @@ fn materialize_row_class_slots(
                         .max(shared_workspace_requirement(&g.combine.plan));
                     if let Some(j) = &g.hc_join {
                         max_ws = max_ws.max(shared_workspace_requirement(&j.plan));
+                    }
+                    if let Some(pn) = &g.post_norm {
+                        max_ws = max_ws.max(shared_workspace_requirement(&pn.plan));
                     }
                 }
             }
@@ -944,6 +990,7 @@ fn materialize_row_class_slots(
                 join_out,
                 pre_out,
                 hc_join,
+                post_norm,
             } => {
                 let slot = make_shared_slot(
                     &plan,
@@ -953,6 +1000,9 @@ fn materialize_row_class_slots(
                 )?;
                 let hc_join = hc_join
                     .map(|j| materialize_hc_join(j, charges, &workspace_arena))
+                    .transpose()?;
+                let post_norm = post_norm
+                    .map(|pn| materialize_post_norm(pn, charges, &workspace_arena))
                     .transpose()?;
                 ShardedMixerGraph::Attention {
                     block_index,
@@ -968,6 +1018,7 @@ fn materialize_row_class_slots(
                     join_out,
                     pre_out,
                     hc_join,
+                    post_norm,
                 }
             }
             ShardedMixerGraph::Recurrent {
@@ -1016,6 +1067,10 @@ fn materialize_row_class_slots(
                     .hc_join
                     .map(|j| materialize_hc_join(j, charges, &workspace_arena))
                     .transpose()?;
+                let post_norm = w
+                    .post_norm
+                    .map(|pn| materialize_post_norm(pn, charges, &workspace_arena))
+                    .transpose()?;
                 Some(ShardedFfnGraph::Whole(Box::new(ShardedWholeFfn {
                     plan: w.plan,
                     bound: w.bound,
@@ -1027,6 +1082,7 @@ fn materialize_row_class_slots(
                     join_out: w.join_out,
                     pre_out: w.pre_out,
                     hc_join,
+                    post_norm,
                     bank_ports: w.bank_ports,
                     router_probe: w.router_probe,
                     sharded: w.sharded,
@@ -1062,6 +1118,10 @@ fn materialize_row_class_slots(
                     .hc_join
                     .map(|j| materialize_hc_join(j, charges, &workspace_arena))
                     .transpose()?;
+                let post_norm = g
+                    .post_norm
+                    .map(|pn| materialize_post_norm(pn, charges, &workspace_arena))
+                    .transpose()?;
                 Some(ShardedFfnGraph::GroupedStreamed(Box::new(
                     ShardedGroupedStreamedFfn {
                         layer_index: g.layer_index,
@@ -1082,6 +1142,7 @@ fn materialize_row_class_slots(
                         split_extents: g.split_extents,
                         split_view: g.split_view,
                         hc_join,
+                        post_norm,
                         sharded: g.sharded,
                     },
                 )))
@@ -1204,6 +1265,70 @@ impl ShardedHcWidenGraph {
 /// Replicated post-AllReduce graph for one `ResidualForm::HyperConnections`
 /// sublayer: joins the AllReduced `[M, H]` partial into `[M, S * H]` streams
 /// via `stream_join` and zeroes `reduced_buf` for the next sublayer.
+/// Post-AllReduce sublayer tail graph for `OutputForm::PostNorm`,
+/// `OutputForm::ScaledPostNorm`, and `OutputForm::GatedPostNorm`.
+///
+/// Reads the cross-rank AllReduced `[M, H]` F32 projection (statically bound
+/// to `hc_reduced_buf`) and the dynamic `[M, H]` F32 `residual_in`, applies
+/// `post_norm_residual` or `gated_post_norm_residual`, and exports the updated
+/// `[M, H]` F32 residual.
+struct ShardedPostNormGraph<S = NativeGraphSlot> {
+    plan: NativeGraphPlan,
+    bound: BoundNativeGraphPlan,
+    slot: S,
+    outputs: Option<NativeGraphOutputs>,
+    residual_in: NativePort,
+    residual_out: WorkflowTensor,
+}
+
+impl ShardedPostNormGraph {
+    fn recycle(&mut self) -> Result<(), String> {
+        recycle_outputs(&mut self.outputs, &self.plan)
+    }
+}
+
+enum PostNormTailKernel<'a> {
+    PostNorm(&'a seismic::NativeKernel<magnitude_kernels::post_norm_residual::Entry>),
+    GatedPostNorm(&'a seismic::NativeKernel<magnitude_kernels::gated_post_norm_residual::Entry>),
+}
+
+fn queue_post_norm(
+    charges: &Charges,
+    post_norm: &mut ShardedPostNormGraph,
+    residual_in: &Tensor,
+    seq: &mut NativeGraphSequence,
+    label: &str,
+) -> Result<Tensor, String> {
+    let mut b = post_norm.bound.bindings();
+    b.set(charges, &post_norm.residual_in, residual_in)
+        .map_err(|e| format!("bind {label} residual: {e}"))?;
+    let os = post_norm.outputs.take().expect("post_norm outputs");
+    let out = post_norm
+        .slot
+        .attach(b, os)
+        .map_err(|e| format!("attach {label}: {e}"))?
+        .queue(seq)
+        .map_err(|e| format!("queue {label}: {e}"))?;
+    let next_res = out
+        .exported(&post_norm.residual_out)
+        .ok_or_else(|| format!("{label} did not export residual"))?;
+    post_norm.outputs = Some(out);
+    Ok(next_res)
+}
+
+fn decoder_has_post_norm(decoder: &Decoder) -> bool {
+    decoder.blocks.iter().any(|block| {
+        block.sublayers.iter().any(|sub| {
+            matches!(
+                sub.output,
+                OutputForm::PostNorm(_)
+                    | OutputForm::ScaledPostNorm { .. }
+                    | OutputForm::GatedPostNorm { .. }
+            )
+        })
+    })
+}
+
 struct ShardedHcJoinGraph<S = NativeGraphSlot> {
     plan: NativeGraphPlan,
     bound: BoundNativeGraphPlan,
@@ -1463,6 +1588,7 @@ enum ShardedMixerGraph<S = NativeGraphSlot> {
         join_out: Option<WorkflowTensor>,
         pre_out: Option<WorkflowTensor>,
         hc_join: Option<ShardedHcJoinGraph<S>>,
+        post_norm: Option<ShardedPostNormGraph<S>>,
     },
     /// GatedDelta recurrent mixer: when `sharded == true`, sums onto zeros and
     /// reduces across ranks via `AllReduce + residual add`; when `sharded == false`,
@@ -1492,17 +1618,38 @@ impl ShardedMixerGraph {
         )
     }
 
+    fn has_post_norm(&self) -> bool {
+        matches!(
+            self,
+            Self::Attention {
+                post_norm: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn post_norm_mut(&mut self) -> Option<&mut ShardedPostNormGraph> {
+        match self {
+            Self::Attention { post_norm, .. } => post_norm.as_mut(),
+            Self::Recurrent { .. } | Self::BlockAttention => None,
+        }
+    }
+
     fn recycle(&mut self) -> Result<(), String> {
         match self {
             Self::Attention {
                 plan,
                 outputs,
                 hc_join,
+                post_norm,
                 ..
             } => {
                 recycle_outputs(outputs, plan)?;
                 if let Some(j) = hc_join {
                     j.recycle()?;
+                }
+                if let Some(pn) = post_norm {
+                    pn.recycle()?;
                 }
                 Ok(())
             }
@@ -1526,6 +1673,7 @@ struct ShardedWholeFfn<S = NativeGraphSlot> {
     join_out: Option<WorkflowTensor>,
     pre_out: Option<WorkflowTensor>,
     hc_join: Option<ShardedHcJoinGraph<S>>,
+    post_norm: Option<ShardedPostNormGraph<S>>,
     bank_ports: Option<ShardedBankPorts>,
     router_probe: Option<ShardedFfnRouterProbe>,
     /// `true` iff this FFN sublayer is TP-sharded or EP-streamed across ranks
@@ -1568,6 +1716,7 @@ struct ShardedGroupedStreamedFfn<S = NativeGraphSlot> {
     split_extents: SplitValues<Extents>,
     split_view: Option<SplitValues<Tensor>>,
     hc_join: Option<ShardedHcJoinGraph<S>>,
+    post_norm: Option<ShardedPostNormGraph<S>>,
     sharded: bool,
 }
 
@@ -1598,6 +1747,24 @@ impl ShardedFfnGraph {
         }
     }
 
+    fn post_norm(&self) -> Option<&ShardedPostNormGraph> {
+        match self {
+            Self::Whole(w) => w.post_norm.as_ref(),
+            Self::GroupedStreamed(g) => g.post_norm.as_ref(),
+        }
+    }
+
+    fn post_norm_mut(&mut self) -> Option<&mut ShardedPostNormGraph> {
+        match self {
+            Self::Whole(w) => w.post_norm.as_mut(),
+            Self::GroupedStreamed(g) => g.post_norm.as_mut(),
+        }
+    }
+
+    fn has_post_norm(&self) -> bool {
+        self.post_norm().is_some()
+    }
+
     fn recorded_launches(&self) -> u64 {
         match self {
             Self::Whole(w) => w.plan.recorded().launches,
@@ -1617,6 +1784,9 @@ impl ShardedFfnGraph {
                 if let Some(j) = &mut w.hc_join {
                     j.recycle()?;
                 }
+                if let Some(pn) = &mut w.post_norm {
+                    pn.recycle()?;
+                }
                 Ok(())
             }
             Self::GroupedStreamed(g) => {
@@ -1626,6 +1796,9 @@ impl ShardedFfnGraph {
                 recycle_outputs(&mut g.combine.outputs, &g.combine.plan)?;
                 if let Some(j) = &mut g.hc_join {
                     j.recycle()?;
+                }
+                if let Some(pn) = &mut g.post_norm {
+                    pn.recycle()?;
                 }
                 Ok(())
             }
@@ -4991,6 +5164,39 @@ impl ShardedRank {
         }
     }
 
+    fn queue_pipelined_post_norm(
+        &mut self,
+        bank_b: bool,
+        layer_idx: usize,
+        is_ffn: bool,
+        residual_in: &Tensor,
+        seq: &mut NativeGraphSequence,
+    ) -> Result<Option<Tensor>, String> {
+        let charges = &self.charges;
+        let g = self
+            .pipelined_banks
+            .as_mut()
+            .expect("pipelined banks ensured")
+            .bank_mut(bank_b);
+        let pn_opt = if is_ffn {
+            g.layers[layer_idx]
+                .ffn
+                .as_mut()
+                .and_then(ShardedFfnGraph::post_norm_mut)
+        } else {
+            g.layers[layer_idx].mixer.post_norm_mut()
+        };
+        let Some(pn_g) = pn_opt else {
+            return Ok(None);
+        };
+        let label = if is_ffn {
+            "ffn post_norm"
+        } else {
+            "attn post_norm"
+        };
+        queue_post_norm(charges, pn_g, residual_in, seq, label).map(Some)
+    }
+
     fn queue_pipelined_hc_join(
         &mut self,
         bank_b: bool,
@@ -5312,7 +5518,14 @@ impl ShardedRank {
                     bank_dep[1] = exit_b_done;
                 }
             } else {
-                let hc_dsts: [u64; 2] = if is_hc {
+                let has_reduced_buf = self
+                    .pipelined_banks
+                    .as_ref()
+                    .expect("pipelined banks ensured")
+                    .bank_a
+                    .hc_reduced_buf
+                    .is_some();
+                let hc_dsts: [u64; 2] = if has_reduced_buf {
                     let banks = self
                         .pipelined_banks
                         .as_ref()
@@ -5337,14 +5550,32 @@ impl ShardedRank {
                 } else {
                     [0, 0]
                 };
-                let mixer_ar_mode = mixer_reduce_mode(&self.definition.decoder, is_hc);
-                let ffn_ar_mode = if is_hc {
-                    seismic_collectives::ReduceWriteMode::OverwriteDst
-                } else {
-                    seismic_collectives::ReduceWriteMode::AddResidual
-                };
 
                 for layer_idx in 0..num_layers {
+                    let (mixer_has_pn, ffn_has_pn) = {
+                        let l0 = &self
+                            .pipelined_banks
+                            .as_ref()
+                            .expect("pipelined banks ensured")
+                            .bank_a
+                            .layers[layer_idx];
+                        (
+                            l0.mixer.has_post_norm(),
+                            l0.ffn.as_ref().is_some_and(ShardedFfnGraph::has_post_norm),
+                        )
+                    };
+                    let mixer_overwrite = is_hc || mixer_has_pn;
+                    let mixer_ar_mode = if mixer_has_pn {
+                        seismic_collectives::ReduceWriteMode::OverwriteDst
+                    } else {
+                        mixer_reduce_mode(&self.definition.decoder, is_hc)
+                    };
+                    let ffn_overwrite = is_hc || ffn_has_pn;
+                    let ffn_ar_mode = if ffn_overwrite {
+                        seismic_collectives::ReduceWriteMode::OverwriteDst
+                    } else {
+                        seismic_collectives::ReduceWriteMode::AddResidual
+                    };
                     // Mixer A (then B) + Copy-Engine AR.
                     let mut mixer_joins: [Option<Tensor>; 2] = [None, None];
                     let mut mixer_nodes: [Option<seismic::DagNode>; 2] = [None, None];
@@ -5368,7 +5599,7 @@ impl ShardedRank {
                         mixer_nodes[b_ord] = Some(mixer_done);
                         if sharded {
                             let partial_ptr = out_t.device_address();
-                            let dst_ptr = if is_hc {
+                            let dst_ptr = if mixer_overwrite {
                                 hc_dsts[b_ord]
                             } else {
                                 residual[b_ord].as_ref().expect("residual").device_address()
@@ -5389,7 +5620,7 @@ impl ShardedRank {
                         }
                     }
 
-                    // FFN A (then B): optional attn hc_join -> ffn -> Copy-Engine AR -> optional ffn hc_join.
+                    // FFN A (then B): optional attn hc_join/post_norm -> ffn -> Copy-Engine AR -> optional ffn hc_join/post_norm.
                     let mut dummy_captures = Vec::new();
                     for b_ord in 0..num_banks {
                         let bank_b = b_ord == 1;
@@ -5413,6 +5644,23 @@ impl ShardedRank {
                             }
                             ffn_dep = join_done;
                             bank_dep[b_ord] = join_done;
+                        } else if mixer_has_pn {
+                            let res_in = residual[b_ord].as_ref().expect("residual").clone();
+                            let (pn_opt, pn_done) = seq.dag_run(&[ffn_dep], |s| {
+                                self.queue_pipelined_post_norm(
+                                    bank_b,
+                                    layer_idx,
+                                    false,
+                                    &res_in,
+                                    s,
+                                )
+                            })?;
+                            if let Some(next_res) = pn_opt {
+                                retained.push(next_res.clone());
+                                residual[b_ord] = Some(next_res);
+                            }
+                            ffn_dep = pn_done;
+                            bank_dep[b_ord] = pn_done;
                         }
                         let has_ffn = self
                             .pipelined_banks
@@ -5450,7 +5698,7 @@ impl ShardedRank {
                         }
                         if ffn_out.sharded {
                             let partial_ptr = ffn_out.output.device_address();
-                            let dst_ptr = if is_hc {
+                            let dst_ptr = if ffn_overwrite {
                                 hc_dsts[b_ord]
                             } else {
                                 residual[b_ord].as_ref().expect("residual").device_address()
@@ -5482,6 +5730,22 @@ impl ShardedRank {
                                     residual[b_ord] = Some(next_res);
                                 }
                                 bank_dep[b_ord] = join_done;
+                            } else if ffn_has_pn {
+                                let res_in = residual[b_ord].as_ref().expect("residual").clone();
+                                let (pn_opt, pn_done) = seq.dag_run(&[ar_done], |s| {
+                                    self.queue_pipelined_post_norm(
+                                        bank_b,
+                                        layer_idx,
+                                        true,
+                                        &res_in,
+                                        s,
+                                    )
+                                })?;
+                                if let Some(next_res) = pn_opt {
+                                    retained.push(next_res.clone());
+                                    residual[b_ord] = Some(next_res);
+                                }
+                                bank_dep[b_ord] = pn_done;
                             } else {
                                 bank_dep[b_ord] = ar_done;
                             }
@@ -5708,6 +5972,116 @@ impl ShardedRank {
             hidden_in,
             streams_out,
             initial_pre,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_post_norm_graph(
+        &self,
+        graph_charges: &Charges,
+        tail_kernel: PostNormTailKernel<'_>,
+        output_form: &OutputForm,
+        scale: f32,
+        planned: &(impl PlannedWeights + ?Sized),
+        scope: WeightScope,
+        reduced_buf: &Tensor,
+        rows: u64,
+        hidden: u64,
+        submission: SubmissionMode,
+        family_constants: &FamilyConstants,
+        const_cache: &mut ConstantTensors,
+        all_constants: &mut Vec<Tensor>,
+    ) -> Result<ShardedPostNormGraph<()>, String> {
+        let mut g = self.device.native_graph();
+        let rows_dim = Dim::from(rows);
+        let hidden_dim = Dim::from(hidden);
+        let residual_in = GraphDraft::port(&mut g, Element::f32(), &[&rows_dim, &hidden_dim])
+            .map_err(|e| e.to_string())?;
+        let reduced_in = GraphDraft::port(&mut g, Element::f32(), &[&rows_dim, &hidden_dim])
+            .map_err(|e| e.to_string())?;
+        let mut w_ports = Vec::new();
+        let mut consts = Vec::new();
+        let out_rows = GraphConstant::row_identity(&mut g, rows_dim, Some("M"))
+            .map_err(|e| format!("post_norm out_rows: {e}"))?;
+        let norm_w = crate::programs::native_target_graph::weight(
+            &mut g,
+            planned,
+            scope,
+            WeightKind::PostNorm,
+            &mut w_ports,
+        )
+        .map_err(|e| format!("post_norm weight: {e}"))?;
+        let residual_out = match (tail_kernel, output_form) {
+            (
+                PostNormTailKernel::PostNorm(entry),
+                OutputForm::PostNorm(norm) | OutputForm::ScaledPostNorm { norm, .. },
+            ) => operators::output::post_norm_tail(
+                &mut g,
+                entry,
+                residual_in.tensor(),
+                reduced_in.tensor(),
+                &norm_w,
+                out_rows.port().tensor(),
+                rows,
+                rows,
+                hidden,
+                seismic::Argument::from(norm.epsilon as f32),
+                seismic::Argument::from(scale),
+            )
+            .map_err(|e| format!("post_norm graph: {e}"))?,
+            (PostNormTailKernel::GatedPostNorm(entry), OutputForm::GatedPostNorm { norm, .. }) => {
+                let gate_w = crate::programs::native_target_graph::weight(
+                    &mut g,
+                    planned,
+                    scope,
+                    WeightKind::ResidualScale,
+                    &mut w_ports,
+                )
+                .map_err(|e| format!("gated post_norm residual_scale weight: {e}"))?;
+                operators::output::gated_post_norm_tail(
+                    &mut g,
+                    entry,
+                    residual_in.tensor(),
+                    reduced_in.tensor(),
+                    &norm_w,
+                    &gate_w,
+                    out_rows.port().tensor(),
+                    rows,
+                    rows,
+                    hidden,
+                    seismic::Argument::from(norm.epsilon as f32),
+                )
+                .map_err(|e| format!("gated post_norm graph: {e}"))?
+            }
+            _ => return Err("post_norm kernel disagrees with sublayer OutputForm".into()),
+        };
+        consts.push(out_rows);
+        g.export(&residual_out).map_err(|e| e.to_string())?;
+        let plan =
+            seal_plan_with_mode(g, submission).map_err(|e| format!("seal post_norm: {e}"))?;
+        let mut fixed: Vec<(&NativePort, Tensor)> = Vec::new();
+        fixed.push((&reduced_in, reduced_buf.clone()));
+        for (wp, np) in &w_ports {
+            fixed.push((np, bind_weight_port(&self.resident, wp)?));
+        }
+        for c in &mut consts {
+            family_constants.share(c);
+            let t = const_cache.tensor(c)?;
+            fixed.push((c.port(), t.clone()));
+            all_constants.push(t);
+        }
+        let fixed_refs: Vec<(&NativePort, &Tensor)> = fixed.iter().map(|(p, t)| (*p, t)).collect();
+        let bound = plan
+            .bind_static(graph_charges, &fixed_refs)
+            .map_err(|e| format!("bind post_norm: {e}"))?;
+        let outputs = make_reusable_outputs(&plan, graph_charges)?;
+        Ok(ShardedPostNormGraph {
+            plan,
+            bound,
+            slot: (),
+            outputs: Some(outputs),
+            residual_in,
+            residual_out,
         })
     }
 
@@ -6076,9 +6450,10 @@ impl ShardedRank {
         };
 
         // 2. Optional HyperConnections widening (`[M, H] -> [M, S * H]`) and
-        //    shared `[M, H]` AllReduce target buffer.
+        //    shared `[M, H]` AllReduce target buffer (for HyperConnections or PostNorm).
         let streams_geom = self.streams;
-        let hc_reduced_buf = if streams_geom.is_some() {
+        let has_post_norm = decoder_has_post_norm(decoder);
+        let hc_reduced_buf = if streams_geom.is_some() || has_post_norm {
             Some(
                 Tensor::zeros(&graph_charges, Element::f32(), &[rows, hidden])
                     .map_err(|e| e.to_string())?,
@@ -6160,6 +6535,14 @@ impl ShardedRank {
                             layer_hist.domain.0
                         )
                     })?;
+                    let mixer_post_norm =
+                        operators::block::post_norm(&paired.mixer_output, block_handle.output_scales.mixer);
+                    let attn_sharded = self.attention_sharded;
+                    let attn_post_norm = if attn_sharded && mixer_post_norm.is_some() {
+                        Some(operators::output::PostNorm::ProjectOnly)
+                    } else {
+                        mixer_post_norm
+                    };
                     let (attn_topo, attn_nums) = attention_split(&AttentionSite {
                         rows,
                         segments,
@@ -6172,7 +6555,7 @@ impl ShardedRank {
                         epsilon: paired.epsilon() as f32,
                         head_epsilon: attention::head_norm_epsilon(attn_op, paired.epsilon())
                             .map_err(|e| e.to_string())? as f32,
-                        post_norm: None,
+                        post_norm: attn_post_norm,
                         activation: activation(decoder),
                         inject_only: false,
                         causal_cache: true,
@@ -6264,7 +6647,6 @@ impl ShardedRank {
                             let tensor = port.tensor().clone();
                             (port, None, tensor, None, None, None)
                         };
-                    let attn_sharded = self.attention_sharded;
                     let mut m_join_out = m_join_out;
                     let (m_zeros_opt, m_join, m_hc_extract) = if let (Some(geom), Some(s_kernels)) =
                         (streams_geom, block_handle.streams.as_ref())
@@ -6303,7 +6685,7 @@ impl ShardedRank {
                             let join = Join::streams(&geom.numbers(), join_vals, None);
                             (None, join, None)
                         }
-                    } else if attn_sharded {
+                    } else if attn_sharded && mixer_post_norm.is_none() {
                         let zeros = GraphConstant::row_zeros(
                             &mut m_graph,
                             Element::f32(),
@@ -6315,6 +6697,38 @@ impl ShardedRank {
                         (Some(zeros), Join::single(None).unrounded(), None)
                     } else {
                         (None, Join::single(None), None)
+                    };
+                    let m_post_norm = if attn_sharded && mixer_post_norm.is_some() {
+                        let tail_kernel = match &attn_kernels.output {
+                            crate::native::SublayerOutput::PostNorm(k) => {
+                                PostNormTailKernel::PostNorm(&k.residual)
+                            }
+                            crate::native::SublayerOutput::GatedPostNorm(k) => {
+                                PostNormTailKernel::GatedPostNorm(&k.residual)
+                            }
+                            crate::native::SublayerOutput::Residual(_) => {
+                                return Err(format!(
+                                    "block {block_idx}: attention output kernel disagrees with post-norm OutputForm"
+                                ));
+                            }
+                        };
+                        Some(self.build_post_norm_graph(
+                            &graph_charges,
+                            tail_kernel,
+                            &paired.mixer_output,
+                            block_handle.output_scales.mixer,
+                            planned,
+                            mixer_scope,
+                            hc_reduced_buf.as_ref().expect("reduced_buf for post_norm"),
+                            rows,
+                            hidden,
+                            submission,
+                            &family_constants,
+                            &mut const_cache,
+                            &mut all_constants,
+                        )?)
+                    } else {
+                        None
                     };
                     let m_topo = constant_reals(attn_topo).tables(Table::from);
                     let m_nums = constant(attn_nums);
@@ -6424,6 +6838,7 @@ impl ShardedRank {
                         join_out: m_join_out,
                         pre_out: m_pre_out,
                         hc_join: m_hc_join,
+                        post_norm: m_post_norm,
                     }
                 }
                 (operators::Mixer::GatedDelta(delta_op), AttestedMixer::Recurrent(rec_kernels)) => {
@@ -7331,6 +7746,51 @@ impl ShardedRank {
                         } else {
                             None
                         };
+                        let ffn_post_norm = operators::block::post_norm(
+                            &ffn_sub.output,
+                            block_handle.output_scales.feed_forward,
+                        );
+                        let post_norm = if ffn_post_norm.is_some() {
+                            let tail_kernel = match ffn_kernels {
+                                AttestedFeedForward::GeneralRouted(gen_kernels) => {
+                                    match &gen_kernels.tail {
+                                        Some(crate::native::GeneralRoutedTailKernel::PostNorm(k)) => {
+                                            PostNormTailKernel::PostNorm(k)
+                                        }
+                                        Some(crate::native::GeneralRoutedTailKernel::GatedPostNorm(k)) => {
+                                            PostNormTailKernel::GatedPostNorm(k)
+                                        }
+                                        None => {
+                                            return Err(format!(
+                                                "block {block_idx}: grouped general routed missing post-norm tail kernel"
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "block {block_idx}: post-norm grouped streamed FFN requires GeneralRouted"
+                                    ));
+                                }
+                            };
+                            Some(self.build_post_norm_graph(
+                                &graph_charges,
+                                tail_kernel,
+                                &ffn_sub.output,
+                                block_handle.output_scales.feed_forward,
+                                planned,
+                                ffn_scope,
+                                hc_reduced_buf.as_ref().expect("reduced_buf for post_norm"),
+                                rows,
+                                hidden,
+                                submission,
+                                &family_constants,
+                                &mut const_cache,
+                                &mut all_constants,
+                            )?)
+                        } else {
+                            None
+                        };
 
                         assert!(
                             self.owned_experts.is_some(),
@@ -7356,11 +7816,17 @@ impl ShardedRank {
                                 split_extents,
                                 split_view: None,
                                 hc_join,
+                                post_norm,
                                 sharded: true,
                             },
                         )))
                     } else {
                     let mut router_probe_ports: Option<ShardedFfnRouterProbe> = None;
+                    let ffn_post_norm = operators::block::post_norm(
+                        &ffn_sub.output,
+                        block_handle.output_scales.feed_forward,
+                    );
+                    let mut f_post_norm: Option<ShardedPostNormGraph<()>> = None;
                     let (raw_output, f_sharded, f_step_inputs) = match (&ffn_sub.op, ffn_kernels) {
                         (
                             operators::FeedForward::Dense(dense_op),
@@ -7371,7 +7837,54 @@ impl ShardedRank {
                                     .map_err(|e| format!("block {block_idx} dense split: {e}"))?;
                             let dense_nums = constant(dense_nums_u64);
                             let sharded_out = self.dense_ffn_sharded;
-                            let f_out = if sharded_out || force_branch_zeros {
+                            let f_out = if sharded_out && ffn_post_norm.is_some() {
+                                let tail_kernel = match &dense_kernels.output {
+                                    crate::native::SublayerOutput::PostNorm(k) => {
+                                        PostNormTailKernel::PostNorm(&k.residual)
+                                    }
+                                    crate::native::SublayerOutput::GatedPostNorm(k) => {
+                                        PostNormTailKernel::GatedPostNorm(&k.residual)
+                                    }
+                                    crate::native::SublayerOutput::Residual(_) => {
+                                        return Err(format!(
+                                            "block {block_idx}: dense output kernel disagrees with post-norm OutputForm"
+                                        ));
+                                    }
+                                };
+                                f_post_norm = Some(self.build_post_norm_graph(
+                                    &graph_charges,
+                                    tail_kernel,
+                                    &ffn_sub.output,
+                                    block_handle.output_scales.feed_forward,
+                                    planned,
+                                    ffn_scope,
+                                    hc_reduced_buf.as_ref().expect("reduced_buf for post_norm"),
+                                    rows,
+                                    hidden,
+                                    submission,
+                                    &family_constants,
+                                    &mut const_cache,
+                                    &mut all_constants,
+                                )?);
+                                dense_ffn::graph::dense(
+                                    &mut f_graph,
+                                    dense_kernels.into(),
+                                    expansion,
+                                    &dense_nums,
+                                    planned,
+                                    ffn_scope,
+                                    &mut f_weights,
+                                    &mut f_consts,
+                                    SublayerInput::single(&f_input_tensor),
+                                    &f_input_tensor,
+                                    &Join::single(None),
+                                    &rows_dim,
+                                    None,
+                                    seismic::Argument::from(eps),
+                                    Some(&operators::output::PostNorm::ProjectOnly),
+                                )
+                                .map_err(|e| format!("block {block_idx} dense graph: {e}"))?
+                            } else if sharded_out || force_branch_zeros {
                                 let f_zeros = GraphConstant::row_zeros(
                                     &mut f_graph,
                                     Element::f32(),
@@ -7401,6 +7914,7 @@ impl ShardedRank {
                                 f_consts.push(f_zeros);
                                 f_partial
                             } else {
+                                let dense_tail = ffn_post_norm.map(constant_reals);
                                 dense_ffn::graph::dense(
                                     &mut f_graph,
                                     dense_kernels.into(),
@@ -7416,7 +7930,7 @@ impl ShardedRank {
                                     &rows_dim,
                                     None,
                                     seismic::Argument::from(eps),
-                                    None,
+                                    dense_tail.as_ref(),
                                 )
                                 .map_err(|e| format!("block {block_idx} dense graph: {e}"))?
                             };
@@ -7600,7 +8114,10 @@ impl ShardedRank {
                                     )
                                 })
                                 .flatten();
-                            let sum_mode = if sharded_out || force_branch_zeros {
+                            let sum_mode = if sharded_out
+                                || force_branch_zeros
+                                || ffn_post_norm.is_some()
+                            {
                                 operators::routed::graph::RoutedSum::Branch
                             } else {
                                 operators::routed::graph::RoutedSum::Residual
@@ -7637,6 +8154,109 @@ impl ShardedRank {
                                     scores_out: rp.scores_out,
                                 });
                             }
+                            let f_out = if ffn_post_norm.is_some() {
+                                if sharded_out {
+                                    let tail_kernel = match &gen_kernels.tail {
+                                        Some(crate::native::GeneralRoutedTailKernel::PostNorm(k)) => {
+                                            PostNormTailKernel::PostNorm(k)
+                                        }
+                                        Some(crate::native::GeneralRoutedTailKernel::GatedPostNorm(k)) => {
+                                            PostNormTailKernel::GatedPostNorm(k)
+                                        }
+                                        None => {
+                                            return Err(format!(
+                                                "block {block_idx}: general routed missing post-norm tail kernel"
+                                            ));
+                                        }
+                                    };
+                                    f_post_norm = Some(self.build_post_norm_graph(
+                                        &graph_charges,
+                                        tail_kernel,
+                                        &ffn_sub.output,
+                                        block_handle.output_scales.feed_forward,
+                                        planned,
+                                        ffn_scope,
+                                        hc_reduced_buf.as_ref().expect("reduced_buf for post_norm"),
+                                        rows,
+                                        hidden,
+                                        submission,
+                                        &family_constants,
+                                        &mut const_cache,
+                                        &mut all_constants,
+                                    )?);
+                                    f_out
+                                } else {
+                                    let out_rows = GraphConstant::row_identity(
+                                        &mut f_graph,
+                                        rows_dim,
+                                        Some("M"),
+                                    )
+                                    .map_err(|e| format!("block {block_idx} routed post_norm rows: {e}"))?;
+                                    let norm_w = crate::programs::native_target_graph::weight(
+                                        &mut f_graph,
+                                        planned,
+                                        ffn_scope,
+                                        WeightKind::PostNorm,
+                                        &mut f_weights,
+                                    )
+                                    .map_err(|e| format!("block {block_idx} routed post_norm weight: {e}"))?;
+                                    let combined = match (&ffn_post_norm, &gen_kernels.tail) {
+                                        (
+                                            Some(operators::output::PostNorm::Scaled { epsilon, scale }),
+                                            Some(crate::native::GeneralRoutedTailKernel::PostNorm(entry)),
+                                        ) => operators::output::post_norm_tail(
+                                            &mut f_graph,
+                                            entry,
+                                            &f_input_tensor,
+                                            &f_out,
+                                            &norm_w,
+                                            out_rows.port().tensor(),
+                                            rows,
+                                            rows,
+                                            hidden,
+                                            seismic::Argument::from(*epsilon as f32),
+                                            seismic::Argument::from(*scale as f32),
+                                        )
+                                        .map_err(|e| format!("block {block_idx} inline routed post_norm: {e}"))?,
+                                        (
+                                            Some(operators::output::PostNorm::Gated { epsilon }),
+                                            Some(crate::native::GeneralRoutedTailKernel::GatedPostNorm(entry)),
+                                        ) => {
+                                            let gate_w = crate::programs::native_target_graph::weight(
+                                                &mut f_graph,
+                                                planned,
+                                                ffn_scope,
+                                                WeightKind::ResidualScale,
+                                                &mut f_weights,
+                                            )
+                                            .map_err(|e| format!("block {block_idx} routed residual_scale: {e}"))?;
+                                            operators::output::gated_post_norm_tail(
+                                                &mut f_graph,
+                                                entry,
+                                                &f_input_tensor,
+                                                &f_out,
+                                                &norm_w,
+                                                &gate_w,
+                                                out_rows.port().tensor(),
+                                                rows,
+                                                rows,
+                                                hidden,
+                                                seismic::Argument::from(*epsilon as f32),
+                                            )
+                                            .map_err(|e| format!("block {block_idx} inline routed gated post_norm: {e}"))?
+                                        }
+                                        _ => {
+                                            return Err(format!(
+                                                "block {block_idx}: general routed tail kernel disagrees with post-norm OutputForm"
+                                            ));
+                                        }
+                                    };
+                                    f_consts.push(out_rows);
+                                    combined
+                                }
+                            } else {
+                                f_out
+                            };
                             (f_out, sharded_out, step_inputs)
                         }
                         _ => {
@@ -7753,6 +8373,7 @@ impl ShardedRank {
                         join_out: f_join_out,
                         pre_out: f_pre_out,
                         hc_join: f_hc_join,
+                        post_norm: f_post_norm,
                         bank_ports,
                         router_probe: router_probe_ports,
                         sharded: f_sharded,
@@ -7997,10 +8618,18 @@ impl ShardedRank {
         let mut barrier_count = 0u64;
         for layer in &layers {
             match &layer.mixer {
-                ShardedMixerGraph::Attention { plan, hc_join, .. } => {
+                ShardedMixerGraph::Attention {
+                    plan,
+                    hc_join,
+                    post_norm,
+                    ..
+                } => {
                     whole_step_launches += plan.recorded().launches;
                     if let Some(j) = hc_join {
                         whole_step_launches += j.plan.recorded().launches;
+                    }
+                    if let Some(pn) = post_norm {
+                        whole_step_launches += pn.plan.recorded().launches;
                     }
                     barrier_count += 1;
                 }
@@ -8019,6 +8648,9 @@ impl ShardedRank {
                 whole_step_launches += ffn.recorded_launches();
                 if let Some(j) = ffn.hc_join() {
                     whole_step_launches += j.plan.recorded().launches;
+                }
+                if let Some(pn) = ffn.post_norm() {
+                    whole_step_launches += pn.plan.recorded().launches;
                 }
                 if ffn.sharded() {
                     barrier_count += 1;
@@ -9823,6 +10455,7 @@ fn queue_whole_step_standard_rank(
                 join_out,
                 pre_out,
                 hc_join: _,
+                post_norm: _,
             } => {
                 let mut bindings = bound.bindings();
                 bindings
@@ -9933,8 +10566,23 @@ fn queue_whole_step_standard_rank(
         };
 
         if let Some(p_ptr) = partial_ptr {
-            let dst_ptr = hc_red_ptr.unwrap_or(residual_ptr);
-            let mixer_ar_mode = mixer_reduce_mode(&rank.definition.decoder, hc_red_ptr.is_some());
+            let (mixer_has_hc, mixer_has_pn) = match &g.layers[layer_idx].mixer {
+                ShardedMixerGraph::Attention {
+                    hc_join, post_norm, ..
+                } => (hc_join.is_some(), post_norm.is_some()),
+                _ => (false, false),
+            };
+            let mixer_overwrite = mixer_has_hc || mixer_has_pn;
+            let dst_ptr = if mixer_overwrite {
+                hc_red_ptr.expect("reduced_buf for mixer overwrite")
+            } else {
+                residual_ptr
+            };
+            let mixer_ar_mode = if mixer_has_pn {
+                seismic_collectives::ReduceWriteMode::OverwriteDst
+            } else {
+                mixer_reduce_mode(&rank.definition.decoder, mixer_has_hc)
+            };
             let ops = collectives
                 .barrier_all_reduce_ops(
                     r_idx,
@@ -9950,28 +10598,38 @@ fn queue_whole_step_standard_rank(
             }
             *barrier_idx += 1;
             if let ShardedMixerGraph::Attention {
-                hc_join: Some(join_g),
-                ..
+                hc_join, post_norm, ..
             } = &mut g.layers[layer_idx].mixer
             {
-                let jt = attn_join_t.as_ref().expect("attn join tensor");
-                let mut b = join_g.bound.bindings();
-                b.set(&rank.charges, &join_g.streams_in, &residual_t)
-                    .map_err(|e| format!("bind attn hc_join streams: {e}"))?;
-                b.set(&rank.charges, &join_g.join_in, jt)
-                    .map_err(|e| format!("bind attn hc_join values: {e}"))?;
-                let os = join_g.outputs.take().expect("hc_join outputs");
-                let out = join_g
-                    .slot
-                    .attach(b, os)
-                    .map_err(|e| format!("attach attn hc_join: {e}"))?
-                    .queue(seq)
-                    .map_err(|e| format!("queue attn hc_join: {e}"))?;
-                residual_t = out
-                    .exported(&join_g.streams_out)
-                    .ok_or("attn hc_join did not export streams")?;
-                residual_ptr = residual_t.device_address();
-                join_g.outputs = Some(out);
+                if let Some(join_g) = hc_join {
+                    let jt = attn_join_t.as_ref().expect("attn join tensor");
+                    let mut b = join_g.bound.bindings();
+                    b.set(&rank.charges, &join_g.streams_in, &residual_t)
+                        .map_err(|e| format!("bind attn hc_join streams: {e}"))?;
+                    b.set(&rank.charges, &join_g.join_in, jt)
+                        .map_err(|e| format!("bind attn hc_join values: {e}"))?;
+                    let os = join_g.outputs.take().expect("hc_join outputs");
+                    let out = join_g
+                        .slot
+                        .attach(b, os)
+                        .map_err(|e| format!("attach attn hc_join: {e}"))?
+                        .queue(seq)
+                        .map_err(|e| format!("queue attn hc_join: {e}"))?;
+                    residual_t = out
+                        .exported(&join_g.streams_out)
+                        .ok_or("attn hc_join did not export streams")?;
+                    residual_ptr = residual_t.device_address();
+                    join_g.outputs = Some(out);
+                } else if let Some(pn_g) = post_norm {
+                    residual_t = queue_post_norm(
+                        &rank.charges,
+                        pn_g,
+                        &residual_t,
+                        seq,
+                        "attn post_norm",
+                    )?;
+                    residual_ptr = residual_t.device_address();
+                }
             }
         }
 
@@ -10005,8 +10663,13 @@ fn queue_whole_step_standard_rank(
 
             if is_sharded {
                 let p_ptr = out_t.device_address();
-                let dst_ptr = hc_red_ptr.unwrap_or(residual_ptr);
-                let ffn_ar_mode = if hc_red_ptr.is_some() {
+                let ffn_overwrite = ffn.hc_join.is_some() || ffn.post_norm.is_some();
+                let dst_ptr = if ffn_overwrite {
+                    hc_red_ptr.expect("reduced_buf for ffn overwrite")
+                } else {
+                    residual_ptr
+                };
+                let ffn_ar_mode = if ffn_overwrite {
                     seismic_collectives::ReduceWriteMode::OverwriteDst
                 } else {
                     seismic_collectives::ReduceWriteMode::AddResidual
@@ -10044,6 +10707,15 @@ fn queue_whole_step_standard_rank(
                         .ok_or("ffn hc_join did not export streams")?;
                     residual_ptr = residual_t.device_address();
                     join_g.outputs = Some(out);
+                } else if let Some(pn_g) = &mut ffn.post_norm {
+                    residual_t = queue_post_norm(
+                        &rank.charges,
+                        pn_g,
+                        &residual_t,
+                        seq,
+                        "ffn post_norm",
+                    )?;
+                    residual_ptr = residual_t.device_address();
                 }
             } else {
                 residual_t = out_t;
@@ -10742,11 +11414,23 @@ impl ShardedMeshExecutor {
         pre_tensors: &mut [Option<Tensor>],
         partial_ptrs: &mut [u64],
         partial_tensors: &mut [Option<Tensor>],
+        hc_red_ptrs: &[u64],
         completions: &mut Vec<NativeGraphCompletion>,
         queued_ngram_reads: &mut QueuedNGramReads,
         any_unfenced: &mut bool,
     ) -> Result<(), String> {
         let p = self.ranks.len();
+        let (mixer_has_pn, ffn_has_pn) = {
+            let l0 = &self.ranks[0]
+                .graphs
+                .get(&class_key)
+                .expect("graphs ensured")
+                .layers[layer_idx];
+            (
+                l0.mixer.has_post_norm(),
+                l0.ffn.as_ref().is_some_and(ShardedFfnGraph::has_post_norm),
+            )
+        };
         let pool = self
             .launch_pool
             .as_ref()
@@ -10906,10 +11590,34 @@ impl ShardedMeshExecutor {
                 return Err(e);
             }
             if ffn_sharded == Some(true) {
+                let dst_ptrs: &[u64] = if ffn_has_pn {
+                    hc_red_ptrs
+                } else {
+                    &*residual_ptrs
+                };
                 let dst_tensors: Vec<&Tensor> = if streams.is_none() {
-                    residual_tensors.iter().collect()
+                    if ffn_has_pn {
+                        self.ranks
+                            .iter()
+                            .map(|r| {
+                                r.graphs
+                                    .get(&class_key)
+                                    .expect("graphs ensured")
+                                    .hc_reduced_buf
+                                    .as_ref()
+                                    .expect("hc_reduced_buf")
+                            })
+                            .collect()
+                    } else {
+                        residual_tensors.iter().collect()
+                    }
                 } else {
                     Vec::new()
+                };
+                let ffn_ar_mode = if ffn_has_pn {
+                    seismic_collectives::ReduceWriteMode::OverwriteDst
+                } else {
+                    seismic_collectives::ReduceWriteMode::AddResidual
                 };
                 fallback_all_reduce(
                     self.device_group.collectives_mut(),
@@ -10918,11 +11626,34 @@ impl ShardedMeshExecutor {
                     elem_count,
                     partial_ptrs,
                     partial_tensors,
-                    residual_ptrs,
+                    dst_ptrs,
                     &dst_tensors,
-                    seismic_collectives::ReduceWriteMode::AddResidual,
+                    ffn_ar_mode,
                     &format!("layer {layer_idx} ffn AllReduce"),
                 )?;
+                if ffn_has_pn {
+                    for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                        let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                        if let Some(pn_g) = g.layers[layer_idx]
+                            .ffn
+                            .as_mut()
+                            .and_then(ShardedFfnGraph::post_norm_mut)
+                        {
+                            let seq = pending[r_idx].get_or_insert_with(|| {
+                                rank.device.native_sequence(NativeQueue::Compute)
+                            });
+                            let next_res = queue_post_norm(
+                                &rank.charges,
+                                pn_g,
+                                &residual_tensors[r_idx],
+                                seq,
+                                "ffn post_norm",
+                            )?;
+                            residual_ptrs[r_idx] = next_res.device_address();
+                            residual_tensors[r_idx] = next_res;
+                        }
+                    }
+                }
             }
         } else {
             // Parallel mixer queue + submit across ranks, then mixer AllReduce,
@@ -11025,12 +11756,35 @@ impl ShardedMeshExecutor {
             if let Some(e) = first_err {
                 return Err(e);
             }
+            let dst_ptrs: &[u64] = if mixer_has_pn {
+                hc_red_ptrs
+            } else {
+                &*residual_ptrs
+            };
             let dst_tensors: Vec<&Tensor> = if streams.is_none() {
-                residual_tensors.iter().collect()
+                if mixer_has_pn {
+                    self.ranks
+                        .iter()
+                        .map(|r| {
+                            r.graphs
+                                .get(&class_key)
+                                .expect("graphs ensured")
+                                .hc_reduced_buf
+                                .as_ref()
+                                .expect("hc_reduced_buf")
+                        })
+                        .collect()
+                } else {
+                    residual_tensors.iter().collect()
+                }
             } else {
                 Vec::new()
             };
-            let mixer_ar_mode = mixer_reduce_mode(&self.ranks[0].definition.decoder, false);
+            let mixer_ar_mode = if mixer_has_pn {
+                seismic_collectives::ReduceWriteMode::OverwriteDst
+            } else {
+                mixer_reduce_mode(&self.ranks[0].definition.decoder, false)
+            };
             fallback_all_reduce(
                 self.device_group.collectives_mut(),
                 streams,
@@ -11038,11 +11792,30 @@ impl ShardedMeshExecutor {
                 elem_count,
                 partial_ptrs,
                 partial_tensors,
-                residual_ptrs,
+                dst_ptrs,
                 &dst_tensors,
                 mixer_ar_mode,
                 &format!("layer {layer_idx} attn AllReduce"),
             )?;
+            if mixer_has_pn {
+                for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                    let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                    if let Some(pn_g) = g.layers[layer_idx].mixer.post_norm_mut() {
+                        let seq = pending[r_idx].get_or_insert_with(|| {
+                            rank.device.native_sequence(NativeQueue::Compute)
+                        });
+                        let next_res = queue_post_norm(
+                            &rank.charges,
+                            pn_g,
+                            &residual_tensors[r_idx],
+                            seq,
+                            "attn post_norm",
+                        )?;
+                        residual_ptrs[r_idx] = next_res.device_address();
+                        residual_tensors[r_idx] = next_res;
+                    }
+                }
+            }
 
             if let Some(is_sharded) = ffn_sharded {
                 let pool = self
@@ -11172,10 +11945,34 @@ impl ShardedMeshExecutor {
                     return Err(e);
                 }
                 if is_sharded {
+                    let dst_ptrs: &[u64] = if ffn_has_pn {
+                        hc_red_ptrs
+                    } else {
+                        &*residual_ptrs
+                    };
                     let dst_tensors: Vec<&Tensor> = if streams.is_none() {
-                        residual_tensors.iter().collect()
+                        if ffn_has_pn {
+                            self.ranks
+                                .iter()
+                                .map(|r| {
+                                    r.graphs
+                                        .get(&class_key)
+                                        .expect("graphs ensured")
+                                        .hc_reduced_buf
+                                        .as_ref()
+                                        .expect("hc_reduced_buf")
+                                })
+                                .collect()
+                        } else {
+                            residual_tensors.iter().collect()
+                        }
                     } else {
                         Vec::new()
+                    };
+                    let ffn_ar_mode = if ffn_has_pn {
+                        seismic_collectives::ReduceWriteMode::OverwriteDst
+                    } else {
+                        seismic_collectives::ReduceWriteMode::AddResidual
                     };
                     fallback_all_reduce(
                         self.device_group.collectives_mut(),
@@ -11184,11 +11981,34 @@ impl ShardedMeshExecutor {
                         elem_count,
                         partial_ptrs,
                         partial_tensors,
-                        residual_ptrs,
+                        dst_ptrs,
                         &dst_tensors,
-                        seismic_collectives::ReduceWriteMode::AddResidual,
+                        ffn_ar_mode,
                         &format!("layer {layer_idx} ffn AllReduce"),
                     )?;
+                    if ffn_has_pn {
+                        for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                            let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                            if let Some(pn_g) = g.layers[layer_idx]
+                                .ffn
+                                .as_mut()
+                                .and_then(ShardedFfnGraph::post_norm_mut)
+                            {
+                                let seq = pending[r_idx].get_or_insert_with(|| {
+                                    rank.device.native_sequence(NativeQueue::Compute)
+                                });
+                                let next_res = queue_post_norm(
+                                    &rank.charges,
+                                    pn_g,
+                                    &residual_tensors[r_idx],
+                                    seq,
+                                    "ffn post_norm",
+                                )?;
+                                residual_ptrs[r_idx] = next_res.device_address();
+                                residual_tensors[r_idx] = next_res;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11269,6 +12089,14 @@ impl ShardedMeshExecutor {
         }
 
         if mixer_needs_ar {
+            let mixer_has_pn = self.ranks[0]
+                .graphs
+                .get(&class_key)
+                .expect("graphs ensured")
+                .layers[layer_idx]
+                .mixer
+                .has_post_norm();
+            let mixer_overwrite = is_hc || mixer_has_pn;
             flush_rank_sequences(
                 pending,
                 pending_ngram_indices,
@@ -11276,9 +12104,13 @@ impl ShardedMeshExecutor {
                 queued_ngram_reads,
                 any_unfenced,
             )?;
-            let dst_ptrs: &[u64] = if is_hc { hc_red_ptrs } else { &*residual_ptrs };
+            let dst_ptrs: &[u64] = if mixer_overwrite {
+                hc_red_ptrs
+            } else {
+                &*residual_ptrs
+            };
             let dst_tensors: Vec<&Tensor> = if streams.is_none() {
-                if is_hc {
+                if mixer_overwrite {
                     self.ranks
                         .iter()
                         .map(|r| {
@@ -11296,7 +12128,11 @@ impl ShardedMeshExecutor {
             } else {
                 Vec::new()
             };
-            let mixer_ar_mode = mixer_reduce_mode(&self.ranks[0].definition.decoder, is_hc);
+            let mixer_ar_mode = if mixer_has_pn {
+                seismic_collectives::ReduceWriteMode::OverwriteDst
+            } else {
+                mixer_reduce_mode(&self.ranks[0].definition.decoder, is_hc)
+            };
             fallback_all_reduce(
                 self.device_group.collectives_mut(),
                 streams,
@@ -11343,6 +12179,24 @@ impl ShardedMeshExecutor {
                         residual_ptrs[r_idx] = next_res.device_address();
                         residual_tensors[r_idx] = next_res;
                         join_g.outputs = Some(out);
+                    }
+                }
+            } else if mixer_has_pn {
+                for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                    let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                    if let Some(pn_g) = g.layers[layer_idx].mixer.post_norm_mut() {
+                        let seq = pending[r_idx].get_or_insert_with(|| {
+                            rank.device.native_sequence(NativeQueue::Compute)
+                        });
+                        let next_res = queue_post_norm(
+                            &rank.charges,
+                            pn_g,
+                            &residual_tensors[r_idx],
+                            seq,
+                            "attn post_norm",
+                        )?;
+                        residual_ptrs[r_idx] = next_res.device_address();
+                        residual_tensors[r_idx] = next_res;
                     }
                 }
             }
@@ -11430,6 +12284,15 @@ impl ShardedMeshExecutor {
             }
 
             if is_sharded {
+                let ffn_has_pn = self.ranks[0]
+                    .graphs
+                    .get(&class_key)
+                    .expect("graphs ensured")
+                    .layers[layer_idx]
+                    .ffn
+                    .as_ref()
+                    .is_some_and(ShardedFfnGraph::has_post_norm);
+                let ffn_overwrite = is_hc || ffn_has_pn;
                 if ffn_grouped {
                     flush_rank_sequences(
                         pending,
@@ -11439,9 +12302,13 @@ impl ShardedMeshExecutor {
                         any_unfenced,
                     )?;
                 }
-                let dst_ptrs: &[u64] = if is_hc { hc_red_ptrs } else { &*residual_ptrs };
+                let dst_ptrs: &[u64] = if ffn_overwrite {
+                    hc_red_ptrs
+                } else {
+                    &*residual_ptrs
+                };
                 let dst_tensors: Vec<&Tensor> = if streams.is_none() {
-                    if is_hc {
+                    if ffn_overwrite {
                         self.ranks
                             .iter()
                             .map(|r| {
@@ -11459,7 +12326,7 @@ impl ShardedMeshExecutor {
                 } else {
                     Vec::new()
                 };
-                let ffn_ar_mode = if is_hc {
+                let ffn_ar_mode = if ffn_overwrite {
                     seismic_collectives::ReduceWriteMode::OverwriteDst
                 } else {
                     seismic_collectives::ReduceWriteMode::AddResidual
@@ -11508,6 +12375,28 @@ impl ShardedMeshExecutor {
                                 residual_tensors[r_idx] = next_res;
                                 join_g.outputs = Some(out);
                             }
+                        }
+                    }
+                } else if ffn_has_pn {
+                    for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                        let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
+                        if let Some(pn_g) = g.layers[layer_idx]
+                            .ffn
+                            .as_mut()
+                            .and_then(ShardedFfnGraph::post_norm_mut)
+                        {
+                            let seq = pending[r_idx].get_or_insert_with(|| {
+                                rank.device.native_sequence(NativeQueue::Compute)
+                            });
+                            let next_res = queue_post_norm(
+                                &rank.charges,
+                                pn_g,
+                                &residual_tensors[r_idx],
+                                seq,
+                                "ffn post_norm",
+                            )?;
+                            residual_ptrs[r_idx] = next_res.device_address();
+                            residual_tensors[r_idx] = next_res;
                         }
                     }
                 }
@@ -12377,10 +13266,18 @@ impl ShardedMeshExecutor {
         }
         for l in &g.layers {
             match &l.mixer {
-                ShardedMixerGraph::Attention { plan, hc_join, .. } => {
+                ShardedMixerGraph::Attention {
+                    plan,
+                    hc_join,
+                    post_norm,
+                    ..
+                } => {
                     sum += plan.workspace_bytes();
                     if let Some(j) = hc_join {
                         sum += j.plan.workspace_bytes();
+                    }
+                    if let Some(pn) = post_norm {
+                        sum += pn.plan.workspace_bytes();
                     }
                 }
                 ShardedMixerGraph::Recurrent { plan, .. } => {
@@ -12395,6 +13292,9 @@ impl ShardedMeshExecutor {
                         if let Some(j) = &w.hc_join {
                             sum += j.plan.workspace_bytes();
                         }
+                        if let Some(pn) = &w.post_norm {
+                            sum += pn.plan.workspace_bytes();
+                        }
                     }
                     ShardedFfnGraph::GroupedStreamed(gs) => {
                         sum += gs.front.plan.workspace_bytes()
@@ -12403,6 +13303,9 @@ impl ShardedMeshExecutor {
                             + gs.combine.plan.workspace_bytes();
                         if let Some(j) = &gs.hc_join {
                             sum += j.plan.workspace_bytes();
+                        }
+                        if let Some(pn) = &gs.post_norm {
+                            sum += pn.plan.workspace_bytes();
                         }
                     }
                 }
@@ -13991,12 +14894,18 @@ impl ShardedMeshExecutor {
                     .graphs
                     .get(&class_key)
                     .expect("graphs ensured")
+                    .hc_widen
+                    .is_some();
+                let has_reduced_buf = self.ranks[0]
+                    .graphs
+                    .get(&class_key)
+                    .expect("graphs ensured")
                     .hc_reduced_buf
                     .is_some();
 
                 let mut partial_ptrs: Vec<u64> = vec![0; p];
                 let mut partial_tensors: Vec<Option<Tensor>> = vec![None; p];
-                let mut hc_red_ptrs: Vec<u64> = if is_hc {
+                let mut hc_red_ptrs: Vec<u64> = if has_reduced_buf {
                     self.ranks
                         .iter()
                         .map(|r| {
@@ -14084,6 +14993,7 @@ impl ShardedMeshExecutor {
                                 &mut pre_tensors,
                                 &mut partial_ptrs,
                                 &mut partial_tensors,
+                                &hc_red_ptrs,
                                 &mut completions,
                                 &mut queued_ngram_reads,
                                 &mut any_unfenced,
@@ -14682,7 +15592,7 @@ impl ShardedMeshExecutor {
         }
         let t1 = Instant::now();
 
-        let (is_bar, is_hc, has_ngram, has_streamed_bank) = {
+        let (is_bar, is_hc, has_reduced_buf, has_ngram, has_streamed_bank) = {
             let a = &self.ranks[0]
                 .pipelined_banks
                 .as_ref()
@@ -14690,6 +15600,7 @@ impl ShardedMeshExecutor {
                 .bank_a;
             (
                 a.bar_row_class.is_some(),
+                a.hc_widen.is_some(),
                 a.hc_reduced_buf.is_some(),
                 a.has_ngram,
                 a.has_streamed_bank,
@@ -15687,8 +16598,8 @@ impl ShardedMeshExecutor {
                     }
                 }
             } else {
-                // 2B. Copy-Engine Attention / GatedDelta / HC / NGram pipeline.
-                let hc_red_a_ptrs: Vec<u64> = if is_hc {
+                // 2B. Copy-Engine Attention / GatedDelta / HC / PostNorm / NGram pipeline.
+                let hc_red_a_ptrs: Vec<u64> = if has_reduced_buf {
                     self.ranks
                         .iter()
                         .map(|r| {
@@ -15705,7 +16616,7 @@ impl ShardedMeshExecutor {
                 } else {
                     Vec::new()
                 };
-                let hc_red_b_ptrs: Vec<u64> = if is_hc && split {
+                let hc_red_b_ptrs: Vec<u64> = if has_reduced_buf && split {
                     self.ranks
                         .iter()
                         .map(|r| {
@@ -15869,7 +16780,10 @@ impl ShardedMeshExecutor {
                             .expect("pipelined banks")
                             .bank_a
                             .layers[prev_layer_idx];
-                        layer0.ffn.as_ref().is_some_and(|f| f.hc_join().is_some())
+                        layer0
+                            .ffn
+                            .as_ref()
+                            .is_some_and(|f| f.hc_join().is_some() || f.post_norm().is_some())
                             || layer0.ngram.is_some()
                     };
                     if !has_post_work {
@@ -15883,6 +16797,15 @@ impl ShardedMeshExecutor {
                             true,
                             &residuals[r_idx],
                             ffn_joins[r_idx].as_ref(),
+                            &mut seq,
+                        )? {
+                            residual_ptrs[r_idx] = next_res.device_address();
+                            residuals[r_idx] = next_res;
+                        } else if let Some(next_res) = rank.queue_pipelined_post_norm(
+                            bank_b,
+                            prev_layer_idx,
+                            true,
+                            &residuals[r_idx],
                             &mut seq,
                         )? {
                             residual_ptrs[r_idx] = next_res.device_address();
@@ -15965,6 +16888,15 @@ impl ShardedMeshExecutor {
                             false,
                             &residuals[r_idx],
                             attn_joins[r_idx].as_ref(),
+                            &mut seq,
+                        )? {
+                            residual_ptrs[r_idx] = next_res.device_address();
+                            residuals[r_idx] = next_res;
+                        } else if let Some(next_res) = rank.queue_pipelined_post_norm(
+                            bank_b,
+                            layer_idx,
+                            false,
+                            &residuals[r_idx],
                             &mut seq,
                         )? {
                             residual_ptrs[r_idx] = next_res.device_address();
@@ -16054,14 +16986,27 @@ impl ShardedMeshExecutor {
                 type PendingFfn = (usize, Vec<u64>, Vec<Option<Tensor>>);
                 let mut prev_ffn_a: Option<PendingFfn> = None;
                 let mut prev_ffn_b: Option<PendingFfn> = None;
-                let ffn_ar_mode = if is_hc {
-                    seismic_collectives::ReduceWriteMode::OverwriteDst
-                } else {
-                    seismic_collectives::ReduceWriteMode::AddResidual
+                let ffn_overwrite_for = |ranks: &[ShardedRank], l_idx: usize| -> bool {
+                    is_hc
+                        || ranks[0]
+                            .pipelined_banks
+                            .as_ref()
+                            .expect("pipelined banks")
+                            .bank_a
+                            .layers[l_idx]
+                            .ffn
+                            .as_ref()
+                            .is_some_and(ShardedFfnGraph::has_post_norm)
                 };
                 for layer_idx in 0..num_layers {
                     if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_a.take() {
-                        let dst_a = if is_hc { &hc_red_a_ptrs } else { &residual_a_ptrs };
+                        let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
+                        let dst_a = if ffn_ow { &hc_red_a_ptrs } else { &residual_a_ptrs };
+                        let ffn_ar_mode = if ffn_ow {
+                            seismic_collectives::ReduceWriteMode::OverwriteDst
+                        } else {
+                            seismic_collectives::ReduceWriteMode::AddResidual
+                        };
                         unsafe {
                             self.device_group
                                 .collectives_mut()
@@ -16114,7 +17059,13 @@ impl ShardedMeshExecutor {
 
                     let attn_b_res = if split {
                         if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_b.take() {
-                            let dst_b = if is_hc { &hc_red_b_ptrs } else { &residual_b_ptrs };
+                            let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
+                            let dst_b = if ffn_ow { &hc_red_b_ptrs } else { &residual_b_ptrs };
+                            let ffn_ar_mode = if ffn_ow {
+                                seismic_collectives::ReduceWriteMode::OverwriteDst
+                            } else {
+                                seismic_collectives::ReduceWriteMode::AddResidual
+                            };
                             unsafe {
                                 self.device_group
                                     .collectives_mut()
@@ -16170,10 +17121,22 @@ impl ShardedMeshExecutor {
                     };
 
                     // Finish A attn AR (overlapped with Mixer_B when split), run FFN_A, start A ffn AR.
+                    let mixer_has_pn = self.ranks[0]
+                        .pipelined_banks
+                        .as_ref()
+                        .expect("pipelined banks")
+                        .bank_a
+                        .layers[layer_idx]
+                        .mixer
+                        .has_post_norm();
+                    let mixer_overwrite = is_hc || mixer_has_pn;
+                    let mixer_ar_mode = if mixer_has_pn {
+                        seismic_collectives::ReduceWriteMode::OverwriteDst
+                    } else {
+                        mixer_reduce_mode(&self.ranks[0].definition.decoder, is_hc)
+                    };
                     if let Some(ref ptrs_a) = attn_a_ptrs {
-                        let dst_a = if is_hc { &hc_red_a_ptrs } else { &residual_a_ptrs };
-                        let mixer_ar_mode =
-                            mixer_reduce_mode(&self.ranks[0].definition.decoder, is_hc);
+                        let dst_a = if mixer_overwrite { &hc_red_a_ptrs } else { &residual_a_ptrs };
                         unsafe {
                             self.device_group
                                 .collectives_mut()
@@ -16220,9 +17183,7 @@ impl ShardedMeshExecutor {
                     // Finish B attn AR (overlapped with FFN_A), run FFN_B, start B ffn AR.
                     if let Some((attn_b_ptrs, attn_b_joins)) = attn_b_res {
                         if let Some(ref ptrs_b) = attn_b_ptrs {
-                            let dst_b = if is_hc { &hc_red_b_ptrs } else { &residual_b_ptrs };
-                            let mixer_ar_mode =
-                                mixer_reduce_mode(&self.ranks[0].definition.decoder, is_hc);
+                            let dst_b = if mixer_overwrite { &hc_red_b_ptrs } else { &residual_b_ptrs };
                             unsafe {
                                 self.device_group
                                     .collectives_mut()
@@ -16268,9 +17229,15 @@ impl ShardedMeshExecutor {
                     }
                 }
 
-                // Finish final A (and B when split) FFN AllReduces (+ HC join / NGram) before collapse & readout.
+                // Finish final A (and B when split) FFN AllReduces (+ HC join / PostNorm / NGram) before collapse & readout.
                 if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_a.take() {
-                    let dst_a = if is_hc { &hc_red_a_ptrs } else { &residual_a_ptrs };
+                    let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
+                    let dst_a = if ffn_ow { &hc_red_a_ptrs } else { &residual_a_ptrs };
+                    let ffn_ar_mode = if ffn_ow {
+                        seismic_collectives::ReduceWriteMode::OverwriteDst
+                    } else {
+                        seismic_collectives::ReduceWriteMode::AddResidual
+                    };
                     unsafe {
                         self.device_group
                             .collectives_mut()
@@ -16301,7 +17268,13 @@ impl ShardedMeshExecutor {
                     )?;
                 }
                 if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_b.take() {
-                    let dst_b = if is_hc { &hc_red_b_ptrs } else { &residual_b_ptrs };
+                    let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
+                    let dst_b = if ffn_ow { &hc_red_b_ptrs } else { &residual_b_ptrs };
+                    let ffn_ar_mode = if ffn_ow {
+                        seismic_collectives::ReduceWriteMode::OverwriteDst
+                    } else {
+                        seismic_collectives::ReduceWriteMode::AddResidual
+                    };
                     unsafe {
                         self.device_group
                             .collectives_mut()
@@ -17686,6 +18659,7 @@ fn queue_rank_mixer_layer(
             join_out,
             pre_out,
             hc_join: _,
+            post_norm: _,
         } => {
             let mut bindings = bound.bindings();
             bindings
@@ -21824,6 +22798,7 @@ mod tests {
                 join_out: None,
                 pre_out: None,
                 hc_join: None,
+                post_norm: None,
             }
         };
         assert!(!make_attn_mixer(false).needs_all_reduce());
