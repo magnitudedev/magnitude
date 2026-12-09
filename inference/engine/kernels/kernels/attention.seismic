@@ -1152,8 +1152,10 @@ native attention_prefill for cuda from "cuda/attention_prefill.cu":
 #   2048 and past it at 2048; a group of h heads at 32 elements a lane has
 #   h * W <= 1024, which holds far less.
 # A gate
-# launch merges a row's
-# partitions in order. The matrix form (MATRIX = 1,
+# launch merges a row's VECTOR_PARTS = max(1, ceil(PARTS / max(1, M * SLICES)))
+# partitions in order (scaling PARTS inversely with M and SLICES so multi-row
+# prefills hold workgroup occupancy without multiplying split-KV scratch by M).
+# The matrix form (MATRIX = 1,
 # `vulkan/lib/attention/prefill.glsl`): L1 prepares queries/keys (f16
 # scratch) and appends K/V; L2 streams 32-key K/V tiles per (tile of ROWS / G
 # tokens x G query heads, kv head, key partition), a head wider than 256 in
@@ -1172,6 +1174,7 @@ native attention_prefill for vulkan from "vulkan/attention_prefill.comp":
         arithmetic SLICES in [1, 2, 4, 8, 16, 32, 64] default least where VECTOR == 0 or (G % SLICES == 0 and ((G / SLICES) * ((2 * P + S) / 32) <= 32 or SLICES == G)))
     let VECTOR = VK * (1 - min(KS, 1)) * max(1 - min(64 % G, 1), 1 - min(G * ((2 * P + S) / 32) / 33, 1)) * (1 - min((2 * P + S) / 2048, 1))
     let PREFILL_PARTS = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, max(1, ROWS / G)) * KV))
+    let VECTOR_PARTS = max(1, ceil_div(PARTS, max(1, M * SLICES)))
     let FLASH_WINDOW = 64 + 192 * (device.matrix * device.wide_accumulators + (1 - device.matrix) * (1 - min(1, device.subgroup_width / 64)))
     let ROUND_BUDGET = device.units * (262144 + device.matrix * 1835008)
     let ROUND_TILES = max(4, ROUND_BUDGET / max(1, M * KV * G * ((2 * P + S) / 32) * ceil_div(2 * P + S, FLASH_WINDOW) * PREFILL_PARTS))
@@ -1180,14 +1183,14 @@ native attention_prefill for vulkan from "vulkan/attention_prefill.comp":
     scratch queries bytes ((ceil_div(M, ROWS / G) * (ROWS / G) * KV * G + ROWS) * (2 * P + S) * 2) when MATRIX == 1
     scratch keys bytes (M * KV * (2 * P + S) * 2) when MATRIX == 1
     scratch values bytes (M * KV * (2 * P + S) * 2) when MATRIX == 1
-    scratch partials bytes ((1 - MATRIX) * PARTS * M * KV * G * (2 * P + S) * 4 + MATRIX * (PREFILL_PARTS + min(1, KS)) * M * KV * G * (2 * P + S) * 4)
-    scratch statistics bytes ((1 - MATRIX) * PARTS * M * KV * G * 8 + MATRIX * (PREFILL_PARTS + min(1, KS)) * M * KV * G * 8)
+    scratch partials bytes ((1 - MATRIX) * VECTOR_PARTS * M * KV * G * (2 * P + S) * 4 + MATRIX * (PREFILL_PARTS + min(1, KS)) * M * KV * G * (2 * P + S) * 4)
+    scratch statistics bytes ((1 - MATRIX) * VECTOR_PARTS * M * KV * G * 8 + MATRIX * (PREFILL_PARTS + min(1, KS)) * M * KV * G * 8)
     scratch counts bytes (ceil_div(M, ROWS / G) * 4) when MATRIX == 1
     scratch round bytes (4) when MATRIX == 1
     scratch query_factors bytes ((ceil_div(M, ROWS / G) * (ROWS / G) * KV * G + ROWS) * 4) when MATRIX == 1
     scratch worklist bytes (ceil_div(M, (ROWS / G)) * ((ROWS / G) * (ceil_div(32 * B * BR, 32) + R + 1) * 8 + 4) + M * (R + 1) * 4) when B > 0 and MATRIX == 1
     launch attention_prefill_vector when MATRIX == 0:
-        threadgroups (KV * SLICES, PARTS, M)
+        threadgroups (KV * SLICES, VECTOR_PARTS, M)
         threads_per_threadgroup (SIMDS * 32, 1, 1)
         shared_bytes (SIMDS * (G / SLICES) * 8 + max(SIMDS, ceil_div(G / SLICES, 2)) * (2 * P + S) * 4)
     launch attention_prefill_gate when MATRIX == 0:

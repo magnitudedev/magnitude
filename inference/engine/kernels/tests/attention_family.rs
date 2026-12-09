@@ -5433,3 +5433,94 @@ fn cuda_prefill_attend_rows_vacant_padding_tiles_zero_counts_and_output() {
         check(label, &result, &expected, &case);
     }
 }
+
+/// Regression test for Issue #425: Vulkan `attention_prefill` vector form
+/// (`MATRIX = 0`) scales its split-KV partitions by `M * SLICES`
+/// (`VECTOR_PARTS = max(1, ceil_div(PARTS, max(1, M * SLICES)))`).
+/// Exercises live Vulkan execution against the exact scalar reference across:
+/// - `V41` (`VK = 1, AB = 0, RO = 1, SK = 1, G = 64, W = 512, SLICES = 32`)
+/// - `GLM` (`VK = 1, AB = 1, G = 64, W = 512, SLICES = 32`)
+/// - small `SLICES = 1` (`VK = 1, G = 4, W = 128`)
+/// covering `VECTOR_PARTS > 1` (both power-of-two and non-power-of-two) and
+/// `VECTOR_PARTS == 1` (single-partition clamp and multi-row prefill).
+#[test]
+fn vulkan_prefill_vector_parts_parity_across_m1_and_multi_row() {
+    const SMALL_VK: Form = Form {
+        kv: 1,
+        g: 4,
+        p: 32,
+        s: 64,
+        interleaved: false,
+        separate: 0,
+        softplus: false,
+        fresh: true,
+        query_norm: false,
+        norm: true,
+        value_norm: false,
+        rotary: Rotary::HALF_SPLIT_LEADING,
+        stored_key: true,
+    };
+    let scale_512 = 1.0 / (512f32).sqrt();
+    let scale_128 = 1.0 / (128f32).sqrt();
+    // Cases: (label, case, parts_list)
+    let cases = [
+        // SLICES = 32: M=1 PARTS=128 => VECTOR_PARTS=4 (>1); M=1 PARTS=16 => VECTOR_PARTS=1.
+        (
+            "v41 m1",
+            Case::new(V41, 384, window_rows(1, 260, 1 << 16), 64, 1.0, scale_512, 201)
+                .with_theta(1.0e4)
+                .with_sinks(202),
+            vec![128u64, 16],
+        ),
+        // SLICES = 32: M=8 PARTS=128 => VECTOR_PARTS=1; M=24 PARTS=128 => VECTOR_PARTS=1.
+        (
+            "v41 m8",
+            Case::new(V41, 384, window_rows(8, 220, 1 << 16), 64, 1.0, scale_512, 203)
+                .with_theta(1.0e4)
+                .with_sinks(204),
+            vec![128u64],
+        ),
+        (
+            "glm m1",
+            Case::new(GLM, 384, window_rows(1, 260, 1 << 16), 64, 1.0, scale_512, 205).with_absorbed(),
+            vec![128u64, 16],
+        ),
+        (
+            "glm m24",
+            Case::new(GLM, 384, window_rows(24, 180, 1 << 16), 64, 1.0, scale_512, 206).with_absorbed(),
+            vec![128u64],
+        ),
+        // SLICES = 1: M=3 PARTS=16 => VECTOR_PARTS=6 (non-power-of-two > 1).
+        (
+            "small_vk m3",
+            Case::new(SMALL_VK, 384, window_rows(3, 240, 1 << 16), 64, 1.0, scale_128, 207),
+            vec![16u64],
+        ),
+        // SLICES = 1: M=20 PARTS=16 => VECTOR_PARTS=1.
+        (
+            "small_vk m20",
+            Case::new(SMALL_VK, 384, window_rows(20, 200, 1 << 16), 64, 1.0, scale_128, 208),
+            vec![16u64],
+        ),
+    ];
+
+    for device in devices()
+        .into_iter()
+        .filter(|device| device.backend() == BackendName::Vulkan)
+    {
+        for (name, case, parts_list) in &cases {
+            let expected = case.expected();
+            for &parts in parts_list {
+                let spec = vulkan_prefill_vector(32, parts, 4)
+                    .into_iter()
+                    .fold(statics(&device, case.form, case.sink_rows()), |s, (k, v)| {
+                        s.with_param(k, v)
+                    });
+                let label = format!("vulkan prefill vector {name} PARTS={parts}");
+                let result = run(&device, false, &spec, case)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                check(&label, &result, &expected, case);
+            }
+        }
+    }
+}

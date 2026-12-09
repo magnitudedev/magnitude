@@ -80,11 +80,22 @@ prefill_picked prefill_picked_planes() {
 #if !SEISMIC_TUNE_MATRIX
 #include "lib/attention/vector.glsl"
 
+// ceil(PARTS / max(1, M * SLICES)), at least 1: matches VECTOR_PARTS in
+// `attention.seismic`, keeping both the vector partial and gate launches on
+// the exact same split-KV partition count.
+uint prefill_vector_parts() {
+    const uint64_t divisor = SEISMIC_DIM_M * uint64_t(SEISMIC_TUNE_SLICES);
+    if (divisor >= uint64_t(SEISMIC_TUNE_PARTS))
+        return 1u;
+    const uint d = max(1u, uint(divisor));
+    return (uint(SEISMIC_TUNE_PARTS) + d - 1u) / d;
+}
+
 // Workgroup (kv head * SLICES + slice, partition, row).
 void attention_prefill_vector() {
     const uint slices = uint(SEISMIC_TUNE_SLICES);
     vector_partial(prefill_history(), gl_WorkGroupID.x / slices, gl_WorkGroupID.x % slices, gl_WorkGroupID.y,
-        gl_WorkGroupID.z, 0u, SEISMIC_TUNE_SPAN, SEISMIC_TUNE_PARTS);
+        gl_WorkGroupID.z, 0u, SEISMIC_TUNE_SPAN, prefill_vector_parts());
 }
 
 // Workgroup (query heads, row), one invocation per column
@@ -95,7 +106,7 @@ void attention_prefill_gate() {
     attention_decode_gate(ATTENTION_QUERY_BUFFER, ATTENTION_GATE_BUFFER, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
         SEISMIC_PTR(SEISMIC_BUFFER_FRESH), SEISMIC_RESULT_0_OUT,
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS), SEISMIC_DIM_R,
-        0u, place.x, gl_WorkGroupID.y, place.y, SEISMIC_TUNE_SPAN, SEISMIC_TUNE_PARTS);
+        0u, place.x, gl_WorkGroupID.y, place.y, SEISMIC_TUNE_SPAN, prefill_vector_parts());
 }
 #endif
 
