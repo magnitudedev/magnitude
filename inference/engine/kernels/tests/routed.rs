@@ -19991,7 +19991,7 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                         Y: bf16,
                     });
                     let statics = [("G", 1u64), ("K", k as u64), ("N", n as u64), ("WS", 0), ("WB", 0)];
-                    let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &[])).unwrap();
+                    let kernel = declared::prepared(device, &entry, &specialize(&statics, &[])).unwrap();
                     let out = kernel
                         .call(
                             &charges,
@@ -20023,7 +20023,7 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                         UW: w_t.element(),
                     });
                     let statics = [("H", k as u64), ("F", n as u64), ("US", 0)];
-                    let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &[])).unwrap();
+                    let kernel = declared::prepared(device, &entry, &specialize(&statics, &[])).unwrap();
                     let out = kernel
                         .call(
                             &charges,
@@ -20085,7 +20085,7 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                         ("KB", 0),
                         ("VB", 0),
                     ];
-                    let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &[])).unwrap();
+                    let kernel = declared::prepared(device, &entry, &specialize(&statics, &[])).unwrap();
                     let out = kernel
                         .call(
                             &charges,
@@ -20142,7 +20142,7 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                         OW: w_t.element(),
                     });
                     let statics = [("V", n as u64), ("D", k as u64), ("PT", 1), ("NM", k as u64), ("WS", 0), ("WB", 0)];
-                    let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &[])).unwrap();
+                    let kernel = declared::prepared(device, &entry, &specialize(&statics, &[])).unwrap();
                     let out = kernel
                         .call(
                             &charges,
@@ -20178,7 +20178,7 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                         A: bf16,
                     });
                     let statics = [("D", k as u64), ("L", layers as u64), ("P", n as u64), ("GS", 0)];
-                    let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &[])).unwrap();
+                    let kernel = declared::prepared(device, &entry, &specialize(&statics, &[])).unwrap();
                     let out = kernel
                         .call(
                             &charges,

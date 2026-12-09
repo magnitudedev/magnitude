@@ -6848,7 +6848,7 @@ mod tests {
             .memory_charge(&definition)
             .unwrap();
         let bytes_16 = charge_16
-            .store_demands(&topology, &device.info)
+            .resident_store_demands(&topology, &device.info, true)
             .unwrap()
             .allocation_bytes();
         let charge_8 = draft
@@ -6858,7 +6858,7 @@ mod tests {
             .memory_charge(&definition)
             .unwrap();
         let bytes_8 = charge_8
-            .store_demands(&topology, &device.info)
+            .resident_store_demands(&topology, &device.info, true)
             .unwrap()
             .allocation_bytes();
         assert!(
@@ -6879,7 +6879,7 @@ mod tests {
         assert!(
             admitted
                 .charge()
-                .store_demands(&topology, &device.info)
+                .resident_store_demands(&topology, &device.info, true)
                 .unwrap()
                 .allocation_bytes()
                 <= tight_room
