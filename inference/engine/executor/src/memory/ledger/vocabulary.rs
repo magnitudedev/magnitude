@@ -269,11 +269,6 @@ pub struct Entry {
     /// entry's `releasing` never disturbs another entry's `taken` vs `shed`
     /// accounting (`self.taken == sum(entry.releasing_taken)`).
     pub(super) releasing_taken: u64,
-    /// Of what pooled cache yielded, what claims of the process took in
-    /// process (`State::yields`): bytes they
-    /// allocate only once the holder's granules free them, not yet read by
-    /// the holder (`Cached::take_claimed`). A shortage's yield is none of it.
-    pub claimed: u64,
     /// Non-shrinking reservation floor set by [`Claim::fit_allocated_with_reserve`]:
     /// `entry_freed` never shrinks `bytes` below `reserved_floor` while this
     /// committed claim lives, preventing reusable runtime-scratch reserves from

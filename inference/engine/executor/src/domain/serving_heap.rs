@@ -950,12 +950,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(Followed::Holds);
         };
-        // Clear any per-tier growth-refusal latch invalidated by synchronous
-        // bank/table reclaim since the refusal was recorded.
-        for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
-            if self.growth_refused[tier.index()]
-                .is_some_and(|refusal| refusal.reclaim_epoch != bank.reclaim_epoch(tier))
-            {
+        // Clear any per-tier growth-refusal latch invalidated by a shrink or
+        // synchronous bank reclaim that lowered that tier's slot count.
+        for (tier, live_slots) in [
+            (crate::planning::BankTier::Bank, bank.slots()),
+            (crate::planning::BankTier::Host, bank.host_slots()),
+        ] {
+            if self.growth_refused[tier.index()].is_some_and(|refusal| live_slots < refusal.slots) {
                 self.growth_refused[tier.index()] = None;
             }
         }
@@ -1119,7 +1120,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if bank_tier.is_some() && self.resources.releasing_slots() {
             return Ok(BankStep::Deferred);
         }
-        let start_reclaim_epoch = bank.reclaim_epoch(bank.holding_storage(holding)?);
         // `bank.grow` claims via `Ledger::backing` / `backing_pinned`, which
         // synchronously reclaims yielding `Spare`, `GraphSlots`, and `Prefix`
         // in `Value` order. If full `to` still defers because a reclaimer
@@ -1169,7 +1169,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if let BankStep::Begun(tier) = step {
             self.resize_held.begin(tier, started);
             self.growth_refused[tier.index()] = None;
-            self.growth_reclaim_epoch[tier.index()] = Some(start_reclaim_epoch);
             self.last_grow_seconds[tier.index()] = started.elapsed().as_secs_f64();
         }
         Ok(step)

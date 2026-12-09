@@ -608,22 +608,64 @@ impl Cached {
         entry.bytes.saturating_add(entry.releasing)
     }
 
-    /// What claims of the process took of it in process since its holder
-    /// last asked, read once: pooled cache's granules stay its holder's
-    /// until it frees them, and those claims allocate the bytes only then,
-    /// so its holder owes them. None of what a shortage took
-    /// (`Ledger::execute`), which the holder frees by its own rule.
-    pub fn take_claimed(&self) -> u64 {
+    /// Shrink a pooled cache entry in place to at most `bytes`, leaving
+    /// physical pool allocations untouched (`Holding::Pool`) and updating
+    /// pool spare atomically.
+    ///
+    /// # Panics
+    /// Where the entry is not pooled cache.
+    pub fn shrink_to(&mut self, bytes: u64) {
         let mut state = self.ledger().state();
-        std::mem::take(&mut state.entry(self.id()).claimed)
+        let entry = *state.entry(self.id());
+        assert!(
+            matches!(entry.holding, Holding::Cache(_)) && entry.holding.pooled(),
+            "invariant violated: shrink_to called on non-pooled holding {:?}",
+            entry.holding
+        );
+        if bytes < entry.bytes {
+            state.resize(self.id(), bytes);
+        }
     }
 
-    /// Re-admit up to `max_bytes` of previously yielded pooled cache back into
-    /// this entry when free room beside `guarantee` (and any `cap`) now covers
-    /// it — e.g. after a transient prefill allocation that logically took from
-    /// `CacheKind::Bank` has already been freed before the bank shrank.
-    pub fn restore_claimed(&self, max_bytes: u64, pinned: bool) -> u64 {
-        self.ledger().state().restore_pooled_claimed(self.id(), max_bytes, pinned)
+    /// Atomically fold another pooled [`Cached`] entry of the same holding and
+    /// pool into `self` under one ledger lock (preventing any transient
+    /// double-count spike) and drop `other`, keeping one unified entry per
+    /// holding.
+    ///
+    /// # Panics
+    /// Where `self` and `other` differ in store, holding, or pool key, or are
+    /// not pooled cache entries.
+    pub fn merge_from(&mut self, other: Cached) {
+        assert!(
+            Arc::ptr_eq(&self.ledger().store, &other.ledger().store),
+            "invariant violated: merging Cached entries from different stores"
+        );
+        assert_ne!(self.id(), other.id(), "invariant violated: merging a Cached entry into itself");
+        {
+            let mut state = self.ledger().state();
+            let dst = *state.entry(self.id());
+            let src = *state.entry(other.id());
+            let dst_key = state.entry_pool_key(self.id(), dst.holding);
+            let src_key = state.entry_pool_key(other.id(), src.holding);
+            assert!(
+                dst.holding == src.holding
+                    && matches!(dst.holding, Holding::Cache(_))
+                    && dst.holding.pooled()
+                    && dst_key == src_key,
+                "invariant violated: cannot merge {:?} ({dst_key:?}) into {:?} ({src_key:?})",
+                src.holding,
+                dst.holding,
+            );
+            assert_eq!(src.allocated, 0, "invariant violated: pooled cache holds no direct allocation");
+            assert_eq!(src.releasing, 0, "invariant violated: pooled cache holds no direct releasing bytes");
+            let combined = dst
+                .bytes
+                .checked_add(src.bytes)
+                .expect("invariant violated: merged pooled cache bytes overflow u64");
+            state.resize(other.id(), 0);
+            state.resize(self.id(), combined);
+        }
+        drop(other);
     }
 
     /// The store it is held in.

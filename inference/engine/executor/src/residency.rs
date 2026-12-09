@@ -1057,7 +1057,9 @@ impl ResidencyStore {
         weights: &mut crate::memory::ledger::Held,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
-        let backing = ledgers.host_backing(weights, execution.load()).map_err(invalid)?;
+        // Elastic host-tier slots are never pre-claimed during `BankPhase::Loading`:
+        // `ExpertBank::begin_host_backing()` is the single post-seal owner that
+        // claims, opens, and backs host-tier slots after `seal_load(LoadComplete)`.
         ledgers.split_records(weights, execution.load()).map_err(invalid)?;
         Self::make(
             device,
@@ -1066,7 +1068,7 @@ impl ResidencyStore {
             domain,
             ledgers.changes().clone(),
             Some(ledgers.clone()),
-            backing,
+            None,
             pools,
         )
     }

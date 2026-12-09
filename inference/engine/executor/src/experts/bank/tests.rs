@@ -71,14 +71,14 @@ fn a_growth_joins_each_slot_as_every_group_holds_it() {
     );
     assert_eq!(*posted.lock().unwrap(), [2, 3]);
     assert_eq!(slots.load(Ordering::Acquire), 3);
-    assert!(matches!(grown.cut, Cut::None) && grown.joined.is_some());
+    assert!(matches!(grown.cut, Cut::Preempted) && grown.joined.is_some());
     assert_eq!(stores.charged(), 3 * 2 * granule, "a granule a record held");
     // Stopped before its first slot, it joins none: its end says so.
     let again = grow_by_slots(&stores, (3, 6), &records, Joining::Bank, &changes, |_| unreachable!("no slot joins"), (&slots, &rises), &stop, || Some(()));
-    assert!(again.joined.is_none() && matches!(again.cut, Cut::None));
+    assert!(again.joined.is_none() && matches!(again.cut, Cut::Preempted));
     // A slot the load's traffic does not let begin ends the growth there.
     let held = grow_by_slots(&stores, (3, 6), &records, Joining::Bank, &changes, |_| unreachable!("no slot joins"), (&slots, &rises), &AtomicBool::new(false), || None::<()>);
-    assert!(held.joined.is_none() && matches!(held.cut, Cut::None));
+    assert!(held.joined.is_none() && matches!(held.cut, Cut::Preempted));
     assert!((0..2).all(|group| stores.present(group) == 3));
     // A record freed leaves a hole, which the next claim fills from the
     // granule free in its block.

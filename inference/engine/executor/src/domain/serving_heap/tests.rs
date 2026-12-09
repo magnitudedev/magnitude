@@ -663,7 +663,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
         allocated: est.allocated(),
         free: est.free(),
         budget: est.budget(),
-        reclaim_epoch: 0,
+        slots: 57,
     });
 
     let ledger_of = |tier| match tier {
@@ -776,7 +776,7 @@ fn growth_refusal_breaks_on_yielding_graph_slots_without_deadlocking_idle_class(
         allocated: est.allocated(),
         free: est.bank_free(),
         budget: est.bank_budget(),
-        reclaim_epoch: 0,
+        slots: 64,
     });
 
     let ledger_of = |tier| match tier {
@@ -880,7 +880,7 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
         allocated: est.allocated(),
         free: est.bank_free(),
         budget: est.bank_budget(),
-        reclaim_epoch: 0,
+        slots: 64,
     });
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
@@ -926,15 +926,14 @@ fn growth_refusal_does_not_spin_when_yielding_graph_slots_or_prefix_cannot_trigg
     drop(bank_cache);
 }
 
-/// Regression for the `reclaim_epoch` snapshot race:
-/// 1. A bank growth begins at `reclaim_epoch == 0`.
+/// Regression for the synchronous-reclaim stop race:
+/// 1. A bank growth begins while the bank holds 2 slots.
 /// 2. Before `advance_expert_bank()` runs, synchronous bank reclaim stops the
-///    running growth (`BankResized::Stopped`), frees blocks, and increments
-///    `reclaim_epoch` to `1`.
-/// 3. `advance_expert_bank()` later consumes the stale `Stopped` outcome:
-///    because `reclaim_epoch` has already advanced since the growth started,
-///    `growth_refused` MUST NOT be latched with the post-reclaim epoch/free
-///    balance, and the next `follow_cache_targets()` retries growth immediately.
+///    running growth (`BankResized::Stopped { preempted: true, .. }`) and frees
+///    1 slot down to floor.
+/// 3. `advance_expert_bank()` later consumes the `Stopped` outcome: because
+///    `preempted == true`, `growth_refused` MUST NOT be latched, and the next
+///    `follow_cache_targets()` retries growth immediately.
 #[test]
 fn growth_refusal_not_latched_when_synchronous_reclaim_stops_growth_before_advance() {
     use crate::domain::fixtures::{misses_at, price_growth};
@@ -961,37 +960,34 @@ fn growth_refusal_not_latched_when_synchronous_reclaim_stops_growth_before_advan
 
         // Trigger synchronous bank reclaim while the growth is still in flight:
         // claim all free room + 1 slot from the bank so `FakeBankReclaimer::reclaim`
-        // stops the running growth into `Stopped`, frees 1 slot, and increments
-        // `reclaim_epoch(Bank)` from 0 -> 1.
+        // stops the running growth into `Stopped { preempted: true }` and frees
+        // 1 slot down to floor.
         let est = ledger.estimate();
         let claim_bytes = est.free().saturating_sub(est.guarantee()) + row;
         let claim = ledger
             .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, claim_bytes))
             .expect("claim triggers synchronous bank reclaim");
         assert_eq!(
-            crate::domain::ElasticBank::reclaim_epoch(
-                crate::domain::fixtures::fake_bank(&domain),
-                BankTier::Bank
-            ),
+            crate::domain::ElasticBank::slots(crate::domain::fixtures::fake_bank(&domain)),
             1,
-            "{backend:?}: synchronous reclaim must advance reclaim_epoch"
+            "{backend:?}: synchronous reclaim must shrink bank to floor"
         );
         // Release the transient claim BEFORE advancing the stopped growth so
-        // `advance_expert_bank()` sees the post-reclaim free balance and epoch.
+        // `advance_expert_bank()` sees the post-reclaim free balance.
         drop(claim);
 
-        // Consume the stale `Stopped` outcome via `advance_expert_bank()`.
+        // Consume the `Stopped { preempted: true }` outcome via `advance_expert_bank()`.
         let (resized, _) = domain
             .advance_expert_bank(wake())
             .unwrap()
             .expect("stopped growth reported on advance");
         assert!(
-            matches!(resized, BankResized::Stopped { holding: crate::domain::BankHolding::Experts, .. }),
-            "{backend:?}: expected Stopped, got {resized:?}"
+            matches!(resized, BankResized::Stopped { holding: crate::domain::BankHolding::Experts, preempted: true, .. }),
+            "{backend:?}: expected preempted Stopped, got {resized:?}"
         );
         assert!(
             domain.growth_refused[BankTier::Bank.index()].is_none(),
-            "{backend:?}: stale Stopped outcome after synchronous reclaim must not latch growth_refused"
+            "{backend:?}: preempted Stopped outcome after synchronous reclaim must not latch growth_refused"
         );
 
         // Without any further reading or free-memory change, the very next
@@ -999,7 +995,47 @@ fn growth_refusal_not_latched_when_synchronous_reclaim_stops_growth_before_advan
         assert_eq!(
             domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
             Followed::Grew(BankStep::Begun(BankTier::Bank)),
-            "{backend:?}: bank must retry growth immediately after stale Stopped"
+            "{backend:?}: bank must retry growth immediately after preempted Stopped"
+        );
+    }
+}
+
+/// Hard load-phase barrier invariant (Pillar 3):
+/// While the expert bank is in `BankPhase::Loading` (before `domain.seal_load`),
+/// elastic growth via `follow_cache_targets` is refused (`BankStep::Deferred`)
+/// and zero extra slots are allocated; once `domain.seal_load(LoadComplete)`
+/// transitions the bank to `BankPhase::Serving`, growth begins immediately.
+#[test]
+fn load_phase_barrier_refuses_elastic_bank_growth_until_seal_load() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::planning::BankTier;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 1);
+        crate::domain::fixtures::fake_bank(&domain).set_loading();
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let at = |reading: u32| start + Duration::from_millis(100) * reading;
+        read(&ledger, at(1));
+        read(&ledger, at(2));
+
+        price_growth(&mut domain, &mut bindings, misses_at(1, 10));
+        assert_eq!(
+            domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
+            Followed::Grew(BankStep::Deferred),
+            "{backend:?}: elastic bank growth must be deferred while in BankPhase::Loading"
+        );
+        assert_eq!(
+            crate::domain::ElasticBank::slots(crate::domain::fixtures::fake_bank(&domain)),
+            1,
+            "{backend:?}: bank must stay at floor before seal_load"
+        );
+
+        domain.seal_load(crate::LoadComplete::sealed());
+        assert_eq!(
+            domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
+            Followed::Grew(BankStep::Begun(BankTier::Bank)),
+            "{backend:?}: elastic bank growth must succeed immediately after seal_load"
         );
     }
 }

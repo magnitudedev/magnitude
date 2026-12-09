@@ -1013,7 +1013,10 @@ fn bind_domain(
     // tier of a capped bank backs its load-time slots in.
     let load = execution.load();
     let demand = match load.expert_bank() {
-        Some(bank) => load.clone().with_load_slots(bank.slots, bank.host_slots).unwrap().target_weight_demand(),
+        Some(bank) => {
+            let slots = if bank.whole() { bank.slots } else { bank.floor() };
+            load.clone().with_load_slots(slots, 0).unwrap().target_weight_demand()
+        }
         None => load.target_weight_demand(),
     }
     .unwrap();
@@ -1105,6 +1108,7 @@ fn bind_domain(
         request_slot,
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+    domain.seal_load(crate::LoadComplete::sealed());
     domain
         .begin_host_backing()
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));

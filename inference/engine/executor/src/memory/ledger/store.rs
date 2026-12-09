@@ -905,8 +905,9 @@ impl DeviceLedgers {
         let Some(bank) = load.expert_bank() else {
             return Ok(());
         };
+        let initial_slots = if bank.whole() { bank.slots } else { bank.floor() };
         let on_bank = bank
-            .resident_charge(bank.slots)?
+            .resident_charge(initial_slots)?
             .checked_add(bank.tables_charge()?)
             .ok_or_else(|| "bank record charge overflows".to_owned())?;
         if on_bank > 0 {
@@ -928,8 +929,9 @@ impl DeviceLedgers {
         let Some(bank) = load.expert_bank() else {
             return Ok(());
         };
+        let initial_slots = if bank.whole() { bank.slots } else { bank.floor() };
         let above = bank
-            .resident_charge(bank.slots)?
+            .resident_charge(initial_slots)?
             .checked_sub(bank.resident_charge(bank.floor())?)
             .ok_or_else(|| "bank growth record charge underflows floor".to_owned())?;
         if above > 0 {

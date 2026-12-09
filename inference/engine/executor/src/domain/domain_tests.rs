@@ -858,7 +858,7 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
 
     let setup = || {
         let mut definition = super::fixtures::tiny_definition();
-        definition.decoder.context_limit = 2048;
+        definition.decoder.context_limit = 4096;
         let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
             definition,
             super::fixtures::limits(512, 3, false),
@@ -867,7 +867,7 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
         );
         let (other, request) = (RequestId(802), RequestId(803));
         open(&mut domain, &mut bindings, other);
-        for chunk in 0..4 {
+        for chunk in 0..8 {
             let step = Operation::Forward {
                 request: other,
                 kind: WorkKind::Prefill,
@@ -946,7 +946,10 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
         assert!(on_device > 0 && spare_before > 0, "test requires non-zero demand ({on_device}) and spare ({spare_before})");
 
         let uncached = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
-        let short = spare_before.min(on_device).div_ceil(2);
+        // Leave uncached room strictly below `on_device` while keeping enough
+        // total room (`keep + spare_before`) to cover 16 KiB-page macOS CPU
+        // alignment overhead once `CacheKind::Spare` is synchronously yielded.
+        let short = spare_before.min(on_device).div_ceil(4);
         let keep = on_device - short;
         assert!(uncached > keep, "fixture uncached room ({uncached}) must exceed keep ({keep})");
         let pin_bytes = uncached - keep;
@@ -4679,7 +4682,18 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
         let cached = device_ledger.estimate().cache_of(CacheKind::Drafter);
         assert!(cached > 0, "idle drafter must hold CacheKind::Drafter before eviction");
         let plan = device_ledger
-            .plan_relief(cached, Relief::CacheOnly, Frees::Room)
+            .plan_relief(
+                cached,
+                Relief::CacheExcluding(&[
+                    CacheKind::Spare,
+                    CacheKind::GraphSlots,
+                    CacheKind::Prefix,
+                    CacheKind::Table,
+                    CacheKind::Bank,
+                    CacheKind::Vision,
+                ]),
+                Frees::Room,
+            )
             .expect("relief plan takes idle drafter");
         let relieved = device_ledger.change(|keeping| {
             device_ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::Idle)
@@ -4708,21 +4722,40 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     assert_eq!(domain.parked_drafter_bytes(), own_bytes);
 
     domain.set_test_ledgers(unified_ledgers.clone());
-    let bank_bytes = own_bytes * 2;
+    // Hold enough reclaimable `CacheKind::Bank` above floor to cover restored
+    // drafter weights plus binding constants/qualification buffers on both
+    // 4 KiB Linux and 16 KiB macOS pages while `free` alone stays below `own_bytes`.
+    let bank_bytes = own_bytes * 4;
     let bank_piece = device_ledger
         .cached(CacheKind::Bank, bank_bytes)
         .expect("backed bank cache fits");
     bank_piece.value(crate::memory::ledger::Value::NONE);
 
+    // Helper to pin logical `free` down to `keep` even when macOS's 1 s
+    // `host_statistics64` release lag leaves `credited > 0` (`free > allocatable`).
+    let pin_free_to = |keep: u64, msg: &str| {
+        let mut pins = Vec::new();
+        loop {
+            let est = device_ledger.estimate();
+            let over = est.free().saturating_sub(keep);
+            if over == 0 {
+                break;
+            }
+            let chunk = over.min(est.allocatable().max(1));
+            let claim = device_ledger.change(|keeping| {
+                device_ledger
+                    .claim_at(&keeping.claims(), None, CommittedKind::Load, chunk)
+                    .expect(msg)
+            });
+            pins.push(claim);
+        }
+        pins
+    };
+
     // Pin VRAM so `free` alone is strictly below `own_bytes`, forcing reclaim of `CacheKind::Bank`.
-    let free_before_pin = device_ledger.estimate().free();
     let keep_free = own_bytes / 2;
-    assert!(free_before_pin > keep_free);
-    let pin_reclaimable = device_ledger.change(|keeping| {
-        device_ledger
-            .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_before_pin - keep_free)
-            .expect("pin memory to force bank reclaim on restore")
-    });
+    assert!(device_ledger.estimate().free() > keep_free);
+    let pin_reclaimable = pin_free_to(keep_free, "pin memory to force bank reclaim on restore");
     assert!(device_ledger.estimate().free() < own_bytes);
 
     domain.bind_component(ReservationLane::Head).unwrap();
@@ -4756,13 +4789,8 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
         .expect("small bank cache fits");
     bank_piece_short.value(crate::memory::ledger::Value::NONE);
 
-    let free_now = device_ledger.estimate().free();
     let keep_short = own_bytes / 2; // `keep_short + small_bank = 0.75 * own_bytes < own_bytes`
-    let pin_short = device_ledger.change(|keeping| {
-        device_ledger
-            .claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now - keep_short)
-            .expect("pin memory below drafter_bytes")
-    });
+    let pin_short = pin_free_to(keep_short, "pin memory below drafter_bytes");
     let bank_before_provision = device_ledger.estimate().cache_of(CacheKind::Bank);
     assert!(bank_before_provision > 0, "bank cache must remain non-empty before provision");
 

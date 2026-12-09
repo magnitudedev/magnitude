@@ -1663,33 +1663,29 @@ fn load_sharded_rank(
                 .target_weight_demand()
                 .map_err(internal)
         };
-        let most_device_slots = magnitude_executor::import_slots_with_demand(
-            &at_load,
-            &ledgers,
-            &device,
-            &bank,
-            0,
-            &|slots| demand_for(execution_plan.load(), slots, 0),
-        )?;
-        // Admit device bank slots first and host-tier slots up to `bank.host_slots`;
-        // `ResidencyStore::for_target` splits any host-tier backing claim into
-        // `ExpertBank` (`BankCache::open_host`), and `ShardedMeshExecutor::load`
-        // invokes `begin_host_backing()` to start background backing.
+        // Hard load-phase barrier (Pillar 3): whole-resident banks allocate all
+        // committed slots, while streamed banks (`!bank.whole()`) allocate
+        // strictly `bank.floor()` device slots and 0 elastic host slots during
+        // `BankPhase::Loading`. Post-seal `ShardedMeshExecutor::load` calls
+        // `seal_load(LoadComplete)` -> `settle_streamed_banks()` ->
+        // `begin_host_backing()` once all ranks have finished loading.
+        let planned_host = bank.host_slots;
         let try_admit_rank = |load: &ModelLoadPlan| {
             let floor = bank.floor();
+            let device_ceiling = if bank.whole() { bank.slots } else { floor };
             ledgers.changes().change(|keeping| {
                 ledgers.admit_most_pair(
                     &keeping.claims(),
                     &live_reading,
                     &device,
                     CommittedKind::Component,
-                    (floor, most_device_slots.max(floor)),
-                    (0, bank.host_slots),
+                    (floor, device_ceiling),
+                    (0, 0),
                     |slots, host_slots| demand_for(load, slots, host_slots),
                 )
             })
         };
-        let (admitted_slots, admitted_host_slots, mut weights) = match try_admit_rank(execution_plan.load())? {
+        let (admitted_slots, _, mut weights) = match try_admit_rank(execution_plan.load())? {
             Ok(ok) => ok,
             Err(initial_short) => {
                 let max_stage = (0..bank.groups().len())
@@ -1722,7 +1718,7 @@ fn load_sharded_rank(
             }
         };
         execution_plan = execution_plan
-            .with_load_slots(admitted_slots, admitted_host_slots)
+            .with_load_slots(admitted_slots, planned_host)
             .map_err(|e| plan_load_error(e, selected))?;
         let mut store = ResidencyStore::for_target(
             Rc::new(device.clone()),
@@ -3639,14 +3635,11 @@ fn assemble_domain(
     .map_err(|error| domain_refused(error, &startup.ledgers))?;
     report_load_phase("state and domain allocation", &mut phase_started);
     report_load_memory("domain allocated", &device);
-    // Release the pre-claimed drafter and head-upload reserves into the ledger
-    // right before binding the head. Keep `recorded_graphs_reserve` held until
-    // after `settle_bank_after_startup` so post-startup bank growth reclaims
-    // transient import/upload headroom without cannibalizing the VRAM budget
-    // reserved for recorded device graphs. Binding the head here (Phase B1b,
-    // after `release_upload()` and before host-tier backing or serving KV
-    // growth) guarantees `head_upload_peak_bytes` never coexists with
-    // `target_upload_peak_bytes`, background host-tier backing, or serving
+    // Release the pre-claimed drafter, head-upload, and recorded-graphs
+    // reserves into the ledger. Binding the head here (Phase B1b, after
+    // `release_upload()` and before host-tier backing or serving KV growth)
+    // guarantees `head_upload_peak_bytes` never coexists with
+    // `target_upload_peak_bytes`, elastic bank growth, or serving
     // `state_slab_bytes`.
     if let Some(reserve) = drafter_reserve {
         startup.ledgers.changes().change(|_| drop(reserve));
@@ -3670,9 +3663,6 @@ fn assemble_domain(
             tracing::info!("returned {trimmed} freed host bytes after head import");
         }
     }
-    domain
-        .settle_bank_after_startup()
-        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     if let Some(reserve) = recorded_graphs_reserve {
         startup.ledgers.changes().change(|_| drop(reserve));
     }
@@ -3699,11 +3689,15 @@ fn assemble_domain(
         .map_err(|error| domain_refused(error, &startup.ledgers))?;
     phase.enter("warm-up forward");
     let bindings = warm_up(&mut domain, bindings, primes_drafter)?;
-    // Start background host-tier backing AFTER `measure_load` and `warm_up` so
-    // pricing writes (`tier_grid`) and warm-up graph recording/instantiation
-    // never race against gigabytes of concurrent `cuMemHostRegister` pinning
-    // on WDDM VidMm, and so host-tier clamping observes post-warmup host and
-    // device non-local headroom.
+    // Hard load-phase barrier (Pillar 3): seal `BankPhase::Loading` ->
+    // `BankPhase::Serving` only after ALL committed load allocations,
+    // `bind_head()`, `measure_load()`, and `warm_up()` graph recording have
+    // completed, then grow the elastic device bank and start background
+    // host-tier backing against settled post-warmup headroom.
+    domain.seal_load(magnitude_executor::LoadComplete::sealed());
+    domain
+        .settle_bank_after_startup()
+        .map_err(|error| domain_refused(error, &startup.ledgers))?;
     domain
         .begin_host_backing()
         .map_err(|error| domain_refused(error, &startup.ledgers))?;
@@ -4848,31 +4842,33 @@ impl Startup {
             Ok(growth)
         };
         let device = self.reader.device();
-        let at_load = self.reading.room_after(&self.ledgers);
-        // Non-bank weights (and `drafter_reserve`, `head_upload_reserve`,
-        // `recorded_graphs_reserve`, plus the bank floor when `!defer_bank_floor`)
-        // are already claimed on `self.ledgers`; pass any remaining unclaimed
-        // `vision_weights` alongside `delta(slots, 0)`. Elastic host-tier slots
-        // are NOT pre-committed here: physical host backing starts only in
-        // `ExecutorDomain::begin_host_backing()` AFTER `bind_head()` releases
-        // `head_upload_peak_bytes`, so unbacked host slots cannot starve startup
-        // head binding on `HostRam`.
-        let most = magnitude_executor::import_slots_with_demand(
-            &at_load,
-            &self.ledgers,
-            device,
-            bank,
-            vision_weights,
-            &|slots| delta(slots, 0),
-        )?;
+        // Hard load-phase barrier (Pillar 3): during `BankPhase::Loading`, a
+        // streamed expert bank (`!bank.whole()`) admits strictly `bank.floor()`
+        // device slots and 0 elastic host-tier slots. Elastic device bank
+        // growth (`settle_bank_after_startup`) and host-tier backing
+        // (`begin_host_backing`) run only after `seal_load(LoadComplete)`
+        // following `bind_head`, `measure_load`, and `warm_up`.
         let (floor, planned_slots, planned_host) = (bank.floor(), bank.slots, bank.host_slots);
+        let device_ceiling = if bank.whole() {
+            let at_load = self.reading.room_after(&self.ledgers);
+            magnitude_executor::import_slots_with_demand(
+                &at_load,
+                &self.ledgers,
+                device,
+                bank,
+                vision_weights,
+                &|slots| delta(slots, 0),
+            )?
+        } else {
+            floor
+        };
         let admitted = self.ledgers.changes().change(|keeping| {
             self.ledgers.admit_most_pair(
                 &keeping.claims(),
                 &self.reading,
                 device,
                 CommittedKind::Load,
-                (floor, most),
+                (floor, device_ceiling),
                 (0, 0),
                 delta,
             )
@@ -4881,9 +4877,8 @@ impl Startup {
             Ok((slots, _, held)) if slots == planned_slots => Ok(Imported::Planned(held)),
             Ok((slots, _, held)) => {
                 tracing::info!(
-                    "the target import holds {slots} of the expert bank's {planned_slots} planned slots \
-                     (deferring up to {planned_host} planned host slots to post-bind backing): \
-                     its derived target now, beside the allocations claimed before it and the speed guarantee",
+                    "the target import opens at {slots} of the expert bank's {planned_slots} planned slots \
+                     (deferring elastic VRAM growth and up to {planned_host} planned host slots until post-warmup seal_load)",
                 );
                 Ok(Imported::Fitted(slots, planned_host, held))
             }

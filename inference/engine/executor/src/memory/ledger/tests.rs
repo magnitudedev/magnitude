@@ -4760,12 +4760,11 @@ fn windows_uma_16gb_radeon_780m_import_and_strix_halo_live_growth_are_bounded() 
 }
 
 /// Regression test for Issue #409:
-/// `Ledger::backing(PoolClass::Records)` must enforce `bank_budget()` (and any
-/// standing boundary `cap`) rather than raiding the `budget() - bank_budget()`
-/// reserve band when `Reclaim::Deferred` `CacheKind::Prefix` has not yet been
-/// evicted; `Ledger::backing_pinned` must enforce `pinned_budget()`; and
-/// `restore_claimed` for `PoolClass::Records` must likewise respect
-/// `bank_budget()`.
+/// `Ledger::backing(PoolClass::Records(rank))` must enforce `bank_budget()`
+/// (and any standing boundary `cap`) rather than raiding the
+/// `budget() - bank_budget()` reserve band when unvacated `CacheKind::Prefix`
+/// remains at floor; and `Ledger::backing_pinned` must enforce
+/// `pinned_budget()`.
 #[test]
 fn records_backing_and_restore_enforce_bank_budget_and_pinned_budget() {
     const MIB: u64 = 1 << 20;

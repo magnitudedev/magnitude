@@ -196,12 +196,10 @@ pub trait ElasticBank {
         0
     }
 
-    /// Monotonic per-tier counter incremented whenever synchronous cache
-    /// reclaim returns blocks on `tier` to the OS outside `advance_expert_bank`.
-    fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
-        let _ = tier;
-        0
-    }
+    /// Seal load completion, transitioning the bank from `BankPhase::Loading`
+    /// to `BankPhase::Serving` so elastic growth and host-tier backing become
+    /// legal.
+    fn seal_load(&self, _seal: crate::experts::LoadComplete) {}
 
     /// The bank's streamed layers, each priced by its `lines`, which its
     /// decode is priced on.
@@ -429,7 +427,7 @@ impl BankResized {
 /// of the stored table `ExpertResidency::tables[table]` describes, or the
 /// host tier's host slots; the storage each lies in is its plan's
 /// (`ExpertBankPlan::holding_storage`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BankHolding {
     Experts,
     Table { table: usize },
@@ -516,6 +514,12 @@ pub trait ProgramFamily: 'static {
     fn has_planned_host_tier(&self) -> bool {
         false
     }
+
+    /// Seal load completion on the family's expert bank (transitioning
+    /// `BankPhase::Loading -> BankPhase::Serving`) after all mandatory
+    /// load-time allocations, uploads, `bind_head`, `measure_load`, and
+    /// `warm_up` have finished.
+    fn seal_load(&self, _seal: crate::experts::LoadComplete) {}
 
     /// Start background backing of the linked host tier after domain
     /// allocation and its fresh post-domain `HostRam` reading, clamped to
@@ -904,6 +908,11 @@ impl ProgramFamily for NativeFamily {
     }
     fn has_planned_host_tier(&self) -> bool {
         self.bank.as_ref().is_some_and(crate::experts::ServedBank::has_planned_host_tier)
+    }
+    fn seal_load(&self, seal: crate::experts::LoadComplete) {
+        if let Some(bank) = &self.bank {
+            bank.seal_load(seal);
+        }
     }
     fn begin_host_backing(&self, ledgers: &crate::memory::ledger::DeviceLedgers) -> Result<(), super::DomainError> {
         match &self.bank {

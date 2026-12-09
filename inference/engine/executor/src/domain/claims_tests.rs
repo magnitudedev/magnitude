@@ -644,10 +644,20 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
 
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
-        // Yield the initial idle state slab so multi-slab VMM blocks (CUDA 2 MiB)
-        // do not leave un-reclaimable `Pool(State)` spare that would cause
-        // `_spare_pin` to fall through and reclaim a bank slot early.
+        // Yield the initial idle state slab so multi-slab VMM blocks (CUDA 2 MiB,
+        // Vulkan 22 MiB) do not leave un-reclaimable `Pool(State)` spare that
+        // would cause `_spare_pin` to fall through and reclaim a bank slot early.
         domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
         let ledger = domain.resources.ledgers().device().clone();
         let device = domain.domain.device().clone();
         let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();

@@ -474,61 +474,6 @@ impl State {
         releasing
     }
 
-    /// Exact inverse of [`Self::yields`] + [`Self::release_pooled`] for a pooled
-    /// cache entry (`CacheKind::Bank` / `CacheKind::Table`) whose physically
-    /// resident slots still back the pool: when a transient in-process claim
-    /// that logically took up to `max_bytes` from `id` has already freed its
-    /// memory (leaving free room beside `guarantee` and any `cap`), restore up
-    /// to `max_bytes` from `pool.releasing` back into `id` and `pool.allocated`
-    /// so the bank never shrinks and immediately regrows for a vanished debt.
-    ///
-    /// Preserves `self.allocated` (`pool.allocated + pool.releasing` unchanged),
-    /// `self.taken <= self.releasing`, and `held + shed + guarantee <= budget`.
-    pub(super) fn restore_pooled_claimed(&mut self, id: EntryId, max_bytes: u64, pinned: bool) -> u64 {
-        if max_bytes == 0 {
-            return 0;
-        }
-        let entry = *self.entry(id);
-        assert!(
-            matches!(entry.holding, Holding::Cache(_)) && entry.holding.pooled(),
-            "invariant violated: restore_pooled_claimed called on non-pooled holding {:?}",
-            entry.holding
-        );
-        let Some(key) = self.entry_pool_key(id, entry.holding) else {
-            return 0;
-        };
-        let Some(pool_id) = self.pool(key).map(|pool| pool.entry) else {
-            return 0;
-        };
-        let Some(folded) = self.folded else {
-            return 0;
-        };
-        let estimate = self.estimate_at(folded.read, key.rank());
-        let budget = if pinned {
-            estimate.pinned_budget()
-        } else if key.is_records() {
-            estimate.bank_budget()
-        } else {
-            estimate.budget()
-        };
-        let used = estimate.held().saturating_add(estimate.shed());
-        let free_room = budget.saturating_sub(used.saturating_add(estimate.guarantee()));
-        let cap_room = estimate.cap().map_or(u64::MAX, |cap| cap.saturating_sub(used));
-        let room = free_room.min(cap_room);
-        let pool_releasing = self.entry(pool_id).releasing;
-        let restorable = max_bytes.min(room).min(pool_releasing);
-        if restorable == 0 {
-            return 0;
-        }
-        self.resize(id, entry.bytes + restorable);
-        let claimed = &mut self.entry(id).claimed;
-        *claimed = claimed.saturating_sub(restorable);
-        self.release_from_entry(pool_id, restorable);
-        self.entry(pool_id).allocated += restorable;
-        self.repool(key);
-        restorable
-    }
-
     /// Account for `bytes` of entry `id`'s `releasing` bytes being freed or
     /// restored: what claims took from this entry goes first, as they allocate
     /// it only once freed.
@@ -723,7 +668,6 @@ impl State {
                 wired: 0,
                 releasing: 0,
                 releasing_taken: 0,
-                claimed: 0,
                 reserved_floor: 0,
                 value: Value::NONE,
             },
@@ -799,9 +743,6 @@ impl State {
             Holding::Cache(_) if holding.pooled() => {
                 let has = self.entry(id).bytes;
                 self.resize(id, has - bytes);
-                if taken && !within {
-                    self.entry(id).claimed += bytes;
-                }
                 if let (false, Some(key)) = (within, key) {
                     self.release_pooled(key, bytes, taken);
                 }

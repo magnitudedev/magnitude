@@ -12592,8 +12592,33 @@ impl ShardedMeshExecutor {
             router_probe: None,
             last_router_captures: Vec::new(),
         };
+        exec.seal_load(crate::experts::LoadComplete::sealed());
+        exec.settle_streamed_banks()?;
         exec.begin_host_backing()?;
         Ok(exec)
+    }
+
+    /// Seal the load phase (`BankPhase::Loading` -> `BankPhase::Serving`) on
+    /// every rank's expert bank once all `P` ranks' committed weights, state
+    /// pools, and mesh allocations have completed.
+    pub fn seal_load(&self, seal: crate::experts::LoadComplete) {
+        for rank in self.ranks.iter() {
+            if let Some(bank) = &rank.bank {
+                bank.seal_load(seal);
+            }
+        }
+    }
+
+    /// Grow each rank's streamed device expert bank from `plan.floor()` up to
+    /// what live post-load headroom admits after [`Self::seal_load`].
+    pub fn settle_streamed_banks(&self) -> Result<(), String> {
+        for rank in self.ranks.iter() {
+            if let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) {
+                bank.settle_device_bank_sync(ledgers)
+                    .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+            }
+        }
+        Ok(())
     }
 
     /// Start background host-tier backing on every rank holding a linked host

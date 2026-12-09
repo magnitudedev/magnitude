@@ -1788,36 +1788,34 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let bank = self.family.expert_bank().expect("a resize finished of the load's expert bank");
         let holding = finished.holding();
         let tier = bank.holding_storage(holding)?;
-        let started_reclaim_epoch = self.growth_reclaim_epoch[tier.index()].take();
         match &finished {
             super::BankResized::GrowthRefused { .. }
             | super::BankResized::Grown { refused: Some(_), .. }
             | super::BankResized::Stopped { .. } => {
-                let reclaim_epoch = bank.reclaim_epoch(tier);
-                // If synchronous reclaim already ran on `tier` since this
-                // growth began (including stopping it and freeing blocks before
-                // `advance_expert_bank` observed `Stopped`), or if the resize
-                // worker itself exited due to caller preemption (`preempted: true`),
-                // this stop is not a capacity refusal and must not latch
-                // `growth_refused`.
-                let stale_reclaim = started_reclaim_epoch.is_some_and(|epoch| epoch != reclaim_epoch);
+                // Caller preemption (`preempted: true`, including synchronous
+                // bank reclaim stopping an in-flight growth) is not a capacity
+                // refusal and must not latch `growth_refused`.
                 let preempted_stop = matches!(
                     &finished,
                     super::BankResized::Stopped { preempted: true, .. }
                 );
-                if stale_reclaim || preempted_stop {
+                if preempted_stop {
                     self.growth_refused[tier.index()] = None;
                 } else {
                     let est = self.resources.ledgers().of(tier).estimate();
-                    let (free, budget) = match tier {
-                        crate::planning::BankTier::Host => (est.pinned_free(), est.pinned_budget()),
-                        crate::planning::BankTier::Bank => (est.bank_free(), est.bank_budget()),
+                    let (free, budget, slots) = match tier {
+                        crate::planning::BankTier::Host => {
+                            (est.pinned_free(), est.pinned_budget(), bank.host_slots())
+                        }
+                        crate::planning::BankTier::Bank => {
+                            (est.bank_free(), est.bank_budget(), bank.slots())
+                        }
                     };
                     self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
                         allocated: est.allocated(),
                         free,
                         budget,
-                        reclaim_epoch,
+                        slots,
                     });
                 }
             }
