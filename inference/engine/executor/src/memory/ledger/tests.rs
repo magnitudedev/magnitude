@@ -1936,7 +1936,7 @@ fn planning_room_capacity_is_structural_not_momentary_free() {
     );
     assert!(
         l_budget.available() <= (30 * GB).saturating_sub(expected_reserve)
-            && l_budget.available() >= (30 * GB).saturating_sub(expected_reserve + 512 * MB),
+            && l_budget.available() >= (30 * GB).saturating_sub(expected_reserve + (512 << 20)),
         "momentary settlement room ({}) deducts unwired UMA compaction reserve ({expected_reserve}) + unit from 30 GiB free",
         l_budget.available()
     );
