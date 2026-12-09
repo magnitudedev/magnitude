@@ -816,7 +816,7 @@ fn record_whole_dag_sequence(
 ) -> Result<DirectGraph, ExecutionError> {
     use super::graph::DagNodeSpec;
 
-    assert!(device.idle()?, "a graph is recorded only with no device work queued");
+    assert_device_idle(device)?;
     let mut builder = DirectGraphBuilder::new(device)?;
     let mut dag = super::hazard::DagOrder::default();
     let mut buffers = Vec::new();
@@ -1057,7 +1057,7 @@ fn record_whole_sequence(
     runs: &[super::PlanRun],
     encoded: &[Vec<bool>],
 ) -> Result<DirectGraph, ExecutionError> {
-    assert!(device.idle()?, "a graph is recorded only with no device work queued");
+    assert_device_idle(device)?;
     let mut builder = DirectGraphBuilder::new(device)?;
     let mut dag = super::hazard::DagOrder::default();
     let mut buffers = Vec::new();
@@ -1740,12 +1740,21 @@ fn record<L: DispatchList>(
 /// `NativeGraphFamily::record_decode`), so no native submission is queued
 /// between the drain and the recording; other work on the device's native
 /// streams there would break the invariant this asserts.
+fn assert_device_idle(device: &seismic_cuda::Device) -> Result<(), ExecutionError> {
+    let (compute_idle, fill_idle) = device.idle_streams()?;
+    assert!(
+        compute_idle && fill_idle,
+        "a graph is recorded only with no device work queued (compute_idle={compute_idle}, fill_idle={fill_idle})"
+    );
+    Ok(())
+}
+
 pub(super) fn record_run<L: DispatchList>(
     device: &seismic_cuda::Device,
     lists: &[L],
     placeholder: &Allocation,
 ) -> Result<(Vec<u64>, DirectGraph), ExecutionError> {
-    assert!(device.idle()?, "a graph is recorded only with no device work queued");
+    assert_device_idle(device)?;
     let list = &lists[0];
     let runs = list.runs().expect("a recorded graph is a sealed plan's");
     let form = runs[0].graph.form.clone();

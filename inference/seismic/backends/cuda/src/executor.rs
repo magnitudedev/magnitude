@@ -541,16 +541,30 @@ impl Device {
     }
 
     /// Wait until every launch queued so far on the device's native streams
-    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]).
+    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]) and
+    /// then retiring stream-level state via `cuStreamSynchronize` so
+    /// [`Self::idle`] (`cuStreamQuery`) observes an idle stream on WDDM.
     pub fn drain(&self) -> Result<(), ExecutionError> {
         self.stream.synchronize().map_err(submission_error)?;
-        self.fill.synchronize().map_err(submission_error)
+        self.stream.synchronize_direct().map_err(submission_error)?;
+        self.fill.synchronize().map_err(submission_error)?;
+        self.fill.synchronize_direct().map_err(submission_error)
+    }
+
+    /// Whether every launch queued on `(compute, fill)` streams has completed,
+    /// as of now: it waits for nothing.
+    pub fn idle_streams(&self) -> Result<(bool, bool), ExecutionError> {
+        Ok((
+            self.stream.query().map_err(submission_error)?,
+            self.fill.query().map_err(submission_error)?,
+        ))
     }
 
     /// Whether every launch queued on the device's native streams has
     /// completed, as of now: it waits for nothing.
     pub fn idle(&self) -> Result<bool, ExecutionError> {
-        Ok(self.stream.query().map_err(submission_error)? && self.fill.query().map_err(submission_error)?)
+        let (compute, fill) = self.idle_streams()?;
+        Ok(compute && fill)
     }
 
     /// Pinned host memory mapped into the device address space, for inputs
