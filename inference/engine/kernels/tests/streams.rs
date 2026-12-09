@@ -1854,6 +1854,57 @@ fn metal_q3k_and_iq4xs_default_to_tall_k128() {
     assert_eq!(q2g64_spec.param("PACK"), Some(1), "routed_experts q2g64 retains PACK=1");
 }
 
+/// Regression test for #417: `OnDevice::with_defaults_at` must preserve the
+/// resolved reference specialization of dependent launch parameters
+/// (`DOWN_TALL_K`) on Metal `routed_experts` when an upstream arithmetic
+/// parameter (`DOWN_PACK`) has a distinct `reference` value.
+#[test]
+fn metal_routed_experts_with_defaults_at_preserves_reference_tall_k() {
+    let backend = seismic::BackendName::Metal;
+    let resident = backend.resident_layout();
+    let iq2xxs = seismic::Element::stored("iq2xxs", resident).unwrap();
+    let nvfp4 = seismic::Element::stored("nvfp4g16", resident).unwrap();
+    let native = seismic::generated::native_implementation_at::<
+        magnitude_kernels::routed_experts::Entry,
+    >(
+        backend,
+        &[
+            ("A", seismic::Element::bf16()),
+            ("EGW", iq2xxs),
+            ("EUW", iq2xxs),
+            ("EDW", nvfp4),
+        ],
+    )
+    .unwrap()
+    .expect("Metal routed_experts native implementation");
+    let before = native.at_device(&seismic::device::BackendFloor(backend));
+    let statics = before
+        .statics
+        .iter()
+        .fold(seismic::NativeSpecialization::new(), |at, name| {
+            let value = match name.as_str() {
+                "H" | "F" => 512,
+                "T" => 32,
+                "GS" | "US" | "LB" => 0,
+                other => panic!("unexpected static {other}"),
+            };
+            at.with_static(name.clone(), value)
+        });
+    let after = before.clone().with_defaults_at(&statics).unwrap();
+    let routed_down_tall =
+        crate::common::metal_launch::<magnitude_kernels::routed_experts::Entry>("down_tall");
+    let default_before = before.default_specialization(&statics).unwrap();
+    let default_after = after.default_specialization(&statics).unwrap();
+    let reference_before = before.reference_specialization(&statics).unwrap();
+    let reference_after = after.reference_specialization(&statics).unwrap();
+    assert_eq!(default_before.param("DOWN_PACK"), Some(1));
+    assert_eq!(default_before.launch_param(routed_down_tall, "DOWN_TALL_K"), Some(64));
+    assert_eq!(default_after, default_before);
+    assert_eq!(reference_before.param("DOWN_PACK"), Some(0));
+    assert_eq!(reference_before.launch_param(routed_down_tall, "DOWN_TALL_K"), Some(128));
+    assert_eq!(reference_after, reference_before);
+}
+
 /// Verifies CUDA `stream_mix_up` collapsed `float4` epilogue and scalar tail
 /// share canonical `Σ_s (gate * (x * inverse * norm) / streams)` evaluation order
 /// without intermediate overflow (`x = 2^60, inverse = 2^-60, norm = 2^70`,
