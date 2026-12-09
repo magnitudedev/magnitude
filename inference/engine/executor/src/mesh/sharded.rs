@@ -863,6 +863,224 @@ fn materialize_grouped_stage(
     })
 }
 
+#[inline(never)]
+fn materialize_layer_mixer(
+    block_idx: usize,
+    mixer: ShardedMixerGraph<()>,
+    charges: &Charges,
+    workspace_arena: &seismic::NativeExecutionArena,
+) -> Result<ShardedMixerGraph, String> {
+    match mixer {
+        ShardedMixerGraph::Attention {
+            block_index,
+            sharded,
+            plan,
+            bound,
+            slot: (),
+            outputs,
+            hidden_in,
+            pre_in,
+            planes,
+            partial_out,
+            join_out,
+            pre_out,
+            hc_join,
+            post_norm,
+        } => {
+            let slot = make_shared_slot(
+                &plan,
+                charges,
+                workspace_arena,
+                &format!("block {block_idx} mixer"),
+            )?;
+            let hc_join = hc_join
+                .map(|j| materialize_hc_join(j, charges, workspace_arena))
+                .transpose()?;
+            let post_norm = post_norm
+                .map(|pn| materialize_post_norm(pn, charges, workspace_arena))
+                .transpose()?;
+            Ok(ShardedMixerGraph::Attention {
+                block_index,
+                sharded,
+                plan,
+                bound,
+                slot,
+                outputs,
+                hidden_in,
+                pre_in,
+                planes,
+                partial_out,
+                join_out,
+                pre_out,
+                hc_join,
+                post_norm,
+            })
+        }
+        ShardedMixerGraph::Recurrent {
+            component_offset,
+            sharded,
+            plan,
+            bound,
+            slot: (),
+            outputs,
+            hidden_in,
+            state_ports,
+            hidden_out,
+        } => {
+            let slot = make_shared_slot(
+                &plan,
+                charges,
+                workspace_arena,
+                &format!("block {block_idx} recurrent mixer"),
+            )?;
+            Ok(ShardedMixerGraph::Recurrent {
+                component_offset,
+                sharded,
+                plan,
+                bound,
+                slot,
+                outputs,
+                hidden_in,
+                state_ports,
+                hidden_out,
+            })
+        }
+        ShardedMixerGraph::BlockAttention => Ok(ShardedMixerGraph::BlockAttention),
+    }
+}
+
+#[inline(never)]
+fn materialize_whole_ffn(
+    block_idx: usize,
+    w: Box<ShardedWholeFfn<()>>,
+    charges: &Charges,
+    workspace_arena: &seismic::NativeExecutionArena,
+) -> Result<Box<ShardedWholeFfn>, String> {
+    let w = *w;
+    let slot = make_shared_slot(
+        &w.plan,
+        charges,
+        workspace_arena,
+        &format!("block {block_idx} ffn"),
+    )?;
+    let hc_join = w
+        .hc_join
+        .map(|j| materialize_hc_join(j, charges, workspace_arena))
+        .transpose()?;
+    let post_norm = w
+        .post_norm
+        .map(|pn| materialize_post_norm(pn, charges, workspace_arena))
+        .transpose()?;
+    Ok(Box::new(ShardedWholeFfn {
+        plan: w.plan,
+        bound: w.bound,
+        slot,
+        outputs: w.outputs,
+        hidden_in: w.hidden_in,
+        pre_in: w.pre_in,
+        output: w.output,
+        join_out: w.join_out,
+        pre_out: w.pre_out,
+        hc_join,
+        post_norm,
+        bank_ports: w.bank_ports,
+        router_probe: w.router_probe,
+        sharded: w.sharded,
+    }))
+}
+
+#[inline(never)]
+fn materialize_grouped_streamed_ffn(
+    block_idx: usize,
+    g: Box<ShardedGroupedStreamedFfn<()>>,
+    charges: &Charges,
+    workspace_arena: &seismic::NativeExecutionArena,
+) -> Result<Box<ShardedGroupedStreamedFfn>, String> {
+    let g = *g;
+    let front = materialize_grouped_stage(
+        g.front,
+        charges,
+        workspace_arena,
+        &format!("block {block_idx} grouped front"),
+    )?;
+    let fill = materialize_grouped_stage(
+        g.fill,
+        charges,
+        workspace_arena,
+        &format!("block {block_idx} grouped fill"),
+    )?;
+    let pass = materialize_grouped_stage(
+        g.pass,
+        charges,
+        workspace_arena,
+        &format!("block {block_idx} grouped pass"),
+    )?;
+    let combine = materialize_grouped_stage(
+        g.combine,
+        charges,
+        workspace_arena,
+        &format!("block {block_idx} grouped combine"),
+    )?;
+    let hc_join = g
+        .hc_join
+        .map(|j| materialize_hc_join(j, charges, workspace_arena))
+        .transpose()?;
+    let post_norm = g
+        .post_norm
+        .map(|pn| materialize_post_norm(pn, charges, workspace_arena))
+        .transpose()?;
+    Ok(Box::new(ShardedGroupedStreamedFfn {
+        layer_index: g.layer_index,
+        front,
+        front_hidden_in: g.front_hidden_in,
+        front_pre_in: g.front_pre_in,
+        front_crossing: g.front_crossing,
+        shared_input_out: g.shared_input_out,
+        join_out: g.join_out,
+        pre_out: g.pre_out,
+        fill,
+        pass,
+        pass_ports: g.pass_ports,
+        combine,
+        combine_hidden_in: g.combine_hidden_in,
+        combine_back_ports: g.combine_back_ports,
+        combine_output: g.combine_output,
+        split_extents: g.split_extents,
+        split_view: g.split_view,
+        hc_join,
+        post_norm,
+        sharded: g.sharded,
+    }))
+}
+
+#[inline(never)]
+fn materialize_layer_ngram(
+    block_idx: usize,
+    ng: ShardedNGramGraph<()>,
+    charges: &Charges,
+    workspace_arena: &seismic::NativeExecutionArena,
+) -> Result<ShardedNGramGraph, String> {
+    let slot = make_shared_slot(
+        &ng.plan,
+        charges,
+        workspace_arena,
+        &format!("block {block_idx} ngram"),
+    )?;
+    Ok(ShardedNGramGraph {
+        component_offset: ng.component_offset,
+        plan: ng.plan,
+        bound: ng.bound,
+        slot,
+        outputs: ng.outputs,
+        streams_in: ng.streams_in,
+        step_ports: ng.step_ports,
+        bank_ports: ng.bank_ports,
+        streams_out: ng.streams_out,
+        stored_table: ng.stored_table,
+        hash: ng.hash,
+    })
+}
+
 type MaterializedRowClassSlots = (
     seismic::NativeExecutionArena,
     ShardedEntryGraph,
@@ -975,204 +1193,20 @@ fn materialize_row_class_slots(
 
     let mut mat_layers = Vec::with_capacity(layers.len());
     for (block_idx, layer) in layers.into_iter().enumerate() {
-        let mixer = match layer.mixer {
-            ShardedMixerGraph::Attention {
-                block_index,
-                sharded,
-                plan,
-                bound,
-                slot: (),
-                outputs,
-                hidden_in,
-                pre_in,
-                planes,
-                partial_out,
-                join_out,
-                pre_out,
-                hc_join,
-                post_norm,
-            } => {
-                let slot = make_shared_slot(
-                    &plan,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} mixer"),
-                )?;
-                let hc_join = hc_join
-                    .map(|j| materialize_hc_join(j, charges, &workspace_arena))
-                    .transpose()?;
-                let post_norm = post_norm
-                    .map(|pn| materialize_post_norm(pn, charges, &workspace_arena))
-                    .transpose()?;
-                ShardedMixerGraph::Attention {
-                    block_index,
-                    sharded,
-                    plan,
-                    bound,
-                    slot,
-                    outputs,
-                    hidden_in,
-                    pre_in,
-                    planes,
-                    partial_out,
-                    join_out,
-                    pre_out,
-                    hc_join,
-                    post_norm,
-                }
-            }
-            ShardedMixerGraph::Recurrent {
-                component_offset,
-                sharded,
-                plan,
-                bound,
-                slot: (),
-                outputs,
-                hidden_in,
-                state_ports,
-                hidden_out,
-            } => {
-                let slot = make_shared_slot(
-                    &plan,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} recurrent mixer"),
-                )?;
-                ShardedMixerGraph::Recurrent {
-                    component_offset,
-                    sharded,
-                    plan,
-                    bound,
-                    slot,
-                    outputs,
-                    hidden_in,
-                    state_ports,
-                    hidden_out,
-                }
-            }
-            ShardedMixerGraph::BlockAttention => ShardedMixerGraph::BlockAttention,
-        };
-
+        let mixer = materialize_layer_mixer(block_idx, layer.mixer, charges, &workspace_arena)?;
         let ffn = match layer.ffn {
             None => None,
-            Some(ShardedFfnGraph::Whole(w)) => {
-                let w = *w;
-                let slot = make_shared_slot(
-                    &w.plan,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} ffn"),
-                )?;
-                let hc_join = w
-                    .hc_join
-                    .map(|j| materialize_hc_join(j, charges, &workspace_arena))
-                    .transpose()?;
-                let post_norm = w
-                    .post_norm
-                    .map(|pn| materialize_post_norm(pn, charges, &workspace_arena))
-                    .transpose()?;
-                Some(ShardedFfnGraph::Whole(Box::new(ShardedWholeFfn {
-                    plan: w.plan,
-                    bound: w.bound,
-                    slot,
-                    outputs: w.outputs,
-                    hidden_in: w.hidden_in,
-                    pre_in: w.pre_in,
-                    output: w.output,
-                    join_out: w.join_out,
-                    pre_out: w.pre_out,
-                    hc_join,
-                    post_norm,
-                    bank_ports: w.bank_ports,
-                    router_probe: w.router_probe,
-                    sharded: w.sharded,
-                })))
-            }
-            Some(ShardedFfnGraph::GroupedStreamed(g)) => {
-                let g = *g;
-                let front = materialize_grouped_stage(
-                    g.front,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} grouped front"),
-                )?;
-                let fill = materialize_grouped_stage(
-                    g.fill,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} grouped fill"),
-                )?;
-                let pass = materialize_grouped_stage(
-                    g.pass,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} grouped pass"),
-                )?;
-                let combine = materialize_grouped_stage(
-                    g.combine,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} grouped combine"),
-                )?;
-                let hc_join = g
-                    .hc_join
-                    .map(|j| materialize_hc_join(j, charges, &workspace_arena))
-                    .transpose()?;
-                let post_norm = g
-                    .post_norm
-                    .map(|pn| materialize_post_norm(pn, charges, &workspace_arena))
-                    .transpose()?;
-                Some(ShardedFfnGraph::GroupedStreamed(Box::new(
-                    ShardedGroupedStreamedFfn {
-                        layer_index: g.layer_index,
-                        front,
-                        front_hidden_in: g.front_hidden_in,
-                        front_pre_in: g.front_pre_in,
-                        front_crossing: g.front_crossing,
-                        shared_input_out: g.shared_input_out,
-                        join_out: g.join_out,
-                        pre_out: g.pre_out,
-                        fill,
-                        pass,
-                        pass_ports: g.pass_ports,
-                        combine,
-                        combine_hidden_in: g.combine_hidden_in,
-                        combine_back_ports: g.combine_back_ports,
-                        combine_output: g.combine_output,
-                        split_extents: g.split_extents,
-                        split_view: g.split_view,
-                        hc_join,
-                        post_norm,
-                        sharded: g.sharded,
-                    },
-                )))
-            }
+            Some(ShardedFfnGraph::Whole(w)) => Some(ShardedFfnGraph::Whole(
+                materialize_whole_ffn(block_idx, w, charges, &workspace_arena)?,
+            )),
+            Some(ShardedFfnGraph::GroupedStreamed(g)) => Some(ShardedFfnGraph::GroupedStreamed(
+                materialize_grouped_streamed_ffn(block_idx, g, charges, &workspace_arena)?,
+            )),
         };
-
-        let ngram = match layer.ngram {
-            None => None,
-            Some(ng) => {
-                let slot = make_shared_slot(
-                    &ng.plan,
-                    charges,
-                    &workspace_arena,
-                    &format!("block {block_idx} ngram"),
-                )?;
-                Some(ShardedNGramGraph {
-                    component_offset: ng.component_offset,
-                    plan: ng.plan,
-                    bound: ng.bound,
-                    slot,
-                    outputs: ng.outputs,
-                    streams_in: ng.streams_in,
-                    step_ports: ng.step_ports,
-                    bank_ports: ng.bank_ports,
-                    streams_out: ng.streams_out,
-                    stored_table: ng.stored_table,
-                    hash: ng.hash,
-                })
-            }
-        };
+        let ngram = layer
+            .ngram
+            .map(|ng| materialize_layer_ngram(block_idx, ng, charges, &workspace_arena))
+            .transpose()?;
 
         mat_layers.push(ShardedLayerGraphs { mixer, ffn, ngram });
     }
