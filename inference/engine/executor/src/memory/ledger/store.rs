@@ -1600,9 +1600,10 @@ fn record_cuda_unopened_free(store: seismic::StoreId, free: u64) -> u64 {
 fn measure_cuda_opened_reserve(store: seismic::StoreId, free_after: u64, capacity: u64) -> u64 {
     let mut map = cuda_ctx_tracker().lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(store).or_default();
-    *entry.measured_reserve.get_or_insert_with(|| {
+    let measured = *entry.measured_reserve.get_or_insert_with(|| {
         crate::memory::supply::cuda_primary_ctx_reserve(entry.unopened_free, free_after, capacity)
-    })
+    });
+    measured.max(crate::memory::headroom::discrete_cuda_elastic_headroom_floor(capacity))
 }
 
 /// Whether `device`'s own memory and host RAM are one store: unified memory,

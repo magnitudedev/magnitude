@@ -63,6 +63,24 @@ pub(crate) fn cuda_primary_ctx_reserve(
     }
 }
 
+/// Minimum elastic-bank headroom preserved on opened non-WDDM discrete CUDA
+/// devices (`DiscreteCacheReservePolicy::Fixed`).
+///
+/// When a worker subprocess opens CUDA directly without a pre-open snapshot
+/// (`free_before_ctx == None`) or the driver defers context allocation,
+/// `cuda_primary_ctx_reserve` can measure near zero (~17 MiB on 16 GiB / ~90
+/// MiB on 32 GiB), letting full-capacity elastic banks fill VRAM down to
+/// ~22–91 MiB free so competing CUDA processes hit `CUDA_ERROR_OUT_OF_MEMORY`
+/// before periodic polling can trigger a shrink. Keeping a bounded elastic-only
+/// cushion of `(capacity / 32).clamp(256 MiB, 512 MiB).min(capacity / 4)`
+/// (256 MiB @ 8 GiB, 384 MiB @ 12 GiB, 512 MiB @ 16–32 GiB) leaves room for
+/// external contexts and stepped allocations while never restricting resident
+/// model admission.
+pub(crate) fn discrete_cuda_elastic_headroom_floor(capacity: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    (capacity / 32).clamp(256 * MIB, 512 * MIB).min(capacity / 4)
+}
+
 /// Elastic VRAM cache reserve for discrete devices whose memory manager needs
 /// projected-occupancy eviction / residency headroom (non-WDDM discrete Vulkan
 /// under AMDGPU/RADV TTM), evaluated at `projected_used` (live heap usage plus
@@ -922,5 +940,14 @@ mod tests {
             ttm.elastic_bank_budget,
             discrete_device_safe_occupancy(total, others, budget)
         );
+    }
+
+    #[test]
+    fn discrete_cuda_elastic_headroom_floor_scales_smoothly_across_vram_tiers() {
+        assert_eq!(discrete_cuda_elastic_headroom_floor(8 * GIB), 256 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom_floor(12 * GIB), 384 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom_floor(16 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom_floor(32 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom_floor(512 * MIB), 128 * MIB);
     }
 }
