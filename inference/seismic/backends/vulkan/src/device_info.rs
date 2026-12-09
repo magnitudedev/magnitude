@@ -68,12 +68,15 @@ pub struct FormationTarget {
     pub merge_maximal_reconvergence_returns: bool,
     /// Inline helper function calls in shipped SPIR-V (`InlineExhaustive` +
     /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE`, preceded
-    /// by `DeadBranchElim` + `MergeReturn` whenever a called helper has an
-    /// early return so `InlineExhaustive` can inline it without hitting its
-    /// `PrettyPrint` warning path): set on `vk::DriverId::MESA_RADV`, where
-    /// Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits
-    /// exponential compile time and multi-gigabyte memory blowup on deeply
-    /// nested SPIR-V call graphs (such as segmented `projection_gemm`).
+    /// by `DeadBranchElim` + `MergeReturn` whenever `merge_maximal_reconvergence_returns`
+    /// or a called helper has an early return so `InlineExhaustive` can inline
+    /// it without hitting its `PrettyPrint` warning path): set on
+    /// `vk::DriverId::MESA_RADV` (where Mesa 23.x's `nir_inline_functions` /
+    /// `nir_opt_copy_prop_vars` exhibits exponential compile time and
+    /// multi-gigabyte memory blowup on deeply nested SPIR-V call graphs) and on
+    /// `vk::DriverId::AMD_PROPRIETARY` (Windows `amdvlk64.dll` LLPC, where
+    /// non-inlined helpers around barriers and LDS cause cross-call races and
+    /// wave divergence in streaming landing kernels, Issue #355).
     pub inline_calls: bool,
 }
 
@@ -585,7 +588,8 @@ impl DeviceInfo {
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
         let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
-        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw();
+        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
+            || self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
             target.consistent(),

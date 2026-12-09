@@ -44,7 +44,8 @@
 //   source record at `record` into the destination record at `destination`,
 //   by the whole workgroup, a packed record's through the window at byte
 //   `window` (a multiple of 16) of the group memory: every invocation calls
-//   it, and it begins and ends with a workgroup barrier.
+//   it, and it begins with a workgroup barrier (the caller issues
+//   `streaming_publish_barrier()` after it).
 // The includer includes lib/streaming/control.glsl first.
 #include <seismic/repack.glsl>
 #include "../../../streaming/window.hpp"
@@ -55,8 +56,9 @@
 // invocations at once: reads staged bytes through coherent references
 // (bypassing stale L0/L1 lines on recycled host-shared memory) in the widest
 // aligned loads (to 16 bytes) every row's start admits, and writes every word
-// through `seismic_shared_u32` alone so window copies and `_place_shared`
-// conversions share one Workgroup block without cross-block aliasing.
+// through `seismic_shared_i32` alone so window copies, `_place_shared`
+// conversions, and landing control words share one Workgroup block without
+// cross-block aliasing.
 void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, uint span, uint rows) {
     const uint tid = gl_LocalInvocationIndex, threads = gl_WorkGroupSize.x;
     const uint64_t starts = from | (rows > 1u ? stride | uint64_t(pitch) : 0ul);
@@ -73,16 +75,16 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
             const uint word = (to + row * pitch + byte) >> 2u;
             if (unit == 16u) {
                 const uvec4 v = streaming_coherent_uvec4_t(at).v;
-                seismic_shared_u32[word] = v.x;
-                seismic_shared_u32[word + 1u] = v.y;
-                seismic_shared_u32[word + 2u] = v.z;
-                seismic_shared_u32[word + 3u] = v.w;
+                seismic_shared_i32[word] = int(v.x);
+                seismic_shared_i32[word + 1u] = int(v.y);
+                seismic_shared_i32[word + 2u] = int(v.z);
+                seismic_shared_i32[word + 3u] = int(v.w);
             } else if (unit == 8u) {
                 const uvec2 pair = streaming_coherent_uvec2_t(at).v;
-                seismic_shared_u32[word] = pair.x;
-                seismic_shared_u32[word + 1u] = pair.y;
+                seismic_shared_i32[word] = int(pair.x);
+                seismic_shared_i32[word + 1u] = int(pair.y);
             } else {
-                seismic_shared_u32[word] = streaming_coherent_u32_t(at).v;
+                seismic_shared_i32[word] = int(streaming_coherent_u32_t(at).v);
             }
         }
         const uint tail_start = units * unit;
@@ -96,7 +98,7 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
                 if (byte + b < span)
                     packed |= uint(streaming_coherent_u8_t(row_from + uint64_t(byte + b)).v) << (8u * b);
             }
-            seismic_shared_u32[(to + row * pitch + byte) >> 2u] = packed;
+            seismic_shared_i32[(to + row * pitch + byte) >> 2u] = int(packed);
         }
     } else {
         const uint words = (span + 3u) >> 2u;
@@ -114,7 +116,7 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
                         packed |= uint(streaming_coherent_u8_t(row_from + uint64_t(byte + b)).v) << (8u * b);
                 }
             }
-            seismic_shared_u32[(to + row * pitch + byte) >> 2u] = packed;
+            seismic_shared_i32[(to + row * pitch + byte) >> 2u] = int(packed);
         }
     }
 }
@@ -241,7 +243,6 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
                     placed, first * uint(REPACK_GROUP(S)) + column); \
             } \
         } \
-        streaming_device_barrier(); \
     }
 
 #define STREAMING_DENSE(NAME, S, U, SRC, D, N, K) \
@@ -282,5 +283,4 @@ void streaming_window_copy(uint64_t from, uint64_t stride, uint to, uint pitch, 
                 ++row; \
             } \
         } \
-        streaming_device_barrier(); \
     }

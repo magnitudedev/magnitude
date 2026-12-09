@@ -27,8 +27,10 @@ void routed_round() {
         uint64_t(SEISMIC_PARAM_ROUND), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH));
     if (tid == 0u)
         streaming_round_arrive(slot, SEISMIC_SCRATCH_STRIDE_1, q);
+    const uint group_id =
+        (gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint groups = gl_NumWorkGroups.x * gl_NumWorkGroups.y * gl_NumWorkGroups.z;
     streaming_land(STREAMING_LAND_WINDOW, SEISMIC_PTR(SEISMIC_BUFFER_LANDING), SEISMIC_LANDING_STRIDE_0, slot,
         SEISMIC_SCRATCH_STRIDE_1, q, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_COUNTERS),
-        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ENTRIES), uint(SEISMIC_DIM_L),
-        gl_NumWorkGroups.x * gl_NumWorkGroups.y * gl_NumWorkGroups.z, 0u, tid);
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ENTRIES), uint(SEISMIC_DIM_L), group_id, groups, 0u, tid);
 }

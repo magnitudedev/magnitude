@@ -37,8 +37,7 @@ bool routed_output_arrive_last(const uint64_t counter, const uint expected) {
         }
         seismic_shared_u32[0] = is_last ? 1u : 0u;
     }
-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    barrier();
     const bool is_last = (seismic_shared_u32[0] != 0u);
     if (is_last) {
         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
