@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use super::state::{EntryId, Pool, State};
+use super::state::{EntryId, Pool, PoolKey, State};
 use super::view::Ledger;
 use super::vocabulary::{CommittedKind, Holding, PoolClass};
 #[cfg(test)] use super::admission::Short;
@@ -150,9 +150,9 @@ impl seismic::memory::Entry for Record {
     fn residency_priority(&self) -> f32 {
         let mut state = self.ledger.state();
         match state.entry(self.id).holding {
-            Holding::Pool(PoolClass::State) => 1.0,
+            Holding::Pool(PoolClass::HistoryState | PoolClass::RecurrentState) => 1.0,
             Holding::Committed(_) => 0.75,
-            Holding::Cache(_) | Holding::Pool(PoolClass::Records) => 0.1,
+            Holding::Cache(_) | Holding::Pool(PoolClass::Records(_)) => 0.1,
         }
     }
 }
@@ -198,20 +198,23 @@ impl State {
         };
         let at = folded.read;
         let lacks = match entry.holding {
-            Holding::Pool(class) => self.spare_at(class, entry.allocated.checked_add(bytes).expect("a store's bytes fit u64")) - entry.bytes,
+            Holding::Pool(_) => {
+                let key = self.entry_pool_key(id, entry.holding).expect("pool entry has a pool key");
+                self.spare_at(key, entry.allocated.checked_add(bytes).expect("a store's bytes fit u64")) - entry.bytes
+            }
             _ => bytes.saturating_sub(entry.bytes - entry.allocated),
         };
         // The one bound on an allocation: the bytes the budget leaves beside
         // what the process has allocated. A claim holding cache it took in
         // process allocates it only once its holder freed it.
-        let allocatable = self.estimate_at(at).allocatable();
+        let allocatable = self.estimate_at(at, 0).allocatable();
         if bytes > allocatable {
             return Err(seismic::memory::Refused { required: bytes, available: allocatable });
         }
         match entry.holding {
             _ if lacks == 0 => {}
             Holding::Pool(_) => {
-                let free = self.free_for(at, entry.holding, lacks);
+                let free = self.free_for(at, entry.holding, lacks, 0);
                 if free < lacks {
                     return Err(seismic::memory::Refused {
                         required: bytes,
@@ -220,14 +223,15 @@ impl State {
                 }
             }
             Holding::Committed(kind) => {
-                let taken = self.take(at, kind, lacks).map_err(|over| seismic::memory::Refused {
+                let rank = self.entry_pool_key(id, entry.holding).map_or(0, PoolKey::rank);
+                let taken = self.take(at, kind, lacks, rank).map_err(|over| seismic::memory::Refused {
                     required: bytes,
                     available: bytes.saturating_sub(over.bytes),
                 })?;
                 self.merge(taken, id);
             }
             Holding::Cache(_) => {
-                let free = self.free_for(at, entry.holding, lacks);
+                let free = self.free_for(at, entry.holding, lacks, 0);
                 if free < lacks {
                     return Err(seismic::memory::Refused {
                         required: bytes,
@@ -312,7 +316,7 @@ impl Ledger {
     /// ([`Record`]'s), and is released as it drops: a device's own, a
     /// measurement job's.
     pub(super) fn growing(&self, kind: CommittedKind) -> Record {
-        let id = self.state().insert(Holding::Committed(kind), 0);
+        let id = self.state().insert_for_rank(Holding::Committed(kind), 0, self.rank);
         Record::new(self.clone(), id)
     }
 
@@ -327,14 +331,15 @@ impl Ledger {
     /// drops.
     ///
     /// # Panics
-    /// Where the store's pool of `class` is open already: one pool of each
-    /// class per store.
+    /// Where the store's pool of `(class, rank)` is open already: one pool of
+    /// each `(class, rank)` slot per store.
     pub fn pool_block(&self, class: PoolClass, block: NonZeroU64) -> super::store::PoolEntries {
+        let key = PoolKey::of(class, self.rank);
         let mut state = self.state();
-        assert!(state.pool(class).is_none(), "invariant violated: {:?} opens a second {class:?} pool", self.store.identity);
-        let entry = state.insert(Holding::Pool(class), 0);
-        state.pools[class.index()].pool = Some(Pool { entry, block, reclaimer: None });
-        let absent = state.insert(Holding::Committed(CommittedKind::Absent(class)), 0);
+        assert!(state.pool(key).is_none(), "invariant violated: {:?} opens a second {key:?} pool", self.store.identity);
+        let entry = state.insert_in_pool(Holding::Pool(class), 0, key);
+        state.pools.entry(key).or_default().pool = Some(Pool { entry, block, reclaimer: None });
+        let absent = state.insert_for_rank(Holding::Committed(CommittedKind::Absent(class)), 0, self.rank);
         drop(state);
         super::store::PoolEntries { blocks: Arc::new(Record::new(self.clone(), entry)), absent: Arc::new(Record::new(self.clone(), absent)) }
     }
@@ -349,10 +354,11 @@ impl Ledger {
         absent: super::claims::Claim,
     ) -> super::store::PoolEntries {
         assert_eq!(absent.kind(), CommittedKind::Absent(class), "invariant violated: pool absent claim has wrong kind");
+        let key = PoolKey::of(class, self.rank);
         let mut state = self.state();
-        assert!(state.pool(class).is_none(), "invariant violated: {:?} opens a second {class:?} pool", self.store.identity);
-        let entry = state.insert(Holding::Pool(class), 0);
-        state.pools[class.index()].pool = Some(Pool { entry, block, reclaimer: None });
+        assert!(state.pool(key).is_none(), "invariant violated: {:?} opens a second {key:?} pool", self.store.identity);
+        let entry = state.insert_in_pool(Holding::Pool(class), 0, key);
+        state.pools.entry(key).or_default().pool = Some(Pool { entry, block, reclaimer: None });
         drop(state);
         super::store::PoolEntries { blocks: Arc::new(Record::new(self.clone(), entry)), absent: absent.entry() }
     }
@@ -397,30 +403,33 @@ struct TestReclaimer {
 
 #[cfg(test)]
 impl super::CacheReclaimer for TestReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, super::ReclaimError> {
+    fn reclaim(&self, need: u64, boundary: super::ReliefBoundary) -> Result<super::ReclaimOutcome, super::ReclaimError> {
+        if boundary == super::ReliefBoundary::InFlight {
+            return Ok(super::ReclaimOutcome::AtFloor);
+        }
         let Some(store) = self.store.upgrade() else {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         };
         let Some(id) = *self.id.lock().expect("test reclaimer id") else {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         };
         let mut state = store.state.lock().expect("ledger lock poisoned");
         let Some(&entry) = state.held.get(&id) else {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         };
         let free = entry.bytes.min(need);
         if free == 0 {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         }
         if entry.holding.pooled() {
-            let class = entry.holding.pool_class().expect("pooled cache has a pool class");
-            let pool_id = state.pool(class).expect("pooled cache has open pool").entry;
+            let key = state.entry_pool_key(id, entry.holding).expect("pooled cache has a pool key");
+            let pool_id = state.pool(key).expect("pooled cache has open pool").entry;
             state.resize(id, entry.bytes - free);
             state.entry_freed(pool_id, free, seismic::memory::Wiring::Pageable);
         } else {
             state.entry_freed(id, free, seismic::memory::Wiring::Pageable);
         }
-        Ok(free)
+        Ok(super::ReclaimOutcome::Reclaimed(free))
     }
 }
 
@@ -434,8 +443,9 @@ impl Ledger {
         let charged = self.change(|_| match Holding::Cache(kind).pooled() {
             true => {
                 let mut state = self.state();
-                let class = Holding::Cache(kind).pool_class().expect("pooled cache has a pool class");
-                let pool = state.pool(class).expect("a test's pooled cache lies in its class's open pool").entry;
+                let class = Holding::Cache(kind).pool_class_for_rank(self.rank).expect("pooled cache has a pool class");
+                let key = PoolKey::of(class, self.rank);
+                let pool = state.pool(key).expect("a test's pooled cache lies in its class's open pool").entry;
                 state.entry_take(&self.store.identity, pool, bytes, seismic::memory::Wiring::Pageable)
             }
             false => cached.entry().take(&cached.entry().change(), bytes, seismic::memory::Wiring::Pageable),

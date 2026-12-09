@@ -232,6 +232,9 @@ pub enum SizingError {
     /// The block's bytes overflow a `u64`, or hold more than `u32::MAX`
     /// granules.
     Overflow,
+    /// Even a minimum block or the absent granule exceeds the device's
+    /// `max_allocation` limit (`NativeAllocations::max_allocation`).
+    ExceedsMaxAllocation,
 }
 
 /// A pool's block ([`block_bytes`]).
@@ -292,22 +295,41 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 /// sizes a return. Where the backend bounds no count and rounds nothing a
 /// block is one granule.
 pub fn block_bytes(sizing: BlockSizing) -> Result<BlockSize, SizingError> {
-    let BlockSizing { granule, allocations: NativeAllocations { least, granularity } } = sizing;
+    let BlockSizing {
+        granule,
+        allocations: NativeAllocations { least, granularity, max_allocation },
+    } = sizing;
     if granule == 0 || granularity == 0 {
         return Err(SizingError::NoGranule);
+    }
+    if max_allocation == 0 {
+        return Err(SizingError::ExceedsMaxAllocation);
     }
     let absent = granule
         .max(least)
         .checked_next_multiple_of(granularity)
         .ok_or(SizingError::Overflow)?;
+    if absent > max_allocation {
+        return Err(SizingError::ExceedsMaxAllocation);
+    }
     let held = |granules: u64| {
         granules
             .checked_mul(granule)
             .and_then(|bytes| Some(BlockSize { bytes, held: bytes.checked_next_multiple_of(granularity)?, absent }))
     };
     let fewest = least.max(granule).div_ceil(granule);
+    let max_held = (max_allocation / granularity) * granularity;
+    let max_granules_by_limit = max_held / granule;
+    if max_granules_by_limit == 0 || fewest > max_granules_by_limit {
+        return Err(SizingError::ExceedsMaxAllocation);
+    }
     let unit = least.max(granularity);
-    let most = (unit.checked_mul(MAX_BLOCK_UNITS).ok_or(SizingError::Overflow)? / granule).max(fewest);
+    let span_most = match unit.checked_mul(MAX_BLOCK_UNITS) {
+        Some(span) => span / granule,
+        None if max_allocation < u64::MAX => max_granules_by_limit,
+        None => return Err(SizingError::Overflow),
+    };
+    let most = span_most.min(max_granules_by_limit).max(fewest);
     let mut best: Option<BlockSize> = None;
     let mut consider = |granules: u64| -> Result<(), SizingError> {
         let block = held(granules).ok_or(SizingError::Overflow)?;

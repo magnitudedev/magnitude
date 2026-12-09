@@ -28,11 +28,46 @@ use seismic::{Device, Tensor};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use super::{copies, HostCompute, Machine};
+pub(crate) use resize::LiveBankStep;
 pub(in crate::experts) use resize::Stores;
 use resize::{Commitment, HostTier};
 use crate::storage_thread::StorageThread;
 pub use open::LoadPools;
 pub(crate) use served::ServedBank;
+
+/// Proof token that all mandatory load-phase allocations, uploads,
+/// `bind_head`, `measure_load`, and `warm_up` have completed.
+///
+/// Constructible only at the single end-of-load barrier (`assemble_domain` for
+/// `P = 1`, `ShardedMeshExecutor::load` for `P >= 2`, and test harnesses after
+/// domain construction) and passed to `seal_load` to transition every
+/// `ExpertBank` from `BankPhase::Loading` to `BankPhase::Serving`.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadComplete(());
+
+impl LoadComplete {
+    /// Mint the load-completion seal once all committed load-phase work
+    /// (target/head/vision uploads, domain state, pricing, and warmup) has
+    /// finished.
+    pub fn sealed() -> Self {
+        Self(())
+    }
+}
+
+/// Lifecycle phase of an [`ExpertBank`]:
+/// - [`Self::Loading`]: streamed banks open strictly at `plan.floor()`;
+///   elastic growth (`grow`, `grow_host`) and post-load host-tier backing
+///   (`begin_host_backing`) are forbidden by construction.
+/// - [`Self::Serving`]: entered only via [`ExpertBank::seal_load`]; elastic
+///   device and host growth are permitted under the ledger's budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BankPhase {
+    Loading,
+    Serving,
+}
+
+const PHASE_LOADING: u8 = 0;
+const PHASE_SERVING: u8 = 1;
 
 /// The holdings the bank itself resizes (`BankHolding`): its experts'
 /// slots and its host tier's host slots. A stored table's records are the
@@ -205,10 +240,9 @@ pub(crate) struct ExpertBank {
     /// Single-owner device-VRAM mirror of `policy`, `tier`, and `map` words
     /// `0..5` on discrete CUDA (`None` on unified-memory / non-CUDA backends).
     mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
-    /// Per-tier monotonic counter incremented whenever synchronous cache
-    /// reclaim (`ExpertBank::reclaim` or `TableReclaimer::reclaim`) returns
-    /// blocks to the OS outside `advance_expert_bank`.
-    reclaim_epoch: [std::sync::atomic::AtomicU64; crate::planning::BankTier::COUNT],
+    /// Hard load-phase barrier (`PHASE_LOADING` until [`Self::seal_load`] is
+    /// called with [`LoadComplete`], then `PHASE_SERVING`).
+    phase: std::sync::atomic::AtomicU8,
 }
 
 /// The threads a bank's resizes keep busy beside decode: the host tier's
@@ -280,14 +314,24 @@ impl ExpertBank {
         &self.plan
     }
 
-    /// Record that synchronous cache reclaim returned blocks on `tier` to the OS.
-    pub(super) fn note_reclaimed(&self, tier: crate::planning::BankTier) {
-        self.reclaim_epoch[tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
+    /// Current lifecycle phase (`BankPhase::Loading` until [`Self::seal_load`]).
+    pub(crate) fn phase(&self) -> BankPhase {
+        match self.phase.load(Ordering::Acquire) {
+            PHASE_SERVING => BankPhase::Serving,
+            _ => BankPhase::Loading,
+        }
     }
 
-    /// Current synchronous-reclaim epoch for `tier`.
-    pub(super) fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
-        self.reclaim_epoch[tier.index()].load(std::sync::atomic::Ordering::Acquire)
+    /// Whether load completion has been sealed (`BankPhase::Serving`).
+    pub(crate) fn is_serving(&self) -> bool {
+        self.phase() == BankPhase::Serving
+    }
+
+    /// Transition this bank from [`BankPhase::Loading`] to [`BankPhase::Serving`]
+    /// once all mandatory load-phase allocations, uploads, `bind_head`,
+    /// `measure_load`, and `warm_up` have finished. Idempotent.
+    pub(crate) fn seal_load(&self, _seal: LoadComplete) {
+        self.phase.store(PHASE_SERVING, Ordering::Release);
     }
 
     /// A tier copy takes `blocks` from now on (`assessment::TierCopyCosts`,

@@ -8,7 +8,7 @@ use super::admission::{AdmitBudget, AdmitPolicy, Over, Reclaim, Short};
 use super::changes::{Claiming, Keeping};
 use super::charges::Holder;
 use super::estimate::Estimate;
-use super::state::EntryId;
+use super::state::{EntryId, PoolKey};
 use super::view::Ledger;
 use super::vocabulary::{CacheKind, CommittedKind, Holding, Need, PoolClass, Value, size};
 
@@ -80,10 +80,16 @@ impl Ledger {
     pub fn claim_at(&self, claiming: &Claiming, held: Option<&Estimate>, kind: CommittedKind, bytes: u64) -> Result<Claim, Short> {
         claiming.of_scope(&self.store.changes);
         assert!(!matches!(kind, CommittedKind::Request(_) | CommittedKind::Grant(_)), "a {kind:?} claim is taken by its own path");
+        let recurrent_bytes = if kind == CommittedKind::RequestSlot {
+            self.shape.startup_recurrent_slot_bytes().min(bytes)
+        } else {
+            0
+        };
         let id = self.admit_or_reclaim(AdmitPolicy {
             at: held.map(|held| held.read),
             kind,
             bytes,
+            recurrent_bytes,
             exact_alloc: None,
             of: |_| true,
             budget: AdmitBudget::Store,
@@ -130,11 +136,45 @@ impl Ledger {
     /// held; the bank's target subtracts the guarantee before it asks.
     pub fn cache(&self, kind: CacheKind, bytes: u64, reclaim: Reclaim) -> Result<Cached, Short> {
         let mut state = self.state();
-        let room = state.room_for(&self.store.identity, Holding::Cache(kind), bytes);
+        let room = state.room_for(&self.store.identity, Holding::Cache(kind), bytes, self.rank);
         if room < bytes {
             return Err(Over { bytes: bytes - room }.of(&self.store.identity, bytes));
         }
-        let id = state.insert(Holding::Cache(kind), bytes);
+        let id = state.insert_for_rank(Holding::Cache(kind), bytes, self.rank);
+        state.reclaim.insert(id, reclaim);
+        drop(state);
+        Ok(Cached {
+            record: Holder::new(self.clone(), id),
+            kind,
+            #[cfg(test)]
+            _reclaimer: None,
+        })
+    }
+
+    /// Hold `bytes` of free room as pooled cache of `kind` explicitly bound to
+    /// `class` (e.g. `CacheKind::Spare` or `CacheKind::Prefix` in
+    /// [`PoolClass::RecurrentState`]).
+    ///
+    /// # Panics
+    /// Where `kind` is not pooled or incompatible with `class`.
+    pub fn cache_in_pool(&self, kind: CacheKind, class: PoolClass, bytes: u64, reclaim: Reclaim) -> Result<Cached, Short> {
+        let holding = Holding::Cache(kind);
+        assert!(holding.pooled(), "invariant violated: cache_in_pool called on non-pooled {kind:?}");
+        assert!(
+            match kind {
+                CacheKind::Spare | CacheKind::Prefix => class.is_state(),
+                CacheKind::Bank | CacheKind::Table => class.is_records(),
+                _ => false,
+            },
+            "invariant violated: {kind:?} cache cannot live in {class:?} pool"
+        );
+        let key = PoolKey::of(class, self.rank);
+        let mut state = self.state();
+        let room = state.room_for_in_pool(&self.store.identity, holding, Some(key), bytes, self.rank);
+        if room < bytes {
+            return Err(Over { bytes: bytes - room }.of(&self.store.identity, bytes));
+        }
+        let id = state.insert_in_pool(holding, bytes, key);
         state.reclaim.insert(id, reclaim);
         drop(state);
         Ok(Cached {
@@ -148,50 +188,54 @@ impl Ledger {
     /// Hold `bytes` as a [`CommittedKind::Backing`] claim in `class`'s pool:
     /// a bank's growth or a state store's, whose slots the pool backs as it
     /// goes, charging its blocks to the pool's entry, and cache once it ends
-    /// ([`Claim::into_backed_cache`]). State slab backing (`PoolClass::State`)
-    /// reclaims cache (including bank slots above floor) synchronously so
-    /// physical memory is freed before the pool allocates; bank growth
-    /// (`PoolClass::Records`) draws only on free room, its own spare granules,
-    /// and worthless cache without cannibalizing bank cache or the guarantee.
+    /// ([`Claim::into_backed_cache`]). State slab backing
+    /// (`PoolClass::HistoryState` / `PoolClass::RecurrentState`) reclaims cache
+    /// (including bank slots above floor) synchronously so physical memory is
+    /// freed before the pool allocates; bank growth (`PoolClass::Records(_)`)
+    /// draws only on free room, its own spare granules, and worthless cache
+    /// without cannibalizing bank cache or the guarantee.
     pub fn backing(&self, claiming: &Claiming, class: PoolClass, bytes: u64) -> Result<Claim, Short> {
         claiming.of_scope(&self.store.changes);
         let kind = CommittedKind::Backing(class);
         let id = match class {
-            PoolClass::State => self.admit_or_reclaim(AdmitPolicy {
+            PoolClass::HistoryState | PoolClass::RecurrentState => self.admit_or_reclaim(AdmitPolicy {
                 at: None,
                 kind,
                 bytes,
+                recurrent_bytes: 0,
                 exact_alloc: None,
                 of: |_| true,
                 budget: AdmitBudget::Store,
                 within_boundary: false,
                 allow_guarantee: true,
             })?,
-            PoolClass::Records => self.admit_records_backing(bytes, AdmitBudget::Bank)?,
+            PoolClass::Records(_) => self.admit_records_backing(class, bytes, AdmitBudget::Bank)?,
         };
         Ok(Claim::held(self.clone(), id, kind))
     }
 
     /// Hold `bytes` as a pinned host-tier [`CommittedKind::Backing`] claim in
-    /// [`PoolClass::Records`], enforcing [`Estimate::pinned_budget`] and any
-    /// standing boundary `cap` so pinned host bank growth never raids the
-    /// OS/container reserve band.
+    /// this view's records pool (`PoolClass::Records(self.rank)`), enforcing
+    /// [`Estimate::pinned_budget`] and any standing boundary `cap` so pinned
+    /// host bank growth never raids the OS/container reserve band.
     pub fn backing_pinned(&self, claiming: &Claiming, bytes: u64) -> Result<Claim, Short> {
         claiming.of_scope(&self.store.changes);
-        let kind = CommittedKind::Backing(PoolClass::Records);
-        let id = self.admit_records_backing(bytes, AdmitBudget::Pinned)?;
+        let class = self.records_class();
+        let kind = CommittedKind::Backing(class);
+        let id = self.admit_records_backing(class, bytes, AdmitBudget::Pinned)?;
         Ok(Claim::held(self.clone(), id, kind))
     }
 
-    fn admit_records_backing(&self, bytes: u64, budget: AdmitBudget) -> Result<EntryId, Short> {
+    fn admit_records_backing(&self, class: PoolClass, bytes: u64, budget: AdmitBudget) -> Result<EntryId, Short> {
         let (reclaim_graph, reclaim_prefix) = {
             let state = self.state();
             (state.graph_slots_yield_to_bank(), state.prefix_yields_to_bank())
         };
         self.admit_or_reclaim(AdmitPolicy {
             at: None,
-            kind: CommittedKind::Backing(PoolClass::Records),
+            kind: CommittedKind::Backing(class),
             bytes,
+            recurrent_bytes: 0,
             exact_alloc: None,
             of: |ck: CacheKind| {
                 ck == CacheKind::Spare
@@ -211,21 +255,23 @@ impl Ledger {
         if bytes == 0 {
             return 0;
         }
+        let key = PoolKey::of(class, self.rank);
         let state = self.state();
-        match state.pool(class) {
+        match state.pool(key) {
             Some(pool) => {
                 let block = pool.block.get();
                 let alloc = bytes
                     .div_ceil(block)
                     .checked_mul(block)
                     .expect("a store's bytes fit u64");
-                state.pool_shortfall_for_alloc(class, alloc)
+                state.pool_shortfall_for_alloc(key, alloc)
             }
-            None => state.spare_at(class, bytes),
+            None => state.spare_at(key, bytes),
         }
     }
 
-    /// Prepare `class`'s pool (currently `PoolClass::State`) for an exact
+    /// Prepare `class`'s pool (`PoolClass::HistoryState` or
+    /// `PoolClass::RecurrentState`) for an exact
     /// physical block allocation of `alloc_bytes` (the sum of `block.held`
     /// charges `Pool::allocate` will submit to `entry_take`): ensures BOTH
     /// logical pooled coverage (`lacks == 0`, returning a `Backing` claim for
@@ -269,6 +315,20 @@ impl Claim {
 
     pub fn bytes(&self) -> u64 {
         self.ledger().state().entry(self.id()).bytes
+    }
+
+    /// Bytes of this claim accounted to [`PoolClass::RecurrentState`] (`0` for
+    /// non-hybrid or non-state claims).
+    pub fn recurrent_bytes(&self) -> u64 {
+        self.ledger().state().entry_recurrent_share(self.id())
+    }
+
+    /// Bytes of this claim accounted to [`PoolClass::HistoryState`] (for state
+    /// claims: `bytes - recurrent_bytes`).
+    pub fn history_bytes(&self) -> u64 {
+        let state = self.ledger().state();
+        let total = state.held[&self.id()].bytes;
+        total.saturating_sub(state.entry_recurrent_share(self.id()))
     }
 
     /// What Seismic allocated of it through its entry ([`Self::entry`]);
@@ -336,6 +396,7 @@ impl Claim {
                 at: None,
                 kind: self.kind,
                 bytes: lack,
+                recurrent_bytes: 0,
                 exact_alloc: None,
                 of: |_| true,
                 budget: AdmitBudget::Store,
@@ -387,8 +448,8 @@ impl Claim {
         let unallocated = entry.bytes - entry.allocated;
         assert!(bytes <= unallocated, "invariant violated: a claim splits off {bytes} bytes of its {unallocated} unallocated");
         state.resize(self.id(), entry.bytes - bytes);
-        let kind = CommittedKind::Backing(PoolClass::Records);
-        let id = state.insert(Holding::Committed(kind), bytes);
+        let kind = CommittedKind::Backing(self.ledger().records_class());
+        let id = state.insert_for_rank(Holding::Committed(kind), bytes, self.ledger().rank);
         drop(state);
         Claim::held(self.ledger().clone(), id, kind)
     }
@@ -494,7 +555,7 @@ impl Cached {
             return Err(self);
         }
         state.turn(self.id(), Holding::Committed(kind));
-        let reclaim = state.reclaim.remove(&self.id()).unwrap_or(Reclaim::Deferred);
+        let reclaim = state.reclaim.remove(&self.id()).unwrap_or(Reclaim::Unbacked);
         drop(state);
         Ok((Claim { record: self.record, kind }, reclaim))
     }
@@ -519,6 +580,20 @@ impl Cached {
         self.ledger().state().entry(self.id()).bytes
     }
 
+    /// Bytes of this claim accounted to [`PoolClass::RecurrentState`] (`0` for
+    /// non-hybrid or non-state claims).
+    pub fn recurrent_bytes(&self) -> u64 {
+        self.ledger().state().entry_recurrent_share(self.id())
+    }
+
+    /// Bytes of this claim accounted to [`PoolClass::HistoryState`] (for state
+    /// claims: `bytes - recurrent_bytes`).
+    pub fn history_bytes(&self) -> u64 {
+        let state = self.ledger().state();
+        let total = state.held[&self.id()].bytes;
+        total.saturating_sub(state.entry_recurrent_share(self.id()))
+    }
+
     /// What claims took of it in process that Seismic has not freed yet;
     /// none for pooled cache, whose granules the pool frees.
     pub fn releasing(&self) -> u64 {
@@ -533,27 +608,76 @@ impl Cached {
         entry.bytes.saturating_add(entry.releasing)
     }
 
-    /// What claims of the process took of it in process since its holder
-    /// last asked, read once: pooled cache's granules stay its holder's
-    /// until it frees them, and those claims allocate the bytes only then,
-    /// so its holder owes them. None of what a shortage took
-    /// (`Ledger::execute`), which the holder frees by its own rule.
-    pub fn take_claimed(&self) -> u64 {
+    /// Shrink a pooled cache entry in place to at most `bytes`, leaving
+    /// physical pool allocations untouched (`Holding::Pool`) and updating
+    /// pool spare atomically.
+    ///
+    /// # Panics
+    /// Where the entry is not pooled cache.
+    pub fn shrink_to(&mut self, bytes: u64) {
         let mut state = self.ledger().state();
-        std::mem::take(&mut state.entry(self.id()).claimed)
+        let entry = *state.entry(self.id());
+        assert!(
+            matches!(entry.holding, Holding::Cache(_)) && entry.holding.pooled(),
+            "invariant violated: shrink_to called on non-pooled holding {:?}",
+            entry.holding
+        );
+        if bytes < entry.bytes {
+            state.resize(self.id(), bytes);
+        }
     }
 
-    /// Re-admit up to `max_bytes` of previously yielded pooled cache back into
-    /// this entry when free room beside `guarantee` (and any `cap`) now covers
-    /// it — e.g. after a transient prefill allocation that logically took from
-    /// `CacheKind::Bank` has already been freed before the bank shrank.
-    pub fn restore_claimed(&self, max_bytes: u64, pinned: bool) -> u64 {
-        self.ledger().state().restore_pooled_claimed(self.id(), max_bytes, pinned)
+    /// Atomically fold another pooled [`Cached`] entry of the same holding and
+    /// pool into `self` under one ledger lock (preventing any transient
+    /// double-count spike) and drop `other`, keeping one unified entry per
+    /// holding.
+    ///
+    /// # Panics
+    /// Where `self` and `other` differ in store, holding, or pool key, or are
+    /// not pooled cache entries.
+    pub fn merge_from(&mut self, other: Cached) {
+        assert!(
+            Arc::ptr_eq(&self.ledger().store, &other.ledger().store),
+            "invariant violated: merging Cached entries from different stores"
+        );
+        assert_ne!(self.id(), other.id(), "invariant violated: merging a Cached entry into itself");
+        {
+            let mut state = self.ledger().state();
+            let dst = *state.entry(self.id());
+            let src = *state.entry(other.id());
+            let dst_key = state.entry_pool_key(self.id(), dst.holding);
+            let src_key = state.entry_pool_key(other.id(), src.holding);
+            assert!(
+                dst.holding == src.holding
+                    && matches!(dst.holding, Holding::Cache(_))
+                    && dst.holding.pooled()
+                    && dst_key == src_key,
+                "invariant violated: cannot merge {:?} ({dst_key:?}) into {:?} ({src_key:?})",
+                src.holding,
+                dst.holding,
+            );
+            assert_eq!(src.allocated, 0, "invariant violated: pooled cache holds no direct allocation");
+            assert_eq!(src.releasing, 0, "invariant violated: pooled cache holds no direct releasing bytes");
+            let combined = dst
+                .bytes
+                .checked_add(src.bytes)
+                .expect("invariant violated: merged pooled cache bytes overflow u64");
+            state.resize(other.id(), 0);
+            state.resize(self.id(), combined);
+        }
+        drop(other);
     }
 
     /// The store it is held in.
     pub fn store(&self) -> seismic::StoreIdentity {
         self.ledger().store()
+    }
+
+    /// Re-bind this entry's [`Reclaim`] policy (used by test helpers that
+    /// detach and reattach domain reclaimers around `Rc::get_mut`).
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) fn set_reclaim(&self, reclaim: Reclaim) {
+        self.ledger().state().reclaim.insert(self.id(), reclaim);
     }
 
     /// Split off `bytes` of pooled cache as a pooled holding of its own, of
@@ -568,14 +692,23 @@ impl Cached {
     pub fn split(&mut self, bytes: u64, kind: CacheKind) -> Cached {
         let mut state = self.ledger().state();
         let entry = *state.entry(self.id());
+        let source_key = state.entry_pool_key(self.id(), entry.holding);
+        let rank = source_key.map_or(self.ledger().rank, PoolKey::rank);
+        let target_key = match (source_key, kind) {
+            (Some(PoolKey::RecurrentState(r)), CacheKind::Spare | CacheKind::Prefix) => Some(PoolKey::RecurrentState(r)),
+            (Some(PoolKey::Records(r)), CacheKind::Bank | CacheKind::Table) => Some(PoolKey::Records(r)),
+            _ => Holding::Cache(kind)
+                .pool_class_for_rank(rank)
+                .map(|class| PoolKey::of(class, rank)),
+        };
         assert!(
-            entry.holding.pooled() && Holding::Cache(kind).pooled() && entry.holding.pool_class() == Holding::Cache(kind).pool_class(),
-            "invariant violated: {:?} splits off {kind:?}; only pooled cache splits, within its pool",
+            entry.holding.pooled() && Holding::Cache(kind).pooled() && source_key == target_key,
+            "invariant violated: {:?} ({source_key:?}) splits off {kind:?} ({target_key:?}); only pooled cache splits, within its pool",
             entry.holding
         );
         let rest = entry.bytes.checked_sub(bytes).expect("a split takes no more than the holding has");
         state.resize(self.id(), rest);
-        let id = state.insert(Holding::Cache(kind), bytes);
+        let id = state.insert_in_pool(Holding::Cache(kind), bytes, target_key.expect("pooled cache has pool key"));
         if let Some(reclaim) = state.reclaim.get(&self.id()).cloned() {
             state.reclaim.insert(id, reclaim);
         }

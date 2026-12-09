@@ -210,6 +210,16 @@ pub(super) fn watch(
                 })
             }
         }),
+        Box::new({
+            let shared = shared.clone();
+            move || {
+                if shared.life.ended().is_some() {
+                    return None;
+                }
+                let (token, summary) = shared.transport.prefill_wait_progress()?;
+                Some(Progress { token, summary })
+            }
+        }),
     ];
     let parked = {
         let shared = shared.clone();

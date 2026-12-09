@@ -413,9 +413,14 @@ pub fn derive_with_device_reserve<'t>(
         .flat_map(|store| {
             let members: Vec<&'t HoldingTarget<'t>> = targets.iter().filter(|target| ledgers.of(target.tier).store() == store).collect();
             let estimate = ledgers.of(members[0].tier).estimate();
-            let shapes: Vec<(BankShape, u64, u64, &dyn Fn(u64) -> u64)> =
-                members.iter().map(|target| (target.shape, target.at, target.owed, &*target.charge)).collect();
             let pinned = members.iter().all(|target| target.tier == BankTier::Host);
+            let total_above_floor: u64 = members
+                .iter()
+                .map(|target| {
+                    (target.charge)(target.at)
+                        .saturating_sub((target.charge)(target.shape.floor_slots))
+                })
+                .sum();
             let (hold_room, grow_room, external_over) = if pinned {
                 let budget = estimate.pinned_budget();
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
@@ -425,18 +430,11 @@ pub fn derive_with_device_reserve<'t>(
                 let mut grow_room = estimate.pinned_grow_room().saturating_sub(unallocated_prefill);
                 let mut external_over = estimate.held_non_yielding().saturating_sub(limit);
                 if let Some(device_room) = members.iter().find_map(|target| target.device_headroom) {
-                    let held_above_floor: u64 = members
-                        .iter()
-                        .map(|target| {
-                            (target.charge)(target.at)
-                                .saturating_sub((target.charge)(target.shape.floor_slots))
-                        })
-                        .sum();
-                    let device_grow = held_above_floor
+                    let device_grow = total_above_floor
                         .saturating_add(device_room.available.saturating_sub(unallocated_prefill));
                     grow_room = grow_room.min(device_grow);
                     if device_room.excess > 0 {
-                        let device_hold = held_above_floor.saturating_sub(device_room.excess);
+                        let device_hold = total_above_floor.saturating_sub(device_room.excess);
                         hold_room = hold_room.min(device_hold);
                         external_over = external_over.max(device_room.excess);
                     }
@@ -455,6 +453,20 @@ pub fn derive_with_device_reserve<'t>(
                 let external_over = estimate.held_non_yielding().saturating_sub(limit);
                 (estimate.hold_room(), grow_room, external_over)
             };
+            // A sub-block deficit (`0 < deficit < block`) sheds a whole block
+            // only when the store's physical bank holdings actually exceed
+            // `hold_room` (e.g. a driver commit took bytes beside the
+            // guarantee); when `total_above_floor <= hold_room`, sub-block
+            // in-flight shortage dips keep the bank's slots intact.
+            let tight = total_above_floor > hold_room;
+            let shapes: Vec<(BankShape, u64, u64, &dyn Fn(u64) -> u64)> = members
+                .iter()
+                .map(|target| {
+                    let block = target.shape.block_bytes.max(1);
+                    let owed = if target.owed >= block || tight { target.owed } else { 0 };
+                    (target.shape, target.at, owed, &*target.charge)
+                })
+                .collect();
             let slots = shared_targets_with_pressure(hold_room, grow_room, external_over, &shapes);
             members.into_iter().zip(slots).collect::<Vec<_>>()
         })

@@ -2824,7 +2824,13 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
         .change(|_| entry.take(&entry.change(), 1_355_554, Pageable))
         .expect("logical head constants take fits");
     head_claim.fit_allocated();
-    let _cached = head_claim.into_cache(CacheKind::Drafter, Reclaim::Deferred);
+    let head_reclaimer = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    let _cached = head_claim.into_cache(
+        CacheKind::Drafter,
+        Reclaim::Backed(
+            std::sync::Arc::downgrade(&head_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+        ),
+    );
 }
 
 /// The worker's host bytes are counts the plan fixes times the costs
@@ -3548,15 +3554,17 @@ fn stable_live_status_and_live_ledger_agree_on_store_demands() {
 }
 
 /// On Windows WDDM Vulkan (e.g. AMD V710 8.5 GiB where `VK_EXT_memory_budget`
-/// permanently caps idle headroom at `8,055,599,104` B below the `9,126,805,504` B
-/// physical heap), `MemoryBudget::stable` and `MemoryBudget::live_status` agree
-/// on the budgeted ceiling so static catalog assessment never recommends a
-/// context tier that immediately fails load with `409 memory_shortage`.
+/// fluctuates dynamically below the `9,126,805,504` B physical heap),
+/// `MemoryBudget::stable` retains physical heap capacity (`HEAP_BYTES`) while
+/// `MemoryBudget::live_status` tracks live `VK_EXT_memory_budget` dynamically:
+/// rejecting charges above live budget, and recovering cleanly when live budget
+/// rises after a depressed startup (#382).
 #[test]
-fn wddm_vulkan_stable_and_live_status_agree_on_heap_budget() {
+fn wddm_vulkan_live_status_tracks_dynamic_heap_budget_and_recovers_from_low_startup() {
     use crate::MemoryBudget;
 
     const HEAP_BYTES: u64 = 9_126_805_504;
+    const LOW_STARTUP_BUDGET: u64 = 5_000_000_000;
     const WDDM_BUDGET: u64 = 8_055_599_104;
     const OVER_BUDGET_32K: u64 = 8_556_619_612;
     const FITTING_16K: u64 = 7_913_000_000;
@@ -3564,7 +3572,6 @@ fn wddm_vulkan_stable_and_live_status_agree_on_heap_budget() {
     let mut reports = seismic::fixtures::rtx3090_host();
     let mut vulkan = seismic::fixtures::rtx3090_vulkan(seismic::fixtures::rtx3090_uuid());
     vulkan.memory.heaps[0].bytes = HEAP_BYTES;
-    vulkan.memory.heaps[0].budget = Some(WDDM_BUDGET);
     for kind in &mut vulkan.kinds {
         if let seismic::KindMemory::Heap { index: 0, bytes, .. } = &mut kind.memory {
             *bytes = HEAP_BYTES;
@@ -3574,34 +3581,45 @@ fn wddm_vulkan_stable_and_live_status_agree_on_heap_budget() {
     let topo = seismic::fixtures::topology(&reports);
     let exec = executor(&topo, BackendName::Vulkan);
     let path_id = exec.paths(seismic::Contract::DeviceOnly)[0];
-    let mut status = unopened(&topo);
-    let host_ram = topo.host_ram().capacity().value;
-    status.sample.host = crate::memory::ledger::tests::host_sample(host_ram, host_ram);
-    status.sample.grants.push((
-        path_id,
-        Ok(seismic::Reported::new(WDDM_BUDGET, seismic::ReportedBy::VulkanHeapBudget)),
-    ));
+    let status_with = |live_budget: u64| {
+        let mut status = unopened(&topo);
+        let host_ram = topo.host_ram().capacity().value;
+        status.sample.host = crate::memory::ledger::tests::host_sample(host_ram, host_ram);
+        status.sample.grants.push((
+            path_id,
+            Ok(seismic::Reported::new(live_budget, seismic::ReportedBy::VulkanHeapBudget)),
+        ));
+        status
+    };
 
-    let stable = MemoryBudget::stable(&topo, exec, &status).unwrap();
+    // Depressed startup budget must not permanently cap topology capacity.
+    let low_status = status_with(LOW_STARTUP_BUDGET);
+    let stable = MemoryBudget::stable(&topo, exec, &low_status).unwrap();
+    let live_low = MemoryBudget::live_status(&topo, exec, &low_status).unwrap();
+    assert_eq!(stable.capacity(), HEAP_BYTES);
+    assert_eq!(stable.available(), HEAP_BYTES);
+    assert_eq!(live_low.capacity(), HEAP_BYTES);
+    assert_eq!(live_low.available(), LOW_STARTUP_BUDGET);
+    assert!(live_low.live_below_capacity());
+
+    // Once external GPU load clears, live status recovers to full WDDM budget.
+    let status = status_with(WDDM_BUDGET);
     let live = MemoryBudget::live_status(&topo, exec, &status).unwrap();
-    assert_eq!(stable.capacity(), WDDM_BUDGET);
-    assert_eq!(stable.available(), WDDM_BUDGET);
-    assert_eq!(live.capacity(), WDDM_BUDGET);
+    assert_eq!(live.capacity(), HEAP_BYTES);
     assert_eq!(live.available(), WDDM_BUDGET);
-    assert!(!live.live_below_capacity());
+    assert!(live.live_below_capacity());
 
     let over_charge = fixture_charge(OVER_BUDGET_32K, 256 << 20);
-    assert!(matches!(
-        stable.fit(&topo, exec, &over_charge).unwrap().verdict,
-        AssessmentFitVerdict::DoesNotFit { .. }
-    ));
     assert!(matches!(
         live.fit(&topo, exec, &over_charge).unwrap().verdict,
         AssessmentFitVerdict::DoesNotFit { .. }
     ));
 
     let fit_charge = fixture_charge(FITTING_16K, 256 << 20);
-    assert_eq!(stable.fit(&topo, exec, &fit_charge).unwrap().verdict, AssessmentFitVerdict::Fits);
+    assert!(matches!(
+        live_low.fit(&topo, exec, &fit_charge).unwrap().verdict,
+        AssessmentFitVerdict::DoesNotFit { .. }
+    ));
     assert_eq!(live.fit(&topo, exec, &fit_charge).unwrap().verdict, AssessmentFitVerdict::Fits);
 }
 
@@ -4382,6 +4400,8 @@ fn idle_class_demand_deducts_prefill_arena_covered_by_shared_startup_arena() {
                 })
             })
             .unwrap(),
+            group_largest_allocation: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(0u64))
+                .unwrap(),
             prefill_arena: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(prefill_ws))
                 .unwrap(),
             census: Default::default(),

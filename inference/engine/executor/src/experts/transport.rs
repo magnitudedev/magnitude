@@ -5387,6 +5387,27 @@ impl ExpertTransport {
         }
     }
 
+    /// Non-blocking liveness probe for active `take_prefill_sync` waiters:
+    /// returns `(progress_token, summary)` whenever a thread is blocked
+    /// awaiting prefill DMA readiness so the exchange watchdog catches stalled
+    /// prefill handshakes and prints every witness instead of hanging silently.
+    pub(crate) fn prefill_wait_progress(&self) -> Option<(u64, String)> {
+        let prefill = self.prefill.try_lock().ok()?;
+        let &(layer, sequence, window) = prefill.waiting_sync.first()?;
+        let completed = self.prefill_dma_batches.load(Ordering::Relaxed)
+            + self.prefill_dma_skipped.load(Ordering::Relaxed);
+        let token = completed
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (layer as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ sequence.wrapping_mul(0x94d0_49bb_1331_11eb)
+            ^ window;
+        let summary = format!(
+            "prefill sync wait (layer={layer}, seq={sequence}, win={window}, waiters={}, completed={completed})",
+            prefill.waiting_sync.len(),
+        );
+        Some((token, summary))
+    }
+
     /// Non-blocking summary of prefill rendezvous waiters, ready syncs, and
     /// tracked GPU pass completions for `SIGUSR1` / watchdog diagnostics.
     pub(crate) fn describe_prefill(&self) -> String {
@@ -5988,7 +6009,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -6317,7 +6338,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -7044,7 +7065,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -8057,7 +8078,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -8694,7 +8715,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -8825,7 +8846,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -9011,7 +9032,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -9207,7 +9228,7 @@ mod tests {
             );
             let changes = scope.changes().clone();
             let entries = ledger.pool_block(
-                crate::memory::ledger::PoolClass::Records,
+                crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
                 std::num::NonZeroU64::new(granule).expect("granule"),
             );
             let pool_charges = entries.charges(&device, seismic::Contract::Shared);

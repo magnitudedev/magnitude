@@ -357,7 +357,11 @@ impl Limits {
     /// Where it cannot report them: such an executor is unavailable
     /// (`Availability::Unavailable`), so nothing plans for or opens it.
     pub fn allocations(&self) -> NativeAllocations {
-        self.allocations.clone().unwrap_or_else(|error| panic!("invariant violated: the allocations of an unavailable executor are read: {error}"))
+        let mut allocations = self.allocations.clone().unwrap_or_else(|error| {
+            panic!("invariant violated: the allocations of an unavailable executor are read: {error}")
+        });
+        allocations.max_allocation = allocations.max_allocation.min(self.max_allocation.bytes());
+        allocations
     }
 }
 
@@ -371,11 +375,16 @@ pub struct NativeAllocations {
     /// What it rounds each allocation's bytes up to, at least 1 (CUDA's
     /// allocation granularity, `cuMemGetAllocationGranularity`).
     pub granularity: u64,
+    /// The largest single allocation the device permits
+    /// (`Limits::max_allocation.bytes()`, e.g. Vulkan `maxMemoryAllocationSize`
+    /// such as 4 GiB - 4 on Linux RADV or 2 GiB on Windows AMD); `u64::MAX`
+    /// when unbounded.
+    pub max_allocation: u64,
 }
 
 impl NativeAllocations {
-    /// An API that bounds no count and rounds nothing.
-    pub const EXACT: Self = Self { least: 0, granularity: 1 };
+    /// An API that bounds no count, rounds nothing, and imposes no single-allocation cap.
+    pub const EXACT: Self = Self { least: 0, granularity: 1, max_allocation: u64::MAX };
 }
 
 /// What bounds an executor's single allocation.

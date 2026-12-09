@@ -4,7 +4,7 @@
 
 use crate::buffer::Buffer;
 use crate::driver::{self, DriverError, Event, Handle, JitError, Module};
-use crate::executor::Device;
+use crate::executor::{Device, PooledEvent};
 use crate::nvrtc::NvrtcError;
 use crate::peer::{BatchOpKind, PeerFunction};
 use seismic_compiler::direct_launch::{DirectLaunchRequest, LaunchGrid, ValidatedLaunch};
@@ -2078,6 +2078,11 @@ pub struct DirectBatch {
     /// [`DirectSubmission`] so every `CUgraphExec` outlives its in-flight
     /// execution (or is quarantined on an unfenced failure).
     replayed: Vec<Arc<GraphExecOwner>>,
+    /// Cross-stream `PooledEvent`s waited on via `cuStreamWaitEvent` by this
+    /// batch; transferred to [`DirectSubmission`] so no waited `CUevent` can
+    /// return to `EventPool` and be re-recorded by another stream while this
+    /// stream still has an unexecuted `cuStreamWaitEvent` in its queue.
+    waited: Vec<Arc<PooledEvent>>,
     /// Active host-gated flight permit acquired for direct (non-graphed)
     /// launches that park on a host signal in this batch; deferred onto the
     /// batch's end event on [`Self::end`].
@@ -2107,6 +2112,7 @@ impl DirectBatch {
             started: false,
             marks: None,
             replayed: Vec::new(),
+            waited: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
         })
@@ -2124,6 +2130,7 @@ impl DirectBatch {
             started: true,
             marks: None,
             replayed: Vec::new(),
+            waited: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
         })
@@ -2141,6 +2148,7 @@ impl DirectBatch {
             started: true,
             marks: None,
             replayed: Vec::new(),
+            waited: Vec::new(),
             host_gated: None,
             has_host_gated_work: false,
         }
@@ -2150,6 +2158,10 @@ impl DirectBatch {
     /// caller-owned stream whose lifetime and completion fence are managed
     /// externally (e.g. `TransferQueue`).
     pub fn disarm(self) {
+        assert!(
+            self.waited.is_empty(),
+            "DirectBatch::disarm cannot discard retained cross-stream waits"
+        );
         self.fence.disarm();
     }
 
@@ -2197,19 +2209,24 @@ impl DirectBatch {
     /// another of the device's streams, has completed (`cuStreamWaitEvent`
     /// on its end event): device work, waiting for no host.
     pub fn follow(&mut self, other: &DirectSubmission) -> Result<(), ExecutionError> {
-        self.follow_event(other.end())
+        self.follow_event(&other.end)
     }
 
     /// The batch's following work waits until `event`, recorded on another
     /// stream of the same context (e.g. a `TransferQueue` copy stream), has
     /// completed (`cuStreamWaitEvent`): device work, waiting for no host.
-    pub fn follow_event(&mut self, event: &Event) -> Result<(), ExecutionError> {
+    ///
+    /// Retains a clone of `event` until this batch's own stream submission
+    /// completes so `EventPool` cannot recycle and re-record the `CUevent`
+    /// while `self.stream` still has a pending `cuStreamWaitEvent` on it.
+    pub fn follow_event(&mut self, event: &Arc<PooledEvent>) -> Result<(), ExecutionError> {
         let context = self.device.context();
         let _current = context.enter().map_err(submission)?;
         // SAFETY: the stream and the event are this context's, and the event
         // was recorded on its producing stream before this call.
         let status = unsafe { context.enqueue().stream_wait_event(self.stream.raw(), event.raw()) };
         context.driver.check(status, "cross-stream wait").map_err(submission)?;
+        self.waited.push(Arc::clone(event));
         self.fence.arm(&self.stream);
         Ok(())
     }
@@ -2633,7 +2650,12 @@ impl DirectBatch {
     /// instead of hiding it behind a deferred completion.
     pub fn abandon(mut self) -> Result<Option<DirectSubmission>, ExecutionError> {
         if !self.started {
-            self.fence.disarm();
+            if self.waited.is_empty() || self.stream.synchronize().is_ok() {
+                self.fence.disarm();
+            } else {
+                self.fence.disarm();
+                std::mem::forget(std::mem::take(&mut self.waited));
+            }
             return Ok(None);
         }
         self.marks = None;
@@ -2646,6 +2668,9 @@ impl DirectBatch {
     pub fn abandon_no_sync(mut self) -> Result<Option<DirectSubmission>, ExecutionError> {
         if !self.started {
             self.fence.disarm();
+            if !self.waited.is_empty() {
+                std::mem::forget(std::mem::take(&mut self.waited));
+            }
             return Ok(None);
         }
         self.marks = None;
@@ -2676,8 +2701,9 @@ impl DirectBatch {
             .enter()
             .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
         let end = pool
-            .acquire_sync(context)
+            .acquire_sync_pooled(context)
             .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+        let mut waited = Vec::with_capacity(after.len());
         if !after.is_empty() {
             for other in after {
                 // SAFETY: `stream` and `other.end()` belong to `context`, and
@@ -2687,26 +2713,35 @@ impl DirectBatch {
                         .enqueue()
                         .stream_wait_event(stream.raw(), other.end().raw())
                 };
-                context
-                    .driver
-                    .check(status, "whole-step cross-stream wait")
-                    .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+                if let Err(e) = context.driver.check(status, "whole-step cross-stream wait") {
+                    if !waited.is_empty() {
+                        std::mem::forget(waited);
+                    }
+                    return Err(WholeStepLaunchError::NotSubmitted(submission(e)));
+                }
+                waited.push(Arc::clone(&other.end));
             }
         }
         let host_gated = graph.host_gated.then(|| device.begin_host_gated_flight());
         let done_event = if host_gated.is_some() {
-            Some(
-                pool.acquire_stream_sync(device.context())
-                    .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?,
-            )
+            match pool.acquire_stream_sync(device.context()) {
+                Ok(ev) => Some(ev),
+                Err(e) => {
+                    if !waited.is_empty() {
+                        std::mem::forget(waited);
+                    }
+                    return Err(WholeStepLaunchError::NotSubmitted(submission(e)));
+                }
+            }
         } else {
             None
         };
-        graph
-            .exec
-            .raw()
-            .launch(&stream)
-            .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+        if let Err(e) = graph.exec.raw().launch(&stream) {
+            if !waited.is_empty() {
+                std::mem::forget(waited);
+            }
+            return Err(WholeStepLaunchError::NotSubmitted(submission(e)));
+        }
         // --- GPU graph is now in flight (may be parked at start_gate). ---
         // NEVER synchronize the stream from this point on.
         let replayed = vec![Arc::clone(&graph.exec)];
@@ -2724,8 +2759,12 @@ impl DirectBatch {
             Ok(())
         })();
         if let Err(e) = post_launch {
+            end.disable_recycle();
             quarantine_execs(replayed);
             std::mem::forget(host_gated);
+            if !waited.is_empty() {
+                std::mem::forget(waited);
+            }
             return Err(WholeStepLaunchError::IssuedUnfenced(e));
         }
         if let (Some(guard), Some(done)) = (host_gated, done_event) {
@@ -2734,11 +2773,11 @@ impl DirectBatch {
         Ok(DirectSubmission {
             pool,
             start: None,
-            end: Some(end),
-            end_timed: false,
+            end: Arc::new(end),
             marks: None,
             complete: std::sync::atomic::AtomicBool::new(false),
             replayed,
+            waited: (!waited.is_empty()).then(|| Box::new(Mutex::new(waited))),
         })
     }
 
@@ -2756,6 +2795,7 @@ impl DirectBatch {
             started,
             marks,
             replayed,
+            waited,
             host_gated,
             has_host_gated_work: _,
         } = self;
@@ -2767,9 +2807,9 @@ impl DirectBatch {
             None
         };
         let end = if end_timed {
-            pool.acquire_timed(device.context())
+            pool.acquire_timed_pooled(device.context())
         } else {
-            pool.acquire_sync(device.context())
+            pool.acquire_sync_pooled(device.context())
         }
         .and_then(|end| {
             if !started {
@@ -2798,17 +2838,20 @@ impl DirectBatch {
                 Ok(DirectSubmission {
                     pool,
                     start,
-                    end: Some(end),
-                    end_timed,
+                    end: Arc::new(end),
                     marks,
                     complete: std::sync::atomic::AtomicBool::new(false),
                     replayed,
+                    waited: (!waited.is_empty()).then(|| Box::new(Mutex::new(waited))),
                 })
             }
             Err(error) => {
                 fence.disarm();
                 if !sync_on_error {
                     std::mem::forget(host_gated);
+                    if !waited.is_empty() {
+                        std::mem::forget(waited);
+                    }
                     quarantine_execs(replayed);
                     return Err(submission(error));
                 }
@@ -2816,18 +2859,22 @@ impl DirectBatch {
                 Err(match sync {
                     Ok(()) => {
                         drop(host_gated);
+                        drop(waited);
                         submission(error)
                     }
-                    Err(waited) => {
+                    Err(waited_err) => {
                         // Stream could not be fenced or synchronized: quarantine
-                        // replayed graph executables and retain host-gated flight
-                        // permit so neither is released while unfenced work may
-                        // still execute.
+                        // replayed graph executables, waited events, and host-gated
+                        // flight permit so none are released while unfenced work
+                        // may still execute.
                         std::mem::forget(host_gated);
+                        if !waited.is_empty() {
+                            std::mem::forget(waited);
+                        }
                         quarantine_execs(replayed);
                         ExecutionError::IssueAndCompletionFailed {
                             issue: Box::new(submission(error)),
-                            completion: Box::new(submission(waited)),
+                            completion: Box::new(submission(waited_err)),
                         }
                     }
                 })
@@ -2885,9 +2932,10 @@ impl TimelineAnchor {
 pub struct DirectSubmission {
     pool: Arc<crate::executor::EventPool>,
     start: Option<Event>,
-    /// Always `Some` until `Drop` recycles it into `pool`.
-    end: Option<Event>,
-    end_timed: bool,
+    /// Shared pooled end event; recycled into `pool` only once both this
+    /// submission AND every downstream stream waiting on it via
+    /// `cuStreamWaitEvent` have completed.
+    end: Arc<PooledEvent>,
     marks: Option<Vec<Option<Event>>>,
     /// The work was seen complete, which it stays: no later look asks the
     /// driver, whose event calls serialize with every other thread's.
@@ -2895,6 +2943,9 @@ pub struct DirectSubmission {
     /// Replayed CUDA graph executables retained until `end` completes (or
     /// quarantined if `end.synchronize()` fails on drop).
     replayed: Vec<Arc<GraphExecOwner>>,
+    /// Cross-stream `PooledEvent`s waited on via `cuStreamWaitEvent`; cleared
+    /// as soon as this submission completes (or quarantined on drop failure).
+    waited: Option<Box<Mutex<Vec<Arc<PooledEvent>>>>>,
 }
 
 // Events are driver objects usable from any thread with their context made
@@ -2904,15 +2955,27 @@ unsafe impl Sync for DirectSubmission {}
 
 impl DirectSubmission {
     fn end(&self) -> &Event {
-        self.end
-            .as_ref()
-            .expect("DirectSubmission end event is present until drop")
+        &self.end
+    }
+
+    fn release_waited(&self) {
+        if let Some(waited) = &self.waited {
+            let drained = std::mem::take(&mut *waited.lock().expect("DirectSubmission waited lock"));
+            drop(drained);
+        }
     }
 
     /// Completion event recorded at the end of this submission, for cross-stream
     /// `cuStreamWaitEvent` synchronization (`Compute -> Transfer` / `Compute -> Compute`).
     pub fn completion_event(&self) -> &Event {
         self.end()
+    }
+
+    /// Owned handle to this submission's pooled completion event so downstream
+    /// `cuStreamWaitEvent` waiters keep the `CUevent` out of `EventPool` until
+    /// the waiting stream submission completes.
+    pub fn completion_event_arc(&self) -> Arc<PooledEvent> {
+        Arc::clone(&self.end)
     }
 
     /// Whether the work completed, without waiting: `Ok(false)` while it
@@ -2924,7 +2987,11 @@ impl DirectSubmission {
             return Ok(true);
         }
         let complete = self.end().query().map_err(submission)?;
-        self.complete.store(complete, Relaxed);
+        if complete {
+            if !self.complete.swap(true, Ordering::AcqRel) {
+                self.release_waited();
+            }
+        }
         Ok(complete)
     }
 
@@ -2933,7 +3000,9 @@ impl DirectSubmission {
     pub fn finish(&self) -> Result<(), ExecutionError> {
         if !self.complete.load(std::sync::atomic::Ordering::Relaxed) {
             self.end().synchronize().map_err(submission)?;
-            self.complete.store(true, std::sync::atomic::Ordering::Relaxed);
+            if !self.complete.swap(true, Ordering::AcqRel) {
+                self.release_waited();
+            }
         }
         Ok(())
     }
@@ -2989,19 +3058,16 @@ impl Drop for DirectSubmission {
         let completed = if self.complete.load(Ordering::Relaxed) {
             true
         } else {
-            self.end.as_ref().is_some_and(|end| end.synchronize().is_ok())
+            self.end.synchronize().is_ok()
         };
         if !completed {
+            self.end.disable_recycle();
             quarantine_execs(std::mem::take(&mut self.replayed));
-        }
-        if completed {
-            if let Some(end) = self.end.take() {
-                if self.end_timed {
-                    self.pool.release_timed(end);
-                } else {
-                    self.pool.release_sync(end);
-                }
+            if let Some(waited) = self.waited.take() {
+                std::mem::forget(waited);
             }
+        } else {
+            self.release_waited();
             if let Some(start) = self.start.take() {
                 self.pool.release_timed(start);
             }

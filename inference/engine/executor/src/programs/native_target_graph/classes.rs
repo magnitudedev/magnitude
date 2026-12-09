@@ -671,6 +671,42 @@ impl Passes {
             .chain((0..full).map(move |pass| singles + pass * most..singles + (pass + 1) * most))
             .chain((rest > 0).then(|| runs - rest..runs))
     }
+
+    /// Like [`Self::sets`], further splitting any merge-set pass at chunk
+    /// boundaries of `max_chunk_places` places so every returned range lies
+    /// contiguously within a single backing chunk of a chunked `GroupBuffers`
+    /// allocation (`1 <= range.len() <= self.launches.min(max_chunk_places)`
+    /// and `range.start / max_chunk_places == (range.end - 1) / max_chunk_places`).
+    /// Identical to [`Self::sets`] whenever `max_chunk_places >= runs`.
+    pub(crate) fn sets_within(
+        self,
+        runs: usize,
+        merged: usize,
+        max_chunk_places: usize,
+    ) -> Vec<std::ops::Range<usize>> {
+        if runs == 0 {
+            return Vec::new();
+        }
+        let max_chunk_places = max_chunk_places.max(1);
+        if max_chunk_places >= runs {
+            return self.sets(runs, merged).collect();
+        }
+        let merged = merged.clamp(1, runs.max(1)).min(runs);
+        let singles = runs - merged;
+        let most = self.launches;
+        let mut out = Vec::with_capacity(singles + merged.div_ceil(most.min(max_chunk_places)));
+        for start in 0..singles {
+            out.push(start..start + 1);
+        }
+        let mut cursor = singles;
+        while cursor < runs {
+            let chunk_end = ((cursor / max_chunk_places) + 1) * max_chunk_places;
+            let next = (cursor + most).min(chunk_end).min(runs);
+            out.push(cursor..next);
+            cursor = next;
+        }
+        out
+    }
 }
 
 /// What a chain of `launches` launches, in one submission, runs of a

@@ -324,7 +324,6 @@ pub fn vulkan(
                 .map(|&(bytes, device_local)| VulkanHeap {
                     bytes,
                     device_local,
-                    budget: None,
                 })
                 .collect(),
         },
@@ -663,7 +662,6 @@ pub fn strix_halo_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: STRIX_HALO_WINDOWS_LUID,
         dedicated: STRIX_HALO_WINDOWS_DEDICATED,
-        local_budget: None,
     });
     reports.vulkan.push(vulkan(
         uuid(STRIX_HALO_WINDOWS_UUID),
@@ -716,7 +714,6 @@ pub fn lunar_lake_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: LUNAR_LAKE_WINDOWS_LUID,
         dedicated: LUNAR_LAKE_WINDOWS_DEDICATED,
-        local_budget: None,
     });
     reports.vulkan.push(vulkan(
         uuid(LUNAR_LAKE_UUID),

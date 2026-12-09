@@ -48,16 +48,15 @@ pub(crate) fn adapters() -> Result<Vec<AdapterReport>, String> {
         };
         let description = unsafe { adapter.GetDesc1() }
             .map_err(|error| format!("IDXGIAdapter1::GetDesc1 of adapter {index}: {error}"))?;
-        let local_budget = query_adapter_video_memory(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
-            .map(|info| info.budget)
-            .filter(|budget| *budget > 0);
         // Both figures are memory the OS does not manage: video memory on
         // the adapter, and system memory the firmware reserved for it.
+        // Live per-process local/non-local budgets are queried dynamically via
+        // `local_video_memory` / `non_local_video_memory`, never frozen at
+        // discovery time (#382).
         adapters.push(AdapterReport {
             luid: luid_bytes(description.AdapterLuid),
             dedicated: description.DedicatedVideoMemory as u64
                 + description.DedicatedSystemMemory as u64,
-            local_budget,
         });
         index += 1;
     }

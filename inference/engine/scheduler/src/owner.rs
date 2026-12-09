@@ -1401,7 +1401,11 @@ struct Service<F: ProgramFamily> {
     requests: BTreeMap<RequestId, Request>,
     epoch: AvailabilityEpoch,
     now: u64,
-    prefix_cache: PrefixCache<ResumeState>,
+    prefix_cache: std::rc::Rc<std::cell::RefCell<PrefixCache<std::rc::Rc<ResumeState>>>>,
+    /// Snapshot of prefix entry IDs currently held by live resident requests,
+    /// read by the domain's synchronous `PrefixReclaimer` without borrowing
+    /// `Service`.
+    pinned_prefixes: std::rc::Rc<std::cell::RefCell<BTreeSet<u64>>>,
     /// What the owner holds of memory between flights ([`between_flights`]).
     memory: BetweenFlights,
     /// The model unloaded for memory since the run last asked
@@ -1573,10 +1577,14 @@ impl BetweenFlights {
     /// has elapsed since the last reading. External pressure, completed resizes,
     /// and owed readings still force a read inside `observe_memory`.
     fn boundary_read_due(&self, holdings: u64, allow_steady: bool) -> bool {
+        self.boundary_read_due_at(holdings, allow_steady, Instant::now())
+    }
+
+    fn boundary_read_due_at(&self, holdings: u64, allow_steady: bool, now: Instant) -> bool {
         let steady_due = allow_steady
             && self
                 .last_read_at
-                .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL);
+                .is_none_or(|at| now.saturating_duration_since(at) >= STEADY_MEMORY_READ_INTERVAL);
         self.last_read_holdings != Some(holdings) || steady_due
     }
 }
@@ -1597,6 +1605,9 @@ pub trait MemoryHost {
     fn advance_epoch(&mut self);
     /// Unload the model for memory: every request is terminated.
     fn unload(&mut self);
+    /// Sync any pinned-prefix hint before invoking domain memory paths that
+    /// may synchronously reclaim `CacheKind::Prefix` through the ledger.
+    fn sync_pinned_prefixes(&self) {}
     /// Evict the retained prefixes worth least while the ledger owes their
     /// cache (`ExecutorDomain::prefix_owed`), settling the slabs after
     /// each: whether any was. A host without a prefix cache retains none.
@@ -1652,6 +1663,20 @@ impl<F: ProgramFamily> Owner<F> {
     ) -> Result<Self, String> {
         // The OS's pressure events wake the owner, whose run reads memory.
         domain.watch_pressure(wakes.pressure());
+        let prefix_cache = std::rc::Rc::new(std::cell::RefCell::new(PrefixCache::new(capacity)));
+        let pinned_prefixes = std::rc::Rc::new(std::cell::RefCell::new(BTreeSet::new()));
+        {
+            let cache = std::rc::Rc::downgrade(&prefix_cache);
+            let pinned = std::rc::Rc::downgrade(&pinned_prefixes);
+            domain.register_prefix_evictor(std::rc::Rc::new(move || {
+                let (Some(cache), Some(pinned)) = (cache.upgrade(), pinned.upgrade()) else {
+                    return false;
+                };
+                let held = pinned.borrow();
+                let evicted = cache.borrow_mut().evict_one(&held);
+                evicted
+            }));
+        }
         Ok(Self {
             service: Service {
                 domain,
@@ -1659,7 +1684,8 @@ impl<F: ProgramFamily> Owner<F> {
                 requests: BTreeMap::new(),
                 epoch: AvailabilityEpoch::default(),
                 now: 0,
-                prefix_cache: PrefixCache::new(capacity),
+                prefix_cache,
+                pinned_prefixes,
                 memory: BetweenFlights::new(),
                 unloaded: false,
                 reread: Reread::Unread,
@@ -1798,7 +1824,7 @@ impl<F: ProgramFamily> Owner<F> {
     }
 
     pub fn cached_prefixes(&self) -> usize {
-        self.service.prefix_cache.len()
+        self.service.prefix_cache.borrow().len()
     }
 
     /// Claim `bytes` of memory beside the model for the service's
@@ -1995,6 +2021,7 @@ impl<F: ProgramFamily> Service<F> {
         self.domain
             .install_input(id, input)
             .map_err(|error| AdmissionError::Refused(RequestError::Input(error)))?;
+        let is_idle = members.is_none();
         let (prefix, stage) = if prefix_cache {
             let plan = self.plan_branches(path, generation.resume_bound(), &cache_points, members);
             let stage = match plan.awaited {
@@ -2005,7 +2032,16 @@ impl<F: ProgramFamily> Service<F> {
         } else {
             (None, Stage::NonResident(None))
         };
-        self.memory.reading.on_admit();
+        if is_idle
+            && self
+                .memory
+                .last_read_at
+                .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL)
+        {
+            self.memory.reading.owe();
+        } else {
+            self.memory.reading.on_admit();
+        }
         self.requests.insert(
             id,
             Request {
@@ -2038,14 +2074,14 @@ impl<F: ProgramFamily> Service<F> {
         cache_points: &[usize],
         members: Option<&mut BTreeMap<RequestId, Member>>,
     ) -> BranchPlan {
-        let resumed = self.prefix_cache.deepest(path, bound);
+        let resumed = self.prefix_cache.borrow().deepest(path, bound);
         let mut branches = BTreeSet::new();
         for &point in cache_points {
-            if !self.prefix_cache.holds(path, point) {
+            if !self.prefix_cache.borrow().holds(path, point) {
                 plan_declared(&mut branches, point, resumed, path.len());
             }
         }
-        let mut deepest = self.prefix_cache.shared_boundary(path);
+        let mut deepest = self.prefix_cache.borrow().shared_boundary(path);
         // The deepest shared prefix a live peer is still prefilling toward
         // and will cache at its branch point, with that peer's identity.
         let mut in_flight: Option<(RequestId, usize)> = None;
@@ -2080,6 +2116,7 @@ impl<F: ProgramFamily> Service<F> {
                 let computes = match outside {
                     Some(state) => computes_toward(state, stop, |peer| {
                         self.prefix_cache
+                            .borrow()
                             .deepest(PrefixPath::of(peer), peer.resume_bound())
                     }),
                     None => prefilling_toward(generation, stop),
@@ -2132,6 +2169,10 @@ impl<F: ProgramFamily> Service<F> {
             .collect()
     }
 
+    fn sync_pinned_prefixes(&self, members: Option<&BTreeMap<RequestId, Member>>) {
+        *self.pinned_prefixes.borrow_mut() = self.held_entries(members);
+    }
+
     /// Whether `peer` is a live, prefix-compatible producer still computing
     /// toward a planned branch point at `through` for `waiter`.
     fn is_prefix_producer(&self, waiter: &Generation, peer: &Request, through: usize) -> bool {
@@ -2144,6 +2185,7 @@ impl<F: ProgramFamily> Service<F> {
                 >= through
             && computes_toward(&peer.state, through, |generation| {
                 self.prefix_cache
+                    .borrow()
                     .deepest(PrefixPath::of(generation), generation.resume_bound())
             })
     }
@@ -2599,29 +2641,7 @@ trait MemoryStep: MemoryHost + Sized {
         bindings: &mut StateBindings,
         sizing: [magnitude_executor::SizingTerms; 2],
     ) -> Result<bool, RequestError> {
-        if self.domain().chain_holder().is_none() {
-            let mut evicted_any = false;
-            while self.domain().bank_prefix_deficit().map_err(classify_domain_error)? > 0 {
-                if !self.evict_one_prefix() {
-                    break;
-                }
-                evicted_any = true;
-                let state_wake = self.completion();
-                let yielded = self
-                    .domain()
-                    .release_spare_state(bindings, state_wake)
-                    .map_err(classify_domain_error)?;
-                let prefix = self.prefix_value();
-                self.domain().value_cache(prefix).map_err(classify_domain_error)?;
-                if matches!(yielded, Yielded::Pending) {
-                    self.advance_epoch();
-                    return Ok(false);
-                }
-            }
-            if evicted_any {
-                self.advance_epoch();
-            }
-        }
+        self.sync_pinned_prefixes();
         let [before_bank, before_host] =
             [BankTier::Bank, BankTier::Host].map(|tier| self.domain().held_bytes_of(tier));
         let (wake, slot_wake) = (self.completion(), self.completion());
@@ -2894,6 +2914,7 @@ trait MemoryStep: MemoryHost + Sized {
             let Some(plan) = self.domain().plan_relief_excluding(capacity.resource, lacks, allow, exhausted) else {
                 return Ok(ReliefStep::Exhausted);
             };
+            self.sync_pinned_prefixes();
             let owed = self.domain().execute_relief(plan);
             let newly_exhausted = owed.exhausted.iter().fold(false, |any, &id| exhausted.insert(id) || any);
             if !owed.preempt.is_empty() {
@@ -3006,6 +3027,7 @@ impl<F: ProgramFamily> Service<F> {
             let waiter = self.requests[&id].state.generation();
             let cached = self
                 .prefix_cache
+                .borrow()
                 .deepest(PrefixPath::of(waiter), waiter.resume_bound())
                 >= through;
             if cached {
@@ -3404,17 +3426,31 @@ impl<F: ProgramFamily> Service<F> {
                 let hit = match prefix {
                     true => this
                         .prefix_cache
+                        .borrow_mut()
                         .lookup(PrefixPath::of(&generation), generation.resume_bound())
                         .map_err(invariant("prefix cache"))?,
                     false => None,
                 };
-                let from = match hit {
+                let from_state = match hit {
                     Some(hit) => Some((
-                        this.prefix_cache.entry(hit).map_err(invariant("prefix cache"))?.state(),
+                        std::rc::Rc::clone(
+                            this.prefix_cache
+                                .borrow()
+                                .entry(hit)
+                                .map_err(invariant("prefix cache"))?
+                                .state(),
+                        ),
                         hit.position(),
                     )),
                     None => None,
                 };
+                this.sync_pinned_prefixes(None);
+                if let Some(hit) = hit {
+                    this.pinned_prefixes.borrow_mut().insert(hit.id());
+                }
+                let from = from_state
+                    .as_ref()
+                    .map(|(state, pos)| (state.as_ref(), *pos));
                 Ok(this.domain.open_state_at(unchained, id, from, rows).map(|encodes| Some((hit, encodes))))
             };
         let first = open(self, bindings).map_err(fatal)?;
@@ -3426,13 +3462,17 @@ impl<F: ProgramFamily> Service<F> {
         // drop the prefix cache entry that previously covered an image span.
         let uses_drafter = generation.method_choice() != MethodChoice::Plain;
         let needs_vision = |this: &Self| -> bool {
-            let from = prefix
+            let from_state = prefix
                 .then(|| {
                     this.prefix_cache
+                        .borrow()
                         .peek(PrefixPath::of(&generation), generation.resume_bound())
+                        .map(|(entry, position)| (std::rc::Rc::clone(entry.state()), position))
                 })
-                .flatten()
-                .map(|(entry, position)| (entry.state(), position));
+                .flatten();
+            let from = from_state
+                .as_ref()
+                .map(|(state, position)| (state.as_ref(), *position));
             this.domain.request_needs_vision_encode(id, from)
         };
         let mut relieved = self
@@ -3478,6 +3518,7 @@ impl<F: ProgramFamily> Service<F> {
         let resumed = match hit {
             Some(hit) => self
                 .prefix_cache
+                .borrow()
                 .entry(hit)
                 .and_then(|cached| generation.resume_at(Some((hit.position(), cached.method())))),
             None => generation.resume_at(None),
@@ -3642,7 +3683,7 @@ impl<F: ProgramFamily> Service<F> {
                             .get(&request)
                             .and_then(|member| member.record.prefix.as_ref()?.source);
                         if let Some(source) = source {
-                            match self.prefix_cache.begin_submitted_if_cached(source) {
+                            match self.prefix_cache.borrow_mut().begin_submitted_if_cached(source) {
                                 Ok(true) => prefix_uses.push(source),
                                 Ok(false) => {}
                                 Err(error) => {
@@ -3770,7 +3811,7 @@ impl<F: ProgramFamily> Service<F> {
         if matches!(current, Err(DomainError::StateCeiling { .. })) {
             let held = self.held_entries(Some(&round.members));
             while matches!(current, Err(DomainError::StateCeiling { .. })) {
-                let released = self.prefix_cache.release_unspared(&held);
+                let released = self.prefix_cache.borrow_mut().release_unspared(&held);
                 assert!(
                     released,
                     "invariant violated: StateCeiling returned with no unspared prefix entry left to release"
@@ -3859,10 +3900,13 @@ impl<F: ProgramFamily> Service<F> {
         group_: &OperationGroup,
     ) -> Result<(), DomainError> {
         let held = self.held_entries(Some(&round.members));
-        let ceiling = self
-            .prefix_cache
-            .holds_unspared(&held)
-            .then(|| self.prefix_cache.workload_state_bytes());
+        *self.pinned_prefixes.borrow_mut() = held.clone();
+        let ceiling = {
+            let cache = self.prefix_cache.borrow();
+            cache
+                .holds_unspared(&held)
+                .then(|| cache.workload_state_bytes())
+        };
         self.domain.provision(bindings, group_.operations(), ceiling)?;
         let checked = requirements(&self.domain, group_)
             .and_then(|requirement| self.domain.can_reserve(&requirement).map_err(DomainError::from));
@@ -4046,7 +4090,7 @@ impl<F: ProgramFamily> Service<F> {
             prefix_uses,
         } = active;
         for source in prefix_uses {
-            if let Err(error) = self.prefix_cache.end_submitted(source) {
+            if let Err(error) = self.prefix_cache.borrow_mut().end_submitted(source) {
                 return Err((Some(round.members), invariant("prefix cache")(error)));
             }
         }
@@ -4442,7 +4486,7 @@ impl<F: ProgramFamily> Service<F> {
         prefix.last_retained = None;
         prefix.branches.clear();
         for entry_id in source.into_iter().chain(retained) {
-            self.prefix_cache.invalidate(entry_id);
+            self.prefix_cache.borrow_mut().invalidate(entry_id);
         }
     }
 
@@ -4520,7 +4564,8 @@ impl<F: ProgramFamily> Service<F> {
             .map_err(invariant("prefix retention"))?;
         let outcome = self
             .prefix_cache
-            .retain(PrefixPath::of(generation), position, point, state, method)
+            .borrow_mut()
+            .retain(PrefixPath::of(generation), position, point, std::rc::Rc::new(state), method)
             .map_err(invariant("prefix retention"))?;
         if let Some(retained_id) = outcome.id() {
             if let Some(prefix) = self
@@ -4539,7 +4584,9 @@ impl<F: ProgramFamily> Service<F> {
             let domain = &self.domain;
             // The state every holder occupies, the cached prefixes included,
             // read from the stores as each release drops its entry.
-            self.prefix_cache.release_beyond_workload(&held, || domain.state_bytes().occupied());
+            self.prefix_cache
+                .borrow_mut()
+                .release_beyond_workload(&held, || domain.state_bytes().occupied());
         }
         Ok(())
     }
@@ -4864,10 +4911,14 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         );
     }
 
+    fn sync_pinned_prefixes(&self) {
+        Service::sync_pinned_prefixes(self, None);
+    }
+
     fn evict_owed_prefixes(&mut self) -> bool {
         let held = self.held_entries(None);
         let mut evicted = false;
-        while self.domain.prefix_owed() > 0 && self.prefix_cache.evict_one(&held) {
+        while self.domain.prefix_owed() > 0 && self.prefix_cache.borrow_mut().evict_one(&held) {
             self.domain.settle_state();
             evicted = true;
         }
@@ -4876,7 +4927,7 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
 
     fn evict_one_prefix(&mut self) -> bool {
         let held = self.held_entries(None);
-        if self.prefix_cache.evict_one(&held) {
+        if self.prefix_cache.borrow_mut().evict_one(&held) {
             self.domain.settle_state();
             true
         } else {
@@ -4885,7 +4936,7 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
     }
 
     fn prefix_value(&self) -> Option<(u64, u64)> {
-        self.prefix_cache.least_value()
+        self.prefix_cache.borrow().least_value()
     }
 
     /// Those that can be evicted now ([`Self::can_evict`]); a chain's
@@ -5405,12 +5456,25 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     fn leave_room<F: ProgramFamily>(service: &mut Service<F>, keep: u64) {
         const PAST: u64 = u64::MAX / 4;
         service.domain.release_measurement_room();
-        let room = match service.domain.claim_measurement_room(PAST) {
+        let mut room = match service.domain.claim_measurement_room(PAST) {
             Err(magnitude_executor::memory::ledger::Short { over, .. }) => PAST - over,
             other => panic!("a claim past the budget is refused over it, not {other:?}"),
         };
         assert!(room >= keep, "the ledger gives {room} bytes, not {keep}");
-        service.domain.claim_measurement_room(room - keep).expect("the room the ledger gives is held");
+        if let Err(magnitude_executor::memory::ledger::Short { over, .. }) =
+            service.domain.claim_measurement_room(room - keep)
+        {
+            // Partially-occupied state-pool blocks (e.g. Vulkan 22 MiB blocks)
+            // show `CacheKind::Spare` bytes in the `PAST` probe but report
+            // `AtFloor` when synchronously reclaimed; subtract the unvacatable
+            // spare so `keep` bytes of genuinely claimable room remain.
+            room = room.saturating_sub(over);
+            assert!(room >= keep, "the ledger gives {room} claimable bytes, not {keep}");
+            service
+                .domain
+                .claim_measurement_room(room - keep)
+                .expect("the claimable room the ledger gives is held");
+        }
     }
 
     /// Item 1 of the request-memory redesign: requests with long prompts and
@@ -5473,17 +5537,22 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     /// prefix entry is touched.
     #[test]
     fn an_open_refused_while_the_slot_is_lent_waits_and_touches_no_prefix() {
-        let (domain, bindings) = fixtures::fixture(None);
+        let (domain, bindings) = fixtures::fixture_with_state_block_granules(
+            fixtures::tiny_definition(),
+            fixtures::limits(2, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+            1,
+        );
         let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
         let [first, second] = admit(&mut owner, 2)[..] else { unreachable!() };
         let Pipeline::Idle(bindings) = &mut owner.pipeline else { panic!("an idle owner") };
         let service = &mut owner.service;
         assert_eq!(residency(service, bindings, first), Some(true), "the first draws the slot");
         take_room(service);
-        let entries = service.prefix_cache.len();
+        let entries = service.prefix_cache.borrow().len();
         assert_eq!(residency(service, bindings, second), Some(false), "the second waits while the slot is lent");
         assert!(matches!(service.requests[&second].state, State::Between(_, Stage::NonResident(None))), "it holds no state");
-        assert_eq!(service.prefix_cache.len(), entries, "no prefix entry is touched");
+        assert_eq!(service.prefix_cache.borrow().len(), entries, "no prefix entry is touched");
     }
 
     /// Relief carried out for a claim short of memory evicts exactly the
@@ -5502,9 +5571,21 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         take_room(service);
         let resource = magnitude_executor::ResourceKind::DeviceMemory;
         let evictable = MemoryHost::evictable(service);
-        let lacks = std::iter::successors(Some(1u64), |bytes| bytes.checked_mul(2))
-            .find(|bytes| service.domain.plan_relief(resource, *bytes, Relief::CacheAndRequests(&evictable)).is_some_and(|plan| !plan.preempt().is_empty()))
-            .expect("a need some request covers");
+        let mut lo = 0u64;
+        let mut hi = 1u64;
+        while service.domain.plan_relief(resource, hi, Relief::CacheOnly).is_some() {
+            lo = hi;
+            hi = hi.checked_mul(2).expect("cache ceiling fits u64");
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if service.domain.plan_relief(resource, mid, Relief::CacheOnly).is_some() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let lacks = lo + 1;
         let named = service.domain.plan_relief(resource, lacks, Relief::CacheAndRequests(&evictable)).expect("the plan").preempt().to_vec();
         assert_eq!(named, [ids[2]], "the latest admitted, just enough");
         let short = Err(DomainError::Capacity(magnitude_executor::CapacityError::new(resource, lacks, 0)));
@@ -5911,9 +5992,9 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(served.snapshot(id).is_none(), "the stopped request is retired");
         assert!(retirement.poll(Waker::noop()).is_ready());
         let sharing = prompt();
-        let hit = served.service.prefix_cache.lookup(PrefixPath::of(&sharing), PROMPT).unwrap().expect("its prompt work is cached");
+        let hit = served.service.prefix_cache.borrow_mut().lookup(PrefixPath::of(&sharing), PROMPT).unwrap().expect("its prompt work is cached");
         assert_eq!(hit.position(), reached, "cached where it reached");
-        let cached = served.service.prefix_cache.entry(hit).unwrap().state().position();
+        let cached = served.service.prefix_cache.borrow().entry(hit).unwrap().state().position();
         assert_eq!(cached, hit.position(), "the cached state holds exactly the prefix it is cached as");
         drop(owner);
         std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
@@ -6189,7 +6270,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let state = service.domain.resume_state(id).expect("resume state with claimed boundary");
         service
             .prefix_cache
-            .retain(PrefixPath::of(&sharing), 1, CachePoint::Branch, state, MethodCheckpoint::Plain)
+            .borrow_mut()
+            .retain(PrefixPath::of(&sharing), 1, CachePoint::Branch, std::rc::Rc::new(state), MethodCheckpoint::Plain)
             .expect("prefix retained");
         // Close the request so `prefix_cache` holds the sole `Rc<OwnedTensor>`
         // for the claimed boundary `FeatureRef`.
@@ -6321,13 +6403,13 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             now += 1_000_000;
             owner = Some(ran);
             let cur = owner.as_ref().unwrap();
-            if cur.service.prefix_cache.len() > 0 && cur.service.requests.contains_key(&first) {
+            if cur.service.prefix_cache.borrow().len() > 0 && cur.service.requests.contains_key(&first) {
                 break;
             }
         }
         let owner_ref = owner.as_mut().unwrap();
         assert!(
-            owner_ref.service.prefix_cache.len() >= 1,
+            owner_ref.service.prefix_cache.borrow().len() >= 1,
             "prefill must retain PromptBoundary before sampling"
         );
         assert!(
@@ -6348,7 +6430,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         }
         owner_ref.service.retire(first).unwrap();
         assert_eq!(
-            owner_ref.service.prefix_cache.len(),
+            owner_ref.service.prefix_cache.borrow().len(),
             0,
             "failed request must evict its tainted PromptBoundary entry"
         );
@@ -6357,6 +6439,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             owner_ref
                 .service
                 .prefix_cache
+                .borrow_mut()
                 .lookup(PrefixPath::of(&check), PROMPT)
                 .unwrap()
                 .is_none(),
@@ -6948,6 +7031,76 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         );
     }
 
+    /// During steady-state decode with unchanged `byte_holdings_generation`,
+    /// `boundary_read_due` suppresses redundant per-token reads inside
+    /// `STEADY_MEMORY_READ_INTERVAL` (250 ms) and triggers a periodic poll once
+    /// the interval elapses so external discrete GPU VRAM budget drops (DXGI
+    /// LOCAL / VK_EXT_memory_budget) are observed promptly in the shadow of a
+    /// flight and shrink the expert bank before Sysmem Fallback or `DeviceRefused`.
+    #[test]
+    fn steady_state_decode_polls_after_interval_with_unchanged_holdings() {
+        let definition = fixtures::tiny_definition();
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let (domain, bindings) = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        let (mut service, mut bindings) = match owner.pipeline {
+            Pipeline::Idle(bindings) => (owner.service, bindings),
+            Pipeline::InFlight(..) => panic!("fresh owner must start idle"),
+        };
+
+        // Initial read settles holdings and timestamps `last_read_at`.
+        let _ = service.observe(Some(&mut bindings), true).unwrap();
+        let holdings = service.domain.byte_holdings_generation();
+        let read_at = service.memory.last_read_at.expect("last_read_at recorded");
+        let readings_before = service.domain.readings_generation();
+
+        // Within `STEADY_MEMORY_READ_INTERVAL` with unchanged holdings: no poll due.
+        assert!(
+            !service.memory.boundary_read_due_at(
+                holdings,
+                true,
+                read_at + STEADY_MEMORY_READ_INTERVAL - Duration::from_millis(1),
+            ),
+            "must not poll inside steady-state interval when holdings are unchanged"
+        );
+        // Once `STEADY_MEMORY_READ_INTERVAL` elapses with unchanged holdings:
+        // Target boundaries (`allow_steady = true`) poll; Head boundaries skip.
+        let due_at = read_at + STEADY_MEMORY_READ_INTERVAL;
+        assert!(
+            !service.memory.boundary_read_due_at(holdings, false, due_at),
+            "pure Head boundaries never force steady-state poll"
+        );
+        assert!(
+            service.memory.boundary_read_due_at(holdings, true, due_at),
+            "Target boundary triggers steady-state VRAM/memory poll once interval elapses"
+        );
+
+        // Simulate the interval having elapsed and verify the shadow in-flight
+        // poll (`observe(None, true)`) actually reads memory and advances the
+        // readings generation without requiring holdings to change.
+        service.memory.last_read_at = Some(Instant::now() - STEADY_MEMORY_READ_INTERVAL - Duration::from_millis(10));
+        assert!(service.memory.boundary_read_due(holdings, true));
+        let shadow = service.observe(None, true).unwrap();
+        assert!(!shadow.unload);
+        assert_eq!(
+            service.domain.readings_generation(),
+            readings_before + 1,
+            "steady-state periodic poll must invoke read_memory when interval elapses"
+        );
+        assert!(
+            !service.memory.boundary_read_due(holdings, true),
+            "next immediate decode token skips redundant poll after reading"
+        );
+    }
+
     /// QA Bugs A & B end-to-end scheduler regression test (RTX 3060 Inkling-2-Mini scenario):
     /// - `CacheKind::Bank` starts whole at `128/128` slots (floor `<= 22`).
     /// - `CacheKind::Prefix` holds retained prompt slabs from Turn 1 inside a
@@ -7011,11 +7164,12 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let turn1_gen = make_gen_for(vocabulary, 1024, 16);
         service
             .prefix_cache
+            .borrow_mut()
             .retain(
                 PrefixPath::of(&turn1_gen),
                 1024,
                 CachePoint::Terminal,
-                resume,
+                std::rc::Rc::new(resume),
                 MethodCheckpoint::Plain,
             )
             .expect("retain turn1 prefix");
@@ -7036,7 +7190,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // `CacheKind::Bank`.
         let _room = fixtures::take_non_bank_room(&service.domain);
         let free_before = ledger.estimate().free();
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
 
         // Turn 2: fresh request with larger growing context (different prompt
         // tokens so it allocates new state rather than resuming Turn 1).
@@ -7077,9 +7232,14 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             "growing context must succeed by evicting Prefix + shrinking 128-slot Bank (not ContextExceedsMemory)"
         );
         assert_eq!(
-            ledger.pool_releasing(PoolClass::State),
+            ledger.pool_releasing(PoolClass::HistoryState),
             0,
-            "PoolClass::State releasing must be 0 after make_resident relief (zero shed leak)"
+            "PoolClass::HistoryState releasing must be 0 after make_resident relief (zero shed leak)"
+        );
+        assert_eq!(
+            ledger.pool_releasing(PoolClass::RecurrentState),
+            0,
+            "PoolClass::RecurrentState releasing must be 0 after make_resident relief (zero shed leak)"
         );
         assert_eq!(
             ledger.estimate().releasing(),
@@ -7096,7 +7256,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // leak `shed` or shrink `Estimate::free()` monotonically.
         service.domain.close(turn2).unwrap();
         let _ = service.follow_yields(&mut bindings).unwrap();
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
         assert_eq!(ledger.estimate().releasing(), 0);
         assert!(
             ledger.estimate().free() >= free_before,
@@ -7163,11 +7324,12 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let turn1_gen = make_gen_for(vocabulary, 64, 16);
         service
             .prefix_cache
+            .borrow_mut()
             .retain(
                 PrefixPath::of(&turn1_gen),
                 64,
                 CachePoint::Terminal,
-                resume,
+                std::rc::Rc::new(resume),
                 MethodCheckpoint::Plain,
             )
             .expect("retain turn1 prefix");
@@ -7294,7 +7456,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             );
         }
 
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
         drop(filler);
     }
 

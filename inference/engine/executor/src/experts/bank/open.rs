@@ -279,10 +279,16 @@ impl ExpertBank {
         } else {
             None
         };
+        // Hard load-phase invariant: streamed banks open strictly at
+        // `plan.floor()` during `BankPhase::Loading` so elastic cache slots
+        // can never allocate before `ExecutorDomain`, `bind_head`,
+        // `measure_load`, and `warm_up` complete. Whole-resident banks open at
+        // `plan.slots` (committed resident weights imported via `import_whole`).
+        let initial_slots = if plan.whole() { plan.slots } else { plan.floor() };
         changes.change(|_| {
             (0..plan.groups().len()).try_for_each(|group| {
                 let claimed = |tier: BankTier| move |error: seismic::TensorError| WeightImportError::allocating(plan.host().contract(tier), &error);
-                bank_stores.claim_to(group, counts.records_at(group, plan.slots)).map_err(claimed(BankTier::Bank))?;
+                bank_stores.claim_to(group, counts.records_at(group, initial_slots)).map_err(claimed(BankTier::Bank))?;
                 if let Some((ref backing, slot_stride_bytes)) = shared_tail_stage {
                     bank_stores
                         .alias_tail_stage(group, plan.records(group), plan.decode_stage_slots(group), backing, slot_stride_bytes)
@@ -478,7 +484,7 @@ impl ExpertBank {
         let floor = allocate_placed(charges, plan, std::num::NonZeroU64::MIN)
             .map_err(|error| crate::residency::WeightImportError::of_allocation(seismic::Contract::Words, error))?;
         // The slots the bank and its host tier commit, which the watcher's telemetry reads.
-        let slots = Arc::new(AtomicU64::new(plan.slots));
+        let slots = Arc::new(AtomicU64::new(initial_slots));
         let host_slots = Arc::new(AtomicU64::new(0));
         let landed = match plan.placer() {
             Placer::Tier => host_stores.as_ref().ok_or("a bank the device places beside no host tier")?,
@@ -556,7 +562,7 @@ impl ExpertBank {
             transport,
             decode_reactor,
             mirror,
-            reclaim_epoch: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            phase: std::sync::atomic::AtomicU8::new(super::PHASE_LOADING),
         };
         let bank = Arc::new(bank);
         if let Some(reactor) = &bank.decode_reactor {

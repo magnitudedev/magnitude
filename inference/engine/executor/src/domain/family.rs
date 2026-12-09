@@ -196,12 +196,10 @@ pub trait ElasticBank {
         0
     }
 
-    /// Monotonic per-tier counter incremented whenever synchronous cache
-    /// reclaim returns blocks on `tier` to the OS outside `advance_expert_bank`.
-    fn reclaim_epoch(&self, tier: crate::planning::BankTier) -> u64 {
-        let _ = tier;
-        0
-    }
+    /// Seal load completion, transitioning the bank from `BankPhase::Loading`
+    /// to `BankPhase::Serving` so elastic growth and host-tier backing become
+    /// legal.
+    fn seal_load(&self, _seal: crate::experts::LoadComplete) {}
 
     /// The bank's streamed layers, each priced by its `lines`, which its
     /// decode is priced on.
@@ -247,6 +245,12 @@ pub trait ElasticBank {
     /// begin (`Shared::stage_policy`). No step is queued behind another
     /// meanwhile, so a pipeline of queued steps breaks for it.
     fn wants_gap(&self) -> bool;
+
+    /// Whether any records pool backing `tier` currently has an asynchronous
+    /// block release in flight.
+    fn records_releasing(&self, _tier: crate::planning::BankTier) -> bool {
+        false
+    }
 
     /// Where the load's routed experts are now ([`ExpertResidency`]), each
     /// holding with its last finished resize ([`Self::record_resize`]).
@@ -429,7 +433,7 @@ impl BankResized {
 /// of the stored table `ExpertResidency::tables[table]` describes, or the
 /// host tier's host slots; the storage each lies in is its plan's
 /// (`ExpertBankPlan::holding_storage`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BankHolding {
     Experts,
     Table { table: usize },
@@ -480,13 +484,13 @@ pub trait ProgramFamily: 'static {
     type StateSubmission: ProgramSubmission<CompletedWork = CompletedStateWork> + 'static;
 
     fn bind_head(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentHead,
         definition: &ModelDefinition,
     ) -> Result<(), String>;
     fn bind_vision(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentVision,
         definition: &ModelDefinition,
@@ -496,7 +500,7 @@ pub trait ProgramFamily: 'static {
     fn state_is_bound(&self) -> bool;
     /// Unbind `component`: released while idle, or its class's storage
     /// was refused.
-    fn unbind_optional(&mut self, component: OptionalComponent);
+    fn unbind_optional(&self, component: OptionalComponent);
     /// What the load's graphs cost serving so far, by family: graphs
     /// recorded and replays that updated a graph's parameters, of its own
     /// plans alone beside other loads on the device
@@ -516,6 +520,12 @@ pub trait ProgramFamily: 'static {
     fn has_planned_host_tier(&self) -> bool {
         false
     }
+
+    /// Seal load completion on the family's expert bank (transitioning
+    /// `BankPhase::Loading -> BankPhase::Serving`) after all mandatory
+    /// load-time allocations, uploads, `bind_head`, `measure_load`, and
+    /// `warm_up` have finished.
+    fn seal_load(&self, _seal: crate::experts::LoadComplete) {}
 
     /// Start background backing of the linked host tier after domain
     /// allocation and its fresh post-domain `HostRam` reading, clamped to
@@ -661,7 +671,7 @@ pub trait ProgramFamily: 'static {
     /// submissions by `pressure`, handed the family's expert bank
     /// (`ExpertBank::release_running`).
     fn submit_target(
-        &mut self,
+        &self,
         chain: Chain<ValidatedTargetLaunch>,
         spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
@@ -674,15 +684,15 @@ pub trait ProgramFamily: 'static {
         submission.output().cold_prep()
     }
     fn submit_head(
-        &mut self,
+        &self,
         launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (SubmitError, ValidatedHeadLaunch)>;
     fn submit_vision(
-        &mut self,
+        &self,
         launch: ValidatedVisionLaunch,
     ) -> Result<Self::VisionSubmission, (SubmitError, ValidatedVisionLaunch)>;
     fn submit_state(
-        &mut self,
+        &self,
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (SubmitError, ValidatedStateLaunch)>;
 }
@@ -690,14 +700,14 @@ pub trait ProgramFamily: 'static {
 pub struct NativeFamily {
     programs: Rc<AttestedPrograms>,
     resident: ResidentTarget,
-    target: crate::programs::native_target::NativeTargetProgram,
-    state: crate::programs::native_state::NativeStateProgram,
-    head: Option<crate::programs::native_drafter::NativeDrafterProgram>,
+    target: std::cell::RefCell<crate::programs::native_target::NativeTargetProgram>,
+    state: std::cell::RefCell<crate::programs::native_state::NativeStateProgram>,
+    head: std::cell::RefCell<Option<crate::programs::native_drafter::NativeDrafterProgram>>,
     /// The streamed tables the bound head holds of its own, beside the
     /// target's: their stagings follow the class held as the target's do,
     /// held for the class held when it binds by `hold_bound_head`.
-    head_tables: Vec<std::rc::Rc<crate::device_table::DeviceTable>>,
-    vision: Option<crate::programs::native_vision::NativeVisionProgram>,
+    head_tables: std::cell::RefCell<Vec<std::rc::Rc<crate::device_table::DeviceTable>>>,
+    vision: std::cell::RefCell<Option<crate::programs::native_vision::NativeVisionProgram>>,
     /// The load's expert bank and its moves' kernels; none of a load whose
     /// experts are held whole.
     bank: Option<crate::experts::ServedBank>,
@@ -785,11 +795,11 @@ impl NativeFamily {
         Ok(Self {
             programs,
             resident,
-            target,
-            state,
-            head: None,
-            head_tables: Vec::new(),
-            vision: None,
+            target: std::cell::RefCell::new(target),
+            state: std::cell::RefCell::new(state),
+            head: std::cell::RefCell::new(None),
+            head_tables: std::cell::RefCell::new(Vec::new()),
+            vision: std::cell::RefCell::new(None),
             bank,
         })
     }
@@ -803,7 +813,7 @@ impl NativeFamily {
                 tables.push(table.clone());
             }
         });
-        tables.extend(self.head_tables.iter().cloned());
+        tables.extend(self.head_tables.borrow().iter().cloned());
         let mut unique = Vec::with_capacity(tables.len());
         for table in tables {
             if !unique.iter().any(|held| std::rc::Rc::ptr_eq(held, &table)) {
@@ -833,12 +843,12 @@ impl ProgramFamily for NativeFamily {
         <crate::programs::native_state::NativeStateProgram as StateProgram>::Submission;
 
     fn bind_head(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentHead,
         definition: &ModelDefinition,
     ) -> Result<(), String> {
-        if self.head.is_none() {
+        if self.head.borrow().is_none() {
             let binding_constants = self
                 .programs
                 .drafter_graphs()
@@ -863,18 +873,18 @@ impl ProgramFamily for NativeFamily {
             }
             // Held at the floor, as charged with the head's weights; a class
             // held beyond it is held under its claim (`hold_bound_head`).
-            self.head_tables.extend(table);
-            self.head = Some(head);
+            self.head_tables.borrow_mut().extend(table);
+            *self.head.borrow_mut() = Some(head);
         }
         Ok(())
     }
     fn bind_vision(
-        &mut self,
+        &self,
         charges: &seismic::Charges,
         resident: ResidentVision,
         definition: &ModelDefinition,
     ) -> Result<(), String> {
-        if self.vision.is_none() {
+        if self.vision.borrow().is_none() {
             let binding_constants = self
                 .programs
                 .vision_graphs()
@@ -887,16 +897,16 @@ impl ProgramFamily for NativeFamily {
             if vision.constant_bytes()? != binding_constants {
                 return Err("bound vision graph constants differ from the claimed charge".into());
             }
-            self.vision = Some(vision);
+            *self.vision.borrow_mut() = Some(vision);
         }
         Ok(())
     }
     fn head_is_bound(&self) -> bool {
-        self.head.is_some()
+        self.head.borrow().is_some()
     }
     fn family_graph_replays(&self) -> Vec<(&'static str, seismic::GraphReplays)> {
         let mut families = self.programs.graph_replays();
-        families.push(("target overlays", self.target.overlay_graph_replays()));
+        families.push(("target overlays", self.target.borrow().overlay_graph_replays()));
         families
     }
     fn records_decode_ahead(&self) -> bool {
@@ -905,6 +915,11 @@ impl ProgramFamily for NativeFamily {
     fn has_planned_host_tier(&self) -> bool {
         self.bank.as_ref().is_some_and(crate::experts::ServedBank::has_planned_host_tier)
     }
+    fn seal_load(&self, seal: crate::experts::LoadComplete) {
+        if let Some(bank) = &self.bank {
+            bank.seal_load(seal);
+        }
+    }
     fn begin_host_backing(&self, ledgers: &crate::memory::ledger::DeviceLedgers) -> Result<(), super::DomainError> {
         match &self.bank {
             Some(bank) => bank.begin_host_backing(ledgers),
@@ -912,14 +927,14 @@ impl ProgramFamily for NativeFamily {
         }
     }
     fn vision_is_bound(&self) -> bool {
-        self.vision.is_some()
+        self.vision.borrow().is_some()
     }
     fn state_is_bound(&self) -> bool {
         true
     }
 
     fn bound_head_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
-        let device = self.head_tables.iter().try_fold(0u64, |bytes, table| {
+        let device = self.head_tables.borrow().iter().try_fold(0u64, |bytes, table| {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a head's stagings overflow".to_owned())
         })?;
@@ -927,25 +942,25 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn hold_bound_head(&self, charges: &seismic::Charges, places: usize) -> Result<(), crate::resources::AllocationError> {
-        let staged = self
-            .head_tables
+        let tables = self.head_tables.borrow();
+        let staged = tables
             .iter()
             .map(|table| table.prepare_places(charges, places))
             .collect::<Result<Vec<_>, _>>()
             .map_err(crate::resources::AllocationError::Tensor)?;
-        for (table, prepared) in self.head_tables.iter().zip(staged) {
+        for (table, prepared) in tables.iter().zip(staged) {
             table.install_places(prepared);
         }
         Ok(())
     }
 
-    fn unbind_optional(&mut self, component: OptionalComponent) {
+    fn unbind_optional(&self, component: OptionalComponent) {
         match component {
             OptionalComponent::Drafter => {
-                self.head = None;
-                self.head_tables.clear();
+                *self.head.borrow_mut() = None;
+                self.head_tables.borrow_mut().clear();
             }
-            OptionalComponent::Vision => self.vision = None,
+            OptionalComponent::Vision => *self.vision.borrow_mut() = None,
         }
     }
 
@@ -968,15 +983,16 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn target_constant_bytes(&self) -> Result<u64, &'static str> {
-        self.target.constant_bytes()
+        self.target.borrow().constant_bytes()
     }
 
     fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
-        self.target.runtime_scratch_bytes()
+        self.target.borrow().runtime_scratch_bytes()
     }
 
     fn head_runtime_scratch_bytes(&self) -> u64 {
         self.head
+            .borrow()
             .as_ref()
             .map_or(0, crate::programs::native_drafter::NativeDrafterProgram::runtime_scratch_bytes)
     }
@@ -994,7 +1010,7 @@ impl ProgramFamily for NativeFamily {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
         })?;
-        let target = self.target.group_demand(places)?;
+        let target = self.target.borrow().group_demand(places)?;
         bank.checked_plus(target)
             .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
             .ok_or_else(|| "a group's demand overflows".to_owned())
@@ -1013,14 +1029,14 @@ impl ProgramFamily for NativeFamily {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
         })?;
-        let target = self.target.group_demand_for(places, max_rows)?;
+        let target = self.target.borrow().group_demand_for(places, max_rows)?;
         bank.checked_plus(target)
             .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
             .ok_or_else(|| "a group's demand overflows".to_owned())
     }
 
     fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
-        self.target.prefill_arena_bytes_for(places, max_rows)
+        self.target.borrow().prefill_arena_bytes_for(places, max_rows)
     }
 
     /// Hold a group's graph buffers and its places' bank words, each
@@ -1063,10 +1079,10 @@ impl ProgramFamily for NativeFamily {
         } else {
             Vec::new()
         };
-        self.target.hold_group(charges, places, max_rows)?;
+        self.target.borrow().hold_group(charges, places, max_rows)?;
         if let Some((bank, placed)) = placed {
             if let Err(detail) = bank.hold_places(placed) {
-                self.target.release_group();
+                self.target.borrow().release_group();
                 return Err(invariant(detail));
             }
         }
@@ -1079,7 +1095,7 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
-        let target_retired = self.target.take_group();
+        let target_retired = self.target.borrow().take_group();
         let mut table_retired = Vec::new();
         for table in self.device_tables() {
             table_retired.extend(table.take_places());
@@ -1105,12 +1121,14 @@ impl ProgramFamily for NativeFamily {
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {
         let head = self
             .head
+            .borrow()
             .as_ref()
             .map(|head| head.constant_bytes())
             .transpose()?
             .unwrap_or(0);
         let vision = self
             .vision
+            .borrow()
             .as_ref()
             .map(|vision| vision.constant_bytes())
             .transpose()?
@@ -1140,36 +1158,38 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn submit_target(
-        &mut self,
+        &self,
         chain: Chain<ValidatedTargetLaunch>,
         spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
     ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal> {
         let bank = self.bank.as_ref().map(|bank| bank as &dyn ElasticBank);
-        self.target.submit(chain, spare, &|| bank.and_then(pressure))
+        self.target.borrow_mut().submit(chain, spare, &|| bank.and_then(pressure))
     }
     fn submit_head(
-        &mut self,
+        &self,
         launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (SubmitError, ValidatedHeadLaunch)> {
         self.head
+            .borrow_mut()
             .as_mut()
             .expect("head was bound before submission")
             .submit(launch)
     }
     fn submit_vision(
-        &mut self,
+        &self,
         launch: ValidatedVisionLaunch,
     ) -> Result<Self::VisionSubmission, (SubmitError, ValidatedVisionLaunch)> {
         self.vision
+            .borrow_mut()
             .as_mut()
             .expect("vision was bound before submission")
             .submit(launch)
     }
     fn submit_state(
-        &mut self,
+        &self,
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (SubmitError, ValidatedStateLaunch)> {
-        self.state.submit(launch)
+        self.state.borrow_mut().submit(launch)
     }
 }

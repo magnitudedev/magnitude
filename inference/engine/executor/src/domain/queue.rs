@@ -730,6 +730,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     pub fn conclude_chain(&mut self) -> Result<(), DomainError> {
         let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
         let concluded = self.queue.conclude(&mut self.requests, experts, self.family.expert_bank());
+        self.sync_queue_pinned();
         concluded.and_then(|()| self.close_group())
     }
 
@@ -794,11 +795,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         match OwnedChainAdvance::begin(first) {
             Ok(joined) => {
                 self.queue = Queue::Chain(HeldChain { holder: request, joined: Joined::Here(joined), steps });
+                self.sync_queue_pinned();
                 Ok(())
             }
             Err((first, error)) => {
                 // The queued chunks follow its rows: they go first.
                 self.queue = Queue::Opening(steps);
+                self.sync_queue_pinned();
                 let concluded = self.conclude_chain();
                 self.put_target_state(request, first.abort());
                 concluded.and(Err(DomainError::from(error)))
@@ -1066,6 +1069,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             started,
             epoch,
         )?);
+        self.sync_queue_pinned();
         Ok(())
     }
 
@@ -1097,7 +1101,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // decode pipelining keeps `self.quiet()` perpetually `None` and traps
         // gigabytes of prompt-group buffers for the entire decode.
         if matches!(behind, Behind::Continuation { .. })
-            && (self.group_class.is_some() || (self.wants_idle_class_gap && self.idle_class.bytes() > 0))
+            && (self.group_class.is_some() || (self.wants_idle_class_gap.get() && self.idle_class.bytes() > 0))
         {
             return Ok(None);
         }
@@ -1319,6 +1323,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         if !steps.is_empty() {
             self.queue = Queue::Opening(steps);
+            self.sync_queue_pinned();
         }
         outcome
     }
@@ -1529,6 +1534,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .queue
             .pop_front()
             .expect("invariant violated: a claimable queued step is absent");
+        self.sync_queue_pinned();
         let mut sources = (0..flight.requests.len()).map(|_| Source::Unclaimed).collect::<Vec<_>>();
         // Of a chained decode, each claimed slot's head advance attaches to
         // its request's accepted head state; the closing chunk's follows the

@@ -2708,3 +2708,317 @@ mod sinkhorn_graph_tests {
         }
     }
 }
+
+/// Regression tests for Issue #385: chunking oversized `GroupBuffers` and pool
+/// allocations by `device.limits().max_allocation` (e.g. 4 GiB - 4 on Linux
+/// RADV Vulkan or 2 GiB on Windows AMD Vulkan) while keeping every individual
+/// place slice contiguous within a single allocation and 256B-aligned
+/// (`BUFFER_ALIGNMENT`).
+#[cfg(test)]
+mod chunked_group_allocation_tests {
+    use super::super::bound::{ChunkedRowBuffer, chunk_places_for_limit};
+    use super::super::classes::Passes;
+    use super::*;
+    use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+    use crate::{ComponentSelection, ExecutionPath, PlannedMethod, ResourceCapacity, ResourcePlanner, resident_layout};
+    use magnitude_state::KvCodec;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const RADV_MAX: u64 = 4 * GIB - 4;
+    const WIN_AMD_MAX: u64 = 2 * GIB;
+
+    #[test]
+    fn chunk_places_for_limit_splits_5_9_gib_group_on_radv_and_win_amd_and_rejects_oversized_single_place() {
+        // 5.9 GiB prompt group: 64 places * 94.4 MiB ≈ 6,041 MiB (~5.90 GiB).
+        let places = 64usize;
+        let place_bytes = 94 * MIB + 512 * 1024; // 94.5 MiB/place -> 6,048 MiB (~5.91 GiB) total
+        let total_bytes = (places as u64) * place_bytes;
+        assert!(total_bytes > RADV_MAX);
+
+        // Linux RADV (4 GiB - 4): aligned to pass_launches=16 -> 32 places/chunk (3.02 GiB <= RADV_MAX).
+        let radv_chunk = chunk_places_for_limit(places, place_bytes, RADV_MAX, Some(16))
+            .expect("5.9 GiB group chunks cleanly under 4 GiB - 4 RADV limit");
+        assert_eq!(radv_chunk, 32);
+        assert!((radv_chunk as u64) * place_bytes <= RADV_MAX);
+        assert_eq!(places.div_ceil(radv_chunk), 2);
+
+        // Windows AMD (2 GiB): aligned to pass_launches=16 -> 16 places/chunk (1.51 GiB <= 2 GiB).
+        let win_chunk = chunk_places_for_limit(places, place_bytes, WIN_AMD_MAX, Some(16))
+            .expect("5.9 GiB group chunks cleanly under 2 GiB Windows AMD limit");
+        assert_eq!(win_chunk, 16);
+        assert!((win_chunk as u64) * place_bytes <= WIN_AMD_MAX);
+        assert_eq!(places.div_ceil(win_chunk), 4);
+
+        // Single-chunk zero-overhead fast path when total fits.
+        let unchunked = chunk_places_for_limit(places, place_bytes, 16 * GIB, Some(16))
+            .expect("group fitting under 16 GiB stays unchunked");
+        assert_eq!(unchunked, places);
+
+        // Single unchunkable place > max_allocation_bytes is cleanly rejected
+        // with accurate required & available bytes (never 0 available).
+        let oversized_place = WIN_AMD_MAX + 64 * MIB;
+        let err = chunk_places_for_limit(places, oversized_place, WIN_AMD_MAX, Some(16)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::AllocationError::Tensor(seismic::TensorError::Execution(
+                    seismic::ExecutionError::AllocationCapacity { ref required, available }
+                )) if *required == oversized_place.into() && available == WIN_AMD_MAX
+            ),
+            "oversized single place must fail with AllocationCapacity(required, available), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn chunked_row_buffer_guarantees_contiguous_256b_aligned_place_slices_and_exact_total_bytes() {
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+            .expect("open CPU device");
+        let charges = seismic::Charges::tally(&device);
+
+        // 12 places * (64 rows * 256 cols * 4B f32 = 64 KiB/place) = 768 KiB total.
+        let places = 12usize;
+        let region_rows = 64u64;
+        let width = 256u64;
+        let place_bytes = region_rows * width * 4;
+        assert_eq!(place_bytes % seismic::sizing::BUFFER_ALIGNMENT, 0);
+
+        // Cap at 200 KiB -> 3 places/chunk (192 KiB <= 200 KiB) -> 4 chunks.
+        let cap = 200 * 1024;
+        let buf = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            cap,
+        )
+        .expect("chunked row buffer allocates cleanly");
+        assert_eq!(buf.places_per_chunk(), 3);
+        assert_eq!(buf.chunks().len(), 4);
+        let total_backing: u64 = buf.chunks().iter().map(seismic::Tensor::byte_len).sum();
+        assert_eq!(total_backing, (places as u64) * place_bytes);
+        for chunk in buf.chunks() {
+            assert!(
+                chunk.byte_len() <= cap,
+                "chunk byte_len {} exceeds cap {cap}",
+                chunk.byte_len()
+            );
+        }
+
+        // Verify every place slice lies contiguously inside its single backing
+        // chunk allocation and starts at a 256B-aligned device address.
+        for place in 0..places {
+            let slice = buf.place_rows(place, region_rows).expect("place slice");
+            let (_, _, chunk) = buf.chunk_for_place(place).expect("chunk lookup");
+            let slice_addr = slice.device_address();
+            let chunk_addr = chunk.device_address();
+            let local_place = (place % buf.places_per_chunk()) as u64;
+            assert_eq!(
+                slice_addr,
+                chunk_addr + local_place * place_bytes,
+                "place {place} must live contiguously inside its backing chunk"
+            );
+            assert_eq!(
+                slice_addr % seismic::sizing::BUFFER_ALIGNMENT,
+                0,
+                "place {place} address {slice_addr:#x} must be 256B-aligned"
+            );
+            assert_eq!(slice.byte_len(), place_bytes);
+        }
+
+        // Unchunked fast path: cap >= total_bytes -> exactly 1 backing chunk.
+        let unchunked = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            total_backing,
+        )
+        .expect("unchunked fast path allocates 1 chunk");
+        assert_eq!(unchunked.chunks().len(), 1);
+        assert_eq!(unchunked.places_per_chunk(), places);
+
+        // Single-place oversized rejection: cap < place_bytes -> AllocationCapacity.
+        let too_small = place_bytes - 1;
+        let err = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            too_small,
+        )
+        .err()
+        .expect("single place exceeding cap must fail");
+        assert!(matches!(
+            err,
+            crate::AllocationError::Tensor(seismic::TensorError::Execution(
+                seismic::ExecutionError::AllocationCapacity { ref required, available }
+            )) if *required == place_bytes.into() && available == too_small
+        ));
+    }
+
+    #[test]
+    fn passes_sets_within_never_crosses_chunk_boundaries_and_matches_unchunked_sets() {
+        for launches in [1usize, 2, 4, 8, 16] {
+            let passes = Passes::with_launches(launches);
+            for runs in 1..=20usize {
+                for merged in 1..=runs {
+                    // Unchunked (`max_chunk_places >= runs`) matches `sets()` identically.
+                    let expected: Vec<_> = passes.sets(runs, merged).collect();
+                    assert_eq!(passes.sets_within(runs, merged, runs), expected);
+                    assert_eq!(passes.sets_within(runs, merged, runs + 5), expected);
+
+                    // Chunked (`max_chunk_places < runs`): exact partition of `0..runs`,
+                    // every range fits in one chunk and <= `launches`.
+                    for chunk in [1usize, 2, 3, 4, 6, 8] {
+                        let sets = passes.sets_within(runs, merged, chunk);
+                        let mut cursor = 0usize;
+                        for range in &sets {
+                            assert!(!range.is_empty());
+                            assert_eq!(range.start, cursor);
+                            assert!(range.len() <= launches.min(chunk));
+                            assert_eq!(
+                                range.start / chunk,
+                                (range.end - 1) / chunk,
+                                "range {range:?} crossed chunk boundary {chunk} (launches={launches}, runs={runs}, merged={merged})"
+                            );
+                            cursor = range.end;
+                        }
+                        assert_eq!(cursor, runs);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planning_group_largest_allocation_tracks_single_place_and_unchunkable_pass_buffers() {
+        let backend = BackendName::Vulkan;
+        let chain = 64usize;
+        let limits = ResourceLimits {
+            chain_capacity: std::num::NonZeroUsize::new(chain).unwrap(),
+            ..LIMITS
+        };
+        let definition = qwen4exp_fixture_definition_of(4, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let selection = ComponentSelection { head: false, vision: false };
+        let derived = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            selection,
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let capacity = ResourceCapacity {
+            domain_bytes: 64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &derived,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            capacity,
+        )
+        .unwrap();
+        let plan = derived.program_plan(&definition, KvCodec::Dense).unwrap();
+        let budget = derived.pass(limits);
+        let checked = super::super::certify::checked_target_family(
+            backend,
+            &derived,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            budget,
+        )
+        .unwrap();
+
+        let total_group_device = checked.group_demand.at(budget).device;
+        let largest_single = *checked.group_largest_allocation.at(budget);
+        assert!(largest_single > 0, "routed target must report non-zero group_largest_allocation");
+        assert!(
+            largest_single < total_group_device,
+            "chunkable 64-place group largest single allocation ({largest_single}) must be strictly smaller than total group demand ({total_group_device})"
+        );
+    }
+
+    #[test]
+    fn vulkan_live_max_allocation_bounds_pool_blocks_and_chunked_group_buffers() {
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let Ok(device) = crate::test_support::open_backend(&catalog, BackendName::Vulkan) else {
+            return;
+        };
+        let max_alloc = device.info().limits().max_allocation.bytes();
+        assert!(max_alloc > 0, "live Vulkan device reports positive maxMemoryAllocationSize");
+        let native_allocs = device.native_allocations();
+        assert!(
+            native_allocs.max_allocation <= max_alloc,
+            "native_allocations.max_allocation ({}) must be bounded by maxMemoryAllocationSize ({max_alloc})",
+            native_allocs.max_allocation
+        );
+
+        // Pool block sizing under live Vulkan NativeAllocations stays <= max_alloc.
+        let pool_block = seismic::block_bytes(seismic::BlockSizing {
+            granule: 64 * MIB,
+            allocations: native_allocs,
+        })
+        .expect("64 MiB pool granule sizes cleanly on live Vulkan");
+        assert!(
+            pool_block.held <= max_alloc,
+            "live Vulkan pool block held {} exceeds max_alloc {max_alloc}",
+            pool_block.held
+        );
+
+        // Real Vulkan ChunkedRowBuffer split across chunks, verifying contiguous
+        // backing and 256B alignment on live GPU memory.
+        let charges = seismic::Charges::tally(&device);
+        let places = 8usize;
+        let region_rows = 64u64;
+        let width = 256u64;
+        let place_bytes = region_rows * width * 4; // 64 KiB/place -> 512 KiB total
+        let synthetic_cap = 150 * 1024; // forces 2 places/chunk -> 4 real Vulkan buffers
+        let buf = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            synthetic_cap,
+        )
+        .expect("chunked Vulkan row buffer allocates cleanly");
+        assert_eq!(buf.places_per_chunk(), 2);
+        assert_eq!(buf.chunks().len(), 4);
+        for place in 0..places {
+            let slice = buf.place_rows(place, region_rows).expect("Vulkan place slice");
+            let (_, _, chunk) = buf.chunk_for_place(place).expect("Vulkan chunk");
+            let local_place = (place % buf.places_per_chunk()) as u64;
+            assert_eq!(slice.device_address(), chunk.device_address() + local_place * place_bytes);
+            assert_eq!(slice.device_address() % seismic::sizing::BUFFER_ALIGNMENT, 0);
+            assert_eq!(slice.byte_len(), place_bytes);
+            assert!(chunk.byte_len() <= synthetic_cap);
+        }
+
+        // Single-place request exceeding real Vulkan max_allocation fails cleanly.
+        let oversized_rows = (max_alloc / (width * 4)) + 1;
+        let err = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![oversized_rows, width]),
+            1,
+            oversized_rows,
+            max_alloc,
+        )
+        .err()
+        .expect("single place > live Vulkan max_allocation must fail cleanly");
+        assert!(matches!(
+            err,
+            crate::AllocationError::Tensor(seismic::TensorError::Execution(
+                seismic::ExecutionError::AllocationCapacity { available, .. }
+            )) if available == max_alloc
+        ));
+    }
+}

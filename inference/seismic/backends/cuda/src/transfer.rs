@@ -19,9 +19,10 @@
 
 use crate::buffer::Buffer;
 use crate::direct::HostWord;
-use crate::driver::{Event, Stream};
+use crate::driver::Stream;
 use crate::executor::{Device, PooledEvent};
 use seismic_compiler::errors::ExecutionError;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -72,11 +73,28 @@ impl CopyError {
 const PREDATES_STREAM_VALUES: &str =
     "the CUDA driver predates driver API 11.7 stream memory operations: no transfer signals its completion";
 
+enum WaitDone {
+    /// Cleared once `TransferQueue::done` cyclically reaches `value`.
+    Batch(u32),
+    /// Cleared once the post-wait stream event completes (`write_word_after_events`).
+    Event(PooledEvent),
+}
+
+struct PendingWait {
+    done: WaitDone,
+    _events: Vec<Arc<PooledEvent>>,
+}
+
 /// Serialized enqueue and fault state for [`TransferQueue`].
 struct QueueState {
     fault: Option<String>,
     /// Latest batch value queued on `stream`.
     queued: u32,
+    /// Cross-stream `PooledEvent`s waited on via `cuStreamWaitEvent` on this
+    /// transfer stream, retained until the waiting batch or event completes so
+    /// `EventPool` cannot recycle and re-record them while `cuStreamWaitEvent`
+    /// is still pending in `stream`'s GPU queue.
+    pending_waits: VecDeque<PendingWait>,
 }
 
 /// A device's copy queue and its completion word.
@@ -137,7 +155,11 @@ impl TransferQueue {
             stream,
             done: std::mem::ManuallyDrop::new(HostWord::new(device)?),
             faulted: AtomicBool::new(false),
-            state: std::sync::Mutex::new(QueueState { fault: None, queued: 0 }),
+            state: std::sync::Mutex::new(QueueState {
+                fault: None,
+                queued: 0,
+                pending_waits: VecDeque::new(),
+            }),
         })
     }
 
@@ -165,15 +187,40 @@ impl TransferQueue {
             .map(|event| event.expect("copy_after_events with record_event=true returns an event"))
     }
 
+    /// Drain completed entries from `state.pending_waits`; callers drop the
+    /// returned vec OUTSIDE `self.state` to avoid nesting `EventPool` locks.
+    fn take_completed_waits(&self, state: &mut QueueState) -> Vec<PendingWait> {
+        let mut drained = Vec::new();
+        let done_word = self.done.load();
+        while let Some(front) = state.pending_waits.front() {
+            let complete = match &front.done {
+                WaitDone::Batch(value) => (done_word.wrapping_sub(*value) as i32) >= 0,
+                WaitDone::Event(ev) => ev.query().unwrap_or(false),
+            };
+            if complete {
+                if let Some(item) = state.pending_waits.pop_front() {
+                    drained.push(item);
+                }
+            } else {
+                break;
+            }
+        }
+        drained
+    }
+
     /// [`Self::copy`], first ordering the transfer stream after every device
-    /// [`Event`] in `wait_events` via `cuStreamWaitEvent` (e.g., `Compute ->
+    /// [`PooledEvent`] in `wait_events` via `cuStreamWaitEvent` (e.g., `Compute ->
     /// Transfer` synchronization) and optionally recording a pooled completion
-    /// [`Event`].
+    /// [`PooledEvent`].
+    ///
+    /// Retains clones of `wait_events` until batch `value` completes on this
+    /// transfer stream so `EventPool` cannot recycle and re-record them while
+    /// `cuStreamWaitEvent` is still pending.
     pub fn copy_after_events(
         &self,
         items: &[TransferItem<'_>],
         value: u32,
-        wait_events: &[&Event],
+        wait_events: &[Arc<PooledEvent>],
         record_event: bool,
     ) -> Result<Option<Arc<PooledEvent>>, CopyError> {
         let checked = items
@@ -194,13 +241,17 @@ impl TransferQueue {
         };
         let mut faulted_now = false;
         let mut failure = None;
-        {
+        let drained_waits = {
             let mut state = self.state.lock().expect("transfer queue lock is never poisoned");
-            if let Some(reason) = state.fault.as_deref() {
+            let drained = self.take_completed_waits(&mut state);
+            if let Some(reason) = state.fault.clone() {
+                drop(state);
+                drop(drained);
                 return Err(CopyError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
                     "the transfer queue faulted: {reason}"
                 ))));
             }
+            let mut enqueued_waits = Vec::with_capacity(wait_events.len());
             let wait_result = if wait_events.is_empty() {
                 Ok(())
             } else {
@@ -211,6 +262,7 @@ impl TransferQueue {
                         // and `ev` was recorded before publishing.
                         let status = unsafe { context.enqueue().stream_wait_event(self.stream.raw(), ev.raw()) };
                         context.driver.check(status, "cuStreamWaitEvent (transfer wait)")?;
+                        enqueued_waits.push(Arc::clone(ev));
                     }
                     Ok(())
                 })
@@ -225,6 +277,12 @@ impl TransferQueue {
                 })
                 .map_err(submission)
                 .and_then(|()| self.stream.flush_submission().map_err(submission));
+            if !enqueued_waits.is_empty() {
+                state.pending_waits.push_back(PendingWait {
+                    done: WaitDone::Batch(value),
+                    _events: enqueued_waits,
+                });
+            }
             match queued {
                 Ok(()) => {
                     state.queued = value;
@@ -236,7 +294,9 @@ impl TransferQueue {
                     failure = Some(error);
                 }
             }
-        }
+            drained
+        };
+        drop(drained_waits);
         if faulted_now {
             // Its waiters learn the fault now ([`Self::completed`]), with
             // `state` already released and `faulted` published.
@@ -309,7 +369,7 @@ impl TransferQueue {
     pub fn with_direct_batch_signaled<R>(
         &self,
         value: u32,
-        wait_events: &[&Event],
+        wait_events: &[Arc<PooledEvent>],
         record_event: bool,
         f: impl FnOnce(&mut crate::direct::DirectBatch) -> Result<R, ExecutionError>,
     ) -> Result<(R, Option<Arc<PooledEvent>>), CopyError> {
@@ -325,13 +385,17 @@ impl TransferQueue {
             None
         };
         let mut faulted_now = false;
-        let out = {
+        let (out, drained_waits) = {
             let mut state = self.state.lock().expect("transfer queue lock is never poisoned");
-            if let Some(reason) = state.fault.as_deref() {
+            let drained = self.take_completed_waits(&mut state);
+            if let Some(reason) = state.fault.clone() {
+                drop(state);
+                drop(drained);
                 return Err(CopyError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
                     "the transfer queue faulted: {reason}"
                 ))));
             }
+            let mut enqueued_waits = Vec::with_capacity(wait_events.len());
             let wait_res = if wait_events.is_empty() {
                 Ok(())
             } else {
@@ -342,11 +406,18 @@ impl TransferQueue {
                         // and `ev` was recorded before publishing.
                         let status = unsafe { context.enqueue().stream_wait_event(self.stream.raw(), ev.raw()) };
                         context.driver.check(status, "cuStreamWaitEvent (transfer kernel wait)")?;
+                        enqueued_waits.push(Arc::clone(ev));
                     }
                     Ok(())
                 })
             };
-            if let Err(err) = wait_res {
+            if !enqueued_waits.is_empty() {
+                state.pending_waits.push_back(PendingWait {
+                    done: WaitDone::Batch(value),
+                    _events: enqueued_waits,
+                });
+            }
+            let out = if let Err(err) = wait_res {
                 let err = submission(err);
                 state.fault = Some(err.to_string());
                 self.faulted.store(true, Ordering::Release);
@@ -389,8 +460,10 @@ impl TransferQueue {
                         Err(CopyError::PossiblyIssued(err))
                     }
                 }
-            }
+            };
+            (out, drained)
         };
+        drop(drained_waits);
         if faulted_now {
             self.done.wake();
         }
@@ -406,24 +479,38 @@ impl TransferQueue {
     }
 
     /// [`Self::write_word`], first ordering this stream after every cross-stream
-    /// [`Event`] in `wait_events` via `cuStreamWaitEvent` (e.g., joined
+    /// [`PooledEvent`] in `wait_events` via `cuStreamWaitEvent` (e.g., joined
     /// background `LinkMover` transfers on another copy stream) before writing
     /// `value` to `device_address`.
     pub fn write_word_after_events(
         &self,
         device_address: u64,
         value: u32,
-        wait_events: &[&Event],
+        wait_events: &[Arc<PooledEvent>],
     ) -> Result<(), ExecutionError> {
+        let done_event = if wait_events.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .event_pool()
+                    .acquire_stream_sync(self.device.context())
+                    .map_err(submission)?,
+            )
+        };
         let mut faulted_now = false;
         let mut failure = None;
-        {
+        let drained_waits = {
             let mut state = self.state.lock().expect("transfer queue lock is never poisoned");
-            if let Some(reason) = state.fault.as_deref() {
+            let drained = self.take_completed_waits(&mut state);
+            if let Some(reason) = state.fault.clone() {
+                drop(state);
+                drop(drained);
                 return Err(ExecutionError::SubmissionFailed(format!(
                     "the transfer queue faulted: {reason}"
                 )));
             }
+            let mut enqueued_waits = Vec::with_capacity(wait_events.len());
             let context = self.device.context();
             let result = context
                 .enter()
@@ -434,6 +521,7 @@ impl TransferQueue {
                         // and `ev` was recorded before publishing.
                         let status = unsafe { issue.stream_wait_event(self.stream.raw(), ev.raw()) };
                         context.driver.check(status, "cuStreamWaitEvent (transfer signal gate wait)")?;
+                        enqueued_waits.push(Arc::clone(ev));
                     }
                     let status = unsafe { issue.write_value_32(self.stream.raw(), device_address, value, 0) }
                         .ok_or_else(|| crate::driver::DriverError {
@@ -441,17 +529,31 @@ impl TransferQueue {
                             code: 0,
                             description: PREDATES_STREAM_VALUES.into(),
                         })?;
-                    context.driver.check(status, "transfer signal gate")
+                    context.driver.check(status, "transfer signal gate")?;
+                    if let Some(ref ev) = done_event {
+                        ev.record(&self.stream)?;
+                    }
+                    Ok(())
                 })
                 .and_then(|()| self.stream.flush_submission())
                 .map_err(submission);
+            if !enqueued_waits.is_empty() {
+                if let Some(ev) = done_event {
+                    state.pending_waits.push_back(PendingWait {
+                        done: WaitDone::Event(ev),
+                        _events: enqueued_waits,
+                    });
+                }
+            }
             if let Err(error) = result {
                 state.fault = Some(error.to_string());
                 self.faulted.store(true, Ordering::Release);
                 faulted_now = true;
                 failure = Some(error);
             }
-        }
+            drained
+        };
+        drop(drained_waits);
         if faulted_now {
             self.done.wake();
         }
@@ -568,6 +670,11 @@ impl Drop for TransferQueue {
         if self.stream.synchronize().is_ok() {
             // SAFETY: dropped once, here; the stream writes it no more.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.done) };
+        } else if let Ok(mut state) = self.state.lock() {
+            // Stream could not be synchronized: quarantine waited events so
+            // they are never recycled while a pending `cuStreamWaitEvent` may
+            // still reference them.
+            std::mem::forget(std::mem::take(&mut state.pending_waits));
         }
     }
 }
@@ -839,5 +946,89 @@ extern "C" __global__ void sum(const unsigned long long* data, unsigned long lon
             "expected pooled events to recycle across sequential batches, saw {} distinct handles",
             seen_raw.len()
         );
+    }
+
+    /// A `PooledEvent` waited on by a downstream stream (`DirectBatch::follow_event`
+    /// or `TransferQueue::copy_after_events`) MUST NOT be returned to `EventPool`
+    /// (and re-recorded by another stream) when the producer finishes and drops
+    /// its handle, until the waiting stream submission itself completes.
+    #[test]
+    fn waited_pooled_events_are_not_recycled_until_waiter_completes() {
+        let Some((_exclusive, opened)) = crate::test_device() else { return };
+        let device = opened.service;
+        let q_prod = TransferQueue::new(&device).unwrap();
+        let q_wait = TransferQueue::new(&device).unwrap();
+        let src = device.allocate_mapped(64, &crate::test_entry()).unwrap();
+        let dst = device
+            .allocate_device(64, 256, &crate::test_entry())
+            .unwrap();
+        let items = [TransferItem::Run(TransferRun {
+            source: &src,
+            source_offset: 0,
+            destination: &dst,
+            destination_offset: 0,
+            bytes: 64,
+        })];
+
+        // 1. DirectBatch::follow_event retains the waited PooledEvent until
+        //    the compute submission completes.
+        let ev1 = q_prod.copy_event(&items, 1).unwrap();
+        let raw1 = ev1.raw() as usize;
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.follow_event(&ev1).unwrap();
+        let sub = batch.commit().unwrap();
+        // Producer finished and dropped its handle, while `sub` has NOT yet
+        // observed completion (`complete == false`).
+        ev1.synchronize().unwrap();
+        assert!(
+            Arc::strong_count(&ev1) >= 2,
+            "DirectSubmission must retain waited PooledEvent until completion"
+        );
+        drop(ev1);
+        // Acquiring a fresh transfer event MUST NOT reuse `raw1` while `sub`
+        // still retains it!
+        let ev_other = q_prod.copy_event(&items, 2).unwrap();
+        assert_ne!(
+            ev_other.raw() as usize,
+            raw1,
+            "PooledEvent was recycled while still held by waiting DirectSubmission"
+        );
+        ev_other.synchronize().unwrap();
+        drop(ev_other);
+        // Once `sub` finishes, `raw1` is released back to `EventPool`.
+        sub.finish().unwrap();
+        let ev_reused = q_prod.copy_event(&items, 3).unwrap();
+        assert_eq!(
+            ev_reused.raw() as usize,
+            raw1,
+            "expected released waited PooledEvent to return to EventPool after waiter completion"
+        );
+        ev_reused.synchronize().unwrap();
+        drop(ev_reused);
+
+        // 2. TransferQueue::copy_after_events retains the waited PooledEvent
+        //    until the waiting transfer batch completes.
+        let ev2 = q_prod.copy_event(&items, 4).unwrap();
+        let raw2 = ev2.raw() as usize;
+        let _ev_wait = q_wait
+            .copy_after_events(&items, 1, &[Arc::clone(&ev2)], true)
+            .unwrap();
+        ev2.synchronize().unwrap();
+        assert!(
+            Arc::strong_count(&ev2) >= 2,
+            "TransferQueue must retain waited PooledEvent until waiting batch completes"
+        );
+        drop(ev2);
+        // Complete `q_wait` batch 1 and issue batch 2 to drain `pending_waits`.
+        assert!(q_wait.wait(1, Duration::from_secs(5)).unwrap());
+        q_wait.copy(&items, 2).unwrap();
+        assert!(q_wait.wait(2, Duration::from_secs(5)).unwrap());
+        let ev_after = q_prod.copy_event(&items, 5).unwrap();
+        assert_eq!(
+            ev_after.raw() as usize,
+            raw2,
+            "expected TransferQueue to release waited PooledEvent once waiting batch completed"
+        );
+        ev_after.synchronize().unwrap();
     }
 }

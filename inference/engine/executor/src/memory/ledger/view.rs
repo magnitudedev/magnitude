@@ -10,15 +10,18 @@ use crate::memory::supply::Reading;
 use super::admission::{Admit, Short};
 use super::changes::{Keeping, Sampled};
 use super::estimate::Estimate;
-use super::state::Store;
+use super::state::{PoolKey, Store};
 use super::vocabulary::{CacheKind, CommittedKind, Entry, Holding, LoadShape, Need, PoolClass, Value, size};
 
-/// One load's view of one store's ledger: the store's one record, and the
-/// load's shape its needs are sized from ([`size`]). Clones share both.
+/// One load's view of one store's ledger: the store's one record, the
+/// load's shape its needs are sized from ([`size`]), and the mesh `rank`
+/// (`0` for single-device loads) whose records pool this view owns. Clones
+/// share all three.
 #[derive(Clone)]
 pub struct Ledger {
     pub(super) store: Arc<Store>,
     pub(super) shape: Arc<LoadShape>,
+    pub(super) rank: u32,
 }
 
 /// What a store's ledger holds allocated, by the class of its holdings
@@ -80,6 +83,16 @@ impl Ledger {
         self.store.identity.clone()
     }
 
+    /// Mesh rank owning this ledger view (`0` for single-device loads).
+    pub fn rank(&self) -> u32 {
+        self.rank
+    }
+
+    /// The records pool class owned by this ledger view (`PoolClass::Records(self.rank)`).
+    pub fn records_class(&self) -> PoolClass {
+        PoolClass::Records(self.rank)
+    }
+
     /// Record the marginal value per byte of growing `CacheKind::Bank` into
     /// each evictable cache kind (`GraphSlots` and `Prefix`), setting both to
     /// `value`.
@@ -121,7 +134,7 @@ impl Ledger {
         if !state.folded.is_some_and(|latest| !latest.read.at.precedes(&at)) {
             state.read(&self.store.identity, at, reading, self.store.pressure.take(), after_idle, &footprints);
         }
-        state.judged(&self.store.identity)
+        state.judged(&self.store.identity, self.rank)
     }
 
     /// The store's estimate now.
@@ -130,7 +143,7 @@ impl Ledger {
     /// Before the store's first reading: every store is read before a load
     /// claims in it.
     pub fn estimate(&self) -> Estimate {
-        self.state().judged(&self.store.identity)
+        self.state().judged(&self.store.identity, self.rank)
     }
 
     /// What stands in the store at its latest reading that only a later
@@ -141,7 +154,7 @@ impl Ledger {
     /// growth the boundary holds back.
     pub fn standing(&self) -> Option<Standing> {
         let state = self.state();
-        let estimate = state.estimate()?;
+        let estimate = state.estimate(self.rank)?;
         if let Some(cause) = shortage::cause(&estimate, state.boundary.harmed(), state.boundary.pressed()) {
             return Some(Standing::Shortage(cause));
         }
@@ -204,7 +217,7 @@ impl Ledger {
     /// Bytes currently releasing on `class`'s granule pool entry (0 before the
     /// pool opens or once all yielded pool granules are freed or reconciled).
     pub fn pool_releasing(&self, class: PoolClass) -> u64 {
-        self.state().pool_releasing(class)
+        self.state().pool_releasing(PoolKey::of(class, self.rank))
     }
 
     /// Reconcile any unreleasable residual `releasing` bytes on `class`'s
@@ -213,7 +226,7 @@ impl Ledger {
     /// in flight, preventing permanent `shed` leakage for granules sitting in
     /// partially-occupied blocks.
     pub fn reconcile_pool_releasing(&self, class: PoolClass) -> u64 {
-        self.state().reconcile_pool_releasing(class)
+        self.state().reconcile_pool_releasing(PoolKey::of(class, self.rank))
     }
 
     /// The shortest interval measured so far between two readings of the
@@ -249,8 +262,11 @@ impl Ledger {
                     assert_eq!(bytes, 0, "invariant violated: pooled {holding:?} allocates its own bytes");
                     continue;
                 }
-                Holding::Pool(PoolClass::State) | Holding::Committed(CommittedKind::Absent(PoolClass::State)) => &mut classes.context,
-                Holding::Pool(PoolClass::Records) | Holding::Committed(CommittedKind::Absent(PoolClass::Records)) => &mut classes.model,
+                Holding::Pool(PoolClass::HistoryState | PoolClass::RecurrentState)
+                | Holding::Committed(CommittedKind::Absent(PoolClass::HistoryState | PoolClass::RecurrentState)) => {
+                    &mut classes.context
+                }
+                Holding::Pool(PoolClass::Records(_)) | Holding::Committed(CommittedKind::Absent(PoolClass::Records(_))) => &mut classes.model,
                 Holding::Committed(CommittedKind::Load) => &mut classes.model,
                 Holding::Committed(CommittedKind::StateTables) => &mut classes.context,
                 Holding::Committed(CommittedKind::Component) | Holding::Cache(CacheKind::Drafter | CacheKind::Vision) => &mut classes.auxiliary,
@@ -284,7 +300,7 @@ impl Ledger {
             folded.answered = Some(folded.read.at);
             folded.read
         };
-        let estimate = state.estimate_at(read);
+        let estimate = state.estimate_at(read, self.rank);
         let cause = shortage::cause(&estimate, state.boundary.harmed(), state.boundary.pressed())?;
         let need = shortage::lacks(&estimate, cause);
         let relief = state
@@ -308,13 +324,27 @@ impl Ledger {
         size(&self.shape, need)
     }
 
+    /// History-pool state bytes for one sequence of `rows` rows (including any
+    /// small recurrent banks that share the history pool).
+    pub fn history_pool_state_bytes(&self, rows: u64) -> u64 {
+        self.shape
+            .state_bytes(rows)
+            .saturating_sub(self.shape.separate_recurrent_state_bytes(rows))
+    }
+
+    /// Dedicated recurrent-pool state bytes for one sequence of `rows` rows
+    /// (`0` when no separate `PoolClass::RecurrentState` pool exists).
+    pub fn recurrent_pool_state_bytes(&self, rows: u64) -> u64 {
+        self.shape.separate_recurrent_state_bytes(rows)
+    }
+
     /// Whether `bytes` more could be held beside
     /// every committed claim at `held`, a reading of the store a load
     /// holds, or else at the latest: refused as [`Self::claim_at`] refuses
     /// them.
     pub fn covers(&self, held: Option<&Estimate>, bytes: u64) -> Result<(), Short> {
         let state = self.state();
-        match state.covers(state.reading(&self.store.identity, held.map(|held| held.read)), bytes) {
+        match state.covers(state.reading(&self.store.identity, held.map(|held| held.read)), bytes, self.rank) {
             Admit::Admit => Ok(()),
             Admit::Refuse(over) => Err(over.of(&self.store.identity, bytes)),
         }
@@ -328,6 +358,6 @@ impl Ledger {
     /// [`Estimate::room`] of it is the reading's own room, and each claim at
     /// the reading ([`Self::claim_at`]) lowers it by exactly what it took.
     pub fn room_after(&self, held: &Estimate) -> Estimate {
-        self.state().estimate_at(held.read)
+        self.state().estimate_at(held.read, self.rank)
     }
 }

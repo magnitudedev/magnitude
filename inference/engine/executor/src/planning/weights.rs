@@ -505,6 +505,19 @@ impl WeightPlan {
             .ok_or_else(overflow)
     }
 
+    /// Total stored weight bytes of this weight's extent on disk/artifact,
+    /// including the full routed expert stack for `Holding::Banked` weights
+    /// whose `resident_bytes` are owned by `ExpertBank` rather than `WeightPlan`.
+    pub fn stored_extent_bytes(&self) -> Result<u64, String> {
+        match self.holding {
+            Holding::Whole => representation_bytes(self.source, &self.shape),
+            Holding::Streamed(streamed) => {
+                representation_bytes(self.source, &[streamed.table_rows, self.table_width()])
+            }
+            Holding::Banked { .. } => representation_bytes(self.source, &self.descriptor.shape),
+        }
+    }
+
     /// The entries of the record table the weight's storage holds where its
     /// import entry writes it through a record port
     /// (`ModelLoadPlan::with_record_ports`): a weight imported whole binds
@@ -2471,11 +2484,7 @@ impl ModelLoadPlan {
         let weights = [self.target.as_slice(), self.head().unwrap_or_default(), self.vision.as_deref().unwrap_or_default()];
         for weight in weights.into_iter().flatten() {
             if record_stored_extent(&mut counted, weight.component, &weight.descriptor) {
-                let bytes = match weight.holding {
-                    Holding::Whole => representation_bytes(weight.source, &weight.shape)?,
-                    Holding::Streamed(streamed) => representation_bytes(weight.source, &[streamed.table_rows, weight.table_width()])?,
-                    Holding::Banked { .. } => representation_bytes(weight.source, &weight.descriptor.shape)?,
-                };
+                let bytes = weight.stored_extent_bytes()?;
                 stored = stored.checked_add(bytes).ok_or_else(overflow)?;
             }
         }

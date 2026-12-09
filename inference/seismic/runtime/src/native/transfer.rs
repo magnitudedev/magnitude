@@ -390,11 +390,11 @@ impl TransferSync {
         Self::from_cpu_reached(device_id, 1, value)
     }
 
-    pub(super) fn cuda_event(&self) -> Option<&seismic_cuda::Event> {
+    pub(super) fn cuda_event(&self) -> Option<Arc<seismic_cuda::PooledEvent>> {
         match &self.handle {
-            TransferSyncHandle::Cuda { event, .. } => event.as_deref().map(std::ops::Deref::deref),
+            TransferSyncHandle::Cuda { event, .. } => event.clone(),
             TransferSyncHandle::CudaSubmission(route) => match route.committed() {
-                Committed::Cuda(sub) => Some(sub.completion_event()),
+                Committed::Cuda(sub) => Some(sub.completion_event_arc()),
                 _ => None,
             },
             _ => None,
@@ -661,7 +661,7 @@ impl TransferInner {
         f: impl FnOnce(
             &seismic_cuda::transfer::TransferQueue,
             u32,
-            &[&seismic_cuda::Event],
+            &[Arc<seismic_cuda::PooledEvent>],
             bool,
         ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError>,
     ) -> Result<(u64, TransferSync), TransferError> {
@@ -678,7 +678,7 @@ impl TransferInner {
                 .validate_for_device(&self.device)
                 .map_err(TransferError::RefusedBeforeIssue)?;
         }
-        let wait_events: Vec<&seismic_cuda::Event> = wait_fences
+        let wait_events: Vec<Arc<seismic_cuda::PooledEvent>> = wait_fences
             .iter()
             .map(|fence| {
                 fence.cuda_event().ok_or_else(|| {
@@ -776,7 +776,7 @@ impl TransferInner {
             #[cfg(not(target_os = "windows"))]
             (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(sides)) => {
                 let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
-                let wait_events: Vec<&seismic_cuda::Event> = wait_fences
+                let wait_events: Vec<Arc<seismic_cuda::PooledEvent>> = wait_fences
                     .iter()
                     .map(|fence| {
                         fence.cuda_event().ok_or_else(|| {
@@ -943,7 +943,7 @@ impl TransferInner {
             TransferKind::Cuda(queue) => {
                 type Cuda = seismic_cuda::Cuda;
                 type Executor = seismic_cuda::Executor;
-                let wait_events: Vec<&seismic_cuda::Event> = wait_fences
+                let wait_events: Vec<Arc<seismic_cuda::PooledEvent>> = wait_fences
                     .iter()
                     .map(|fence| {
                         fence.cuda_event().ok_or_else(|| {

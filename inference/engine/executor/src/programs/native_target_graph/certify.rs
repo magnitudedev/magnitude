@@ -376,12 +376,18 @@ fn checked_block_attn_res_family(
         block_map.push(idx);
     }
     let prefill_arena = crate::planning::ByPass::of(pass, |_| Ok::<_, GraphError>(0u64))?;
+    let group_largest_allocation = crate::planning::ByPass::of(pass, |places| {
+        group_rows
+            .group_largest_allocation(&[], places.get())
+            .map_err(GraphError::from)
+    })?;
     Ok(CheckedTargetFamily {
         resources,
         sealed: PlannedSealedGraphs::default(),
         upload_regions: vec![upload_bytes.max(1)],
         graphs: LaunchGraphs::default(),
         group_demand,
+        group_largest_allocation,
         prefill_arena,
         census: TargetFamilySizingCensus {
             entry_calls,
@@ -501,6 +507,12 @@ pub(crate) struct CheckedTargetFamily {
     /// granted when a group opens: at the places each pass size merges, up to
     /// the plan's chain places.
     pub group_demand: crate::planning::ByPass<crate::memory::ClaimDemand>,
+    /// Largest single contiguous buffer allocation required by `GroupBuffers`
+    /// at `pass` after chunking multi-place row buffers by `max_allocation`
+    /// (maximum of any 1-place slice of a chunkable row buffer, per-place
+    /// operand carries, and unchunkable pass buffers `merged.experts` /
+    /// `merged.table`).
+    pub group_largest_allocation: crate::planning::ByPass<u64>,
     /// Elastic prefill workspace arena bytes (`prefill_arena_bytes`) allocated
     /// as a single `NativeExecutionArena` when a prompt group of `pass` places
     /// opens (`BoundTargetGraphs::prefill_arena`).
@@ -529,6 +541,7 @@ impl CheckedTargetFamily {
             upload_regions: self.upload_regions.clone(),
             graphs: self.graphs.clone(),
             group_demand: self.group_demand.clone(),
+            group_largest_allocation: self.group_largest_allocation.clone(),
             prefill_arena: self.prefill_arena.clone(),
             census: self.census.clone(),
             cache: Arc::clone(&self.cache),
@@ -1508,6 +1521,9 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
                 .checked_plus(crate::memory::ClaimDemand { device: arena, ..Default::default() })
                 .ok_or_else(|| "group bytes overflow".to_owned())
         })?;
+        let group_largest_allocation = crate::planning::ByPass::of(held_pass, |pass| {
+            core.group.group_largest_allocation(&core.served, pass.get())
+        })?;
         let mut census = TargetFamilySizingCensus::default();
         let mut launch_ids: Vec<usize> = Vec::with_capacity(core.distinct_blocks.len());
         let mut group_ids: Vec<usize> = Vec::with_capacity(core.distinct_blocks.len());
@@ -1610,6 +1626,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             upload_regions: core.upload_regions,
             graphs: core.graphs,
             group_demand,
+            group_largest_allocation,
             prefill_arena,
             census,
             cache,

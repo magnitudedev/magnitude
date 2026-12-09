@@ -213,7 +213,7 @@ pub fn head_admitted(definition: &magnitude_family_contracts::ModelDefinition) -
 pub use residency::{
     ComponentLoader, ImportArtifactTensor, ResidentWeight, Stored, StoredTensor, WeightImportError,
 };
-pub use experts::LoadPools;
+pub use experts::{LoadComplete, LoadPools};
 pub use residency::{ImportReport, ResidencyStore};
 pub use storage_thread::Releases;
 pub use resident_weights::{

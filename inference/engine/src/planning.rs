@@ -680,6 +680,9 @@ pub struct MeshExecutionPlan<C: HeldCharge> {
     pub budget: magnitude_executor::MeshBudget,
     pub placement: magnitude_cost_model::PlacementPlan,
     pub shards: magnitude_executor::MeshShardPlan,
+    /// Per-active-rank runtime/workspace/graph overhead bytes deducted before
+    /// `solve_placement` (ordered identically to `devices`).
+    pub per_rank_overhead_bytes: Vec<u64>,
     pub primary_draft: Option<ChargedDraft<C>>,
 }
 
@@ -1689,7 +1692,11 @@ pub fn model_geometry_from_load(
     let mut rank0_aux_bytes: u64 = 0;
 
     for w in load.weights() {
-        let bytes = w.storage_bytes().unwrap_or(w.resident_bytes);
+        let bytes = w
+            .stored_extent_bytes()
+            .ok()
+            .or_else(|| w.storage_bytes().ok())
+            .unwrap_or(w.resident_bytes);
         let elems: u128 = w
             .descriptor
             .shape
@@ -2014,8 +2021,113 @@ fn resident_ep_fits_per_rank(
     })
 }
 
+/// Single-owner parameters for constructing a [`magnitude_cost_model::PlacementInput`]
+/// identically across static catalog assessment (`assessment.rs`), live load
+/// preview (`preview.rs`), and live mesh execution planning (`planning.rs`).
+pub(crate) struct PlacementInputParams<'a> {
+    pub selected: &'a [SelectedDevice],
+    pub budget: &'a magnitude_executor::MeshBudget,
+    /// Per-rank runtime/workspace/graph overhead bytes deducted from each rank's
+    /// `vram_available_bytes` before `solve_placement`.
+    pub per_rank_overhead: &'a [u64],
+    /// Per-rank measured [`ExecutorCosts`] (peer `same_device_model` fallback is
+    /// applied uniformly when an entry is `None`).
+    pub per_rank_costs: &'a [Option<&'a magnitude_executor::assessment::ExecutorCosts>],
+    pub group_links: std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+    pub model: magnitude_cost_model::ModelGeometry,
+    pub target_kv_budget_bytes: u64,
+    pub prefill_tokens: u64,
+    /// Optional mandatory streamed bank floor charge applied to
+    /// `model.moe.min_streamed_bank_bytes`.
+    pub min_streamed_bank_bytes: Option<u64>,
+}
+
+/// Build the authoritative [`magnitude_cost_model::PlacementInput`] shared by
+/// both static assessment (`assessment.rs`) and live execution planning
+/// (`planning.rs` / `preview.rs`):
+/// - deducts `per_rank_overhead[r]` from every candidate device's available VRAM
+///   before `solve_placement` so optional spare-VRAM consumers never consume
+///   mandatory per-rank runtime/workspace/graph overhead;
+/// - attaches per-rank `elastic_bank_reserve_bytes` from `MeshBudget::rank_elastic_bank_reserve_bytes`
+///   so streamed MoE slot sizing respects WDDM / TTM / UMA elastic reserves;
+/// - resolves per-rank measured `ExecutorCosts` with homogeneous peer fallback;
+/// - propagates any explicit `min_streamed_bank_bytes` floor onto `model.moe`.
+pub(crate) fn build_placement_input(
+    mut params: PlacementInputParams<'_>,
+) -> magnitude_cost_model::PlacementInput {
+    let devices: Vec<magnitude_cost_model::DeviceCapability> = params
+        .selected
+        .iter()
+        .zip(&params.budget.devices)
+        .enumerate()
+        .map(|(idx, (dev, store))| {
+            let costs = params
+                .per_rank_costs
+                .get(idx)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    params
+                        .selected
+                        .iter()
+                        .zip(params.per_rank_costs)
+                        .find_map(|(peer, peer_costs)| {
+                            peer_costs
+                                .filter(|_| same_device_model(&dev.info, &peer.info))
+                        })
+                });
+            let overhead = params.per_rank_overhead.get(idx).copied().unwrap_or(0);
+            let avail = store.available.saturating_sub(overhead);
+            let elastic_reserve = params.budget.rank_elastic_bank_reserve_bytes(idx);
+            device_capability_for_device(dev, avail, costs)
+                .with_elastic_bank_reserve(elastic_reserve)
+        })
+        .collect();
+    if let (Some(moe), Some(floor_bytes)) = (
+        params.model.moe.as_mut(),
+        params.min_streamed_bank_bytes,
+    ) {
+        moe.min_streamed_bank_bytes = moe.min_streamed_bank_bytes.max(floor_bytes);
+    }
+    magnitude_cost_model::PlacementInput {
+        devices,
+        group_links: params.group_links,
+        model: params.model,
+        target_kv_budget_bytes: params.target_kv_budget_bytes,
+        workload: magnitude_cost_model::WorkloadPrior::interactive(params.prefill_tokens),
+    }
+}
+
+fn device_overhead_for_resident(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    resident: &magnitude_executor::ExecutionPlanDraft,
+    dev: &SelectedDevice,
+) -> u64 {
+    magnitude_executor::assessment::StructuralCharge::of(definition, resident)
+        .ok()
+        .and_then(|structure| {
+            structure
+                .charge_at_context_with_pricing(
+                    definition.decoder.context_limit,
+                    resident,
+                    dev.graph_cost,
+                )
+                .ok()
+        })
+        .and_then(|charge| {
+            charge
+                .device_overhead_bytes(&dev.reading.topology, &dev.info)
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
 /// Plan unified `P >= 1` execution through `PlacementSolver` → `MeshShardPlan`
 /// → `MeshBudget` → rank-0 [`plan_execution`].
+///
+/// Uses live device headroom (`MemoryBudget::of_selected_live`), deducts
+/// per-rank runtime/workspace/graph overhead identically to static assessment
+/// via [`build_placement_input`], and attaches per-rank `elastic_bank_reserve_bytes`.
 ///
 /// When `selected.len() == 1`, `PlacementPlan::is_single_device()` is `true`
 /// and this delegates directly to [`plan_execution`] with zero multi-device
@@ -2039,13 +2151,38 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     }
     let per_rank_budgets: Vec<MemoryBudget> = selected
         .iter()
-        .map(MemoryBudget::of_selected_stable)
+        .map(MemoryBudget::of_selected_live)
         .collect::<Result<_, _>>()
         .map_err(ExecutionPlanningError::Plan)?;
     let initial_budget = magnitude_executor::MeshBudget::from_budgets(per_rank_budgets.clone())
         .map_err(ExecutionPlanningError::Plan)?;
 
-    let mut model = model_geometry_from_manifest(&manifest.definition, &manifest.package);
+    let primary_resident = plan_resident(manifest, &selected[0]).ok();
+    let mut model = match primary_resident.as_ref() {
+        Some(resident) => model_geometry_from_load(&manifest.definition, resident.load()),
+        None => model_geometry_from_manifest(&manifest.definition, &manifest.package),
+    };
+    let primary_overhead = primary_resident
+        .as_ref()
+        .map_or(0, |resident| {
+            device_overhead_for_resident(&manifest.definition, resident, &selected[0])
+        });
+    let per_rank_overhead: Vec<u64> = selected
+        .iter()
+        .enumerate()
+        .map(|(idx, dev)| {
+            if idx == 0
+                || (same_device_model(&dev.info, &selected[0].info)
+                    && dev.graph_cost == selected[0].graph_cost)
+            {
+                primary_overhead
+            } else {
+                plan_resident(manifest, dev).ok().map_or(primary_overhead, |res| {
+                    device_overhead_for_resident(&manifest.definition, &res, dev)
+                })
+            }
+        })
+        .collect();
     // Authoritative residency attestation:
     // - `PlanForm::Whole` forbids streaming (`allow_streamed_experts = false`).
     // - `PlanForm::Streamed` forces streaming (`streamed_experts = true`),
@@ -2060,6 +2197,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
     //   sliced resident EP also fails to fit within per-rank weight budgets.
     let forced_whole = matches!(manifest.plan_form, Some(PlanForm::Whole));
     let forced_streamed = matches!(manifest.plan_form, Some(PlanForm::Streamed));
+    let mut min_streamed_bank_bytes: Option<u64> = None;
     if model.moe.is_some() {
         let supports_streaming = !forced_whole
             && selected.iter().all(|dev| {
@@ -2078,9 +2216,16 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                     );
                 match plan_banked::<C>(manifest, dev, resident, manifest.plan_form, budget) {
                     Ok((charged, _)) => {
-                        if charged.draft().load().expert_bank().is_some() && !ep_fits_per_rank {
-                            streamed_experts = true;
-                            break;
+                        if let Some(bank) = charged.draft().load().expert_bank() {
+                            if let Ok(floor_bytes) = bank.resident_charge(bank.floor()) {
+                                min_streamed_bank_bytes = Some(
+                                    min_streamed_bank_bytes.map_or(floor_bytes, |prev| prev.max(floor_bytes)),
+                                );
+                            }
+                            if !ep_fits_per_rank {
+                                streamed_experts = true;
+                                break;
+                            }
                         }
                     }
                     Err(err @ ExecutionPlanningError::Plan(PlanError::Pending(_))) => {
@@ -2153,33 +2298,19 @@ pub fn plan_mesh_execution<C: HeldCharge>(
                 })
             })
             .collect();
-    let device_caps: Vec<magnitude_cost_model::DeviceCapability> = selected
-        .iter()
-        .zip(&initial_budget.devices)
-        .enumerate()
-        .map(|(idx, (dev, store))| {
-            let costs = per_device_costs[idx].as_deref().or_else(|| {
-                selected
-                    .iter()
-                    .zip(&per_device_costs)
-                    .find_map(|(peer, peer_costs)| {
-                        peer_costs
-                            .as_deref()
-                            .filter(|_| same_device_model(&dev.info, &peer.info))
-                    })
-            });
-            device_capability_for_device(dev, store.available, costs)
-        })
-        .collect();
-    let input = magnitude_cost_model::PlacementInput {
-        devices: device_caps,
+    let per_rank_cost_refs: Vec<Option<&magnitude_executor::assessment::ExecutorCosts>> =
+        per_device_costs.iter().map(|c| c.as_deref()).collect();
+    let input = build_placement_input(PlacementInputParams {
+        selected: &selected,
+        budget: &initial_budget,
+        per_rank_overhead: &per_rank_overhead,
+        per_rank_costs: &per_rank_cost_refs,
         group_links,
         model,
         target_kv_budget_bytes,
-        workload: magnitude_cost_model::WorkloadPrior::interactive(
-            manifest.service.prefill_tokens() as u64,
-        ),
-    };
+        prefill_tokens: manifest.service.prefill_tokens() as u64,
+        min_streamed_bank_bytes,
+    });
     let single_device_placement_for =
         |idx: usize,
          draft: &ChargedDraft<C>,
@@ -2301,6 +2432,11 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         .iter()
         .map(|&idx| per_rank_budgets[idx].clone())
         .collect();
+    let ordered_overheads: Vec<u64> = placement
+        .active_devices
+        .iter()
+        .map(|&idx| per_rank_overhead[idx])
+        .collect();
     let budget = magnitude_executor::MeshBudget::from_budgets(ordered_budgets)
         .map_err(ExecutionPlanningError::Plan)?;
     Ok(MeshExecutionPlan {
@@ -2308,6 +2444,7 @@ pub fn plan_mesh_execution<C: HeldCharge>(
         budget,
         placement,
         shards,
+        per_rank_overhead_bytes: ordered_overheads,
         primary_draft,
     })
 }
@@ -2988,6 +3125,77 @@ mod tests {
         assert!(
             geom_bf16.total_weight_bytes() > geom_q8.total_weight_bytes(),
             "BF16 package must price strictly larger total weight bytes than 1B/weight package"
+        );
+    }
+
+    /// Regression for Track 6 Bug #2: when `assess_mesh_pooled_fit` builds
+    /// `ModelGeometry` from a 1-GPU streamed primary draft (`Holding::Banked`),
+    /// `model_geometry_from_load` MUST read `stored_extent_bytes()` (the full
+    /// routed expert stack) rather than `storage_bytes()` (which is 0 for banked
+    /// weights), so multi-GPU assessment never underestimates MoE weights by >2x.
+    #[test]
+    fn model_geometry_from_load_includes_full_banked_routed_experts_for_streamed_moe() {
+        use magnitude_executor::{
+            ExecutionPath, WeightBound,
+            fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest},
+            platform::{DeviceRequest, ReleaseRate},
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let mut definition = qwen4exp_fixture_definition_of(1, 128);
+        definition.decoder.context_limit = 4096;
+        let pkg = streamed_experts_manifest(&definition);
+        let geom_manifest = model_geometry_from_manifest(&definition, &pkg);
+        let manifest_expert_bytes = geom_manifest
+            .moe
+            .as_ref()
+            .expect("qwen4exp fixture is MoE")
+            .expert_bytes;
+
+        let catalog = Devices::discover(&[]).unwrap();
+        let Some((manifest, selected)) = [
+            seismic::BackendName::Cuda,
+            seismic::BackendName::Metal,
+            seismic::BackendName::Vulkan,
+        ]
+        .into_iter()
+        .find_map(|backend| {
+            let model = crate::options::ModelPolicy {
+                weight_bound: Some(WeightBound::Room(16 << 20)),
+                ..crate::options::ModelPolicy::default()
+            }
+            .resolve(&definition)
+            .ok()?;
+            let candidate = ExecutionManifest::new(
+                pkg.clone(),
+                definition.clone(),
+                model,
+                crate::options::standard_service_limits(),
+                ExecutionPath::Native,
+                DeviceRequest::Backend(backend),
+                Some(cache.path().to_owned()),
+                Some(cache.path().to_owned()),
+                ReleaseRate::of_machine(None),
+            )
+            .ok()?;
+            let selected = select_mesh_devices(&catalog, &candidate).ok()?;
+            selected.into_iter().next().map(|s| (candidate, s))
+        }) else {
+            return;
+        };
+        let resident = plan_resident(&manifest, &selected).expect("streamed resident draft");
+        if resident.load().expert_bank().is_none() {
+            return;
+        }
+        let geom_load = model_geometry_from_load(&definition, resident.load());
+        let load_expert_bytes = geom_load
+            .moe
+            .as_ref()
+            .expect("streamed load geom is MoE")
+            .expert_bytes;
+        assert!(
+            load_expert_bytes * 10 >= manifest_expert_bytes * 9
+                && load_expert_bytes * 9 <= manifest_expert_bytes * 10,
+            "streamed ModelLoadPlan must price full banked routed experts: load={load_expert_bytes} vs manifest={manifest_expert_bytes}"
         );
     }
 
@@ -4180,6 +4388,185 @@ mod tests {
             plan.expert_placement,
             ExpertPlacement::ExpertOwned { .. }
         ));
+    }
+
+    #[test]
+    fn build_placement_input_deducts_overhead_attaches_elastic_reserve_and_plan_mesh_uses_live_budget() {
+        use magnitude_cost_model::{InterconnectKind, LinkCurve, RateSource};
+        use magnitude_executor::{
+            AssessmentMemoryCharge, ExecutionPath,
+            platform::{DeviceRequest, GraphPricing, ReleaseRate},
+        };
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        // 4x WDDM 16 GiB discrete GPUs so `elastic_bank_reserve_bytes > 0` on every rank.
+        let mut reports = seismic::fixtures::rtx3090_host();
+        reports.host.value = 128 * GIB;
+        for i in 0..4u8 {
+            let luid = [0x50 + i, 0x80, 0x16, 0x00, 0, 0, 0, 0];
+            let mut cuda = seismic::fixtures::rtx3090_cuda([0x40 + i; 16]);
+            cuda.luid = Some(luid);
+            cuda.total = 16 * GIB;
+            cuda.max_allocation = 16 * GIB;
+            reports.cuda.push(cuda);
+            let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
+            adapter.luid = luid;
+            adapter.dedicated = 16 * GIB;
+            reports.adapters.push(adapter);
+        }
+        let topo = seismic::fixtures::topology(&reports);
+        let now = std::time::Instant::now();
+        let cuda_execs: Vec<seismic::Executor> = topo
+            .executors()
+            .iter()
+            .filter(|e| e.backend() == seismic::BackendName::Cuda)
+            .cloned()
+            .collect();
+        assert_eq!(cuda_execs.len(), 4);
+        assert!(cuda_execs.iter().all(|e| e.is_wddm()));
+
+        let live_dxgi = 12 * GIB;
+        let grants: Vec<_> = cuda_execs
+            .iter()
+            .map(|e| {
+                let path = e.paths(seismic::Contract::DeviceOnly)[0];
+                (
+                    path,
+                    Ok(seismic::Reported::new(
+                        live_dxgi,
+                        seismic::ReportedBy::DxgiLocalBudget,
+                    )),
+                )
+            })
+            .collect();
+        let status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: seismic::HostSample {
+                    at: now,
+                    page_bytes: 4096,
+                    total: 128 * GIB,
+                    supply: seismic::Supply {
+                        free_beyond_target: (96 * GIB) as i64,
+                        clean_cache: 0,
+                        cold_reclaimable: 0,
+                    },
+                    reclaim_band: 0,
+                    counted: seismic::Counted {
+                        at: now,
+                        lag: std::time::Duration::ZERO,
+                    },
+                    cold: seismic::ColdPages::default(),
+                    evicted_anon: 0,
+                    own_reclaimed: None,
+                    wired: None,
+                    harm: None,
+                    pressure: Some(seismic::PressureLevel::Normal),
+                    lag: seismic::Lag {
+                        release: std::time::Duration::ZERO,
+                        growth: std::time::Duration::ZERO,
+                    },
+                },
+                volumes: Vec::new(),
+                executors: cuda_execs.iter().map(seismic::Executor::id).collect(),
+                grants,
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let selected: Vec<SelectedDevice> = cuda_execs
+            .iter()
+            .map(|e| {
+                platform::selected(
+                    &topo,
+                    &status,
+                    &release,
+                    e.clone(),
+                    GraphPricing::Bound(seismic::unmeasured_graph_cost(e.backend())),
+                )
+            })
+            .collect();
+
+        let definition = magnitude_executor::fixtures::tiny_definition();
+        let pkg = magnitude_executor::fixtures::tiny_manifest(&definition);
+        let model_policy = crate::options::ModelPolicy::default()
+            .resolve(&definition)
+            .unwrap();
+        let manifest = ExecutionManifest::new(
+            pkg,
+            definition.clone(),
+            model_policy,
+            crate::options::standard_service_limits(),
+            ExecutionPath::Native,
+            DeviceRequest::Automatic,
+            None,
+            None,
+            release,
+        )
+        .unwrap();
+
+        let resident = plan_resident(&manifest, &selected[0]).unwrap();
+        let geom = model_geometry_from_load(&definition, resident.load());
+        let overhead = device_overhead_for_resident(&definition, &resident, &selected[0]);
+
+        for p in 1..=4usize {
+            let per_rank: Vec<MemoryBudget> = selected[..p]
+                .iter()
+                .map(MemoryBudget::of_selected_live)
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mesh_budget = magnitude_executor::MeshBudget::from_budgets(per_rank).unwrap();
+            let overheads = vec![overhead; p];
+            let no_costs: Vec<Option<&magnitude_executor::assessment::ExecutorCosts>> =
+                vec![None; p];
+            let input = build_placement_input(PlacementInputParams {
+                selected: &selected[..p],
+                budget: &mesh_budget,
+                per_rank_overhead: &overheads,
+                per_rank_costs: &no_costs,
+                group_links: std::collections::BTreeMap::new(),
+                model: geom.clone(),
+                target_kv_budget_bytes: 512 * MIB,
+                prefill_tokens: manifest.service.prefill_tokens() as u64,
+                min_streamed_bank_bytes: None,
+            });
+            assert_eq!(input.devices.len(), p);
+            for (r, cap) in input.devices.iter().enumerate() {
+                assert_eq!(
+                    cap.vram_available_bytes,
+                    live_dxgi.saturating_sub(overhead),
+                    "P={p} rank {r} must use live DXGI budget minus per-rank overhead"
+                );
+                assert!(
+                    cap.elastic_bank_reserve_bytes > 0,
+                    "P={p} rank {r} WDDM GPU must populate elastic_bank_reserve_bytes"
+                );
+                assert_eq!(
+                    cap.elastic_bank_reserve_bytes,
+                    mesh_budget.rank_elastic_bank_reserve_bytes(r)
+                );
+                assert_eq!(cap.rate_source, RateSource::Estimated);
+            }
+        }
+
+        // Verify `plan_mesh_execution` uses live budget (`12 GiB`) rather than static (`16 GiB`)
+        // and populates `per_rank_overhead_bytes`.
+        let mut links = std::collections::BTreeMap::new();
+        links.insert(
+            vec![0, 1],
+            LinkCurve::single_regime(InterconnectKind::PcieP2p, 15e-6, 40e9, 20e-6),
+        );
+        let mesh_plan = plan_mesh_execution::<AssessmentMemoryCharge>(
+            &manifest,
+            selected[..2].to_vec(),
+            links,
+            512 * MIB,
+        )
+        .expect("live mesh planning must succeed");
+        assert_eq!(mesh_plan.budget.devices[0].available, live_dxgi);
+        assert_eq!(mesh_plan.per_rank_overhead_bytes.len(), mesh_plan.devices.len());
     }
 }
 

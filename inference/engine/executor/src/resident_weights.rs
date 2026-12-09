@@ -988,11 +988,12 @@ mod tests {
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let ledgers_scope = Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+        let ledgers_scope = Ledgers::new();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
             &ledgers_scope,
             &device,
             Arc::new(LoadShape { stores: Vec::new() }),
+            0,
         ));
         let _owner = ledgers.changes().own();
         let pools =

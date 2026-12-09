@@ -25,7 +25,7 @@ use crate::operators::attention::pooled::ListPorts;
 use crate::operators::block::{BankPorts, HistoryPorts};
 use crate::operators::streams::ResidualCarry;
 use crate::experts::{AheadOf, DecodeRow, StepRoute};
-use crate::operators::routed::split::{RunStage, SplitPorts, SplitValues};
+use crate::operators::routed::split::{RunStage, SplitPorts};
 use crate::{
     DeviceError, GraphOutputTensor, InvariantError,
     NativeGraphOutputLease, NativeGraphWorkspaceLease, SubmitError, TargetGraphOutputLease,
@@ -414,9 +414,9 @@ impl<'p> StepSubmitter<'p> {
         }
     }
 
-    /// Host-visible `[rows, K]` `i32` route tensor override for block `index`
-    /// when capturing grouped-prefill per-row routes.
-    fn prompt_routes_tensor(&self, index: usize) -> Option<&Tensor> {
+    /// Host-visible `[rows, K]` `i32` route chunked buffer override for block
+    /// `index` when capturing grouped-prefill per-row routes.
+    fn prompt_routes_buffer(&self, index: usize) -> Option<&super::native_target_graph::ChunkedRowBuffer> {
         self.prompt_routes.as_ref().and_then(|capture| capture.lease.routes(index))
     }
 
@@ -1088,7 +1088,7 @@ impl PromptRoutesCapture {
             .lease
             .iter_blocks()
             .next()
-            .and_then(|(_, tensor)| tensor.extents().get(1).copied())
+            .and_then(|(_, buf)| buf.tail_extents().first().copied())
             .unwrap_or(0) as usize;
         if selected == 0 {
             return None;
@@ -1096,13 +1096,14 @@ impl PromptRoutesCapture {
         let layers = self.bank.plan().layers().len();
         let mut layer_routes: Vec<Vec<u16>> = vec![Vec::new(); layers];
         let mut raw = Vec::<u8>::new();
-        for (block_idx, tensor) in self.lease.iter_blocks() {
+        for (block_idx, buf) in self.lease.iter_blocks() {
             let Some(layer) = self.bank.plan().block_layer(block_idx) else {
                 continue;
             };
-            if layer >= layers || tensor.extents().get(1).copied().unwrap_or(0) as usize != selected {
+            if layer >= layers || buf.tail_extents().first().copied().unwrap_or(0) as usize != selected {
                 continue;
             }
+            let region_rows = buf.region_rows().max(1);
             let mut routes = Vec::with_capacity(total_rows.saturating_mul(selected));
             let mut ok = true;
             for (region_start, span_tokens, _) in &self.spans {
@@ -1110,12 +1111,16 @@ impl PromptRoutesCapture {
                 if count == 0 {
                     continue;
                 }
-                let byte_offset = region_start.saturating_mul(selected as u64).saturating_mul(4);
+                let place = usize::try_from(region_start / region_rows).unwrap_or(usize::MAX);
+                let Ok(slice) = buf.place_rows(place, span_tokens.len() as u64) else {
+                    ok = false;
+                    break;
+                };
                 raw.resize(count.saturating_mul(4), 0);
                 // SAFETY: `TargetOutput::complete` runs only after all GPU
                 // completions for this chain have finished, and `self.lease`
                 // prevents any pipelined successor chain from reusing this slot.
-                if unsafe { tensor.read_shared(byte_offset, &mut raw) }.is_err() {
+                if unsafe { slice.read_shared(0, &mut raw) }.is_err() {
                     ok = false;
                     break;
                 }
@@ -1391,14 +1396,14 @@ impl ChainRegion {
         self.group.places() == 1
     }
 
-    /// The region's leading `rows` of `buffer`.
-    fn rows(&self, buffer: &Tensor, rows: u64) -> Result<Tensor, SubmitError> {
-        let end = self
-            .start
-            .checked_add(rows)
-            .filter(|&end| end <= buffer.extents()[0])
-            .ok_or_else(|| invalid("a chained launch's rows exceed its chain region"))?;
-        buffer.slice_leading(self.start, end).map_err(SubmitError::from)
+    /// The region's leading `rows` of `buffer`, guaranteed contiguous within a
+    /// single backing chunk of `buffer`.
+    fn rows(
+        &self,
+        buffer: &super::native_target_graph::ChunkedRowBuffer,
+        rows: u64,
+    ) -> Result<Tensor, SubmitError> {
+        buffer.place_rows(self.place, rows).map_err(invalid)
     }
 }
 
@@ -2039,14 +2044,14 @@ impl NativeTargetProgram {
         // its region is the floor's, from row 0, so its rows after the first
         // overwrite the slots of the last `rows - 1` rows but the last.
         if region.alone() {
-            let last = per_layer_rows.extents()[0] - 1;
+            let last = per_layer_rows.total_rows() - 1;
             per_layer
                 .token_rows
                 .overwrite((last + 1 - rows) as usize..last as usize);
             if let ([token], true) = (batch.tokens, media_rows.is_empty()) {
                 let slot = |slot: usize| {
                     let row = last - slot as u64;
-                    per_layer_rows.slice_leading(row, row + 1).map_err(SubmitError::from)
+                    per_layer_rows.slice_single_chunk(row, row + 1).map_err(SubmitError::from)
                 };
                 let token = u64::try_from(*token)
                     .map_err(|_| invalid(format!("token {token} has no per-layer row")))?;
@@ -3542,19 +3547,25 @@ impl NativeTargetProgram {
             self.device.has_side_queue(),
             tier_copy_dma,
         );
+        let max_chunk_places = runs
+            .iter()
+            .next()
+            .map_or(count.max(1), |run| run.region.group.split_chunk_places());
         // The runs of block `index`'s first pass set, whose fills follow no
         // pass of their own layer.
         let first_set = self
             .graphs
             .passes()
-            .sets(count, sets.get(index).copied().unwrap_or(1))
+            .sets_within(count, sets.get(index).copied().unwrap_or(1), max_chunk_places)
+            .into_iter()
             .next()
             .unwrap_or(0..0);
         let first = |place: usize| index < self.geometry.blocks.len() && first_set.contains(&place);
         // A pass covers at most the runs whose rows its graph holds
-        // (`group_pass_rows`): a longer merge set is several passes.
+        // (`group_pass_rows`) and stays within a single chunk of the split
+        // buffers (`max_chunk_places`): a longer merge set is several passes.
         let block_windows = if block.is_some_and(filled) { self.graphs.prepared.windows() } else { 1 };
-        for set in self.graphs.passes().sets(count, merged) {
+        for set in self.graphs.passes().sets_within(count, merged, max_chunk_places) {
             if let Some(at) = block {
                 for w in 0..block_windows {
                     if filled(at) {
@@ -3721,19 +3732,33 @@ impl NativeTargetProgram {
         let first = head.0;
         let (start, last_rows, run) = backs.last().unwrap_or(head);
         let rows = last_rows + start - first;
-        let (graph, bound, pass_rows) = self.graphs.pass(index, launches).map_err(invalid)?;
-        let into = &graph.ports.ports;
         let group = run.region.group.clone();
-        let SplitValues { crossing, merged } = group.split(index).map_err(invalid)?;
-        // The pass's graph holds `pass_rows` crossed rows: the group's rows
-        // from the set's first, or its last ones where fewer follow it, the
-        // set's rows from `first` of them.
-        let chain_rows = crossing.routes.extents()[0];
-        let view = first.min(chain_rows - pass_rows);
-        let first = first - view;
-        let rows_of = |buffer: &seismic::Tensor| buffer.slice_leading(view, view + pass_rows).map_err(SubmitError::from);
+        let super::native_target_graph::ChunkedSplitValues {
+            crossing,
+            experts,
+            inverse,
+            table,
+        } = group.split(index).map_err(invalid)?;
+        let (chunk_start_place, chunk_places, _) = crossing.routes.chunk_for_place(set.start).map_err(invalid)?;
+        let pass_launches = launches.min(chunk_places);
+        let (graph, bound, pass_rows) = self.graphs.pass(index, pass_launches).map_err(invalid)?;
+        let into = &graph.ports.ports;
+        // The pass's graph holds `pass_rows` crossed rows inside the single
+        // backing chunk containing `set`: the chunk's rows from the set's
+        // first, or its last ones where fewer follow it, the set's rows from
+        // `first` of them.
+        let chunk_base_row = (chunk_start_place as u64) * group.region_rows();
+        let chunk_rows = (chunk_places as u64) * group.region_rows();
+        let local_first = first
+            .checked_sub(chunk_base_row)
+            .ok_or_else(|| invalid("pass start precedes its split buffer chunk"))?;
+        let view = local_first.min(chunk_rows - pass_rows);
+        let first = local_first - view;
+        let rows_of = |buffer: &super::native_target_graph::ChunkedRowBuffer| {
+            buffer.chunk_slice(set.start, view, view + pass_rows).map_err(invalid)
+        };
         let mut bindings = bound.bindings_for(&graph.plan);
-        let routes_override = submitter.prompt_routes_tensor(index);
+        let routes_override = submitter.prompt_routes_buffer(index);
         for (idx, (port, buffer)) in into.crossing.iter().zip(crossing.pass().iter()).enumerate() {
             let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
             bindings.set(&self.unallocating(), port, &rows_of(buffer)?).map_err(SubmitError::from)?;
@@ -3750,12 +3775,12 @@ impl NativeTargetProgram {
             }
         }
         bindings
-            .set(&self.unallocating(), &into.experts, &merged.experts.slice_leading(0, graph.ports.blocks).map_err(SubmitError::from)?)
+            .set(&self.unallocating(), &into.experts, &experts.slice_leading(0, graph.ports.blocks).map_err(SubmitError::from)?)
             .map_err(SubmitError::from)?;
-        bindings.set(&self.unallocating(), &into.inverse, &rows_of(&merged.inverse)?).map_err(SubmitError::from)?;
+        bindings.set(&self.unallocating(), &into.inverse, &rows_of(inverse)?).map_err(SubmitError::from)?;
         for (port, entry) in [(&into.rows, rows), (&into.first, first)] {
             bindings
-                .set(&self.unallocating(), port, &merged.table.slice_leading(entry, entry + 1).map_err(SubmitError::from)?)
+                .set(&self.unallocating(), port, &table.slice_leading(entry, entry + 1).map_err(SubmitError::from)?)
                 .map_err(SubmitError::from)?;
         }
         let mut active = self.activate_target(run.launch.graph_workspace.slot_mut(), &graph.plan)?;
@@ -3886,21 +3911,23 @@ impl NativeTargetProgram {
             if let Some(ports) = &graph.ports {
                 match ports {
                     SplitPorts::Front(ports) => {
-                        let SplitValues { crossing, .. } = run.region.group.split(index).map_err(invalid)?;
-                        let routes_override = submitter.prompt_routes_tensor(index);
+                        let super::native_target_graph::ChunkedSplitValues { crossing, .. } =
+                            run.region.group.split(index).map_err(invalid)?;
+                        let routes_override = submitter.prompt_routes_buffer(index);
                         for (idx, (port, buffer)) in ports.iter().zip(crossing.iter()).enumerate() {
                             let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
                             bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
                     }
                     SplitPorts::Back(ports) => {
-                        let SplitValues { crossing, merged } = run.region.group.split(index).map_err(invalid)?;
+                        let super::native_target_graph::ChunkedSplitValues { crossing, experts, inverse, .. } =
+                            run.region.group.split(index).map_err(invalid)?;
                         for (port, buffer) in ports.crossing.iter().zip(crossing.back().iter()) {
                             bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
-                        bindings.set(&self.unallocating(), &ports.experts, &merged.experts).map_err(SubmitError::from)?;
+                        bindings.set(&self.unallocating(), &ports.experts, experts).map_err(SubmitError::from)?;
                         bindings
-                            .set(&self.unallocating(), &ports.inverse, &run.region.rows(&merged.inverse, rows)?)
+                            .set(&self.unallocating(), &ports.inverse, &run.region.rows(inverse, rows)?)
                             .map_err(SubmitError::from)?;
                     }
                 }

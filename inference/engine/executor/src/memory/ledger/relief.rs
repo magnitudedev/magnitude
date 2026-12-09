@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::operation::RequestId;
 
-use super::admission::{Frees, Reclaim, ReclaimError};
+use super::admission::{Frees, Reclaim, ReclaimError, ReclaimOutcome};
 use super::changes::Claiming;
 use super::state::{EntryId, State};
 use super::view::Ledger;
@@ -72,6 +72,9 @@ pub struct ReliefPlan {
 pub struct Owed {
     pub yielded: u64,
     pub reclaimed: u64,
+    /// True when at least one synchronous reclaimer reported
+    /// [`ReclaimOutcome::Pending`] (fenced GPU retirement still in flight).
+    pub pending: bool,
     pub exhausted: Vec<EntryId>,
     pub preempt: Vec<RequestId>,
 }
@@ -184,6 +187,7 @@ impl Ledger {
         assert_eq!(plan.store, self.store.identity, "invariant violated: a relief plan executes in its own store");
         let mut yielded = 0u64;
         let mut reclaimed = 0u64;
+        let mut pending = false;
         let mut exhausted = Vec::new();
         for (id, bytes) in plan.yields {
             let action = {
@@ -202,7 +206,7 @@ impl Ledger {
                         }
                     },
                     (ReliefBoundary::InFlight, Some(Reclaim::Backed(_)))
-                    | (_, Some(Reclaim::Deferred | Reclaim::Unbacked) | None) => {
+                    | (_, Some(Reclaim::Unbacked) | None) => {
                         state.yields(id, need, false, false);
                         yielded += need;
                         None
@@ -210,11 +214,15 @@ impl Ledger {
                 }
             };
             if let Some((reclaimer, need)) = action {
-                match reclaimer.reclaim(need) {
-                    Ok(0) | Err(ReclaimError::AtFloor) => {
+                match reclaimer.reclaim(need, boundary) {
+                    Ok(ReclaimOutcome::Reclaimed(0) | ReclaimOutcome::AtFloor) => {
                         exhausted.push(id);
                     }
-                    Ok(freed) => {
+                    Ok(ReclaimOutcome::Pending) => {
+                        pending = true;
+                        exhausted.push(id);
+                    }
+                    Ok(ReclaimOutcome::Reclaimed(freed)) => {
                         reclaimed += freed;
                         yielded += freed;
                     }
@@ -224,6 +232,6 @@ impl Ledger {
                 }
             }
         }
-        Owed { yielded, reclaimed, exhausted, preempt: plan.preempt }
+        Owed { yielded, reclaimed, pending, exhausted, preempt: plan.preempt }
     }
 }

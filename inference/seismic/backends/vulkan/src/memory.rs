@@ -2721,7 +2721,7 @@ mod tests {
         let slab = 1_413_120u64;
         let block = seismic_memory::pool::block_bytes(seismic_memory::pool::BlockSizing {
             granule: slab,
-            allocations: seismic_topology::NativeAllocations { least, granularity: 1 },
+            allocations: seismic_topology::NativeAllocations { least, granularity: 1, max_allocation: u64::MAX },
         })
         .unwrap();
         assert_eq!(block.granules(slab), 9);

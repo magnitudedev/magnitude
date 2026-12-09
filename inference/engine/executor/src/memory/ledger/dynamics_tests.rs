@@ -300,8 +300,8 @@ impl Machine {
         let clock = now.clone();
         let scope = Ledgers::scripted(move || *clock.lock().expect("the clock"));
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, super::tests::shape());
-        let pool = ledger.pool_block(PoolClass::Records, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
-        let state = ledger.pool_block(PoolClass::State, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
+        let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
+        let state = ledger.pool_block(PoolClass::HistoryState, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
         let wiring = match os.wired {
             Some(_) => Wiring::Wired,
             None => Wiring::Pageable,
@@ -654,7 +654,7 @@ fn wired_stays_under_the_ceiling() {
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
     let mut machine = filled(os, 0);
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let cushion = GRANULE;
     for _ in 0..10 {
         machine.step(300);
@@ -824,24 +824,29 @@ fn without_harm_growth_is_bounded_by_the_supply_alone() {
     assert!(machine.ledger.shortage(&std::collections::BTreeSet::new()).is_none() && machine.ledger.standing().is_none(), "nothing stands");
 }
 
-/// Where the host gives no feedback of any kind (no harm and no pressure
-/// level: Linux without PSI, in a cgroup shared with other processes), clean
-/// cache is no supply: growth into it would go unobserved. Beside the load's
-/// 20 GB the bank takes the 7 GB free above the target and holds it, the 4 GB
-/// of clean cache left to others.
+/// Issue #418: in a shared Linux cgroup without PSI (`harm: None`,
+/// `pressure: None`), clean unmapped file cache (`clean_cache`) remains supply
+/// rather than collapsing to 0 (so freshly read GGUF page cache never starves
+/// loads or host tiers), while anonymous `cold_reclaimable` remains excluded
+/// (`cold_supply == 0`) because others' refaults cannot be isolated.
 #[test]
-fn without_harm_and_pressure_clean_cache_is_no_supply() {
+fn shared_cgroup_without_psi_retains_clean_cache_supply_while_excluding_cold() {
     let mut os = Os::new();
     (os.counts_own, os.reports_pressure) = (false, false);
     let mut machine = Machine::load(os, 20 * GB, 0);
     machine.step(100);
-    assert_eq!(machine.ledger.estimate().supply(), 7 * GB as i64, "free above the target alone");
-    assert_eq!(machine.bank_bytes(), 7 * GB, "the bank takes the supply at once");
+    // 7 GB free above target + 4 GB clean file cache = 11 GB (8 GB cold excluded).
+    assert_eq!(
+        machine.ledger.estimate().supply(),
+        11 * GB as i64,
+        "free above target plus clean file cache, excluding cold_reclaimable"
+    );
+    assert_eq!(machine.bank_bytes(), 11 * GB, "the bank uses clean cache supply");
     let grown = machine.resizes;
     for _ in 0..10 {
         machine.step(300);
     }
-    assert_eq!((machine.bank_bytes(), machine.resizes), (7 * GB, grown), "the bank holds");
+    assert_eq!((machine.bank_bytes(), machine.resizes), (11 * GB, grown), "the bank holds");
 }
 
 /// Others' wired bytes and the wired ceiling's grant at `machine`'s latest
@@ -862,7 +867,7 @@ fn wired(machine: &Machine) -> (Option<u64>, Option<u64>) {
 /// (with `wired_rise` applied to growth targets rather than baked into `grant`).
 #[test]
 fn only_wired_memory_is_the_processs_in_the_wire_count() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -975,7 +980,7 @@ fn an_exact_count_leaves_no_bytes_unobserved_but_an_accounting_error() {
 /// snapshot.
 #[test]
 fn a_wire_count_short_of_the_processs_is_a_shortfall() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 0));
     let mut machine = Machine::load(os, 20 * GB, 0);
@@ -1003,7 +1008,7 @@ fn a_wire_count_short_of_the_processs_is_a_shortfall() {
 /// idle for 3 s.
 #[test]
 fn an_idle_span_past_the_residency_lapse_moves_nothing() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -1337,7 +1342,7 @@ fn windows_level_triggered_pressure_yields_smoothly_until_relief() {
 
 /// A store with paging (such as `HostRam` on a dedicated GPU) may hold
 /// non-pooled cache (`GraphSlots`, `Drafter`, `Vision`) without ever opening
-/// a granule pool (`PoolClass::State` or `PoolClass::Records`). Readings must
+/// a granule pool (`PoolClass::HistoryState` or `PoolClass::Records`). Readings must
 /// not panic in `State::unit()`, and OS pressure events must lower `cap` by
 /// the largest non-pooled cache entry and relieve it cleanly.
 #[test]

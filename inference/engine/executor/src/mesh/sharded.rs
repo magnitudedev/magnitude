@@ -3642,6 +3642,17 @@ pub struct ShardedMeshExecutor {
     router_probe: Option<RouterProbeConfig>,
     /// Per-layer router captures from the most recent probed step.
     last_router_captures: Vec<LayerRouterCapture>,
+    /// Cached device discovery catalog for cheap live status reads during
+    /// `poll_streamed_banks` and `observe_memory`.
+    devices_catalog: std::sync::OnceLock<Option<Arc<seismic::Devices>>>,
+    /// Per-rank exponential backoff `(until, streak)` after a live bank growth
+    /// refusal so repeated refusals never sawtooth.
+    rank_growth_backoff: Vec<Option<(std::time::Instant, u32)>>,
+    /// Thread ownership guards for every rank's `DeviceLedgers` (`Changes::own`),
+    /// held across post-seal bank settling, host backing, serving-time memory
+    /// observation/reclaim, and `Drop` teardown (dropped after `ranks`,
+    /// `mesh_state`, and `device_group`).
+    _ledger_owners: Vec<crate::memory::ledger::Owner>,
 }
 
 impl Drop for ShardedMeshExecutor {
@@ -12568,6 +12579,10 @@ impl ShardedMeshExecutor {
                 },
             );
         }
+        let ledger_owners: Vec<crate::memory::ledger::Owner> = ranks
+            .iter()
+            .filter_map(|r| r.resident.ledgers.as_ref().map(|l| l.changes().own()))
+            .collect();
         let exec = Self {
             device_group: std::mem::ManuallyDrop::new(device_group),
             shard_plan,
@@ -12591,9 +12606,37 @@ impl ShardedMeshExecutor {
             fail_next_after_ngram_queue: None,
             router_probe: None,
             last_router_captures: Vec::new(),
+            devices_catalog: std::sync::OnceLock::new(),
+            rank_growth_backoff: vec![None; p],
+            _ledger_owners: ledger_owners,
         };
+        exec.seal_load(crate::experts::LoadComplete::sealed());
+        exec.settle_streamed_banks()?;
         exec.begin_host_backing()?;
         Ok(exec)
+    }
+
+    /// Seal the load phase (`BankPhase::Loading` -> `BankPhase::Serving`) on
+    /// every rank's expert bank once all `P` ranks' committed weights, state
+    /// pools, and mesh allocations have completed.
+    pub fn seal_load(&self, seal: crate::experts::LoadComplete) {
+        for rank in self.ranks.iter() {
+            if let Some(bank) = &rank.bank {
+                bank.seal_load(seal);
+            }
+        }
+    }
+
+    /// Grow each rank's streamed device expert bank from `plan.floor()` up to
+    /// what live post-load headroom admits after [`Self::seal_load`].
+    pub fn settle_streamed_banks(&self) -> Result<(), String> {
+        for rank in self.ranks.iter() {
+            if let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) {
+                bank.settle_device_bank_sync(ledgers)
+                    .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+            }
+        }
+        Ok(())
     }
 
     /// Start background host-tier backing on every rank holding a linked host
@@ -12637,7 +12680,9 @@ impl ShardedMeshExecutor {
     /// Reclaim idle VRAM across all `P` ranks under memory pressure: drop idle
     /// pipelined prefill banks, evict non-decode (`rows != 1`) cached row
     /// classes (each releasing 100% of its isolated `Charges` device blocks),
-    /// and shrink/return all empty KV & recurrent pool blocks synchronously.
+    /// shrink/return all empty KV & recurrent pool blocks synchronously, and
+    /// immediately poll streamed expert banks so per-rank VRAM & shared
+    /// `HostRam` tiers shed any excess slots.
     pub fn reclaim_under_pressure(&mut self) -> u64 {
         if self.quarantined {
             return 0;
@@ -12646,7 +12691,135 @@ impl ShardedMeshExecutor {
             rank.pipelined_banks = None;
             rank.graphs.retain(|&(rows, _), _| rows == 1);
         }
-        self.reclaim_state_pools()
+        let returned = self.reclaim_state_pools();
+        if self.has_any_streamed_bank {
+            let _ = self.poll_streamed_banks(&|| crate::CompletionWake::new(|| {}));
+        }
+        returned
+    }
+
+    /// Cached discovery catalog for live per-rank device status reads without
+    /// re-enumerating hardware on every poll.
+    fn cached_catalog(&self) -> Option<&Arc<seismic::Devices>> {
+        self.devices_catalog
+            .get_or_init(|| seismic::Devices::discover(&[]).ok().map(Arc::new))
+            .as_ref()
+    }
+
+    /// Read live device & shared `HostRam` status across every rank holding a
+    /// streamed `ExpertBank`, follow each rank's derived shrink/growth target
+    /// through the single-owner [`crate::experts::derived::derive`] +
+    /// [`ExpertBank::follow_live_target`] path, and return the aggregated
+    /// [`crate::MemoryStanding`] for worker re-read scheduling.
+    pub fn poll_streamed_banks(
+        &mut self,
+        make_wake: &dyn Fn() -> crate::CompletionWake,
+    ) -> crate::MemoryStanding {
+        use crate::experts::LiveBankStep;
+        use crate::memory::ledger::{Sample, Standing};
+
+        if !self.has_any_streamed_bank || self.quarantined {
+            return crate::MemoryStanding::Settled;
+        }
+        let catalog = self.cached_catalog().cloned();
+        let now = std::time::Instant::now();
+        let mut active = false;
+        let mut opportunity = false;
+        for (rank_idx, rank) in self.ranks.iter().enumerate() {
+            let (Some(bank), Some(ledgers)) = (&rank.bank, &rank.resident.ledgers) else {
+                continue;
+            };
+            let before_slots = bank.slots();
+            let before_host = bank.host_slots();
+            if let Some(catalog) = catalog.as_ref() {
+                if let Some(sample) = Sample::try_now(
+                    ledgers.changes(),
+                    &rank.device,
+                    std::time::Instant::now,
+                    || catalog.device_status(&rank.device),
+                ) {
+                    let _ = ledgers.read(&rank.device, &sample);
+                }
+            }
+            let allow_grow = match self.rank_growth_backoff.get(rank_idx).and_then(|b| *b) {
+                Some((until, _)) if now < until => false,
+                _ => true,
+            };
+            match bank.follow_live_target(ledgers, allow_grow, make_wake) {
+                Ok(LiveBankStep::GrowthRefused) => {
+                    let streak = self
+                        .rank_growth_backoff
+                        .get(rank_idx)
+                        .and_then(|b| b.map(|(_, s)| s.saturating_add(1)))
+                        .unwrap_or(1);
+                    let secs = (4u64 << (streak - 1).min(2)).min(16);
+                    if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
+                        *slot = Some((now + std::time::Duration::from_secs(secs), streak));
+                    }
+                    active = true;
+                }
+                Ok(LiveBankStep::Changed) => {
+                    let after_slots = bank.slots();
+                    let after_host = bank.host_slots();
+                    if after_slots != before_slots || after_host != before_host {
+                        tracing::info!(
+                            rank = rank_idx,
+                            slots_from = before_slots,
+                            slots_to = after_slots,
+                            host_from = before_host,
+                            host_to = after_host,
+                            "multi-GPU rank streamed expert bank resized"
+                        );
+                    }
+                    if after_slots < before_slots {
+                        if let Some(slot) = self.rank_growth_backoff.get_mut(rank_idx) {
+                            *slot = None;
+                        }
+                    }
+                    active = true;
+                }
+                Ok(LiveBankStep::Running) => {
+                    active = true;
+                }
+                Ok(LiveBankStep::Idle) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        rank = rank_idx,
+                        error = %error,
+                        "multi-GPU rank streamed expert bank poll failed"
+                    );
+                }
+            }
+            let dev_standing = ledgers.device().standing();
+            let host_standing = ledgers.host().standing();
+            if matches!(
+                dev_standing,
+                Some(Standing::Shortage(_) | Standing::Wait | Standing::Step)
+            ) || matches!(
+                host_standing,
+                Some(Standing::Shortage(_) | Standing::Wait | Standing::Step)
+            ) {
+                active = true;
+            } else if bank.needs_idle_poll(ledgers) {
+                opportunity = true;
+            }
+        }
+        if active {
+            crate::MemoryStanding::Active
+        } else if opportunity {
+            crate::MemoryStanding::Opportunity
+        } else {
+            crate::MemoryStanding::Settled
+        }
+    }
+
+    /// Per-rank `(device_slots, host_slots)` for ranks holding a streamed
+    /// expert bank (`None` on dense/resident ranks).
+    pub fn rank_bank_slots(&self) -> Vec<Option<(u64, u64)>> {
+        self.ranks
+            .iter()
+            .map(|r| r.bank.as_ref().map(|b| (b.slots(), b.host_slots())))
+            .collect()
     }
 
     /// `(grouped_steps, decode_tail_steps)` executed on this executor's
@@ -12729,12 +12902,12 @@ impl ShardedMeshExecutor {
 
     /// Fresh memory domain readings across all participating ranks' devices.
     pub fn observe_memory(&self) -> Vec<crate::platform::DomainReading> {
-        let Ok(catalog) = seismic::Devices::discover(&[]) else {
+        let Some(catalog) = self.cached_catalog() else {
             return Vec::new();
         };
         let mut readings = Vec::new();
         for r in self.ranks.iter() {
-            if let Ok(rank_readings) = crate::platform::observe_domains(&catalog, &r.device) {
+            if let Ok(rank_readings) = crate::platform::observe_domains(catalog, &r.device) {
                 readings.extend(rank_readings);
             }
         }
@@ -24992,6 +25165,7 @@ mod tests {
             .expect("resolve_readout_vocab");
 
         let numerical_profile = crate::ResolvedNumericalProfile::standard();
+        let ledgers_scope = crate::memory::ledger::Ledgers::new();
         let mut rank_inits = Vec::with_capacity(2);
         for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
             staged.into_iter().zip(readout_vocabs)
@@ -25030,11 +25204,11 @@ mod tests {
                 Rc::new(device.clone()),
             )
             .expect("DeviceReader");
-            let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
                 &ledgers_scope,
                 &device,
                 std::sync::Arc::new(LoadShape::of(&execution_plan)),
+                rank as u32,
             ));
             let _owner = ledgers.changes().own();
             let pools =

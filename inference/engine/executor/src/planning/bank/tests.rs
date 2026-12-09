@@ -567,7 +567,7 @@ fn per_group_granules_charge_each_groups_own_slab_on_vram_and_host() {
     // Under CUDA's 2 MiB granularity, a 1.4 MiB granule packs multiple records
     // per block so linked host tiers batch `cuMemHostRegister` into 2 MiB-aligned
     // large-page blocks rather than 1-record allocations.
-    let cuda_allocs = seismic::NativeAllocations { least: 0, granularity: 2 << 20 };
+    let cuda_allocs = seismic::NativeAllocations { least: 0, granularity: 2 << 20, max_allocation: u64::MAX };
     let cuda_blocks = size_pool_blocks(&[1_468_006u64.next_multiple_of(4096)], cuda_allocs).unwrap();
     assert!(
         cuda_blocks[0].granules(1_468_006u64.next_multiple_of(4096)) > 1,
@@ -995,7 +995,7 @@ fn a_bank_holds_its_stored_table_in_granule_records() {
         // CUDA's 2 MiB allocation granularity: the pool's blocks hold
         // several granules.
         let substrate = BankSubstrate {
-            allocations: seismic::NativeAllocations { least: 0, granularity: 2 << 20 },
+            allocations: seismic::NativeAllocations { least: 0, granularity: 2 << 20, max_allocation: u64::MAX },
             ..cuda(HostTier::Unified(Parking::InKernels))
         };
         let banked = resident.clone().with_expert_bank_at_floor(&definition, substrate).unwrap();
@@ -1089,7 +1089,7 @@ fn bank_tables_deduplicate_only_when_backing_subrange_layout_and_holding_match()
         )
         .unwrap();
         let substrate = BankSubstrate {
-            allocations: seismic::NativeAllocations { least: 0, granularity: 2 << 20 },
+            allocations: seismic::NativeAllocations { least: 0, granularity: 2 << 20, max_allocation: u64::MAX },
             ..cuda(HostTier::Unified(Parking::InKernels))
         };
         let banked = resident.clone().with_expert_bank_at_floor(&definition, substrate).unwrap();

@@ -40,8 +40,18 @@ pub fn usable_memory_bytes(ordinal: u32, uuid: [u8; 16]) -> Result<u64, Executio
 }
 
 /// [`usable_memory_bytes`], together with a diagnostic message when NVML could
-/// not be used on a non-Windows host and the figure fell back to
-/// `cuMemGetInfo` free bytes.
+/// not measure per-process context overhead on a non-Windows host.
+///
+/// Static `CudaUsableMemory` MUST reflect physical usable VRAM (independent of
+/// competing processes' momentary allocations) so a startup VRAM dip never
+/// permanently caps usable capacity (`#382`):
+/// - Under Windows WDDM, `cuMemGetInfo().total_bytes` reports physical VRAM
+///   while live per-process WDDM headroom is tracked dynamically via
+///   `GrantSource::DxgiLocalBudget`.
+/// - On Linux/non-Windows, NVML `total - reserved - context` is preferred; when
+///   only `nvml.sample()` succeeds (e.g. Docker PID namespace hiding our PID
+///   from NVML), `total - reserved` is used; when NVML is unavailable, physical
+///   `cuMemGetInfo().total_bytes` is used — never momentary `free_bytes`.
 pub(crate) fn usable_memory_report(
     ordinal: u32,
     uuid: [u8; 16],
@@ -50,26 +60,30 @@ pub(crate) fn usable_memory_report(
     {
         let _ = uuid;
         let context = context(ordinal)?;
-        Ok((crate::executor::memory_info(&context)?.free_bytes, None))
+        let info = crate::executor::memory_info(&context)?;
+        Ok((info.total_bytes.max(info.free_bytes), None))
     }
     #[cfg(not(target_os = "windows"))]
     {
         // The context's cost is measurable only while this process has no
-        // context yet. When NVML (or its v2 memory query, or the device) is
-        // unavailable, or a context already exists, the free figure stands.
+        // context yet. When NVML is unavailable or cannot see our PID (e.g. a
+        // container PID namespace), preserve physical usable VRAM rather than
+        // freezing transient `cuMemGetInfo().free_bytes` into static capacity.
         let driver = crate::driver::Driver::load().map_err(ExecutionError::SubmissionFailed)?;
         let fresh = !driver
             .primary_context_active(ordinal as std::ffi::c_int)
             .map_err(|error| ExecutionError::SubmissionFailed(error.to_string()))?;
         let nvml = fresh.then(|| crate::nvml::NvmlDevice::open(uuid));
         let context = context(ordinal)?;
-        let free = crate::executor::memory_info(&context)?.free_bytes;
+        let info = crate::executor::memory_info(&context)?;
+        let free = info.free_bytes;
+        let total = info.total_bytes;
         let mut fallback = None;
         let accounting = match nvml {
             None => None,
             Some(None) => {
                 fallback = Some(
-                    "NVML is unavailable for the device; falling back to cuMemGetInfo free bytes"
+                    "NVML is unavailable for the device; using physical cuMemGetInfo total bytes"
                         .to_owned(),
                 );
                 None
@@ -77,7 +91,7 @@ pub(crate) fn usable_memory_report(
             Some(Some(nvml)) => match nvml.sample() {
                 None => {
                     fallback = Some(
-                        "NVML memory query failed; falling back to cuMemGetInfo free bytes"
+                        "NVML memory query failed; using physical cuMemGetInfo total bytes"
                             .to_owned(),
                     );
                     None
@@ -90,20 +104,28 @@ pub(crate) fn usable_memory_report(
                     }),
                     Err(error) => {
                         fallback = Some(format!(
-                            "{error}; falling back to cuMemGetInfo free bytes"
+                            "{error}; using NVML physical usable capacity (total - reserved)"
                         ));
-                        None
+                        Some(DeviceAccounting {
+                            total: sample.total,
+                            reserved: sample.reserved,
+                            context: 0,
+                        })
                     }
                 },
             },
         };
         drop(context);
         if let Some(reason) = &fallback {
-            tracing::warn!(ordinal, reason = %reason, "CUDA usable memory query fell back to cuMemGetInfo");
+            tracing::warn!(ordinal, reason = %reason, "CUDA usable memory query fell back to physical capacity");
         }
-        let nvml_usable = accounting.map(|accounting| usable_capacity(free, Some(accounting)));
-        let usable =
-            seismic_topology::resolve(&[("NVML", &|| nvml_usable)], "cuMemGetInfo", || free).0;
+        let nvml_usable = accounting.map(|accounting| usable_capacity(free, total, Some(accounting)));
+        let usable = seismic_topology::resolve(
+            &[("NVML", &|| nvml_usable)],
+            "cuMemGetInfo",
+            || usable_capacity(free, total, None),
+        )
+        .0;
         Ok((usable, fallback))
     }
 }
@@ -128,17 +150,20 @@ struct DeviceAccounting {
     context: u64,
 }
 
-/// Usable capacity from the free memory the opened context reports and,
-/// when available, the device's accounting: the total less the reserve less
-/// the context. It is never below the free memory this process can take now,
-/// which bounds a misreported or racing sample (another program freeing
-/// memory while the context opens understates the context, never below zero).
-/// Without accounting the free figure is the capacity: exact when no other
-/// program holds memory, lower by what they hold otherwise.
+/// Usable capacity from the opened context's memory info and, when available,
+/// the device's NVML accounting: `total - reserved - context`. When NVML
+/// accounting is unavailable, uses physical `total_bytes` (never momentary
+/// `free_with_context`, which external processes lower at startup and would
+/// permanently cap capacity under `#382`). Never returns less than
+/// `free_with_context`.
 #[cfg_attr(target_os = "windows", allow(dead_code))]
-fn usable_capacity(free_with_context: u64, accounting: Option<DeviceAccounting>) -> u64 {
+fn usable_capacity(
+    free_with_context: u64,
+    total_bytes: u64,
+    accounting: Option<DeviceAccounting>,
+) -> u64 {
     let Some(accounting) = accounting else {
-        return free_with_context;
+        return total_bytes.max(free_with_context);
     };
     accounting
         .total
@@ -175,7 +200,7 @@ mod tests {
 
     #[test]
     fn capacity_is_total_less_reserve_less_context() {
-        assert_eq!(usable_capacity(free(0), Some(a10g())), (23_028 - 439 - 262) * MIB);
+        assert_eq!(usable_capacity(free(0), 23_028 * MIB, Some(a10g())), (23_028 - 439 - 262) * MIB);
     }
 
     /// Other programs' memory, held before the context opens or taken and
@@ -183,18 +208,35 @@ mod tests {
     /// capacity: the count is the process's own.
     #[test]
     fn other_programs_do_not_change_capacity() {
-        assert_eq!(usable_capacity(free(5 << 30), Some(a10g())), usable_capacity(free(0), Some(a10g())));
+        assert_eq!(
+            usable_capacity(free(5 << 30), 23_028 * MIB, Some(a10g())),
+            usable_capacity(free(0), 23_028 * MIB, Some(a10g()))
+        );
     }
 
+    /// Issue #382 (Docker PID namespace): when NVML `sample()` succeeds but
+    /// per-process lookup fails (`context = 0`), static capacity stays at
+    /// physical `total - reserved`, unaffected by external startup contention.
     #[test]
-    fn without_accounting_the_free_figure_stands() {
-        assert_eq!(usable_capacity(17_000 * MIB, None), 17_000 * MIB);
+    fn pid_namespace_fallback_keeps_physical_total_minus_reserved() {
+        let pid_ns = DeviceAccounting { context: 0, ..a10g() };
+        assert_eq!(
+            usable_capacity(free(10 << 30), 23_028 * MIB, Some(pid_ns)),
+            (23_028 - 439) * MIB
+        );
+    }
+
+    /// Issue #382: without NVML accounting, physical `total_bytes` stands
+    /// rather than freezing transient `free_bytes` lowered by other programs.
+    #[test]
+    fn without_accounting_physical_total_stands_despite_external_usage() {
+        assert_eq!(usable_capacity(4_000 * MIB, 12_288 * MIB, None), 12_288 * MIB);
     }
 
     /// A misreported count never leaves less than the process can take now.
     #[test]
     fn capacity_is_never_below_free_memory() {
         let overcounted = DeviceAccounting { context: 4 << 30, ..a10g() };
-        assert_eq!(usable_capacity(free(0), Some(overcounted)), free(0));
+        assert_eq!(usable_capacity(free(0), 23_028 * MIB, Some(overcounted)), free(0));
     }
 }

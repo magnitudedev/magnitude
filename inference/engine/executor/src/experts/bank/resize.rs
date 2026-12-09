@@ -14,7 +14,7 @@ use super::ExpertBank;
 use crate::domain::{BankHolding, BankResized, BankStep, DomainError, ResizeTimes, RunningBegun, RunningPressure, Trip};
 use crate::experts::source::Records;
 use crate::experts::watcher::{Candidates, Evicted, Evicting, Join, ScratchGroup};
-use crate::memory::ledger::{CacheReclaimer, Changes, Ledger, ReclaimError};
+use crate::memory::ledger::{CacheReclaimer, Changes, Ledger, ReclaimError, ReclaimOutcome, ReliefBoundary};
 use crate::planning::{BankTier, Placer};
 use crate::storage_thread::{Done, StorageThread};
 use crate::CompletionWake;
@@ -22,6 +22,20 @@ use seismic::{Pool, SlabTensor, Tensor, TensorError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
+
+/// Outcome of one live between-flight rank bank poll
+/// ([`ExpertBank::follow_live_target`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveBankStep {
+    /// Bank is steady at its derived target with no resize in motion.
+    Idle,
+    /// A shrink or growth completed at this step.
+    Changed,
+    /// A resize or async pool release is still in flight.
+    Running,
+    /// Growth was refused by the device/OS; caller should back off retries.
+    GrowthRefused,
+}
 
 /// Waiter-priority gate paired with the bank's `rises: Mutex<()>` so
 /// domain-thread observations ([`ExpertBank::hold_rises`]) are never starved
@@ -291,6 +305,11 @@ impl Stores {
         self.pools.iter().any(|(pool, _)| pool.owed() > 0)
     }
 
+    /// Whether any pool has an asynchronous block release currently in flight.
+    fn any_releasing(&self) -> bool {
+        self.pools.iter().any(|(pool, _)| pool.releasing())
+    }
+
     /// Synchronously return at least `need` bytes across the pools
     /// (`seismic::Pool::return_freed_sync`).
     fn return_freed_sync(&self, need: u64) -> Result<u64, TensorError> {
@@ -420,35 +439,31 @@ impl crate::experts::source::RecordStore for StoreRegion {
     }
 }
 
-/// What a store commits: the slots its records serve, its resize lifecycle
-/// ([`Resize`]), and any running shrink beginning owed to the domain.
+/// What a store commits: the slots its records serve, its unified resize
+/// lifecycle ([`TierResize`]), and any running shrink beginning owed to the domain.
 pub(super) struct Commitment {
     /// Written by whoever resizes: a shrink on the submitting thread, a
     /// growth's slots on the resize thread as each joins.
     pub(super) slots: Arc<AtomicU64>,
-    pub(super) resize: Resize,
+    pub(super) resize: TierResize,
     /// A shrink begun beside a running chain the domain has not yet taken
     /// ([`ExpertBank::take_running_begun`]).
     pub(super) running: Option<RunningBegun>,
-    /// Serializes concurrent [`ExpertBank::reclaim`] calls on this tier
+    /// Serializes concurrent [`ShrinkRequest::SyncReclaim`] calls on this tier
     /// outside the commitment lock. Never acquired by domain resize methods.
     reclaim_lock: Arc<Mutex<()>>,
-    /// True while [`ExpertBank::reclaim`] is executing on this tier, keeping
-    /// [`Self::resizing`] true across its lock-free blocking waits so no
-    /// concurrent domain `grow`/`shrink`/`release_running` can race with it.
-    reclaiming: bool,
 }
 
 impl Commitment {
     pub(super) fn new(slots: Arc<AtomicU64>) -> Self {
-        Self { slots, resize: Resize::Idle, running: None, reclaim_lock: Arc::new(Mutex::new(())), reclaiming: false }
+        Self { slots, resize: TierResize::Idle, running: None, reclaim_lock: Arc::new(Mutex::new(())) }
     }
 
-    /// Whether a resize of the store runs until an advance finishes it: a
-    /// synchronous reclaim, a growth, a shrink's release, or an outcome not
-    /// yet reported.
+    /// Whether a resize or synchronous reclaim is active on this tier until an
+    /// advance finishes it (`TierResize::Idle` and `TierResize::Broken` are not
+    /// resizing).
     fn resizing(&self) -> bool {
-        self.reclaiming || !matches!(self.resize, Resize::Idle | Resize::Broken(_))
+        !matches!(self.resize, TierResize::Idle | TierResize::Broken(_))
     }
 
     /// Whether initial background backing is still running on the resize
@@ -456,7 +471,7 @@ impl Commitment {
     pub(super) fn backing_running(&self) -> bool {
         matches!(
             &self.resize,
-            Resize::Growing { growing, backing: true } if !growing.is_done()
+            TierResize::Growing { growing, backing: true } if !growing.is_done()
         )
     }
 }
@@ -476,24 +491,39 @@ pub(super) struct HostTier {
     pub(super) last_resize: Option<crate::domain::BankResize>,
 }
 
-/// A store's resize lifecycle: idle, a growth on its resize thread (with
-/// `backing` true for a host tier's open backing to its planned slots,
-/// which no domain resize began), a shrink's evicted records waiting for
-/// the passes that may read them, a finished outcome not yet reported to
-/// the domain, or broken (a resize step panicked or broke an invariant:
-/// none runs again, and each asked fails with why).
-pub(super) enum Resize {
+/// Unified resize state machine for one bank tier (`BankTier::Bank` or
+/// `BankTier::Host`), replacing the separate `Resize` enum and `reclaiming`
+/// flag so illegal combinations (e.g. concurrent `Growing` + `Reclaiming`)
+/// have no representation by construction.
+pub(super) enum TierResize {
     Idle,
+    /// Synchronous admission/relief reclaim executing outside the commitment
+    /// lock; carries any completed `BankResized` produced by stopping an
+    /// in-flight growth or retiring shrink so `advance()` still pairs cleanly
+    /// when reclaim finishes.
+    Reclaiming { pending_report: Option<BankResized> },
+    /// Growing on the tier's `StorageThread` under an active ledger backing
+    /// grant (`backing == true` for initial post-load host-tier backing).
     Growing { growing: Growing, backing: bool },
-    Releasing(Releasing),
-    Reported(BankResized),
+    /// In-flight chain eviction awaiting submission of `after` block
+    /// (Compiler Invariant #2 / `StepGraph` page protocol).
+    RetiringInFlight(Retiring),
+    /// Completed resize awaiting telemetry harvest by `advance()`.
+    Completed(BankResized),
+    /// Unrecoverable invariant break: no further resize runs on this tier.
     Broken(String),
 }
 
-impl Resize {
-    fn take_growing(&mut self) -> Option<(Growing, bool)> {
+/// In-flight state preempted when entering [`TierResize::Reclaiming`].
+struct ReclaimPreempt {
+    growing: Option<(Growing, bool)>,
+    retiring: Option<Retiring>,
+}
+
+impl TierResize {
+    fn take_retiring(&mut self) -> Option<Retiring> {
         match std::mem::replace(self, Self::Idle) {
-            Self::Growing { growing, backing } => Some((growing, backing)),
+            Self::RetiringInFlight(retiring) => Some(retiring),
             other => {
                 *self = other;
                 None
@@ -501,9 +531,9 @@ impl Resize {
         }
     }
 
-    fn take_releasing(&mut self) -> Option<Releasing> {
+    fn take_completed(&mut self) -> Option<BankResized> {
         match std::mem::replace(self, Self::Idle) {
-            Self::Releasing(releasing) => Some(releasing),
+            Self::Completed(resized) => Some(resized),
             other => {
                 *self = other;
                 None
@@ -511,15 +541,63 @@ impl Resize {
         }
     }
 
-    fn take_reported(&mut self) -> Option<BankResized> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Reported(resized) => Some(resized),
-            other => {
-                *self = other;
-                None
+    /// Enter [`Self::Reclaiming`], returning any stopped in-flight growth and
+    /// any pending in-flight retiring shrink to flush outside the lock.
+    fn enter_reclaiming(&mut self) -> Result<ReclaimPreempt, String> {
+        match std::mem::replace(self, Self::Reclaiming { pending_report: None }) {
+            Self::Broken(reason) => {
+                *self = Self::Broken(reason.clone());
+                Err(reason)
+            }
+            Self::Reclaiming { .. } => {
+                panic!("invariant violated: concurrent tier reclaim despite reclaim_lock");
+            }
+            Self::Idle => Ok(ReclaimPreempt { growing: None, retiring: None }),
+            Self::Completed(report) => {
+                *self = Self::Reclaiming { pending_report: Some(report) };
+                Ok(ReclaimPreempt { growing: None, retiring: None })
+            }
+            Self::Growing { growing, backing } => {
+                Ok(ReclaimPreempt { growing: Some((growing, backing)), retiring: None })
+            }
+            Self::RetiringInFlight(retiring) => {
+                Ok(ReclaimPreempt { growing: None, retiring: Some(retiring) })
             }
         }
     }
+
+    /// Record a completed report produced during [`Self::Reclaiming`].
+    fn set_reclaim_report(&mut self, report: BankResized) {
+        if let Self::Reclaiming { pending_report } = self {
+            *pending_report = Some(report);
+        }
+    }
+
+    /// Exit [`Self::Reclaiming`] back to [`Self::Completed`] (if a report is
+    /// pending) or [`Self::Idle`]; leaves [`Self::Broken`] or any other state
+    /// intact.
+    fn finish_reclaiming(&mut self) {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Reclaiming { pending_report: Some(report) } => *self = Self::Completed(report),
+            Self::Reclaiming { pending_report: None } => {}
+            other => *self = other,
+        }
+    }
+}
+
+/// Single shrink request dispatched through [`ExpertBank::execute_shrink`].
+enum ShrinkRequest<'a> {
+    /// Synchronous admission or idle relief reclaim (`ReliefBoundary::Idle`).
+    SyncReclaim { need: u64 },
+    /// Derived-target shrink between flights (`ReliefBoundary::Idle`).
+    Target { cuts: (u64, u64), decided: Instant, queued: Duration },
+    /// Mid-chain shrink beside an active scratch-served prompt group
+    /// (`ReliefBoundary::InFlight`, Compiler Invariant #2).
+    InFlightChain {
+        chain: ScratchGroup,
+        submitted: Option<usize>,
+        pressure: &'a dyn Fn() -> Option<RunningPressure>,
+    },
 }
 
 /// A shrink's evicted records, each group's, whose storage returns once
@@ -527,7 +605,7 @@ impl Resize {
 /// whose last step is `last`, every pass of block `after` (at once where
 /// none: its steps had decided no hit of them), and at any boundary between
 /// flights. From `from` slots to `to`, the records charged `charged` before.
-pub(super) struct Releasing {
+pub(super) struct Retiring {
     from: u64,
     to: u64,
     charged: u64,
@@ -874,12 +952,321 @@ impl ExpertBank {
 
     /// Begin growing the host tier to `to` host slots on its thread, each
     /// host slot joining the tier as soon as every group holds it; while a
-    /// resize of it runs, none begins.
+    /// resize of it runs, none begins. Refused (`BankStep::Deferred`) during
+    /// `BankPhase::Loading`.
     pub(super) fn grow_host(&self, to: u64, host_ledger: Ledger, wake: CompletionWake) -> Result<BankStep, DomainError> {
+        if !self.is_serving() {
+            return Ok(BankStep::Deferred);
+        }
         Ok(match self.host_growth(to, host_ledger, wake, false)? {
             true => BankStep::Begun(BankTier::Host),
             false => BankStep::Running,
         })
+    }
+
+    /// Synchronously grow a sealed streamed device bank into live post-load
+    /// VRAM headroom (up to `self.plan.ceiling`), used by `ShardedMeshExecutor`
+    /// right after `seal_load(LoadComplete)` so multi-GPU ranks share the same
+    /// hard load-phase barrier as `ExecutorDomain::settle_bank_after_startup`.
+    pub(crate) fn settle_device_bank_sync(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+    ) -> Result<u64, DomainError> {
+        self.cache.attach_ledgers(ledgers);
+        if !self.is_serving() {
+            return Err(DomainError::invariant(
+                "elastic device bank growth is forbidden during BankPhase::Loading; call seal_load(LoadComplete) first",
+            ));
+        }
+        if self.plan.whole() {
+            return Ok(self.slots());
+        }
+        let ledger = ledgers.of(BankTier::Bank);
+        let from = self.slots();
+        let floor = self.counts.floor();
+        let shape = crate::experts::derived::BankShape::new(
+            self.plan.tier_block_bytes(BankTier::Bank),
+            floor,
+            self.plan.ceiling,
+            self.plan.ceiling,
+        );
+        let charge = |slots: u64| self.counts.resident_charge(slots);
+        let est = ledger.estimate();
+        let grow_room = if est.is_unwired_unified_host() {
+            est.unwired_uma_grow_room(self.plan.prefill_idle_class_bytes, 0)
+        } else {
+            est.grow_room()
+        };
+        let target = crate::experts::derived::target_slots(grow_room, &shape, &charge);
+        if target <= from {
+            return Ok(from);
+        }
+        let bytes = charge(target).saturating_sub(charge(from));
+        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), ledger.records_class(), bytes)) else {
+            return Ok(from);
+        };
+        self.cache.grow(BankHolding::Experts, claim);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = CompletionWake::new(move || {
+            let _ = tx.send(());
+        });
+        let step = self.grow(target, ledger.clone(), wake)?;
+        if !matches!(step, BankStep::Begun(_)) {
+            self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, self.slots()));
+            return Ok(self.slots());
+        }
+        loop {
+            let _ = rx.recv_timeout(Duration::from_millis(10));
+            if let Some(resized) = self.advance()? {
+                if matches!(resized, BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }) {
+                    self.watcher.shared().record_growth_refusal();
+                }
+                break;
+            }
+        }
+        let landed = self.slots();
+        self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+        Ok(landed)
+    }
+
+    /// Outcome of one live between-flight bank target step on an independently
+    /// polled rank ([`Self::follow_live_target`]).
+    pub(crate) fn follow_live_target(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        allow_grow: bool,
+        make_wake: &dyn Fn() -> CompletionWake,
+    ) -> Result<LiveBankStep, DomainError> {
+        if !self.is_serving() {
+            return Ok(LiveBankStep::Idle);
+        }
+        let mut changed = false;
+        let mut refused = false;
+        if let Some(resized) = self.advance()? {
+            if matches!(
+                resized,
+                BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }
+            ) {
+                self.watcher.shared().record_growth_refusal();
+                refused = true;
+            }
+            let landed = self.slots();
+            self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+            changed = true;
+        }
+        if let Some((resized, _)) = self.advance_host()? {
+            if matches!(
+                resized,
+                BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }
+            ) {
+                self.watcher.shared().record_growth_refusal();
+                refused = true;
+            }
+            let landed = self.host_slots();
+            self.cache.fit(BankHolding::Host, self.above_floor(BankTier::Host, landed));
+            changed = true;
+        }
+        // Reconcile any residual `PoolClass::Records(rank)` releasing bytes
+        // once a tier's bank is idle with no async pool release in flight.
+        for tier in [BankTier::Bank, BankTier::Host] {
+            let busy = match tier {
+                BankTier::Bank => self.resizing(),
+                BankTier::Host => self.host_growing() || self.host_backing(),
+            };
+            if !busy && self.pool_releasing(tier).is_none() {
+                let ledger = ledgers.of(tier);
+                ledger.reconcile_pool_releasing(ledger.records_class());
+            }
+        }
+        if refused {
+            return Ok(LiveBankStep::GrowthRefused);
+        }
+        let counts = &self.counts;
+        let at = self.slots();
+        let mut targets = Vec::with_capacity(2);
+        if !self.plan.whole() {
+            let bank_block = self.plan.tier_block_bytes(BankTier::Bank);
+            let floor = counts.floor();
+            targets.push(crate::experts::derived::HoldingTarget {
+                holding: BankHolding::Experts,
+                tier: BankTier::Bank,
+                at,
+                owed: self
+                    .cache
+                    .deficit(BankHolding::Experts, self.above_floor(BankTier::Bank, at)),
+                prefill_reserve: self.plan.prefill_idle_class_bytes,
+                device_headroom: None,
+                shape: crate::experts::derived::BankShape::new(
+                    bank_block,
+                    floor,
+                    self.plan.ceiling,
+                    self.plan.ceiling,
+                ),
+                charge: Box::new(move |slots| counts.resident_charge(slots)),
+            });
+        }
+        if let Some((host, ceiling)) = self.host_tier() {
+            let host_block = self.plan.tier_block_bytes(BankTier::Host);
+            let sat = counts.host_saturation_at(at);
+            let bound = if self.host_backing() {
+                host
+            } else {
+                ceiling.min(sat)
+            };
+            targets.push(crate::experts::derived::HoldingTarget {
+                holding: BankHolding::Host,
+                tier: BankTier::Host,
+                at: host,
+                owed: self
+                    .cache
+                    .deficit(BankHolding::Host, self.above_floor(BankTier::Host, host)),
+                prefill_reserve: self.plan.prefill_idle_host_bytes,
+                device_headroom: self.device.host_tier_headroom(),
+                shape: crate::experts::derived::BankShape::host(
+                    host_block,
+                    ceiling,
+                    bound,
+                    self.plan.whole_at(at),
+                ),
+                charge: Box::new(move |slots| counts.host_charge(slots)),
+            });
+        }
+        if targets.is_empty() {
+            return Ok(if changed { LiveBankStep::Changed } else { LiveBankStep::Idle });
+        }
+        let derived = crate::experts::derived::derive(ledgers, &targets);
+        // Shrinks always take priority over growths (matching P = 1 `select_bank_move`).
+        for &(target, want) in &derived {
+            if want < target.at {
+                let tier = target.tier;
+                self.stop_growth(tier);
+                let running = match tier {
+                    BankTier::Bank => self.resizing(),
+                    BankTier::Host => self.host_growing() || self.host_backing(),
+                };
+                if running {
+                    return Ok(LiveBankStep::Running);
+                }
+                let floor = self.floor(tier);
+                let Some(shallowest) = crate::planning::releasing(
+                    target.at,
+                    floor,
+                    0,
+                    |s| Ok::<_, DomainError>((target.charge)(s)),
+                )?
+                .filter(|_| want < target.at) else {
+                    continue;
+                };
+                let deepest = want.min(shallowest);
+                let step = self.shrink(tier, (shallowest, deepest), Instant::now(), Duration::ZERO)?;
+                if matches!(step, BankStep::Begun(_)) {
+                    match tier {
+                        BankTier::Bank => {
+                            let _ = self.advance()?;
+                            let landed = self.slots();
+                            self.cache
+                                .fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+                        }
+                        BankTier::Host => {
+                            let _ = self.advance_host()?;
+                            let landed = self.host_slots();
+                            self.cache
+                                .fit(BankHolding::Host, self.above_floor(BankTier::Host, landed));
+                        }
+                    }
+                    make_wake().complete();
+                    return Ok(LiveBankStep::Changed);
+                }
+                if matches!(step, BankStep::Running) {
+                    return Ok(LiveBankStep::Running);
+                }
+            }
+        }
+        if allow_grow {
+            for &(target, want) in &derived {
+                if want > target.at {
+                    let tier = target.tier;
+                    let busy = match tier {
+                        BankTier::Bank => self.resizing(),
+                        BankTier::Host => self.host_growing() || self.host_backing(),
+                    };
+                    if busy {
+                        return Ok(LiveBankStep::Running);
+                    }
+                    if let Some(pool) = self.pool_releasing(tier) {
+                        let w = make_wake();
+                        pool.wake_on_release(move || w.complete());
+                        return Ok(LiveBankStep::Running);
+                    }
+                    let from_bytes = (target.charge)(target.at);
+                    let bytes = (target.charge)(want).saturating_sub(from_bytes);
+                    if bytes == 0 {
+                        continue;
+                    }
+                    let ledger = ledgers.of(tier);
+                    let Ok(claim) = ledger.change(|keeping| match tier {
+                        BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
+                        BankTier::Bank => {
+                            ledger.backing(&keeping.claims(), ledger.records_class(), bytes)
+                        }
+                    }) else {
+                        continue;
+                    };
+                    self.cache.grow(target.holding, claim);
+                    let step = match target.holding {
+                        BankHolding::Experts => self.grow(want, ledger.clone(), make_wake()),
+                        BankHolding::Host => self.grow_host(want, ledger.clone(), make_wake()),
+                        BankHolding::Table { .. } => Ok(BankStep::AtLimit),
+                    };
+                    if !matches!(step, Ok(BankStep::Begun(_))) {
+                        let landed = match tier {
+                            BankTier::Bank => self.slots(),
+                            BankTier::Host => self.host_slots(),
+                        };
+                        self.cache.fit(target.holding, self.above_floor(tier, landed));
+                    }
+                    if matches!(step?, BankStep::Begun(_) | BankStep::Running) {
+                        return Ok(LiveBankStep::Running);
+                    }
+                }
+            }
+        }
+        let any_running = self.resizing() || self.host_growing() || self.host_backing();
+        if any_running {
+            Ok(LiveBankStep::Running)
+        } else if changed {
+            Ok(LiveBankStep::Changed)
+        } else {
+            Ok(LiveBankStep::Idle)
+        }
+    }
+
+    /// Whether this rank's bank should keep periodic idle polling active
+    /// (short of saturation or holding elastic slots above floor on a discrete
+    /// GPU that has no OS push notification for external VRAM contention).
+    pub(crate) fn needs_idle_poll(&self, ledgers: &crate::memory::ledger::DeviceLedgers) -> bool {
+        if !self.is_serving() {
+            return false;
+        }
+        if self.resizing() || self.host_growing() || self.host_backing() {
+            return true;
+        }
+        if !self.plan.whole() {
+            let at = self.slots();
+            let floor = self.counts.floor();
+            if at < self.plan.ceiling
+                || (at > floor && ledgers.of(BankTier::Bank).store() != seismic::StoreIdentity::HostRam)
+            {
+                return true;
+            }
+        }
+        if let Some((host, ceiling)) = self.host_tier() {
+            let sat = self.counts.host_saturation_at(self.slots()).min(ceiling);
+            if !self.plan.whole_at(self.slots()) && host < sat {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether this bank has a linked host tier with planned load-time host
@@ -922,6 +1309,11 @@ impl ExpertBank {
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
     ) -> Result<(), DomainError> {
+        if !self.is_serving() {
+            return Err(DomainError::invariant(
+                "elastic host-tier backing is forbidden during BankPhase::Loading; call seal_load(LoadComplete) after load and warmup complete",
+            ));
+        }
         if !self.has_planned_host_tier() || self.host_backing_started.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -992,7 +1384,7 @@ impl ExpertBank {
     fn host_growth(&self, to: u64, host_ledger: Ledger, wake: CompletionWake, backing: bool) -> Result<bool, DomainError> {
         let mut tier = self.host().ok_or_else(|| DomainError::invariant("a host tier growth without one"))?;
         let tier = &mut *tier;
-        if let Resize::Broken(reason) = &tier.commitment.resize {
+        if let TierResize::Broken(reason) = &tier.commitment.resize {
             return Err(DomainError::invariant(reason.clone()));
         }
         if tier.commitment.resizing() {
@@ -1007,7 +1399,7 @@ impl ExpertBank {
             &tier.thread,
             wake,
         );
-        tier.commitment.resize = Resize::Growing { growing, backing };
+        tier.commitment.resize = TierResize::Growing { growing, backing };
         Ok(true)
     }
 
@@ -1191,8 +1583,8 @@ impl ExpertBank {
     /// longer than that slot's claims. The host tier's backing is its
     /// growth.
     pub(super) fn stop_growth(&self, tier: BankTier) {
-        let stop = |resize: &Resize| {
-            if let Resize::Growing { growing, .. } = resize {
+        let stop = |resize: &TierResize| {
+            if let TierResize::Growing { growing, .. } = resize {
                 growing.stop.store(true, Ordering::Release);
             }
         };
@@ -1233,7 +1625,7 @@ impl ExpertBank {
             return Ok(None);
         };
         let tier = &mut *tier;
-        if let Some(mut resized) = tier.commitment.resize.take_reported() {
+        if let Some(mut resized) = tier.commitment.resize.take_completed() {
             let drained = self.drain_owed(&tier.stores, "host tier")?;
             if let BankResized::Shrunk { returned, .. } = &mut resized {
                 *returned += drained;
@@ -1241,7 +1633,7 @@ impl ExpertBank {
             return Ok(Some((resized, true)));
         }
         self.drain_owed(&tier.stores, "host tier")?;
-        let Resize::Growing { growing, backing } = &tier.commitment.resize else {
+        let TierResize::Growing { growing, backing } = &tier.commitment.resize else {
             return Ok(None);
         };
         let backing = *backing;
@@ -1254,11 +1646,11 @@ impl ExpertBank {
                 let kind = if backing { "backing" } else { "growth" };
                 let (planned, ceiling) = (self.plan.host_slots, tier.ceiling);
                 tracing::info!("the host tier's {kind} ended at {slots} of {planned} planned host slots ({ceiling} every expert), {spent}: {resized:?}");
-                tier.commitment.resize = Resize::Idle;
+                tier.commitment.resize = TierResize::Idle;
                 Ok(Some((resized, !backing)))
             }
             Err(reason) => {
-                tier.commitment.resize = Resize::Broken(reason.clone());
+                tier.commitment.resize = TierResize::Broken(reason.clone());
                 Err(DomainError::invariant(reason))
             }
         }
@@ -1268,56 +1660,23 @@ impl ExpertBank {
     /// reported, until its advance finishes it.
     pub(super) fn host_growing(&self) -> bool {
         self.host()
-            .is_some_and(|tier| tier.commitment.resizing() && !matches!(tier.commitment.resize, Resize::Growing { backing: true, .. }))
+            .is_some_and(|tier| tier.commitment.resizing() && !matches!(tier.commitment.resize, TierResize::Growing { backing: true, .. }))
     }
 
     /// Whether the host tier's backing to its planned slots runs
-    /// ([`Self::back_host`]), until its advance finishes it.
+    /// ([`Self::back_host_to`]), until its advance finishes it.
     pub(super) fn host_backing(&self) -> bool {
-        self.host().is_some_and(|tier| matches!(tier.commitment.resize, Resize::Growing { backing: true, .. }))
+        self.host().is_some_and(|tier| matches!(tier.commitment.resize, TierResize::Growing { backing: true, .. }))
     }
 
-    /// [`ElasticBank::shrink`] of `tier`'s records now, beside running steps
-    /// or not, to the deepest of `cuts` (its shallowest and deepest slots)
-    /// whose every group holds enough records nothing writes or reads in
-    /// place, decided at `decided` and queued `queued`: the watcher evicts
-    /// them, moving nothing ([`watcher::Shared::shrink`]), and their slabs
-    /// return to the pool at once (every step begun is submitted on this
-    /// thread before the domain resizes, so the last flight that read them
-    /// is known), each granule free once that flight completes, and the
-    /// pool returns its empty blocks. What it came to, which the next
-    /// advance reports; none where the watcher evicted nothing (a whole bank
-    /// beside running steps, or every cut keeping fewer records than those
-    /// in flight), which the next boundary decides again. Not while a
-    /// resize of the store runs.
+    /// [`ElasticBank::shrink`] of `tier`'s records, funnelled through the
+    /// single [`Self::execute_shrink`] state machine.
     pub(super) fn shrink(&self, tier: BankTier, cuts: (u64, u64), decided: Instant, queued: Duration) -> Result<BankStep, DomainError> {
-        let candidates = self.candidates(tier, cuts)?;
-        let evicting = self.evicting(tier);
-        let shrink = |commitment: &mut Commitment, stores: &Stores, holding: BankHolding| -> Result<BankStep, DomainError> {
-            if let Resize::Broken(reason) = &commitment.resize {
-                return Err(DomainError::invariant(reason.clone()));
-            }
-            if commitment.resizing() {
-                return Ok(BankStep::Running);
-            }
-            let (from, charged) = (commitment.slots.load(Ordering::Acquire), stores.charged());
-            let Some(Evicted { slots, records, trip, .. }) = self.watcher.shared().shrink(evicting, candidates, None).map_err(DomainError::invariant)? else {
-                tracing::info!(?holding, from, "a shrink waits a boundary: the watcher evicts nothing now");
-                return Ok(BankStep::Deferred);
-            };
-            let to = slots as u64;
-            commitment.slots.store(to, Ordering::Release);
-            let begun = Begun { decided, queued, planned: decided.elapsed().saturating_sub(queued), trip };
-            commitment.resize = Resize::Reported(self.release(stores, tier, (from, to), charged, &records, begun)?);
-            Ok(BankStep::Begun(tier))
-        };
-        match tier {
-            BankTier::Bank => shrink(&mut self.commitment(), &self.stores, BankHolding::Experts),
-            BankTier::Host => {
-                let mut host = self.host().ok_or_else(|| DomainError::invariant("a host tier shrink without one"))?;
-                let host = &mut *host;
-                shrink(&mut host.commitment, &host.stores, BankHolding::Host)
-            }
+        match self.execute_shrink(tier, ShrinkRequest::Target { cuts, decided, queued }) {
+            Ok(ShrinkOutcome::Target(step)) => Ok(step),
+            Ok(_) => unreachable!("Target request always returns ShrinkOutcome::Target"),
+            Err(ShrinkError::Domain(err)) => Err(err),
+            Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason))) => Err(DomainError::invariant(reason)),
         }
     }
 
@@ -1354,6 +1713,9 @@ impl ExpertBank {
                 None => stores.return_freed_per_pool(&released_per_pool),
             }
             .map_err(|error| DomainError::invariant(format!("the expert bank's pool could not return a shrink's blocks: {error}")))?;
+            if !stores.any_releasing() {
+                self.cache.reconcile_records_releasing(tier);
+            }
             tracing::debug!(?holding, released, returned, sync = sync_need.is_some(), "a shrink's granules return to the pool, its empty blocks to the OS");
             Ok((released, returned))
         })
@@ -1372,11 +1734,14 @@ impl ExpertBank {
 
     /// [`ElasticBank::grow`] to `to` slots, its growth target, on the resize
     /// thread, each slot joining the bank as soon as every group holds it
-    /// ([`Self::growing`]): the device's records where it places, the one
-    /// store's landed records where the host does.
+    /// ([`Self::growing`]). Refused (`BankStep::Deferred`) during
+    /// `BankPhase::Loading`.
     pub(super) fn grow(&self, to: u64, bank_ledger: Ledger, wake: CompletionWake) -> Result<BankStep, DomainError> {
+        if !self.is_serving() {
+            return Ok(BankStep::Deferred);
+        }
         let mut commitment = self.commitment();
-        if let Resize::Broken(reason) = &commitment.resize {
+        if let TierResize::Broken(reason) = &commitment.resize {
             return Err(DomainError::invariant(reason.clone()));
         }
         if commitment.resizing() {
@@ -1387,26 +1752,26 @@ impl ExpertBank {
             Placer::Bank => Joining::Landed,
         };
         let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake);
-        commitment.resize = Resize::Growing { growing, backing: false };
+        commitment.resize = TierResize::Growing { growing, backing: false };
         Ok(BankStep::Begun(BankTier::Bank))
     }
 
     /// [`ElasticBank::advance`]: at a boundary between flights every pass
-    /// is submitted, so a shrink's evicted records return to the pool here;
-    /// a shrink done is reported, and a growth finishes once its resize
-    /// thread ended it.
+    /// is submitted, so a retiring in-flight shrink's evicted records return
+    /// to the pool here; a completed resize is reported, and a growth finishes
+    /// once its resize thread ended it.
     pub(super) fn advance(&self) -> Result<Option<BankResized>, DomainError> {
         let mut commitment = self.commitment();
-        if let Some(releasing) = commitment.resize.take_releasing() {
-            match self.released(releasing) {
-                Ok(shrunk) => commitment.resize = Resize::Reported(shrunk),
+        if let Some(retiring) = commitment.resize.take_retiring() {
+            match self.retired(retiring) {
+                Ok(shrunk) => commitment.resize = TierResize::Completed(shrunk),
                 Err(error) => {
-                    commitment.resize = Resize::Broken(error.to_string());
+                    commitment.resize = TierResize::Broken(error.to_string());
                     return Err(error);
                 }
             }
         }
-        if let Some(mut resized) = commitment.resize.take_reported() {
+        if let Some(mut resized) = commitment.resize.take_completed() {
             let drained = self.drain_owed(&self.stores, "expert bank")?;
             if let BankResized::Shrunk { returned, .. } = &mut resized {
                 *returned += drained;
@@ -1414,7 +1779,7 @@ impl ExpertBank {
             return Ok(Some(resized));
         }
         self.drain_owed(&self.stores, "expert bank")?;
-        let Resize::Growing { growing, .. } = &commitment.resize else {
+        let TierResize::Growing { growing, .. } = &commitment.resize else {
             return Ok(None);
         };
         match growing.ended(BankHolding::Experts, || self.charged()) {
@@ -1422,19 +1787,19 @@ impl ExpertBank {
             Some(Ok((grown, spent))) => {
                 let slots = commitment.slots.load(Ordering::Acquire);
                 tracing::info!("the expert bank's growth ended at {slots} slots, {spent}: {grown:?}");
-                commitment.resize = Resize::Idle;
+                commitment.resize = TierResize::Idle;
                 Ok(Some(grown))
             }
             Some(Err(reason)) => {
-                commitment.resize = Resize::Broken(reason.clone());
+                commitment.resize = TierResize::Broken(reason.clone());
                 Err(DomainError::invariant(reason))
             }
         }
     }
 
-    /// `releasing`'s records returned to the pool: its shrink, done.
-    fn released(&self, releasing: Releasing) -> Result<BankResized, DomainError> {
-        let Releasing { from, to, charged, evicted, begun, .. } = releasing;
+    /// `retiring`'s records returned to the pool: its shrink, done.
+    fn retired(&self, retiring: Retiring) -> Result<BankResized, DomainError> {
+        let Retiring { from, to, charged, evicted, begun, .. } = retiring;
         self.release(&self.stores, BankTier::Bank, (from, to), charged, &evicted, begun)
     }
 
@@ -1467,87 +1832,14 @@ impl ExpertBank {
         }
     }
 
-    /// At a submission boundary of the scratch-served chain, prompt group
-    /// `chain`'s steps, every pass of its blocks through
-    /// `submitted` submitted (none where no block's is), the bank's release
-    /// beside it, on every placement:
-    /// - no resize running, where `pressure` finds the bank's storage short,
-    ///   the watcher evicts records beside the chain, from the nearest
-    ///   slots that release storage toward those releasing what it is short
-    ///   of (`watcher::Shared::shrink`), moving nothing: those the chain's
-    ///   steps have yet to decide leave the map from its first step, the
-    ///   rest from the first step not yet begun;
-    /// - its evicted records return to the pool once every pass of the
-    ///   highest block whose hits the chain had decided is submitted (at
-    ///   once where none, or at a later chain's boundary): the next advance
-    ///   reports it as any shrink.
-    ///
-    /// The block whose passes' submission the release awaits, where one
-    /// does.
+    /// At a submission boundary of the scratch-served chain, funnelled through
+    /// the single [`Self::execute_shrink`] state machine (`ShrinkRequest::InFlightChain`).
     pub(crate) fn release_running(&self, chain: ScratchGroup, submitted: Option<usize>, pressure: &dyn Fn() -> Option<RunningPressure>) -> Option<usize> {
-        let started = Instant::now();
-        // Memory is read outside the commitment's lock.
-        let short = {
-            let commitment = self.commitment();
-            matches!(commitment.resize, Resize::Idle) && !commitment.resizing() && commitment.slots.load(Ordering::Acquire) > self.counts.floor()
-        };
-        let short = short.then(pressure).flatten().filter(|pressure| pressure.bytes > 0);
-        let mut commitment = self.commitment();
-        if !matches!(commitment.resize, Resize::Releasing(_)) {
-            let short = short.filter(|_| matches!(commitment.resize, Resize::Idle) && !commitment.resizing())?;
-            if let Err(reason) = self.evict_beside(&mut commitment, chain, short, started) {
-                commitment.resize = Resize::Broken(reason);
-                return None;
-            }
+        match self.execute_shrink(BankTier::Bank, ShrinkRequest::InFlightChain { chain, submitted, pressure }) {
+            Ok(ShrinkOutcome::InFlight(awaits)) => awaits,
+            Ok(_) => unreachable!("InFlightChain request always returns ShrinkOutcome::InFlight"),
+            Err(_) => None,
         }
-        let Resize::Releasing(releasing) = &commitment.resize else {
-            return None;
-        };
-        // Due once every pass of the decided block is submitted, or at once
-        // beside a later chain, whose steps resolve none of them.
-        let awaits = (releasing.last == chain.last()).then_some(releasing.after).flatten().filter(|&block| submitted.is_none_or(|through| through < block));
-        if awaits.is_some() {
-            return awaits;
-        }
-        let releasing = commitment.resize.take_releasing().expect("a release is due");
-        match self.released(releasing) {
-            Ok(shrunk) => commitment.resize = Resize::Reported(shrunk),
-            Err(error) => commitment.resize = Resize::Broken(error.to_string()),
-        }
-        None
-    }
-
-    /// Ask the watcher to evict the bank's records beside the running chain,
-    /// prompt group `chain`'s steps, its storage `short` as
-    /// read at `started`: from the nearest slots that release storage
-    /// toward those releasing what it is short of. Where it evicted, the
-    /// commitment's slots follow at once (no step from then on resolves an
-    /// evicted record), the domain is owed its beginning
-    /// ([`Self::take_running_begun`]), and the records wait for their
-    /// release; where none releases storage or the watcher evicted nothing,
-    /// nothing changes. Why the records broke, where they did.
-    fn evict_beside(&self, commitment: &mut Commitment, chain: ScratchGroup, short: RunningPressure, started: Instant) -> Result<(), String> {
-        let RunningPressure { bytes } = short;
-        let (from, floor) = (commitment.slots.load(Ordering::Acquire), self.counts.floor());
-        let decided = Instant::now();
-        let charge = |at| Ok::<_, std::convert::Infallible>(self.counts.resident_charge(at));
-        let releasing = |bytes| crate::planning::releasing(from, floor, bytes, charge).unwrap_or_else(|never| match never {});
-        let (Some(shallowest), Some(deepest)) = (releasing(0), releasing(bytes)) else {
-            return Ok(());
-        };
-        let candidates = self.candidates(BankTier::Bank, (shallowest, deepest)).map_err(|error| format!("a shrink beside a running chain: {error}"))?;
-        let charged = self.charged();
-        let Some(Evicted { slots, records, decided: layer, trip }) = self.watcher.shared().shrink(self.evicting(BankTier::Bank), candidates, Some(chain))? else {
-            return Ok(());
-        };
-        tracing::info!(from, shallowest, deepest, short = bytes, "the expert bank is shrunk beside a running chain");
-        let to = slots as u64;
-        commitment.slots.store(to, Ordering::Release);
-        assert!(commitment.running.replace(RunningBegun { decided, held: started.elapsed() }).is_none(), "a running shrink's beginning is taken before the next begins");
-        let after = layer.map(|layer| self.plan.layers()[layer].sublayer().block as usize);
-        let begun = Begun { decided, queued: Duration::ZERO, planned: trip.picked + trip.served, trip };
-        commitment.resize = Resize::Releasing(Releasing { from, to, charged, evicted: records, last: chain.last(), after, begun });
-        Ok(())
     }
 
     /// Return `freed` bytes of `tier`'s table pool to the OS, what a shrink of
@@ -1580,286 +1872,387 @@ impl ExpertBank {
     }
 
     /// Synchronously reclaim at least `need` bytes of `tier`'s bank cache back
-    /// to the OS (down to `tier`'s floor): stop and await any running growth,
-    /// compute exact target slots releasing `>= need` from exact slot & granule
-    /// sizes (no 1-block jitter tolerance), evict from the watcher (waiting on
-    /// in-flight bank traffic if needed), free slabs, trim `BankCache`, and
-    /// synchronously return freed blocks to the OS (`return_freed_sync`).
-    pub(super) fn reclaim(&self, tier: BankTier, need: u64) -> Result<u64, ReclaimError> {
-        if need == 0 {
-            return Ok(0);
+    /// to the OS, funnelled through the single [`Self::execute_shrink`] state
+    /// machine (`ShrinkRequest::SyncReclaim`).
+    pub(super) fn reclaim(&self, tier: BankTier, need: u64) -> Result<ReclaimOutcome, ReclaimError> {
+        match self.execute_shrink(tier, ShrinkRequest::SyncReclaim { need }) {
+            Ok(ShrinkOutcome::Reclaimed(outcome)) => Ok(outcome),
+            Ok(_) => unreachable!("SyncReclaim request always returns ShrinkOutcome::Reclaimed"),
+            Err(ShrinkError::Reclaim(err)) => Err(err),
+            Err(ShrinkError::Domain(err)) => Err(ReclaimError::Invariant(err.to_string())),
         }
-        let holding = match tier {
-            BankTier::Bank => BankHolding::Experts,
-            BankTier::Host => BankHolding::Host,
-        };
-        let (stores, reclaim_lock): (Arc<Stores>, Arc<Mutex<()>>) = match tier {
-            BankTier::Bank => (self.stores.clone(), self.commitment().reclaim_lock.clone()),
-            BankTier::Host => match self.host() {
-                Some(host) => (host.stores.clone(), host.commitment.reclaim_lock.clone()),
-                None => return Err(ReclaimError::AtFloor),
-            },
-        };
+    }
 
-        // Synchronous bank reclaim calls `hold_traffic()` + `wait_traffic_quiet()`,
-        // which requires `steps.idle()`. If a flight is active on the owner
-        // thread, waiting for steps to go idle would self-deadlock: refuse
-        // synchronously (`AtFloor`) so the caller falls back to logical yield /
-        // idle-boundary release.
-        if !self.watcher.shared().steps_idle() {
-            return Err(ReclaimError::AtFloor);
-        }
-
-        // Serialize concurrent `reclaim` calls on `tier` outside the
-        // commitment lock, then mark `commitment.reclaiming = true` so no
-        // domain `grow`/`shrink`/`release_running` can start on `tier` while
-        // `reclaim` runs across blocking waits.
-        let _reclaim_lock = reclaim_lock.lock().expect("bank reclaim");
-
-        struct ReclaimGuard<'a> {
-            bank: &'a ExpertBank,
-            tier: BankTier,
-        }
-        impl Drop for ReclaimGuard<'_> {
-            fn drop(&mut self) {
-                match self.tier {
-                    BankTier::Bank => self.bank.commitment().reclaiming = false,
+    /// The single shrink authority on [`ExpertBank`], handling all three shrink
+    /// modes through one [`TierResize`] state machine:
+    /// - [`ShrinkRequest::Target`]: idle-boundary target shrink (`follow_cache_targets`).
+    /// - [`ShrinkRequest::InFlightChain`]: mid-chain eviction beside a running
+    ///   scratch-served prompt group (`StepGraph` / Compiler Invariant #2).
+    /// - [`ShrinkRequest::SyncReclaim`]: synchronous admission/relief reclaim
+    ///   stopping any in-flight growth, flushing any `RetiringInFlight`,
+    ///   holding traffic, evicting down to floor, and returning blocks via
+    ///   `return_freed_sync` (preserving Compiler Invariant #1 `steps_idle()`).
+    fn execute_shrink(&self, tier: BankTier, request: ShrinkRequest<'_>) -> Result<ShrinkOutcome, ShrinkError> {
+        match request {
+            ShrinkRequest::Target { cuts, decided, queued } => {
+                let candidates = self.candidates(tier, cuts).map_err(ShrinkError::Domain)?;
+                let evicting = self.evicting(tier);
+                let run = |commitment: &mut Commitment, stores: &Stores, holding: BankHolding| -> Result<BankStep, DomainError> {
+                    if let TierResize::Broken(reason) = &commitment.resize {
+                        return Err(DomainError::invariant(reason.clone()));
+                    }
+                    if commitment.resizing() {
+                        return Ok(BankStep::Running);
+                    }
+                    let (from, charged) = (commitment.slots.load(Ordering::Acquire), stores.charged());
+                    let Some(Evicted { slots, records, trip, .. }) =
+                        self.watcher.shared().shrink(evicting, candidates, None).map_err(DomainError::invariant)?
+                    else {
+                        tracing::debug!(?holding, from, "a shrink waits a boundary: the watcher evicts nothing now");
+                        return Ok(BankStep::Deferred);
+                    };
+                    let to = slots as u64;
+                    commitment.slots.store(to, Ordering::Release);
+                    let begun = Begun { decided, queued, planned: decided.elapsed().saturating_sub(queued), trip };
+                    commitment.resize = TierResize::Completed(self.release(stores, tier, (from, to), charged, &records, begun)?);
+                    Ok(BankStep::Begun(tier))
+                };
+                let step = match tier {
+                    BankTier::Bank => run(&mut self.commitment(), &self.stores, BankHolding::Experts),
                     BankTier::Host => {
-                        if let Some(mut host) = self.bank.host() {
-                            host.commitment.reclaiming = false;
+                        let mut host = self.host().ok_or_else(|| ShrinkError::Domain(DomainError::invariant("a host tier shrink without one")))?;
+                        let host = &mut *host;
+                        run(&mut host.commitment, &host.stores, BankHolding::Host)
+                    }
+                }
+                .map_err(ShrinkError::Domain)?;
+                Ok(ShrinkOutcome::Target(step))
+            }
+            ShrinkRequest::InFlightChain { chain, submitted, pressure } => {
+                debug_assert_eq!(tier, BankTier::Bank, "in-flight chain shrink runs on device BankTier::Bank");
+                let started = Instant::now();
+                // Memory is read outside the commitment's lock.
+                let short = {
+                    let commitment = self.commitment();
+                    matches!(commitment.resize, TierResize::Idle)
+                        && commitment.slots.load(Ordering::Acquire) > self.counts.floor()
+                };
+                let short = short.then(pressure).flatten().filter(|pressure| pressure.bytes > 0);
+                let mut commitment = self.commitment();
+                if !matches!(commitment.resize, TierResize::RetiringInFlight(_)) {
+                    let Some(RunningPressure { bytes }) = short.filter(|_| matches!(commitment.resize, TierResize::Idle)) else {
+                        return Ok(ShrinkOutcome::InFlight(None));
+                    };
+                    let (from, floor) = (commitment.slots.load(Ordering::Acquire), self.counts.floor());
+                    let decided = Instant::now();
+                    let charge = |at| Ok::<_, std::convert::Infallible>(self.counts.resident_charge(at));
+                    let releasing = |b| crate::planning::releasing(from, floor, b, charge).unwrap_or_else(|never| match never {});
+                    if let (Some(shallowest), Some(deepest)) = (releasing(0), releasing(bytes)) {
+                        let candidates = match self.candidates(BankTier::Bank, (shallowest, deepest)) {
+                            Ok(candidates) => candidates,
+                            Err(error) => {
+                                commitment.resize = TierResize::Broken(format!("a shrink beside a running chain: {error}"));
+                                return Ok(ShrinkOutcome::InFlight(None));
+                            }
+                        };
+                        let charged = self.charged();
+                        match self.watcher.shared().shrink(self.evicting(BankTier::Bank), candidates, Some(chain)) {
+                            Ok(Some(Evicted { slots, records, decided: layer, trip })) => {
+                                tracing::info!(from, shallowest, deepest, short = bytes, "the expert bank is shrunk beside a running chain");
+                                let to = slots as u64;
+                                commitment.slots.store(to, Ordering::Release);
+                                assert!(
+                                    commitment.running.replace(RunningBegun { decided, held: started.elapsed() }).is_none(),
+                                    "a running shrink's beginning is taken before the next begins"
+                                );
+                                // Compiler Invariant #2: wait until every pass of `after` is
+                                // submitted before freeing evicted slabs.
+                                let after = layer.map(|layer| self.plan.layers()[layer].sublayer().block as usize);
+                                let begun = Begun { decided, queued: Duration::ZERO, planned: trip.picked + trip.served, trip };
+                                commitment.resize = TierResize::RetiringInFlight(Retiring {
+                                    from,
+                                    to,
+                                    charged,
+                                    evicted: records,
+                                    last: chain.last(),
+                                    after,
+                                    begun,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                commitment.resize = TierResize::Broken(reason);
+                                return Ok(ShrinkOutcome::InFlight(None));
+                            }
                         }
                     }
                 }
-            }
-        }
-
-        // 1. Mark `reclaiming = true` and stop any running growth on `tier`,
-        //    then await its current slot outside the commitment lock so no
-        //    deadlock is possible.
-        let begin_reclaim = |commitment: &mut Commitment, label: &str| -> Result<Option<(Growing, bool)>, ReclaimError> {
-            if let Resize::Broken(reason) = &commitment.resize {
-                return Err(ReclaimError::Invariant(reason.clone()));
-            }
-            assert!(!commitment.reclaiming, "invariant violated: concurrent {label} reclaim despite reclaim_lock");
-            commitment.reclaiming = true;
-            Ok(commitment.resize.take_growing().inspect(|(growing, _)| growing.stop.store(true, Ordering::Release)))
-        };
-        let stopped = match tier {
-            BankTier::Bank => begin_reclaim(&mut self.commitment(), "bank")?,
-            BankTier::Host => {
-                let Some(mut host) = self.host() else {
-                    return Err(ReclaimError::AtFloor);
+                let TierResize::RetiringInFlight(retiring) = &commitment.resize else {
+                    return Ok(ShrinkOutcome::InFlight(None));
                 };
-                begin_reclaim(&mut host.commitment, "host")?
+                // Due once every pass of the decided block is submitted, or at once
+                // beside a later chain, whose steps resolve none of them.
+                let awaits = (retiring.last == chain.last())
+                    .then_some(retiring.after)
+                    .flatten()
+                    .filter(|&block| submitted.is_none_or(|through| through < block));
+                if awaits.is_some() {
+                    return Ok(ShrinkOutcome::InFlight(awaits));
+                }
+                let retiring = commitment.resize.take_retiring().expect("a release is due");
+                match self.retired(retiring) {
+                    Ok(shrunk) => commitment.resize = TierResize::Completed(shrunk),
+                    Err(error) => commitment.resize = TierResize::Broken(error.to_string()),
+                }
+                Ok(ShrinkOutcome::InFlight(None))
             }
-        };
-        let _reclaiming = ReclaimGuard { bank: self, tier };
-        if let Some((growing, was_backing)) = stopped {
-            self.watcher.shared().events().notify();
-            let outcome = growing.done.wait();
-            match growing.finish(holding, outcome, || stores.charged()) {
-                Ok((resized, _spent)) => {
-                    self.cache.settle(&resized);
-                    let slots = match tier {
-                        BankTier::Bank => self.commitment().slots.load(Ordering::Acquire),
-                        BankTier::Host => self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)),
-                    };
-                    self.cache.fit(holding, self.above_floor(tier, slots));
-                    if !was_backing {
-                        match tier {
-                            BankTier::Bank => self.commitment().resize = Resize::Reported(resized),
+            ShrinkRequest::SyncReclaim { need } => {
+                if need == 0 {
+                    return Ok(ShrinkOutcome::Reclaimed(ReclaimOutcome::AtFloor));
+                }
+                let holding = match tier {
+                    BankTier::Bank => BankHolding::Experts,
+                    BankTier::Host => BankHolding::Host,
+                };
+                let (stores, reclaim_lock): (Arc<Stores>, Arc<Mutex<()>>) = match tier {
+                    BankTier::Bank => (self.stores.clone(), self.commitment().reclaim_lock.clone()),
+                    BankTier::Host => match self.host() {
+                        Some(host) => (host.stores.clone(), host.commitment.reclaim_lock.clone()),
+                        None => return Ok(ShrinkOutcome::Reclaimed(ReclaimOutcome::AtFloor)),
+                    },
+                };
+
+                // Compiler Invariant #1 & #2: synchronous bank reclaim calls
+                // `hold_traffic()` + `wait_traffic_quiet()`, which requires
+                // `steps_idle()`. If a flight is active on the owner thread,
+                // waiting would self-deadlock: refuse synchronously (`AtFloor`).
+                if !self.watcher.shared().steps_idle() {
+                    return Ok(ShrinkOutcome::Reclaimed(ReclaimOutcome::AtFloor));
+                }
+
+                let _reclaim_lock = reclaim_lock.lock().expect("bank reclaim");
+
+                struct ReclaimGuard<'a> {
+                    bank: &'a ExpertBank,
+                    tier: BankTier,
+                }
+                impl Drop for ReclaimGuard<'_> {
+                    fn drop(&mut self) {
+                        match self.tier {
+                            BankTier::Bank => self.bank.commitment().resize.finish_reclaiming(),
                             BankTier::Host => {
-                                if let Some(mut host) = self.host() {
-                                    host.commitment.resize = Resize::Reported(resized);
+                                if let Some(mut host) = self.bank.host() {
+                                    host.commitment.resize.finish_reclaiming();
                                 }
                             }
                         }
                     }
                 }
-                Err(reason) => {
+
+                // 1. Transition the tier into `TierResize::Reclaiming`,
+                //    stopping any in-flight `Growing` and capturing any
+                //    `RetiringInFlight` to flush outside the commitment lock.
+                let ReclaimPreempt { growing: stopped, retiring } = match tier {
+                    BankTier::Bank => self.commitment().resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError::Invariant(r)))?,
+                    BankTier::Host => {
+                        let Some(mut host) = self.host() else {
+                            return Ok(ShrinkOutcome::Reclaimed(ReclaimOutcome::AtFloor));
+                        };
+                        host.commitment.resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError::Invariant(r)))?
+                    }
+                };
+                let _reclaiming = ReclaimGuard { bank: self, tier };
+
+                if let Some((growing, was_backing)) = stopped {
+                    growing.stop.store(true, Ordering::Release);
+                    self.watcher.shared().events().notify();
+                    let outcome = growing.done.wait();
+                    match growing.finish(holding, outcome, || stores.charged()) {
+                        Ok((resized, _spent)) => {
+                            let slots = match tier {
+                                BankTier::Bank => self.commitment().slots.load(Ordering::Acquire),
+                                BankTier::Host => self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)),
+                            };
+                            self.cache.fit(holding, self.above_floor(tier, slots));
+                            if !was_backing {
+                                match tier {
+                                    BankTier::Bank => self.commitment().resize.set_reclaim_report(resized),
+                                    BankTier::Host => {
+                                        if let Some(mut host) = self.host() {
+                                            host.commitment.resize.set_reclaim_report(resized);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            match tier {
+                                BankTier::Bank => self.commitment().resize = TierResize::Broken(reason.clone()),
+                                BankTier::Host => {
+                                    if let Some(mut host) = self.host() {
+                                        host.commitment.resize = TierResize::Broken(reason.clone());
+                                    }
+                                }
+                            }
+                            return Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason)));
+                        }
+                    }
+                }
+
+                // 2. Flush any pending `RetiringInFlight` shrink on Bank,
+                //    recording its report so `advance()` pairs cleanly.
+                if let Some(retiring) = retiring {
+                    match self.retired(retiring) {
+                        Ok(shrunk) => self.commitment().resize.set_reclaim_report(shrunk),
+                        Err(error) => {
+                            let reason = error.to_string();
+                            self.commitment().resize = TierResize::Broken(reason.clone());
+                            return Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason)));
+                        }
+                    }
+                }
+
+                // 3. Loop across eviction passes until `total_returned >= need`,
+                //    the tier reaches its floor, or nothing further can evict.
+                let mut total_returned = 0u64;
+                let mut total_released = 0u64;
+                let mut evicted_any = false;
+                let mut _traffic = None;
+                let initial_from = match tier {
+                    BankTier::Bank => self.commitment().slots.load(Ordering::Acquire),
+                    BankTier::Host => self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)),
+                };
+                let mut current_from = initial_from;
+                let block_bytes = stores.max_block_bytes();
+                let charge_fn = self.tier_charge(tier);
+                let charge = |at| Ok::<_, std::convert::Infallible>(charge_fn(&self.counts, at));
+
+                while total_returned < need {
+                    let deficit = need - total_returned;
+                    let mut flushed = self
+                        .cache
+                        .changes()
+                        .clone()
+                        .back(|_| stores.return_freed_sync(deficit))
+                        .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                    if flushed == 0 && stores.has_free_block() {
+                        if _traffic.is_none() {
+                            _traffic = Some(self.watcher.shared().hold_traffic());
+                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                        }
+                        flushed = self
+                            .cache
+                            .changes()
+                            .clone()
+                            .back(|_| stores.return_freed_sync(deficit))
+                            .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                    }
+                    total_returned = total_returned.saturating_add(flushed);
+                    if total_returned >= need {
+                        break;
+                    }
+                    let deficit = need - total_returned;
+
+                    let (from, floor) = match tier {
+                        BankTier::Bank => (self.commitment().slots.load(Ordering::Acquire), self.floor(tier)),
+                        BankTier::Host => (self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)), self.floor(tier)),
+                    };
+                    current_from = from;
+                    if from <= floor {
+                        break;
+                    }
+
+                    let evict_bytes = if !evicted_any {
+                        let already_free = stores.free_bytes();
+                        let target_blocks = deficit.div_ceil(block_bytes).saturating_mul(block_bytes);
+                        match target_blocks.saturating_sub(already_free) {
+                            0 => deficit,
+                            bytes => bytes,
+                        }
+                    } else {
+                        block_bytes.max(deficit)
+                    };
+
+                    let shallowest = crate::planning::releasing(from, floor, 0, charge).unwrap_or_else(|never| match never {});
+                    let deepest = crate::planning::releasing(from, floor, evict_bytes, charge).unwrap_or_else(|never| match never {});
+                    let (Some(shallowest), Some(deepest)) = (shallowest, deepest) else {
+                        break;
+                    };
+
+                    if _traffic.is_none() {
+                        _traffic = Some(self.watcher.shared().hold_traffic());
+                        self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                    }
+                    let evicting = self.evicting(tier);
+                    let charged = stores.charged();
+                    let candidates = self
+                        .candidates(tier, (shallowest, deepest))
+                        .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                    let Evicted { slots, records, .. } = match self
+                        .watcher
+                        .shared()
+                        .shrink_outcome(evicting, candidates, None)
+                        .map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?
+                    {
+                        crate::experts::watcher::ShrinkOutcome::Evicted(evicted) => evicted,
+                        crate::experts::watcher::ShrinkOutcome::WritingBack => {
+                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                            continue;
+                        }
+                        crate::experts::watcher::ShrinkOutcome::Unavailable => break,
+                    };
+
+                    let to = slots as u64;
+                    if to >= from {
+                        break;
+                    }
                     match tier {
-                        BankTier::Bank => self.commitment().resize = Resize::Broken(reason.clone()),
+                        BankTier::Bank => self.commitment().slots.store(to, Ordering::Release),
                         BankTier::Host => {
-                            if let Some(mut host) = self.host() {
-                                host.commitment.resize = Resize::Broken(reason.clone());
+                            if let Some(host) = self.host() {
+                                host.commitment.slots.store(to, Ordering::Release);
                             }
                         }
                     }
-                    return Err(ReclaimError::Invariant(reason));
+                    let (released, returned) = self
+                        .release_evicted(&stores, tier, to, charged, &records, Some(deficit))
+                        .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
+                    evicted_any = true;
+                    current_from = to;
+                    total_released = total_released.saturating_add(released);
+                    total_returned = total_returned.saturating_add(returned);
                 }
-            }
-        }
 
-        // 2. Flush any pending `Resize::Releasing` from an earlier running
-        //    shrink on Bank, storing its `BankResized` in `Resize::Reported`
-        //    so the next `advance()` pairs with `bank_began[Bank]`.
-        if tier == BankTier::Bank {
-            let releasing = self.commitment().resize.take_releasing();
-            if let Some(releasing) = releasing {
-                match self.released(releasing) {
-                    Ok(shrunk) => self.commitment().resize = Resize::Reported(shrunk),
-                    Err(error) => {
-                        let reason = error.to_string();
-                        self.commitment().resize = Resize::Broken(reason.clone());
-                        return Err(ReclaimError::Invariant(reason));
-                    }
+                if evicted_any {
+                    tracing::info!(
+                        ?holding,
+                        from = initial_from,
+                        to = current_from,
+                        need,
+                        released = total_released,
+                        returned = total_returned,
+                        "expert bank reclaimed synchronously for admission"
+                    );
                 }
-            }
-        }
-
-        // 3. Loop across eviction passes until `total_returned >= need`, the
-        //    tier reaches its floor, or nothing further can be evicted.
-        //    A single eviction pass can free granules scattered across
-        //    partially-occupied pool blocks without emptying a whole block
-        //    yet; retrying with at least `block_bytes.max(deficit)` guarantees
-        //    forward progress until whole blocks are returned or floor is hit.
-        let mut total_returned = 0u64;
-        let mut total_released = 0u64;
-        let mut evicted_any = false;
-        let mut _traffic = None;
-        let initial_from = match tier {
-            BankTier::Bank => self.commitment().slots.load(Ordering::Acquire),
-            BankTier::Host => self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)),
-        };
-        let mut current_from = initial_from;
-        let block_bytes = stores.max_block_bytes();
-        let charge_fn = self.tier_charge(tier);
-        let charge = |at| Ok::<_, std::convert::Infallible>(charge_fn(&self.counts, at));
-
-        while total_returned < need {
-            let deficit = need - total_returned;
-
-            // Flush already-free or fenced pool granules first before evicting
-            // more live bank slots.
-            let mut flushed = self
-                .cache
-                .changes()
-                .clone()
-                .back(|_| stores.return_freed_sync(deficit))
-                .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
-            // If at least one full block's worth of granules is already free
-            // in any pool yet nothing returned, an in-flight promotion or
-            // landing may momentarily hold a temporary view on the candidate
-            // block. Drain in-flight traffic so those views drop, then retry
-            // returning before evicting additional live slots.
-            if flushed == 0 && stores.has_free_block() {
-                if _traffic.is_none() {
-                    _traffic = Some(self.watcher.shared().hold_traffic());
-                    self.watcher.shared().wait_traffic_quiet().map_err(ReclaimError::Invariant)?;
-                }
-                flushed = self
-                    .cache
-                    .changes()
-                    .clone()
-                    .back(|_| stores.return_freed_sync(deficit))
-                    .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
-            }
-            total_returned = total_returned.saturating_add(flushed);
-            if total_returned >= need {
-                break;
-            }
-            let deficit = need - total_returned;
-
-            let (from, floor) = match tier {
-                BankTier::Bank => (self.commitment().slots.load(Ordering::Acquire), self.floor(tier)),
-                BankTier::Host => (self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)), self.floor(tier)),
-            };
-            current_from = from;
-            if from <= floor {
-                break;
-            }
-
-            let evict_bytes = if !evicted_any {
-                let already_free = stores.free_bytes();
-                let target_blocks = deficit.div_ceil(block_bytes).saturating_mul(block_bytes);
-                match target_blocks.saturating_sub(already_free) {
-                    0 => deficit,
-                    bytes => bytes,
-                }
-            } else {
-                // Previous eviction freed granules without vacating enough
-                // whole blocks: evict at least one full pool block so
-                // fragmentation cannot stall progress.
-                block_bytes.max(deficit)
-            };
-
-            let shallowest = crate::planning::releasing(from, floor, 0, charge).unwrap_or_else(|never| match never {});
-            let deepest = crate::planning::releasing(from, floor, evict_bytes, charge).unwrap_or_else(|never| match never {});
-            let (Some(shallowest), Some(deepest)) = (shallowest, deepest) else {
-                break;
-            };
-
-            // Hold background promotion/landing traffic across eviction and
-            // `release_evicted` so transient views neither block vacation nor
-            // force extra live-slot evictions during synchronous reclaim.
-            if _traffic.is_none() {
-                _traffic = Some(self.watcher.shared().hold_traffic());
-                self.watcher.shared().wait_traffic_quiet().map_err(ReclaimError::Invariant)?;
-            }
-            let evicting = self.evicting(tier);
-            let charged = stores.charged();
-            let candidates = self.candidates(tier, (shallowest, deepest)).map_err(|error| ReclaimError::Invariant(error.to_string()))?;
-            let Evicted { slots, records, .. } = match self
-                .watcher
-                .shared()
-                .shrink_outcome(evicting, candidates, None)
-                .map_err(ReclaimError::Invariant)?
-            {
-                crate::experts::watcher::ShrinkOutcome::Evicted(evicted) => evicted,
-                crate::experts::watcher::ShrinkOutcome::WritingBack => {
-                    // `Directory::evict` queued write-backs for `Record::Held`
-                    // victims lacking a HostTier copy. When HostTier has only
-                    // a small reserve of `Host::Ready` slots, a multi-record
-                    // eviction drains in batches of `Host::Ready` victims per
-                    // pass, converting each written-back victim to `Record::Free`
-                    // (strict monotonic progress) until all victims are ready
-                    // to evict.
-                    self.watcher.shared().wait_traffic_quiet().map_err(ReclaimError::Invariant)?;
-                    continue;
-                }
-                crate::experts::watcher::ShrinkOutcome::Unavailable => break,
-            };
-
-            let to = slots as u64;
-            if to >= from {
-                break;
-            }
-            match tier {
-                BankTier::Bank => self.commitment().slots.store(to, Ordering::Release),
-                BankTier::Host => {
-                    if let Some(host) = self.host() {
-                        host.commitment.slots.store(to, Ordering::Release);
-                    }
-                }
-            }
-            let (released, returned) = self
-                .release_evicted(&stores, tier, to, charged, &records, Some(deficit))
-                .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
-            evicted_any = true;
-            current_from = to;
-            total_released = total_released.saturating_add(released);
-            total_returned = total_returned.saturating_add(returned);
-        }
-
-        if evicted_any {
-            tracing::info!(
-                ?holding,
-                from = initial_from,
-                to = current_from,
-                need,
-                released = total_released,
-                returned = total_returned,
-                "expert bank reclaimed synchronously for admission"
-            );
-        }
-        match total_returned {
-            0 => Err(ReclaimError::AtFloor),
-            n => {
-                self.note_reclaimed(tier);
-                Ok(n)
+                let outcome = match total_returned {
+                    0 => ReclaimOutcome::AtFloor,
+                    n => ReclaimOutcome::Reclaimed(n),
+                };
+                Ok(ShrinkOutcome::Reclaimed(outcome))
             }
         }
     }
+}
+
+enum ShrinkOutcome {
+    Target(BankStep),
+    InFlight(Option<usize>),
+    Reclaimed(ReclaimOutcome),
+}
+
+enum ShrinkError {
+    Domain(DomainError),
+    Reclaim(ReclaimError),
 }
 
 /// Synchronous [`CacheReclaimer`] for one tier of an [`ExpertBank`], holding
@@ -1876,9 +2269,12 @@ impl BankReclaimer {
 }
 
 impl CacheReclaimer for BankReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+    fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+        if boundary == ReliefBoundary::InFlight {
+            return Ok(ReclaimOutcome::AtFloor);
+        }
         let Some(bank) = self.bank.upgrade() else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
         bank.reclaim(self.tier, need)
     }
@@ -1957,10 +2353,11 @@ mod rise_gate_tests {
     /// growth approaching the `clean_cache` / `guarantee` floor:
     /// `Estimate::live_pinned_headroom` (the single owner replacing ad-hoc
     /// `host_supply_covers`) never counts swap-backed `cold_reclaimable`,
-    /// excludes `clean_cache` on unmonitored shared cgroups, always preserves
-    /// the machine's OS/container clean-page-cache reserve (`pinned_reserve` =
-    /// 2 GiB on 64 GiB) plus `guarantee` (others' rise), and stops per-slot
-    /// growth cleanly before clean page cache can be driven to 0 bytes.
+    /// retains clean file cache even in a shared cgroup without PSI (#418),
+    /// always preserves the machine's OS/container clean-page-cache reserve
+    /// (`pinned_reserve` = `reclaim_band + unit`) plus `guarantee` (others'
+    /// rise), and stops per-slot growth cleanly before clean page cache can be
+    /// driven to 0 bytes.
     #[test]
     fn live_pinned_headroom_stops_growth_before_draining_clean_cache_or_guarantee() {
         use crate::memory::ledger::{Ledgers, LoadShape, PoolClass};
@@ -1997,7 +2394,7 @@ mod rise_gate_tests {
 
         let scope = Ledgers::new();
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT).unwrap());
 
         // Initial 64 GiB Linux container reading: 10 GiB free, 4 GiB clean cache,
         // 16 GiB swap-backed cold_reclaimable (must never be counted for pinned).
@@ -2027,11 +2424,13 @@ mod rise_gate_tests {
         let one_byte_short = sample_with(t0 + Duration::from_secs(1), 0, RESERVE + SLOT - 1, 16 * GIB, true);
         assert!(est.live_pinned_headroom(&one_byte_short) < SLOT);
 
-        // Unmonitored shared cgroup (harm: None, pressure: None) excludes clean_cache.
-        let unmonitored = sample_with(t0 + Duration::from_secs(1), (RESERVE + SLOT) as i64, 8 * GIB, 0, false);
-        assert_eq!(est.live_pinned_headroom(&unmonitored), SLOT);
-        let unmonitored_cache_only = sample_with(t0 + Duration::from_secs(1), 0, 8 * GIB, 0, false);
-        assert_eq!(est.live_pinned_headroom(&unmonitored_cache_only), 0);
+        // Shared cgroup without PSI (`harm: None, pressure: None`, #418):
+        // retains clean_cache supply while still preserving `RESERVE` and
+        // excluding swap-backed `cold_reclaimable`.
+        let shared_no_psi = sample_with(t0 + Duration::from_secs(1), (RESERVE + SLOT) as i64, 8 * GIB, 16 * GIB, false);
+        assert_eq!(est.live_pinned_headroom(&shared_no_psi), SLOT + 8 * GIB);
+        let shared_cache_only = sample_with(t0 + Duration::from_secs(1), 0, 8 * GIB, 16 * GIB, false);
+        assert_eq!(est.live_pinned_headroom(&shared_cache_only), 8 * GIB - RESERVE);
 
         // Negative free_beyond_target (cgroup/OS dipped below watermark) offsets clean_cache.
         let dipped = sample_with(t0 + Duration::from_secs(1), -(512 * MIB as i64), RESERVE + 512 * MIB, 0, true);
@@ -2110,7 +2509,7 @@ mod rise_gate_tests {
             seismic::StoreIdentity::HostRam,
             Arc::new(LoadShape { stores: Vec::new() }),
         );
-        let pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
+        let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT).unwrap());
         let s0 = sample_at(t0, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
         ledger.read(ledger.sampled(t0), Reading::unified(&s0, WORKING_SET));
         let t1 = t0 + Duration::from_secs(1);
@@ -2176,5 +2575,56 @@ mod rise_gate_tests {
         assert_eq!(est_mid.live_wired_bank_headroom(&warn_mid, 0), 0);
         ledger.change(|_| pool.blocks.freed(&pool.blocks.change(), SLOT, seismic::memory::Wiring::Wired));
         drop(pool);
+    }
+
+    #[test]
+    fn tier_resize_state_machine_transitions() {
+        use super::{BankHolding, BankResized, TierResize};
+        let mut state = TierResize::Idle;
+        assert!(state.take_completed().is_none());
+        assert!(state.take_retiring().is_none());
+
+        // Idle -> Reclaiming -> Idle
+        let preempt = state.enter_reclaiming().expect("idle enters reclaiming");
+        assert!(preempt.growing.is_none() && preempt.retiring.is_none());
+        assert!(matches!(state, TierResize::Reclaiming { pending_report: None }));
+        state.finish_reclaiming();
+        assert!(matches!(state, TierResize::Idle));
+
+        // Completed(report) -> Reclaiming(Some(report)) -> Completed(report) -> Idle
+        let report = BankResized::Stopped {
+            holding: BankHolding::Experts,
+            at: 2,
+            preempted: true,
+        };
+        state = TierResize::Completed(report);
+        let preempt = state.enter_reclaiming().expect("completed enters reclaiming");
+        assert!(preempt.growing.is_none() && preempt.retiring.is_none());
+        assert!(matches!(state, TierResize::Reclaiming { pending_report: Some(_) }));
+        state.finish_reclaiming();
+        assert!(matches!(
+            state.take_completed(),
+            Some(BankResized::Stopped { holding: BankHolding::Experts, at: 2, preempted: true })
+        ));
+        assert!(matches!(state, TierResize::Idle));
+
+        // Reclaiming overwrites pending_report via set_reclaim_report -> Completed -> Idle
+        let _ = state.enter_reclaiming().expect("idle enters reclaiming");
+        state.set_reclaim_report(BankResized::Stopped {
+            holding: BankHolding::Host,
+            at: 4,
+            preempted: true,
+        });
+        state.finish_reclaiming();
+        assert!(matches!(
+            state.take_completed(),
+            Some(BankResized::Stopped { holding: BankHolding::Host, at: 4, preempted: true })
+        ));
+
+        // Broken is absorbing: enter_reclaiming fails and finish_reclaiming preserves Broken.
+        state = TierResize::Broken("test fault".to_owned());
+        assert_eq!(state.enter_reclaiming().err().as_deref(), Some("test fault"));
+        state.finish_reclaiming();
+        assert!(matches!(state, TierResize::Broken(ref msg) if msg == "test fault"));
     }
 }

@@ -144,16 +144,17 @@ fn idle_slots_a_claim_takes_are_released_with_what_yielded() {
     use crate::memory::ledger::{Frees, Relief, ReliefBoundary};
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let (places, _) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
         assert!(idle_cache(&domain) > 0, "{backend:?}: the closed class idles as cache");
         assert!(!domain.idle_class.taken(), "{backend:?}");
-        // Relief takes the idle slots' deferred cache so `release_yielded` frees it.
+        // In-flight relief logically yields the idle slots' cache so `release_yielded` frees it.
         let ledger = domain.resources.ledgers().device().clone();
         let need = ledger.estimate().cache();
         let plan = ledger.plan_relief(need, Relief::CacheOnly, Frees::Room).expect("cache covers idle slots");
-        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
         assert!(domain.idle_class.taken(), "{backend:?}: the relief took the idle slots' cache");
         assert_eq!(
             domain.release_yielded(&mut bindings, crate::CompletionWake::new(|| {})).unwrap(),
@@ -180,13 +181,14 @@ fn a_taken_idle_cache_with_no_slot_left_goes_in_a_change() {
     use crate::memory::ledger::{Frees, Relief, ReliefBoundary};
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let (places, _) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
         let ledger = domain.resources.ledgers().device().clone();
         let need = ledger.estimate().cache();
         let plan = ledger.plan_relief(need, Relief::CacheOnly, Frees::Room).expect("cache covers idle slots");
-        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
         assert!(domain.idle_class.taken(), "{backend:?}: the relief took the idle slots' cache");
         // The slots are released apart from their cache, which stays taken.
         assert!(domain.resources.release_idle_slots(Vec::new(), None, crate::CompletionWake::new(|| {})), "{backend:?}");
@@ -222,6 +224,7 @@ fn a_group_opening_during_a_slot_release_claims_its_whole_class() {
     };
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let (places, first) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
@@ -230,7 +233,7 @@ fn a_group_opening_during_a_slot_release_claims_its_whole_class() {
         let ledger = domain.resources.ledgers().device().clone();
         let need = ledger.estimate().cache();
         let plan = ledger.plan_relief(need, Relief::CacheOnly, Frees::Room).expect("cache covers idle slots");
-        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
         assert_eq!(
             domain.release_yielded(&mut bindings, crate::CompletionWake::new(|| {})).unwrap(),
             crate::domain::Yielded::Pending,
@@ -267,13 +270,13 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
         assert!(idle > 0, "{backend:?}: the closed class idles as cache");
         // A class of three places grows a place's slots past the idle two.
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3, None).unwrap();
+        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();
         let (grows, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(grows > 0, "{backend:?}: a third place grows slots");
         // Another holding takes every byte of free room, none of the cache:
         // the most the ledger backs from free room alone.
         let ledger = domain.resources.ledgers().device().clone();
-        let backs = |bytes| ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, bytes)).is_ok();
+        let backs = |bytes| ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, bytes)).is_ok();
         let (mut low, mut high) = (0u64, 1u64 << 50);
         while low < high {
             let mid = low + (high - low).div_ceil(2);
@@ -283,7 +286,7 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
                 high = mid - 1;
             }
         }
-        let room = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, low)).unwrap();
+        let room = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, low)).unwrap();
         // And the spare granules, which yield before the idle slots: the
         // growth's claim then yields the idle slots, worth nothing, before
         // the bank.
@@ -430,11 +433,11 @@ fn an_open_refused_short_keeps_the_prefix_cache() {
     }
     assert!(domain.open_served(&mut bindings, holder, None).unwrap().is_empty());
     let ledger = domain.resources.ledgers().device().clone();
-    let _prefix = ledger.cache(CacheKind::Prefix, 4096, crate::memory::ledger::Reclaim::Deferred).expect("the prefix fits");
+    let _prefix = ledger.cache(CacheKind::Prefix, 4096, crate::memory::ledger::Reclaim::Unbacked).expect("the prefix fits");
     let (room, _) = ledger.change(|keeping| ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::new(1).unwrap(), u64::MAX));
     // Also claim any in-pool spare slabs already backed inside `holder`'s live
     // multi-slab VMM block (e.g. CUDA 2 MiB block holding a single 64 KiB slab),
-    // which non-pooled `Scratch` cannot reclaim but another `PoolClass::State`
+    // which non-pooled `Scratch` cannot reclaim but another `PoolClass::HistoryState`
     // request could otherwise sub-allocate in place.
     let state_spare = ledger.estimate().cache_of(CacheKind::Spare);
     let state_pin = (state_spare > 0).then(|| {
@@ -531,8 +534,8 @@ fn grown_rows() -> (
     let scope = crate::memory::ledger::Ledgers::scripted(move || epoch);
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape);
     read_at(&ledger, epoch, 2 * GIB, 0);
-    let records = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(GIB).expect("a block")).blocks;
-    let pool = ledger.pool_block(crate::memory::ledger::PoolClass::State, std::num::NonZeroU64::new(16 * MIB).expect("a block")).blocks;
+    let records = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(GIB).expect("a block")).blocks;
+    let pool = ledger.pool_block(crate::memory::ledger::PoolClass::HistoryState, std::num::NonZeroU64::new(16 * MIB).expect("a block")).blocks;
     let floor = ledger.change(|keeping| ledger.claim(&keeping.claims(), Need::BankFloor { bytes: GIB })).expect("the floor fits");
     ledger.change(|_| { let entry = &records; entry.take(&entry.change(), GIB, seismic::memory::Wiring::Pageable) }).expect("the pool backs the floor");
     read_at(&ledger, epoch, GIB, 1);
@@ -553,15 +556,15 @@ fn a_state_growth_is_not_admitted_beside_its_own_rows() {
     use crate::memory::ledger::CacheKind;
     let (_scope, ledger, (_floor, _records, pool), (slot, rows), mut slabs, _epoch) = grown_rows();
     let committed = slot.bytes() + rows.bytes();
-    ledger.change(|_| slabs.settle(&ledger, 0, 0, 0, committed));
+    ledger.change(|_| slabs.settle(&ledger, (0, 0, 0, committed), (0, 0, 0, 0)));
     let growth = rows.bytes() + 16 * MIB;
-    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth)).expect("the growth past the rows fits free room");
+    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth, 0)).expect("the growth past the rows fits free room");
     ledger.change(|_| { let entry = &pool; entry.take(&entry.change(), growth, seismic::memory::Wiring::Pageable) }).expect("the pool backs the growth");
-    ledger.change(|_| slabs.settle(&ledger, growth, rows.bytes(), rows.bytes(), committed));
+    ledger.change(|_| slabs.settle(&ledger, (growth, rows.bytes(), rows.bytes(), committed), (0, 0, 0, 0)));
     assert_eq!(ledger.estimate().cache_of(CacheKind::Spare), 16 * MIB, "only the slab's excess is held anew");
     // A second growth past rows already backed is all spare, and refused
     // past free room.
-    assert!(ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, GIB)).is_err());
+    assert!(ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, GIB, 0)).is_err());
 }
 
 /// After a reading, a request's state bytes are the process's own, never
@@ -571,16 +574,16 @@ fn a_sequences_state_is_never_read_as_others_memory() {
     let (_scope, ledger, (_floor, _records, pool), (slot, rows), mut slabs, epoch) = grown_rows();
     let others = ledger.estimate().others();
     let committed = slot.bytes() + rows.bytes();
-    ledger.change(|_| slabs.settle(&ledger, 0, 0, 0, committed));
+    ledger.change(|_| slabs.settle(&ledger, (0, 0, 0, committed), (0, 0, 0, 0)));
     let growth = rows.bytes() + 16 * MIB;
-    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth)).expect("the growth fits");
+    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth, 0)).expect("the growth fits");
     ledger.change(|_| { let entry = &pool; entry.take(&entry.change(), growth, seismic::memory::Wiring::Pageable) }).expect("the pool backs the growth");
-    ledger.change(|_| slabs.settle(&ledger, growth, rows.bytes(), rows.bytes(), committed));
+    ledger.change(|_| slabs.settle(&ledger, (growth, rows.bytes(), rows.bytes(), committed), (0, 0, 0, 0)));
     read_at(&ledger, epoch, GIB - growth, 2);
     assert_eq!(ledger.estimate().others(), others, "the state's bytes read as the process's own");
     // Closed, its rows' slab bytes stay the process's: the slot's room.
     drop(rows);
-    ledger.change(|_| slabs.settle(&ledger, growth, 0, 0, slot.bytes()));
+    ledger.change(|_| slabs.settle(&ledger, (growth, 0, 0, slot.bytes()), (0, 0, 0, 0)));
     read_at(&ledger, epoch, GIB - growth, 3);
     assert_eq!(ledger.estimate().others(), others, "a closed request's slabs read as the process's own");
 }
@@ -605,6 +608,9 @@ fn partial_group_class_refusal_idles_allocated_claims_as_graph_slots() {
         .change(|_| partial.entry().take(&partial.entry().change(), 32 * MIB, seismic::memory::Wiring::Pageable))
         .expect("partial allocation admitted");
     let mut idle_class = super::IdleClass::default();
+    let noop_dev = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    let noop_host = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    idle_class.attach_reclaimers(ledger.store(), noop_dev, noop_host);
     ledger.change(|_| {
         let mut claims = vec![partial, unallocated];
         claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
@@ -638,13 +644,23 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
 
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
-        // Yield the initial idle state slab so multi-slab VMM blocks (CUDA 2 MiB)
-        // do not leave un-reclaimable `Pool(State)` spare that would cause
-        // `_spare_pin` to fall through and reclaim a bank slot early.
+        // Yield the initial idle state slab so multi-slab VMM blocks (CUDA 2 MiB,
+        // Vulkan 22 MiB) do not leave un-reclaimable `Pool(State)` spare that
+        // would cause `_spare_pin` to fall through and reclaim a bank slot early.
         domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
         let ledger = domain.resources.ledgers().device().clone();
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3, None).unwrap();
+        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();
         let (on_device, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(on_device > 0, "{backend:?}: 3-place class requires device bytes");
 
@@ -694,7 +710,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         domain.close_group().unwrap();
         let warm_idle = idle_cache(&domain);
         assert!(warm_idle > 0, "{backend:?}: warm class idles as GraphSlots");
-        let _ = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, warm_idle));
+        let _ = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, warm_idle));
         assert!(
             !domain.idle_class.taken(),
             "{backend:?}: bank growth must never cannibalize warm GraphSlots"
