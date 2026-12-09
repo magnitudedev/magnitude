@@ -4605,6 +4605,7 @@ dependencies = [
  "seismic-compiler",
  "seismic-lang",
  "seismic-memory",
+ "seismic-native-cpu",
  "seismic-native-library",
  "seismic-native-target",
  "seismic-topology",
