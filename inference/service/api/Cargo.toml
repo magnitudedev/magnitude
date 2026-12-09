@@ -18,7 +18,7 @@ magnitude-serving = { path = "../../engine/serving" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tokio-stream.workspace = true
 tracing.workspace = true
 utoipa.workspace = true

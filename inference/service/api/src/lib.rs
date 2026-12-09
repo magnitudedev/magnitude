@@ -383,7 +383,10 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         .with_state(state.clone())
         .merge(magnitude_serving::router(serving));
     if let Some(capability) = state.authorization.clone() {
-        protected = protected.route_layer(middleware::from_fn_with_state(capability, authorize));
+        protected = protected.route_layer(middleware::from_fn_with_state(
+            AuthGuard::new(&capability),
+            authorize,
+        ));
     }
     Router::new()
         .route("/health", get(health))
@@ -394,25 +397,143 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         ))
 }
 
-async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
-    let expected = format!("Bearer {capability}");
+const AUTH_FREE_FAILURES: u32 = 5;
+const AUTH_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const AUTH_LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const AUTH_MAX_TRACKED_PEERS: usize = 1024;
+const AUTH_CHALLENGE: &str = "Bearer realm=\"magnitude\"";
+
+#[derive(Clone)]
+struct AuthGuard {
+    expected: Arc<str>,
+    throttle: Arc<std::sync::Mutex<AuthThrottle>>,
+}
+
+impl AuthGuard {
+    fn new(capability: &str) -> Self {
+        Self {
+            expected: Arc::from(format!("Bearer {capability}")),
+            throttle: Arc::new(std::sync::Mutex::new(AuthThrottle::default())),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AuthThrottle {
+    peers: std::collections::HashMap<Option<std::net::IpAddr>, PeerThrottle>,
+}
+
+struct PeerThrottle {
+    failures: u32,
+    wait: std::time::Duration,
+    allowed_at: tokio::time::Instant,
+    last_failure: tokio::time::Instant,
+}
+
+impl AuthThrottle {
+    fn retry_after(&self, peer: Option<std::net::IpAddr>, now: tokio::time::Instant) -> Option<u64> {
+        let entry = self.peers.get(&peer)?;
+        (now < entry.allowed_at).then(|| {
+            let remaining = entry.allowed_at - now;
+            let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            seconds.max(1)
+        })
+    }
+
+    fn record_failure(&mut self, peer: Option<std::net::IpAddr>, now: tokio::time::Instant) {
+        if self.peers.len() >= AUTH_MAX_TRACKED_PEERS && !self.peers.contains_key(&peer) {
+            self.peers.retain(|_, entry| {
+                now < entry.allowed_at
+                    || now.saturating_duration_since(entry.last_failure) < AUTH_LONGEST_WAIT
+            });
+            if self.peers.len() >= AUTH_MAX_TRACKED_PEERS
+                && let Some(oldest) = self
+                    .peers
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_failure)
+                    .map(|(key, _)| *key)
+            {
+                self.peers.remove(&oldest);
+            }
+        }
+        let previous = self.peers.get(&peer);
+        let failures = previous.map_or(0, |entry| entry.failures).saturating_add(1);
+        let previous_wait = previous.map_or(std::time::Duration::ZERO, |entry| entry.wait);
+        let wait = if failures < AUTH_FREE_FAILURES {
+            std::time::Duration::ZERO
+        } else if previous_wait.is_zero() {
+            AUTH_FIRST_WAIT
+        } else {
+            previous_wait.saturating_mul(2).min(AUTH_LONGEST_WAIT)
+        };
+        self.peers.insert(
+            peer,
+            PeerThrottle {
+                failures,
+                wait,
+                allowed_at: now + wait,
+                last_failure: now,
+            },
+        );
+    }
+
+    fn record_success(&mut self, peer: Option<std::net::IpAddr>) {
+        self.peers.remove(&peer);
+    }
+}
+
+async fn authorize(State(guard): State<AuthGuard>, request: Request, next: Next) -> Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    let now = tokio::time::Instant::now();
+    if let Some(retry_after) = guard
+        .throttle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retry_after(peer, now)
+    {
+        let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+        if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
+        return response;
+    }
     let supplied = request
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let matches = supplied.len() == expected.len()
+    let matches = supplied.len() == guard.expected.len()
         && supplied
             .bytes()
-            .zip(expected.bytes())
+            .zip(guard.expected.bytes())
             .fold(0_u8, |difference, (left, right)| {
                 difference | (left ^ right)
             })
             == 0;
     if matches {
+        guard
+            .throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_success(peer);
         next.run(request).await
     } else {
-        StatusCode::UNAUTHORIZED.into_response()
+        guard
+            .throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_failure(peer, now);
+        let mut response = StatusCode::UNAUTHORIZED.into_response();
+        response.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static(AUTH_CHALLENGE),
+        );
+        response
     }
 }
 
@@ -2881,6 +3002,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(
+                denied
+                    .headers()
+                    .get(axum::http::header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(AUTH_CHALLENGE),
+                "{method} {path}"
+            );
         }
 
         let allowed = service
@@ -2907,6 +3036,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unauthorized_requests_throttle_exponentially_after_five_failures_and_reset_on_success()
+    {
+        let service = test_app(
+            AppState::new()
+                .with_model_controller(Arc::new(StubModelInstanceController))
+                .with_authorization("private-capability"),
+        );
+        let peer_a = axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 0, 0, 2], 40000)));
+        let peer_b = axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 0, 0, 3], 40001)));
+        let call = |peer: axum::extract::ConnectInfo<std::net::SocketAddr>, token: &str| {
+            let service = service.clone();
+            let header = format!("Bearer {token}");
+            async move {
+                service
+                    .oneshot(
+                        Request::get("/api/v1/instances")
+                            .extension(peer)
+                            .header("authorization", header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        for _ in 0..5 {
+            let response = call(peer_a, "wrong").await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(AUTH_CHALLENGE),
+            );
+        }
+
+        // Throttled right after the 5th failure, even with the valid token.
+        let throttled = call(peer_a, "private-capability").await;
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            throttled
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("1"),
+        );
+
+        // Other peers remain unaffected.
+        assert_eq!(call(peer_b, "wrong").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(peer_b, "private-capability").await.status(), StatusCode::OK);
+
+        for (wait_secs, next_wait) in [
+            (1, "2"),
+            (2, "4"),
+            (4, "8"),
+            (8, "16"),
+            (16, "32"),
+            (32, "60"),
+            (60, "60"),
+            (60, "60"),
+        ] {
+            tokio::time::advance(std::time::Duration::from_secs(wait_secs)).await;
+            assert_eq!(call(peer_a, "wrong").await.status(), StatusCode::UNAUTHORIZED);
+            let throttled = call(peer_a, "wrong").await;
+            assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                throttled
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(next_wait),
+            );
+        }
+
+        // Valid capability after cooldown succeeds and resets the failure counter.
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert_eq!(call(peer_a, "private-capability").await.status(), StatusCode::OK);
+        for _ in 0..5 {
+            assert_eq!(call(peer_a, "wrong").await.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(
+            call(peer_a, "wrong").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_throttle_caps_tracked_peer_entries() {
+        let mut throttle = AuthThrottle::default();
+        let now = tokio::time::Instant::now();
+        for index in 0..=(AUTH_MAX_TRACKED_PEERS + 32) {
+            let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(index as u32 + 1));
+            throttle.record_failure(Some(ip), now);
+        }
+        assert!(throttle.peers.len() <= AUTH_MAX_TRACKED_PEERS);
     }
 
     use magnitude_service_contracts::models::{

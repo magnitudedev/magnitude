@@ -275,7 +275,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
                     .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
             );
             let graceful_shutdown_tx = Arc::clone(&shutdown_tx);
-            let served = axum::serve(listener, app)
+            let served = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
                 .with_graceful_shutdown(async move {
                     match parent_shutdown.as_mut() {
                         Some(receiver) => tokio::select! {
