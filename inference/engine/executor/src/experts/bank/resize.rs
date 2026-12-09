@@ -1645,7 +1645,7 @@ impl ExpertBank {
                     let Some(Evicted { slots, records, trip, .. }) =
                         self.watcher.shared().shrink(evicting, candidates, None).map_err(DomainError::invariant)?
                     else {
-                        tracing::info!(?holding, from, "a shrink waits a boundary: the watcher evicts nothing now");
+                        tracing::debug!(?holding, from, "a shrink waits a boundary: the watcher evicts nothing now");
                         return Ok(BankStep::Deferred);
                     };
                     let to = slots as u64;

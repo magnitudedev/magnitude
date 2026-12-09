@@ -1022,17 +1022,95 @@ struct BankValueCache {
     saved: f64,
 }
 
+/// Initial and maximum backoff intervals for retrying bank growth after an
+/// allocator refusal (`DeviceRefused`). Allows per-process budget APIs such as
+/// WDDM `VK_EXT_memory_budget` (whose reported ceiling stays flat when an
+/// external process exits) to recover smoothly via periodic single probes
+/// without sawtoothing during active contention.
+const INITIAL_REFUSAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(4);
+const MAX_REFUSAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(16);
+
+/// Half-life for decaying an observed `grow_expert_bank` setup pause so a
+/// transient contention stall cannot permanently block partial regrowth once
+/// contention subsides.
+const GROW_PAUSE_HALF_LIFE_SECONDS: f64 = 10.0;
+
 /// Snapshot of a store's ledger figures when a bank growth on that tier was
 /// refused by the allocator (`BankResized::GrowthRefused` or partial
 /// `BankResized::Grown { refused: Some(_), .. }`). Suppresses retrying growth
-/// on that tier until memory is actually released or `free`/`budget` genuinely
-/// increases by at least one block unit, or a shrink completes on that tier.
+/// on that tier until non-bank memory is released (`allocated` or `held` falls
+/// by at least one block unit below the refusal/post-shrink baseline),
+/// `budget` genuinely rises above the high-water refusal budget, actionable
+/// yielding `IdleClass` (`GraphSlots`) eviction can make room, or the
+/// exponential probe backoff (`4s -> 8s -> 16s`) elapses.
 #[derive(Clone, Copy, Debug)]
 struct GrowthRefusal {
     allocated: u64,
-    free: u64,
+    held: u64,
     budget: u64,
     slots: u64,
+    at: Instant,
+    backoff: std::time::Duration,
+}
+
+impl GrowthRefusal {
+    fn record(
+        prev: Option<Self>,
+        est: &crate::memory::ledger::Estimate,
+        tier: crate::planning::BankTier,
+        slots: u64,
+        now: Instant,
+    ) -> Self {
+        let budget = match tier {
+            crate::planning::BankTier::Host => est.pinned_budget(),
+            crate::planning::BankTier::Bank => est.bank_budget(),
+        };
+        let backoff = prev.map_or(INITIAL_REFUSAL_BACKOFF, |p| {
+            p.backoff.saturating_mul(2).min(MAX_REFUSAL_BACKOFF)
+        });
+        let prev_budget = prev.map_or(0, |p| p.budget);
+        Self {
+            allocated: est.allocated(),
+            held: est.held_now(),
+            budget: budget.max(prev_budget),
+            slots,
+            at: now,
+            backoff,
+        }
+    }
+
+    /// Re-baseline after the bank itself shrank (`BankResized::Shrunk` or
+    /// synchronous bank reclaim): updates `allocated`, `held`, and `slots` to
+    /// the post-shrink store state while preserving the high-water `budget`
+    /// watermark and active backoff timer so a transient WDDM budget dip +
+    /// snap-back cannot trigger a sawtooth back into the refused cliff.
+    fn rebase_after_shrink(
+        &mut self,
+        est: &crate::memory::ledger::Estimate,
+        tier: crate::planning::BankTier,
+        live_slots: u64,
+    ) {
+        let budget = match tier {
+            crate::planning::BankTier::Host => est.pinned_budget(),
+            crate::planning::BankTier::Bank => est.bank_budget(),
+        };
+        self.allocated = est.allocated();
+        self.held = est.held_now();
+        self.budget = self.budget.max(budget);
+        self.slots = live_slots;
+    }
+}
+
+fn effective_grow_pause_seconds(pause: Option<(f64, Instant)>, now: Instant) -> f64 {
+    let Some((seconds, at)) = pause else {
+        return 0.0;
+    };
+    if seconds <= 0.0 {
+        return 0.0;
+    }
+    let age = now.saturating_duration_since(at).as_secs_f64();
+    let decayed = seconds * 0.5_f64.powf(age / GROW_PAUSE_HALF_LIFE_SECONDS);
+    if decayed < 1e-4 { 0.0 } else { decayed }
 }
 /// Native executor with no erased stage or executor type parameters. The
 /// accepted map is vacant while that request's advance is in flight.
@@ -1164,10 +1242,15 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// preventing repeated failing allocation calls until memory is released or
     /// `free`/`budget` genuinely increases by at least one block unit.
     growth_refused: [Option<GrowthRefusal>; crate::planning::BankTier::COUNT],
-    /// Observed one-time wall-time pause (seconds) of the most recent bank
-    /// growth per tier, used to amortize partial-grow admission against the
-    /// ledger's `CacheKind::Bank` `Value::seconds_per_byte`.
-    last_grow_seconds: [f64; crate::planning::BankTier::COUNT],
+    /// Observed one-time wall-time pause (seconds) and timestamp of the most
+    /// recent clean (unrefused) bank growth per tier, decayed with age and used
+    /// to amortize partial-grow admission against the ledger's `CacheKind::Bank`
+    /// `Value::seconds_per_byte`.
+    last_grow_pause: [Option<(f64, Instant)>; crate::planning::BankTier::COUNT],
+    /// Setup pause measured when an in-flight bank growth began (`BankStep::Begun`),
+    /// committed to `last_grow_pause` only when the growth finishes without
+    /// allocator refusal (`BankResized::Grown { refused: None, .. }`).
+    pending_grow_seconds: [Option<f64>; crate::planning::BankTier::COUNT],
     /// A cut of the expert bank begun beside a running chain, until the
     /// owner takes it ([`Self::take_running_release`]): the storage it
     /// resizes.
@@ -4091,7 +4174,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             resize_held: ResizeHeld::default(),
             shrink_step: false,
             growth_refused: [None; crate::planning::BankTier::COUNT],
-            last_grow_seconds: [0.0; crate::planning::BankTier::COUNT],
+            last_grow_pause: [None; crate::planning::BankTier::COUNT],
+            pending_grow_seconds: [None; crate::planning::BankTier::COUNT],
             running_release: None,
             _owner: owner,
             teardown: Default::default(),

@@ -1792,6 +1792,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             super::BankResized::GrowthRefused { .. }
             | super::BankResized::Grown { refused: Some(_), .. }
             | super::BankResized::Stopped { .. } => {
+                // Never poison `last_grow_pause` with a refused or stopped
+                // growth's contention stall.
+                self.pending_grow_seconds[tier.index()] = None;
                 // Caller preemption (`preempted: true`, including synchronous
                 // bank reclaim stopping an in-flight growth) is not a capacity
                 // refusal and must not latch `growth_refused`.
@@ -1803,25 +1806,36 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     self.growth_refused[tier.index()] = None;
                 } else {
                     let est = self.resources.ledgers().of(tier).estimate();
-                    let (free, budget, slots) = match tier {
-                        crate::planning::BankTier::Host => {
-                            (est.pinned_free(), est.pinned_budget(), bank.host_slots())
-                        }
-                        crate::planning::BankTier::Bank => {
-                            (est.bank_free(), est.bank_budget(), bank.slots())
-                        }
+                    let slots = match tier {
+                        crate::planning::BankTier::Host => bank.host_slots(),
+                        crate::planning::BankTier::Bank => bank.slots(),
                     };
-                    self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
-                        allocated: est.allocated(),
-                        free,
-                        budget,
+                    self.growth_refused[tier.index()] = Some(super::GrowthRefusal::record(
+                        self.growth_refused[tier.index()],
+                        &est,
+                        tier,
                         slots,
-                    });
+                        std::time::Instant::now(),
+                    ));
                 }
             }
-            super::BankResized::Shrunk { .. }
-            | super::BankResized::Grown { refused: None, .. } => {
+            super::BankResized::Grown { refused: None, .. } => {
                 self.growth_refused[tier.index()] = None;
+                if let Some(pause) = self.pending_grow_seconds[tier.index()].take() {
+                    self.last_grow_pause[tier.index()] = Some((pause, std::time::Instant::now()));
+                }
+            }
+            super::BankResized::Shrunk { .. } => {
+                self.pending_grow_seconds[tier.index()] = None;
+                self.last_grow_pause[tier.index()] = None;
+                if let Some(refusal) = self.growth_refused[tier.index()].as_mut() {
+                    let est = self.resources.ledgers().of(tier).estimate();
+                    let slots = match tier {
+                        crate::planning::BankTier::Host => bank.host_slots(),
+                        crate::planning::BankTier::Bank => bank.slots(),
+                    };
+                    refusal.rebase_after_shrink(&est, tier, slots);
+                }
             }
         }
         let held = self.resize_held.finish(started, tier, holding);

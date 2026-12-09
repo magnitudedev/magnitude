@@ -950,14 +950,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(Followed::Holds);
         };
-        // Clear any per-tier growth-refusal latch invalidated by a shrink or
-        // synchronous bank reclaim that lowered that tier's slot count.
+        // Re-baseline any standing per-tier growth-refusal latch if synchronous
+        // bank reclaim lowered that tier's slot count outside `advance_expert_bank`,
+        // preserving the high-water budget watermark and backoff timer.
         for (tier, live_slots) in [
             (crate::planning::BankTier::Bank, bank.slots()),
             (crate::planning::BankTier::Host, bank.host_slots()),
         ] {
-            if self.growth_refused[tier.index()].is_some_and(|refusal| live_slots < refusal.slots) {
-                self.growth_refused[tier.index()] = None;
+            if let Some(refusal) = self.growth_refused[tier.index()].as_mut() {
+                if live_slots < refusal.slots {
+                    let est = self.resources.ledgers().of(tier).estimate();
+                    refusal.rebase_after_shrink(&est, tier, live_slots);
+                }
             }
         }
         // Clear any prior gap request before re-deriving; `GraphSlotsReclaimer`
@@ -1046,14 +1050,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// hysteresis.
     fn next_bank_move(&self, bank: &dyn super::ElasticBank) -> Result<Option<(BankHolding, BankMove)>, DomainError> {
         let serving = !self.requests.is_empty();
+        let now = Instant::now();
+        let grow_pauses = self
+            .last_grow_pause
+            .map(|pause| super::effective_grow_pause_seconds(pause, now));
         self.derive_bank(bank, |derived| {
             select_bank_move(
                 derived,
                 |tier| self.resources.ledgers().of(tier),
                 &self.growth_refused,
-                &self.last_grow_seconds,
+                &grow_pauses,
                 self.idle_class.bytes(),
                 serving,
+                now,
             )
         })
     }
@@ -1168,8 +1177,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         if let BankStep::Begun(tier) = step {
             self.resize_held.begin(tier, started);
-            self.growth_refused[tier.index()] = None;
-            self.last_grow_seconds[tier.index()] = started.elapsed().as_secs_f64();
+            self.pending_grow_seconds[tier.index()] = Some(started.elapsed().as_secs_f64());
         }
         Ok(step)
     }
@@ -2202,6 +2210,7 @@ fn select_bank_move<'a>(
     last_grow_seconds: &[f64; crate::planning::BankTier::COUNT],
     idle_class_bytes: u64,
     serving: bool,
+    now: Instant,
 ) -> Option<(BankHolding, BankMove)> {
     let mut first_grow = None;
     for &(target, slots) in derived {
@@ -2218,6 +2227,7 @@ fn select_bank_move<'a>(
                         last_grow_seconds[target.tier.index()],
                         idle_class_bytes,
                         serving,
+                        now,
                     )
                 {
                     first_grow = Some((target.holding, mv));
@@ -2239,7 +2249,11 @@ fn select_bank_move<'a>(
 ///   expected saved seconds (`gained * saved_seconds_per_byte`) exceeds the
 ///   one-time resize pause cost (`grow_pause_seconds`), with zero arbitrary
 ///   byte caps (`256 MiB` / `sat_charge / 64`).
-/// - Honors the per-tier allocator-refusal latch on `ledger`.
+/// - Honors the per-tier allocator-refusal latch on `ledger`, reopening on
+///   non-bank memory release, a genuine budget increase above the refusal
+///   high-water mark, actionable yielding `IdleClass` eviction, or expiry of
+///   the exponential probe backoff.
+#[allow(clippy::too_many_arguments)]
 fn allow_bank_grow(
     target: &crate::experts::derived::HoldingTarget<'_>,
     to: u64,
@@ -2248,6 +2262,7 @@ fn allow_bank_grow(
     grow_pause_seconds: f64,
     idle_class_bytes: u64,
     serving: bool,
+    now: Instant,
 ) -> bool {
     if serving && target.holding == BankHolding::Host {
         return false;
@@ -2269,16 +2284,17 @@ fn allow_bank_grow(
     }
     if let Some(refusal) = growth_refused {
         let unit = target.shape.block_bytes().max(1);
-        let (free_now, budget_now) = match target.tier {
-            crate::planning::BankTier::Host => (est.pinned_free(), est.pinned_budget()),
-            crate::planning::BankTier::Bank => (est.bank_free(), est.bank_budget()),
+        let budget_now = match target.tier {
+            crate::planning::BankTier::Host => est.pinned_budget(),
+            crate::planning::BankTier::Bank => est.bank_budget(),
         };
         let released = refusal.allocated.saturating_sub(est.allocated()) >= unit;
-        let free_grew = free_now.saturating_sub(refusal.free) >= unit;
+        let held_released = refusal.held.saturating_sub(est.held_now()) >= unit;
         let budget_grew = budget_now.saturating_sub(refusal.budget) >= unit;
         let will_release_idle_class =
             growth_releases_idle_class(target.holding, target.tier, gained, &est, idle_class_bytes);
-        if !released && !free_grew && !budget_grew && !will_release_idle_class {
+        let probe_due = now.saturating_duration_since(refusal.at) >= refusal.backoff;
+        if !released && !held_released && !budget_grew && !will_release_idle_class && !probe_due {
             return false;
         }
     }
