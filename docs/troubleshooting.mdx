@@ -77,6 +77,10 @@ Open **Settings → About** and read the error. Use **Retry update** when offere
 
 On Linux, installation may require package-manager authorization. Do not quit the installer while it is replacing the app.
 
+## Updating from 0.3.21 or 0.3.22
+
+Desktop versions 0.3.21 and 0.3.22 fail to download updates in-app with "Could not download Magnitude …" across macOS, Windows, and Linux. Install 0.3.23 or newer using the installer from [magnitude.dev/download](https://magnitude.dev/download) — it upgrades in-place and keeps your models, chats, and settings. You can also quit Magnitude Desktop completely and run `magnitude update` from a terminal.
+
 ## Windows cannot save an update
 
 Versions 0.1.4 and 0.1.5 can fail with “The downloaded update could not be saved.” Install a newer version containing the fix using its Windows installer. The affected versions cannot install the fix through their updater. Deleting the updates folder does not repair it; keep your models and settings.
