@@ -9,7 +9,7 @@ import { ProcessStartIdentitySchema } from "@magnitudedev/utils/process-groups"
 import { OwnedChildSpawner, OwnedChildSpawnFailed, OwnedChildObservationFailed, OwnedChildRetirementFailed } from "./owned-child"
 import { WindowsJobOwner } from "@magnitudedev/utils/windows-native"
 import { WindowsPipeName, WindowsPrivatePipes } from "@magnitudedev/utils/windows-native"
-import { encodeWindowsCommand } from "@magnitudedev/utils/windows-native"
+import { encodeWindowsCommand, mergeWindowsEnvironment } from "@magnitudedev/utils/windows-native"
 import { windowsPipeDuplex } from "./windows-control"
 
 /** The application-scoped job owner, not the attempt scope, retains native cleanup authority. */
@@ -28,9 +28,11 @@ export const makeWindowsOwnedChildSpawner = Effect.gen(function* () {
       Stream.takeWhile(bytes => bytes.length > 0),
       Stream.runForEach(diagnostics.append),
     )), Effect.forkScoped)
-    const encoded = yield* encodeWindowsCommand({ executable: command.executable, arguments: command.arguments, environment: {
-      ...command.environment, MAGNITUDE_OWNER_PIPE: controlName,
-    } }).pipe(Effect.mapError(error => spawnFailure(error.message)))
+    const encoded = yield* encodeWindowsCommand({
+      executable: command.executable,
+      arguments: command.arguments,
+      environment: mergeWindowsEnvironment(command.environment, { MAGNITUDE_OWNER_PIPE: controlName }),
+    }).pipe(Effect.mapError(error => spawnFailure(error.message)))
     const job = yield* Effect.acquireRelease(jobs.spawn(encoded, { _tag: "Diagnostics", output: outputName }).pipe(Effect.mapError(error => spawnFailure(error.message))),
       job => job.retire("10 seconds").pipe(Effect.catchAll(error => Effect.logError("Windows child cleanup remains unproven; application retains its job", error))),
     )

@@ -16,7 +16,7 @@ if (process.argv.includes('--stdio-fixture-child')) {
   const ownerNative = require(process.env.MAGNITUDE_FIXTURE_NATIVE_ADDON);
   ownerNative.guardParent(0);
   assert.equal(ownerNative.guardParent(0), undefined);
-  process.stdout.write(JSON.stringify({ pid: process.pid, argument: process.argv.at(-1), empty: process.env.MAGNITUDE_FIXTURE_EMPTY, unicode: process.env.MAGNITUDE_FIXTURE_UNICODE }) + '\n');
+  process.stdout.write(JSON.stringify({ pid: process.pid, argument: process.argv.at(-1), empty: process.env.MAGNITUDE_FIXTURE_EMPTY, unicode: process.env.MAGNITUDE_FIXTURE_UNICODE, dup: process.env.MAGNITUDE_FIXTURE_DUP }) + '\n');
   setInterval(() => {}, 1000);
 } else {
 const native = require(process.argv.at(-1));
@@ -121,10 +121,10 @@ const readExactly = async (pipe, size) => {
     const quoted = value => '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"';
     const argument = 'spaces "quotes" and trailing slash\\';
     const command = [process.execPath, process.argv[1], '--owned-fixture-child', argument].map(quoted).join(' ');
-    const environment = Object.entries({ ...process.env, MAGNITUDE_FIXTURE_EMPTY: "", MAGNITUDE_FIXTURE_UNICODE: "模型🙂", MAGNITUDE_FIXTURE_NATIVE_ADDON: process.argv.at(-1) }).filter(([key, value]) => !key.startsWith('=') && value !== undefined)
-      .map(([key, value]) => `${key}=${value}`).join('\0') + '\0\0';
+    const environment = [...Object.entries({ ...process.env, MAGNITUDE_FIXTURE_EMPTY: "", MAGNITUDE_FIXTURE_UNICODE: "模型🙂", MAGNITUDE_FIXTURE_NATIVE_ADDON: process.argv.at(-1) }).filter(([key, value]) => !key.startsWith('=') && value !== undefined)
+      .map(([key, value]) => `${key}=${value}`), 'MAGNITUDE_FIXTURE_DUP=first', 'magnitude_fixture_dup=second'].join('\0') + '\0\0';
     assert.throws(() => native.ownedProcessIdentity({}), /owned Windows process/);
-    assert.throws(() => native.spawnOwnedProcess(process.execPath, command, 'Path=a\0PATH=b\0\0', output.name), { win32Code: 87 });
+    assert.throws(() => native.spawnOwnedProcess(process.execPath, command, 'INVALID_NO_EQUALS\0\0', output.name), { win32Code: 87 });
     assert.throws(() => native.spawnOwnedProcess(process.execPath, command, 'A=a\0\0B=b\0\0', output.name), /Invalid owned Windows process arguments/);
     const owned = native.spawnOwnedProcess(process.execPath, command, environment, output.name);
     try {
@@ -139,7 +139,7 @@ const readExactly = async (pipe, size) => {
       await native.acceptPrivatePipe(output.pipe);
       let text = '';
       while (!text.includes('\n')) text += (await native.readPrivatePipe(output.pipe)).toString();
-      assert.deepEqual(JSON.parse(text), { pid: identity.pid, argument, empty: "", unicode: "模型🙂" });
+      assert.deepEqual(JSON.parse(text), { pid: identity.pid, argument, empty: "", unicode: "模型🙂", dup: "second" });
       native.terminateOwnedProcess(owned);
       // Root exit and job retirement are separate native observations.
       while (native.ownedProcessExit(owned) === null) await new Promise(resolve => setTimeout(resolve, 10));

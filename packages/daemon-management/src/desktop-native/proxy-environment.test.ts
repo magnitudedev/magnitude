@@ -113,24 +113,61 @@ describe("proxy environment resolution", () => {
     const plain = { PATH: "/usr/bin" }
     expect(ensureLoopbackNoProxy(plain)).toBe(plain)
 
-    // Lowercase no_proxy is kept synchronized so libraries reading lowercase never bypass loopback
+    // On Unix, lowercase no_proxy is kept synchronized so libraries reading lowercase never bypass loopback
     const withLower = ensureLoopbackNoProxy({
       https_proxy: "http://proxy.corp:8080",
       no_proxy: "corp.internal",
-    })
+    }, "darwin")
     expect(withLower.NO_PROXY).toBe("corp.internal,127.0.0.1,localhost,::1")
     expect(withLower.no_proxy).toBe("corp.internal,127.0.0.1,localhost,::1")
+
+    // On Windows, collapse all NO_PROXY case variants into a single canonical NO_PROXY key
+    // and never get tripped by Windows process.env's case-insensitive Proxy getter.
+    const winLower = ensureLoopbackNoProxy({
+      http_proxy: "http://127.0.0.1:7890",
+      no_proxy: "corp.internal",
+    }, "win32")
+    expect(winLower.NO_PROXY).toBe("corp.internal,127.0.0.1,localhost,::1")
+    expect(Object.keys(winLower).filter(key => key.toUpperCase() === "NO_PROXY")).toEqual(["NO_PROXY"])
+
+    const winProcessEnvProxy = new Proxy(
+      { HTTP_PROXY: "http://127.0.0.1:7890", NO_PROXY: "corp.internal" } as Record<string, string>,
+      {
+        get(target, prop) {
+          if (typeof prop === "string") {
+            const match = Object.keys(target).find(k => k.toUpperCase() === prop.toUpperCase())
+            return match ? target[match] : undefined
+          }
+          return Reflect.get(target, prop)
+        },
+      },
+    )
+    const winFromProxy = ensureLoopbackNoProxy(winProcessEnvProxy, "win32")
+    expect(winFromProxy.NO_PROXY).toBe("corp.internal,127.0.0.1,localhost,::1")
+    expect(Object.keys(winFromProxy).filter(key => key.toUpperCase() === "NO_PROXY")).toEqual(["NO_PROXY"])
   })
 
   it("merges login-shell fallback without overriding explicit env vars", () => {
     const merged = mergeProxyEnvironment(
       { https_proxy: "http://explicit:8443", PATH: "/usr/bin" },
       { HTTPS_PROXY: "http://shell:8443", HTTP_PROXY: "http://shell:8080", NO_PROXY: ".corp" },
+      "darwin",
     )
     expect(merged.https_proxy).toBe("http://explicit:8443")
     expect(merged.HTTPS_PROXY).toBeUndefined()
     expect(merged.HTTP_PROXY).toBe("http://shell:8080")
     expect(merged.NO_PROXY).toBe(".corp")
+
+    // On Windows, fallback with both uppercase and lowercase proxy vars must never emit duplicates
+    const winMerged = mergeProxyEnvironment(
+      { Path: "C:\\Windows", no_proxy: "" },
+      { HTTP_PROXY: "http://127.0.0.1:7890", http_proxy: "http://127.0.0.1:7890", NO_PROXY: ".corp", no_proxy: ".corp" },
+      "win32",
+    )
+    expect(Object.keys(winMerged).filter(key => key.toUpperCase() === "HTTP_PROXY")).toEqual(["HTTP_PROXY"])
+    expect(Object.keys(winMerged).filter(key => key.toUpperCase() === "NO_PROXY")).toEqual(["NO_PROXY"])
+    expect(winMerged.HTTP_PROXY).toBe("http://127.0.0.1:7890")
+    expect(winMerged.NO_PROXY).toBe(".corp")
   })
 
   it("selects proxy per URL while honoring NO_PROXY rules", () => {

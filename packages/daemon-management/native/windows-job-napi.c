@@ -48,11 +48,20 @@ static int key_length(const WCHAR *entry) {
   const WCHAR *separator = wcschr(entry + (*entry == L'=' ? 1 : 0), L'=');
   return separator ? (int)(separator - entry) : 0;
 }
+typedef struct {
+  WCHAR *entry;
+  size_t order;
+} environment_entry;
+
 static int compare_environment(const void *left, const void *right) {
-  const WCHAR *a = *(const WCHAR *const *)left, *b = *(const WCHAR *const *)right;
-  return CompareStringOrdinal(a, key_length(a), b, key_length(b), TRUE) - CSTR_EQUAL;
+  const environment_entry *a = (const environment_entry *)left;
+  const environment_entry *b = (const environment_entry *)right;
+  int compared = CompareStringOrdinal(a->entry, key_length(a->entry), b->entry, key_length(b->entry), TRUE) - CSTR_EQUAL;
+  if (compared != 0) return compared;
+  return a->order < b->order ? -1 : (a->order > b->order ? 1 : 0);
 }
-/* Compare using Windows' own case folding, not the host JavaScript locale or Unicode version. */
+/* Sort and stably deduplicate (last entry wins) using Windows' own ordinal case folding,
+ * not the host JavaScript locale or Unicode version. */
 static DWORD order_environment(WCHAR *block) {
   size_t count = 0, units = 0;
   while (block[units]) {
@@ -64,21 +73,28 @@ static DWORD order_environment(WCHAR *block) {
     ++count;
   }
   if (!count) return ERROR_SUCCESS;
-  WCHAR **entries = calloc(count, sizeof(*entries));
+  environment_entry *entries = calloc(count, sizeof(*entries));
   WCHAR *ordered = calloc(units + 1, sizeof(*ordered));
   if (!entries || !ordered) { free(entries); free(ordered); return ERROR_NOT_ENOUGH_MEMORY; }
   size_t offset = 0;
-  for (size_t index = 0; index < count; ++index) { entries[index] = block + offset; offset += wcslen(entries[index]) + 1; }
+  for (size_t index = 0; index < count; ++index) {
+    entries[index].entry = block + offset;
+    entries[index].order = index;
+    offset += wcslen(entries[index].entry) + 1;
+  }
   qsort(entries, count, sizeof(*entries), compare_environment);
   offset = 0;
-  DWORD error = ERROR_SUCCESS;
   for (size_t index = 0; index < count; ++index) {
-    if (index && compare_environment(&entries[index - 1], &entries[index]) == 0) { error = ERROR_INVALID_PARAMETER; break; }
-    size_t length = wcslen(entries[index]) + 1;
-    memcpy(ordered + offset, entries[index], length * sizeof(WCHAR)); offset += length;
+    if (index + 1 < count && CompareStringOrdinal(
+        entries[index].entry, key_length(entries[index].entry),
+        entries[index + 1].entry, key_length(entries[index + 1].entry), TRUE) == CSTR_EQUAL) continue;
+    size_t length = wcslen(entries[index].entry) + 1;
+    memcpy(ordered + offset, entries[index].entry, length * sizeof(WCHAR));
+    offset += length;
   }
-  if (!error) memcpy(block, ordered, (units + 1) * sizeof(WCHAR));
-  free(entries); free(ordered); return error;
+  ordered[offset] = L'\0';
+  memcpy(block, ordered, (offset + 1) * sizeof(WCHAR));
+  free(entries); free(ordered); return ERROR_SUCCESS;
 }
 
 static BOOL private_pipe_name(const WCHAR *name) {

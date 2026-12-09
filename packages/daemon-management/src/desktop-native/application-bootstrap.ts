@@ -2,7 +2,7 @@ import { Effect, Layer, Option, Schema } from "effect"
 import { FileSystem } from "@effect/platform"
 import { posix, win32 } from "node:path"
 import { MAGNITUDE_RPC_VERSION } from "@magnitudedev/sdk"
-import { nativeWindowsJobOwnerLayer, nativeWindowsPrivatePipesLayer } from "@magnitudedev/utils/windows-native"
+import { mergeWindowsEnvironment, nativeWindowsJobOwnerLayer, nativeWindowsPrivatePipesLayer } from "@magnitudedev/utils/windows-native"
 import { makeUnixOwnedChildSpawner, OwnedChildSpawner, OwnedChildSpawnFailed, type OwnedChildCommand } from "./owned-child"
 import { makeWindowsOwnedChildSpawner } from "./windows-owned-child"
 import { makeOwnedService, type OwnerAgent } from "./owned-service"
@@ -80,6 +80,15 @@ export const applicationServiceCommand = (options: {
 }): OwnedChildCommand => {
   const { runtime, profile, environment, platform, architecture } = options
   const path = paths(platform)
+  const overrides = {
+    MAGNITUDE_NATIVE_HOST: applicationNativeHostPath(runtime, platform, architecture),
+    ...(runtime._tag === "Installed" || environment.MAGNITUDE_ICN_PATH ? {} : {
+      MAGNITUDE_ICN_PATH: path.join(runtime.repository, "inference/target/development/installation.json"),
+    }),
+  }
+  const mergedEnvironment = platform === "win32"
+    ? mergeWindowsEnvironment(environment, overrides)
+    : { ...environment, ...overrides }
   return {
     output: options.output,
     logFile: Option.some(path.join(profile.dataDirectory, "logs", "service.log")),
@@ -88,10 +97,7 @@ export const applicationServiceCommand = (options: {
       : environment.MAGNITUDE_BUN_PATH ?? "bun",
     arguments: [...(runtime._tag === "Installed" ? [] : [path.join(runtime.repository, "packages/acn/src/binary.ts")]),
       "serve", "--data-dir", profile.dataDirectory, "--port", String(profile.port)],
-    environment: ensureLoopbackNoProxy({ ...environment, MAGNITUDE_NATIVE_HOST: applicationNativeHostPath(runtime, platform, architecture),
-      ...(runtime._tag === "Installed" || environment.MAGNITUDE_ICN_PATH ? {} : {
-        MAGNITUDE_ICN_PATH: path.join(runtime.repository, "inference/target/development/installation.json"),
-      }) }),
+    environment: ensureLoopbackNoProxy(mergedEnvironment, platform),
   }
 }
 
