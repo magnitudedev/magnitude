@@ -1035,20 +1035,30 @@ const MAX_REFUSAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(
 /// contention subsides.
 const GROW_PAUSE_HALF_LIFE_SECONDS: f64 = 10.0;
 
+/// Non-bank memory currently held in a store (`held_now` minus bank slots,
+/// bank tables, and records-pool spare granules). Invariant across the bank's
+/// own shrinks and asynchronous pool block returns, so only genuine non-bank
+/// releases (finished requests, evicted `Prefix` / `GraphSlots`) lower it.
+fn non_bank_held(est: &crate::memory::ledger::Estimate) -> u64 {
+    let bank_owned = est
+        .cache_of(crate::memory::ledger::CacheKind::Bank)
+        .saturating_add(est.cache_of(crate::memory::ledger::CacheKind::Table))
+        .saturating_add(est.bank_spare());
+    est.held_now().saturating_sub(bank_owned)
+}
+
 /// Snapshot of a store's ledger figures when a bank growth on that tier was
 /// refused by the allocator (`BankResized::GrowthRefused` or partial
 /// `BankResized::Grown { refused: Some(_), .. }`). Suppresses retrying growth
-/// on that tier until non-bank memory is released (`allocated` or `held` falls
-/// by at least one block unit below the refusal/post-shrink baseline),
-/// `budget` genuinely rises above the high-water refusal budget, actionable
-/// yielding `IdleClass` (`GraphSlots`) eviction can make room, or the
-/// exponential probe backoff (`4s -> 8s -> 16s`) elapses.
+/// on that tier until non-bank memory is released (`non_bank_held` falls by at
+/// least one block unit), `budget` genuinely rises above the high-water refusal
+/// budget, actionable yielding `IdleClass` (`GraphSlots`) eviction can make
+/// room, or the exponential probe backoff (`4s -> 8s -> 16s`) elapses.
 #[derive(Clone, Copy, Debug)]
 struct GrowthRefusal {
-    allocated: u64,
-    held: u64,
+    non_bank_held: u64,
     budget: u64,
-    slots: u64,
+    ceiling_slots: u64,
     at: Instant,
     backoff: std::time::Duration,
 }
@@ -1069,35 +1079,47 @@ impl GrowthRefusal {
             p.backoff.saturating_mul(2).min(MAX_REFUSAL_BACKOFF)
         });
         let prev_budget = prev.map_or(0, |p| p.budget);
+        let ceiling_slots = prev.map_or(slots, |p| p.ceiling_slots.max(slots));
         Self {
-            allocated: est.allocated(),
-            held: est.held_now(),
+            non_bank_held: non_bank_held(est),
             budget: budget.max(prev_budget),
-            slots,
+            ceiling_slots,
             at: now,
             backoff,
         }
     }
 
-    /// Re-baseline after the bank itself shrank (`BankResized::Shrunk` or
-    /// synchronous bank reclaim): updates `allocated`, `held`, and `slots` to
-    /// the post-shrink store state while preserving the high-water `budget`
-    /// watermark and active backoff timer so a transient WDDM budget dip +
-    /// snap-back cannot trigger a sawtooth back into the refused cliff.
-    fn rebase_after_shrink(
+    /// Update the standing refusal watermark after a shrink or a partial growth
+    /// that stopped at or below `ceiling_slots` (proving the refused cliff has
+    /// not yet been crossed). Keeps `ceiling_slots` intact and preserves or
+    /// escalates backoff so a bank shrink + WDDM budget snap-back cannot
+    /// sawtooth back into the refused cliff.
+    fn note_shrink(
         &mut self,
         est: &crate::memory::ledger::Estimate,
         tier: crate::planning::BankTier,
-        live_slots: u64,
     ) {
         let budget = match tier {
             crate::planning::BankTier::Host => est.pinned_budget(),
             crate::planning::BankTier::Bank => est.bank_budget(),
         };
-        self.allocated = est.allocated();
-        self.held = est.held_now();
         self.budget = self.budget.max(budget);
-        self.slots = live_slots;
+    }
+
+    fn note_partial_below_ceiling(
+        &mut self,
+        est: &crate::memory::ledger::Estimate,
+        tier: crate::planning::BankTier,
+        now: Instant,
+    ) {
+        let budget = match tier {
+            crate::planning::BankTier::Host => est.pinned_budget(),
+            crate::planning::BankTier::Bank => est.bank_budget(),
+        };
+        self.non_bank_held = non_bank_held(est);
+        self.budget = self.budget.max(budget);
+        self.at = now;
+        self.backoff = self.backoff.saturating_mul(2).min(MAX_REFUSAL_BACKOFF);
     }
 }
 

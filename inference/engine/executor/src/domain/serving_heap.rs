@@ -950,20 +950,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(Followed::Holds);
         };
-        // Re-baseline any standing per-tier growth-refusal latch if synchronous
-        // bank reclaim lowered that tier's slot count outside `advance_expert_bank`,
-        // preserving the high-water budget watermark and backoff timer.
-        for (tier, live_slots) in [
-            (crate::planning::BankTier::Bank, bank.slots()),
-            (crate::planning::BankTier::Host, bank.host_slots()),
-        ] {
-            if let Some(refusal) = self.growth_refused[tier.index()].as_mut() {
-                if live_slots < refusal.slots {
-                    let est = self.resources.ledgers().of(tier).estimate();
-                    refusal.rebase_after_shrink(&est, tier, live_slots);
-                }
-            }
-        }
         // Clear any prior gap request before re-deriving; `GraphSlotsReclaimer`
         // sets it again only if synchronous reclaim at this boundary needs a
         // quiet gap to detach `IdleClass` (`CacheKind::GraphSlots`).
@@ -2288,13 +2274,12 @@ fn allow_bank_grow(
             crate::planning::BankTier::Host => est.pinned_budget(),
             crate::planning::BankTier::Bank => est.bank_budget(),
         };
-        let released = refusal.allocated.saturating_sub(est.allocated()) >= unit;
-        let held_released = refusal.held.saturating_sub(est.held_now()) >= unit;
+        let released = refusal.non_bank_held.saturating_sub(super::non_bank_held(&est)) >= unit;
         let budget_grew = budget_now.saturating_sub(refusal.budget) >= unit;
         let will_release_idle_class =
             growth_releases_idle_class(target.holding, target.tier, gained, &est, idle_class_bytes);
         let probe_due = now.saturating_duration_since(refusal.at) >= refusal.backoff;
-        if !released && !held_released && !budget_grew && !will_release_idle_class && !probe_due {
+        if !released && !budget_grew && !will_release_idle_class && !probe_due {
             return false;
         }
     }

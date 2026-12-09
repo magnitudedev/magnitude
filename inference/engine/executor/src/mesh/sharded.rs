@@ -3642,6 +3642,11 @@ pub struct ShardedMeshExecutor {
     router_probe: Option<RouterProbeConfig>,
     /// Per-layer router captures from the most recent probed step.
     last_router_captures: Vec<LayerRouterCapture>,
+    /// Thread ownership guards for every rank's `DeviceLedgers` (`Changes::own`),
+    /// held across post-seal bank settling, host backing, serving-time memory
+    /// observation/reclaim, and `Drop` teardown (dropped after `ranks`,
+    /// `mesh_state`, and `device_group`).
+    _ledger_owners: Vec<crate::memory::ledger::Owner>,
 }
 
 impl Drop for ShardedMeshExecutor {
@@ -12568,6 +12573,10 @@ impl ShardedMeshExecutor {
                 },
             );
         }
+        let ledger_owners: Vec<crate::memory::ledger::Owner> = ranks
+            .iter()
+            .filter_map(|r| r.resident.ledgers.as_ref().map(|l| l.changes().own()))
+            .collect();
         let exec = Self {
             device_group: std::mem::ManuallyDrop::new(device_group),
             shard_plan,
@@ -12591,6 +12600,7 @@ impl ShardedMeshExecutor {
             fail_next_after_ngram_queue: None,
             router_probe: None,
             last_router_captures: Vec::new(),
+            _ledger_owners: ledger_owners,
         };
         exec.seal_load(crate::experts::LoadComplete::sealed());
         exec.settle_streamed_banks()?;

@@ -1819,10 +1819,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     ));
                 }
             }
-            super::BankResized::Grown { refused: None, .. } => {
-                self.growth_refused[tier.index()] = None;
+            super::BankResized::Grown { refused: None, to, .. } => {
+                let now = std::time::Instant::now();
+                if let Some(refusal) = self.growth_refused[tier.index()].as_mut() {
+                    if *to > refusal.ceiling_slots {
+                        self.growth_refused[tier.index()] = None;
+                    } else {
+                        let est = self.resources.ledgers().of(tier).estimate();
+                        refusal.note_partial_below_ceiling(&est, tier, now);
+                    }
+                }
                 if let Some(pause) = self.pending_grow_seconds[tier.index()].take() {
-                    self.last_grow_pause[tier.index()] = Some((pause, std::time::Instant::now()));
+                    self.last_grow_pause[tier.index()] = Some((pause, now));
                 }
             }
             super::BankResized::Shrunk { .. } => {
@@ -1830,11 +1838,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.last_grow_pause[tier.index()] = None;
                 if let Some(refusal) = self.growth_refused[tier.index()].as_mut() {
                     let est = self.resources.ledgers().of(tier).estimate();
-                    let slots = match tier {
-                        crate::planning::BankTier::Host => bank.host_slots(),
-                        crate::planning::BankTier::Bank => bank.slots(),
-                    };
-                    refusal.rebase_after_shrink(&est, tier, slots);
+                    refusal.note_shrink(&est, tier);
                 }
             }
         }

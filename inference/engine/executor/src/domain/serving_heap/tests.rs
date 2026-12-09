@@ -962,14 +962,15 @@ fn growth_refusal_suppresses_wddm_sawtooth_and_recovers_via_backoff_probe_with_p
     assert_eq!(refused[BankTier::Bank.index()].unwrap().backoff, INITIAL_REFUSAL_BACKOFF);
 
     // WDDM dips budget briefly; bank shrinks 32 -> 17 slots (releasing 15 slots
-    // of its own cache) and re-baselines the standing refusal.
+    // of its own cache, including async spare-granule return) while standing
+    // refusal keeps its high-water budget and `non_bank_held` invariant.
     let t2 = t1 + Duration::from_millis(500);
     device.read(device.sampled(t2), Reading::device(TOTAL, ceiling_avail / 2, NO_LAG));
     bank_cache.shrink_to(17 * slot_bytes);
     refused[BankTier::Bank.index()]
         .as_mut()
         .unwrap()
-        .rebase_after_shrink(&device.estimate(), BankTier::Bank, 17);
+        .note_shrink(&device.estimate(), BankTier::Bank);
 
     // 500 ms later WDDM snaps budget right back to its 8 GiB ceiling while our
     // bank sits at 17 slots: MUST stay latched (zero sawtooth!).

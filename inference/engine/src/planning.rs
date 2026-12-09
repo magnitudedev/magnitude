@@ -1692,7 +1692,11 @@ pub fn model_geometry_from_load(
     let mut rank0_aux_bytes: u64 = 0;
 
     for w in load.weights() {
-        let bytes = w.storage_bytes().unwrap_or(w.resident_bytes);
+        let bytes = w
+            .stored_extent_bytes()
+            .ok()
+            .or_else(|| w.storage_bytes().ok())
+            .unwrap_or(w.resident_bytes);
         let elems: u128 = w
             .descriptor
             .shape
@@ -3121,6 +3125,77 @@ mod tests {
         assert!(
             geom_bf16.total_weight_bytes() > geom_q8.total_weight_bytes(),
             "BF16 package must price strictly larger total weight bytes than 1B/weight package"
+        );
+    }
+
+    /// Regression for Track 6 Bug #2: when `assess_mesh_pooled_fit` builds
+    /// `ModelGeometry` from a 1-GPU streamed primary draft (`Holding::Banked`),
+    /// `model_geometry_from_load` MUST read `stored_extent_bytes()` (the full
+    /// routed expert stack) rather than `storage_bytes()` (which is 0 for banked
+    /// weights), so multi-GPU assessment never underestimates MoE weights by >2x.
+    #[test]
+    fn model_geometry_from_load_includes_full_banked_routed_experts_for_streamed_moe() {
+        use magnitude_executor::{
+            ExecutionPath, WeightBound,
+            fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest},
+            platform::{DeviceRequest, ReleaseRate},
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let mut definition = qwen4exp_fixture_definition_of(1, 128);
+        definition.decoder.context_limit = 4096;
+        let pkg = streamed_experts_manifest(&definition);
+        let geom_manifest = model_geometry_from_manifest(&definition, &pkg);
+        let manifest_expert_bytes = geom_manifest
+            .moe
+            .as_ref()
+            .expect("qwen4exp fixture is MoE")
+            .expert_bytes;
+
+        let catalog = Devices::discover(&[]).unwrap();
+        let Some((manifest, selected)) = [
+            seismic::BackendName::Cuda,
+            seismic::BackendName::Metal,
+            seismic::BackendName::Vulkan,
+        ]
+        .into_iter()
+        .find_map(|backend| {
+            let model = crate::options::ModelPolicy {
+                weight_bound: Some(WeightBound::Room(16 << 20)),
+                ..crate::options::ModelPolicy::default()
+            }
+            .resolve(&definition)
+            .ok()?;
+            let candidate = ExecutionManifest::new(
+                pkg.clone(),
+                definition.clone(),
+                model,
+                crate::options::standard_service_limits(),
+                ExecutionPath::Native,
+                DeviceRequest::Backend(backend),
+                Some(cache.path().to_owned()),
+                Some(cache.path().to_owned()),
+                ReleaseRate::of_machine(None),
+            )
+            .ok()?;
+            let selected = select_mesh_devices(&catalog, &candidate).ok()?;
+            selected.into_iter().next().map(|s| (candidate, s))
+        }) else {
+            return;
+        };
+        let resident = plan_resident(&manifest, &selected).expect("streamed resident draft");
+        if resident.load().expert_bank().is_none() {
+            return;
+        }
+        let geom_load = model_geometry_from_load(&definition, resident.load());
+        let load_expert_bytes = geom_load
+            .moe
+            .as_ref()
+            .expect("streamed load geom is MoE")
+            .expert_bytes;
+        assert!(
+            load_expert_bytes * 10 >= manifest_expert_bytes * 9
+                && load_expert_bytes * 9 <= manifest_expert_bytes * 10,
+            "streamed ModelLoadPlan must price full banked routed experts: load={load_expert_bytes} vs manifest={manifest_expert_bytes}"
         );
     }
 

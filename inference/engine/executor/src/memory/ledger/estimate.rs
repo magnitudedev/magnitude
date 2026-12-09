@@ -37,6 +37,51 @@ mod m5_estimate_derivation_tests {
         assert_eq!(half_life, Duration::from_secs(24));
     }
 
+    #[test]
+    fn update_peak_decays_through_small_jitter_while_holding_commensurate_pulses() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let t0 = Instant::now();
+        let hold = Duration::from_secs(2);
+        let half_life = Duration::from_secs(6);
+        let floor = 4096;
+
+        // Large 2 GiB contention spike sets peak_rise = 2 GiB.
+        let (p0, at0) = update_peak(None, 2 * GIB, t0, false, false, hold, half_life, floor);
+        assert_eq!(p0, 2 * GIB);
+
+        // Continuous small WDDM/compositor jitter (2 MiB every 1s) must NOT
+        // freeze peak_rise at 2 GiB: after hold (2s) + 3 half-lives (18s),
+        // peak_rise decays smoothly to <= 256 MiB.
+        let (mut p, mut at, mut prev_t) = (p0, at0, t0);
+        for sec in 1..=20 {
+            let now = t0 + Duration::from_secs(sec);
+            let (next_p, next_at) = update_peak(Some((p, at, prev_t)), 2 * MIB, now, false, false, hold, half_life, floor);
+            p = next_p;
+            at = next_at;
+            prev_t = now;
+        }
+        assert!(
+            p <= 260 * MIB,
+            "small 2 MiB jitter must not freeze 2 GiB peak_rise: still {p} bytes after 20s"
+        );
+
+        // Conversely, a recurring commensurate pulse (>= decayed / 2) refreshes
+        // the hold timer so recurring multi-slot UMA pulses do not oscillate.
+        let (p_rec, at_rec) = update_peak(
+            Some((2 * GIB, t0, t0 + Duration::from_secs(1))),
+            GIB,
+            t0 + Duration::from_secs(2),
+            false,
+            false,
+            hold,
+            half_life,
+            floor,
+        );
+        assert_eq!(p_rec, 2 * GIB);
+        assert_eq!(at_rec, t0 + Duration::from_secs(2));
+    }
+
     /// Issue #413 (Bug B1): when WDDM snaps `DXGI.Budget` back downward mid-grow
     /// (e.g. `15.76 GB -> 14.72 GB`), `live_wddm_bank_headroom` immediately drops
     /// below `delta` with 0 overshoot slots, while allowing growth when live
@@ -110,13 +155,17 @@ mod m5_estimate_derivation_tests {
 /// Update a time-decayed high-water pulse envelope (`peak_rise` or
 /// `peak_wired_rise`):
 /// - On idle settle (`settled`) or first reading, resets to `current`.
-/// - On any non-zero pulse (`current > 0`), raises to `prev.max(current)` and
-///   refreshes the calm timer to `now`.
+/// - On a pulse reaching or exceeding the current envelope (`current >= decayed`),
+///   raises to `current` and refreshes the calm timer to `now`.
 /// - While actively shrinking (`active_shrink`), holds the envelope and
 ///   refreshes the calm timer so a shrink never decays the pulse it answers.
-/// - Over sustained calm readings (`current == 0`, `!active_shrink`), holds
-///   flat for `peak_hold` and then decays smoothly with `peak_half_life` down
-///   to `decay_floor` (one hardware page / sub-granule floor).
+/// - Over sustained calm readings (`!active_shrink`), holds flat for `peak_hold`
+///   and then decays smoothly with `peak_half_life` down to `decay_floor`.
+/// - A recurring pulse commensurate with the active envelope
+///   (`current >= decayed / 2`) refreshes the calm timer, whereas tiny
+///   background jitter (`current < decayed / 2`, e.g. a few MiB of WDDM or
+///   compositor noise after a multi-GiB contender exits) never freezes the
+///   decayed envelope.
 #[allow(clippy::too_many_arguments)]
 fn update_peak(
     prev: Option<(u64, Instant, Instant)>,
@@ -131,8 +180,8 @@ fn update_peak(
     let Some((prev_peak, prev_peak_at, prev_at)) = prev.filter(|_| !settled) else {
         return (current, now);
     };
-    if current > 0 {
-        return (prev_peak.max(current), now);
+    if current >= prev_peak && current > 0 {
+        return (current, now);
     }
     if active_shrink {
         return (prev_peak, now);
@@ -141,18 +190,26 @@ fn update_peak(
         return (0, now);
     }
     let calm = now.saturating_duration_since(prev_peak_at);
-    if calm <= peak_hold {
-        return (prev_peak, prev_peak_at);
+    let decayed = if calm <= peak_hold {
+        prev_peak
+    } else {
+        let hold_end = prev_peak_at + peak_hold;
+        let dt = now.saturating_duration_since(prev_at.max(hold_end));
+        if dt.is_zero() || peak_half_life.is_zero() {
+            prev_peak
+        } else {
+            let factor = 0.5_f64.powf(dt.as_secs_f64() / peak_half_life.as_secs_f64());
+            let d = (prev_peak as f64 * factor).floor() as u64;
+            if d < decay_floor { 0 } else { d }
+        }
+    };
+    if current >= decayed && current > 0 {
+        return (current, now);
     }
-    let hold_end = prev_peak_at + peak_hold;
-    let dt = now.saturating_duration_since(prev_at.max(hold_end));
-    if dt.is_zero() || peak_half_life.is_zero() {
-        return (prev_peak, prev_peak_at);
+    if current >= decayed / 2 && current > 0 {
+        return (decayed, now);
     }
-    let factor = 0.5_f64.powf(dt.as_secs_f64() / peak_half_life.as_secs_f64());
-    let decayed = (prev_peak as f64 * factor).floor() as u64;
-    let next = if decayed < decay_floor { 0 } else { decayed };
-    (next, prev_peak_at)
+    (decayed, prev_peak_at)
 }
 
 /// A reading as the ledger estimated it (§4.1-4.3): every figure of one
