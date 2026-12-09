@@ -2104,6 +2104,7 @@ fn fit_bank_slots_at_paths(
     if !holds(&floor_fit) {
         return Ok(Err(floor_fit));
     }
+    let elastic_budget = budget.for_elastic_bank();
     let (mut lo, mut short) = (floor, ceiling_slots + 1);
     let mut best = (floor_charge, floor_fit);
     while short - lo > 1 {
@@ -2115,9 +2116,9 @@ fn fit_bank_slots_at_paths(
             tier_places,
             paths,
             pricing,
-            budget,
+            &elastic_budget,
         )?;
-        let fit = budget.fit(topology, executor, &charge)?;
+        let fit = elastic_budget.fit(topology, executor, &charge)?;
         if holds(&fit) {
             lo = mid;
             best = (charge, fit);

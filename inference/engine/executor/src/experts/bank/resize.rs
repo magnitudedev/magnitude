@@ -1083,21 +1083,26 @@ impl ExpertBank {
                 }
                 fits
             };
-            // For `BankTier::Bank` on unified GPU host stores — both unwired
-            // Linux/Windows UMA (`is_unwired_unified_host`) and wired Apple
-            // Silicon Metal (`wired_limit().is_some()`) — bank slabs draw
-            // unswappable physical pages from shared host RAM. Check live
-            // headroom and OS pressure before each new OS block so background
-            // growth stops cleanly instead of driving the host into compression
-            // storms, swap, or the wired ceiling.
-            let uma_bank_guard = |at: u64| {
+            // For `BankTier::Bank`:
+            // - On unified GPU host stores — unwired Linux/Windows UMA
+            //   (`is_unwired_unified_host`) and wired Apple Silicon Metal
+            //   (`wired_limit().is_some()`) — bank slabs draw unswappable
+            //   physical pages from shared host RAM, so check live host
+            //   headroom and OS pressure before each new OS block.
+            // - On Windows WDDM discrete devices (`is_wddm_local`), VidMm can
+            //   momentarily bump `DXGI.Budget` and snap it back mid-grow; query
+            //   live device local headroom before each new OS block and stop
+            //   immediately with 0 overshoot slots when
+            //   `live_left - wddm_local_cache_reserve(live_budget) - guarantee < delta`.
+            let device_bank_guard = |at: u64| {
                 let Some(ledger) = tier_ledger.as_ref() else {
                     return true;
                 };
                 let estimate = ledger.estimate();
                 let unwired_uma = estimate.is_unwired_unified_host();
                 let wired_uma = !unwired_uma && estimate.wired_limit().is_some();
-                if !unwired_uma && !wired_uma {
+                let wddm_local = !unwired_uma && !wired_uma && estimate.is_wddm_local();
+                if !unwired_uma && !wired_uma && !wddm_local {
                     return true;
                 }
                 let delta = counts.resident_charge(at).saturating_sub(stores.charged());
@@ -1107,6 +1112,29 @@ impl ExpertBank {
                 let self_reserved_unbacked = counts
                     .resident_charge(to)
                     .saturating_sub(stores.charged().max(counts.resident_charge(from)));
+                if wddm_local {
+                    let Some(live) = device.device_local_headroom() else {
+                        return true;
+                    };
+                    let headroom = estimate.live_wddm_bank_headroom(
+                        live.budget,
+                        live.left,
+                        self_reserved_unbacked,
+                    );
+                    let fits = headroom >= delta;
+                    if !fits {
+                        tracing::warn!(
+                            "WDDM local bank growth stopped before slot {at} of {to}: live WDDM headroom \
+                             ({headroom} bytes; live_budget={} bytes, live_left={} bytes, \
+                             wddm_reserve={} bytes, guarantee={} bytes) cannot back {delta} more bytes",
+                            live.budget,
+                            live.left,
+                            crate::memory::supply::wddm_local_cache_reserve(live.budget),
+                            estimate.guarantee(),
+                        );
+                    }
+                    return fits;
+                }
                 let sample = seismic::host_sample();
                 let headroom = if unwired_uma {
                     estimate.live_uma_bank_headroom(
@@ -1139,7 +1167,7 @@ impl ExpertBank {
             };
             let guard: Option<&dyn Fn(u64) -> bool> = match tier {
                 BankTier::Host => Some(&host_guard),
-                BankTier::Bank => Some(&uma_bank_guard),
+                BankTier::Bank => Some(&device_bank_guard),
             };
             grow_by_slots_gated(
                 &stores,

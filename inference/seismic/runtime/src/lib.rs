@@ -61,6 +61,18 @@ pub struct HostTierHeadroom {
     pub available: u64,
     pub excess: u64,
 }
+
+/// Live local VRAM budget and remaining headroom for a discrete device store
+/// (Windows WDDM CUDA `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` bounded by
+/// `cuMemGetInfo`, or Windows WDDM Vulkan `VK_EXT_memory_budget` over
+/// `DEVICE_LOCAL` heaps):
+/// - `budget`: the process's live local VRAM budget in bytes.
+/// - `left`: remaining unallocated headroom below `budget` in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceLocalHeadroom {
+    pub budget: u64,
+    pub left: u64,
+}
 /// What the process's large-page host backing came to (the host pages of
 /// host ranges whose granules are whole large pages, backed in them or not),
 /// and the time their backing took by phase.

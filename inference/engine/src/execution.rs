@@ -7239,7 +7239,7 @@ mod tests {
                 capacity: 8 << 30,
                 free: 8 << 30,
                 cache_reserve: 256 << 20,
-                pressure_cache_reserve: true,
+                reserve_policy: magnitude_executor::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
             },
         );
         let cap_error = magnitude_executor::DomainError::Capacity(

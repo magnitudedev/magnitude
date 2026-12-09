@@ -1074,13 +1074,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// close waiting for a gap, serves the group as it stands. Nothing is claimed
     /// while the measurement job's claim stands, nor while a step of the
     /// bank runs (it takes a group's places only between flights).
+    /// Maximum prompt row count (`> VERIFY_ROWS`) across forward operations in
+    /// `operations`, or `None` when no operation requires prefill.
+    fn max_prefill_rows(operations: &[Operation]) -> Option<u64> {
+        operations
+            .iter()
+            .filter_map(|op| match op {
+                Operation::Forward { .. } => {
+                    let rows = u64::try_from(op.row_count()).unwrap_or(u64::MAX);
+                    (rows > magnitude_kernels::constants::VERIFY_ROWS).then_some(rows)
+                }
+                _ => None,
+            })
+            .max()
+    }
+
     /// Whether `operations` requires a 1-place prompt prefill arena (`min_places == 1`).
     fn operations_need_prefill_arena(&self, operations: &[Operation]) -> bool {
-        operations.iter().any(|op| {
-            matches!(op, Operation::Forward { .. })
-                && u64::try_from(op.row_count()).unwrap_or(u64::MAX)
-                    > magnitude_kernels::constants::VERIFY_ROWS
-        }) && self.family.group_demand(1).is_ok_and(|d| d.device > 0)
+        let Some(max_rows) = Self::max_prefill_rows(operations) else {
+            return false;
+        };
+        self.family
+            .group_demand_for(1, Some(max_rows))
+            .is_ok_and(|d| d.device > 0)
     }
 
     /// Whether the currently held `IdleClass` (`CacheKind::GraphSlots`) is no
@@ -1088,11 +1104,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// so evicting it during relief would only force an identical reallocation
     /// on retry.
     pub fn idle_class_required_by(&self, operations: &[Operation]) -> bool {
+        let max_rows = Self::max_prefill_rows(operations);
         self.operations_need_prefill_arena(operations)
             && self
                 .idle_class
                 .held_places()
                 .is_some_and(|held| held.get() <= 1)
+            && self.idle_class.held_arena_bytes()
+                <= self.family.prefill_arena_bytes_for(1, max_rows)
     }
 
     /// Close any open prompt-group class (`group_class`) when no chain is
@@ -1204,11 +1223,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // room already covers the claim, keep warm spare slabs pooled so they
         // remain reusable (and subject to ledger relief) without unmap/remap
         // thrash.
-        if !self.idle_class.taken() && self.idle_class.held_places().is_none_or(|held| held.get() < chunks) {
+        let max_prefill_rows = Self::max_prefill_rows(operations);
+        let needed_arena_bytes = self
+            .family
+            .prefill_arena_bytes_for(chunks, (chunks == 1).then_some(max_prefill_rows).flatten());
+        if !self.idle_class.taken()
+            && (self.idle_class.held_places().is_none_or(|held| held.get() < chunks)
+                || self.idle_class.held_arena_bytes() < needed_arena_bytes)
+        {
             let est = self.resources.ledgers().device().estimate();
             if est.cache_of(crate::memory::ledger::CacheKind::Spare) > 0 {
                 let device = self.domain.device().clone();
-                let demand = class_demand(&self.execution, &mut self.resources, &self.family, &device, chunks)?;
+                let demand = class_demand(
+                    &self.execution,
+                    &mut self.resources,
+                    &self.family,
+                    &device,
+                    chunks,
+                    (chunks == 1).then_some(max_prefill_rows).flatten(),
+                )?;
                 let (on_device, _) = self.resources.ledgers().placed(&device, demand);
                 let uncached_room = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
                 if on_device > uncached_room {
@@ -1228,9 +1261,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // slots idle as cache again. One change: no reading sees them free.
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
-            let Some((idle_places, idle)) = self.idle_class.reclaim(&keeping) else {
+            let Some((idle_places, idle_arena_bytes, mut idle)) = self.idle_class.reclaim(&keeping) else {
                 if min_places == 1 {
-                    let need = self.family.group_demand(1).map_or(0, |d| d.device);
+                    let need = self
+                        .family
+                        .group_demand_for(1, max_prefill_rows)
+                        .map_or(0, |d| d.device);
                     return Err(DomainError::Capacity(CapacityError::new(
                         ResourceKind::DeviceMemory,
                         need,
@@ -1247,12 +1283,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 chunks,
                 min_places,
                 idle_places,
+                idle_arena_bytes,
                 quiet,
                 allow_park_drafter,
             );
             match &mut self.group_class {
-                Some(class) => class.idle.extend(idle),
-                None => self.idle_class.idle(idle_places, idle),
+                Some(class) => {
+                    // Any replaced `prefill_arena` or `GroupBuffers` dropped by
+                    // `hold_group_for` already freed its allocation on `idle`;
+                    // trim each claim to its remaining live allocation so
+                    // upgraded arenas never leave ghost bytes on the ledger.
+                    for claim in &mut idle {
+                        claim.fit_allocated();
+                    }
+                    idle.retain(|claim| claim.bytes() > 0);
+                    class.idle.extend(idle);
+                }
+                None => self.idle_class.idle_with_arena(idle_places, idle_arena_bytes, idle),
             }
             opened
         })
@@ -1342,6 +1389,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         chunks: usize,
         min_places: usize,
         idle_places: Option<std::num::NonZeroUsize>,
+        idle_arena_bytes: u64,
         quiet: super::Quiet,
         allow_park_drafter: bool,
     ) -> Result<(), DomainError> {
@@ -1349,6 +1397,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let limits = self.execution.policy().limits();
         let fronts = self.execution.load().chains_front();
         let split_host = self.resources.ledgers().has_separate_host();
+        let max_prefill_rows = Self::max_prefill_rows(operations);
         let mut reclaimed_device_on_capacity = false;
         let mut reclaimed_host_on_capacity = false;
         let mut evicted_vision = false;
@@ -1359,6 +1408,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let outcome = 'try_places: {
             while places >= min_places {
                 let grown = std::num::NonZeroUsize::new(places).expect("a class of one place or more");
+                let row_cap = (places == 1).then_some(max_prefill_rows).flatten();
+                let needed_arena_bytes = self.family.prefill_arena_bytes_for(places, row_cap);
                 let state_alloc = if places > 1 {
                     match self.min_chained_state_alloc_bytes(bindings, operations, places) {
                         Ok(bytes) => bytes,
@@ -1379,10 +1430,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .saturating_add(parkable)
                 };
                 // Reuse the warm class already allocated in `IdleClass` with zero
-                // allocations and zero frees when its held buffers and graph pools
-                // already cover `places`, provided the chain's tentative state
-                // growth (`state_alloc`) can also fit in physical room + cache.
-                if let Some(held_places) = idle_places.filter(|held| held.get() >= places) {
+                // allocations and zero frees when its held buffers, graph pools,
+                // and elastic prefill arena already cover `(places, row_cap)`,
+                // provided the chain's tentative state growth (`state_alloc`)
+                // can also fit in physical room + cache.
+                if let Some(held_places) = idle_places
+                    .filter(|held| held.get() >= places && idle_arena_bytes >= needed_arena_bytes)
+                {
                     if state_alloc > 0 && state_alloc > max_physical_room(self, parked_drafter) {
                         places -= 1;
                         continue;
@@ -1392,6 +1446,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         self.group_class = Some(GroupClass {
                             places: grown,
                             buffer_places: held_places,
+                            arena_bytes: idle_arena_bytes,
                             claims: Vec::new(),
                             idle: std::mem::take(&mut partial_idle),
                             record_seconds_at_open: self.domain.device().graph_record_seconds(),
@@ -1399,7 +1454,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         break 'try_places Ok(());
                     }
                 }
-                let demand = match class_demand(&self.execution, &mut self.resources, &self.family, &device, places) {
+                let demand = match class_demand(&self.execution, &mut self.resources, &self.family, &device, places, row_cap) {
                     Ok(demand) => demand,
                     Err(error) => break 'try_places Err(error),
                 };
@@ -1493,7 +1548,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let held = class.allocate(&device, |charges| {
                     self.resources
                         .grow_class(charges, limits.class_slots(places, fronts))
-                        .and_then(|slots| self.family.hold_group(charges, grown, quiet).map(|()| slots))
+                        .and_then(|slots| self.family.hold_group_for(charges, grown, row_cap, quiet).map(|()| slots))
                         .map(|slots| self.resources.hold_class(slots))
                 });
                 match held {
@@ -1510,6 +1565,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         self.group_class = Some(GroupClass {
                             places: grown,
                             buffer_places: grown,
+                            arena_bytes: idle_arena_bytes.max(needed_arena_bytes),
                             claims,
                             idle: std::mem::take(&mut partial_idle),
                             record_seconds_at_open: self.domain.device().graph_record_seconds(),
@@ -1589,7 +1645,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // The held class, its claims with it, is the one record that a
         // group holds more than one place: the pools hold its places from
         // its open to its close alone.
-        let (GroupClass { buffer_places, claims, idle, record_seconds_at_open, .. }, _quiet) = match (self.group_class.take(), self.quiet()) {
+        let (GroupClass { buffer_places, arena_bytes, claims, idle, record_seconds_at_open, .. }, _quiet) = match (self.group_class.take(), self.quiet()) {
             (Some(class), Some(quiet)) => (class, quiet),
             (class, _) => {
                 self.group_class = class;
@@ -1600,7 +1656,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|_| {
             self.resources.release_class();
-            self.idle_class.idle(Some(buffer_places), claims);
+            self.idle_class.idle_with_arena(Some(buffer_places), arena_bytes, claims);
             self.idle_class.idle(None, idle);
             if graph_record_s > 0.0 {
                 self.idle_class.record_rebuild(graph_record_s, true);
@@ -1976,6 +2032,9 @@ pub(crate) fn claimed_through(position: usize, rows: usize, method: crate::Plann
 pub(super) struct IdleClass {
     /// Warm group buffers' places held by `family` (`hold_group`) while idle.
     places: Option<std::num::NonZeroUsize>,
+    /// Held elastic `prefill_arena` size (bytes) currently backed in `family`
+    /// while idle (`0` when no elastic prefill arena is held).
+    arena_bytes: u64,
     cached: Vec<crate::memory::ledger::Cached>,
     /// Measured wall-clock seconds to allocate and warm this group class from
     /// cold (`claim_group_class`), used to value `CacheKind::GraphSlots` on the
@@ -2046,9 +2105,21 @@ impl IdleClass {
         places: Option<std::num::NonZeroUsize>,
         claims: impl IntoIterator<Item = crate::memory::ledger::Claim>,
     ) {
+        self.idle_with_arena(places, 0, claims);
+    }
+
+    /// Like [`Self::idle`], also recording the held elastic `prefill_arena`
+    /// size (`arena_bytes`) so a larger prompt transparently upgrades it.
+    pub(super) fn idle_with_arena(
+        &mut self,
+        places: Option<std::num::NonZeroUsize>,
+        arena_bytes: u64,
+        claims: impl IntoIterator<Item = crate::memory::ledger::Claim>,
+    ) {
         if let Some(places) = places {
             self.places = Some(self.places.map_or(places, |cur| cur.max(places)));
         }
+        self.arena_bytes = self.arena_bytes.max(arena_bytes);
         self.cached.extend(
             claims
                 .into_iter()
@@ -2061,6 +2132,12 @@ impl IdleClass {
         self.places
     }
 
+    /// Held elastic `prefill_arena` size (bytes) currently backed by `family`
+    /// while idle.
+    pub(super) fn held_arena_bytes(&self) -> u64 {
+        self.arena_bytes
+    }
+
     /// Whether a claim took any of the slots' cache in process: they then
     /// hold memory the ledger lent, and are released at once.
     pub(super) fn taken(&self) -> bool {
@@ -2071,6 +2148,7 @@ impl IdleClass {
     /// (`AllocatedResources::release_idle_slots`).
     pub(super) fn release(&mut self) -> Vec<crate::memory::ledger::Cached> {
         self.places = None;
+        self.arena_bytes = 0;
         self.rebuild_seconds = None;
         std::mem::take(&mut self.cached)
     }
@@ -2082,9 +2160,9 @@ impl IdleClass {
     fn reclaim(
         &mut self,
         keeping: &crate::memory::ledger::Keeping,
-    ) -> Option<(Option<std::num::NonZeroUsize>, Vec<crate::memory::ledger::Claim>)> {
+    ) -> Option<(Option<std::num::NonZeroUsize>, u64, Vec<crate::memory::ledger::Claim>)> {
         match keeping.keep(std::mem::take(&mut self.cached), crate::memory::ledger::CommittedKind::GroupClass) {
-            Ok(claims) => Some((self.places.take(), claims)),
+            Ok(claims) => Some((self.places.take(), std::mem::take(&mut self.arena_bytes), claims)),
             Err(idle) => {
                 self.cached = idle;
                 None
@@ -2104,6 +2182,8 @@ pub(super) struct GroupClass {
     /// The places the family's warm `GroupBuffers` are sized for (`>= places`),
     /// preserved across close/reopen so a smaller group never shrinks warm buffers.
     pub(super) buffer_places: std::num::NonZeroUsize,
+    /// Held elastic `prefill_arena` size (bytes) currently backed in `family`.
+    pub(super) arena_bytes: u64,
     /// Its claims, one in each store its allocations lie in.
     pub(super) claims: Vec<crate::memory::ledger::Claim>,
     /// The idle slots of a closed group the class took up again, committed
@@ -2303,13 +2383,14 @@ pub(super) fn class_demand<F: ProgramFamily>(
     family: &F,
     device: &seismic::Device,
     places: usize,
+    max_rows: Option<u64>,
 ) -> Result<crate::memory::ClaimDemand, DomainError> {
     let slots = execution.policy().limits().class_slots(places, execution.load().chains_front());
     let pools = resources.class_demand(slots).map_err(DomainError::invariant)?;
     let graphs = resources.class_graphs(slots).map_err(DomainError::invariant)?;
     let graphs = graph_demand(device.graph_cost(), device.graph_budget(), graphs).map_err(DomainError::invariant)?;
     let demand = family
-        .group_demand(places)
+        .group_demand_for(places, max_rows)
         .map_err(DomainError::Input)?
         .checked_plus(pools)
         .and_then(|demand| demand.checked_plus(graphs))

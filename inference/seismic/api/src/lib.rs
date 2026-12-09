@@ -28,7 +28,7 @@ pub use seismic_lang::checked::{
 pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
-pub use seismic_runtime::{BatchOpKind, DirectExternalOp, HostTierHeadroom};
+pub use seismic_runtime::{BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom};
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
@@ -893,6 +893,11 @@ impl Device {
     /// host-tier heap.
     pub fn host_tier_headroom(&self) -> Option<HostTierHeadroom> {
         self.inner.host_tier_headroom()
+    }
+    /// Live local VRAM budget and remaining headroom on a Windows WDDM
+    /// discrete device; `None` on non-WDDM or unified devices.
+    pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
+        self.inner.device_local_headroom()
     }
     /// Ensure the device's command queue can hold at least `count` uncompleted
     /// command buffers at once. On Metal, sizes or grows the idle

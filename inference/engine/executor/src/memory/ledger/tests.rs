@@ -3672,7 +3672,7 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
         vk_ledger.sampled(vk_t0),
         Reading::device(vk_cap, vk_cap, NOW)
             .with_cache_reserve(discrete_device_cache_reserve(vk_cap, 0))
-            .with_pressure_cache_reserve(),
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
     );
     let _vk_weights = commit(&vk_ledger, vk_committed);
     let vk_est = vk_ledger.estimate();
@@ -3695,7 +3695,7 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
         ext_ledger.sampled(ext_t0),
         Reading::device(vk_cap, vk_cap - vk_external, NOW)
             .with_cache_reserve(discrete_device_cache_reserve(vk_cap, vk_external))
-            .with_pressure_cache_reserve(),
+            .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
     );
     let _ext_weights = commit(&ext_ledger, vk_committed);
     let vk_ext_est = ext_ledger.estimate();
@@ -4734,7 +4734,8 @@ fn records_backing_and_restore_enforce_bank_budget_and_pinned_budget() {
     let read_wddm = |available: u64, clock: &mut Clock| {
         ledger.read(
             ledger.sampled(clock.next()),
-            Reading::device(total, available, NOW).with_pressure_cache_reserve(),
+            Reading::device(total, available, NOW)
+                .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill),
         )
     };
     let e0 = read_wddm(total, &mut clock);

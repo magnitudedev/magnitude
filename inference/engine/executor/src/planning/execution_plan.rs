@@ -1749,12 +1749,20 @@ impl ExecutionPlanDraft {
                 continue;
             }
             let free = budget.room(&candidate, &charge)?;
+            let elastic_budget = budget.for_elastic_bank();
+            let elastic_free = elastic_budget.room(&candidate, &charge)?;
             let slack = charge
                 .bank_growth_slack(candidate.device.topology(), candidate.device.executor())
                 .map_err(PlanError::ResourcePlanning)?;
-            // Serving-phase room above the bank floor once transient startup
-            // upload slack is released (`serving_allocation + serving_room == fits_within`).
-            let serving_room = free.saturating_add(slack);
+            // Serving-phase elastic bank room above the bank floor once
+            // transient startup upload slack is released, bounded by
+            // `budget.for_elastic_bank()` so pass selection, shortlist elision,
+            // and boundary pruning match `settle_bank_at`'s settled slots.
+            let serving_room = if mandatory_bytes <= elastic_budget.device.available {
+                elastic_free.saturating_add(slack)
+            } else {
+                0
+            };
             // On split discrete devices (`HostTier::Linked`), post-open
             // driver/module overhead absorbs transient startup upload
             // `slack`, whereas lazy unloaded `B2-Vision` excess is physically
@@ -2364,6 +2372,9 @@ impl ExecutionPlanDraft {
             .allocation_bytes();
         assert_eq!(mandatory_bytes, priced, "invariant violated: a pass of {pass:?} certifies to other bytes than it is priced at");
         let room = budget.room(&mandatory, &floor_charge)?;
+        let elastic_budget = budget.for_elastic_bank();
+        let elastic_room = elastic_budget.room(&mandatory, &floor_charge)?;
+        let elastic_fits_floor = mandatory_bytes <= elastic_budget.device.available;
         let short_error = |draft: &Self, charge: &AssessmentMemoryCharge, deficit_bytes: NonZeroU64| -> Result<NoBank, PlanError> {
             let fit = if budget.live_below_capacity() && budget.fits_capacity(draft, charge)? {
                 budget.fit_startup(draft, charge)?
@@ -2378,7 +2389,9 @@ impl ExecutionPlanDraft {
             })
         };
         // A draft of `slots` under `ceiling`, its charge, and what it leaves
-        // of the room (`Ok`) or how far it exceeds it (`Err`).
+        // of the room (`Ok`) or how far it exceeds it (`Err`). Mandatory bank
+        // floor (`points[0]`) is admitted against full `budget`; elastic slots
+        // above the floor are bounded by `budget.for_elastic_bank()`.
         let charged = |held: &mut HeldCharges<C>, slots: u64, ceiling: u64| -> Result<_, E> {
             let draft = whole.resized_with(
                 slots,
@@ -2397,19 +2410,34 @@ impl ExecutionPlanDraft {
                 .map_err(PlanError::ResourcePlanning)?
                 .allocation_bytes()
                 .saturating_sub(mandatory_bytes);
-            let left = match room.checked_sub(grown) {
-                Some(left) => Ok(left),
-                None => Err(grown - room),
+            let left = if slots == points[0] {
+                match room.checked_sub(grown) {
+                    Some(left) => Ok(left),
+                    None => Err(grown - room),
+                }
+            } else if !elastic_fits_floor {
+                Err(mandatory_bytes
+                    .saturating_add(grown)
+                    .saturating_sub(elastic_budget.device.available))
+            } else {
+                match elastic_room.checked_sub(grown) {
+                    Some(left) => Ok(left),
+                    None => Err(grown - elastic_room),
+                }
             };
             Ok((draft, charge, left))
         };
-        // The most slots whose reservation the room holds (including any slack
-        // where Phase A or Phase B1 exceeds Phase B2 at the bank's floor), each
-        // found short by its real charge giving up a step.
+        // The most slots whose reservation the elastic bank room holds
+        // (including any slack where Phase A or Phase B1 exceeds Phase B2 at
+        // the bank's floor), each found short by its real charge giving up a step.
         let slack = floor_charge
             .bank_growth_slack(mandatory.device.topology(), mandatory.device.executor())
             .map_err(PlanError::ResourcePlanning)?;
-        let most = slots_within(room.saturating_add(slack), (points[0], ceiling), &reserved)?;
+        let most = if elastic_fits_floor {
+            slots_within(elastic_room.saturating_add(slack), (points[0], ceiling), &reserved)?
+        } else {
+            points[0]
+        };
         let mut at = points
             .iter()
             .position(|&slots| slots == most)

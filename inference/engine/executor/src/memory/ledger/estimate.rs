@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::memory::shortage;
-use crate::memory::supply::{Ceiling, HostGrant, Observed, Reading};
+use crate::memory::supply::{Ceiling, DiscreteCacheReservePolicy, HostGrant, Observed, Reading};
 
 use super::changes::Sampled;
 use super::state::{FoldedReading, State};
@@ -32,6 +32,74 @@ mod m5_estimate_derivation_tests {
         let (hold, half_life) = peak_decay_window(Some(Duration::from_secs(4)), lag);
         assert_eq!(hold, Duration::from_secs(8));
         assert_eq!(half_life, Duration::from_secs(24));
+    }
+
+    /// Issue #413 (Bug B1): when WDDM snaps `DXGI.Budget` back downward mid-grow
+    /// (e.g. `15.76 GB -> 14.72 GB`), `live_wddm_bank_headroom` immediately drops
+    /// below `delta` with 0 overshoot slots, while allowing growth when live
+    /// headroom genuinely exceeds `wddm_local_cache_reserve(live_budget) + guarantee`.
+    #[test]
+    fn live_wddm_bank_headroom_stops_immediately_on_dxgi_budget_snapback() {
+        use crate::memory::ledger::{CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use std::sync::Arc;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let scope = Ledgers::new();
+        let now = Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 64 * GIB,
+            supply: seismic::Supply { free_beyond_target: (32 * GIB) as i64, clean_cache: 0, cold_reclaimable: 0 },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        };
+        let dxgi_bumped = 15_765_368_832u64;
+        let dxgi_normal = 14_720_036_864u64;
+        let sample = Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::discrete_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::Own {
+                    capacity: 16 * GIB,
+                    free: dxgi_bumped,
+                    cache_reserve: crate::memory::supply::wddm_local_cache_reserve(dxgi_bumped),
+                    reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+                },
+            );
+        let ledger = ledgers.device();
+        let held = 13_850_000_000u64;
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, held))
+            .expect("claim fits bumped DXGI budget");
+        ledger
+            .change(|_| claim.entry().take(&claim.entry().change(), held, seismic::memory::Wiring::Pageable))
+            .expect("backed");
+        let est = ledger.estimate();
+        assert!(est.is_wddm_local());
+        let slot_delta = 68 * MIB;
+        // While DXGI reports the bumped 15.76 GB budget (`left = 1.915 GB`),
+        // `live_wddm_bank_headroom` admits growth (`1.915 GB - ~985 MB > 68 MiB`).
+        let bumped_left = dxgi_bumped - held;
+        assert!(
+            est.live_wddm_bank_headroom(dxgi_bumped, bumped_left, 0) >= slot_delta,
+            "must admit slot while live DXGI budget leaves margin above WDDM reserve"
+        );
+        // The instant WDDM snaps DXGI.Budget back to 14.72 GB (`left = 870 MB < ~920 MB reserve`),
+        // `live_wddm_bank_headroom` drops to 0 (< slot_delta) with 0 overshoot slots.
+        let snapped_left = dxgi_normal - held;
+        assert_eq!(
+            est.live_wddm_bank_headroom(dxgi_normal, snapped_left, 0),
+            0,
+            "must stop immediately with 0 overshoot when DXGI.Budget snaps back"
+        );
     }
 }
 
@@ -112,9 +180,9 @@ pub(super) struct Read {
     /// compaction floor); 0 on plain host stores and wired-ceiling Metal.
     /// Never subtracted from `budget()` or resident admission `room()`.
     cache_reserve: u64,
-    /// When true (discrete Vulkan), elastic bank growth evaluates projected
-    /// occupancy (`in_use + proposed_growth`) against the 75% TTM spill point.
-    pressure_cache_reserve: bool,
+    /// Elastic VRAM cache reserve policy for discrete device stores
+    /// (`Fixed`, `WddmLocal`, or `TtmSpill`).
+    reserve_policy: DiscreteCacheReservePolicy,
     /// The store's pool block unit at the reading (`State::unit`).
     unit: u64,
     /// What the process had allocated as the sample shows it (including any
@@ -535,9 +603,10 @@ impl Estimate {
     ///   `grant - unit` (where `grant` already excludes `Ceiling::execution_reserve()`);
     /// - on unwired unified GPU host stores, bounds by `immediate_supply` minus
     ///   `cache_reserve` and one `unit` cushion;
-    /// - on discrete stores with `pressure_cache_reserve` (discrete Vulkan and
-    ///   Windows WDDM discrete CUDA), enforces `discrete_device_safe_occupancy`;
-    /// - elsewhere, subtracts any `cache_reserve` from `budget()`.
+    /// - on discrete stores, delegates to
+    ///   [`DiscreteCacheReservePolicy::safe_occupancy`] (`WddmLocal` reserves
+    ///   [`wddm_local_cache_reserve`] below `budget()`, `TtmSpill` enforces
+    ///   `discrete_device_safe_occupancy`, and `Fixed` subtracts `cache_reserve`).
     pub fn bank_budget(&self) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => self
@@ -561,14 +630,12 @@ impl Estimate {
                 .saturating_sub(self.read.unit);
                 budget.min(immediate_budget)
             }
-            _ if self.read.pressure_cache_reserve => {
-                crate::memory::supply::discrete_device_safe_occupancy(
-                    self.read.total,
-                    self.read.others,
-                    self.budget(),
-                )
-            }
-            _ => self.budget().saturating_sub(self.read.cache_reserve),
+            _ => self.read.reserve_policy.safe_occupancy(
+                self.read.total,
+                self.read.others,
+                self.budget(),
+                self.read.cache_reserve,
+            ),
         }
     }
 
@@ -704,6 +771,47 @@ impl Estimate {
     /// discrete VRAM or wired Apple Metal `recommendedMaxWorkingSetSize`).
     pub fn is_unwired_unified_host(&self) -> bool {
         self.read.ceiling.is_none() && self.read.grant.is_some() && self.read.cache_reserve > 0
+    }
+
+    /// Whether this store is a Windows WDDM discrete device store
+    /// (`DiscreteCacheReservePolicy::WddmLocal`), whose live `DXGI.Budget` can
+    /// tighten mid-growth and must be checked per slot during elastic bank
+    /// growth ([`Self::live_wddm_bank_headroom`]).
+    pub fn is_wddm_local(&self) -> bool {
+        self.read.reserve_policy == DiscreteCacheReservePolicy::WddmLocal
+    }
+
+    /// Live incremental headroom for `BankTier::Bank` growth on a Windows WDDM
+    /// discrete device store (`Self::is_wddm_local`), evaluated per slot from a
+    /// live device query `(live_budget, live_left)` before allocating a new OS
+    /// block:
+    /// `live_left - wddm_local_cache_reserve(live_budget) - guarantee - competing_unbacked`,
+    /// bounded by any standing `cap`. Stops immediately with 0 overshoot slots
+    /// if WDDM snaps `DXGI.Budget` back downward mid-growth.
+    pub fn live_wddm_bank_headroom(
+        &self,
+        live_budget: u64,
+        live_left: u64,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        let competing_unbacked = self
+            .held_now()
+            .saturating_sub(self.allocated)
+            .saturating_sub(self_reserved_unbacked);
+        let reserve = crate::memory::supply::wddm_local_cache_reserve(live_budget);
+        let mut headroom = live_left
+            .saturating_sub(reserve)
+            .saturating_sub(self.guarantee())
+            .saturating_sub(competing_unbacked);
+        if let Some(cap) = self.read.cap {
+            let cap_room = cap.saturating_sub(
+                self.allocated
+                    .saturating_add(self.read.credited)
+                    .saturating_add(competing_unbacked),
+            );
+            headroom = headroom.min(cap_room);
+        }
+        headroom
     }
 
     /// Portion of `planned_prefill_reserve` not yet physically held in
@@ -1385,7 +1493,7 @@ impl State {
         let immediate_supply = reading.immediate_supply();
         let pinned_reserve = reading.pinned_reserve(unit);
         let cache_reserve = reading.cache_reserve();
-        let pressure_cache_reserve = reading.pressure_cache_reserve();
+        let reserve_policy = reading.reserve_policy();
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
@@ -1420,7 +1528,7 @@ impl State {
             immediate_supply,
             pinned_reserve,
             cache_reserve,
-            pressure_cache_reserve,
+            reserve_policy,
             unit,
             visible: visible_allocated,
             nonresident,

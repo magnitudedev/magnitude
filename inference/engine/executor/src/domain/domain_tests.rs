@@ -934,6 +934,7 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
             &domain.family,
             &device,
             3,
+            None,
         )
         .unwrap();
         let (on_device, _) = domain.resources.ledgers().placed(&device, demand);

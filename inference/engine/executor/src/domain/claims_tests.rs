@@ -267,7 +267,7 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
         assert!(idle > 0, "{backend:?}: the closed class idles as cache");
         // A class of three places grows a place's slots past the idle two.
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3).unwrap();
+        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3, None).unwrap();
         let (grows, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(grows > 0, "{backend:?}: a third place grows slots");
         // Another holding takes every byte of free room, none of the cache:
@@ -644,7 +644,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let ledger = domain.resources.ledgers().device().clone();
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3).unwrap();
+        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3, None).unwrap();
         let (on_device, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(on_device > 0, "{backend:?}: 3-place class requires device bytes");
 

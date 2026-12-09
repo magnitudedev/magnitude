@@ -844,6 +844,54 @@ pub mod device {
                 _ => None,
             }
         }
+        /// Live local VRAM budget and remaining headroom on a Windows WDDM
+        /// discrete device (`DXGI_MEMORY_SEGMENT_GROUP_LOCAL` bounded by
+        /// `cuMemGetInfo` on WDDM CUDA, or `VK_EXT_memory_budget` over
+        /// `DEVICE_LOCAL` heaps on WDDM Vulkan); `None` on non-WDDM or unified
+        /// devices.
+        pub fn device_local_headroom(&self) -> Option<crate::DeviceLocalHeadroom> {
+            if !self.info.is_wddm() {
+                return None;
+            }
+            let own_memory = self
+                .topology
+                .physical_device(self.info.physical())
+                .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Own);
+            if !own_memory {
+                return None;
+            }
+            match &self.kind {
+                OpenedKind::Cuda(opened) => {
+                    let service = opened.service();
+                    let dxgi = service.luid().and_then(seismic_discovery::dxgi_local_video_memory);
+                    let cuda = service.memory_info().ok();
+                    match (dxgi, cuda) {
+                        (Some(d), Some(c)) => Some(crate::DeviceLocalHeadroom {
+                            budget: d.budget.min(c.total_bytes),
+                            left: d.headroom().min(c.free_bytes),
+                        }),
+                        (Some(d), None) => Some(crate::DeviceLocalHeadroom {
+                            budget: d.budget,
+                            left: d.headroom(),
+                        }),
+                        (None, Some(c)) => Some(crate::DeviceLocalHeadroom {
+                            budget: self.allocated().saturating_add(c.free_bytes).min(c.total_bytes),
+                            left: c.free_bytes,
+                        }),
+                        (None, None) => None,
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => {
+                    let mb = opened.service().memory_budget();
+                    Some(crate::DeviceLocalHeadroom {
+                        budget: mb.heap_budget_bytes,
+                        left: mb.heap_budget_bytes.saturating_sub(mb.heap_usage_bytes),
+                    })
+                }
+                _ => None,
+            }
+        }
         /// The device's properties (`seismic_lang::device`).
         pub fn properties(&self) -> &seismic_lang::device::DeviceProperties {
             &self.properties

@@ -2895,7 +2895,8 @@ fn continuous_marginal_valuation_prevents_bank_budget_thrash_with_prefix_and_idl
             let alloc = ledger.estimate().allocated();
             ledger.read(
                 ledger.sampled(at),
-                Reading::device(total, total.saturating_sub(alloc), NO_LAG).with_pressure_cache_reserve(),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG)
+                    .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
             );
         };
         read_wddm(start + Duration::from_millis(100));
@@ -3085,7 +3086,8 @@ fn grow_expert_bank_clamps_to_immediate_bank_budget_when_deferred_prefix_remains
             let alloc = ledger.estimate().allocated();
             ledger.read(
                 ledger.sampled(at),
-                Reading::device(total, total.saturating_sub(alloc), NO_LAG).with_pressure_cache_reserve(),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG)
+                    .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
             );
         };
         read_wddm(start + Duration::from_millis(100));

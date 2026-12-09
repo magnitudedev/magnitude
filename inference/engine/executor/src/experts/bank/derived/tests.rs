@@ -2164,8 +2164,8 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         (
             "discrete DeviceGrant::Own",
             true,
-            DeviceGrant::Own { capacity: total_used + FREE_AFTER_RELEASE, free: total_used + FREE_AFTER_RELEASE, cache_reserve: 0, pressure_cache_reserve: false },
-            DeviceGrant::Own { capacity: total_used + FREE_AFTER_RELEASE, free: FREE_AFTER_RELEASE, cache_reserve: 0, pressure_cache_reserve: false },
+            DeviceGrant::Own { capacity: total_used + FREE_AFTER_RELEASE, free: total_used + FREE_AFTER_RELEASE, cache_reserve: 0, reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed },
+            DeviceGrant::Own { capacity: total_used + FREE_AFTER_RELEASE, free: FREE_AFTER_RELEASE, cache_reserve: 0, reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed },
             total_used + FREE_AFTER_RELEASE,
             FREE_AFTER_RELEASE,
             None,
@@ -2327,7 +2327,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
         capacity: VRAM,
         free,
         cache_reserve: discrete_device_cache_reserve(VRAM, VRAM.saturating_sub(free)),
-        pressure_cache_reserve: true,
+        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill,
     };
 
     let (ledgers, _) = DeviceLedgers::discrete_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
@@ -2495,7 +2495,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
         capacity: TOTAL,
         free,
         cache_reserve: 0,
-        pressure_cache_reserve: false,
+        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
     };
 
     let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
@@ -2612,7 +2612,7 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
         capacity: 4 * GIB,
         free: 2 * GIB,
         cache_reserve: 0,
-        pressure_cache_reserve: false,
+        reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
     };
     let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
     let s0 = Sample::scripted(scope.changes(), host_sample(start));
