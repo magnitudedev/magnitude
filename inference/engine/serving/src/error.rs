@@ -172,6 +172,16 @@ impl ApiError {
         )
     }
 
+    pub fn shutting_down() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SERVER,
+            "server_shutting_down",
+            false,
+            "server is shutting down".into(),
+        )
+    }
+
     #[must_use]
     pub fn with_param(mut self, param: &'static str) -> Self {
         self.body.param = Some(param.to_owned());

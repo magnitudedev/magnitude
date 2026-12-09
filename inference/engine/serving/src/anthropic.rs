@@ -28,7 +28,7 @@ use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outco
 use crate::error::{ApiError, ServingError, insert_retry_after};
 use crate::sampling::{SamplingRequest, sampling};
 use crate::source::{GenerationEvent, GenerationStream};
-use crate::{Serving, media, wire};
+use crate::{Serving, media, or_shutdown, shutdown_triggered, until_shutdown, wire};
 
 const LOCAL_THINKING_SIGNATURE: &str = "magnitude-local-v1";
 
@@ -1168,9 +1168,15 @@ impl From<Disconnected> for ProjectionError {
     }
 }
 
-async fn project(mut stream: GenerationStream, mut projector: StreamProjector) {
+async fn project(
+    mut stream: GenerationStream,
+    mut projector: StreamProjector,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) {
     loop {
         let event = tokio::select! {
+            biased;
+            () = shutdown_triggered(&mut shutdown) => return,
             event = stream.next() => event,
             () = projector.sender.closed() => return,
         };
@@ -1321,11 +1327,12 @@ async fn messages(
     request_id: String,
 ) -> Result<Response, ApiError> {
     let adapted = adapt(request)?;
-    let bound = state
-        .models
-        .invoke(adapted.model.as_deref(), None)
-        .await
-        .map_err(ApiError::from)?;
+    let bound = or_shutdown(
+        state.shutdown(),
+        state.models.invoke(adapted.model.as_deref(), None),
+    )
+    .await?
+    .map_err(ApiError::from)?;
     let response_model = headers
         .get("Magnitude-Gateway-Model")
         .and_then(|value| value.to_str().ok())
@@ -1335,10 +1342,14 @@ async fn messages(
     let id = state.next_id("msg_icn_");
     let mut stream = bound.invocation.generate(adapted.request);
     if !adapted.stream {
-        let (output, completion) = collect(stream).await.map_err(ApiError::from)?;
+        let (output, completion) = or_shutdown(state.shutdown(), collect(stream))
+            .await?
+            .map_err(ApiError::from)?;
         return Ok(Json(message(&id, &response_model, &output, &completion)).into_response());
     }
-    let (input_tokens, _) = admitted(&mut stream).await.map_err(ApiError::from)?;
+    let (input_tokens, _) = or_shutdown(state.shutdown(), admitted(&mut stream))
+        .await?
+        .map_err(ApiError::from)?;
     let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(32);
     let projector = StreamProjector {
         id,
@@ -1348,12 +1359,16 @@ async fn messages(
         started: 0,
         open: Vec::new(),
     };
+    let sse_shutdown = state.shutdown();
+    let task_shutdown = state.shutdown();
     tokio::spawn(async move {
         if projector.start(input_tokens).await.is_ok() {
-            project(stream, projector).await;
+            project(stream, projector, task_shutdown).await;
         }
     });
-    Ok(Sse::new(ReceiverStream::new(receiver))
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(
+        Sse::new(until_shutdown(ReceiverStream::new(receiver), sse_shutdown))
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    )
 }

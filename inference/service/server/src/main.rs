@@ -148,6 +148,24 @@ fn serve(command: Command) -> anyhow::Result<()> {
     }
 }
 
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn shutdown_with_deadline(
+    shutdown: impl std::future::Future<Output = ()>,
+    timeout: std::time::Duration,
+) -> bool {
+    match tokio::time::timeout(timeout, shutdown).await {
+        Ok(()) => true,
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                "runtime shutdown exceeded deadline; continuing exit"
+            );
+            false
+        }
+    }
+}
+
 async fn run(command: Command) -> anyhow::Result<()> {
     let mut parent_shutdown = if matches!(
         &command,
@@ -226,7 +244,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let shutdown_tx = Arc::new(shutdown_tx);
             let mut state = AppState::new()
-                .with_shutdown(shutdown_rx)
+                .with_shutdown(shutdown_rx.clone())
                 .with_model_downloads(Arc::new(runtime.clone()))
                 .with_hugging_face_catalog(Arc::new(runtime.clone()))
                 .with_model_candidates(Arc::new(runtime.clone()))
@@ -247,7 +265,8 @@ async fn run(command: Command) -> anyhow::Result<()> {
             if let Some(auth_token) = auth_token {
                 state = state.with_authorization(auth_token);
             }
-            let serving = magnitude_serving::Serving::new(Arc::new(runtime.clone()));
+            let serving =
+                magnitude_serving::Serving::new(Arc::new(runtime.clone())).with_shutdown(shutdown_rx);
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .with_context(|| format!("failed to bind {bind}"))?;
@@ -288,7 +307,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 })
                 .await;
             shutdown_tx.send_replace(true);
-            runtime.shutdown().await;
+            let _ = shutdown_with_deadline(runtime.shutdown(), RUNTIME_SHUTDOWN_TIMEOUT).await;
             served?;
             tracing::info!("inference service stopped");
         }
@@ -459,5 +478,29 @@ mod tests {
 
         let doctor = Cli::try_parse_from([env!("CARGO_BIN_NAME"), "doctor"]).expect("doctor parses");
         assert!(!uses_service_heap_policy(&doctor.command));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_shutdown_completes_within_deadline() {
+        let completed = shutdown_with_deadline(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            },
+            RUNTIME_SHUTDOWN_TIMEOUT,
+        )
+        .await;
+        assert!(completed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_shutdown_returns_when_deadline_expires() {
+        let started = tokio::time::Instant::now();
+        let completed = shutdown_with_deadline(
+            std::future::pending::<()>(),
+            RUNTIME_SHUTDOWN_TIMEOUT,
+        )
+        .await;
+        assert!(!completed);
+        assert_eq!(started.elapsed(), RUNTIME_SHUTDOWN_TIMEOUT);
     }
 }

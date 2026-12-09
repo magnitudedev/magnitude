@@ -38,7 +38,10 @@ use crate::source::{
     ModelLoadStage, ModelLookup, normalize_model,
 };
 use magnitude_engine::chat::AppliedTemplate;
-use crate::{Serving, include_progress, media, unix_timestamp, wire, with_request_id};
+use crate::{
+    Serving, include_progress, media, or_shutdown, shutdown_triggered, unix_timestamp,
+    until_shutdown, wire, with_request_id,
+};
 
 fn deserialize_bool_or_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
@@ -1749,6 +1752,9 @@ pub async fn chat_completions(
     }
     match adapted.delivery.with_progress(include_progress(&headers)) {
         ChatDelivery::Stream(plan) if plan.include_progress => {
+            if state.is_shutting_down() {
+                return Err(ApiError::shutting_down());
+            }
             // The stream commits before the model is bound so loading progress
             // reaches the client; every later failure is an in-stream error.
             let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(16);
@@ -1765,10 +1771,14 @@ pub async fn chat_completions(
                 }
             });
             let stream_id = id.clone();
+            let sse_shutdown = state.shutdown();
+            let mut task_shutdown = state.shutdown();
             tokio::spawn(async move {
                 let bound = tokio::select! {
+                    biased;
+                    () = shutdown_triggered(&mut task_shutdown) => return,
                     result = state.models.invoke(adapted.model.as_deref(), Some(progress)) => result,
-                    _ = sender.closed() => return,
+                    () = sender.closed() => return,
                 };
                 match bound {
                     Ok(bound) => {
@@ -1778,28 +1788,29 @@ pub async fn chat_completions(
                             model: bound.model,
                         };
                         let stream = bound.invocation.generate(adapted.request);
-                        stream_chat(stream, Vec::new(), frame, sender, plan).await;
+                        stream_chat(stream, Vec::new(), frame, sender, plan, task_shutdown).await;
                     }
                     Err(error) => emit_error(&sender, ApiError::from(error).body).await,
                 }
             });
-            let response = Sse::new(ReceiverStream::new(receiver))
+            let response = Sse::new(until_shutdown(ReceiverStream::new(receiver), sse_shutdown))
                 .keep_alive(KeepAlive::default())
                 .into_response();
             Ok(with_request_id(response, &id))
         }
         delivery => {
-            let bound = state
-                .models
-                .invoke(adapted.model.as_deref(), None)
-                .await
-                .map_err(|error| ApiError::from(error).with_param("model"))?;
+            let bound = or_shutdown(
+                state.shutdown(),
+                state.models.invoke(adapted.model.as_deref(), None),
+            )
+            .await?
+            .map_err(|error| ApiError::from(error).with_param("model"))?;
             span.record("model.id", bound.model.as_str());
             let mut stream = bound.invocation.generate(adapted.request);
             match delivery {
                 ChatDelivery::Complete => {
-                    let (output, completion) = collect(stream)
-                        .await
+                    let (output, completion) = or_shutdown(state.shutdown(), collect(stream))
+                        .await?
                         .map_err(|error| ApiError::from(error).with_param("messages"))?;
                     let response = Json(chat_completion_response(
                         id.clone(),
@@ -1814,8 +1825,8 @@ pub async fn chat_completions(
                 ChatDelivery::Stream(plan) => {
                     // An ordinary stream commits only once the engine admitted the request,
                     // so preparation and admission failures keep their HTTP status.
-                    let (_, before) = admitted(&mut stream)
-                        .await
+                    let (_, before) = or_shutdown(state.shutdown(), admitted(&mut stream))
+                        .await?
                         .map_err(|error| ApiError::from(error).with_param("messages"))?;
                     let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(16);
                     let frame = Frame {
@@ -1823,10 +1834,20 @@ pub async fn chat_completions(
                         created,
                         model: bound.model,
                     };
-                    tokio::spawn(stream_chat(stream, before, frame, sender, plan));
-                    let response = Sse::new(ReceiverStream::new(receiver))
-                        .keep_alive(KeepAlive::default())
-                        .into_response();
+                    let sse_shutdown = state.shutdown();
+                    let task_shutdown = state.shutdown();
+                    tokio::spawn(stream_chat(
+                        stream,
+                        before,
+                        frame,
+                        sender,
+                        plan,
+                        task_shutdown,
+                    ));
+                    let response =
+                        Sse::new(until_shutdown(ReceiverStream::new(receiver), sse_shutdown))
+                            .keep_alive(KeepAlive::default())
+                            .into_response();
                     Ok(with_request_id(response, &id))
                 }
             }
@@ -1841,13 +1862,14 @@ struct Frame {
 }
 
 /// Frame one generation as Chat Completions chunks. A disconnected client
-/// drops the stream, which cancels the request.
+/// or server shutdown drops the stream, which cancels the request.
 async fn stream_chat(
     mut stream: GenerationStream,
     before: Vec<GenerationEvent>,
     frame: Frame,
     sender: SseSender,
     plan: StreamPlan,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     let Frame { id, created, model } = frame;
     let mut pending = before.into_iter();
@@ -1855,6 +1877,8 @@ async fn stream_chat(
         let event = match pending.next() {
             Some(event) => Some(event),
             None => tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => return,
                 event = stream.next() => event,
                 () = sender.closed() => return,
             },
