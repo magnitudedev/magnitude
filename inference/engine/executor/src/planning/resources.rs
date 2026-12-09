@@ -3035,19 +3035,22 @@ mod slab_plan_tests {
         assert_eq!(plan.slab_charge(4 * granule).unwrap(), 2 * (3 * GRANULE + (1 << 20)));
 
         let history_depth = u64::from(plan.domains[0].slab_rows) + 1;
-        let slabs = |conversations| {
-            crate::memory::ledger::StoreShape::of(&plan)
-                .state_bytes(conversations, history_depth)
+        let shape = crate::memory::ledger::StoreShape::of(&plan);
+        let history_slabs = |conversations| {
+            shape
+                .history_state_bytes(conversations, history_depth)
                 .unwrap()
         };
-        assert_eq!(slabs(1), 2 * granule);
+        assert_eq!(history_slabs(1), 2 * granule);
+        // `StoreShape::state_bytes` includes recurrent bank slabs alongside history slabs.
+        assert_eq!(shape.recurrent_state_bytes(1, history_depth), granule);
+        assert_eq!(shape.state_bytes(1, history_depth).unwrap(), 3 * granule);
         // Each conversation's rows in pages of its own, slabs over them all.
         let page = u64::from(plan.domains[0].page_rows);
         let slab = u64::from(plan.domains[0].slab_rows);
-        assert_eq!(
-            slabs(3),
-            (3 * history_depth.div_ceil(page) * page).div_ceil(slab) * granule
-        );
+        let expected_3_history = (3 * history_depth.div_ceil(page) * page).div_ceil(slab) * granule;
+        assert_eq!(history_slabs(3), expected_3_history);
+        assert_eq!(shape.state_bytes(3, history_depth).unwrap(), expected_3_history + granule);
         assert_eq!(
             plan.bank_bytes_at_count(5).unwrap(),
             banks.address_table_bytes + 2 * granule
@@ -3349,6 +3352,7 @@ mod slab_plan_tests {
             allocations: seismic::NativeAllocations {
                 least: 0,
                 granularity: 2 << 20,
+                max_allocation: u64::MAX,
             },
         };
         for (label, recurrent) in [

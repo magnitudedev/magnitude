@@ -20,7 +20,10 @@ mod weights;
 #[cfg(test)]
 pub(crate) use block::checked_block_graph_resources;
 pub(crate) use block::CarryPorts;
-pub(crate) use bound::{BankRun, BoundTargetGraphs, GroupBuffers, PromptRoutesLease, TokenRow, placed_banks};
+pub(crate) use bound::{
+    BankRun, BoundTargetGraphs, ChunkedRowBuffer, ChunkedSplitValues, GroupBuffers,
+    PromptRoutesLease, TokenRow, placed_banks,
+};
 pub(crate) use certify::{CheckedTargetFamily, checked_target_and_undrafted, checked_target_family};
 #[cfg(test)]
 pub(crate) use certify::checked_target_family_storage;
@@ -487,6 +490,31 @@ impl GroupRows {
             .checked_add(pass_shared)
             .ok_or_else(|| "group buffer shared bytes overflow".to_owned())?;
         Ok(crate::memory::ClaimDemand { device, shared, ..Default::default() })
+    }
+
+    /// Largest single contiguous buffer allocation required by a `GroupBuffers`
+    /// of `places` places once multi-place row buffers are chunked by
+    /// `max_allocation_bytes`: the maximum of any 1-place slice of a chunkable
+    /// row buffer, any per-place operand carry, and the unchunkable pass
+    /// buffers (`merged.experts`, `merged.table`).
+    fn group_largest_allocation(&self, served: &[BlockServed], places: usize) -> Result<u64, String> {
+        if places == 1 && SplitLayers::of(served).is_none() {
+            return Ok(0);
+        }
+        let single_place = self.extents(served, 1);
+        let mut largest = 0u64;
+        for bytes in single_place.allocations()? {
+            largest = largest.max(bytes);
+        }
+        for bytes in extents_allocations(&single_place.prompt_routes)? {
+            largest = largest.max(bytes);
+        }
+        if let Some(split) = &single_place.split {
+            for bytes in extents_allocations([&split.merged.experts, &split.merged.table])? {
+                largest = largest.max(bytes);
+            }
+        }
+        Ok(largest)
     }
 
     #[cfg(test)]

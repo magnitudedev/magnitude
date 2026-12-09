@@ -1150,6 +1150,10 @@ pub struct TargetGraphBounds {
     /// Per-contract demand its own buffers and elastic prefill workspace arena
     /// of a prompt group hold beyond the floor's (`CheckedTargetFamily::group_demand`).
     pub group_demand: super::ByPass<ClaimDemand>,
+    /// Largest single contiguous buffer allocation required by `GroupBuffers`
+    /// at `pass` after chunking multi-place row buffers by `max_allocation`
+    /// (`CheckedTargetFamily::group_largest_allocation`).
+    pub group_largest_allocation: super::ByPass<u64>,
     /// Elastic prefill workspace arena bytes allocated as a single
     /// `NativeExecutionArena` when a prompt group of `pass` places opens.
     pub prefill_arena: super::ByPass<u64>,
@@ -1169,6 +1173,7 @@ impl TargetGraphBounds {
             binding_constant_bytes: family.resources.binding_constant_bytes,
             binding_constant_allocations: family.resources.binding_constant_allocations,
             group_demand: family.group_demand,
+            group_largest_allocation: family.group_largest_allocation,
             prefill_arena: family.prefill_arena,
             census: family.census,
         })
@@ -1276,6 +1281,7 @@ impl AssessmentGraphResourceBounds {
         let mut largest = self
             .arena_bytes()
             .max(*self.target.prefill_arena.at(pass))
+            .max(*self.target.group_largest_allocation.at(pass))
             .max(self.vision.as_ref().map_or(0, |v| v.workspace_bytes));
         for charge in [
             Some(&self.target.charge),

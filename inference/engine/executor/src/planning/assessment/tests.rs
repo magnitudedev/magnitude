@@ -4382,6 +4382,8 @@ fn idle_class_demand_deducts_prefill_arena_covered_by_shared_startup_arena() {
                 })
             })
             .unwrap(),
+            group_largest_allocation: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(0u64))
+                .unwrap(),
             prefill_arena: crate::planning::ByPass::of(pass, |_| Ok::<_, String>(prefill_ws))
                 .unwrap(),
             census: Default::default(),

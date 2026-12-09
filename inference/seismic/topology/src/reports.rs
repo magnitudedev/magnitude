@@ -476,7 +476,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             driver: reports.os_build.clone(),
             limits: Limits {
                 max_allocation: AllocationLimit::AddressSpace(reports.cpu.max_allocation),
-                allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: reports.page,
+                    max_allocation: reports.cpu.max_allocation,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: false,
@@ -527,7 +531,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     by: ReportedBy::MetalMaxBufferLength,
                 },
                 // Its buffers are mappings of whole host pages.
-                allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: reports.page,
+                    max_allocation: metal.max_allocation,
+                }),
             },
             tensor_operations: metal.tensor_operations,
             prefers_direct_prefill: false,
@@ -600,7 +608,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     bytes: cuda.max_allocation,
                     by: ReportedBy::CudaTotalMemory,
                 },
-                allocations: Ok(NativeAllocations { least: 0, granularity: cuda.allocation_granularity }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: cuda.allocation_granularity,
+                    max_allocation: cuda.max_allocation,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
@@ -698,7 +710,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     bytes: vulkan.max_allocation,
                     by: ReportedBy::VulkanMaxAllocation,
                 },
-                allocations: vulkan.least_object.clone().map(|least| NativeAllocations { least, granularity: 1 }),
+                allocations: vulkan.least_object.clone().map(|least| NativeAllocations {
+                    least,
+                    granularity: 1,
+                    max_allocation: vulkan.max_allocation,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: false,
