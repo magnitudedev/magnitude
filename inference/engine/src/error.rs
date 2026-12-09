@@ -767,6 +767,7 @@ pub(crate) enum PlatformOutcome {
     Device(DeviceSelectionError),
     MemoryObservationUnavailable(String),
     Unsupported(UnsupportedModel),
+    DeviceLost(String),
     Internal(String),
 }
 
@@ -785,6 +786,9 @@ pub(crate) fn classify_platform(error: PlatformError) -> PlatformOutcome {
                 format!("unsupported on the {path} backend: {outcome}"),
             ))
         }
+        PlatformError::Open(seismic::OpenError::Backend(seismic::TargetError::DeviceLost(reason))) => {
+            PlatformOutcome::DeviceLost(reason)
+        }
         error @ (PlatformError::Memory(_)
         | PlatformError::Open(_)
         | PlatformError::Qualification(_)
@@ -800,7 +804,9 @@ impl From<PlatformOutcome> for PreviewError {
                 Self::MemoryObservationUnavailable { reason }
             }
             PlatformOutcome::Unsupported(error) => Self::Unsupported(error),
-            PlatformOutcome::Internal(reason) => Self::Internal { reason },
+            PlatformOutcome::DeviceLost(reason) | PlatformOutcome::Internal(reason) => {
+                Self::Internal { reason }
+            }
         }
     }
 }
@@ -813,6 +819,7 @@ impl From<PlatformOutcome> for LoadError {
                 Self::MemoryObservationUnavailable { reason }
             }
             PlatformOutcome::Unsupported(error) => Self::Unsupported(error),
+            PlatformOutcome::DeviceLost(reason) => Self::DeviceLost { reason },
             PlatformOutcome::Internal(reason) => Self::Internal { reason },
         }
     }
@@ -1015,5 +1022,23 @@ mod tests {
         );
         assert!(!load.retryable());
         assert!(load.to_string().contains(reason), "{load}");
+    }
+
+    /// A `TargetError::DeviceLost` while opening a Vulkan device (e.g.
+    /// unrecovered post-TDR `vkQueueSubmit2: The logical device has been lost`)
+    /// surfaces as retryable `LoadError::DeviceLost`, never opaque `Internal`.
+    #[test]
+    fn platform_open_device_lost_surfaces_as_retryable_device_lost() {
+        let reason = "opening the Vulkan device failed: device lost: vkQueueSubmit2: The logical device has been lost.";
+        let error = LoadError::from(classify_platform(PlatformError::Open(
+            seismic::OpenError::Backend(seismic::TargetError::DeviceLost(reason.into())),
+        )));
+        assert_eq!(
+            error,
+            LoadError::DeviceLost {
+                reason: reason.into()
+            }
+        );
+        assert!(error.retryable());
     }
 }

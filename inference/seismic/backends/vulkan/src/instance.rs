@@ -43,15 +43,40 @@ pub struct Instance {
     instance: ash::Instance,
 }
 
+static CURRENT: Mutex<Weak<Instance>> = Mutex::new(Weak::new());
+
 /// The process's instance, created when none is held, or why the loader is
 /// unusable.
 pub(crate) fn instance() -> Result<Arc<Instance>, LoaderError> {
-    static CURRENT: Mutex<Weak<Instance>> = Mutex::new(Weak::new());
     let mut current = CURRENT.lock().expect("the instance lock is never poisoned");
     if let Some(instance) = current.upgrade() {
         return Ok(instance);
     }
     let instance = Arc::new(Instance::create()?);
+    *current = Arc::downgrade(&instance);
+    Ok(instance)
+}
+
+/// Detach `stale` from the process's cached instance slot when it is still
+/// current (e.g. after `VK_ERROR_DEVICE_LOST`: on Windows `amdvlk64.dll`,
+/// pre-TDR `VkInstance`s stay poisoned even after the WDDM driver resets, so
+/// the next discovery or device open must create a fresh `VkInstance`).
+pub(crate) fn invalidate(stale: &Arc<Instance>) {
+    let mut current = CURRENT.lock().expect("the instance lock is never poisoned");
+    if current
+        .upgrade()
+        .is_some_and(|held| Arc::ptr_eq(&held, stale))
+    {
+        *current = Weak::new();
+    }
+}
+
+/// Create a brand-new Vulkan instance and install it as the process's current
+/// instance, replacing any cached pre-TDR instance. Existing holders of an
+/// older `Arc<Instance>` keep it alive safely until dropped.
+pub(crate) fn fresh() -> Result<Arc<Instance>, LoaderError> {
+    let instance = Arc::new(Instance::create()?);
+    let mut current = CURRENT.lock().expect("the instance lock is never poisoned");
     *current = Arc::downgrade(&instance);
     Ok(instance)
 }

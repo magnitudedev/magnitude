@@ -54,7 +54,19 @@ pub fn discover() -> Result<Vec<Description>, LoaderError> {
 /// for devices skipped (pre-1.3 drivers or per-device query failures) so one
 /// unusable physical device cannot prevent discovering healthy ones.
 pub(crate) fn discover_reported() -> Result<(Vec<Description>, Vec<String>), LoaderError> {
-    let instance = instance::instance()?;
+    discover_with(instance::instance()?)
+}
+
+/// Re-enumerate physical devices on a freshly created Vulkan instance,
+/// bypassing any cached instance that may have been poisoned by a GPU driver
+/// timeout / TDR.
+pub(crate) fn discover_fresh() -> Result<Vec<Description>, LoaderError> {
+    discover_with(instance::fresh()?).map(|(descriptions, _)| descriptions)
+}
+
+fn discover_with(
+    instance: std::sync::Arc<instance::Instance>,
+) -> Result<(Vec<Description>, Vec<String>), LoaderError> {
     let physical_devices = instance.physical_devices()?;
     let mut descriptions = Vec::with_capacity(physical_devices.len());
     let mut skipped = Vec::new();

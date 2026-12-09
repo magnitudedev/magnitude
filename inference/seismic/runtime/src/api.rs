@@ -815,6 +815,17 @@ pub mod device {
         pub fn is_wddm(&self) -> bool {
             self.info.is_wddm()
         }
+        /// Whether this opened logical device has observed a terminal device
+        /// loss (e.g. `VK_ERROR_DEVICE_LOST` from a GPU driver timeout / TDR).
+        pub fn is_lost(&self) -> bool {
+            match &self.kind {
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => opened.service().is_lost(),
+                OpenedKind::Cuda(_) | OpenedKind::Cpu(_) => false,
+                #[cfg(target_os = "macos")]
+                OpenedKind::Metal(_) => false,
+            }
+        }
         /// Live headroom of a discrete device's non-device-local / shared
         /// system heap (Vulkan GTT / WDDM shared heap, or Windows WDDM CUDA
         /// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping command-submission

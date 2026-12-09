@@ -881,6 +881,11 @@ impl Device {
     pub fn is_wddm(&self) -> bool {
         self.inner.is_wddm()
     }
+    /// Whether this opened logical device has observed a terminal device loss
+    /// (e.g. `VK_ERROR_DEVICE_LOST` from a GPU driver timeout / TDR).
+    pub fn is_lost(&self) -> bool {
+        self.inner.is_lost()
+    }
     /// Whether this device mirrors graph upload regions from pinned host
     /// memory (`Contract::Upload`) into device-local VRAM (`Contract::DeviceOnly`).
     pub fn mirrors_upload_to_device(&self) -> bool {

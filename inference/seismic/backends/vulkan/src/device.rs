@@ -15,7 +15,7 @@ use seismic_native_target::GateOpening;
 use std::ffi::CStr;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Map a Vulkan call's failure: device loss is its own error.
 pub(crate) fn call<T>(result: Result<T, vk::Result>, what: &str) -> Result<T, ExecutionError> {
@@ -187,6 +187,10 @@ pub enum OpenError {
     Floor(String),
     /// Creating the device or one of its objects failed.
     Creation(String),
+    /// Creating the device or initializing its queue failed with
+    /// `VK_ERROR_DEVICE_LOST` (for example during or after a GPU driver
+    /// timeout / Windows WDDM TDR reset).
+    DeviceLost(String),
     /// Creating the device or one of its objects failed for want of memory
     /// (`VK_ERROR_OUT_OF_DEVICE_MEMORY`, `VK_ERROR_OUT_OF_HOST_MEMORY`), or
     /// as another holds what it needs (`VK_ERROR_TOO_MANY_OBJECTS`): opening
@@ -195,12 +199,13 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    /// An open's own allocation or submission that failed: for want of
-    /// memory, [`Self::Busy`].
+    /// An open's own allocation or submission that failed: device loss stays
+    /// [`Self::DeviceLost`]; for want of memory, [`Self::Busy`].
     fn of(error: ExecutionError) -> Self {
-        match error.capacity_refusal() {
-            Some(_) => Self::Busy(error.to_string()),
-            None => Self::Creation(error.to_string()),
+        match error {
+            ExecutionError::DeviceLost(_) => Self::DeviceLost(error.to_string()),
+            other if other.capacity_refusal().is_some() => Self::Busy(other.to_string()),
+            other => Self::Creation(other.to_string()),
         }
     }
 
@@ -209,7 +214,11 @@ impl OpenError {
     pub fn floor_reason(&self) -> Option<String> {
         match self {
             Self::Floor(reason) => Some(reason.clone()),
-            Self::Loader(_) | Self::Missing | Self::Creation(_) | Self::Busy(_) => None,
+            Self::Loader(_)
+            | Self::Missing
+            | Self::Creation(_)
+            | Self::DeviceLost(_)
+            | Self::Busy(_) => None,
         }
     }
 }
@@ -219,7 +228,9 @@ impl fmt::Display for OpenError {
         match self {
             Self::Loader(error) => write!(f, "{error}"),
             Self::Missing => f.write_str("the Vulkan device is no longer present"),
-            Self::Creation(reason) | Self::Busy(reason) => write!(f, "opening the Vulkan device failed: {reason}"),
+            Self::Creation(reason) | Self::DeviceLost(reason) | Self::Busy(reason) => {
+                write!(f, "opening the Vulkan device failed: {reason}")
+            }
             Self::Floor(reason) => write!(f, "the Vulkan device does not meet the floor: {reason}"),
         }
     }
@@ -775,9 +786,12 @@ impl Inner {
     }
 
     /// Record device loss under `queue`, draining held submissions and waking
-    /// every thread waiting on `handover`.
+    /// every thread waiting on `handover`. Also detaches the logical device's
+    /// `VkInstance` from the process cache so subsequent opens recover on a
+    /// fresh instance rather than reusing a pre-TDR poisoned one.
     fn lose_locked(&self, queue: &mut Queue, error: ExecutionError) -> ExecutionError {
         let first = self.lost.get_or_init(|| error).clone();
+        crate::instance::invalidate(&self.instance);
         queue.held.clear();
         queue.waiting = None;
         queue.refused = Some((0, Refusal::Lost(first.clone())));
@@ -1333,8 +1347,37 @@ impl Device {
     }
 
     fn create_device(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
-        let description = crate::discover()
-            .map_err(OpenError::Loader)?
+        // Delays before each fresh-instance retry after `VK_ERROR_DEVICE_LOST`:
+        // wait briefly before touching the driver again so a Windows WDDM
+        // display-driver TDR reset is not hammered at +0 ms mid-reset (which
+        // can elicit `VK_ERROR_UNKNOWN` from `amdvlk64.dll`), then span the
+        // ~3.25 s WDDM recovery window on a fresh `VkInstance`.
+        const RETRY_DELAYS: [Duration; 4] = [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_millis(1000),
+            Duration::from_millis(1500),
+        ];
+        recover_open_on_device_lost(
+            &RETRY_DELAYS,
+            |fresh| Self::create_device_once(uuid, stores.clone(), probed, fresh),
+            std::thread::sleep,
+        )
+    }
+
+    fn create_device_once(
+        uuid: [u8; 16],
+        stores: MemoryStores,
+        probed: &Probed,
+        fresh: bool,
+    ) -> Result<Self, OpenError> {
+        let descriptions = if fresh {
+            crate::discover_fresh()
+        } else {
+            crate::discover()
+        }
+        .map_err(OpenError::Loader)?;
+        let description = descriptions
             .into_iter()
             .find(|description| description.info.uuid == uuid)
             .ok_or(OpenError::Missing)?;
@@ -1412,6 +1455,12 @@ impl Device {
 
     pub fn info(&self) -> &DeviceInfo {
         &self.inner.info
+    }
+
+    /// Whether any Vulkan call on this logical device has observed
+    /// `VK_ERROR_DEVICE_LOST`.
+    pub fn is_lost(&self) -> bool {
+        self.inner.is_lost()
     }
 
     /// The device's properties (`seismic_lang::device::vulkan`).
@@ -2111,12 +2160,63 @@ fn creation<T>(result: Result<T, vk::Result>, what: &str) -> Result<T, OpenError
     result.map_err(|error| {
         let reason = format!("{what} failed: {error}");
         match error {
+            vk::Result::ERROR_DEVICE_LOST => OpenError::DeviceLost(reason),
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_TOO_MANY_OBJECTS => {
                 OpenError::Busy(reason)
             }
             _ => OpenError::Creation(reason),
         }
     })
+}
+
+/// Attempt `open(false)`; if it hits [`OpenError::DeviceLost`], retry
+/// `open(true)` (on a fresh `VkInstance`) across `delays` so a stale
+/// pre-TDR `VkInstance` or an in-progress WDDM display-driver reset recovers
+/// transparently. Once a device loss has been observed, transient
+/// [`OpenError::Missing`] during WDDM adapter re-enumeration is also retried
+/// within the same bounded window, preserving the last [`OpenError::DeviceLost`]
+/// if the device never comes back.
+fn recover_open_on_device_lost<T>(
+    delays: &[Duration],
+    mut open: impl FnMut(bool) -> Result<T, OpenError>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, OpenError> {
+    let mut last_lost = match open(false) {
+        Ok(device) => return Ok(device),
+        Err(OpenError::DeviceLost(reason)) => {
+            tracing::warn!(
+                reason = %reason,
+                retries = delays.len(),
+                "Vulkan device open hit VK_ERROR_DEVICE_LOST; retrying on a fresh VkInstance"
+            );
+            reason
+        }
+        Err(other) => return Err(other),
+    };
+    for (attempt, &delay) in delays.iter().enumerate() {
+        if !delay.is_zero() {
+            sleep(delay);
+        }
+        match open(true) {
+            Ok(device) => {
+                tracing::info!(
+                    attempt = attempt + 1,
+                    "Vulkan device open recovered on a fresh VkInstance after VK_ERROR_DEVICE_LOST"
+                );
+                return Ok(device);
+            }
+            Err(OpenError::DeviceLost(reason)) => {
+                last_lost = reason;
+            }
+            Err(OpenError::Missing) => {
+                // During a Windows WDDM TDR display-driver reset the adapter
+                // can briefly vanish from `vkEnumeratePhysicalDevices` before
+                // reappearing; keep retrying within the bounded window.
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(OpenError::DeviceLost(last_lost))
 }
 
 impl Inner {
@@ -3313,5 +3413,92 @@ mod reconcile_tests {
         queue.record_transient_refusal(7, err);
         assert_eq!(queue.wait_target(8), 4);
         assert!(queue.refused(9).is_ok());
+    }
+
+    #[test]
+    fn open_device_lost_classification_and_fresh_instance_recovery() {
+        assert!(matches!(
+            OpenError::of(ExecutionError::DeviceLost("vkQueueSubmit2: lost".into())),
+            OpenError::DeviceLost(_)
+        ));
+        assert!(matches!(
+            creation::<()>(Err(vk::Result::ERROR_DEVICE_LOST), "vkCreateDevice"),
+            Err(OpenError::DeviceLost(_))
+        ));
+
+        // First attempt hits DeviceLost on cached instance; immediate retry
+        // (delay 0) on a fresh instance recovers without sleeping.
+        let delays = [Duration::ZERO, Duration::from_millis(100), Duration::from_millis(250)];
+        let mut calls = Vec::new();
+        let mut slept = Vec::new();
+        let ok = recover_open_on_device_lost(
+            &delays,
+            |fresh| {
+                calls.push(fresh);
+                if !fresh {
+                    Err(OpenError::DeviceLost("stale instance".into()))
+                } else {
+                    Ok(42usize)
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(calls, vec![false, true]);
+        assert!(slept.is_empty());
+
+        // Transient DeviceLost + Missing during WDDM adapter reset keep
+        // retrying across the bounded window and recover once ready.
+        let mut calls = Vec::new();
+        let mut slept = Vec::new();
+        let mut step = 0usize;
+        let ok = recover_open_on_device_lost(
+            &delays,
+            |fresh| {
+                calls.push(fresh);
+                step += 1;
+                match step {
+                    1 => Err(OpenError::DeviceLost("first lost".into())),
+                    2 => Err(OpenError::DeviceLost("mid reset".into())),
+                    3 => Err(OpenError::Missing),
+                    _ => Ok(99usize),
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(ok.unwrap(), 99);
+        assert_eq!(calls, vec![false, true, true, true]);
+        assert_eq!(slept, vec![Duration::from_millis(100), Duration::from_millis(250)]);
+
+        // Exhausted retries return the last DeviceLost (never masked as Missing).
+        let mut slept = Vec::new();
+        let mut step = 0usize;
+        let err = recover_open_on_device_lost::<usize>(
+            &delays,
+            |_| {
+                step += 1;
+                match step {
+                    1 => Err(OpenError::DeviceLost("first lost".into())),
+                    2 => Err(OpenError::DeviceLost("second lost".into())),
+                    _ => Err(OpenError::Missing),
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(err, Err(OpenError::DeviceLost("second lost".into())));
+        assert_eq!(slept, vec![Duration::from_millis(100), Duration::from_millis(250)]);
+
+        // Non-DeviceLost errors on the initial attempt do not retry.
+        let mut calls = Vec::new();
+        let err = recover_open_on_device_lost::<usize>(
+            &delays,
+            |fresh| {
+                calls.push(fresh);
+                Err(OpenError::Missing)
+            },
+            |_| panic!("must not sleep on initial Missing"),
+        );
+        assert_eq!(err, Err(OpenError::Missing));
+        assert_eq!(calls, vec![false]);
     }
 }

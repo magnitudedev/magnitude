@@ -21,6 +21,9 @@ pub enum TargetError {
     /// The device could not be opened now: the driver is out of memory, or
     /// the device is held by another process. Opening it later may succeed.
     DeviceBusy(String),
+    /// Opening or initializing the device failed with device loss (e.g.
+    /// `VK_ERROR_DEVICE_LOST` during or after a GPU driver timeout / TDR).
+    DeviceLost(String),
     /// Device/profile evidence was acquired, but could not certify the
     /// analytical contract. The immutable device description remains valid.
     InvalidExecutionProfile(String),
@@ -319,6 +322,7 @@ impl fmt::Display for TargetError {
             Self::UnsupportedDriver(s) => write!(f, "unsupported driver: {s}"),
             Self::UnsupportedToolchain(s) => write!(f, "unsupported toolchain: {s}"),
             Self::DeviceUnavailable(s) | Self::DeviceBusy(s) => write!(f, "device unavailable: {s}"),
+            Self::DeviceLost(s) => write!(f, "device lost: {s}"),
             Self::InvalidExecutionProfile(s) => write!(f, "invalid execution profile: {s}"),
         }
     }

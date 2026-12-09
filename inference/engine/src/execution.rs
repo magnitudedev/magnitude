@@ -53,6 +53,19 @@ fn internal(reason: impl Into<String>) -> LoadError {
     }
 }
 
+/// Classify a program preparation / tuning / qualification failure against the
+/// live `device`: if the logical device has entered device loss (e.g. Windows
+/// TDR during tuning), preserve `LoadError::DeviceLost` so `prepare()` aborts
+/// instead of swallowing it and launching a default load into a resetting GPU.
+fn catalog_load_error(device: &seismic::Device, error: magnitude_executor::CatalogError) -> LoadError {
+    if device.is_lost() {
+        return LoadError::DeviceLost {
+            reason: error.to_string(),
+        };
+    }
+    LoadError::from(classify_catalog(error))
+}
+
 fn open_pool_error(error: OpenPoolError) -> LoadError {
     match error {
         OpenPoolError::Short { purpose, short } => refused(&purpose, short),
@@ -1227,7 +1240,7 @@ pub fn search_sharded_mesh(
             Some(&room),
             rank_cutoff,
         )
-        .map_err(|e| LoadError::from(classify_catalog(e)))?;
+        .map_err(|e| catalog_load_error(&device, e))?;
         optional_spent += observer.optional_search_elapsed();
         let searched = tuned
             .iter()
@@ -1452,7 +1465,7 @@ fn load_sharded_rank(
             );
             return Ok(LoadAttempt::Unprepared);
         }
-        Err(error) => return Err(LoadError::from(classify_catalog(error))),
+        Err(error) => return Err(catalog_load_error(&device, error)),
     };
     let vision_enabled = rank == 0 && sharded_def.vision.is_some();
     let drafter_enabled = rank == 0
@@ -2395,7 +2408,7 @@ fn search_planned_model(
                 Some(&room),
             )
         })
-        .map_err(|error| LoadError::from(classify_catalog(error)))?;
+        .map_err(|error| catalog_load_error(opened.device(), error))?;
     if let Some(trace) = &report.trace {
         trace.conclude(&tuned).map_err(internal)?;
     }
@@ -2664,7 +2677,7 @@ fn prepare_from_planned(
             }
             return Ok(LoadAttempt::Unprepared);
         }
-        Err(error) => return Err(LoadError::from(classify_catalog(error))),
+        Err(error) => return Err(catalog_load_error(opened.device(), error)),
     };
     // Qualification ran, its fixtures freed; the programs' storage stays.
     drop(qualification_claim);
