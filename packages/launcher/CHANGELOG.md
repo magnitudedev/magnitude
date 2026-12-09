@@ -1,5 +1,11 @@
 # @magnitudedev/cli
 
+## 0.3.23
+
+### Patch Changes
+
+- [`600deb5`](https://github.com/magnitudedev/magnitude/commit/600deb5eaaa839f1a5b11d77019ef1da590a8c03) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Desktop in-app updater downloads failing with `"Could not download Magnitude ..."` across macOS, Windows, and Linux by executing `redirect: "manual"` requests through Electron's `net.request` (returning the real `3xx` `Response` and `Location` header instead of `net.fetch` throwing `Error: Redirect was cancelled`), while preserving Electron's proxy and Keychain authentication stack and logging underlying update transfer failures.
+
 ## 0.3.22
 
 ### Patch Changes
