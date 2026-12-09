@@ -41,7 +41,7 @@ use seismic::PointKey;
 use seismic::measure::Record;
 use tokio::sync::{mpsc, watch};
 
-use crate::device_lock::{DeviceJob, DeviceLock, ResidentRoom};
+use crate::device_lock::{DeviceJob, DeviceLock, Requested, ResidentRoom};
 use crate::residency::worker::{JobWorker, RETIREMENT_RETRY};
 use crate::worker_process::WorkerLauncher;
 
@@ -441,6 +441,7 @@ async fn run<M: MeasuredMachine>(
     // what it stored is read again once the device changes, as the job's records are after each
     // job, and requests it left run jobs again.
     let mut changes = device.changes();
+    let mut requests = device.requests();
     let mut backoff = FIRST_RETRY;
     loop {
         if *shutdown.borrow() {
@@ -480,7 +481,7 @@ async fn run<M: MeasuredMachine>(
                     Room::Unsized(error) => {
                         tracing::warn!(%error, "the measurement job's room could not be computed");
                         drop(held);
-                        if !retry(&status, &mut backoff, Duration::ZERO, &mut shutdown).await {
+                        if !retry(&status, &mut backoff, Duration::ZERO, &mut requests, &mut shutdown).await {
                             return;
                         }
                         continue;
@@ -507,6 +508,7 @@ async fn run<M: MeasuredMachine>(
                 });
             }
             let started = tokio::time::Instant::now();
+            requests.mark_seen();
             let mut last_published: Option<(MeasurementProgress, tokio::time::Instant)> = None;
             let (end, released, failed_attempt) = run_job(&machine, held, &mut shutdown, |progress| {
                 if measured {
@@ -556,7 +558,7 @@ async fn run<M: MeasuredMachine>(
             if let Some((job, keys)) = released {
                 while let Err(error) = release_killed_attempts(&machine, job, &keys).await {
                     tracing::error!(error = %format!("{error:#}"), "a preempted measurement job's attempts could not be released");
-                    if !retry(&status, &mut backoff, Duration::ZERO, &mut shutdown).await {
+                    if !retry(&status, &mut backoff, Duration::ZERO, &mut requests, &mut shutdown).await {
                         return;
                     }
                 }
@@ -664,7 +666,7 @@ async fn run<M: MeasuredMachine>(
             // nothing, failed or hung otherwise fails: the next one, after the backoff, takes it.
             if stage == Stage::Settled || progressed {
                 backoff = FIRST_RETRY;
-            } else if !retry(&status, &mut backoff, started.elapsed(), &mut shutdown).await {
+            } else if !retry(&status, &mut backoff, started.elapsed(), &mut requests, &mut shutdown).await {
                 return;
             }
         }
@@ -683,17 +685,24 @@ async fn run<M: MeasuredMachine>(
 /// Wait out the backoff after a job that ran for `ran` failed, at least twice `ran` and at most
 /// [`LAST_RETRY`], which then doubles: reported as the state where what is stored gives
 /// assessment no costs yet, and otherwise only refining them, so the state stays `Measured`.
+/// Wakes immediately when an explicit [`DeviceLock::requested`] arrives (e.g. `models load` after
+/// VRAM contention clears) instead of stalling up to [`LAST_RETRY`].
 /// Returns `false` if `shutdown` fires before the backoff finishes.
 async fn retry<S: StoredRecords>(
     status: &watch::Sender<MeasurementStatus<S>>,
     backoff: &mut Duration,
     ran: Duration,
+    requests: &mut Requested,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
     let delay = (*backoff).max(ran.saturating_mul(2)).min(LAST_RETRY);
     retrying(status, delay);
     tokio::select! {
         () = wait_shutdown(shutdown) => return false,
+        () = requests.requested() => {
+            *backoff = FIRST_RETRY;
+            return true;
+        }
         () = tokio::time::sleep(delay) => {}
     }
     *backoff = delay.saturating_mul(2).min(LAST_RETRY);
@@ -2175,6 +2184,63 @@ mod tests {
             failures[0].2.contains("CUDA NVRTC compile stalled on bf16 expand"),
             "{}",
             failures[0].2
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+    }
+
+    /// Issue #448: when standing measurement is sleeping in retry backoff after a
+    /// transient `MeasureFailure::Busy` (e.g. VRAM contention), an explicit
+    /// `device.requested()` (from `models load`) wakes `retry()` immediately
+    /// instead of stalling up to `FIRST_RETRY`..`LAST_RETRY`.
+    #[tokio::test(start_paused = true)]
+    async fn models_load_requested_wakes_backed_off_retry_immediately() {
+        let (first, _, _a) = job(vec![JobFrame::Finished(Ok(vec![MeasureFailure::Busy {
+            reason: "driver refused allocation while VRAM busy".into(),
+        }]))]);
+        let record = Record::Measured(seismic::measure::Timing {
+            median: 1e-3,
+            interval: None,
+            samples: 1,
+        });
+        let (second, _, _b) = job(vec![
+            JobFrame::Recorded(key("probe"), record),
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        let machine = ScriptedMachine::new(vec![first, second], vec![PENDING, COMPLETE]);
+        let device = DeviceLock::default();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let began = tokio::time::Instant::now();
+        let (mut status, owner) = start(
+            machine.clone(),
+            PENDING,
+            device.clone(),
+            settled(),
+            shutdown_rx,
+        );
+        // Wait for the first busy job to enter backoff (`MeasurementState::Failed`).
+        status
+            .wait_for(|status| matches!(status.state, MeasurementState::Failed { .. }))
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 1);
+
+        // Advance only 1 second (well short of `FIRST_RETRY` = 40 s), then trigger
+        // `device.requested()` as `models load` does once VRAM frees up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        device.requested();
+
+        let measured = status
+            .wait_for(|status| status.measurements == COMPLETE)
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(measured.state, MeasurementState::Measured);
+        assert_eq!(machine.started.load(Ordering::SeqCst), 2);
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < FIRST_RETRY / 2,
+            "explicit device.requested() must wake retry() immediately, not sleep {elapsed:?}"
         );
         shutdown_tx.send_replace(true);
         owner.ended().await;

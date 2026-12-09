@@ -216,7 +216,7 @@ impl ConvertForm {
         }
         let source = Element::named("gguf_q4_k").expect("the registry names Q4_K's stored form");
         let resident = super::executor_costs::chain_element(backend)
-            .ok_or_else(|| ExecutorCostsError(format!("{backend:?} keeps no Q4_K weights resident")))?;
+            .ok_or_else(|| ExecutorCostsError::new(format!("{backend:?} keeps no Q4_K weights resident")))?;
         let tensor = RecordTensor { source, resident, matrix: [512, 2048] };
         // Down as its layer holds it, `[hidden, features]`: the launch's
         // staging and records of down are `[hidden, features]`.
@@ -1232,7 +1232,7 @@ impl TierCopyCosts {
             let need_cpu = matches!(concurrent_store.load(&cpu_key), Ok(None));
             if need_dma || need_cpu {
                 let readers_usize = usize::try_from(readers)
-                    .map_err(|_| ExecutorCostsError(format!("{readers} readers exceed the host")))?;
+                    .map_err(|_| ExecutorCostsError::new(format!("{readers} readers exceed the host")))?;
                 let words = std::sync::Arc::new(Sweeps::written((span / 8) as usize, readers_usize));
                 let mut all_concurrent_measured = true;
                 if need_dma {
@@ -1996,7 +1996,7 @@ impl StorageCosts {
                     Some(probe) => probe,
                     None => {
                         let opened = seismic_io::disk::StorageProbe::open(directory)
-                            .map_err(|cause| Unformed::Now(ExecutorCostsError(format!("the storage probe file: {cause}"))))?;
+                            .map_err(|cause| Unformed::Now(ExecutorCostsError::new(format!("the storage probe file: {cause}"))))?;
                         probe.get_or_init(|| opened)
                     }
                 };
@@ -2475,7 +2475,7 @@ impl MemoryCosts {
             let key = Self::key(&topology, readers, span, bytes);
             last_key = Some(key.clone());
             all_measured &= walks.time_host_in(key, target, move || {
-                let readers = usize::try_from(readers).map_err(|_| Unformed::Never(ExecutorCostsError(format!("{readers} readers exceed the host"))))?;
+                let readers = usize::try_from(readers).map_err(|_| Unformed::Never(ExecutorCostsError::new(format!("{readers} readers exceed the host"))))?;
                 let words = words.get_or_init(|| Sweeps::written((span / 8) as usize, readers));
                 Ok(Sweeps { words: &words[..(bytes / 8) as usize], readers })
             });

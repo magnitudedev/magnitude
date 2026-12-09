@@ -189,7 +189,7 @@ impl PointRequest {
     fn measure(&self, walks: &mut Walks<'_, '_>) -> (Option<ExecutorCostsError>, Vec<ExecutorCostsError>) {
         match self {
             Self::Costs(part) => walks.walk(*part),
-            Self::Storage { directory } => (StorageCosts::measure(directory, walks).err().map(|error| ExecutorCostsError(error.to_string())), Vec::new()),
+            Self::Storage { directory } => (StorageCosts::measure(directory, walks).err().map(|error| ExecutorCostsError::new(error.to_string())), Vec::new()),
             Self::Convert(form) => (form.measure(walks).err(), Vec::new()),
             Self::HostMemory { readers } => {
                 MemoryCosts::measure(*readers, walks);

@@ -407,6 +407,24 @@ impl DeviceChanges {
     }
 }
 
+/// Explicit measurement demand signals (`DeviceLock::requested`), e.g. from a
+/// `models load` waiting on pending prices so backed-off retries wake at once.
+pub struct Requested(watch::Receiver<u64>);
+
+impl Requested {
+    /// Return at the next explicit [`DeviceLock::requested`] call since the
+    /// last (or since subscribing / [`Self::mark_seen`]); never returns once
+    /// the lock is gone.
+    pub async fn requested(&mut self) {
+        changed(&mut self.0).await;
+    }
+
+    /// Discard any `requested` signals already observed before a new job runs.
+    pub fn mark_seen(&mut self) {
+        let _ = self.0.borrow_and_update();
+    }
+}
+
 /// The job holds' ends that a waiter holding nothing of the device waits for:
 /// a measurement job ending has stored what it measured and reports whether it
 /// recorded progress. Unrelated [`DeviceShare`] releases do not wake this
@@ -539,6 +557,11 @@ impl DeviceLock {
     /// stored again ([`DeviceChanges`]), as it does after a hold that stored them ends.
     pub fn requested(&self) {
         self.requested.send_modify(|requested| *requested = requested.wrapping_add(1));
+    }
+
+    /// Explicit measurement requests from now on ([`Requested`]).
+    pub fn requests(&self) -> Requested {
+        Requested(self.requested.subscribe())
     }
 
     /// The job holds' ends from now on ([`Releases`]).

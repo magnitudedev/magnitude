@@ -251,6 +251,21 @@ impl RefusalReading {
     }
 }
 
+impl InvocationError {
+    /// The capacity refusal this invocation rejection is, as `(required, available)`,
+    /// where `available < required` whenever `required > 0`.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::AllocationCapacity { required, available } => {
+                let required = u64::try_from(required).unwrap_or(u64::MAX);
+                let available = if *available < required { *available } else { 0 };
+                Some((required, available))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl ExecutionError {
     /// The capacity refusal this error is, as the bytes required and the
     /// bytes available: a ledger's ([`Self::AllocationCapacity`], a demand
@@ -271,6 +286,9 @@ impl ExecutionError {
                 let room = reading.room();
                 let available = if room < *required { room } else { 0 };
                 Some((*required, available))
+            }
+            Self::IssueAndCompletionFailed { issue, completion } => {
+                issue.capacity_refusal().or_else(|| completion.capacity_refusal())
             }
             _ => None,
         }

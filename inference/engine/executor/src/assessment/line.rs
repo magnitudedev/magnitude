@@ -398,7 +398,7 @@ impl<E: Probe> Plan<E> {
             .params
             .iter()
             .find(|parameter| parameter.name == UNROLL)
-            .ok_or_else(|| ExecutorCostsError(format!("`{}` declares no {UNROLL} on {}", E::NAME, backend.as_str())))?;
+            .ok_or_else(|| ExecutorCostsError::new(format!("`{}` declares no {UNROLL} on {}", E::NAME, backend.as_str())))?;
         let mut unrolls = parameter.values.clone();
         unrolls.sort_unstable();
         Ok(Some(Self { formation: Formation::new(entry, statics), unrolls, units, point }))
@@ -481,7 +481,7 @@ impl<E: Probe> Plan<E> {
             let (kernels, make) = (&kernels, &make);
             walks.time(self.key(&identity, device.backend(), tensor_ops, unroll)?, false, move || {
                 if let Some(lacking) = E::lacking(device) {
-                    return Err(Unformed::Never(ExecutorCostsError(lacking)));
+                    return Err(Unformed::Never(ExecutorCostsError::new(lacking)));
                 }
                 let kernel = kernels.get_or_init(|| {
                     seismic::Workers::of_the_host().each(&self.unrolls, |&unroll| {
@@ -878,7 +878,7 @@ pub(super) fn host_readers(topology: &DeviceTopology) -> Result<[u64; 2], Execut
 fn readers_among(threads: usize, performance: usize) -> Result<[u64; 2], ExecutorCostsError> {
     let pool = performance.min(threads);
     if pool == 0 {
-        return Err(ExecutorCostsError("the process may run on no performance core".to_owned()));
+        return Err(ExecutorCostsError::new("the process may run on no performance core"));
     }
     Ok([pool as u64, if threads > pool { threads } else { 2 * pool } as u64])
 }
@@ -910,7 +910,7 @@ fn measure_host(readers: [u64; 2], walks: &mut Walks<'_, '_>) -> Result<(), Exec
     let span = MemoryCosts::span(&topology);
     for readers in readers {
         let threads = usize::try_from(readers)
-            .map_err(|_| ExecutorCostsError(format!("{readers} readers exceed the host")))?;
+            .map_err(|_| ExecutorCostsError::new(format!("{readers} readers exceed the host")))?;
         let words = OnceCell::new();
         for bytes in [0, span] {
             let words = &words;
@@ -1200,7 +1200,7 @@ mod tests {
         assert_eq!(readers_among(2, 4).unwrap(), [2, 4]);
         assert!(readers_among(8, 0).is_err());
         let topology = seismic::Devices::discover(&[]).unwrap().topology();
-        let cause = ExecutorCostsError("the host's processors: no".to_owned());
+        let cause = ExecutorCostsError::new("the host's processors: no");
         let stream = host_stream(Err(cause.clone()), &topology, &HeldStore::default()).unwrap();
         assert_eq!(stream, Stream::Unobtainable(Reason::new(cause.to_string())));
     }

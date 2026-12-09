@@ -795,6 +795,67 @@ type Requests<'a> = &'a dyn Fn(
     Option<CostWalk>,
 ) -> Result<magnitude_executor::assessment::Outstanding, String>;
 
+/// Physical capacity of `executor`'s device storage stores in `topology`
+/// (deduplicated across paths). A capacity refusal whose `required` fits within
+/// this capacity is transient contention (another process currently holds the
+/// memory), not a permanent hardware incompatibility (Issue #448).
+fn executor_physical_capacity(topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> u64 {
+    let mut seen = Vec::new();
+    let mut total = 0u64;
+    for &path_id in executor.paths(seismic::Contract::DeviceOnly) {
+        if let Some(path) = topology.access_path(path_id) {
+            let store_id = path.store();
+            if !seen.contains(&store_id) {
+                seen.push(store_id);
+                if let Some(store) = topology.store(store_id) {
+                    total = total.saturating_add(store.capacity().value);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Whether `error` is a transient memory-capacity refusal that fits within the
+/// store's physical capacity (`required <= store_physical_capacity`) and must
+/// therefore NEVER increment `ended_jobs` or cache `Record::Unobtainable`.
+fn is_transient_capacity_refusal(
+    error: &magnitude_executor::assessment::ExecutorCostsError,
+    store_physical_capacity: u64,
+) -> bool {
+    store_physical_capacity > 0
+        && error
+            .capacity_refusal()
+            .is_some_and(|(required, _available)| required <= store_physical_capacity)
+}
+
+/// Record or release a point failure from `Outcome::Unmade` or `Outcome::Failed`.
+/// Transient capacity refusals (`required <= store_physical_capacity`) release
+/// the attempt marker and emit `MeasureFailure::Busy`; all other failures note
+/// the failure reason on the attempt marker and emit `MeasureFailure::Point`.
+fn handle_point_failure(
+    markers: &AttemptMarkers,
+    job: MeasureJob,
+    key: PointKey,
+    error: &magnitude_executor::assessment::ExecutorCostsError,
+    store_physical_capacity: u64,
+    failures: &mut Vec<MeasureFailure>,
+    unrecorded: &RefCell<Vec<StoreError>>,
+) {
+    let reason = error.to_string();
+    if is_transient_capacity_refusal(error, store_physical_capacity) {
+        if let Err(err) = markers.release(&key, job) {
+            unrecorded.borrow_mut().push(err);
+        }
+        failures.push(MeasureFailure::Busy { reason });
+        return;
+    }
+    if let Err(err) = markers.note_failure(&key, job, &reason) {
+        unrecorded.borrow_mut().push(err);
+    }
+    failures.push(MeasureFailure::Point { key, reason });
+}
+
 /// A measurement job of `requests` ([`measure_machine`]).
 fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), requests: Requests<'_>) -> MeasureEnd {
     // Probes begin within a probe's limit of the job's start, so the job
@@ -855,6 +916,7 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
     let deadlines = requests::JobDeadlines::new(std::time::Instant::now(), request.time);
     let records = KernelCache::measurement_records(&request.kernels);
     let (topology, executor) = (device.topology(), device.info());
+    let store_physical_capacity = executor_physical_capacity(topology, executor);
     let costs = StoredCosts::outstanding_of(&ExecutorCosts::stored(topology, executor, &records));
     let outstanding = requests(topology, executor, &records, costs);
     let outstanding = match outstanding {
@@ -974,24 +1036,33 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
                         reason: Reason::new(reason),
                     })
                 }
-                // Left unrecorded, with its attempt still counted as one
-                // ended job and its failure reason persisted: the next job
-                // takes it, and only the two-job rule makes the failure
-                // permanent (surfacing this diagnostic).
+                // Transient capacity refusals (`required <= store_physical_capacity`)
+                // release this job's attempt marker and emit `MeasureFailure::Busy`
+                // so VRAM contention from another process never increments
+                // `ended_jobs` toward `ENDED_JOBS = 2` or caches `Record::Unobtainable`.
+                // Non-transient failures remain counted toward the two-job rule.
                 Outcome::Unmade(error) => {
-                    let reason = error.to_string();
-                    if let Err(err) = markers.note_failure(&key, request.job, &reason) {
-                        unrecorded.borrow_mut().push(err);
-                    }
-                    failures.push(MeasureFailure::Point { key, reason });
+                    handle_point_failure(
+                        &markers,
+                        request.job,
+                        key,
+                        &error,
+                        store_physical_capacity,
+                        &mut failures,
+                        &unrecorded,
+                    );
                     return;
                 }
                 Outcome::Failed(error) => {
-                    let reason = error.to_string();
-                    if let Err(err) = markers.note_failure(&key, request.job, &reason) {
-                        unrecorded.borrow_mut().push(err);
-                    }
-                    failures.push(MeasureFailure::Point { key, reason });
+                    handle_point_failure(
+                        &markers,
+                        request.job,
+                        key,
+                        &error,
+                        store_physical_capacity,
+                        &mut failures,
+                        &unrecorded,
+                    );
                     return;
                 }
                 // The job's time ended before the point was begun: it was
@@ -1326,6 +1397,98 @@ mod tests {
         let run = jobs.run().unwrap();
         assert_eq!(jobs.request.job, MeasureJob(2), "the cut-off job stored nothing, and the next measured");
         assert!(run.failures.iter().all(|failure| !failure.fails_job()), "{:?}", run.failures);
+    }
+
+    /// Issue #448: transient VRAM capacity refusals (`required <= store_physical_capacity`)
+    /// must release the attempt marker, emit `MeasureFailure::Busy`, NEVER increment
+    /// `ended_jobs` toward `ENDED_JOBS = 2` or poison `Record::Unobtainable`, and recover
+    /// cleanly once memory frees up; structurally oversized allocations (`required >
+    /// store_physical_capacity`) still count toward `ENDED_JOBS = 2`.
+    #[test]
+    fn transient_capacity_refusal_releases_attempt_emits_busy_and_recovers_on_retry() {
+        use magnitude_executor::assessment::ExecutorCostsError;
+
+        const GIB: u64 = 1 << 30;
+        const STORE_CAPACITY: u64 = 12 * GIB;
+
+        let kernels = tempfile::tempdir().unwrap();
+        let markers = AttemptMarkers::new(kernels.path());
+        let key = PointKey {
+            subject: seismic::PointSubject::executor(&seismic::Identity {
+                physical: seismic::PhysicalIdentity::Uuid([0x48; 16]),
+                backend: seismic::BackendName::Cuda,
+                driver: "550.144".into(),
+            }),
+            kernels: Vec::new(),
+            configuration: Default::default(),
+            point: [("probe".to_owned(), 1)].into(),
+        };
+
+        let transient = ExecutorCostsError::with_capacity_refusal(
+            "rotated operands: the driver refused an allocation of 1073741824 bytes",
+            Some((1 * GIB, 256 << 20)),
+        );
+        assert!(is_transient_capacity_refusal(&transient, STORE_CAPACITY));
+
+        // 5 consecutive contended jobs: none increments `ended_jobs`, none marks
+        // the point unobtainable, and every job reports `MeasureFailure::Busy`.
+        for job_id in 1..=5 {
+            let job = MeasureJob(job_id);
+            markers.attempting(&key, job).unwrap();
+            let mut failures = Vec::new();
+            let unrecorded = RefCell::new(Vec::new());
+            handle_point_failure(
+                &markers,
+                job,
+                key.clone(),
+                &transient,
+                STORE_CAPACITY,
+                &mut failures,
+                &unrecorded,
+            );
+            assert!(unrecorded.borrow().is_empty());
+            assert_eq!(markers.record(&key).unwrap().ended_jobs, 0);
+            assert_eq!(markers.unobtainable(&key).unwrap(), None);
+            assert!(
+                matches!(failures.as_slice(), [MeasureFailure::Busy { .. }]),
+                "expected Busy failure, got {failures:?}"
+            );
+        }
+
+        // Once external VRAM is freed, the next job succeeds and resolves cleanly.
+        markers.attempting(&key, MeasureJob(6)).unwrap();
+        markers.resolved(&key).unwrap();
+        assert_eq!(markers.record(&key).unwrap().ended_jobs, 0);
+        assert_eq!(markers.unobtainable(&key).unwrap(), None);
+
+        // Contrast: a point requiring MORE than physical store capacity (20 GiB > 12 GiB)
+        // is NOT transient and still counts toward `ENDED_JOBS = 2`.
+        let oversized = ExecutorCostsError::with_capacity_refusal(
+            "rotated operands: allocation requires 21474836480 bytes",
+            Some((20 * GIB, 12 * GIB)),
+        );
+        assert!(!is_transient_capacity_refusal(&oversized, STORE_CAPACITY));
+        for job_id in 10..=11 {
+            let job = MeasureJob(job_id);
+            markers.attempting(&key, job).unwrap();
+            let mut failures = Vec::new();
+            let unrecorded = RefCell::new(Vec::new());
+            handle_point_failure(
+                &markers,
+                job,
+                key.clone(),
+                &oversized,
+                STORE_CAPACITY,
+                &mut failures,
+                &unrecorded,
+            );
+            assert!(matches!(failures.as_slice(), [MeasureFailure::Point { .. }]));
+        }
+        let reason = markers
+            .unobtainable(&key)
+            .unwrap()
+            .expect("oversized allocation becomes unobtainable after ENDED_JOBS");
+        assert!(reason.contains("ended 2 measurement jobs"), "{reason}");
     }
 
     /// Requests and outcomes cross the process encoding.

@@ -868,18 +868,110 @@ const HISTORY_CODECS: [KvCodec; 3] = [KvCodec::Dense, KvCodec::AffineK8V4, KvCod
 
 /// Why executor costs could not be measured or derived.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExecutorCostsError(pub String);
+pub struct ExecutorCostsError {
+    pub message: String,
+    /// Structured memory-capacity refusal `(required, available)` preserved from
+    /// `seismic::TensorError`, `seismic::CallError`, `seismic::WorkflowError`,
+    /// or `seismic::ExecutionError`, when the failure came from an allocation
+    /// refusal rather than a permanent hardware or kernel incompatibility.
+    pub capacity_refusal: Option<(u64, u64)>,
+}
+
+impl ExecutorCostsError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal: None,
+        }
+    }
+
+    pub fn with_capacity_refusal(
+        message: impl Into<String>,
+        capacity_refusal: Option<(u64, u64)>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal,
+        }
+    }
+
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal
+    }
+}
 
 impl fmt::Display for ExecutorCostsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for ExecutorCostsError {}
 
-pub(super) fn failed(what: &str) -> impl Fn(&dyn fmt::Display) -> ExecutorCostsError + '_ {
-    move |error| ExecutorCostsError(format!("{what}: {error}"))
+/// Cause wrapped into an [`ExecutorCostsError`] by [`failed`] or [`told`],
+/// preserving structured [`seismic::ExecutionError::capacity_refusal`] across
+/// point construction and timing boundaries instead of erasing to `String`.
+pub(super) trait FailureCause: fmt::Display {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        None
+    }
+}
+
+impl FailureCause for seismic::TensorError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+}
+
+impl FailureCause for CallError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+}
+
+impl FailureCause for seismic::ExecutionError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+}
+
+impl FailureCause for seismic::WorkflowError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+}
+
+impl FailureCause for ExecutorCostsError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+}
+
+impl FailureCause for seismic::PreparationError {}
+impl FailureCause for seismic::measure::StoreError {}
+impl FailureCause for seismic::CheckedBundleError {}
+impl FailureCause for seismic::LoadError {}
+impl FailureCause for seismic::TransferError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Execution(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+}
+impl FailureCause for seismic_io::Error {}
+impl FailureCause for magnitude_artifacts::Error {}
+impl FailureCause for magnitude_state::LayoutError {}
+impl FailureCause for magnitude_batching::PackError {}
+impl FailureCause for magnitude_cost_model::LineError {}
+impl FailureCause for crate::programs::graph::GraphError {}
+impl FailureCause for std::num::TryFromIntError {}
+impl FailureCause for std::io::Error {}
+impl FailureCause for String {}
+impl FailureCause for &str {}
+
+pub(super) fn failed(what: &str) -> impl Fn(&dyn FailureCause) -> ExecutorCostsError + '_ {
+    move |error| ExecutorCostsError::with_capacity_refusal(format!("{what}: {error}"), error.capacity_refusal())
 }
 
 /// What the stored records give of an executor's costs.
@@ -1145,7 +1237,7 @@ impl<E: Entry> Formation<E> {
         let implementation = seismic::generated::native_implementation_for_backend::<E>(backend)
             .map_err(|error| failed(E::NAME)(&error))?
             .ok_or_else(|| {
-                ExecutorCostsError(format!(
+                ExecutorCostsError::new(format!(
                     "`{}` has no {} implementation",
                     E::NAME,
                     backend.as_str()
@@ -1159,7 +1251,7 @@ impl<E: Entry> Formation<E> {
                 .find(|(candidate, _)| candidate == name)
                 .map(|(_, value)| *value)
                 .ok_or_else(|| {
-                    ExecutorCostsError(format!("`{}` declares `{name}` static, not given", E::NAME))
+                    ExecutorCostsError::new(format!("`{}` declares `{name}` static, not given", E::NAME))
                 })?;
             statics = statics.with_static(name.clone(), value);
         }
@@ -1210,7 +1302,7 @@ impl<E: Entry> Formation<E> {
             .default_specialization(device, &statics)
             .map_err(|error| failed(E::NAME)(&error))?
             .ok_or_else(|| {
-                ExecutorCostsError(format!("`{}` admits nothing at {statics:?}", E::NAME))
+                ExecutorCostsError::new(format!("`{}` admits nothing at {statics:?}", E::NAME))
             })
     }
 
@@ -1323,7 +1415,7 @@ impl ProgramSet {
         let tensor_ops = executor.forms_tensor_operations();
         let largest = executor.limits().max_allocation.bytes();
         let chain = chain_element(backend).ok_or_else(|| {
-            ExecutorCostsError(format!(
+            ExecutorCostsError::new(format!(
                 "{CHAIN_FORMAT:?} has no resident form on {}",
                 backend.as_str()
             ))
@@ -1548,7 +1640,7 @@ fn features(sizes: Sizes, format: Element, largest: u64) -> Result<u64, Executor
     while expand_weight_bytes(format, features)? / 2 > largest {
         features /= 2;
         if features < QUERY_WIDTH {
-            return Err(ExecutorCostsError(format!(
+            return Err(ExecutorCostsError::new(format!(
                 "the largest allocation holds no {} weight of {QUERY_WIDTH} rows",
                 format.name()
             )));
@@ -1954,18 +2046,24 @@ impl Share {
 }
 
 /// What a job's caller is told of each point it visits, as soon as it is
-/// known: what became of it, its failures as text.
-pub type Visit<'a> = dyn FnMut(PointKey, Outcome<String, String>) + 'a;
+/// known: what became of it, preserving structured failures (including
+/// [`ExecutorCostsError::capacity_refusal`]).
+pub type Visit<'a> = dyn FnMut(PointKey, Outcome<ExecutorCostsError, ExecutorCostsError>) + 'a;
 
 /// `outcome` as a job's caller is told it ([`Visit`]).
-fn told<E: fmt::Display, G: fmt::Display>(outcome: Outcome<E, G>) -> Outcome<String, String> {
+fn told<E: FailureCause, G: FailureCause>(
+    outcome: Outcome<E, G>,
+) -> Outcome<ExecutorCostsError, ExecutorCostsError> {
+    let wrap = |error: &dyn FailureCause| {
+        ExecutorCostsError::with_capacity_refusal(error.to_string(), error.capacity_refusal())
+    };
     match outcome {
         Outcome::Loaded(record) => Outcome::Loaded(record),
         Outcome::Measured(timing) => Outcome::Measured(timing),
         Outcome::Skipped(reason) => Outcome::Skipped(reason),
-        Outcome::Unformed(error) => Outcome::Unformed(error.to_string()),
-        Outcome::Unmade(error) => Outcome::Unmade(error.to_string()),
-        Outcome::Failed(error) => Outcome::Failed(error.to_string()),
+        Outcome::Unformed(error) => Outcome::Unformed(wrap(&error)),
+        Outcome::Unmade(error) => Outcome::Unmade(wrap(&error)),
+        Outcome::Failed(error) => Outcome::Failed(wrap(&error)),
         Outcome::Expired => Outcome::Expired,
         Outcome::Store(error) => Outcome::Store(error),
     }
@@ -2018,7 +2116,7 @@ fn outcome<M>(record: &Record) -> Result<Timing, Stop<M>> {
 }
 
 fn unobtainable<M>(reason: &Reason) -> Stop<M> {
-    Stop::Point(ExecutorCostsError(reason.as_str().to_owned()))
+    Stop::Point(ExecutorCostsError::new(reason.as_str().to_owned()))
 }
 
 /// The records alone, and every one the walk read: a start's derivation,
@@ -2188,7 +2286,7 @@ impl Measured<'_, '_> {
     /// sampled, its samples, and how it ended (resolved, its part of the
     /// time spent first, or otherwise), so a run reads how the job's time
     /// was split.
-    fn tell<E: fmt::Display, G: fmt::Display>(
+    fn tell<E: FailureCause, G: FailureCause>(
         &mut self,
         key: PointKey,
         outcome: Outcome<E, G>,
@@ -2423,7 +2521,7 @@ impl Route {
         let placement = |storage: Storage| {
             let routes = routes_of(topology, executor, storage);
             let (first, rest) = routes.split_first().ok_or_else(|| {
-                ExecutorCostsError(format!(
+                ExecutorCostsError::new(format!(
                     "executor {} places no {storage:?} storage",
                     executor.selector()
                 ))
@@ -2661,7 +2759,7 @@ impl Backings {
         for operand in &operands {
             let bytes = operand.bytes()?;
             if bytes > largest {
-                return Err(ExecutorCostsError(format!(
+                return Err(ExecutorCostsError::new(format!(
                     "a rotated operand of {bytes} bytes exceeds the largest allocation"
                 )));
             }
@@ -3013,7 +3111,7 @@ fn planes(layout: KvCodec) -> Result<Vec<(Element, u64)>, ExecutorCostsError> {
                 (Element::f16(), geometry.value_coefficients as u64),
             ])
         }
-        HistoryEncoding::Unsupported => Err(ExecutorCostsError(format!(
+        HistoryEncoding::Unsupported => Err(ExecutorCostsError::new(format!(
             "{} history has no native attention entry",
             layout.identity()
         ))),
@@ -3069,13 +3167,13 @@ fn history_store(
         })
         .collect::<Vec<_>>();
     let pages = magnitude_state::history_pages(
-        usize::try_from(rows).map_err(|_| ExecutorCostsError("depth exceeds usize".into()))?,
+        usize::try_from(rows).map_err(|_| ExecutorCostsError::new("depth exceeds usize"))?,
         0,
     );
     let page_rows = pages.page_rows as u64;
     let page = SlabLayout::for_regions(page_rows, page_rows, &regions).map_err(|cause| failed("history slabs")(&cause))?;
-    let granule = crate::planning::state_pool_granule(Some(crate::planning::PoolSlab::of(&page))).map_err(ExecutorCostsError)?;
-    let geometry = pages.in_granule(token_bytes(layout)?, granule).map_err(ExecutorCostsError)?;
+    let granule = crate::planning::state_pool_granule(Some(crate::planning::PoolSlab::of(&page))).map_err(ExecutorCostsError::new)?;
+    let geometry = pages.in_granule(token_bytes(layout)?, granule).map_err(ExecutorCostsError::new)?;
     let rows_per_slab = (geometry.slab_rows as u64).min(rows.next_multiple_of(page_rows));
     let slab = SlabLayout::for_regions(rows_per_slab, rows, &regions)
         .map_err(|cause| failed("history slabs")(&cause))?;
@@ -3159,7 +3257,7 @@ impl AttendCase {
                 .collect()
         };
         let position =
-            i32::try_from(depth).map_err(|_| ExecutorCostsError("depth exceeds i32".into()))?;
+            i32::try_from(depth).map_err(|_| ExecutorCostsError::new("depth exceeds i32"))?;
         // One row of one sequence appending at `depth` and seeing every
         // token before it, as the batch builder lays it out.
         let slot = Slot {
@@ -3236,7 +3334,7 @@ impl AttendCase {
         let pool = crate::experts::fixture_pool(charges, seismic::Contract::DeviceOnly, rows_per_slab, rows, &regions, slabs)
             .map_err(|cause| error(&cause))?;
         let slab_rows = u32::try_from(rows_per_slab)
-            .map_err(|_| ExecutorCostsError("history slab rows exceed u32".into()))?;
+            .map_err(|_| ExecutorCostsError::new("history slab rows exceed u32"))?;
         histories
             .into_iter()
             .map(|run| {
@@ -4040,7 +4138,7 @@ fn walk<T: Times>(
     let formats = &measured_formats(backend);
     let largest = executor.limits().max_allocation.bytes();
     let chain = chain_element(backend).ok_or_else(|| {
-        Stop::Failed(ExecutorCostsError(format!(
+        Stop::Failed(ExecutorCostsError::new(format!(
             "{CHAIN_FORMAT:?} has no resident form on {}",
             backend.as_str()
         )))
@@ -4893,7 +4991,7 @@ fn fit_decode_line(
         || !one_row_flops.is_finite()
         || one_row_flops <= 0.0
     {
-        return Err(ExecutorCostsError(format!(
+        return Err(ExecutorCostsError::new(format!(
             "decode line inputs are not finite positive numbers (t4={t4:?}, t8={t8:?}, flops={one_row_flops})"
         )));
     }
@@ -4906,7 +5004,7 @@ fn fit_decode_line(
     let row = (t8.median - t4.median) / (4.0 * one_row_flops);
     let fixed = t4.median / one_row_flops - 4.0 * row;
     if !row.is_finite() || !fixed.is_finite() {
-        return Err(ExecutorCostsError(format!(
+        return Err(ExecutorCostsError::new(format!(
             "decode line fit is non-finite (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP)"
         )));
     }
@@ -4918,10 +5016,10 @@ fn fit_decode_line(
             fixed: 0.0,
             row: t8.median / (8.0 * one_row_flops),
         }),
-        (Some((lo4, hi4)), Some((lo8, hi8))) => Err(ExecutorCostsError(format!(
+        (Some((lo4, hi4)), Some((lo8, hi8))) => Err(ExecutorCostsError::new(format!(
             "decode line has negative intercept beyond measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from 4-row [{lo4:.6e}, {hi4:.6e}] s, 8-row [{lo8:.6e}, {hi8:.6e}] s)"
         ))),
-        _ => Err(ExecutorCostsError(format!(
+        _ => Err(ExecutorCostsError::new(format!(
             "decode line has negative intercept with no confidence interval to bound measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from t4={t4:?}, t8={t8:?})"
         ))),
     }
@@ -5093,7 +5191,7 @@ pub(super) fn executor_identity(
     executor: &Executor,
 ) -> Result<Identity, ExecutorCostsError> {
     topology.executor_identity(executor.id()).ok_or_else(|| {
-        ExecutorCostsError(format!(
+        ExecutorCostsError::new(format!(
             "executor {} is not of the topology's revision",
             executor.selector()
         ))
@@ -5434,7 +5532,7 @@ pub(super) fn retraced(
         // point is recorded unobtainable, so no estimate is had on this
         // executor, or one past a failure outside a point's timing, which
         // the error names, as it is the cause.
-        Ok(Walked { costs: Err(unread), missing: None, failures, .. }) => Err(ExecutorCostsError(match failures.as_slice() {
+        Ok(Walked { costs: Err(unread), missing: None, failures, .. }) => Err(ExecutorCostsError::new(match failures.as_slice() {
             [] => format!("the executor's costs require {unread:?}, which cannot be measured on it"),
             failures => format!(
                 "the executor's costs require {unread:?}, unread past its walk's failures: {}",
@@ -5485,7 +5583,7 @@ impl ExecutorCosts {
             kernels,
             topology.shared_ranges_lie_in_device_memory(executor),
         )
-        .map_err(ExecutorCostsError)?;
+        .map_err(ExecutorCostsError::new)?;
         Ok(backings + process)
     }
 
@@ -5500,7 +5598,7 @@ impl ExecutorCosts {
         let backend = executor.backend();
         let largest = executor.limits().max_allocation.bytes();
         let chain = chain_element(backend).ok_or_else(|| {
-            ExecutorCostsError(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
+            ExecutorCostsError::new(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
         })?;
         let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
             true => ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>(),
@@ -5618,7 +5716,7 @@ mod tests {
             let point = scope.spawn(|| programs.kernel(&programs.walk().copy).is_err());
             std::thread::sleep(pause);
             assert!(!point.is_finished(), "a point waits for its kernel forming");
-            programs.walk().copy.set(Err(ExecutorCostsError("no kernel".into())));
+            programs.walk().copy.set(Err(ExecutorCostsError::new("no kernel")));
             drop(compiling);
             assert!(point.join().unwrap(), "a kernel that failed to form never makes its point");
         });
@@ -5940,7 +6038,7 @@ mod tests {
             ];
             statics.extend(walk.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
             for given in statics {
-                given.unwrap_or_else(|error| panic!("{backend:?}: {}", error.0));
+                given.unwrap_or_else(|error| panic!("{backend:?}: {}", error.message));
             }
         }
     }
@@ -6209,10 +6307,10 @@ mod tests {
             flops,
         )
         .unwrap_err();
-        assert!(negative_intercept.0.contains("beyond measurement noise"), "{negative_intercept}");
+        assert!(negative_intercept.message.contains("beyond measurement noise"), "{negative_intercept}");
         // t8 > 2 * t4 with missing interval states there is no noise bound
         let missing_bound = fit_decode_line(&timing(1.0e-3, None), &timing(2.02e-3, None), flops).unwrap_err();
-        assert!(missing_bound.0.contains("no confidence interval"), "{missing_bound}");
+        assert!(missing_bound.message.contains("no confidence interval"), "{missing_bound}");
         // Non-finite, non-positive, or inverted-interval inputs
         assert!(fit_decode_line(&timing(f64::NAN, None), &timing(2.0e-3, None), flops).is_err());
         assert!(fit_decode_line(&timing(1.0e-3, None), &timing(f64::INFINITY, None), flops).is_err());

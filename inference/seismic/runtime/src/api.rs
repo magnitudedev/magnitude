@@ -63,6 +63,22 @@ pub enum CallError {
     },
 }
 
+impl CallError {
+    /// The memory-capacity refusal `(required, available)` carried by this call
+    /// error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Invocation(error) => error.capacity_refusal(),
+            Self::Execution(error) => error.capacity_refusal(),
+            Self::Workflow(error) => error.capacity_refusal(),
+            Self::Unfenced { issue, fence } => {
+                issue.capacity_refusal().or_else(|| fence.capacity_refusal())
+            }
+            Self::Output(_) => None,
+        }
+    }
+}
+
 /// A caller-supplied native result does not match the checked entry contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputError {
@@ -544,6 +560,28 @@ pub enum TensorError {
         representation: &'static str,
     },
     Execution(ExecutionError),
+}
+
+impl TensorError {
+    /// The memory-capacity refusal `(required, available)` carried by this
+    /// tensor error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Execution(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+}
+
+impl WorkflowError {
+    /// The memory-capacity refusal `(required, available)` carried by this
+    /// workflow error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::TensorView(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
 }
 
 /// Why a 32-bit word of a view cannot be accessed in place by the host
