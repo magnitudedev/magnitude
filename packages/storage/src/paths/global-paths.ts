@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
+import { joinContainedPath } from './containment'
+
 export interface GlobalStoragePaths {
   readonly root: string
 
@@ -75,6 +77,13 @@ export function makeGlobalStoragePaths(root: string): GlobalStoragePaths {
     return Buffer.from(value, 'utf8').toString('base64url')
   }
 
+  const sessionDir = (sessionId: string) =>
+    joinContainedPath(sessionsRoot, sessionId, 'sessionId')
+  const traceDir = (traceId: string) =>
+    joinContainedPath(tracesRoot, traceId, 'traceId')
+  const globalSkillDir = (skillName: string) =>
+    joinContainedPath(skillsRoot, skillName, 'skillName')
+
   return {
     root,
 
@@ -98,44 +107,43 @@ export function makeGlobalStoragePaths(root: string): GlobalStoragePaths {
 
     skillsRoot,
 
-    sessionDir: (sessionId: string) => join(sessionsRoot, sessionId),
+    sessionDir,
     sessionMetaFile: (sessionId: string) =>
-      join(sessionsRoot, sessionId, 'meta.json'),
+      join(sessionDir(sessionId), 'meta.json'),
     sessionEventsFile: (sessionId: string) =>
-      join(sessionsRoot, sessionId, 'events.jsonl'),
+      join(sessionDir(sessionId), 'events.jsonl'),
     sessionProjectionSnapshotFile: (sessionId: string) =>
-      join(sessionsRoot, sessionId, 'projections.json'),
+      join(sessionDir(sessionId), 'projections.json'),
     sessionAddressedEntriesRoot: (sessionId: string) =>
-      join(sessionsRoot, sessionId, 'addressed'),
+      join(sessionDir(sessionId), 'addressed'),
     sessionAddressedEntryFile: (
       sessionId: string,
       namespace: string,
       address: string
     ) =>
       join(
-        sessionsRoot,
-        sessionId,
+        sessionDir(sessionId),
         'addressed',
         encodeAddressedPathPart(namespace),
         `${encodeAddressedPathPart(address)}.json`
       ),
     sessionLogFile: (sessionId: string) =>
-      join(sessionsRoot, sessionId, 'logs.jsonl'),
+      join(sessionDir(sessionId), 'logs.jsonl'),
     sessionScratchpad: (sessionId: string) =>
-      join(sessionsRoot, sessionId, 'scratchpad'),
+      join(sessionDir(sessionId), 'scratchpad'),
 
     cwdIndexFile: (cwd: string) => join(indexRoot, `${hashCwd(cwd)}.json`),
 
     pendingMemoryJobFile: (jobId: string) =>
-      join(pendingMemoryExtractionRoot, `${jobId}.json`),
+      joinContainedPath(pendingMemoryExtractionRoot, jobId, 'jobId', '.json'),
 
-    traceDir: (traceId: string) => join(tracesRoot, traceId),
-    traceMetaFile: (traceId: string) => join(tracesRoot, traceId, 'meta.json'),
+    traceDir,
+    traceMetaFile: (traceId: string) => join(traceDir(traceId), 'meta.json'),
     traceEventsFile: (traceId: string) =>
-      join(tracesRoot, traceId, 'traces.jsonl'),
+      join(traceDir(traceId), 'traces.jsonl'),
 
-    globalSkillDir: (skillName: string) => join(skillsRoot, skillName),
+    globalSkillDir,
     globalSkillFile: (skillName: string) =>
-      join(skillsRoot, skillName, 'SKILL.md'),
+      join(globalSkillDir(skillName), 'SKILL.md'),
   }
 }
