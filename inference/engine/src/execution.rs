@@ -1655,7 +1655,6 @@ fn load_sharded_rank(
                     .map_err(|short| refused("sharded recorded graphs", short))
             })
             .transpose()?;
-        let at_load = live_reading.room_after(&ledgers);
         let demand_for = |load: &ModelLoadPlan, slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
             load.clone()
                 .with_load_slots(slots, host_slots)

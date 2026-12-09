@@ -4143,16 +4143,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 if !has_any {
                     return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
                 }
+                if !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
+                    gap.set(true);
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                gap.set(false);
                 let retired = if has_places {
-                    if !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
-                        gap.set(true);
-                        return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
-                    }
-                    gap.set(false);
                     ExecutorDomain::detach_idle_class_group(&*fam, &res, &ic.borrow(), &srv, Quiet(()))
                         .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?
                 } else {
-                    gap.set(false);
                     None
                 };
                 let cache = ic.borrow_mut().release();
