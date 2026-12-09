@@ -1003,6 +1003,26 @@
         }
       }
     },
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "detailedHealth",
+        "responses": {
+          "200": {
+            "description": "ICN identity and build",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instances": {
       "get": {
         "tags": [
@@ -2110,7 +2130,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HealthResponse"
+                  "$ref": "#/components/schemas/PublicHealthResponse"
                 }
               }
             }
@@ -10161,6 +10181,23 @@
             "type": "integer",
             "format": "int32",
             "description": "Sliding-window attention span; 0 when every layer attends over the\nfull context, as in every family the engine executes."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PublicHealthResponse": {
+        "type": "object",
+        "description": "The unauthenticated liveness probe: anyone may ask whether ICN runs, but identity and build\ndetails stay behind the owner capability ([`detailed_health`]).",
+        "required": [
+          "status",
+          "ready"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false

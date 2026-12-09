@@ -599,7 +599,7 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       baseUrl: origin,
       headers: { authorization: `Bearer ${authorization}` },
     });
-    const healthResult = yield* client.system.health({}).pipe(
+    const healthResult = yield* client.system.detailedHealth({}).pipe(
       Effect.retry({
         schedule: Schedule.spaced("50 millis"),
         while: (cause) =>

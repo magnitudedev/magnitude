@@ -80,6 +80,7 @@ export const makeIcnApiClient = (options: GeneratedClientOptions) =>
         stopModelInstance: makeHttpOperation(http, options, Operations.stopModelInstanceOperation),
       },
       system: {
+        detailedHealth: makeHttpOperation(http, options, Operations.detailedHealthOperation),
         getHardware: makeHttpOperation(http, options, Operations.getHardwareOperation),
         getHardwareDevices: makeHttpOperation(http, options, Operations.getHardwareDevicesOperation),
         getModelStore: makeHttpOperation(http, options, Operations.getModelStoreOperation),

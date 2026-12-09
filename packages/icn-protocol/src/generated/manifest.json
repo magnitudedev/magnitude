@@ -1,7 +1,7 @@
 {
   "generator": "@magnitudedev/openapi-effect",
   "generatorVersion": "0.0.1",
-  "protocolHash": "9706fb8a8503f1265a86f5fc38c7008a0c7493dc4990d8ca430cc45734cb5894",
+  "protocolHash": "c378fb71b1d4a5f76f6311b2099cc9af60e1d5d840b35e141910038d0a25d71d",
   "configHash": "35eaa09ad05c284228c67845b4e6f4db4aa545ca4a74ee0d812d04c6af53ee75",
   "files": [
     "api.ts",
@@ -23,6 +23,7 @@
     "createAnthropicMessage",
     "createChatCompletion",
     "createResponse",
+    "detailedHealth",
     "ensureModelInstance",
     "getExplore",
     "getHardware",

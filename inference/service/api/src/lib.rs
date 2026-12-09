@@ -300,6 +300,7 @@ impl AppState {
 /// (`magnitude_serving`), both behind the owner capability.
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
     let mut protected = Router::new()
+        .route("/api/v1/health", get(detailed_health))
         .route("/api/v1/hardware", get(hardware))
         .route(
             "/api/v1/hardware/devices",
@@ -472,6 +473,15 @@ pub struct HealthResponse {
     native_build: String,
 }
 
+/// The unauthenticated liveness probe: anyone may ask whether ICN runs, but identity and build
+/// details stay behind the owner capability ([`detailed_health`]).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicHealthResponse {
+    status: &'static str,
+    ready: bool,
+}
+
 pub trait ModelInstanceController: Send + Sync + 'static {
     fn preview_load(
         &self,
@@ -636,9 +646,19 @@ impl IntoResponse for ApiError {
 }
 
 #[utoipa::path(get, path = "/health", operation_id = "health", tag = "system", responses(
-    (status = 200, description = "ICN is running", body = HealthResponse)
+    (status = 200, description = "ICN is running", body = PublicHealthResponse)
 ))]
-async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+async fn health() -> Json<PublicHealthResponse> {
+    Json(PublicHealthResponse {
+        status: "ok",
+        ready: true,
+    })
+}
+
+#[utoipa::path(get, path = "/api/v1/health", operation_id = "detailedHealth", tag = "system", responses(
+    (status = 200, description = "ICN identity and build", body = HealthResponse)
+))]
+async fn detailed_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         ready: true,
@@ -1769,6 +1789,7 @@ mod document {
         info(title = "Magnitude Inference Control Node", version = "0.1.0"),
         paths(
             health,
+            detailed_health,
             hardware,
             get_hardware_devices,
             set_hardware_devices,
@@ -2863,8 +2884,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+        let public = health.into_body().collect().await.unwrap().to_bytes();
+        let public: Value = serde_json::from_slice(&public).unwrap();
+        assert_eq!(
+            public.as_object().unwrap().keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            ["ready", "status"].into_iter().collect::<BTreeSet<_>>(),
+            "the unauthenticated probe leaks no identity: {public}"
+        );
 
         for (method, path) in [
+            ("GET", "/api/v1/health"),
             ("GET", "/api/v1/instances"),
             ("POST", "/api/v1/models/test-model/properties"),
             ("POST", "/v1/chat/completions"),
@@ -2894,6 +2923,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
+
+        let detailed = service
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/health")
+                    .header("authorization", "Bearer private-capability")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detailed.status(), StatusCode::OK);
+        let detailed = detailed.into_body().collect().await.unwrap().to_bytes();
+        let detailed: Value = serde_json::from_slice(&detailed).unwrap();
+        for field in ["instanceId", "nativeBuild", "apiVersion", "version"] {
+            assert!(detailed.get(field).is_some(), "detailed health keeps {field}");
+        }
 
         // Protocol routes reach the model source once authorized.
         let protocol = service

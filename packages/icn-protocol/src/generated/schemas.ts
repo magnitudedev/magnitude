@@ -3233,6 +3233,13 @@ export const PropsResponse = S.Struct({
 export type PropsResponse = S.Schema.Type<typeof PropsResponse>
 export type PropsResponseEncoded = S.Schema.Encoded<typeof PropsResponse>
 
+export const PublicHealthResponse = S.Struct({
+  ready: S.Boolean,
+  status: S.String,
+})
+export type PublicHealthResponse = S.Schema.Type<typeof PublicHealthResponse>
+export type PublicHealthResponseEncoded = S.Schema.Encoded<typeof PublicHealthResponse>
+
 export const ReadyModel = S.Struct({
   metadata: S.suspend((): S.Schema<ModelMetadata, ModelMetadataEncoded> => ModelMetadata),
   profile: S.suspend((): S.Schema<ServingProfile, ServingProfileEncoded> => ServingProfile),

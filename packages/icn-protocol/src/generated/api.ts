@@ -250,6 +250,11 @@ export const createAnthropicMessage = HttpApiEndpoint.post("createAnthropicMessa
     { status: 503 },
   )
 
+export const detailedHealth = HttpApiEndpoint.get("detailedHealth", "/api/v1/health").addSuccess(
+  S.suspend((): S.Schema<Schemas.HealthResponse, Schemas.HealthResponseEncoded> => Schemas.HealthResponse),
+  { status: 200 },
+)
+
 export const ensureModelInstance = HttpApiEndpoint.post("ensureModelInstance", "/api/v1/instances")
   .setPayload(
     S.suspend(
@@ -407,7 +412,9 @@ export const getModelStore = HttpApiEndpoint.get("getModelStore", "/api/v1/model
   )
 
 export const health = HttpApiEndpoint.get("health", "/health").addSuccess(
-  S.suspend((): S.Schema<Schemas.HealthResponse, Schemas.HealthResponseEncoded> => Schemas.HealthResponse),
+  S.suspend(
+    (): S.Schema<Schemas.PublicHealthResponse, Schemas.PublicHealthResponseEncoded> => Schemas.PublicHealthResponse,
+  ),
   { status: 200 },
 )
 
@@ -848,6 +855,7 @@ export const ModelsGroup = HttpApiGroup.make("models")
   .add(stopModelInstance)
 
 export const SystemGroup = HttpApiGroup.make("system")
+  .add(detailedHealth)
   .add(getHardware)
   .add(getHardwareDevices)
   .add(getModelStore)

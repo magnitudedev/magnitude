@@ -589,6 +589,22 @@ export const createResponseHttpOperation = {
   ],
 } as const
 
+export const detailedHealthOperation = {
+  operationId: "detailedHealth",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/health",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend((): S.Schema<Schemas.HealthResponse, Schemas.HealthResponseEncoded> => Schemas.HealthResponse),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [],
+} as const
+
 export const ensureModelInstanceOperation = {
   operationId: "ensureModelInstance",
   transport: "http",
@@ -883,7 +899,9 @@ export const healthOperation = {
   successes: [
     {
       status: 200,
-      schema: S.suspend((): S.Schema<Schemas.HealthResponse, Schemas.HealthResponseEncoded> => Schemas.HealthResponse),
+      schema: S.suspend(
+        (): S.Schema<Schemas.PublicHealthResponse, Schemas.PublicHealthResponseEncoded> => Schemas.PublicHealthResponse,
+      ),
       mediaType: "application/json",
     },
   ],
