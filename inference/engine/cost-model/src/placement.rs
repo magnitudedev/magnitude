@@ -50,6 +50,13 @@ pub struct DeviceCapability {
     /// Whether these rates came from stored measurements or hardware estimates.
     #[serde(default)]
     pub rate_source: RateSource,
+    /// Elastic-bank-only VRAM reserve (`device.available - for_elastic_bank().device.available`,
+    /// e.g. Windows WDDM `WddmLocal` or Linux Vulkan `TtmSpill` safety margin).
+    /// Resident placement and mandatory streamed bank floors use full
+    /// `vram_available_bytes`, while elastic streamed expert-bank slots above
+    /// the floor deduct `elastic_bank_reserve_bytes`.
+    #[serde(default)]
+    pub elastic_bank_reserve_bytes: u64,
 }
 
 impl DeviceCapability {
@@ -66,6 +73,7 @@ impl DeviceCapability {
             vram_available_bytes,
             launch_overhead_seconds,
             rate_source: RateSource::Measured,
+            elastic_bank_reserve_bytes: 0,
         }
     }
 
@@ -82,7 +90,14 @@ impl DeviceCapability {
             vram_available_bytes,
             launch_overhead_seconds,
             rate_source: RateSource::Estimated,
+            elastic_bank_reserve_bytes: 0,
         }
+    }
+
+    /// Attach an elastic-bank-only VRAM reserve (WDDM / TTM / UMA elastic margin).
+    pub const fn with_elastic_bank_reserve(mut self, bytes: u64) -> Self {
+        self.elastic_bank_reserve_bytes = bytes;
+        self
     }
 
     /// Whether this capability's rates are backed by stored measurements.
@@ -4093,11 +4108,23 @@ fn evaluate_candidate_with_modes(
     // Price Tier-0 VRAM miss streaming penalty for bank-streamed MoE candidates
     // on both P == 1 and P >= 2 so resident, single-GPU streamed, and multi-GPU
     // streamed EP candidates compete on the same physical step-seconds scale.
+    // Deduct per-rank `elastic_bank_reserve_bytes` from elastic bank spare VRAM
+    // above the mandatory bank floor so WDDM / TTM / UMA safety reserves are
+    // never counted as usable elastic expert-bank capacity.
     if let Some(moe) = model.moe.as_ref().filter(|m| m.is_bank_streamed()) {
+        let elastic_spare: Vec<u64> = remaining_spare
+            .iter()
+            .enumerate()
+            .map(|(r, &spare)| {
+                spare
+                    .saturating_sub(active_caps[r].elastic_bank_reserve_bytes)
+                    .max(min_streamed_bank_bytes.min(spare))
+            })
+            .collect();
         let (dec_miss_s, pre_miss_s) = price_streamed_moe_misses(
             model,
             moe,
-            &remaining_spare,
+            &elastic_spare,
             &workload_weights,
             &input.workload,
         );
@@ -4111,11 +4138,14 @@ fn evaluate_candidate_with_modes(
             be.multi_gpu_prefill_seconds += pre_miss_s;
             // Price rank-0 single-GPU streaming miss on the same basis so
             // break_even reflects actual single-GPU streamed cost.
-            let rank0_spare = active_caps[0].vram_available_bytes.saturating_sub(
+            let rank0_raw_spare = active_caps[0].vram_available_bytes.saturating_sub(
                 model
                     .resident_weight_bytes()
                     .saturating_add(input.target_kv_budget_bytes),
             );
+            let rank0_spare = rank0_raw_spare
+                .saturating_sub(active_caps[0].elastic_bank_reserve_bytes)
+                .max(min_streamed_bank_bytes.min(rank0_raw_spare));
             let (s_dec_miss, s_pre_miss) = price_streamed_moe_misses(
                 model,
                 moe,
@@ -8173,5 +8203,56 @@ mod tests {
                 rtx_a4500.vram_available_bytes
             );
         }
+    }
+
+    #[test]
+    fn elastic_bank_reserve_reduces_streamed_moe_hit_rate_without_blocking_resident_placement() {
+        const MIB: u64 = 1 << 20;
+        let mut model = ModelGeometry::dense(2048, 0, 4, 16, 16, 32_768, 0.5625, 128);
+        model.moe = Some(MoeGeometry {
+            routed_experts: 64,
+            selected_experts: 4,
+            expert_bytes: 32 * MIB,
+            candidate_unique_slots: 0,
+            unique_slot_seconds_saved: 0.0,
+            hot_overlap_experts: 0,
+            hot_overlap_seconds_saved: 0.0,
+            streamed_experts: true,
+            allow_streamed_experts: true,
+            streamed_transfer_bytes_per_sec: 16e9,
+            feature_split_fidelity_excluded: false,
+            min_streamed_bank_bytes: 256 * MIB,
+            expert_matrices: 3,
+            expert_intermediate_override: 0,
+        });
+        let gpu_no_reserve = DeviceCapability::measured(900e9, 150e12, 16 * GIB, 10e-6);
+        let gpu_with_reserve = gpu_no_reserve.clone().with_elastic_bank_reserve(2 * GIB);
+        let link = host_staged_link();
+
+        let no_res = solve_placement(&PlacementInput::two_device(
+            [gpu_no_reserve.clone(), gpu_no_reserve],
+            link,
+            model.clone(),
+            GIB,
+            WorkloadPrior::default(),
+        ))
+        .expect("streamed placement without reserve must succeed");
+        let with_res = solve_placement(&PlacementInput::two_device(
+            [gpu_with_reserve.clone(), gpu_with_reserve],
+            link,
+            model,
+            GIB,
+            WorkloadPrior::default(),
+        ))
+        .expect("streamed placement with elastic reserve must succeed");
+
+        assert!(no_res.streamed_experts && with_res.streamed_experts);
+        assert!(
+            with_res.break_even.multi_gpu_decode_seconds
+                > no_res.break_even.multi_gpu_decode_seconds,
+            "deducting elastic_bank_reserve_bytes must price strictly higher streamed miss time ({} vs {})",
+            with_res.break_even.multi_gpu_decode_seconds,
+            no_res.break_even.multi_gpu_decode_seconds,
+        );
     }
 }

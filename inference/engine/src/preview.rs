@@ -118,6 +118,13 @@ impl ExecutionManifest {
                                     .get(rank)
                                     .copied()
                                     .unwrap_or(0),
+                            )
+                            .saturating_add(
+                                mesh_plan
+                                    .per_rank_overhead_bytes
+                                    .get(rank)
+                                    .copied()
+                                    .unwrap_or(0),
                             );
                         let avail = mesh_plan
                             .budget

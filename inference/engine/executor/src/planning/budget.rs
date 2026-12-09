@@ -309,12 +309,10 @@ impl MemoryBudget {
     /// - On unwired unified memory (`self.host.is_none()` and
     ///   `self.unified_host_ram.is_none()`, e.g. Linux/Windows CUDA or Vulkan
     ///   UMA), `self.device` IS host RAM, so credits `self.device.available`.
-    /// - On split discrete GPUs (`self.host.is_some()`), leaves `self.device`
-    ///   (VRAM) untouched.
+    /// - On split discrete GPUs (`self.host.is_some()`), credits `host.available`
+    ///   (capped at `host.capacity`) without altering `self.device` (VRAM).
     pub fn credit_own_host_footprint(mut self, own_untracked: u64) -> Self {
-        if self.unified_host_ram.is_some() || self.host.is_none() {
-            self.own_host_credit = own_untracked;
-        }
+        self.own_host_credit = own_untracked;
         self
     }
 
@@ -347,7 +345,9 @@ impl MemoryBudget {
         let mut credited = *self;
         if let Some(ram) = credited.unified_host_ram.as_mut() {
             ram.available = ram.available.saturating_add(credit).min(ram.capacity);
-        } else if credited.host.is_none() {
+        } else if let Some(host) = credited.host.as_mut() {
+            host.available = host.available.saturating_add(credit).min(host.capacity);
+        } else {
             credited.device.available = credited
                 .device
                 .available
@@ -644,6 +644,14 @@ impl MemoryBudget {
             bounded.device.available = bounded.device.available.min(bank_avail);
         }
         bounded
+    }
+
+    /// Elastic-bank-only VRAM reserve withheld by [`Self::for_elastic_bank`]
+    /// (`device.available - for_elastic_bank().device.available`).
+    pub fn elastic_bank_reserve_bytes(&self) -> u64 {
+        self.device
+            .available
+            .saturating_sub(self.for_elastic_bank().device.available)
     }
 
     /// Full per-store fit of `charge` against this budget via the single
@@ -1075,9 +1083,9 @@ pub struct MeshBudget {
     wired_immediate_available: Option<u64>,
     /// Per-rank elastic-bank device ceiling (`len == devices.len()`).
     bank_device_available: Vec<Option<u64>>,
-    /// Own untracked host footprint credit (`P == 1` only).
+    /// Own untracked host footprint credit (shared across all `P >= 1` ranks in the process).
     own_host_credit: u64,
-    /// Whether `prepare_programs` has completed (`P == 1` only).
+    /// Whether `prepare_programs` has completed for this process (`P >= 1`).
     programs_prepared: bool,
     /// Per-rank maximum single device allocation bytes (`len == devices.len()`).
     pub max_allocation_bytes: Vec<u64>,
@@ -1128,11 +1136,12 @@ impl MeshBudget {
         } else {
             None
         };
-        let (own_host_credit, programs_prepared) = if budgets.len() == 1 {
-            (budgets[0].own_host_credit, budgets[0].programs_prepared)
-        } else {
-            (0, false)
-        };
+        let own_host_credit = budgets
+            .iter()
+            .map(|b| b.own_host_credit)
+            .max()
+            .unwrap_or(0);
+        let programs_prepared = budgets.iter().any(|b| b.programs_prepared);
         Ok(Self {
             devices,
             host,
@@ -1196,7 +1205,30 @@ impl MeshBudget {
             .expect("invariant violated: MeshBudget is non-empty")
     }
 
-    /// Per-rank [`MemoryBudget`] for `rank`, sharing the mesh's host budget.
+    /// Credit the worker process's already-resident untracked host footprint
+    /// across all `P >= 1` ranks sharing `HostRam` (mirroring
+    /// [`MemoryBudget::credit_own_host_footprint`]).
+    pub fn credit_own_host_footprint(mut self, own_untracked: u64) -> Self {
+        self.own_host_credit = own_untracked;
+        self
+    }
+
+    /// [`Self::credit_own_host_footprint`] after `prepare_programs` has
+    /// completed (mirroring [`MemoryBudget::credit_prepared_host_footprint`]).
+    pub fn credit_prepared_host_footprint(mut self, own_untracked: u64) -> Self {
+        self.programs_prepared = true;
+        self.credit_own_host_footprint(own_untracked)
+    }
+
+    /// Per-rank elastic-bank VRAM reserve (`rank_budget(rank).elastic_bank_reserve_bytes()`).
+    pub fn rank_elastic_bank_reserve_bytes(&self, rank: usize) -> u64 {
+        self.rank_budget(rank)
+            .map_or(0, |b| b.elastic_bank_reserve_bytes())
+    }
+
+    /// Per-rank [`MemoryBudget`] for `rank`, sharing the mesh's host budget
+    /// and process-wide `own_host_credit` / `programs_prepared` uniformly for
+    /// all `P >= 1`.
     pub fn rank_budget(&self, rank: usize) -> Option<MemoryBudget> {
         let device = *self.devices.get(rank)?;
         let max_allocation_bytes = self
@@ -1214,8 +1246,8 @@ impl MeshBudget {
                 .then_some(self.wired_immediate_available)
                 .flatten(),
             bank_device_available: self.bank_device_available.get(rank).copied().flatten(),
-            own_host_credit: if self.devices.len() == 1 { self.own_host_credit } else { 0 },
-            programs_prepared: self.devices.len() == 1 && self.programs_prepared,
+            own_host_credit: self.own_host_credit,
+            programs_prepared: self.programs_prepared,
             max_allocation_bytes,
         })
     }
@@ -1613,5 +1645,104 @@ mod elastic_bank_budget_tests {
             wddm_ledgers.device().estimate().bank_budget(),
             dxgi_budget - wddm_local_cache_reserve(dxgi_budget)
         );
+    }
+
+    #[test]
+    fn mesh_budget_preserves_own_host_credit_programs_prepared_and_elastic_reserves_across_ranks() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let credit = 450 * MIB;
+
+        for p in 1..=4usize {
+            let per_rank: Vec<MemoryBudget> = (0..p)
+                .map(|idx| {
+                    let mut b = MemoryBudget::fixed(24 * GIB, Some(64 * GIB))
+                        .with_bank_device_available((24 - 1) * GIB - (idx as u64) * 64 * MIB);
+                    b.host.as_mut().unwrap().capacity = 128 * GIB;
+                    if idx == 0 {
+                        b.credit_prepared_host_footprint(credit)
+                    } else {
+                        b.credit_own_host_footprint(credit / 2)
+                    }
+                })
+                .collect();
+            let mesh = MeshBudget::from_budgets(per_rank.clone()).expect("mesh budget");
+            assert_eq!(mesh.rank_count(), p);
+            for (rank, expected) in per_rank.iter().enumerate() {
+                let rb = mesh.rank_budget(rank).expect("rank budget");
+                assert_eq!(
+                    rb.own_host_credit, credit,
+                    "P={p} rank {rank} must preserve process-wide own_host_credit"
+                );
+                assert!(
+                    rb.programs_prepared,
+                    "P={p} rank {rank} must preserve programs_prepared"
+                );
+                assert_eq!(
+                    mesh.rank_elastic_bank_reserve_bytes(rank),
+                    expected.elastic_bank_reserve_bytes(),
+                    "P={p} rank {rank} must preserve per-rank elastic_bank_reserve_bytes"
+                );
+            }
+        }
+
+        // Verify split discrete GPU host credit applies to `host.available` without altering VRAM.
+        use crate::memory::ClaimDemand;
+        use crate::planning::{AssessmentMemoryBounds, DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes};
+        let rtx = seismic::fixtures::recorded::rtx3090();
+        let cuda = rtx.executors().iter().find(|e| e.backend() == BackendName::Cuda).unwrap();
+        let mut split = MemoryBudget::fixed(24 * GIB, Some(350 * MIB))
+            .credit_own_host_footprint(GIB);
+        split.host.as_mut().unwrap().capacity = 64 * GIB;
+        let charge = AssessmentMemoryCharge {
+            exact_resident_bytes: 4 * GIB,
+            state_bytes: 0,
+            startup_state_bytes: 0,
+            bounds: AssessmentMemoryBounds {
+                graph_bytes: 0,
+                graph_upload_bytes: 0,
+                recorded_graph_bytes: 0,
+                recorded_graph_upload_bytes: 0,
+                qualification_peak_bytes: 0,
+                target_upload_peak_bytes: 0,
+                head_upload_peak_bytes: 0,
+                component_upload_bytes: 0,
+                sealed_graph_host_bytes: SealedGraphHostBytes {
+                    at_most: 50 * MIB,
+                    at_least: 50 * MIB,
+                },
+                bound_graph_host_bytes: 0,
+                drafter_graph_host_bytes: 0,
+                host_process: HostProcessBytes {
+                    runtime: 100 * MIB,
+                    vocabulary: 100 * MIB,
+                    programs: 300 * MIB,
+                    vision: 0,
+                    kernels: 0,
+                },
+                device_process: DeviceProcessBytes {
+                    context: 0,
+                    programs: 0,
+                    slack: 0,
+                },
+            },
+            serving_bytes: 4 * GIB,
+            phase_b_allocation_bytes: 4 * GIB,
+            allocation_bytes: 4 * GIB,
+            staging_bytes: 0,
+            host_table_bytes: 0,
+            weight_demand: ClaimDemand::default(),
+            components: None,
+            deferred_bank_bytes: 0,
+            binding_constant_allocations: Vec::new(),
+            idle_class_demand: ClaimDemand::default(),
+            held_pass: crate::PassLaunches::FLOOR,
+            largest_single_allocation_bytes: 0,
+        };
+        // Total host = 550 MiB; available = 350 MiB + 200 MiB credit (runtime+vocab) = 550 MiB -> Fits!
+        let fit = split.fit(&rtx, cuda, &charge).expect("split fit");
+        assert_eq!(fit.verdict, AssessmentFitVerdict::Fits);
+        // VRAM remains completely untouched by host credit.
+        assert_eq!(split.credited_for(&charge).device.available, 24 * GIB);
     }
 }
