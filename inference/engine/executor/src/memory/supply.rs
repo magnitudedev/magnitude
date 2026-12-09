@@ -767,17 +767,15 @@ impl Reading {
         self.own_reclaimed
     }
 
-    /// The clean cache that is supply: all of it, unless the host gives no
-    /// feedback of any kind (no harm and no pressure level: Linux without
-    /// PSI, in a cgroup shared with other processes), where growth into
-    /// cache others use would go unobserved, and the free pages above the
-    /// target are the supply alone. Clean cache costs nothing to drop; what
-    /// it risks is others' refaults, which harm or pressure would show.
+    /// The clean cache that is supply: all clean, unmapped, non-dirty file
+    /// cache reported by the OS (`Supply::clean_cache`). Even in a shared
+    /// Linux cgroup without PSI (`harm: None, pressure: None`), clean file
+    /// cache (such as freshly read GGUF model pages) is immediately
+    /// reclaimable by the kernel without writing dirty pages or swapping
+    /// anonymous working sets, while swap-backed `cold_reclaimable` remains
+    /// excluded when `harm` is unavailable (#418).
     pub(crate) fn clean_cache_supply(&self) -> u64 {
-        match self.paging {
-            Some(Paging { harm: None, pressure: None, .. }) => 0,
-            _ => self.supply.clean_cache,
-        }
+        self.supply.clean_cache
     }
 
     /// Immediate non-swapping supply: free pages beyond the OS target plus
@@ -867,6 +865,11 @@ pub(crate) struct Boundary {
     /// Whether immediate free supply sat at or below the scarcity threshold
     /// at the latest reading.
     scarce: bool,
+    /// Latest observed `evicted_anon` on the live clock (updated every reading,
+    /// not only across `lag`-gated counter spans) so live compressor/swap
+    /// growth triggers standing `Warn` dwell immediately inside a 1 s
+    /// `host_statistics64` cache window (#383).
+    last_evicted_anon: Option<u64>,
     /// When standing pressure began (or last stepped `cap` downward).
     pressure_at: Option<Instant>,
     /// The level when a pressure event or standing dwell step triggered at this reading.
@@ -1030,7 +1033,11 @@ impl Boundary {
         self.scarce = scarce_free;
         let prev_level = self.level;
         self.level = paging.pressure.filter(|level| *level != seismic::PressureLevel::Normal);
-        let evicted_anon_grew = self.last.is_some_and(|last| evicted_anon > last.evicted_anon);
+        let evicted_anon_grew = self
+            .last_evicted_anon
+            .or_else(|| self.last.map(|last| last.evicted_anon))
+            .is_some_and(|prev| evicted_anon > prev);
+        self.last_evicted_anon = Some(evicted_anon);
         // Immediate free + clean cache above `scarcity_threshold` means the host
         // can satisfy allocations without swapping/compressing anonymous pages
         // (e.g. Linux PSI firing on clean page-cache reclaim or compaction with
@@ -1051,13 +1058,13 @@ impl Boundary {
                     None => self.pressure_at = None,
                     Some(dwell) => {
                         if events > 0 || prev_level.is_none() || self.pressure_at.is_none() {
-                            self.pressure_at = Some(at);
+                            self.pressure_at = Some(live_at);
                         } else if unit > 0
                             && held > self.committed
-                            && self.pressure_at.is_some_and(|since| at.saturating_duration_since(since) >= dwell)
+                            && self.pressure_at.is_some_and(|since| live_at.saturating_duration_since(since) >= dwell)
                         {
                             pressure_trigger = Some(level);
-                            self.pressure_at = Some(at);
+                            self.pressure_at = Some(live_at);
                         }
                     }
                 }
@@ -1397,6 +1404,7 @@ impl Boundary {
     /// to one active interval.
     pub(crate) fn settle_idle(&mut self) {
         self.last = None;
+        self.last_evicted_anon = None;
         self.quiet_since = None;
         self.step = None;
         self.thrash = None;
@@ -2113,6 +2121,21 @@ Node 0, zone   Normal
         let t8 = start + Duration::from_secs(8);
         boundary.observe(make_obs(t8, t8, base - unit, base - unit, base - unit, 6 * GB, 3000 * MB, seismic::PressureLevel::Normal));
         assert_eq!(boundary.cap(), None, "genuine app exit freeing RAM lifts cap cleanly");
+
+        // 6. Standing Critical pressure reacts on `live_at` (250 ms) even when
+        //    `paging.counted.at` stays frozen inside macOS's 1 s
+        //    `host_statistics64` cache window (#383).
+        let t9 = start + Duration::from_secs(9);
+        boundary.observe(make_obs(t9, t9, base, base, base, 100 * MB, 3000 * MB, seismic::PressureLevel::Critical));
+        assert_eq!(boundary.pressed(), None, "first standing Critical reading arms dwell timer");
+        let t9_300ms = t9 + Duration::from_millis(300);
+        boundary.observe(make_obs(t9, t9_300ms, base, base, base, 100 * MB, 3000 * MB, seismic::PressureLevel::Critical));
+        assert_eq!(
+            boundary.pressed(),
+            Some(seismic::PressureLevel::Critical),
+            "standing Critical dwell (250 ms) must fire on live_at without waiting 1 s for host_statistics64"
+        );
+        assert_eq!(boundary.cap(), Some(base - unit));
     }
 
     /// Regression for #393: `windows_uma_bank_reserve` provides non-zero WDDM/UMA

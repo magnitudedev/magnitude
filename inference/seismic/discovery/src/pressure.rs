@@ -340,8 +340,9 @@ mod platform {
     /// trigger the kernel refuses ([`crate::host::read`]: no PSI file
     /// `ENOENT`, PSI off `EOPNOTSUPP`, a trigger refused without
     /// `CAP_SYS_RESOURCE` before Linux 6.4 or a cgroup's under `nsdelegate`
-    /// `EACCES`/`EPERM`, a read-only mount `EROFS`) is left out alone, and
-    /// the others are watched all the same.
+    /// `EACCES`/`EPERM`, a read-only mount `EROFS`, or a container/kernel
+    /// rejecting PSI trigger writes with `EINVAL`) is left out alone, and
+    /// the others are watched all the same (#418).
     ///
     /// # Panics
     /// Where a trigger cannot be set otherwise.
@@ -349,7 +350,11 @@ mod platform {
         files
             .into_iter()
             .filter_map(|path| {
-                let file = crate::host::read(format!("a PSI trigger on {}", path.display()), set(&path))?;
+                let result = match set(&path) {
+                    Err(error) if error.raw_os_error() == Some(libc::EINVAL) => return None,
+                    other => other,
+                };
+                let file = crate::host::read(format!("a PSI trigger on {}", path.display()), result)?;
                 Some(Trigger { path, file, edges: StallEdges::default() })
             })
             .collect()
@@ -534,31 +539,37 @@ mod platform {
         }
 
         /// A cgroup trigger the kernel refuses (`EPERM` under `nsdelegate`,
-        /// `EROFS` on Docker's read-only cgroup mount) leaves the machine's
-        /// trigger set.
+        /// `EROFS` on Docker's read-only cgroup mount, `EINVAL` in containers
+        /// rejecting PSI trigger writes) leaves the machine's trigger set (#418).
         #[test]
         fn a_refused_cgroup_trigger_leaves_the_machines_set() {
-            for code in [libc::EPERM, libc::EROFS] {
+            for code in [libc::EPERM, libc::EROFS, libc::EINVAL] {
                 assert_eq!(paths(&set(&[(CGROUP, code)])), [Path::new(MACHINE)], "the cgroup's trigger refused with {code}");
             }
             assert_eq!(paths(&set(&[])), [Path::new(MACHINE), Path::new(CGROUP)]);
         }
 
         /// Where the kernel refuses every trigger (no PSI: `/proc/pressure`
-        /// absent, a cgroup's PSI off) there is none, and no source of
-        /// events.
+        /// absent, a cgroup's PSI off, or `EINVAL` rejecting trigger writes)
+        /// there is none, and no source of events (#418).
         #[test]
         fn every_trigger_refused_is_no_trigger() {
-            let triggers = set(&[(MACHINE, libc::ENOENT), (CGROUP, libc::EOPNOTSUPP)]);
-            assert!(triggers.is_empty());
-            assert!(Source::watching(triggers).is_none());
+            for (machine_err, cgroup_err) in [
+                (libc::ENOENT, libc::EOPNOTSUPP),
+                (libc::EINVAL, libc::EINVAL),
+            ] {
+                let triggers = set(&[(MACHINE, machine_err), (CGROUP, cgroup_err)]);
+                assert!(triggers.is_empty());
+                assert!(Source::watching(triggers).is_none());
+            }
         }
 
-        /// A failure that is no refusal is no state of the OS.
+        /// A genuine I/O failure (not a kernel refusal / unsupported trigger)
+        /// still panics as an invariant violation.
         #[test]
         #[should_panic(expected = "invariant violated: a PSI trigger on /sys/fs/cgroup/load/memory.pressure")]
         fn a_trigger_failing_otherwise_panics() {
-            set(&[(CGROUP, libc::EINVAL)]);
+            set(&[(CGROUP, libc::EIO)]);
         }
     }
 

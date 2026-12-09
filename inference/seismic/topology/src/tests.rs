@@ -354,7 +354,6 @@ fn windows_igpu_with_128mb_device_local_and_large_shared_heap_grants_both() {
     reports.adapters.push(crate::reports::AdapterReport {
         luid: LUNAR_LAKE_WINDOWS_LUID,
         dedicated: DEDICATED,
-        local_budget: None,
     });
     reports.vulkan.push(vulkan(
         uuid(LUNAR_LAKE_UUID),
@@ -534,7 +533,6 @@ fn a_small_bar_counts_as_host_ram() {
     vulkan.memory.heaps.push(crate::VulkanHeap {
         bytes: crate::WINDOW_BYTES,
         device_local: true,
-        budget: None,
     });
     let window = vulkan.memory.heaps.len() - 1;
     vulkan.kinds[2].memory = crate::KindMemory::Heap { index: window, device_local: true, bytes: crate::WINDOW_BYTES };
@@ -862,11 +860,12 @@ fn a_device_no_view_states_the_memory_of_is_undecided_for_that_reason() {
     assert!(vulkan.paths(Contract::DeviceOnly).is_empty());
 }
 
-/// On Windows WDDM, a discrete CUDA device matched to a DXGI adapter with a
-/// local video memory budget caps its grant at WDDM's `Budget` and attaches a
-/// live `GrantSource::DxgiLocalBudget` so `cuMemAlloc` never spills to Sysmem.
+/// On Windows WDDM, a discrete CUDA device matched to a DXGI adapter retains
+/// its physical usable VRAM as static grant capacity while attaching a live
+/// `GrantSource::DxgiLocalBudget` so status readings enforce WDDM's dynamic
+/// local budget without freezing discovery-time dips (#382).
 #[test]
-fn windows_wddm_local_budget_caps_discrete_cuda_grant_and_attaches_source() {
+fn windows_wddm_discrete_cuda_keeps_physical_grant_and_attaches_live_dxgi_source() {
     let mut reports = rtx3090_host();
     let uuid = rtx3090_uuid();
     let luid = [0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0];
@@ -879,7 +878,6 @@ fn windows_wddm_local_budget_caps_discrete_cuda_grant_and_attaches_source() {
     reports.adapters.push(crate::reports::AdapterReport {
         luid,
         dedicated: 16 * GB,
-        local_budget: Some(14 * GB),
     });
 
     let topology = topology(&reports);
@@ -904,12 +902,12 @@ fn windows_wddm_local_budget_caps_discrete_cuda_grant_and_attaches_source() {
         .access_path(cuda.paths(Contract::DeviceOnly)[0])
         .expect("CUDA DeviceOnly path exists");
     let grant = device_path.grant().expect("discrete CUDA path is granted");
-    assert_eq!(grant.bytes.value, 14 * GB);
-    assert_eq!(grant.bytes.by, ReportedBy::DxgiLocalBudget);
+    assert_eq!(grant.bytes.value, 15 * GB);
+    assert_eq!(grant.bytes.by, ReportedBy::CudaUsableMemory);
     assert_eq!(grant.kind, GrantKind::DeviceOpened);
     assert_eq!(
         device_path.grant_source(),
-        Some((14 * GB, &crate::GrantSource::DxgiLocalBudget { luid }))
+        Some((15 * GB, &crate::GrantSource::DxgiLocalBudget { luid }))
     );
 }
 
@@ -925,7 +923,6 @@ fn every_view_of_a_device_whose_memory_is_the_hosts_places_its_dedicated_memory_
     reports.adapters.push(crate::reports::AdapterReport {
         luid,
         dedicated,
-        local_budget: None,
     });
     reports.cuda[0].luid = Some(luid);
     let topology = topology(&reports);
@@ -1217,21 +1214,17 @@ fn rtx3090_topology(driver: &str) -> Arc<DeviceTopology> {
     Arc::new(topology(&reports))
 }
 
-/// On Windows WDDM, `VK_EXT_memory_budget` (`VulkanHeap::budget`) is
-/// permanently below raw heap size even on an idle GPU (e.g. 8.055 GB of
-/// 9.127 GB on AMD V710 8.5 GiB). The physical `DeviceMemory` store keeps the
-/// hardware heap size, while the Vulkan executor's `DeviceOnly` grant caps at
-/// `VulkanHeap::budget` (`ReportedBy::VulkanHeapBudget`) so static catalog
-/// assessment (`MemoryBudget::stable`) agrees with live WDDM headroom.
+/// Discrete Vulkan devices retain their physical heap size on both the
+/// `DeviceMemory` store and the static `DeviceOnly` grant, with a live
+/// `GrantSource::VulkanHeaps` so `VK_EXT_memory_budget` is always sampled
+/// dynamically rather than frozen at discovery time (#382).
 #[test]
-fn vulkan_discrete_grant_caps_at_wddm_heap_budget_while_keeping_store_capacity() {
+fn vulkan_discrete_grant_keeps_physical_heap_capacity_with_live_budget_source() {
     const HEAP_BYTES: u64 = 9_126_805_504; // 8.50 GiB AMD V710 device-local heap
-    const WDDM_BUDGET: u64 = 8_055_599_104; // 7.50 GiB WDDM VK_EXT_memory_budget (idle)
 
     let mut reports = rtx3090_host();
     let mut vulkan = rtx3090_vulkan(rtx3090_uuid());
     vulkan.memory.heaps[0].bytes = HEAP_BYTES;
-    vulkan.memory.heaps[0].budget = Some(WDDM_BUDGET);
     for kind in &mut vulkan.kinds {
         if let crate::KindMemory::Heap { index: 0, bytes, .. } = &mut kind.memory {
             *bytes = HEAP_BYTES;
@@ -1253,8 +1246,19 @@ fn vulkan_discrete_grant_caps_at_wddm_heap_budget_while_keeping_store_capacity()
     );
     assert_eq!(
         path.grant().expect("Vulkan grant").bytes,
-        Reported::new(WDDM_BUDGET, ReportedBy::VulkanHeapBudget),
-        "Vulkan DeviceOnly grant caps at discovery VK_EXT_memory_budget"
+        Reported::new(HEAP_BYTES, ReportedBy::VulkanHeap),
+        "Vulkan DeviceOnly static grant retains physical heap size"
+    );
+    assert_eq!(
+        path.grant_source(),
+        Some((
+            HEAP_BYTES,
+            &crate::GrantSource::VulkanHeaps {
+                uuid: rtx3090_uuid(),
+                heaps: vec![0],
+                before: 0,
+            }
+        ))
     );
     assert!(
         !exec.is_wddm(),
@@ -1320,19 +1324,17 @@ fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
     );
 }
 
-/// Unified Vulkan devices whose heaps report a `VK_EXT_memory_budget` total
-/// below raw heap sizes cap their `HostBudget` grant at the budgeted total.
+/// Unified Vulkan devices retain the physical sum of their heaps on static
+/// `HostBudget` grants, attaching live `GrantSource::VulkanHeaps` so
+/// `VK_EXT_memory_budget` is always read dynamically (#382).
 #[test]
-fn vulkan_unified_grant_caps_at_heap_budget_total() {
-    let mut reports = strix_halo_windows();
-    for heap in &mut reports.vulkan[0].memory.heaps {
-        heap.budget = Some(heap.bytes / 2);
-    }
+fn vulkan_unified_grant_keeps_physical_heap_total_with_live_budget_source() {
+    let reports = strix_halo_windows();
     let expected_total: u64 = reports.vulkan[0]
         .memory
         .heaps
         .iter()
-        .map(|heap| heap.budget.unwrap())
+        .map(|heap| heap.bytes)
         .sum();
     let topo = topology(&reports);
     let exec = topo
@@ -1343,7 +1345,14 @@ fn vulkan_unified_grant_caps_at_heap_budget_total() {
     let granted_total: u64 = exec
         .paths(Contract::DeviceOnly)
         .iter()
-        .map(|&id| topo.access_path(id).unwrap().grant().unwrap().bytes.value)
+        .map(|&id| {
+            let path = topo.access_path(id).unwrap();
+            assert!(
+                matches!(path.grant_source(), Some((_, crate::GrantSource::VulkanHeaps { .. }))),
+                "unified Vulkan path carries live VulkanHeaps source"
+            );
+            path.grant().unwrap().bytes.value
+        })
         .sum();
     assert_eq!(granted_total, expected_total);
 }

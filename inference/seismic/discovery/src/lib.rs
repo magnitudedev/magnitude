@@ -29,8 +29,8 @@ mod tests;
 
 pub use gather::DiscoveryError;
 pub use host::{
-    host_sample, reset_host_sample_history, ColdPages, Counted, Harm, HostSample, Lag,
-    OwnReclaimed, PressureLevel, Supply, WiredFigures, WiredLimit,
+    host_sample, memlock_limit, reset_host_sample_history, ColdPages, Counted, Harm, HostSample,
+    Lag, MemlockLimit, OwnReclaimed, PressureLevel, Supply, WiredFigures, WiredLimit,
 };
 pub use inventory::Inventory;
 pub use pressure::{PressureEvents, PressureWaker, Wake};

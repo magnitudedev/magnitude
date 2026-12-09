@@ -110,6 +110,51 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
     platform::pin(cpus)
 }
 
+/// Process-level page-locked memory limit (`RLIMIT_MEMLOCK` on Linux when
+/// finite and not bypassed by `CAP_IPC_LOCK`), together with the bytes this
+/// process currently holds locked/pinned (`VmLck + VmPin`).
+///
+/// Bounds unreclaimable pinned host allocations (`cuMemHostRegister`, linked
+/// pinned host expert tiers) without restricting pageable host RAM (#418).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemlockLimit {
+    /// Soft `RLIMIT_MEMLOCK` ceiling in bytes.
+    pub limit_bytes: u64,
+    /// Bytes currently accounted as locked/pinned by the OS (`VmLck + VmPin`).
+    pub used_bytes: u64,
+}
+
+impl MemlockLimit {
+    /// Remaining page-lockable headroom under `limit_bytes`.
+    pub fn headroom(self) -> u64 {
+        self.limit_bytes.saturating_sub(self.used_bytes)
+    }
+
+    /// `(available, excess)` bytes under `limit_bytes`, flooring current usage
+    /// at `tracked_pinned` (e.g. `cuMemHostRegister` bytes tracked by the
+    /// driver) so lagging `/proc/self/status` accounting cannot overshoot.
+    pub fn room(self, tracked_pinned: u64) -> (u64, u64) {
+        let effective_used = self.used_bytes.max(tracked_pinned);
+        (
+            self.limit_bytes.saturating_sub(effective_used),
+            effective_used.saturating_sub(self.limit_bytes),
+        )
+    }
+}
+
+/// Live process page-locked memory limit (`RLIMIT_MEMLOCK` on Linux when finite
+/// and not bypassed by `CAP_IPC_LOCK`); `None` when unlimited or on macOS/Windows.
+pub fn memlock_limit() -> Option<MemlockLimit> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::memlock(&LiveSys)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Host RAM at one instant ([`HostSample`]), read now: every figure from
 /// its sources in order, or its documented value where none answers.
 pub fn host_sample() -> HostSample {

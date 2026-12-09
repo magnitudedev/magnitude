@@ -169,10 +169,21 @@ impl State {
     /// rise: the bank owes what such a change took of it, and sheds it
     /// whatever the room's threshold says (`experts::derived::held_target`).
     pub(super) fn free_for(&self, at: Read, holding: Holding, bytes: u64) -> u64 {
-        let free = self.free(at, bytes);
+        if bytes == 0 {
+            return 0;
+        }
+        let estimate = self.estimate_at(at);
+        let free = match holding {
+            Holding::Cache(CacheKind::Prefix | CacheKind::Bank | CacheKind::Table)
+                if estimate.is_elastic_immediate_store() =>
+            {
+                estimate.elastic_immediate_free()
+            }
+            _ => estimate.free(),
+        };
         match holding {
             Holding::Pool(_) => free,
-            _ => free.saturating_sub(self.estimate_at(at).guarantee()),
+            _ => free.saturating_sub(estimate.guarantee()),
         }
     }
 

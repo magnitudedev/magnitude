@@ -6,13 +6,46 @@
 //! limit not seen is [`diagnostics`]: a container whose own cgroup sets
 //! none.
 
-use super::super::{resolve, Limit, ProcessLimitKind};
+use super::super::{resolve, Limit, MemlockLimit, ProcessLimitKind};
 use super::memory::{clean_cache, kib_field, parse_bytes, stat_field};
 use super::topology::parse_range_list;
 use super::{unescape, Sys};
 use seismic_topology::{Diagnostic, DiagnosticSource};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// `CAP_IPC_LOCK` bit in Linux `/proc/self/status` `CapEff:` bitmask (`<linux/capability.h>`).
+const CAP_IPC_LOCK_BIT: u64 = 1u64 << 14;
+
+/// Whether `/proc/self/status` shows `CAP_IPC_LOCK` in `CapEff:` (which causes
+/// the Linux kernel to bypass `RLIMIT_MEMLOCK` enforcement).
+fn has_cap_ipc_lock(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+        .is_some_and(|caps| (caps & CAP_IPC_LOCK_BIT) != 0)
+}
+
+/// Process page-locked memory limit (`RLIMIT_MEMLOCK`) and currently locked /
+/// pinned bytes (`VmLck + VmPin` from `/proc/self/status`), or `None` when
+/// `RLIMIT_MEMLOCK` is infinite or bypassed by `CAP_IPC_LOCK` (#418).
+pub(crate) fn memlock(sys: &impl Sys) -> Option<MemlockLimit> {
+    let status = sys.text(Path::new("/proc/self/status"));
+    if status.as_deref().is_some_and(has_cap_ipc_lock) {
+        return None;
+    }
+    let limit_bytes = sys.memlock_limit()?;
+    let used_bytes = status.as_deref().map_or(0, |status| {
+        kib_field(status, "VmLck:")
+            .unwrap_or(0)
+            .saturating_add(kib_field(status, "VmPin:").unwrap_or(0))
+    });
+    Some(MemlockLimit {
+        limit_bytes,
+        used_bytes,
+    })
+}
 
 /// Every limit on this process's memory now, cgroups' innermost first
 /// ([`process_limits`] of the cgroups it is in now).
@@ -114,6 +147,17 @@ pub(crate) fn diagnostics(sys: &impl Sys) -> Vec<Diagnostic> {
             message: format!(
                 "cgroup soft memory throttle active: {cgroup} (memory.high) throttles host RAM supply above {limit_bytes} bytes ({:.2} GiB) (MemTotal {host_total} bytes, {:.2} GiB)",
                 gib(limit_bytes),
+                gib(host_total),
+            ),
+        });
+    }
+    if let Some(limit) = memlock(sys).filter(|limit| limit.limit_bytes < host_total) {
+        reported.push(Diagnostic {
+            source: DiagnosticSource::Host,
+            message: format!(
+                "RLIMIT_MEMLOCK active: soft limit caps page-locked host memory to {} bytes ({:.2} GiB) below MemTotal {host_total} bytes ({:.2} GiB); raise `ulimit -l` or grant `CAP_IPC_LOCK` for larger pinned host tiers",
+                limit.limit_bytes,
+                gib(limit.limit_bytes),
                 gib(host_total),
             ),
         });

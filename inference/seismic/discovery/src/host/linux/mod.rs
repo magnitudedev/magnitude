@@ -41,6 +41,9 @@ pub(crate) trait Sys {
     /// `getrlimit(RLIMIT_AS)`'s soft limit, in bytes; none where it is
     /// infinite.
     fn address_space_limit(&self) -> Option<u64>;
+    /// `getrlimit(RLIMIT_MEMLOCK)`'s soft limit, in bytes; none where it is
+    /// infinite.
+    fn memlock_limit(&self) -> Option<u64>;
     /// `sysinfo(2)`: `totalram` and `freeram` in bytes, the second source
     /// of `MemTotal` and `MemFree`.
     fn sysinfo(&self) -> (u64, u64);
@@ -127,6 +130,14 @@ impl Sys for LiveSys {
         let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
             return last_error("getrlimit(RLIMIT_AS)");
+        }
+        (limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur)
+    }
+
+    fn memlock_limit(&self) -> Option<u64> {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+            return last_error("getrlimit(RLIMIT_MEMLOCK)");
         }
         (limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur)
     }
@@ -454,6 +465,7 @@ pub(crate) struct Tree {
     pub(crate) affinity: Option<BTreeSet<usize>>,
     pub(crate) parallelism: NonZeroUsize,
     pub(crate) address_space_limit: Option<u64>,
+    pub(crate) memlock_limit: Option<u64>,
     /// `sysinfo`'s total and free bytes.
     pub(crate) sysinfo: (u64, u64),
     /// Monotonic clock reading for deterministic PSI rate tracking in tests.
@@ -473,6 +485,7 @@ impl Tree {
             affinity: Some((0..4).collect()),
             parallelism: NonZeroUsize::new(4).unwrap(),
             address_space_limit: None,
+            memlock_limit: None,
             sysinfo: (16 << 30, 8 << 30),
             now: std::time::Instant::now(),
             psi: std::sync::Mutex::new(memory::PsiTracker::default()),
@@ -532,6 +545,9 @@ impl Sys for Tree {
     fn address_space_limit(&self) -> Option<u64> {
         self.address_space_limit
     }
+    fn memlock_limit(&self) -> Option<u64> {
+        self.memlock_limit
+    }
     fn sysinfo(&self) -> (u64, u64) {
         self.sysinfo
     }
@@ -549,6 +565,6 @@ mod topology;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use limits::diagnostics;
+pub(crate) use limits::{diagnostics, memlock};
 pub(crate) use memory::{reset_sample_history, sample};
 pub(crate) use topology::{device_node, firmware, pin, place_process, pressure_files, processors};

@@ -1945,13 +1945,13 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         page_bytes: 4_096,
         total: seismic::fixtures::GB10_HOST,
         supply: seismic::Supply {
-            free_beyond_target: i64::try_from(112 * GB).expect("bytes fit i64"),
+            free_beyond_target: i64::try_from(108 * GB).expect("bytes fit i64"),
             clean_cache: 8 * GB,
-            cold_reclaimable: 0,
+            cold_reclaimable: 4 * GB,
         },
         reclaim_band: 125 << 20,
         counted: seismic::Counted { at, lag: Duration::ZERO },
-        cold: seismic::ColdPages::default(),
+        cold: seismic::ColdPages { machine: 4 * GB, own: None },
         evicted_anon: 0,
         own_reclaimed: None,
         wired: None,
@@ -1971,11 +1971,11 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     assert_eq!(cuda_reading.device.wire_count(), None);
     assert_eq!(
         cuda_reading.device.budget(),
-        112 * GB,
-        "without PSI harm monitoring, clean page cache is withheld from Linux host supply"
+        116 * GB,
+        "without PSI harm monitoring, Linux retains clean page cache while withholding cold_reclaimable (#418)"
     );
 
-    // With PSI harm monitoring (`harm: Some(...)`, as on GB10 Linux), clean cache is usable (`120 GB`).
+    // With PSI harm monitoring (`harm: Some(...)`, as on GB10 Linux), cold_reclaimable is also usable (`120 GB`).
     let mut monitored_gb10 = linux_gb10.clone();
     monitored_gb10.harm = Some(seismic::Harm { machine: 0, own: 0 });
     let monitored_scope = Ledgers::new();
@@ -1983,7 +1983,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let (_, monitored_reading) = DeviceLedgers::unified_in(&monitored_scope, shape())
         .read_granted(&monitored_sample, DeviceGrant::HostLimit { limit: seismic::fixtures::GB10_CUDA_TOTAL, dedicated: 0 });
     assert_eq!(monitored_reading.device.wired_limit(), None);
-    assert_eq!(monitored_reading.device.budget(), 120 * GB, "monitored Linux host supply includes clean cache");
+    assert_eq!(monitored_reading.device.budget(), 120 * GB, "monitored Linux host supply includes clean cache and cold_reclaimable");
 
     // Unified Vulkan on GB10: `path.grant()` is `VulkanHeaps` (`GB10_VULKAN_HEAP` < `112 GB` supply).
     let vulkan_scope = Ledgers::new();
@@ -2000,7 +2000,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let (_, cpu_reading) = DeviceLedgers::unified_in(&cpu_scope, shape())
         .read_granted(&cpu_sample, DeviceGrant::Host);
     assert_eq!(cpu_reading.device.wired_limit(), None);
-    assert_eq!(cpu_reading.device.budget(), 112 * GB);
+    assert_eq!(cpu_reading.device.budget(), 116 * GB);
 }
 
 /// A native object whose allocation and free are observed against the
@@ -5156,4 +5156,78 @@ fn load_shape_state_bytes_includes_recurrent_banks_and_splits_request_pools() {
     drop(res);
     drop(request_slot);
     assert_eq!(ledger.estimate().free(), BUDGET);
+}
+
+/// Issue #383: on wired Apple Silicon Metal (`HostGrant::Wired`), elastic
+/// caches (`CacheKind::Prefix` and `CacheKind::Bank`) must NEVER grow into
+/// `cold_reclaimable`, even while mandatory `CommittedKind::Load` can still
+/// admit alongside `cold_reclaimable`.
+#[test]
+fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
+    const MIB: u64 = 1 << 20;
+    // `host()` opens `PoolClass::Records` with `unit = GB`.
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let at = clock.next();
+    let reclaim_band = 256 * MIB;
+    let sample = seismic::HostSample {
+        at,
+        page_bytes: 16_384,
+        total: 64 * GB,
+        supply: seismic::Supply {
+            free_beyond_target: (2 * GB) as i64,
+            clean_cache: 0,
+            cold_reclaimable: 12 * GB,
+        },
+        reclaim_band,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 16 * GB, own: None },
+        evicted_anon: 0,
+        own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(48 * GB),
+            wire_count: 4 * GB,
+            at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+    };
+    ledger.read(ledger.sampled(at), Reading::unified(&sample, 48 * GB));
+
+    let est = ledger.estimate();
+    // Mandatory Load still sees cold_reclaimable in `free()` (14 GiB).
+    assert_eq!(est.free(), 14 * GB);
+    // Elastic bank sizing preserves `reclaim_band + unit` below immediate supply.
+    let expected_pinned = 2 * GB - (reclaim_band + GB);
+    assert_eq!(est.pinned_free(), expected_pinned);
+    assert_eq!(est.bank_free(), expected_pinned);
+    // Elastic cache admission (`Prefix`, `Bank`) stays strictly within `2 * GB`
+    // immediate supply and never consumes `cold_reclaimable`.
+    let expected_immediate = 2 * GB;
+    assert_eq!(est.elastic_immediate_free(), expected_immediate);
+
+    // Prefix cache cannot grow past immediate supply into `cold_reclaimable`.
+    assert!(
+        ledger.cache(CacheKind::Prefix, expected_immediate + MIB, Reclaim::Deferred).is_err(),
+        "Prefix cache must not grow into cold_reclaimable on wired Metal"
+    );
+    // Bank cache cannot grow past immediate supply into `cold_reclaimable`.
+    assert!(
+        ledger.cache(CacheKind::Bank, expected_immediate + MIB, Reclaim::Unbacked).is_err(),
+        "Bank cache must not grow into cold_reclaimable on wired Metal"
+    );
+    // Both fit cleanly within immediate supply, after which elastic caches stop
+    // while mandatory Load can still admit into `cold_reclaimable`.
+    let prefix = ledger
+        .cache(CacheKind::Prefix, GB, Reclaim::Deferred)
+        .expect("Prefix cache fits within immediate supply");
+    let bank = ledger
+        .cache(CacheKind::Bank, GB, Reclaim::Unbacked)
+        .expect("Bank cache fits within remaining immediate supply");
+    assert_eq!(ledger.estimate().elastic_immediate_free(), 0);
+    assert!(ledger.cache(CacheKind::Prefix, MIB, Reclaim::Deferred).is_err());
+    let _load = commit(&ledger, GB);
+    drop(bank);
+    drop(prefix);
 }
