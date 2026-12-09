@@ -555,7 +555,7 @@ impl Cached {
             return Err(self);
         }
         state.turn(self.id(), Holding::Committed(kind));
-        let reclaim = state.reclaim.remove(&self.id()).unwrap_or(Reclaim::Deferred);
+        let reclaim = state.reclaim.remove(&self.id()).unwrap_or(Reclaim::Unbacked);
         drop(state);
         Ok((Claim { record: self.record, kind }, reclaim))
     }
@@ -629,6 +629,13 @@ impl Cached {
     /// The store it is held in.
     pub fn store(&self) -> seismic::StoreIdentity {
         self.ledger().store()
+    }
+
+    /// Re-bind this entry's [`Reclaim`] policy (used by test helpers that
+    /// detach and reattach domain reclaimers around `Rc::get_mut`).
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) fn set_reclaim(&self, reclaim: Reclaim) {
+        self.ledger().state().reclaim.insert(self.id(), reclaim);
     }
 
     /// Split off `bytes` of pooled cache as a pooled holding of its own, of

@@ -2824,7 +2824,13 @@ fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_
         .change(|_| entry.take(&entry.change(), 1_355_554, Pageable))
         .expect("logical head constants take fits");
     head_claim.fit_allocated();
-    let _cached = head_claim.into_cache(CacheKind::Drafter, Reclaim::Deferred);
+    let head_reclaimer = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    let _cached = head_claim.into_cache(
+        CacheKind::Drafter,
+        Reclaim::Backed(
+            std::sync::Arc::downgrade(&head_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+        ),
+    );
 }
 
 /// The worker's host bytes are counts the plan fixes times the costs

@@ -14,7 +14,7 @@ use super::ExpertBank;
 use crate::domain::{BankHolding, BankResized, BankStep, DomainError, ResizeTimes, RunningBegun, RunningPressure, Trip};
 use crate::experts::source::Records;
 use crate::experts::watcher::{Candidates, Evicted, Evicting, Join, ScratchGroup};
-use crate::memory::ledger::{CacheReclaimer, Changes, Ledger, ReclaimError};
+use crate::memory::ledger::{CacheReclaimer, Changes, Ledger, ReclaimError, ReclaimOutcome, ReliefBoundary};
 use crate::planning::{BankTier, Placer};
 use crate::storage_thread::{Done, StorageThread};
 use crate::CompletionWake;
@@ -1585,9 +1585,9 @@ impl ExpertBank {
     /// sizes (no 1-block jitter tolerance), evict from the watcher (waiting on
     /// in-flight bank traffic if needed), free slabs, trim `BankCache`, and
     /// synchronously return freed blocks to the OS (`return_freed_sync`).
-    pub(super) fn reclaim(&self, tier: BankTier, need: u64) -> Result<u64, ReclaimError> {
+    pub(super) fn reclaim(&self, tier: BankTier, need: u64) -> Result<ReclaimOutcome, ReclaimError> {
         if need == 0 {
-            return Ok(0);
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let holding = match tier {
             BankTier::Bank => BankHolding::Experts,
@@ -1597,7 +1597,7 @@ impl ExpertBank {
             BankTier::Bank => (self.stores.clone(), self.commitment().reclaim_lock.clone()),
             BankTier::Host => match self.host() {
                 Some(host) => (host.stores.clone(), host.commitment.reclaim_lock.clone()),
-                None => return Err(ReclaimError::AtFloor),
+                None => return Ok(ReclaimOutcome::AtFloor),
             },
         };
 
@@ -1607,7 +1607,7 @@ impl ExpertBank {
         // synchronously (`AtFloor`) so the caller falls back to logical yield /
         // idle-boundary release.
         if !self.watcher.shared().steps_idle() {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         }
 
         // Serialize concurrent `reclaim` calls on `tier` outside the
@@ -1648,7 +1648,7 @@ impl ExpertBank {
             BankTier::Bank => begin_reclaim(&mut self.commitment(), "bank")?,
             BankTier::Host => {
                 let Some(mut host) = self.host() else {
-                    return Err(ReclaimError::AtFloor);
+                    return Ok(ReclaimOutcome::AtFloor);
                 };
                 begin_reclaim(&mut host.commitment, "host")?
             }
@@ -1853,10 +1853,10 @@ impl ExpertBank {
             );
         }
         match total_returned {
-            0 => Err(ReclaimError::AtFloor),
+            0 => Ok(ReclaimOutcome::AtFloor),
             n => {
                 self.note_reclaimed(tier);
-                Ok(n)
+                Ok(ReclaimOutcome::Reclaimed(n))
             }
         }
     }
@@ -1876,9 +1876,12 @@ impl BankReclaimer {
 }
 
 impl CacheReclaimer for BankReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+    fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+        if boundary == ReliefBoundary::InFlight {
+            return Ok(ReclaimOutcome::AtFloor);
+        }
         let Some(bank) = self.bank.upgrade() else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
         bank.reclaim(self.tier, need)
     }

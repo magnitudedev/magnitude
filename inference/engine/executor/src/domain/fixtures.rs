@@ -802,7 +802,7 @@ fn with_bank((mut domain, bindings): Fixture, backend: seismic::BackendName, row
         .unwrap_or_else(|error| panic!("{backend:?}: the device's pool holds the bank: {error}"));
     let bank = FakeBank::new(slots, domain.resources.ledgers().changes().clone());
     bank.hold_cache(domain.resources.ledgers(), entry, committed);
-    domain.family.bank = Some(bank);
+    domain.with_family_mut(|f| f.bank = Some(bank));
     settle_ledgers(domain.domain.device(), domain.resources.ledgers(), &*domain.family.reading);
     (domain, bindings)
 }
@@ -1020,19 +1020,25 @@ pub fn bank_row(domain: &ExecutorDomain<TestFamily>) -> u64 {
 /// The fake bank of `domain` counted `decode`, which its growth is priced
 /// on.
 pub fn count_decode(domain: &mut ExecutorDomain<TestFamily>, decode: magnitude_cost_model::LiveDecode) {
-    domain.family.bank.as_mut().expect("a banked fixture").decode = Some(decode);
+    domain.with_family_mut(|f| f.bank.as_mut().expect("a banked fixture").decode = Some(decode));
 }
 
 /// The fake bank of `domain` holds a host tier of at most `ceiling` host
 /// slots, as a discrete device's does.
 pub fn host_tier(domain: &mut ExecutorDomain<TestFamily>, ceiling: u64) {
-    domain.family.bank.as_mut().expect("a banked fixture").host_ceiling = ceiling;
+    domain.with_family_mut(|f| f.bank.as_mut().expect("a banked fixture").host_ceiling = ceiling);
 }
 
 /// The fake bank of `domain` ([`banked`]).
 #[cfg(test)]
-pub(crate) fn fake_bank_mut(domain: &mut ExecutorDomain<TestFamily>) -> &mut FakeBank {
-    domain.family.bank.as_mut().expect("a banked fixture")
+pub(crate) fn fake_bank(domain: &ExecutorDomain<TestFamily>) -> &FakeBank {
+    domain.family.bank.as_ref().expect("a banked fixture")
+}
+
+/// Mutate the fake bank of `domain` ([`banked`]) cleanly across reclaimer detachment.
+#[cfg(test)]
+pub(crate) fn with_fake_bank_mut<R>(domain: &mut ExecutorDomain<TestFamily>, f: impl FnOnce(&mut FakeBank) -> R) -> R {
+    domain.with_family_mut(|fam| f(fam.bank.as_mut().expect("a banked fixture")))
 }
 
 /// The planning fixture's streamed model: a domain over it plans an expert
@@ -1331,13 +1337,17 @@ struct FakeBankReclaimer {
 }
 
 impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, crate::memory::ledger::ReclaimError> {
-        use crate::memory::ledger::ReclaimError;
-        if need == 0 {
-            return Ok(0);
+    fn reclaim(
+        &self,
+        need: u64,
+        boundary: crate::memory::ledger::ReliefBoundary,
+    ) -> Result<crate::memory::ledger::ReclaimOutcome, crate::memory::ledger::ReclaimError> {
+        use crate::memory::ledger::{ReclaimError, ReclaimOutcome, ReliefBoundary};
+        if need == 0 || boundary == ReliefBoundary::InFlight {
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let Some(cache) = self.cache.upgrade() else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
         match self.tier {
             crate::planning::BankTier::Bank => {
@@ -1360,7 +1370,7 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                 let backed = self.slots.backed();
                 let at = backed.len() as u64;
                 if at <= 1 {
-                    return Err(ReclaimError::AtFloor);
+                    return Ok(ReclaimOutcome::AtFloor);
                 }
                 let drop_slots = need.div_ceil(row).min(at - 1);
                 let to = at - drop_slots;
@@ -1377,24 +1387,24 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                     Ok(returned)
                 })?;
                 match returned {
-                    0 => Err(ReclaimError::AtFloor),
+                    0 => Ok(ReclaimOutcome::AtFloor),
                     n => {
                         self.reclaim_epoch[self.tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
-                        Ok(n)
+                        Ok(ReclaimOutcome::Reclaimed(n))
                     }
                 }
             }
             crate::planning::BankTier::Host => {
                 let at = self.host.load(std::sync::atomic::Ordering::Acquire);
                 if at == 0 {
-                    return Err(ReclaimError::AtFloor);
+                    return Ok(ReclaimOutcome::AtFloor);
                 }
                 let dropped = need.min(at);
                 let to = at - dropped;
                 self.host.store(to, std::sync::atomic::Ordering::Release);
                 cache.changes().clone().back(|_| cache.fit(crate::BankHolding::Host, to));
                 self.reclaim_epoch[self.tier.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
-                Ok(dropped)
+                Ok(ReclaimOutcome::Reclaimed(dropped))
             }
         }
     }
@@ -2015,10 +2025,10 @@ impl ProgramFamily for TestFamily {
     type VisionSubmission = PendingFailureSubmission<CompletedVisionWork>;
     type StateSubmission =
         ReadySubmission<crate::StateLaunchCore, crate::NativeGraphWorkspaceLease, ()>;
-    fn bind_head(&mut self, _: &seismic::Charges, _: crate::ResidentHead, _: &ModelDefinition) -> Result<(), String> {
+    fn bind_head(&self, _: &seismic::Charges, _: crate::ResidentHead, _: &ModelDefinition) -> Result<(), String> {
         Ok(())
     }
-    fn bind_vision(&mut self, _: &seismic::Charges, _: crate::ResidentVision, _: &ModelDefinition) -> Result<(), String> {
+    fn bind_vision(&self, _: &seismic::Charges, _: crate::ResidentVision, _: &ModelDefinition) -> Result<(), String> {
         Ok(())
     }
     fn head_is_bound(&self) -> bool {
@@ -2033,7 +2043,7 @@ impl ProgramFamily for TestFamily {
     fn state_is_bound(&self) -> bool {
         true
     }
-    fn unbind_optional(&mut self, _: super::OptionalComponent) {}
+    fn unbind_optional(&self, _: super::OptionalComponent) {}
 
     fn target_weight_bytes(&self) -> Result<u64, &'static str> {
         Ok(self.bank.as_ref().map_or(0, FakeBank::charged))
@@ -2071,7 +2081,7 @@ impl ProgramFamily for TestFamily {
         self.waiting.min(capacity)
     }
     fn submit_target(
-        &mut self,
+        &self,
         chain: Chain<ValidatedTargetLaunch>,
         _spare: crate::TargetGraphOutputLease,
         _pressure: &dyn Fn(&dyn ElasticBank) -> Option<crate::domain::RunningPressure>,
@@ -2156,7 +2166,7 @@ impl ProgramFamily for TestFamily {
         }))
     }
     fn submit_head(
-        &mut self,
+        &self,
         launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (crate::SubmitError, ValidatedHeadLaunch)> {
         let (core, workspace, output) = launch.into_submission_parts();
@@ -2174,13 +2184,13 @@ impl ProgramFamily for TestFamily {
         }))
     }
     fn submit_vision(
-        &mut self,
+        &self,
         _: ValidatedVisionLaunch,
     ) -> Result<Self::VisionSubmission, (crate::SubmitError, ValidatedVisionLaunch)> {
         panic!("controlled fixture does not submit vision work")
     }
     fn submit_state(
-        &mut self,
+        &self,
         launch: ValidatedStateLaunch,
     ) -> Result<Self::StateSubmission, (crate::SubmitError, ValidatedStateLaunch)> {
         // Like target work, this fixture models ownership and completion only.

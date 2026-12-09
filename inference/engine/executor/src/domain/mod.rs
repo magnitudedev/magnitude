@@ -801,6 +801,129 @@ pub(super) enum ParkPolicy {
     ParkIfFreeHost,
 }
 
+/// Shared synchronous reclaimer for an idle optional component (`Drafter` or
+/// `Vision`), invoked by both its `LocalReclaimer` on the ledger and
+/// `reclaim_taken_optional` after an `InFlight` logical yield.
+///
+/// Enforces `Device -> Host` lock order by construction:
+/// - `for_device = true`: may park `Device -> Host` on discrete GPUs (releasing
+///   all borrows on `slot` before claiming host RAM), falling back to unload.
+/// - `for_device = false`: host-store reclaim unloads directly without ever
+///   touching the device ledger.
+/// Owner-registered synchronous prefix evictor callback invoked by
+/// `PrefixReclaimer` during admission and idle relief.
+type PrefixEvictor = Rc<dyn Fn() -> bool>;
+
+#[allow(clippy::too_many_arguments)]
+fn reclaim_idle_optional<F: ProgramFamily, T: Clone>(
+    family: &F,
+    resources: &AllocatedResources,
+    served: &RefCell<serving_heap::Served>,
+    slot: &RefCell<serving_heap::OptionalSlotInner<T>>,
+    opposing_vision: Option<&RefCell<serving_heap::OptionalSlotInner<ResidentVision>>>,
+    component: OptionalComponent,
+    policy: ParkPolicy,
+    for_device: bool,
+) -> Result<crate::memory::ledger::ReclaimOutcome, crate::memory::ledger::ReclaimError> {
+    let ledgers = resources.ledgers();
+    let store = if for_device {
+        ledgers.device().store()
+    } else {
+        ledgers.host().store()
+    };
+    let (freed, own_bytes) = {
+        let inner = slot.borrow();
+        let serving_heap::OptionalSlotState::Idle { cache } = &inner.state else {
+            return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+        };
+        let freed = cache.bytes_in(&store);
+        let own = inner.loader.as_deref().and_then(|l| l.own_bytes().ok()).unwrap_or(0);
+        (freed, own)
+    };
+    let separate_host = ledgers.host().store() != ledgers.device().store();
+    if for_device && separate_host {
+        if let Some(unit) = std::num::NonZeroU64::new(own_bytes) {
+            let can_try_park = match policy {
+                ParkPolicy::PreferPark => {
+                    if component == OptionalComponent::Drafter
+                        && opposing_vision.is_some_and(|v| {
+                            matches!(v.borrow().state, serving_heap::OptionalSlotState::Parked { .. })
+                        })
+                        && ledgers.host().estimate().free() < own_bytes
+                    {
+                        if let Some(v) = opposing_vision {
+                            v.borrow_mut().unload();
+                        }
+                    }
+                    true
+                }
+                ParkPolicy::ParkIfFreeHost => ledgers.host().estimate().free() >= own_bytes,
+            };
+            if can_try_park {
+                let changes = ledgers.changes().clone();
+                let parked = changes.change(|keeping| {
+                    let claiming = keeping.claims();
+                    let (host_claim, units) = ledgers.host().claim_units(
+                        &claiming,
+                        crate::memory::ledger::CommittedKind::Component,
+                        unit,
+                        1,
+                    );
+                    if units != 1 {
+                        return false;
+                    }
+                    let began = std::time::Instant::now();
+                    family.unbind_optional(component);
+                    match slot.borrow_mut().park_to_host(Some(host_claim)) {
+                        Ok(Some(bytes)) => {
+                            tracing::info!(
+                                ?component,
+                                bytes,
+                                park_ms = began.elapsed().as_secs_f64() * 1000.0,
+                                "parked idle optional component to host RAM during synchronous reclaim"
+                            );
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(error) => {
+                            tracing::warn!(
+                                ?component,
+                                %error,
+                                "failed to park idle optional component to host RAM; falling back to unload"
+                            );
+                            false
+                        }
+                    }
+                });
+                if parked {
+                    return Ok(if freed > 0 {
+                        crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
+                    } else {
+                        crate::memory::ledger::ReclaimOutcome::AtFloor
+                    });
+                }
+            }
+        }
+    }
+    // Unload whole (unified store, host-side reclaim, tight host RAM, or unparkable weights).
+    match component {
+        OptionalComponent::Drafter => served.borrow_mut().drafter = 0,
+        OptionalComponent::Vision => served.borrow_mut().vision = 0,
+    }
+    let changes = ledgers.changes().clone();
+    changes.change(|_| {
+        family.unbind_optional(component);
+        let cache = slot.borrow_mut().take_idle();
+        slot.borrow_mut().unload();
+        drop(cache);
+    });
+    Ok(if freed > 0 {
+        crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
+    } else {
+        crate::memory::ledger::ReclaimOutcome::AtFloor
+    })
+}
+
 impl ResidentRequest {
     pub(super) fn put_target(&mut self, state: SequenceState) {
         assert!(
@@ -916,7 +1039,7 @@ struct GrowthRefusal {
 pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     execution: Rc<ExecutionPlan>,
     definition: Rc<ModelDefinition>,
-    resources: AllocatedResources,
+    resources: Rc<AllocatedResources>,
     /// The arena's committed claim, taken as the domain is made and held
     /// for the load: its graph scratch and the target graphs' bound
     /// constants, with groups of one place. A group's places beyond it are
@@ -951,7 +1074,7 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     memory: RefCell<DeviceReader>,
     target_store: Rc<StateStore>,
     head_store: Option<Rc<StateStore>>,
-    family: F,
+    family: Rc<F>,
     /// Optional drafter head component lifecycle (absent, unloaded, bound,
     /// idle cache, or kept during open).
     head_component: serving_heap::OptionalSlot<ResidentHead>,
@@ -965,6 +1088,13 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// (`queue`). They are the only work that holds bindings between
     /// flights, so every binding change resolves them first.
     queue: queue::Queue<F>,
+    /// Whether `queue` currently holds queued steps whose launch bindings pin
+    /// `StateStore` slab extents (checked by synchronous state reclaimers).
+    queue_pinned: Rc<std::cell::Cell<bool>>,
+    /// Owner-registered synchronous prefix evictor invoked by `PrefixReclaimer`
+    /// during admission and idle relief (returns `true` if one unpinned prefix
+    /// entry was evicted and its checkpoint dropped).
+    prefix_evictor: Rc<RefCell<Option<PrefixEvictor>>>,
     /// When the last target selection was read to the host.
     selection_read: Option<Instant>,
     target_timing: Option<TargetHostTiming>,
@@ -977,7 +1107,7 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     planned: Vec<Operation>,
     /// What the load served since it opened, which its cache holdings are
     /// valued over (`ExecutorDomain::value_cache`).
-    served: serving_heap::Served,
+    served: Rc<RefCell<serving_heap::Served>>,
     /// The service's measurement job's committed claim beside the model
     /// (`ExecutorDomain::claim_measurement_room`).
     measurement_claim: Option<state::MeasurementClaim>,
@@ -996,10 +1126,11 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// class takes the slots again ([`Self::open_group`]). What claims took
     /// of it in process releases until then ([`state::IdleClass::taken`]).
     idle_class: state::IdleClass,
-    /// Set by [`Self::grow_expert_bank`] when `IdleClass` (`CacheKind::GraphSlots`)
-    /// should yield to a pending bank growth but a pipelined flight prevented
-    /// `self.quiet()`; cleared once `IdleClass` releases or becomes empty.
-    wants_idle_class_gap: bool,
+    /// Set by `GraphSlotsReclaimer` when `IdleClass` (`CacheKind::GraphSlots`)
+    /// should yield to a pending bank growth or claim but a pipelined flight
+    /// prevented `self.quiet()`; cleared once `IdleClass` releases or becomes
+    /// empty.
+    wants_idle_class_gap: Rc<std::cell::Cell<bool>>,
 
     /// Identity of the next target flight.
     next_flight: u64,
@@ -1071,6 +1202,11 @@ impl<F: ProgramFamily> Drop for ExecutorDomain<F> {
     /// with the fields). A queued step that faulted is nobody's outcome:
     /// the device is past it either way.
     fn drop(&mut self) {
+        self.idle_class.revoke_reclaimers();
+        self.head_component.revoke_reclaimers();
+        self.vision_component.revoke_reclaimers();
+        self.state_slabs.revoke_reclaimers();
+        self.prefix_evictor.borrow_mut().take();
         self.teardown = crate::memory::ledger::OpenChange::begin(self.resources.ledgers().changes());
         match self.conclude_chain() {
             Ok(()) => {}
@@ -3158,16 +3294,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if !needs_bind {
             return Ok(());
         }
-        // When importing or restoring an optional component (`Head` or `Vision`),
-        // synchronously release `IdleClass` (and any still-open prompt group,
-        // plus idle `VisionGraphPool` activations/outputs) BEFORE entering the
-        // change so physical VRAM never simultaneously holds `IdleClass`
-        // alongside transient component import staging (`head_upload_peak_bytes`
-        // / `vision_upload_peak_bytes`) or a restored optional component.
+        // Close any still-open prompt group into `IdleClass` (`CacheKind::GraphSlots`)
+        // and idle any unused optional components so the ledger reclaims them
+        // strictly in `Value` order if device VRAM is actually tight, instead
+        // of unconditionally dropping warm `IdleClass` buffers when free VRAM
+        // already covers the component import/restore.
         if self.group_class.is_some() {
             self.close_group()?;
         }
-        self.release_idle_class_now()?;
+        self.idle_optional();
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let claiming = &keeping.claims();
@@ -3176,19 +3311,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 Err(DomainError::Capacity(capacity))
                     if capacity.resource == ResourceKind::DeviceMemory =>
                 {
-                    let opposing = match lane {
-                        ReservationLane::Vision => {
-                            Some((OptionalComponent::Drafter, ParkPolicy::PreferPark))
-                        }
-                        ReservationLane::Head if self.vision_idle() => {
-                            Some((OptionalComponent::Vision, ParkPolicy::ParkIfFreeHost))
-                        }
-                        _ => None,
-                    };
-                    if let Some((component, policy)) = opposing {
-                        if self.evict_optional_component(claiming, component, policy)? {
-                            return self.try_bind_component(claiming, lane);
-                        }
+                    // Phase-switch parking of an *actively bound* drafter head
+                    // when encoding images (an idle drafter or idle vision
+                    // encoder is already reclaimed synchronously by the ledger).
+                    if lane == ReservationLane::Vision
+                        && self.head_component.is_bound()
+                        && self.evict_optional_component(
+                            claiming,
+                            OptionalComponent::Drafter,
+                            ParkPolicy::PreferPark,
+                        )?
+                    {
+                        return self.try_bind_component(claiming, lane);
                     }
                     Err(DomainError::Capacity(capacity))
                 }
@@ -3260,7 +3394,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             let retried = if matches!(
                                 &domain_error,
                                 DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory
-                            ) && self.resources.ledgers().device().reclaim_backed(
+                            ) && self.resources.ledgers().device().reclaim(
                                 bytes,
                                 crate::memory::ledger::ReliefBoundary::Idle,
                             ) > 0
@@ -3372,7 +3506,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 if bound.is_err() && fresh {
                     self.head_component.unload();
                 } else if bound.is_ok() && fresh {
-                    self.served.drafter_import_seconds = import_started.elapsed().as_secs_f64();
+                    self.served.borrow_mut().drafter_import_seconds = import_started.elapsed().as_secs_f64();
                 }
                 bound
             }
@@ -3429,7 +3563,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             let retried = if matches!(
                                 &domain_error,
                                 DomainError::Capacity(c) if c.resource == ResourceKind::DeviceMemory
-                            ) && self.resources.ledgers().device().reclaim_backed(
+                            ) && self.resources.ledgers().device().reclaim(
                                 bytes,
                                 crate::memory::ledger::ReliefBoundary::Idle,
                             ) > 0
@@ -3527,7 +3661,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 if bound.is_err() && fresh {
                     self.vision_component.unload();
                 } else if bound.is_ok() && fresh {
-                    self.served.vision_import_seconds = import_started.elapsed().as_secs_f64();
+                    self.served.borrow_mut().vision_import_seconds = import_started.elapsed().as_secs_f64();
                 }
                 bound
             }
@@ -3904,7 +4038,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // (`Self::open_group`).
         let arena = recorded.claim_arena(resources.ledgers().device());
         let id = resources.domain().clone();
-        let domain = Box::new(Self {
+        let resources = Rc::new(resources);
+        let family = Rc::new(family);
+        let served = Rc::new(RefCell::new(serving_heap::Served::default()));
+        let wants_idle_class_gap = Rc::new(std::cell::Cell::new(false));
+        let queue_pinned = Rc::new(std::cell::Cell::new(false));
+        let prefix_evictor: Rc<RefCell<Option<PrefixEvictor>>> = Rc::new(RefCell::new(None));
+        let target_store = Rc::clone(&target_state);
+        let head_store = head_state.as_ref().map(|state| Rc::clone(state));
+        let mut domain = Box::new(Self {
             execution,
             definition,
             resources,
@@ -3917,21 +4059,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             state_pool_release: None,
             domain: ResourceDomain::new(id, memory.device().clone()),
             memory: RefCell::new(memory),
-            target_store: Rc::clone(&target_state),
-            head_store: head_state.as_ref().map(|state| Rc::clone(state)),
+            target_store,
+            head_store,
             family,
             head_component: serving_heap::OptionalSlot::from_loader(head_loader),
             vision_component: serving_heap::OptionalSlot::from_loader(vision_loader),
             queue: queue::Queue::Empty,
+            queue_pinned,
+            prefix_evictor,
             selection_read: None,
             target_timing: None,
             trace_host_steps: std::env::var_os("MAGNITUDE_TRACE_HOST_STEP").is_some(),
             planned: Vec::new(),
-            served: Default::default(),
+            served,
             measurement_claim: None,
             group_class: None,
             idle_class: state::IdleClass::default(),
-            wants_idle_class_gap: false,
+            wants_idle_class_gap,
             answered: RefCell::default(),
             next_flight: 0,
             host_turn: None,
@@ -3949,11 +4093,331 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             _owner: owner,
             teardown: Default::default(),
         });
+        domain.attach_reclaimers();
         let bindings = StateBindings {
             target: target_state,
             head: head_state,
         };
         Ok((domain, bindings))
+    }
+
+    /// Wire uniform synchronous `LocalReclaimer`s for all owner-thread caches
+    /// using strictly `Weak` references (zero reference cycles; revoked before
+    /// teardown in `Drop`).
+    fn attach_reclaimers(&mut self) {
+        let device_store = self.resources.ledgers().device().store();
+        let make_gs_reclaimer = |for_device: bool| {
+            let fam = Rc::downgrade(&self.family);
+            let res = Rc::downgrade(&self.resources);
+            let srv = Rc::downgrade(&self.served);
+            let gap = Rc::downgrade(&self.wants_idle_class_gap);
+            let ic = self.idle_class.weak();
+            crate::memory::ledger::LocalReclaimer::new(move |_need, boundary| {
+                if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let (Some(fam), Some(res), Some(srv), Some(gap), Some(ic)) =
+                    (fam.upgrade(), res.upgrade(), srv.upgrade(), gap.upgrade(), ic.upgrade())
+                else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                if res.releasing_slots() {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let (has_any, has_places, freed) = {
+                    let inner = ic.borrow();
+                    let store = if for_device {
+                        res.ledgers().device().store()
+                    } else {
+                        res.ledgers().host().store()
+                    };
+                    (
+                        !inner.cached.is_empty() || inner.places.is_some(),
+                        inner.places.is_some(),
+                        inner.detached_bytes_in(&store),
+                    )
+                };
+                if !has_any {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                }
+                let retired = if has_places {
+                    if !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
+                        gap.set(true);
+                        return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                    }
+                    gap.set(false);
+                    ExecutorDomain::detach_idle_class_group(&*fam, &res, &ic.borrow(), &srv, Quiet(()))
+                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?
+                } else {
+                    gap.set(false);
+                    None
+                };
+                let cache = ic.borrow_mut().release();
+                res.release_idle_slots_now(cache, retired);
+                Ok(if freed > 0 {
+                    crate::memory::ledger::ReclaimOutcome::Reclaimed(freed)
+                } else {
+                    crate::memory::ledger::ReclaimOutcome::AtFloor
+                })
+            })
+        };
+        self.idle_class
+            .attach_reclaimers(device_store.clone(), make_gs_reclaimer(true), make_gs_reclaimer(false));
+
+        let make_drafter_reclaimer = |for_device: bool| {
+            let fam = Rc::downgrade(&self.family);
+            let res = Rc::downgrade(&self.resources);
+            let srv = Rc::downgrade(&self.served);
+            let head = self.head_component.weak();
+            let vision = self.vision_component.weak();
+            crate::memory::ledger::LocalReclaimer::new(move |_need, boundary| {
+                if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let (Some(fam), Some(res), Some(srv), Some(head)) =
+                    (fam.upgrade(), res.upgrade(), srv.upgrade(), head.upgrade())
+                else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                let vision = vision.upgrade();
+                reclaim_idle_optional(
+                    &*fam,
+                    &res,
+                    &srv,
+                    &head,
+                    vision.as_deref(),
+                    OptionalComponent::Drafter,
+                    ParkPolicy::PreferPark,
+                    for_device,
+                )
+            })
+        };
+        self.head_component.attach_reclaimers(
+            &device_store,
+            make_drafter_reclaimer(true),
+            make_drafter_reclaimer(false),
+        );
+
+        let make_vision_reclaimer = |for_device: bool| {
+            let fam = Rc::downgrade(&self.family);
+            let res = Rc::downgrade(&self.resources);
+            let srv = Rc::downgrade(&self.served);
+            let vision = self.vision_component.weak();
+            crate::memory::ledger::LocalReclaimer::new(move |_need, boundary| {
+                if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let (Some(fam), Some(res), Some(srv), Some(vision)) =
+                    (fam.upgrade(), res.upgrade(), srv.upgrade(), vision.upgrade())
+                else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                reclaim_idle_optional(
+                    &*fam,
+                    &res,
+                    &srv,
+                    &vision,
+                    None,
+                    OptionalComponent::Vision,
+                    ParkPolicy::ParkIfFreeHost,
+                    for_device,
+                )
+            })
+        };
+        self.vision_component.attach_reclaimers(
+            &device_store,
+            make_vision_reclaimer(true),
+            make_vision_reclaimer(false),
+        );
+
+        let make_spare_reclaimer = |class: crate::memory::ledger::PoolClass| {
+            let fam = Rc::downgrade(&self.family);
+            let res = Rc::downgrade(&self.resources);
+            let target = Rc::downgrade(&self.target_store);
+            let head = self.head_store.as_ref().map(Rc::downgrade);
+            let slabs = self.state_slabs.weak();
+            let pinned = Rc::downgrade(&self.queue_pinned);
+            crate::memory::ledger::LocalReclaimer::new(move |need, boundary| {
+                if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let (Some(fam), Some(res), Some(target), Some(slabs), Some(pinned)) = (
+                    fam.upgrade(),
+                    res.upgrade(),
+                    target.upgrade(),
+                    slabs.upgrade(),
+                    pinned.upgrade(),
+                ) else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                if pinned.get() || !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let pool = match class {
+                    crate::memory::ledger::PoolClass::HistoryState => Some(target.pool().clone()),
+                    crate::memory::ledger::PoolClass::RecurrentState => target.recurrent_pool().cloned(),
+                    _ => None,
+                };
+                let Some(pool) = pool else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                let head = head.as_ref().and_then(std::rc::Weak::upgrade);
+                let changes = res.ledgers().changes().clone();
+                let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
+                    let next = magnitude_state::NextSteps::default();
+                    let mut rel = target
+                        .shrink_by_pool(&next)
+                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                    if let Some(head) = &head {
+                        let h = head
+                            .shrink_by_pool(&next)
+                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                        rel.history += h.history;
+                        rel.recurrent += h.recurrent;
+                    }
+                    let slab_freed = match class {
+                        crate::memory::ledger::PoolClass::HistoryState => rel.history,
+                        crate::memory::ledger::PoolClass::RecurrentState => rel.recurrent,
+                        _ => 0,
+                    };
+                    let returned = pool
+                        .return_freed_sync(need.max(slab_freed))
+                        .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                    slabs.borrow_mut().shrink_cache(class, crate::memory::ledger::CacheKind::Spare, slab_freed);
+                    Ok(returned)
+                })?;
+                if returned > 0 {
+                    Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(returned))
+                } else if pool.releasing() {
+                    Ok(crate::memory::ledger::ReclaimOutcome::Pending)
+                } else {
+                    Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
+                }
+            })
+        };
+
+        let make_prefix_reclaimer = |class: crate::memory::ledger::PoolClass| {
+            let fam = Rc::downgrade(&self.family);
+            let res = Rc::downgrade(&self.resources);
+            let target = Rc::downgrade(&self.target_store);
+            let head = self.head_store.as_ref().map(Rc::downgrade);
+            let slabs = self.state_slabs.weak();
+            let pinned = Rc::downgrade(&self.queue_pinned);
+            let evictor = Rc::downgrade(&self.prefix_evictor);
+            crate::memory::ledger::LocalReclaimer::new(move |need, boundary| {
+                if boundary == crate::memory::ledger::ReliefBoundary::InFlight {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let (Some(fam), Some(res), Some(target), Some(slabs), Some(pinned), Some(evictor)) = (
+                    fam.upgrade(),
+                    res.upgrade(),
+                    target.upgrade(),
+                    slabs.upgrade(),
+                    pinned.upgrade(),
+                    evictor.upgrade(),
+                ) else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                if pinned.get() || !fam.expert_bank().is_none_or(|bank| bank.in_gap()) {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::Pending);
+                }
+                let Some(evict_one) = evictor.borrow().clone() else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                let pool = match class {
+                    crate::memory::ledger::PoolClass::HistoryState => Some(target.pool().clone()),
+                    crate::memory::ledger::PoolClass::RecurrentState => target.recurrent_pool().cloned(),
+                    _ => None,
+                };
+                let Some(pool) = pool else {
+                    return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
+                };
+                let head = head.as_ref().and_then(std::rc::Weak::upgrade);
+                let changes = res.ledgers().changes().clone();
+                let mut total_returned = 0u64;
+                while total_returned < need {
+                    if !(evict_one)() {
+                        break;
+                    }
+                    let returned = changes.change(|_| -> Result<u64, crate::memory::ledger::ReclaimError> {
+                        let next = magnitude_state::NextSteps::default();
+                        let mut rel = target
+                            .shrink_by_pool(&next)
+                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                        if let Some(head) = &head {
+                            let h = head
+                                .shrink_by_pool(&next)
+                                .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))?;
+                            rel.history += h.history;
+                            rel.recurrent += h.recurrent;
+                        }
+                        let slab_freed = match class {
+                            crate::memory::ledger::PoolClass::HistoryState => rel.history,
+                            crate::memory::ledger::PoolClass::RecurrentState => rel.recurrent,
+                            _ => 0,
+                        };
+                        slabs.borrow_mut().shrink_cache(class, crate::memory::ledger::CacheKind::Prefix, slab_freed);
+                        pool.return_freed_sync(need.saturating_sub(total_returned).max(slab_freed))
+                            .map_err(|error| crate::memory::ledger::ReclaimError::Invariant(error.to_string()))
+                    })?;
+                    total_returned = total_returned.saturating_add(returned);
+                }
+                if total_returned > 0 {
+                    Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(total_returned))
+                } else if pool.releasing() {
+                    Ok(crate::memory::ledger::ReclaimOutcome::Pending)
+                } else {
+                    Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
+                }
+            })
+        };
+
+        self.state_slabs.attach_reclaimers(
+            [
+                make_spare_reclaimer(crate::memory::ledger::PoolClass::HistoryState),
+                make_spare_reclaimer(crate::memory::ledger::PoolClass::RecurrentState),
+            ],
+            [
+                make_prefix_reclaimer(crate::memory::ledger::PoolClass::HistoryState),
+                make_prefix_reclaimer(crate::memory::ledger::PoolClass::RecurrentState),
+            ],
+        );
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    fn detach_reclaimers(&mut self) {
+        self.idle_class.detach_reclaimers();
+        self.head_component.detach_reclaimers();
+        self.vision_component.detach_reclaimers();
+        self.state_slabs.detach_reclaimers();
+    }
+
+    /// Register the scheduler's synchronous prefix evictor callback, invoked
+    /// by `PrefixReclaimer` on the owner thread during admission and idle
+    /// relief to evict one lowest-value unpinned prefix entry at a time.
+    pub fn register_prefix_evictor(&self, evictor: Rc<dyn Fn() -> bool>) {
+        *self.prefix_evictor.borrow_mut() = Some(evictor);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_ledgers(&mut self, ledgers: crate::memory::ledger::DeviceLedgers) {
+        self.detach_reclaimers();
+        Rc::get_mut(&mut self.resources)
+            .expect("test domain holds unique resources")
+            .set_test_ledgers(ledgers);
+        self.attach_reclaimers();
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(super) fn with_family_mut<R>(&mut self, f: impl FnOnce(&mut F) -> R) -> R {
+        self.detach_reclaimers();
+        let out = f(Rc::get_mut(&mut self.family).expect("test domain holds unique family"));
+        self.attach_reclaimers();
+        out
+    }
+
+    pub(super) fn sync_queue_pinned(&self) {
+        self.queue_pinned.set(!matches!(self.queue, queue::Queue::Empty));
     }
 
     pub fn resource_identity(&self) -> &ResourceDomainId {

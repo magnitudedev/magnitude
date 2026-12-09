@@ -118,10 +118,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             request.0
         );
         let needs_vision = !entry.images.is_empty();
-        // If an earlier relief pass took the idle drafter head on a discrete
-        // GPU, park it to host RAM before opening the new request so later
+        // If an earlier in-flight relief pass logically took the idle drafter
+        // head, park or unload it before opening the new request so later
         // restoration needs zero `head_upload_peak_bytes` staging.
-        let _ = self.try_park_idle_drafter();
+        if self.head_component.idle_taken() {
+            self.reclaim_taken_optional(OptionalComponent::Drafter);
+        }
         let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(rows);
         let changes = self.resources.ledgers().changes().clone();
         let mut reservation = changes

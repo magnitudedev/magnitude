@@ -815,7 +815,13 @@ fn every_claim_counts_the_supply() {
     assert!(ledger.covers(None, 1).is_err(), "what it took is held");
     drop(floor);
     let drafter_claim = commit(&ledger, 2 * GB);
-    let idle_drafter = ledger.change(|_| drafter_claim.into_cache(CacheKind::Drafter, Reclaim::Deferred));
+    let drafter_reclaimer = LocalReclaimer::new(|_, _| Ok(ReclaimOutcome::AtFloor));
+    let idle_drafter = ledger.change(|_| {
+        drafter_claim.into_cache(
+            CacheKind::Drafter,
+            Reclaim::Backed(Arc::downgrade(&drafter_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+    });
     ledger.read(ledger.sampled(clock.next()), Reading::host(&sample));
     assert_eq!(ledger.estimate().supply(), 11 * GB as i64, "idle cache reduces unknown-owner cold supply conservatively");
     assert_eq!(ledger.estimate().free(), 11 * GB);
@@ -1201,7 +1207,7 @@ fn a_loads_bank_is_charged_once_to_the_pool() {
     let others = TOTAL - FLOOR - ABOVE - AVAILABLE;
     read(&ledger, &mut clock, TOTAL, TOTAL - others, None);
     let floor = ledger.change(|keeping| ledger.claim(&keeping.claims(), Need::BankFloor { bytes: FLOOR })).expect("the floor fits");
-    let bank = ledger.cache(CacheKind::Bank, ABOVE, Reclaim::Deferred).expect("the slots above it fit");
+    let bank = ledger.cache(CacheKind::Bank, ABOVE, Reclaim::Unbacked).expect("the slots above it fit");
     // The import allocates the blocks; the next reading shows them.
     ledger.change(|_| pool.take(&pool.change(), FLOOR + ABOVE, Pageable)).expect("the holdings hold the blocks' granules");
     read(&ledger, &mut clock, TOTAL, AVAILABLE, None);
@@ -1226,7 +1232,7 @@ fn the_banks_room_holds_no_spare_of_the_state_pool() {
     let others = TOTAL - FLOOR - ABOVE - STATE_SPARE - AVAILABLE;
     read(&ledger, &mut clock, TOTAL, TOTAL - others, None);
     let _floor = ledger.change(|keeping| ledger.claim(&keeping.claims(), Need::BankFloor { bytes: FLOOR })).expect("the floor fits");
-    let _bank = ledger.cache(CacheKind::Bank, ABOVE, Reclaim::Deferred).expect("the slots above it fit");
+    let _bank = ledger.cache(CacheKind::Bank, ABOVE, Reclaim::Unbacked).expect("the slots above it fit");
     ledger.change(|_| pools.records.take(&pools.records.change(), FLOOR + ABOVE, Pageable)).expect("the records pool holds the slots");
     ledger.change(|_| pools.state.take(&pools.state.change(), STATE_SPARE, Pageable)).expect("the state pool holds a spare block");
     read(&ledger, &mut clock, TOTAL, AVAILABLE, None);
@@ -1285,7 +1291,7 @@ fn a_claim_allocates_taken_cache_only_as_its_holder_frees_it() {
     let mut clock = Clock::new();
     read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
     let _weights = commit(&ledger, 20 * GB);
-    let bank = ledger.cached_with(CacheKind::Bank, 40 * GB, Reclaim::Deferred).expect("free room");
+    let bank = ledger.cached_with(CacheKind::Bank, 40 * GB, Reclaim::Unbacked).expect("free room");
     read(&ledger, &mut clock, 64 * GB, 4 * GB, None);
     assert!(held(&ledger, 10 * GB).is_err(), "deferred cache is not admitted without physical free");
     let plan = ledger.plan_relief(6 * GB, Relief::CacheOnly, crate::memory::ledger::Frees::Room).expect("bank covers 6 GB");
@@ -1315,7 +1321,7 @@ fn a_shortages_yield_is_free_only_once_freed() {
     let mut clock = Clock::new();
     read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
     let _weights = commit(&ledger, 40 * GB);
-    let bank = ledger.cached_with(CacheKind::Bank, 20 * GB, Reclaim::Deferred).expect("free room");
+    let bank = ledger.cached_with(CacheKind::Bank, 20 * GB, Reclaim::Unbacked).expect("free room");
     assert_eq!(ledger.estimate().free(), 4 * GB);
     let plan = ledger.plan_relief(8 * GB, Relief::CacheOnly, crate::memory::ledger::Frees::Room).expect("the bank covers it");
     assert_eq!(ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle)).yielded, 8 * GB);
@@ -1355,7 +1361,7 @@ fn a_dropped_bank_leaves_spare_granules_until_the_pool_frees_them() {
     let (_scope, ledger, pool) = host();
     let mut clock = Clock::new();
     read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
-    let bank = ledger.cached_with(CacheKind::Bank, 64 * GB, Reclaim::Deferred).expect("free room");
+    let bank = ledger.cached_with(CacheKind::Bank, 64 * GB, Reclaim::Unbacked).expect("free room");
     let plan = ledger.plan_relief(8 * GB, Relief::CacheOnly, crate::memory::ledger::Frees::Room).expect("the bank covers 8 GB");
     assert_eq!(ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle)).yielded, 8 * GB);
     drop(bank);
@@ -1380,7 +1386,7 @@ fn a_backing_holds_its_bytes_and_the_pool_allocates_them() {
     ledger.change(|_| pool.take(&pool.change(), 3 * GB, Pageable)).expect("the backing holds the block's granules");
     assert_eq!((ledger.estimate().allocated(), ledger.estimate().free(), backing.allocated_bytes()), (3 * GB, 56 * GB, 0));
     ledger.change(|_| pool.take(&pool.change(), 2 * GB, Pageable)).expect("the backing holds the block's granules");
-    let cache = backing.into_backed_cache(CacheKind::Bank, Reclaim::Deferred);
+    let cache = backing.into_backed_cache(CacheKind::Bank, Reclaim::Unbacked);
     let snapshot = ledger.estimate();
     assert_eq!((cache.bytes(), snapshot.allocated(), snapshot.cache_of(CacheKind::Bank), snapshot.free()), (8 * GB, 5 * GB, 8 * GB, 56 * GB));
 }
@@ -1637,17 +1643,19 @@ fn a_change_keeps_cache_whole_or_not_at_all() {
     let (_scope, ledger, _pool) = host();
     let mut clock = Clock::new();
     read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
-    let weights = ledger.cached_with(CacheKind::Drafter, 4 * GB, Reclaim::Deferred).expect("room");
+    let noop_reclaimer = LocalReclaimer::new(|_, _| Ok(ReclaimOutcome::AtFloor));
+    let backed = || Reclaim::Backed(Arc::downgrade(&noop_reclaimer) as std::sync::Weak<dyn CacheReclaimer>);
+    let weights = ledger.cached_with(CacheKind::Drafter, 4 * GB, backed()).expect("room");
     let active = ledger.change(|keeping| keeping.keep(vec![weights], CommittedKind::Component)).ok().expect("whole");
     assert_eq!((ledger.estimate().committed(), ledger.estimate().cache()), (4 * GB, 0));
-    let weights = active.into_iter().next().expect("one claim").into_cache(CacheKind::Drafter, Reclaim::Deferred);
+    let weights = active.into_iter().next().expect("one claim").into_cache(CacheKind::Drafter, backed());
     weights.value(Value::per_byte(2.0, NonZeroU64::new(4 * GB).unwrap()));
-    let binding = ledger.cached_with(CacheKind::Drafter, GB, Reclaim::Deferred).expect("room");
+    let binding = ledger.cached_with(CacheKind::Drafter, GB, backed()).expect("room");
     let rest = ledger.cached(CacheKind::Bank, 59 * GB).expect("room");
     rest.value(Value::per_byte(1.0, NonZeroU64::new(59 * GB).unwrap()));
-    // The binding, worth least, yields first to relief.
+    // The binding, worth least, yields first to in-flight logical relief.
     let plan = ledger.plan_relief(GB / 2, Relief::CacheOnly, crate::memory::ledger::Frees::Room).expect("binding covers 0.5 GB");
-    assert_eq!(ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle)).yielded, GB / 2);
+    assert_eq!(ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight)).yielded, GB / 2);
     let before = ledger.estimate();
     let kept = ledger.change(|keeping| keeping.keep(vec![weights, binding], CommittedKind::Component));
     let cached = kept.err().expect("the binding was taken in part");
@@ -1666,9 +1674,9 @@ fn relief_cache_excluding_skips_required_optional_components() {
     let (_scope, ledger, _pool) = host();
     let mut clock = Clock::new();
     read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
-    let drafter = ledger.cached_with(CacheKind::Drafter, 4 * GB, Reclaim::Deferred).expect("drafter fits");
+    let drafter = ledger.cache(CacheKind::Drafter, 4 * GB, Reclaim::Unbacked).expect("drafter fits");
     drafter.value(Value::per_byte(0.1, NonZeroU64::new(4 * GB).unwrap()));
-    let bank = ledger.cached_with(CacheKind::Bank, 8 * GB, Reclaim::Deferred).expect("bank fits");
+    let bank = ledger.cache(CacheKind::Bank, 8 * GB, Reclaim::Unbacked).expect("bank fits");
     bank.value(Value::per_byte(10.0, NonZeroU64::new(8 * GB).unwrap()));
 
     let plan = ledger
@@ -1703,7 +1711,7 @@ fn relief_cache_and_requests_excluding_skips_excluded_kind_and_preempts_requests
     let page = second.bytes();
     assert!(page > 0);
     let graph_slots = ledger
-        .cached_with(CacheKind::GraphSlots, 4 * GB, Reclaim::Deferred)
+        .cache(CacheKind::GraphSlots, 4 * GB, Reclaim::Unbacked)
         .expect("graph slots");
     graph_slots.value(Value::NONE);
 
@@ -1750,7 +1758,7 @@ fn one_charged_allocation_counts_once() {
     let (_scope, ledger, pool) = host();
     let mut clock = Clock::new();
     read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
-    let _bank = ledger.cache(CacheKind::Bank, 4 * GB, Reclaim::Deferred).expect("room");
+    let _bank = ledger.cache(CacheKind::Bank, 4 * GB, Reclaim::Unbacked).expect("room");
     let claim = held(&ledger, 2 * GB).expect("room");
     let recorded = ledger.estimate();
     assert_eq!((recorded.allocated(), recorded.cache() + recorded.committed()), (0, 6 * GB), "recorded, held, none allocated");
@@ -2191,16 +2199,16 @@ fn admit_or_reclaim_frees_bank_cache_before_handing_out_claim_and_backing() {
         calls: AtomicU64,
     }
     impl CacheReclaimer for FakeBankReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut guard = self.cached.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let has = cached.bytes();
             let free = has.min(need);
             if free == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             }
             if free == has {
                 drop(guard.take());
@@ -2208,7 +2216,7 @@ fn admit_or_reclaim_frees_bank_cache_before_handing_out_claim_and_backing() {
                 drop(cached.split(free, CacheKind::Bank));
             }
             self.pool.freed(&self.pool.change(), free, seismic::memory::Wiring::Pageable);
-            Ok(free)
+            Ok(ReclaimOutcome::Reclaimed(free))
         }
     }
 
@@ -2251,9 +2259,9 @@ fn admit_or_reclaim_frees_bank_cache_before_handing_out_claim_and_backing() {
 fn admit_or_reclaim_returns_short_when_reclaimer_hits_floor() {
     struct FloorReclaimer(AtomicU64);
     impl CacheReclaimer for FloorReclaimer {
-        fn reclaim(&self, _need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, _need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            Err(ReclaimError::AtFloor)
+            Ok(ReclaimOutcome::AtFloor)
         }
     }
 
@@ -2283,7 +2291,7 @@ fn admit_or_reclaim_returns_short_when_reclaimer_hits_floor() {
 fn admit_or_reclaim_panics_on_reclaimer_invariant_violation() {
     struct BrokenReclaimer;
     impl CacheReclaimer for BrokenReclaimer {
-        fn reclaim(&self, _need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, _need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             Err(ReclaimError::Invariant("synthetic device shrink failure".to_string()))
         }
     }
@@ -2313,16 +2321,16 @@ fn admit_or_reclaim_over_budget_reclaims_full_deficit_in_one_call_or_fails_fast(
         needs: Mutex<Vec<u64>>,
     }
     impl CacheReclaimer for RecordingReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             self.needs.lock().unwrap().push(need);
             let mut guard = self.cached.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let has = cached.bytes();
             let free = has.min(need);
             if free == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             }
             if free == has {
                 drop(guard.take());
@@ -2330,7 +2338,7 @@ fn admit_or_reclaim_over_budget_reclaims_full_deficit_in_one_call_or_fails_fast(
                 drop(cached.split(free, CacheKind::Bank));
             }
             self.pool.freed(&self.pool.change(), free, seismic::memory::Wiring::Pageable);
-            Ok(free)
+            Ok(ReclaimOutcome::Reclaimed(free))
         }
     }
 
@@ -2395,10 +2403,10 @@ fn unreturned_pool_bytes_cannot_mint_claim_without_physical_return() {
         freed: AtomicU64,
     }
     impl CacheReclaimer for FakePoolReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             self.pool.freed(&self.pool.change(), need, Pageable);
             self.freed.fetch_add(need, Ordering::Relaxed);
-            Ok(need)
+            Ok(ReclaimOutcome::Reclaimed(need))
         }
     }
 
@@ -2473,8 +2481,8 @@ fn relief_skips_at_floor_pool_and_reclaims_bank_synchronously() {
     ledger.change(|_| pools.state.take(&pools.state.change(), 1 * GB, Pageable)).expect("state pool fits");
     struct FloorPool;
     impl CacheReclaimer for FloorPool {
-        fn reclaim(&self, _need: u64) -> Result<u64, ReclaimError> {
-            Err(ReclaimError::AtFloor)
+        fn reclaim(&self, _need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+            Ok(ReclaimOutcome::AtFloor)
         }
     }
     ledger.register_pool_reclaimer(PoolClass::HistoryState, Arc::new(FloorPool));
@@ -2486,10 +2494,10 @@ fn relief_skips_at_floor_pool_and_reclaims_bank_synchronously() {
         piece: std::sync::Mutex<Option<Cached>>,
     }
     impl CacheReclaimer for BankReclaim {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             let mut guard = self.piece.lock().unwrap();
             let Some(cached) = guard.take() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let bytes = cached.bytes();
             let cut = bytes.min(need);
@@ -2497,7 +2505,7 @@ fn relief_skips_at_floor_pool_and_reclaims_bank_synchronously() {
                 drop(cached);
                 self.pool.freed(&self.pool.change(), bytes, Pageable);
             });
-            Ok(cut)
+            Ok(ReclaimOutcome::Reclaimed(cut))
         }
     }
     let bank_claim = ledger
@@ -2550,16 +2558,16 @@ fn measurement_grant_reclaims_bank_cache_and_refuses_shortfall_without_draining(
         calls: AtomicU64,
     }
     impl CacheReclaimer for FakeBankReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut guard = self.cached.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let has = cached.bytes();
             let free = has.min(need);
             if free == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             }
             if free == has {
                 drop(guard.take());
@@ -2567,17 +2575,32 @@ fn measurement_grant_reclaims_bank_cache_and_refuses_shortfall_without_draining(
                 drop(cached.split(free, CacheKind::Bank));
             }
             self.pool.freed(&self.pool.change(), free, Pageable);
-            Ok(free)
+            Ok(ReclaimOutcome::Reclaimed(free))
         }
     }
 
     let (_scope, ledger, pools) = host();
     let mut clock = Clock::new();
-    // 12 GB available: 2 GB committed weights, 2 GB deferred Prefix cache,
-    // 8 GB backed Bank cache (0 free, 0 allocatable).
+    // 12 GB available: 2 GB committed weights, 2 GB high-value Prefix cache
+    // (backed by a floor reclaimer simulating pinned prefix slabs), and 8 GB
+    // lower-value backed Bank cache (0 free, 0 allocatable).
     read(&ledger, &mut clock, 64 * GB, 12 * GB, Some(64 * GB));
     let _weights = commit(&ledger, 2 * GB);
-    let _deferred_prefix = ledger.cached_with(CacheKind::Prefix, 2 * GB, Reclaim::Deferred).expect("prefix fits");
+    struct PinnedPrefixReclaimer;
+    impl CacheReclaimer for PinnedPrefixReclaimer {
+        fn reclaim(&self, _need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+            Ok(ReclaimOutcome::AtFloor)
+        }
+    }
+    let pinned_prefix = Arc::new(PinnedPrefixReclaimer);
+    let prefix = ledger
+        .cached_with(
+            CacheKind::Prefix,
+            2 * GB,
+            Reclaim::Backed(Arc::downgrade(&pinned_prefix) as Weak<dyn CacheReclaimer>),
+        )
+        .expect("prefix fits");
+    prefix.value(Value::per_byte(100.0, NonZeroU64::new(2 * GB).unwrap()));
 
     let reclaimer = Arc::new(FakeBankReclaimer {
         cached: Mutex::new(None),
@@ -2587,41 +2610,42 @@ fn measurement_grant_reclaims_bank_cache_and_refuses_shortfall_without_draining(
     let bank_cache = ledger
         .cached_with(CacheKind::Bank, 8 * GB, Reclaim::Backed(Arc::downgrade(&reclaimer) as Weak<dyn CacheReclaimer>))
         .expect("bank cache fits");
+    bank_cache.value(Value::per_byte(1.0, NonZeroU64::new(8 * GB).unwrap()));
     *reclaimer.cached.lock().unwrap() = Some(bank_cache);
     assert_eq!(ledger.estimate().allocatable(), 0, "all 12 GB allocated");
     assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), 8 * GB);
 
-    // 1. `PAST` room probe exceeds reclaimable room (8 GB) -> Err(Short) without
-    //    invoking the reclaimer or draining the bank; `PAST - over == 8 GB`.
+    // 1. `PAST` room probe exceeds reclaimable room (10 GB = 8 GB bank + 2 GB prefix)
+    //    -> Err(Short) without invoking the reclaimer or draining the bank.
     const PAST: u64 = u64::MAX / 4;
     let probe = ledger
         .change(|keeping| ledger.grant(&keeping.claims(), GrantRole::Measurement, PAST))
         .err()
         .expect("PAST probe must be refused");
-    assert_eq!(PAST - probe.over, 8 * GB, "room equals reclaimable bank cache (deferred prefix excluded)");
+    assert_eq!(PAST - probe.over, 10 * GB, "room equals total backed cache");
     assert_eq!(reclaimer.calls.load(Ordering::Relaxed), 0, "PAST probe must not drain the bank");
     assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), 8 * GB);
 
-    // 2. Requesting 9 GB (exceeds 8 GB reclaimable bank; deferred prefix is not
-    //    reclaimable without freeing backing) -> Err(Short { over: 1 GB }), 0 calls.
+    // 2. Requesting 11 GB (exceeds 10 GB total cache) -> Err(Short { over: 1 GB }), 0 calls.
     let short = ledger
-        .change(|keeping| ledger.grant(&keeping.claims(), GrantRole::Measurement, 9 * GB))
+        .change(|keeping| ledger.grant(&keeping.claims(), GrantRole::Measurement, 11 * GB))
         .err()
         .expect("exceeds reclaimable room");
-    assert_eq!(short.over, 1 * GB);
+    assert_eq!(short.over, GB);
     assert_eq!(reclaimer.calls.load(Ordering::Relaxed), 0, "shortfall must not drain the bank");
-    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 2 * GB, "deferred prefix untouched");
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 2 * GB, "higher-value prefix untouched");
 
-    // 3. Requesting 5 GB synchronously reclaims 5 GB of Bank cache before admitting.
+    // 3. Requesting 5 GB synchronously reclaims 5 GB of lower-value Bank cache first,
+    //    leaving higher-value Prefix completely untouched.
     let grant = ledger
         .change(|keeping| ledger.grant(&keeping.claims(), GrantRole::Measurement, 5 * GB))
         .expect("measurement grant reclaims bank cache");
     assert!(reclaimer.calls.load(Ordering::Relaxed) >= 1, "reclaimer was invoked");
     assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), 3 * GB, "bank shrunk by 5 GB");
-    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 2 * GB, "deferred prefix untouched");
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 2 * GB, "higher-value prefix untouched");
     assert_eq!(ledger.estimate().committed(), 7 * GB, "2 GB weights + 5 GB measurement grant");
     assert!(ledger.estimate().allocatable() >= 5 * GB, "5 GB physically freed for measurement process");
-    drop(grant);
+    drop((grant, prefix));
 }
 
 /// A `CommittedKind::Measurement` claim synchronously reclaims backed bank
@@ -2643,15 +2667,15 @@ fn measurement_claim_reclaims_bank_and_reuses_peak_reservation_across_points() {
         reclaimed: AtomicU64,
     }
     impl CacheReclaimer for FakeBankReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             let mut guard = self.cached.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let current = cached.bytes();
             let drop_bytes = current.min(need);
             if drop_bytes == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             }
             if drop_bytes == current {
                 drop(guard.take());
@@ -2660,7 +2684,7 @@ fn measurement_claim_reclaims_bank_and_reuses_peak_reservation_across_points() {
             }
             self.pool.freed(&self.pool.change(), drop_bytes, Pageable);
             self.reclaimed.fetch_add(drop_bytes, Ordering::Relaxed);
-            Ok(drop_bytes)
+            Ok(ReclaimOutcome::Reclaimed(drop_bytes))
         }
     }
 
@@ -3781,7 +3805,7 @@ fn in_flight_relief_defers_backed_reclaimer_and_idle_reclaims_synchronously() {
     }
 
     impl CacheReclaimer for GuardedBankReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             assert!(
                 !self.in_flight.load(Ordering::Acquire),
                 "Reclaim::Backed must never be invoked at ReliefBoundary::InFlight"
@@ -3789,18 +3813,18 @@ fn in_flight_relief_defers_backed_reclaimer_and_idle_reclaims_synchronously() {
             self.calls.fetch_add(1, Ordering::AcqRel);
             let mut guard = self.piece.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let cut = cached.bytes().min(need);
             if cut == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             }
             let split = cached.split(cut, CacheKind::Bank);
             self.ledger.change(|_| {
                 drop(split);
                 self.pool.freed(&self.pool.change(), cut, Pageable);
             });
-            Ok(cut)
+            Ok(ReclaimOutcome::Reclaimed(cut))
         }
     }
 
@@ -3997,7 +4021,7 @@ fn reclaim_backed_at_in_flight_boundary_never_invokes_reclaimer() {
 
     struct PanicIfCalled(Arc<AtomicUsize>);
     impl CacheReclaimer for PanicIfCalled {
-        fn reclaim(&self, _need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, _need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             self.0.fetch_add(1, Ordering::AcqRel);
             panic!("Reclaim::Backed must never be invoked at ReliefBoundary::InFlight");
         }
@@ -4019,7 +4043,7 @@ fn reclaim_backed_at_in_flight_boundary_never_invokes_reclaimer() {
     let bank_cache = ledger.change(|_| bank_claim.into_backed_cache(CacheKind::Bank, Reclaim::Backed(weak)));
 
     assert_eq!(
-        ledger.reclaim_backed(2 * GB, ReliefBoundary::InFlight),
+        ledger.reclaim(2 * GB, ReliefBoundary::InFlight),
         0,
         "InFlight boundary must return 0 without invoking backed reclaimers"
     );
@@ -4041,11 +4065,11 @@ fn reclaim_until_terminates_in_bounded_steps_when_reclaimer_makes_no_progress() 
 
     struct StalledReclaimer(Arc<AtomicUsize>);
     impl CacheReclaimer for StalledReclaimer {
-        fn reclaim(&self, _need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, _need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             let n = self.0.fetch_add(1, Ordering::AcqRel) + 1;
             assert!(n <= 2, "reclaim_until exceeded bounded step budget ({n} calls)");
             // Pretend 1 byte was freed without updating ledger holdings or pool.
-            Ok(1)
+            Ok(ReclaimOutcome::Reclaimed(1))
         }
     }
 
@@ -4215,10 +4239,10 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
         reclaimed: Mutex<u64>,
     }
     impl super::CacheReclaimer for TestBankReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, super::ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, super::ReclaimError> {
             let mut guard = self.bank.lock().unwrap();
             let Some(bank) = guard.take() else {
-                return Err(super::ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let freed = bank.bytes();
             self.ledger.change(|_| {
@@ -4228,7 +4252,7 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
             });
             *self.reclaimed.lock().unwrap() += freed;
             assert!(freed >= need);
-            Ok(freed)
+            Ok(ReclaimOutcome::Reclaimed(freed))
         }
     }
 
@@ -4774,8 +4798,13 @@ fn records_backing_and_restore_enforce_bank_budget_and_pinned_budget() {
     let bank = ledger
         .cache(CacheKind::Bank, bank_bytes, Reclaim::Unbacked)
         .expect("bank cache fits");
+    let pinned_prefix = LocalReclaimer::new(|_need, _boundary| Ok(ReclaimOutcome::AtFloor));
     let prefix = ledger
-        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Deferred)
+        .cache(
+            CacheKind::Prefix,
+            prefix_bytes,
+            Reclaim::Backed(Arc::downgrade(&pinned_prefix) as std::sync::Weak<dyn CacheReclaimer>),
+        )
         .expect("prefix cache fits");
     bank.value(Value::per_byte(10.0, NonZeroU64::new(bank_bytes).unwrap()));
     prefix.value(Value::per_byte(0.01, NonZeroU64::new(prefix_bytes).unwrap()));
@@ -4820,7 +4849,7 @@ fn records_backing_and_restore_enforce_bank_budget_and_pinned_budget() {
         .cache(CacheKind::Bank, bank_budget - committed_bytes, Reclaim::Unbacked)
         .expect("full bank fits bank_budget");
     let _over_prefix = ledger
-        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Deferred)
+        .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
         .expect("prefix fits inside budget - bank_budget");
     let over_est = ledger.estimate();
     assert_eq!(
@@ -4896,7 +4925,13 @@ fn component_claim_restore_reserve_reclaims_bank_cache_after_idle_round_trip() {
     claim.fit_allocated();
     assert_eq!(claim.reserved_floor(), 0);
     assert_eq!(claim.bytes(), ALLOC);
-    let idle = ledger.change(|_| claim.into_cache(CacheKind::Drafter, super::Reclaim::Deferred));
+    let drafter_reclaimer = LocalReclaimer::new(|_, _| Ok(ReclaimOutcome::AtFloor));
+    let idle = ledger.change(|_| {
+        claim.into_cache(
+            CacheKind::Drafter,
+            super::Reclaim::Backed(Arc::downgrade(&drafter_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+    });
     assert_eq!(ledger.estimate().cache_of(CacheKind::Drafter), ALLOC);
     assert_eq!(ledger.estimate().free(), BUDGET - ALLOC);
 
@@ -4986,14 +5021,14 @@ fn split_state_pools_track_independent_spare_without_own_spare_workaround() {
         pool: Arc<dyn seismic::memory::Entry>,
     }
     impl CacheReclaimer for BankReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
             let mut guard = self.cached.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             };
             let take = need.min(cached.bytes());
             if take == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(ReclaimOutcome::AtFloor);
             }
             if take == cached.bytes() {
                 *guard = None;
@@ -5001,7 +5036,7 @@ fn split_state_pools_track_independent_spare_without_own_spare_workaround() {
                 drop(cached.split(take, CacheKind::Bank));
             }
             self.pool.freed(&self.pool.change(), take, Pageable);
-            Ok(take)
+            Ok(ReclaimOutcome::Reclaimed(take))
         }
     }
     let bank_bytes = BUDGET - HISTORY_BLOCK - RECURRENT_BLOCK;
@@ -5060,7 +5095,7 @@ fn split_state_pools_track_independent_spare_without_own_spare_workaround() {
 
     // 4. Releasing a RecurrentState cache entry marks ONLY RecurrentState releasing,
     //    leaving HistoryState releasing at 0.
-    let rec_prefix = ledger.change(|_| rec_backing.into_cache(CacheKind::Prefix, super::Reclaim::Deferred));
+    let rec_prefix = ledger.change(|_| rec_backing.into_cache(CacheKind::Prefix, super::Reclaim::Unbacked));
     let plan = ledger
         .plan_relief(RECURRENT_BLOCK, Relief::CacheExcluding(&[CacheKind::Bank]), Frees::RequestState)
         .expect("relief plans RecurrentState prefix");
@@ -5209,7 +5244,7 @@ fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
 
     // Prefix cache cannot grow past immediate supply into `cold_reclaimable`.
     assert!(
-        ledger.cache(CacheKind::Prefix, expected_immediate + MIB, Reclaim::Deferred).is_err(),
+        ledger.cache(CacheKind::Prefix, expected_immediate + MIB, Reclaim::Unbacked).is_err(),
         "Prefix cache must not grow into cold_reclaimable on wired Metal"
     );
     // Bank cache cannot grow past immediate supply into `cold_reclaimable`.
@@ -5220,13 +5255,13 @@ fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
     // Both fit cleanly within immediate supply, after which elastic caches stop
     // while mandatory Load can still admit into `cold_reclaimable`.
     let prefix = ledger
-        .cache(CacheKind::Prefix, GB, Reclaim::Deferred)
+        .cache(CacheKind::Prefix, GB, Reclaim::Unbacked)
         .expect("Prefix cache fits within immediate supply");
     let bank = ledger
         .cache(CacheKind::Bank, GB, Reclaim::Unbacked)
         .expect("Bank cache fits within remaining immediate supply");
     assert_eq!(ledger.estimate().elastic_immediate_free(), 0);
-    assert!(ledger.cache(CacheKind::Prefix, MIB, Reclaim::Deferred).is_err());
+    assert!(ledger.cache(CacheKind::Prefix, MIB, Reclaim::Unbacked).is_err());
     let _load = commit(&ledger, GB);
     drop(bank);
     drop(prefix);
@@ -5362,5 +5397,176 @@ fn shared_host_ram_cross_rank_reclaim_orders_by_value() {
         drop(upload);
         drop(bank0);
         drop(bank1);
+    });
+}
+
+/// Pillar 2 (uniform synchronous `Reclaim` across all caches):
+/// All caches (`GraphSlots`, `Prefix`, `Drafter`, `Vision`, `Bank`, `Spare`)
+/// sit behind `LocalReclaimer` / `CacheReclaimer`, so `claim_at` reclaims them
+/// strictly in ascending `Value` order with zero `"0 available"` `Short` while
+/// evictable caches exist.
+#[test]
+fn uniform_synchronous_reclaim_orders_all_caches_by_value_without_zero_available_short() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (_scope, ledger, pools) = host();
+    let mut clock = Clock::new();
+    // 6 GiB total budget filled 100% by 6 distinct cache kinds (1 GiB each),
+    // leaving 0 free and 0 allocatable.
+    read(&ledger, &mut clock, 16 * GB, 6 * GB, None);
+
+    let order: Rc<RefCell<Vec<CacheKind>>> = Rc::new(RefCell::new(Vec::new()));
+    let make_entry = |kind: CacheKind, value_s: Option<f64>, entry: Option<Arc<dyn seismic::memory::Entry>>| {
+        let slot: Rc<RefCell<Option<Cached>>> = Rc::new(RefCell::new(None));
+        let slot_cb = Rc::clone(&slot);
+        let order_cb = Rc::clone(&order);
+        let ledger_cb = ledger.clone();
+        let reclaimer = LocalReclaimer::new(move |_need, boundary| {
+            assert_ne!(boundary, ReliefBoundary::InFlight);
+            let Some(cached) = slot_cb.borrow_mut().take() else {
+                return Ok(ReclaimOutcome::AtFloor);
+            };
+            let bytes = cached.bytes();
+            order_cb.borrow_mut().push(kind);
+            ledger_cb.change(|_| {
+                if let Some(pool_entry) = &entry {
+                    pool_entry.freed(&pool_entry.change(), bytes, Pageable);
+                } else {
+                    cached.entry().freed(&cached.entry().change(), bytes, Pageable);
+                }
+                drop(cached);
+            });
+            Ok(ReclaimOutcome::Reclaimed(bytes))
+        });
+        let cached = ledger
+            .cached_with(
+                kind,
+                GB,
+                Reclaim::Backed(Arc::downgrade(&reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+            )
+            .expect("1 GiB cache entry fits");
+        if let Some(v) = value_s {
+            cached.value(Value::per_byte(v, NonZeroU64::new(GB).unwrap()));
+        }
+        *slot.borrow_mut() = Some(cached);
+        (reclaimer, slot)
+    };
+
+    // Assign deliberately shuffled values so reclamation order proves `Value`
+    // governs over `CacheKind` discriminant (with unvalued `Spare` first):
+    //   Spare (NONE) < Vision (1.0) < Prefix (2.0) < GraphSlots (3.0) < Drafter (4.0) < Bank (5.0)
+    let _vision = make_entry(CacheKind::Vision, Some(1.0), None);
+    let _prefix = make_entry(CacheKind::Prefix, Some(2.0), Some(pools.state.clone()));
+    let _graph_slots = make_entry(CacheKind::GraphSlots, Some(3.0), None);
+    let _drafter = make_entry(CacheKind::Drafter, Some(4.0), None);
+    let _bank = make_entry(CacheKind::Bank, Some(5.0), Some(pools.records.clone()));
+    let _spare = make_entry(CacheKind::Spare, None, Some(pools.state.clone()));
+
+    assert_eq!(ledger.estimate().free(), 0);
+    assert_eq!(ledger.estimate().allocatable(), 0);
+
+    // A 5 GiB committed claim must reclaim Spare, Vision, Prefix, GraphSlots, Drafter
+    // in exact `Value` order and leave Bank intact — never failing with Short.
+    let claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Component, 5 * GB))
+        .expect("5 GiB claim synchronously reclaims 5 lowest-value caches without Short");
+    assert_eq!(
+        *order.borrow(),
+        vec![CacheKind::Spare, CacheKind::Vision, CacheKind::Prefix, CacheKind::GraphSlots, CacheKind::Drafter],
+        "uniform synchronous reclaim must strictly follow ascending Value across all cache kinds"
+    );
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), GB);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Spare), 0);
+    assert!(ledger.estimate().allocatable() >= 5 * GB);
+
+    drop(claim);
+}
+
+/// Pillar 2: `ReclaimOutcome::Pending` propagates cleanly without spinning and
+/// falls through to the next lower-priority cache candidate; `LocalReclaimer`
+/// revokes cleanly and refuses off-thread invocation.
+#[test]
+fn reclaim_outcome_pending_falls_through_and_local_reclaimer_revokes_safely() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (_scope, ledger, pools) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 8 * GB, 4 * GB, None);
+
+    // 2 GiB low-value GraphSlots returning `Pending` (e.g. awaiting quiet gap)
+    // + 2 GiB higher-value Bank that can reclaim synchronously now.
+    let pending_calls = Rc::new(std::cell::Cell::new(0usize));
+    let pending_calls_cb = Rc::clone(&pending_calls);
+    let pending_reclaimer = LocalReclaimer::new(move |_need, _boundary| {
+        pending_calls_cb.set(pending_calls_cb.get() + 1);
+        Ok(ReclaimOutcome::Pending)
+    });
+    let gs = ledger
+        .cached_with(
+            CacheKind::GraphSlots,
+            2 * GB,
+            Reclaim::Backed(Arc::downgrade(&pending_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("graph slots fit");
+    gs.value(Value::per_byte(1.0, NonZeroU64::new(2 * GB).unwrap()));
+
+    let bank_slot: Rc<RefCell<Option<Cached>>> = Rc::new(RefCell::new(None));
+    let bank_slot_cb = Rc::clone(&bank_slot);
+    let bank_ledger = ledger.clone();
+    let records_pool = pools.records.clone();
+    let bank_reclaimer = LocalReclaimer::new(move |_need, _boundary| {
+        let Some(cached) = bank_slot_cb.borrow_mut().take() else {
+            return Ok(ReclaimOutcome::AtFloor);
+        };
+        let bytes = cached.bytes();
+        bank_ledger.change(|_| {
+            records_pool.freed(&records_pool.change(), bytes, Pageable);
+            drop(cached);
+        });
+        Ok(ReclaimOutcome::Reclaimed(bytes))
+    });
+    let bank = ledger
+        .cached_with(
+            CacheKind::Bank,
+            2 * GB,
+            Reclaim::Backed(Arc::downgrade(&bank_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("bank fits");
+    bank.value(Value::per_byte(10.0, NonZeroU64::new(2 * GB).unwrap()));
+    *bank_slot.borrow_mut() = Some(bank);
+
+    // 1. `claim_at` hits `Pending` on GraphSlots (once, no spin), marks it
+    //    exhausted, and falls through to synchronously reclaim Bank.
+    let claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Component, 2 * GB))
+        .expect("falls through past Pending GraphSlots to Bank");
+    assert_eq!(pending_calls.get(), 1, "Pending reclaimer must be called once, never spun");
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), 0);
+    drop(claim);
+
+    // 2. `execute` sets `owed.pending == true` when a reclaimer returns `Pending`.
+    let plan = ledger
+        .plan_relief(GB, Relief::CacheOnly, Frees::Room)
+        .expect("GraphSlots covers relief");
+    let owed = ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+    assert!(owed.pending, "Owed::pending must record Pending reclaim outcome");
+    assert_eq!(owed.reclaimed, 0);
+    assert!(!owed.exhausted.is_empty());
+
+    // 3. Cross-thread invocation and revocation return `AtFloor` safely without panicking.
+    let cross_thread = Arc::clone(&pending_reclaimer);
+    let outcome = std::thread::spawn(move || cross_thread.reclaim(GB, ReliefBoundary::Idle))
+        .join()
+        .expect("thread finishes");
+    assert_eq!(outcome, Ok(ReclaimOutcome::AtFloor));
+
+    pending_reclaimer.revoke();
+    assert_eq!(pending_reclaimer.reclaim(GB, ReliefBoundary::Idle), Ok(ReclaimOutcome::AtFloor));
+
+    ledger.change(|_| {
+        gs.entry().freed(&gs.entry().change(), 2 * GB, Pageable);
+        drop(gs);
     });
 }

@@ -625,7 +625,7 @@ fn no_chain_opens_behind_a_group_its_round_follows() {
 fn a_waiting_group_of_one_plans_no_chunk_behind() {
     let (mut domain, _) = chain_fixture();
     for (waiting, planned) in [(1, 0), (2, 1), (3, 2)] {
-        domain.family.waiting = waiting;
+        domain.with_family_mut(|f| f.waiting = waiting);
         let mut counted = None;
         domain
             .plan_prompt(Some(0.5), true, true, |chunks| {
@@ -822,7 +822,9 @@ fn spare_slabs_owed_wait_for_a_held_chain_and_release_once_it_ends() {
     let plan = ledger
         .plan_relief(spare, crate::memory::ledger::Relief::CacheOnly, crate::memory::ledger::Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0);
 
     assert_eq!(
@@ -930,8 +932,8 @@ fn open_group_yields_spare_slabs_only_when_uncached_room_is_short() {
         let device = domain.domain.device().clone();
         let demand = super::state::class_demand(
             &domain.execution,
-            &mut domain.resources,
-            &domain.family,
+            &domain.resources,
+            &*domain.family,
             &device,
             3,
             None,
@@ -1044,7 +1046,9 @@ fn release_yielded_does_not_return_pending_when_state_pool_owed_cannot_vacate() 
     let plan = ledger
         .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0, "spare slabs must be owed");
 
     let yielded = domain
@@ -1107,7 +1111,9 @@ fn release_yielded_preserves_pipelined_successor_when_state_pool_owed_cannot_vac
     let plan = ledger
         .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0, "spare slabs must be owed");
     assert!(
         !domain.state_pool().can_return_freed(),
@@ -1163,7 +1169,7 @@ fn queueable_pauses_decode_continuation_for_idle_class_gap() {
         chain: Some(crate::ChainEntry { position: 1 }),
     };
 
-    domain.wants_idle_class_gap = true;
+    domain.wants_idle_class_gap.set(true);
     assert!(
         !domain
             .can_queue(&flight.work, &ops, queue::Behind::Continuation { operations: vec![chained_next.clone()] })
@@ -1180,7 +1186,7 @@ fn queueable_pauses_decode_continuation_for_idle_class_gap() {
     );
 
     // Clearing the gap flag restores normal decode pipelining.
-    domain.wants_idle_class_gap = false;
+    domain.wants_idle_class_gap.set(false);
     assert!(
         domain
             .can_queue(&flight.work, &ops, queue::Behind::Continuation { operations: vec![chained_next] })
@@ -1285,7 +1291,9 @@ fn yield_state_preserves_open_group_class_during_relief() {
     let plan = ledger
         .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
         .expect("spare cache covers relief plan");
-    let _owed = domain.execute_relief(plan);
+    let _owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(domain.state_slabs.spare_owed() > 0);
 
     let _ = domain
@@ -1337,13 +1345,14 @@ fn provision_binds_unbound_head_before_opening_group_class() {
     domain.close_group().unwrap();
     assert!(domain.idle_class.held_places().is_some(), "closed group populates IdleClass");
 
-    // Calling `bind_component(Head)` directly on an unbound head releases
-    // `IdleClass` before entering the import change.
+    // Calling `bind_component(Head)` with ample free VRAM preserves warm
+    // `IdleClass` instead of unconditionally dropping it; when VRAM is tight,
+    // `GraphSlotsReclaimer` reclaims `IdleClass` synchronously during import.
     domain.bind_component(ReservationLane::Head).unwrap();
     assert!(domain.family.head_is_bound(), "head is bound after bind_component");
     assert!(
-        domain.idle_class.held_places().is_none(),
-        "bind_component must synchronously release IdleClass before importing"
+        domain.idle_class.held_places().is_some(),
+        "bind_component must preserve warm IdleClass when free VRAM suffices"
     );
 
     // Unload the head again and verify `provision()` on a primed prompt group
@@ -1639,7 +1648,7 @@ fn a_refused_tier_copy_changes_neither_its_grid_nor_its_price() {
         }),
     };
     domain.measure_load(measures(8), &mut bindings).unwrap();
-    domain.family.bank.as_mut().unwrap().refuse_tier_copy = true;
+    domain.with_family_mut(|f| f.bank.as_mut().unwrap().refuse_tier_copy = true);
     let refused = domain.measure_load(measures(16), &mut bindings).unwrap_err();
     assert!(matches!(refused, DomainError::Invariant(_)), "{refused}");
     let bank = domain.family.bank.as_ref().unwrap();
@@ -1959,7 +1968,7 @@ fn a_holding_update_beside_a_shrinks_release_classifies_within_the_charge() {
         let (mut domain, mut bindings) = banked(backend, 4, 4);
         let row = bank_row(&domain);
         let optional = seismic::Tensor::zeros(&seismic::Charges::tally(domain.domain.device()), seismic::Element::bool(), &[row]).unwrap();
-        domain.family.optional = Some(optional);
+        domain.with_family_mut(|f| f.optional = Some(optional));
         assert_eq!(domain.shrink_expert_bank_by(&mut bindings, 1, unwatched()).unwrap(), BankStep::Begun(crate::planning::BankTier::Bank));
         // The first advance installs; the release is the bank's own thread's.
         assert!(domain.advance_expert_bank(unwatched()).unwrap().is_none());
@@ -3812,7 +3821,16 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
     }
 
     impl CacheReclaimer for GuardedReclaimer {
-        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+        fn reclaim(
+            &self,
+            need: u64,
+            boundary: crate::memory::ledger::ReliefBoundary,
+        ) -> Result<crate::memory::ledger::ReclaimOutcome, ReclaimError> {
+            assert_ne!(
+                boundary,
+                crate::memory::ledger::ReliefBoundary::InFlight,
+                "Reclaim::Backed must never run at InFlight boundary"
+            );
             assert!(
                 !self.in_flight.load(Ordering::Acquire),
                 "Reclaim::Backed must never run during in-flight read_memory or running_pressure"
@@ -3820,14 +3838,14 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
             self.calls.fetch_add(1, Ordering::AcqRel);
             let mut guard = self.piece.lock().unwrap();
             let Some(cached) = guard.as_mut() else {
-                return Err(ReclaimError::AtFloor);
+                return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
             };
             let cut = cached.bytes().min(need);
             if cut == 0 {
-                return Err(ReclaimError::AtFloor);
+                return Ok(crate::memory::ledger::ReclaimOutcome::AtFloor);
             }
             drop(cached.split(cut, CacheKind::Bank));
-            Ok(cut)
+            Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(cut))
         }
     }
 
@@ -4426,14 +4444,23 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     ledger
         .change(|_| gs_claim.entry().take(&gs_claim.entry().change(), gs_bytes, seismic::memory::Wiring::Pageable))
         .expect("allocate graph slots");
-    let gs_cache = ledger.change(|_| gs_claim.into_cache(CacheKind::GraphSlots, crate::memory::ledger::Reclaim::Deferred));
+    let gs_reclaimer = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    let gs_cache = ledger.change(|_| {
+        gs_claim.into_cache(
+            CacheKind::GraphSlots,
+            crate::memory::ledger::Reclaim::Backed(
+                std::sync::Arc::downgrade(&gs_reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+            ),
+        )
+    });
     let free_before_gs_take = ledger.estimate().free();
     assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
     assert_eq!(ledger.estimate().releasing(), 0);
 
-    // Plan relief taking `CacheKind::Prefix` (`Reclaim::Deferred`) specifically,
-    // excluding `CacheKind::Spare` and `CacheKind::GraphSlots`, so `spare_owed()`
-    // stays 0 while `pool_releasing(PoolClass::HistoryState)` becomes `prefix_bytes`.
+    // Plan relief taking `CacheKind::Prefix` logically at `InFlight` (where
+    // synchronous `PrefixReclaimer` defers), excluding `CacheKind::Spare` and
+    // `CacheKind::GraphSlots`, so `spare_owed()` stays 0 while
+    // `pool_releasing(PoolClass::HistoryState)` becomes `prefix_bytes`.
     let plan = ledger
         .plan_relief(
             prefix_bytes,
@@ -4441,7 +4468,9 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
             Frees::RequestState,
         )
         .expect("prefix covers relief plan");
-    let owed = domain.execute_relief(plan);
+    let owed = ledger.change(|keeping| {
+        ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::InFlight)
+    });
     assert!(owed.yielded > 0);
     assert!(domain.prefix_owed() > 0, "prefix must be owed after relief");
     assert!(
@@ -4635,7 +4664,6 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     let device_ledger = unified_ledgers.device().clone();
     let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
 
-    let wake = || crate::CompletionWake::new(|| {});
     let greedy = |position| crate::SelectSpec {
         sampling: crate::Sampling::Greedy,
         seed: 1,
@@ -4646,7 +4674,7 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
         history: None,
     };
 
-    let park_via_serving_heap = |domain: &mut ExecutorDomain<NativeFamily>, bindings: &mut StateBindings| {
+    let park_via_serving_heap = |domain: &mut ExecutorDomain<NativeFamily>, _bindings: &mut StateBindings| {
         domain.idle_optional();
         let cached = device_ledger.estimate().cache_of(CacheKind::Drafter);
         assert!(cached > 0, "idle drafter must hold CacheKind::Drafter before eviction");
@@ -4656,11 +4684,7 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
         let relieved = device_ledger.change(|keeping| {
             device_ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::Idle)
         });
-        assert!(relieved.yielded > 0);
-        assert!(matches!(
-            domain.release_yielded(bindings, wake()).unwrap(),
-            super::Yielded::Released { .. }
-        ));
+        assert!(relieved.reclaimed > 0, "idle relief synchronously parks idle drafter");
         assert!(domain.head_is_parked(), "evicted drafter must park to host RAM");
         assert!(!domain.head_is_bound(), "parked drafter must be unbound on device");
     };
@@ -4679,11 +4703,11 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
         crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
         std::num::NonZeroU64::new(own_bytes).unwrap(),
     );
-    domain.resources.set_test_ledgers(split_ledgers.clone());
+    domain.set_test_ledgers(split_ledgers.clone());
     park_via_serving_heap(&mut domain, &mut bindings);
     assert_eq!(domain.parked_drafter_bytes(), own_bytes);
 
-    domain.resources.set_test_ledgers(unified_ledgers.clone());
+    domain.set_test_ledgers(unified_ledgers.clone());
     let bank_bytes = own_bytes * 2;
     let bank_piece = device_ledger
         .cached(CacheKind::Bank, bank_bytes)
@@ -4716,10 +4740,10 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     // 2. Re-park the drafter, then constrain VRAM so `free + Bank < own_bytes`
     //    (simulating an active long-context prompt whose KV leaves VRAM short
     //    of `drafter_bytes` even at bank floor).
-    domain.resources.set_test_ledgers(split_ledgers.clone());
+    domain.set_test_ledgers(split_ledgers.clone());
     park_via_serving_heap(&mut domain, &mut bindings);
 
-    domain.resources.set_test_ledgers(unified_ledgers.clone());
+    domain.set_test_ledgers(unified_ledgers.clone());
     let request = RequestId(956);
     domain
         .install_input(request, PreparedModelInput::continuation_only())

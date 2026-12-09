@@ -3,7 +3,7 @@ use magnitude_cost_model::LiveDecode;
 use crate::planning::BankTier;
 use crate::domain::{BankHolding, BankResize, BankResized, BankStep, DomainError, ElasticBank, ExpertResidency, ResizeTimes, TableResidency};
 use crate::experts::derived::{BankShape, HoldingTarget};
-use crate::memory::ledger::{CacheReclaimer, Claim, CommittedKind, DeviceLedgers, ReclaimError, Recorded};
+use crate::memory::ledger::{CacheReclaimer, Claim, CommittedKind, DeviceLedgers, ReclaimError, ReclaimOutcome, Recorded, ReliefBoundary};
 use crate::CompletionWake;
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex, Weak};
@@ -35,28 +35,28 @@ struct TableReclaimer {
 }
 
 impl CacheReclaimer for TableReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
-        if need == 0 {
-            return Ok(0);
+    fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+        if need == 0 || boundary == ReliefBoundary::InFlight {
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let (Some(bank), Some(table)) = (self.bank.upgrade(), self.table.upgrade()) else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
         if keep_table_resident(&bank, self.ceiling).map_err(ReclaimError::Invariant)? {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         }
         // Wait for a gap between flights before mutating a stored table's slabs.
         if !bank.watcher.shared().in_gap() {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let from = table.records();
         if from <= self.floor {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         }
         let (block, granule) = (bank.plan.table_block(), bank.plan.table_granule());
         let charge = |records: u64| crate::planning::BankTable::charge(block, granule, records).map_err(ReclaimError::Invariant);
         let Some(to) = crate::planning::releasing(from, self.floor, need, charge)? else {
-            return Err(ReclaimError::AtFloor);
+            return Ok(ReclaimOutcome::AtFloor);
         };
         let holding = BankHolding::Table { table: self.index };
         let tier = bank
@@ -84,10 +84,10 @@ impl CacheReclaimer for TableReclaimer {
                 Ok(returned)
             })?;
         match returned {
-            0 => Err(ReclaimError::AtFloor),
+            0 => Ok(ReclaimOutcome::AtFloor),
             n => {
                 bank.note_reclaimed(tier);
-                Ok(n)
+                Ok(ReclaimOutcome::Reclaimed(n))
             }
         }
     }

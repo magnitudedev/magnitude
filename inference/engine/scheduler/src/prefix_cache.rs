@@ -146,6 +146,12 @@ impl PrefixState for magnitude_executor::ResumeState {
     }
 }
 
+impl<T: PrefixState> PrefixState for std::rc::Rc<T> {
+    fn forkable_at(&self, bound: usize) -> Option<usize> {
+        (**self).forkable_at(bound)
+    }
+}
+
 impl PrefixState for magnitude_state::MeshCheckpoint {
     fn forkable_at(&self, bound: usize) -> Option<usize> {
         let end = self.position();

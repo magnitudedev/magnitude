@@ -2533,13 +2533,13 @@ impl StateStore {
         Ok((history_victims, recurrent_victims))
     }
 
-    fn has_shrinkable(&self, next: &NextSteps) -> Result<bool, Error> {
+    pub fn has_shrinkable(&self, next: &NextSteps) -> Result<bool, Error> {
         let backing = self.backing.borrow();
         let (history_victims, recurrent_victims) = self.shrink_victims(&backing, next)?;
         Ok(history_victims.iter().any(|victims| !victims.is_empty()) || !recurrent_victims.is_empty())
     }
 
-    fn shrink_by_pool(&self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
+    pub fn shrink_by_pool(&self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
         let mut history_released = 0u64;
         let mut recurrent_released = 0u64;
         let mut backing = self.backing.borrow_mut();

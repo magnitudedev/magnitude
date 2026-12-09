@@ -403,20 +403,23 @@ struct TestReclaimer {
 
 #[cfg(test)]
 impl super::CacheReclaimer for TestReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, super::ReclaimError> {
+    fn reclaim(&self, need: u64, boundary: super::ReliefBoundary) -> Result<super::ReclaimOutcome, super::ReclaimError> {
+        if boundary == super::ReliefBoundary::InFlight {
+            return Ok(super::ReclaimOutcome::AtFloor);
+        }
         let Some(store) = self.store.upgrade() else {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         };
         let Some(id) = *self.id.lock().expect("test reclaimer id") else {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         };
         let mut state = store.state.lock().expect("ledger lock poisoned");
         let Some(&entry) = state.held.get(&id) else {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         };
         let free = entry.bytes.min(need);
         if free == 0 {
-            return Err(super::ReclaimError::AtFloor);
+            return Ok(super::ReclaimOutcome::AtFloor);
         }
         if entry.holding.pooled() {
             let key = state.entry_pool_key(id, entry.holding).expect("pooled cache has a pool key");
@@ -426,7 +429,7 @@ impl super::CacheReclaimer for TestReclaimer {
         } else {
             state.entry_freed(id, free, seismic::memory::Wiring::Pageable);
         }
-        Ok(free)
+        Ok(super::ReclaimOutcome::Reclaimed(free))
     }
 }
 

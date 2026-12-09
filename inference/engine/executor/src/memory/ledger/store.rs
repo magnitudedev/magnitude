@@ -945,8 +945,12 @@ impl DeviceLedgers {
 struct PoolReclaimer(Vec<seismic::WeakPool>);
 
 impl CacheReclaimer for PoolReclaimer {
-    fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+    fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+        if boundary == ReliefBoundary::InFlight {
+            return Ok(ReclaimOutcome::AtFloor);
+        }
         let mut freed_total = 0u64;
+        let mut any_releasing = false;
         for weak in &self.0 {
             let remaining = need.saturating_sub(freed_total);
             if remaining == 0 {
@@ -959,10 +963,14 @@ impl CacheReclaimer for PoolReclaimer {
                 .return_freed_sync(remaining)
                 .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
             freed_total = freed_total.saturating_add(freed);
+            any_releasing |= pool.releasing();
         }
-        match freed_total {
-            0 => Err(ReclaimError::AtFloor),
-            freed => Ok(freed),
+        if freed_total > 0 {
+            Ok(ReclaimOutcome::Reclaimed(freed_total))
+        } else if any_releasing {
+            Ok(ReclaimOutcome::Pending)
+        } else {
+            Ok(ReclaimOutcome::AtFloor)
         }
     }
 }

@@ -171,7 +171,7 @@ fn a_wrong_guess_cancels_the_unbegun_read_of_its_names() {
 /// their unbegun reads.
 #[test]
 fn evicting_or_closing_a_request_cancels_the_unbegun_read_of_its_names() {
-    use crate::domain::fixtures::{bank_backends, banked, fake_bank_mut};
+    use crate::domain::fixtures::{bank_backends, banked, with_fake_bank_mut};
     use crate::operation::RequestId;
     use magnitude_family_contracts::PreparedModelInput;
 
@@ -184,9 +184,11 @@ fn evicting_or_closing_a_request_cancels_the_unbegun_read_of_its_names() {
         harness.tier_ready();
         let (mut domain, mut bindings) = banked(bank_backends()[0], 4, 4);
         let shared = harness.watcher.shared().clone();
-        fake_bank_mut(&mut domain).on_closed = Some(Box::new(move |request| {
-            shared.closed(request);
-        }));
+        with_fake_bank_mut(&mut domain, |bank| {
+            bank.on_closed = Some(Box::new(move |request| {
+                shared.closed(request);
+            }));
+        });
         let request = RequestId(1);
         domain.install_input(request, PreparedModelInput::continuation_only()).unwrap();
         domain.open_state(domain.unchained(&mut bindings).expect("no chain is under way"), request, None, 0).unwrap();

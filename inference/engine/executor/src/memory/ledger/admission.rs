@@ -2,8 +2,11 @@
 //! here: a claim short of memory, a request's growth included, is relieved
 //! only by a plan ([`super::relief`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::operation::RequestId;
@@ -14,46 +17,126 @@ use super::state::{EntryId, PoolKey, State};
 use super::view::Ledger;
 use super::vocabulary::{CacheKind, CommittedKind, Holding, PoolClass, Value};
 
+/// Outcome of synchronously attempting to reclaim physical memory from a cache
+/// entry or granule pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimOutcome {
+    /// Physically returned `bytes` (> 0) to the OS/driver (freed through
+    /// `Entry::freed` / `Pool::return_freed_sync`).
+    Reclaimed(u64),
+    /// Retired GPU memory whose release is fenced on an in-flight GPU
+    /// completion (Compiler Invariant #1); caller must wait on completion wake
+    /// rather than spinning or unmapping live GPU memory.
+    Pending,
+    /// Holding reached its floor, is busy/in-flight, or has no further
+    /// reclaimable blocks right now.
+    AtFloor,
+}
+
 /// Failure while synchronously reclaiming physical memory from a cache entry
 /// or granule pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReclaimError {
-    /// The holding reached its floor or has no further reclaimable blocks:
-    /// admission treats this as a real shortfall once all eligible reclaimers
-    /// are exhausted.
-    AtFloor,
     /// An internal or device invariant broke while freeing memory: admission
     /// panics rather than warning and continuing.
     Invariant(String),
 }
 
 /// Reclaims physical memory backing a cache entry or granule pool in a store,
-/// synchronously freeing at least `need` bytes back to the OS (down to floor),
-/// waiting on any bounded in-flight fence or growth-stop if needed.
+/// synchronously freeing at least `need` bytes back to the OS (down to floor)
+/// at `boundary`, waiting on any bounded in-flight fence or growth-stop if
+/// needed. At [`ReliefBoundary::InFlight`], idle-only reclaimers must return
+/// [`ReclaimOutcome::AtFloor`] immediately without waiting on active flights
+/// (Compiler Invariant #1).
 ///
 /// Attached at cache creation via [`Reclaim::Backed`] and invoked OUTSIDE the
-/// ledger mutex on host admission paths only.
+/// ledger mutex on host admission and relief paths.
 pub trait CacheReclaimer: Send + Sync {
-    fn reclaim(&self, need: u64) -> Result<u64, ReclaimError>;
+    fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError>;
 }
 
-/// How a cache entry frees its physical memory when admission needs its room.
+type LocalReclaimFn = Rc<dyn Fn(u64, ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError>>;
+
+static NEXT_LOCAL_RECLAIMER: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LOCAL_RECLAIMERS: RefCell<HashMap<u64, LocalReclaimFn>> = RefCell::new(HashMap::new());
+}
+
+/// A `Send + Sync` handle to an owner-thread-affine synchronous
+/// [`CacheReclaimer`] (zero `unsafe`).
 ///
-/// Every cache entry carries a `Reclaim` at creation — there is no
-/// "unregistered physical cache" state.
+/// When invoked on the owner thread that constructed it, dispatches
+/// synchronously to the registered closure (cloning the `Rc` out of TLS before
+/// invoking so nested `Device -> Host` reclaims never double-borrow TLS).
+/// When invoked on any foreign thread or at [`ReliefBoundary::InFlight`],
+/// returns [`ReclaimOutcome::AtFloor`] without touching owner-thread state.
+pub struct LocalReclaimer {
+    token: u64,
+    owner_thread: std::thread::ThreadId,
+}
+
+impl LocalReclaimer {
+    /// Register `reclaim` on the calling thread and return a `Send + Sync`
+    /// [`CacheReclaimer`] handle valid while this `Arc` lives and is not
+    /// revoked.
+    pub fn new(
+        reclaim: impl Fn(u64, ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> + 'static,
+    ) -> Arc<Self> {
+        let token = NEXT_LOCAL_RECLAIMER.fetch_add(1, Ordering::Relaxed);
+        let owner_thread = std::thread::current().id();
+        let func: LocalReclaimFn = Rc::new(reclaim);
+        LOCAL_RECLAIMERS.with(|map| {
+            map.borrow_mut().insert(token, func);
+        });
+        Arc::new(Self { token, owner_thread })
+    }
+
+    /// Explicitly remove this reclaimer's closure from the owner thread's
+    /// table (called on owner teardown before its resources drop).
+    pub fn revoke(&self) {
+        if std::thread::current().id() == self.owner_thread {
+            let _ = LOCAL_RECLAIMERS.try_with(|map| {
+                map.borrow_mut().remove(&self.token);
+            });
+        }
+    }
+}
+
+impl Drop for LocalReclaimer {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+impl CacheReclaimer for LocalReclaimer {
+    fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
+        if boundary == ReliefBoundary::InFlight || std::thread::current().id() != self.owner_thread {
+            return Ok(ReclaimOutcome::AtFloor);
+        }
+        let func = LOCAL_RECLAIMERS.with(|map| map.borrow().get(&self.token).cloned());
+        let Some(func) = func else {
+            return Ok(ReclaimOutcome::AtFloor);
+        };
+        func(need, boundary)
+    }
+}
+
+/// How a cache entry frees its physical memory when admission or relief needs
+/// its room.
+///
+/// Every physical cache entry carries a synchronous [`Reclaim::Backed`]
+/// reclaimer at creation — there is no deferred or unregistered physical cache
+/// state.
 #[derive(Clone)]
 pub enum Reclaim {
     /// Physical memory freed synchronously by [`CacheReclaimer`] outside the
     /// ledger mutex before any claim is handed out.
     Backed(Weak<dyn CacheReclaimer>),
     /// Holds no physical memory of its own (`allocated == 0`, enforced at
-    /// creation and in `entry_take`): logical cache accounting or granules
-    /// freed by their own pool's reclaimer.
+    /// creation and in `entry_take`): logical cache accounting whose granules
+    /// are freed by their own pool's reclaimer.
     Unbacked,
-    /// Physical memory freed asynchronously via a [`ReliefPlan`] rather than
-    /// synchronously on admission. Admission never hands out a [`Claim`]
-    /// against `Deferred` bytes while `allocatable < alloc_needed`.
-    Deferred,
 }
 
 /// A claim refused outright, of any kind: a load's allocation
@@ -398,7 +481,7 @@ impl State {
                         );
                         CandidateReclaim::Unbacked
                     }
-                    Some(Reclaim::Deferred) | None => return None,
+                    None => return None,
                 };
                 Some(Candidate { value: entry.value, kind, id: *id, bytes, releasing, reclaim })
             })
@@ -586,8 +669,7 @@ impl State {
         // No live reclaimer remains: only `Reclaim::Unbacked` cache (which
         // holds 0 physical bytes) and guarantee room (when allowed) may be
         // taken, and ONLY when physical `allocatable >= alloc_needed` already
-        // holds. `Reclaim::Deferred` cache is never taken here without being
-        // physically freed first.
+        // holds.
         if need_alloc > 0 {
             self.waiting = true;
             return ReclaimStep::Done(Err(Over { bytes: need_alloc }.of(store, policy.bytes)));
@@ -651,11 +733,11 @@ impl Ledger {
                         continue;
                     }
                     last_need.insert(id, need);
-                    match reclaimer.reclaim(need) {
-                        Ok(0) | Err(ReclaimError::AtFloor) => {
+                    match reclaimer.reclaim(need, boundary) {
+                        Ok(ReclaimOutcome::Reclaimed(0) | ReclaimOutcome::AtFloor | ReclaimOutcome::Pending) => {
                             exhausted.insert(id);
                         }
-                        Ok(freed) => {
+                        Ok(ReclaimOutcome::Reclaimed(freed)) => {
                             reclaimed = reclaimed.saturating_add(freed);
                         }
                         Err(ReclaimError::Invariant(reason)) => {
@@ -728,22 +810,29 @@ impl Ledger {
         })
     }
 
-    /// Synchronously reclaim up to `need` bytes of backed `Spare` / `Bank`
-    /// cache outside the ledger mutex (e.g. when a physical device allocation
-    /// hits a capacity refusal despite the ledger's last reading). Returns the
-    /// total bytes physically returned by reclaimers. At
+    /// Synchronously reclaim up to `need` bytes across all backed caches in
+    /// `Value` order outside the ledger mutex (e.g. when a physical device
+    /// allocation hits a capacity refusal despite the ledger's last reading).
+    /// Returns the total bytes physically returned by reclaimers. At
     /// [`ReliefBoundary::InFlight`], returns `0` immediately without invoking
     /// blocking backed reclaimers.
-    pub fn reclaim_backed(&self, need: u64, boundary: ReliefBoundary) -> u64 {
+    pub fn reclaim(&self, need: u64, boundary: ReliefBoundary) -> u64 {
+        self.reclaim_kinds(need, boundary, |_| true)
+    }
+
+    /// Synchronously reclaim up to `need` bytes across backed caches matching
+    /// `of` in `Value` order outside the ledger mutex. Returns the total bytes
+    /// physically returned by reclaimers. At [`ReliefBoundary::InFlight`],
+    /// returns `0` immediately without invoking blocking backed reclaimers.
+    pub fn reclaim_kinds(&self, need: u64, boundary: ReliefBoundary, of: impl Fn(CacheKind) -> bool) -> u64 {
         if need == 0 || boundary == ReliefBoundary::InFlight {
             return 0;
         }
-        let yielding = |ck: CacheKind| matches!(ck, CacheKind::Spare | CacheKind::Table | CacheKind::Bank);
         self.reclaim_until(boundary, |state, exhausted, reclaimed, boundary| {
             if reclaimed >= need {
                 return ReclaimStep::Done(reclaimed);
             }
-            let candidates = state.reclaim_candidates(None, &yielding, false, exhausted, boundary);
+            let candidates = state.reclaim_candidates(None, &of, false, exhausted, boundary);
             if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
                 CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
                 CandidateReclaim::Unbacked => None,
@@ -759,7 +848,11 @@ impl Ledger {
     /// ledger mutex via [`Self::reclaim_until`] before inserting the claim.
     pub(super) fn admit_units(&self, kind: CommittedKind, unit: NonZeroU64, most: u64) -> (EntryId, u64) {
         assert!(!matches!(kind, CommittedKind::Request(_)), "a request's state is reserved by its own path, never in units");
-        let yielding = |ck: CacheKind| matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table | CacheKind::Bank);
+        let allow_vision = kind == CommittedKind::GroupClass;
+        let yielding = move |ck: CacheKind| {
+            matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table | CacheKind::Bank)
+                || (allow_vision && ck == CacheKind::Vision)
+        };
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
             let read = state.reading(&self.store.identity, None);
             let estimate = state.estimate_at(read, self.rank);

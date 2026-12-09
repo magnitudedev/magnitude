@@ -155,7 +155,7 @@ impl BankCache {
                 let guard = self.table_reclaimers.lock().expect("table reclaimers");
                 match guard.get(table).and_then(Option::as_ref) {
                     Some(reclaimer) => Reclaim::Backed(Arc::downgrade(reclaimer)),
-                    None => Reclaim::Deferred,
+                    None => Reclaim::Unbacked,
                 }
             }
         }
@@ -580,8 +580,12 @@ mod tests {
 
     struct NoopReclaimer;
     impl CacheReclaimer for NoopReclaimer {
-        fn reclaim(&self, _need: u64) -> Result<u64, crate::memory::ledger::ReclaimError> {
-            Err(crate::memory::ledger::ReclaimError::AtFloor)
+        fn reclaim(
+            &self,
+            _need: u64,
+            _boundary: crate::memory::ledger::ReliefBoundary,
+        ) -> Result<crate::memory::ledger::ReclaimOutcome, crate::memory::ledger::ReclaimError> {
+            Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
         }
     }
 

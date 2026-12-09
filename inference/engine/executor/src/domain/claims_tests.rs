@@ -144,16 +144,17 @@ fn idle_slots_a_claim_takes_are_released_with_what_yielded() {
     use crate::memory::ledger::{Frees, Relief, ReliefBoundary};
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let (places, _) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
         assert!(idle_cache(&domain) > 0, "{backend:?}: the closed class idles as cache");
         assert!(!domain.idle_class.taken(), "{backend:?}");
-        // Relief takes the idle slots' deferred cache so `release_yielded` frees it.
+        // In-flight relief logically yields the idle slots' cache so `release_yielded` frees it.
         let ledger = domain.resources.ledgers().device().clone();
         let need = ledger.estimate().cache();
         let plan = ledger.plan_relief(need, Relief::CacheOnly, Frees::Room).expect("cache covers idle slots");
-        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
         assert!(domain.idle_class.taken(), "{backend:?}: the relief took the idle slots' cache");
         assert_eq!(
             domain.release_yielded(&mut bindings, crate::CompletionWake::new(|| {})).unwrap(),
@@ -180,13 +181,14 @@ fn a_taken_idle_cache_with_no_slot_left_goes_in_a_change() {
     use crate::memory::ledger::{Frees, Relief, ReliefBoundary};
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let (places, _) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
         let ledger = domain.resources.ledgers().device().clone();
         let need = ledger.estimate().cache();
         let plan = ledger.plan_relief(need, Relief::CacheOnly, Frees::Room).expect("cache covers idle slots");
-        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
         assert!(domain.idle_class.taken(), "{backend:?}: the relief took the idle slots' cache");
         // The slots are released apart from their cache, which stays taken.
         assert!(domain.resources.release_idle_slots(Vec::new(), None, crate::CompletionWake::new(|| {})), "{backend:?}");
@@ -222,6 +224,7 @@ fn a_group_opening_during_a_slot_release_claims_its_whole_class() {
     };
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let (places, first) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
@@ -230,7 +233,7 @@ fn a_group_opening_during_a_slot_release_claims_its_whole_class() {
         let ledger = domain.resources.ledgers().device().clone();
         let need = ledger.estimate().cache();
         let plan = ledger.plan_relief(need, Relief::CacheOnly, Frees::Room).expect("cache covers idle slots");
-        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
         assert_eq!(
             domain.release_yielded(&mut bindings, crate::CompletionWake::new(|| {})).unwrap(),
             crate::domain::Yielded::Pending,
@@ -267,7 +270,7 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
         assert!(idle > 0, "{backend:?}: the closed class idles as cache");
         // A class of three places grows a place's slots past the idle two.
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3, None).unwrap();
+        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();
         let (grows, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(grows > 0, "{backend:?}: a third place grows slots");
         // Another holding takes every byte of free room, none of the cache:
@@ -430,7 +433,7 @@ fn an_open_refused_short_keeps_the_prefix_cache() {
     }
     assert!(domain.open_served(&mut bindings, holder, None).unwrap().is_empty());
     let ledger = domain.resources.ledgers().device().clone();
-    let _prefix = ledger.cache(CacheKind::Prefix, 4096, crate::memory::ledger::Reclaim::Deferred).expect("the prefix fits");
+    let _prefix = ledger.cache(CacheKind::Prefix, 4096, crate::memory::ledger::Reclaim::Unbacked).expect("the prefix fits");
     let (room, _) = ledger.change(|keeping| ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::new(1).unwrap(), u64::MAX));
     // Also claim any in-pool spare slabs already backed inside `holder`'s live
     // multi-slab VMM block (e.g. CUDA 2 MiB block holding a single 64 KiB slab),
@@ -605,6 +608,9 @@ fn partial_group_class_refusal_idles_allocated_claims_as_graph_slots() {
         .change(|_| partial.entry().take(&partial.entry().change(), 32 * MIB, seismic::memory::Wiring::Pageable))
         .expect("partial allocation admitted");
     let mut idle_class = super::IdleClass::default();
+    let noop_dev = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    let noop_host = crate::memory::ledger::LocalReclaimer::new(|_, _| Ok(crate::memory::ledger::ReclaimOutcome::AtFloor));
+    idle_class.attach_reclaimers(ledger.store(), noop_dev, noop_host);
     ledger.change(|_| {
         let mut claims = vec![partial, unallocated];
         claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
@@ -644,7 +650,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let ledger = domain.resources.ledgers().device().clone();
         let device = domain.domain.device().clone();
-        let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3, None).unwrap();
+        let demand = super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();
         let (on_device, _) = domain.resources.ledgers().placed(&device, demand);
         assert!(on_device > 0, "{backend:?}: 3-place class requires device bytes");
 

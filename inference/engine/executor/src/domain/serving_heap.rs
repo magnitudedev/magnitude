@@ -365,29 +365,26 @@ pub(super) struct IdleCache {
     pub(super) binding_floors: Vec<u64>,
 }
 
-/// Lifecycle of an optional component (drafter head or vision encoder).
+/// Lifecycle state of an optional component (drafter head or vision encoder).
 /// A component without a loader is [`Self::Absent`] and can never hold
 /// binding claims or idle cache.
-pub(super) enum OptionalSlot<T: Clone> {
+pub(super) enum OptionalSlotState {
     /// This load has no such optional component.
     Absent,
     /// Present in the load, not currently bound.
-    Unloaded(ComponentLoader<T>),
+    Unloaded,
     /// Imported and bound for active use.
     Bound {
-        loader: ComponentLoader<T>,
         binding: Vec<Claim>,
     },
     /// Bound while no request is resident; its weight and binding claims
     /// are held as cache on the ledger so they may be yielded under pressure.
     Idle {
-        loader: ComponentLoader<T>,
         cache: IdleCache,
     },
     /// Temporarily kept in an open's keep phase before it either activates
     /// (`Bound`) or rolls back (`Idle`).
     Kept {
-        loader: ComponentLoader<T>,
         weights: Vec<Claim>,
         binding: Vec<Claim>,
         binding_floors: Vec<u64>,
@@ -396,9 +393,20 @@ pub(super) enum OptionalSlot<T: Clone> {
     /// so its device VRAM can serve `IdleClass`, without resetting `Served` or
     /// forcing disk re-import at the prefill→decode handoff.
     Parked {
-        loader: ComponentLoader<T>,
         parked: crate::residency::ParkedComponent,
     },
+}
+
+pub(super) struct OptionalSlotInner<T: Clone> {
+    pub(super) loader: Option<std::rc::Rc<ComponentLoader<T>>>,
+    pub(super) state: OptionalSlotState,
+}
+
+pub(super) struct OptionalSlot<T: Clone> {
+    loader: Option<std::rc::Rc<ComponentLoader<T>>>,
+    inner: std::rc::Rc<std::cell::RefCell<OptionalSlotInner<T>>>,
+    device_reclaimer: Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>,
+    host_reclaimer: Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>,
 }
 
 /// What the load served since it opened, counted and never decayed: the
@@ -418,9 +426,9 @@ pub(super) struct Served {
     /// `observed_seconds`.
     graph_slots_surrender: Option<(u64, f64)>,
     /// Requests since the drafter was imported: each would load it again.
-    drafter: u64,
+    pub(super) drafter: u64,
     /// Requests with images since the projector was imported.
-    vision: u64,
+    pub(super) vision: u64,
     /// Measured wall-clock seconds to import and bind the drafter from cold.
     pub(super) drafter_import_seconds: f64,
     /// Measured wall-clock seconds to import and bind the vision projector from cold.
@@ -476,13 +484,31 @@ impl IdleCache {
     /// shrinks to its physically allocated bytes before entering cache —
     /// `Holding::Cache` only holds allocated memory — and records its floor in
     /// `binding_floors` so re-activation restores the reserve.
-    fn of(kind: CacheKind, weights: Vec<Claim>, binding: Vec<Claim>, prior_floors: Vec<u64>) -> Option<Self> {
+    fn of(
+        kind: CacheKind,
+        weights: Vec<Claim>,
+        binding: Vec<Claim>,
+        prior_floors: Vec<u64>,
+        device_store: &seismic::StoreIdentity,
+        device_reclaim: &crate::memory::ledger::Reclaim,
+        host_reclaim: &crate::memory::ledger::Reclaim,
+    ) -> Option<Self> {
         if weights.is_empty() && binding.is_empty() {
             return None;
         }
+        let policy_for = |claim: &Claim| {
+            if claim.store() == *device_store {
+                device_reclaim.clone()
+            } else {
+                host_reclaim.clone()
+            }
+        };
         let weights = weights
             .into_iter()
-            .map(|claim| claim.into_cache(kind, crate::memory::ledger::Reclaim::Deferred))
+            .map(|claim| {
+                let reclaim = policy_for(&claim);
+                claim.into_cache(kind, reclaim)
+            })
             .collect();
         let mut cached_binding = Vec::with_capacity(binding.len());
         let mut binding_floors = Vec::with_capacity(binding.len());
@@ -493,7 +519,8 @@ impl IdleCache {
                 claim.fit_allocated();
             }
             binding_floors.push(current_floor.max(prior_floor));
-            cached_binding.push(claim.into_cache(kind, crate::memory::ledger::Reclaim::Deferred));
+            let reclaim = policy_for(&claim);
+            cached_binding.push(claim.into_cache(kind, reclaim));
         }
         Some(Self {
             weights,
@@ -503,8 +530,19 @@ impl IdleCache {
     }
 
     /// Its bytes on the ledger.
-    fn bytes(&self) -> u64 {
+    pub(super) fn bytes(&self) -> u64 {
         self.weights.iter().chain(&self.binding).map(Cached::bytes).sum()
+    }
+
+    /// Its bytes in `store` (including bytes already moved to `releasing` by
+    /// an in-flight logical yield).
+    pub(super) fn bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.weights
+            .iter()
+            .chain(&self.binding)
+            .filter(|cached| cached.store() == *store)
+            .map(|cached| cached.bytes().saturating_add(cached.releasing()))
+            .sum()
     }
 
     /// Whether the ledger took any of it: its holder frees it whole.
@@ -518,38 +556,189 @@ impl IdleCache {
     }
 }
 
+impl<T: Clone> OptionalSlotInner<T> {
+    pub(super) fn park_to_host(
+        &mut self,
+        host_claim: Option<Claim>,
+    ) -> Result<Option<u64>, crate::ResidencyError> {
+        if !matches!(self.state, OptionalSlotState::Bound { .. } | OptionalSlotState::Idle { .. }) {
+            return Ok(None);
+        }
+        let Some(loader) = self.loader.as_deref() else {
+            return Ok(None);
+        };
+        let Some(parked) = loader.park_to_host(host_claim)? else {
+            return Ok(None);
+        };
+        let bytes = parked.total_bytes();
+        match std::mem::replace(&mut self.state, OptionalSlotState::Unloaded) {
+            OptionalSlotState::Bound { binding } => drop(binding),
+            OptionalSlotState::Idle { cache } => drop(cache),
+            _ => unreachable!(),
+        }
+        self.state = OptionalSlotState::Parked { parked };
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn take_idle(&mut self) -> Option<IdleCache> {
+        if !matches!(self.state, OptionalSlotState::Idle { .. }) {
+            return None;
+        }
+        let OptionalSlotState::Idle { cache } = std::mem::replace(&mut self.state, OptionalSlotState::Unloaded) else {
+            unreachable!()
+        };
+        Some(cache)
+    }
+
+    pub(super) fn unload(&mut self) {
+        match &self.state {
+            OptionalSlotState::Bound { .. }
+            | OptionalSlotState::Idle { .. }
+            | OptionalSlotState::Parked { .. } => {
+                self.state = OptionalSlotState::Unloaded;
+            }
+            _ => {}
+        }
+        if let Some(loader) = self.loader.as_deref() {
+            loader.unload();
+        }
+    }
+}
+
 impl<T: Clone> OptionalSlot<T> {
     pub(super) fn from_loader(loader: Option<ComponentLoader<T>>) -> Self {
-        match loader {
-            Some(loader) => Self::Unloaded(loader),
-            None => Self::Absent,
+        let loader = loader.map(std::rc::Rc::new);
+        let state = match &loader {
+            Some(_) => OptionalSlotState::Unloaded,
+            None => OptionalSlotState::Absent,
+        };
+        Self {
+            loader: loader.clone(),
+            inner: std::rc::Rc::new(std::cell::RefCell::new(OptionalSlotInner { loader, state })),
+            device_reclaimer: None,
+            host_reclaimer: None,
         }
+    }
+
+    pub(super) fn weak(&self) -> std::rc::Weak<std::cell::RefCell<OptionalSlotInner<T>>> {
+        std::rc::Rc::downgrade(&self.inner)
+    }
+
+    pub(super) fn attach_reclaimers(
+        &mut self,
+        device_store: &seismic::StoreIdentity,
+        device: std::sync::Arc<crate::memory::ledger::LocalReclaimer>,
+        host: std::sync::Arc<crate::memory::ledger::LocalReclaimer>,
+    ) {
+        let _ = device_store;
+        self.device_reclaimer = Some(device);
+        self.host_reclaimer = Some(host);
+        #[cfg(any(test, feature = "fixtures"))]
+        {
+            let (dev_policy, host_policy) = self.reclaim_policies();
+            if let OptionalSlotState::Idle { cache } = &self.inner.borrow().state {
+                for cached in cache.weights.iter().chain(&cache.binding) {
+                    let policy = if cached.store() == *device_store {
+                        dev_policy.clone()
+                    } else {
+                        host_policy.clone()
+                    };
+                    cached.set_reclaim(policy);
+                }
+            }
+        }
+    }
+
+    pub(super) fn revoke_reclaimers(&self) {
+        if let Some(reclaimer) = &self.device_reclaimer {
+            reclaimer.revoke();
+        }
+        if let Some(reclaimer) = &self.host_reclaimer {
+            reclaimer.revoke();
+        }
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(super) fn detach_reclaimers(&mut self) {
+        self.revoke_reclaimers();
+        self.device_reclaimer = None;
+        self.host_reclaimer = None;
+    }
+
+    fn reclaim_policies(&self) -> (crate::memory::ledger::Reclaim, crate::memory::ledger::Reclaim) {
+        let policy = |slot: &Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>| match slot {
+            Some(reclaimer) => crate::memory::ledger::Reclaim::Backed(
+                std::sync::Arc::downgrade(reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+            ),
+            None => crate::memory::ledger::Reclaim::Unbacked,
+        };
+        (policy(&self.device_reclaimer), policy(&self.host_reclaimer))
     }
 
     pub(super) fn loader(&self) -> Option<&ComponentLoader<T>> {
-        match self {
-            Self::Absent => None,
-            Self::Unloaded(loader)
-            | Self::Bound { loader, .. }
-            | Self::Idle { loader, .. }
-            | Self::Kept { loader, .. }
-            | Self::Parked { loader, .. } => Some(loader),
-        }
+        self.loader.as_deref()
+    }
+
+    pub(super) fn is_bound(&self) -> bool {
+        matches!(self.inner.borrow().state, OptionalSlotState::Bound { .. })
     }
 
     pub(super) fn is_parked(&self) -> bool {
-        matches!(self, Self::Parked { .. })
+        matches!(self.inner.borrow().state, OptionalSlotState::Parked { .. })
     }
 
     pub(super) fn parked_bytes(&self) -> u64 {
-        match self {
-            Self::Parked { parked, .. } => parked.total_bytes(),
+        match &self.inner.borrow().state {
+            OptionalSlotState::Parked { parked } => parked.total_bytes(),
             _ => 0,
         }
     }
 
     pub(super) fn is_bound_or_idle(&self) -> bool {
-        matches!(self, Self::Bound { .. } | Self::Idle { .. })
+        matches!(
+            self.inner.borrow().state,
+            OptionalSlotState::Bound { .. } | OptionalSlotState::Idle { .. }
+        )
+    }
+
+    pub(super) fn idle_taken(&self) -> bool {
+        matches!(&self.inner.borrow().state, OptionalSlotState::Idle { cache } if cache.taken())
+    }
+
+    pub(super) fn idle_bytes(&self) -> Option<u64> {
+        match &self.inner.borrow().state {
+            OptionalSlotState::Idle { cache } => Some(cache.bytes()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn value_idle(&self, value: Value) {
+        if let OptionalSlotState::Idle { cache } = &self.inner.borrow().state {
+            cache.value(value);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn idle_binding_floors(&self) -> Option<Vec<u64>> {
+        match &self.inner.borrow().state {
+            OptionalSlotState::Idle { cache } => Some(cache.binding_floors.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_idle_cache(&self) -> bool {
+        matches!(self.inner.borrow().state, OptionalSlotState::Idle { .. })
+    }
+
+    #[cfg(test)]
+    pub(super) fn bound_binding_first_stats(&self) -> (u64, u64, u64) {
+        let inner = self.inner.borrow();
+        let OptionalSlotState::Bound { binding } = &inner.state else {
+            panic!("drafter must be Bound");
+        };
+        let c = &binding[0];
+        (c.bytes(), c.allocated_bytes(), c.reserved_floor())
     }
 
     /// Reversibly park this slot's imported weights in host RAM, releasing its
@@ -559,142 +748,122 @@ impl<T: Clone> OptionalSlot<T> {
         &mut self,
         host_claim: Option<Claim>,
     ) -> Result<Option<u64>, crate::ResidencyError> {
-        if !matches!(self, Self::Bound { .. } | Self::Idle { .. }) {
-            return Ok(None);
-        }
-        let Some(loader) = self.loader() else {
-            return Ok(None);
-        };
-        let Some(parked) = loader.park_to_host(host_claim)? else {
-            return Ok(None);
-        };
-        let bytes = parked.total_bytes();
-        let loader = match std::mem::replace(self, Self::Absent) {
-            Self::Bound { loader, binding } => {
-                drop(binding);
-                loader
-            }
-            Self::Idle { loader, cache } => {
-                drop(cache);
-                loader
-            }
-            _ => unreachable!(),
-        };
-        *self = Self::Parked { loader, parked };
-        Ok(Some(bytes))
+        self.inner.borrow_mut().park_to_host(host_claim)
     }
 
     pub(super) fn take_parked(&mut self) -> Option<crate::residency::ParkedComponent> {
-        if !matches!(self, Self::Parked { .. }) {
+        let mut inner = self.inner.borrow_mut();
+        if !matches!(inner.state, OptionalSlotState::Parked { .. }) {
             return None;
         }
-        let Self::Parked { loader, parked } = std::mem::replace(self, Self::Absent) else {
+        let OptionalSlotState::Parked { parked } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
             unreachable!()
         };
-        *self = Self::Unloaded(loader);
         Some(parked)
     }
 
     pub(super) fn put_parked(&mut self, parked: crate::residency::ParkedComponent) {
-        let Self::Unloaded(loader) = std::mem::replace(self, Self::Absent) else {
-            panic!("invariant violated: returning parked weights to a slot that is not unloaded");
-        };
-        *self = Self::Parked { loader, parked };
+        let mut inner = self.inner.borrow_mut();
+        assert!(
+            matches!(inner.state, OptionalSlotState::Unloaded),
+            "invariant violated: returning parked weights to a slot that is not unloaded"
+        );
+        inner.state = OptionalSlotState::Parked { parked };
     }
 
     pub(super) fn imported(&self) -> bool {
-        self.loader().is_some_and(ComponentLoader::imported)
+        self.loader.as_deref().is_some_and(ComponentLoader::imported)
     }
 
     pub(super) fn own_bytes(&self) -> Result<u64, &'static str> {
-        self.loader().map_or(Ok(0), ComponentLoader::own_bytes)
+        self.loader.as_deref().map_or(Ok(0), ComponentLoader::own_bytes)
     }
 
     pub(super) fn mark_bound(&mut self, binding: Vec<Claim>) {
-        let Self::Unloaded(loader) = std::mem::replace(self, Self::Absent) else {
-            panic!("invariant violated: binding an optional component that is not unloaded");
-        };
-        *self = Self::Bound { loader, binding };
+        let mut inner = self.inner.borrow_mut();
+        assert!(
+            matches!(inner.state, OptionalSlotState::Unloaded),
+            "invariant violated: binding an optional component that is not unloaded"
+        );
+        inner.state = OptionalSlotState::Bound { binding };
     }
 
     pub(super) fn extend_binding(&mut self, claims: Vec<Claim>) {
-        let Self::Bound { binding, .. } = self else {
+        let mut inner = self.inner.borrow_mut();
+        let OptionalSlotState::Bound { binding } = &mut inner.state else {
             panic!("invariant violated: extending binding claims of an unbound optional component");
         };
         binding.extend(claims);
     }
 
     pub(super) fn clear_binding(&mut self) {
-        if !matches!(self, Self::Bound { .. }) {
-            return;
+        let mut inner = self.inner.borrow_mut();
+        if matches!(inner.state, OptionalSlotState::Bound { .. }) {
+            inner.state = OptionalSlotState::Unloaded;
         }
-        let Self::Bound { loader, .. } = std::mem::replace(self, Self::Absent) else {
-            unreachable!()
-        };
-        *self = Self::Unloaded(loader);
     }
 
     pub(super) fn unload(&mut self) {
-        self.clear_binding();
-        let _ = self.take_parked();
-        if let Some(loader) = self.loader() {
-            loader.unload();
-        }
+        self.inner.borrow_mut().unload();
     }
 
-    pub(super) fn idle(&mut self, kind: CacheKind) {
-        if !matches!(self, Self::Bound { .. }) {
+    pub(super) fn idle(&mut self, kind: CacheKind, device_store: &seismic::StoreIdentity) {
+        let (device_reclaim, host_reclaim) = self.reclaim_policies();
+        let mut inner = self.inner.borrow_mut();
+        if !matches!(inner.state, OptionalSlotState::Bound { .. }) {
             return;
         }
-        let Self::Bound { loader, binding } = std::mem::replace(self, Self::Absent) else {
+        let OptionalSlotState::Bound { binding } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
             unreachable!()
         };
-        let weights = loader.take_claims();
-        *self = match IdleCache::of(kind, weights, binding, Vec::new()) {
-            Some(cache) => Self::Idle { loader, cache },
-            None => Self::Bound { loader, binding: Vec::new() },
+        let weights = inner
+            .loader
+            .as_deref()
+            .expect("bound optional component holds a loader")
+            .take_claims();
+        inner.state = match IdleCache::of(
+            kind,
+            weights,
+            binding,
+            Vec::new(),
+            device_store,
+            &device_reclaim,
+            &host_reclaim,
+        ) {
+            Some(cache) => OptionalSlotState::Idle { cache },
+            None => OptionalSlotState::Bound { binding: Vec::new() },
         };
-    }
-
-    pub(super) fn idle_cache(&self) -> Option<&IdleCache> {
-        match self {
-            Self::Idle { cache, .. } => Some(cache),
-            _ => None,
-        }
     }
 
     pub(super) fn take_idle_if(&mut self, predicate: impl FnOnce(&IdleCache) -> bool) -> Option<IdleCache> {
-        if !matches!(self, Self::Idle { cache, .. } if predicate(cache)) {
+        let mut inner = self.inner.borrow_mut();
+        if !matches!(&inner.state, OptionalSlotState::Idle { cache } if predicate(cache)) {
             return None;
         }
-        let Self::Idle { loader, cache } = std::mem::replace(self, Self::Absent) else {
+        let OptionalSlotState::Idle { cache } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
             unreachable!()
         };
-        *self = Self::Unloaded(loader);
         Some(cache)
     }
 
     pub(super) fn keep(&mut self, keeping: &Keeping) -> Option<Vec<Cached>> {
-        if !matches!(self, Self::Idle { .. }) {
+        let mut inner = self.inner.borrow_mut();
+        if !matches!(inner.state, OptionalSlotState::Idle { .. }) {
             return None;
         }
-        let Self::Idle {
-            loader,
+        let OptionalSlotState::Idle {
             cache: IdleCache { weights, binding, binding_floors },
-        } = std::mem::replace(self, Self::Absent) else {
+        } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
             unreachable!()
         };
         let split = weights.len();
         match keeping.keep(weights.into_iter().chain(binding).collect(), CommittedKind::Component) {
             Ok(mut weights) => {
                 let binding = weights.split_off(split);
-                *self = Self::Kept { loader, weights, binding, binding_floors };
+                inner.state = OptionalSlotState::Kept { weights, binding, binding_floors };
                 None
             }
-            Err(taken) => {
-                *self = Self::Unloaded(loader);
-                Some(taken)
-            }
+            Err(taken) => Some(taken),
         }
     }
 
@@ -705,17 +874,17 @@ impl<T: Clone> OptionalSlot<T> {
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
     ) -> Option<Vec<Claim>> {
-        let Self::Kept { binding, binding_floors, .. } = self else {
+        let mut inner = self.inner.borrow_mut();
+        let OptionalSlotState::Kept { binding, binding_floors, .. } = &mut inner.state else {
             return None;
         };
         for (claim, &floor) in binding.iter_mut().zip(binding_floors.iter()) {
             if floor > 0 && claim.restore_reserve(claiming, floor).is_err() {
-                let Self::Kept { loader, mut weights, binding, .. } =
-                    std::mem::replace(self, Self::Absent)
+                let OptionalSlotState::Kept { mut weights, binding, .. } =
+                    std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded)
                 else {
                     unreachable!()
                 };
-                *self = Self::Unloaded(loader);
                 weights.extend(binding);
                 return Some(weights);
             }
@@ -724,26 +893,43 @@ impl<T: Clone> OptionalSlot<T> {
     }
 
     pub(super) fn activate(&mut self) {
-        if !matches!(self, Self::Kept { .. }) {
+        let mut inner = self.inner.borrow_mut();
+        if !matches!(inner.state, OptionalSlotState::Kept { .. }) {
             return;
         }
-        let Self::Kept { loader, weights, binding, .. } = std::mem::replace(self, Self::Absent) else {
+        let OptionalSlotState::Kept { weights, binding, .. } = std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded) else {
             unreachable!()
         };
-        loader.restore_claims(weights);
-        *self = Self::Bound { loader, binding };
+        inner
+            .loader
+            .as_deref()
+            .expect("kept optional component holds a loader")
+            .restore_claims(weights);
+        inner.state = OptionalSlotState::Bound { binding };
     }
 
-    pub(super) fn idle_kept(&mut self, kind: CacheKind) {
-        if !matches!(self, Self::Kept { .. }) {
+    pub(super) fn idle_kept(&mut self, kind: CacheKind, device_store: &seismic::StoreIdentity) {
+        let (device_reclaim, host_reclaim) = self.reclaim_policies();
+        let mut inner = self.inner.borrow_mut();
+        if !matches!(inner.state, OptionalSlotState::Kept { .. }) {
             return;
         }
-        let Self::Kept { loader, weights, binding, binding_floors } = std::mem::replace(self, Self::Absent) else {
+        let OptionalSlotState::Kept { weights, binding, binding_floors } =
+            std::mem::replace(&mut inner.state, OptionalSlotState::Unloaded)
+        else {
             unreachable!()
         };
-        *self = match IdleCache::of(kind, weights, binding, binding_floors) {
-            Some(cache) => Self::Idle { loader, cache },
-            None => Self::Bound { loader, binding: Vec::new() },
+        inner.state = match IdleCache::of(
+            kind,
+            weights,
+            binding,
+            binding_floors,
+            device_store,
+            &device_reclaim,
+            &host_reclaim,
+        ) {
+            Some(cache) => OptionalSlotState::Idle { cache },
+            None => OptionalSlotState::Bound { binding: Vec::new() },
         };
     }
 }
@@ -773,14 +959,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.growth_refused[tier.index()] = None;
             }
         }
-        // Clear any prior gap request before re-deriving; `grow_expert_bank`
-        // sets it again only if this flight boundary still needs a quiet gap
-        // to release `IdleClass` (`CacheKind::GraphSlots`).
-        self.wants_idle_class_gap = false;
+        // Clear any prior gap request before re-deriving; `GraphSlotsReclaimer`
+        // sets it again only if synchronous reclaim at this boundary needs a
+        // quiet gap to detach `IdleClass` (`CacheKind::GraphSlots`).
+        self.wants_idle_class_gap.set(false);
         let next = self.next_bank_move(bank)?;
         match next {
             None => {
-                self.release_over_budget_idle_class(slot_wake)?;
+                self.reclaim_over_bank_ceiling();
                 Ok(Followed::Holds)
             }
             Some((holding, BankMove::Shrink { to })) => self.shrink_expert_bank_to(bindings, holding, to, wake).map(Followed::Shrank),
@@ -788,104 +974,44 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
-    /// Release yielding `IdleClass` (`CacheKind::GraphSlots`) when the expert
-    /// bank is already holding its target yet total store holdings exceed the
-    /// elastic bank ceiling (`min(bank_budget, cap)` / `min(pinned_budget, cap)`),
-    /// preventing idle prompt-group buffers from lingering in the WDDM/TTM
-    /// safety reserve band.
-    fn release_over_budget_idle_class(&mut self, slot_wake: crate::CompletionWake) -> Result<(), DomainError> {
-        if self.idle_class.bytes() == 0 || self.resources.releasing_slots() {
-            return Ok(());
-        }
+    /// Synchronously reclaim yielding caches (`GraphSlots`, `Prefix`) through
+    /// the uniform ledger reclaimer when the expert bank already holds its
+    /// target yet total store holdings sit above the elastic bank ceiling
+    /// (`min(bank_budget, cap)` / `min(pinned_budget, cap)`).
+    fn reclaim_over_bank_ceiling(&self) {
         let ledgers = self.resources.ledgers();
-        let device_est = ledgers.device().estimate();
-        let device_limit = device_est
-            .cap()
-            .map_or(device_est.bank_budget(), |cap| device_est.bank_budget().min(cap));
-        let device_over = device_est.held_now() > device_limit
-            && device_est.cache_of(CacheKind::GraphSlots) > 0
-            && device_est.graph_slots_yield_to_bank();
-        let host_over = ledgers.host().store() != ledgers.device().store()
-            && self.family.expert_bank().is_some_and(|bank| bank.host_slots() > 0)
-            && {
-                let host_est = ledgers.host().estimate();
-                let host_limit = host_est
-                    .cap()
-                    .map_or(host_est.pinned_budget(), |cap| host_est.pinned_budget().min(cap));
-                host_est.held_now() > host_limit
-                    && host_est.cache_of(CacheKind::GraphSlots) > 0
-                    && host_est.graph_slots_yield_to_bank()
-            };
-        if !device_over && !host_over {
-            return Ok(());
-        }
-        let quiet = if self.idle_class.held_places().is_some() {
-            let Some(quiet) = self.quiet() else {
-                self.wants_idle_class_gap = true;
-                return Ok(());
-            };
-            Some(quiet)
-        } else {
-            None
-        };
-        self.wants_idle_class_gap = false;
-        let _ = Self::release_idle_class_slots(
-            &self.family,
-            &mut self.resources,
-            &mut self.idle_class,
-            &mut self.served,
-            quiet,
-            slot_wake,
-        )?;
-        Ok(())
-    }
-
-    /// Bytes of yielding `CacheKind::Prefix` on the device store that must be
-    /// evicted before following the expert bank's target: either because total
-    /// holdings exceed the device bank ceiling (`min(bank_budget, cap)`) while
-    /// `Prefix` yields to `Bank`, or because a derived `BankHolding::Experts`
-    /// growth requires `Prefix`'s room beyond free headroom, bank spare, and
-    /// any `IdleClass` release.
-    pub fn bank_prefix_deficit(&self) -> Result<u64, DomainError> {
-        let Some(bank) = self.family.expert_bank() else {
-            return Ok(0);
-        };
-        let est = self.resources.ledgers().device().estimate();
-        let prefix_bytes = est.cache_of(CacheKind::Prefix);
-        if prefix_bytes == 0 || !est.prefix_yields_to_bank() {
-            return Ok(0);
-        }
-        let limit = est.cap().map_or(est.bank_budget(), |cap| est.bank_budget().min(cap));
-        let over_limit = est.held_now().saturating_sub(limit);
-        let grow_shortfall = if self.resources.releasing_slots() {
-            0
-        } else if let Some((BankHolding::Experts, BankMove::Grow { to })) = self.next_bank_move(bank)? {
-            let target_bytes = bank
-                .targets()?
-                .into_iter()
-                .find(|t| t.holding == BankHolding::Experts)
-                .map_or(0, |t| (t.charge)(to).saturating_sub((t.charge)(t.at)));
-            let free_headroom = limit
-                .saturating_sub(est.held_now())
-                .saturating_sub(est.guarantee())
-                .saturating_add(est.bank_spare());
-            let mut shortfall = target_bytes.saturating_sub(free_headroom);
-            if growth_releases_idle_class(
-                BankHolding::Experts,
-                crate::planning::BankTier::Bank,
-                target_bytes,
-                &est,
-                self.idle_class.bytes(),
-            ) {
-                shortfall = shortfall.saturating_sub(
-                    self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots)),
+        let device = ledgers.device();
+        let dev_est = device.estimate();
+        let dev_limit = dev_est.cap().map_or(dev_est.bank_budget(), |cap| dev_est.bank_budget().min(cap));
+        let dev_over = dev_est.held_now().saturating_sub(dev_limit);
+        if dev_over > 0 {
+            let gs_yields = dev_est.graph_slots_yield_to_bank();
+            let prefix_yields = dev_est.prefix_yields_to_bank();
+            if gs_yields || prefix_yields {
+                let _ = device.reclaim_kinds(
+                    dev_over,
+                    crate::memory::ledger::ReliefBoundary::Idle,
+                    |ck| (gs_yields && ck == CacheKind::GraphSlots) || (prefix_yields && ck == CacheKind::Prefix),
                 );
             }
-            shortfall
-        } else {
-            0
-        };
-        Ok(over_limit.max(grow_shortfall).min(prefix_bytes))
+        }
+        let host = ledgers.host();
+        if host.store() != device.store()
+            && self.family.expert_bank().is_some_and(|bank| bank.host_slots() > 0)
+        {
+            let host_est = host.estimate();
+            let host_limit = host_est
+                .cap()
+                .map_or(host_est.pinned_budget(), |cap| host_est.pinned_budget().min(cap));
+            let host_over = host_est.held_now().saturating_sub(host_limit);
+            if host_over > 0 && host_est.graph_slots_yield_to_bank() {
+                let _ = host.reclaim_kinds(
+                    host_over,
+                    crate::memory::ledger::ReliefBoundary::Idle,
+                    |ck| ck == CacheKind::GraphSlots,
+                );
+            }
+        }
     }
 
     /// Shrink the state stores and return vacated physical state-pool blocks to
@@ -932,13 +1058,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// Begin one growth of `holding` to `to`, its derived target
-    /// (`ElasticBank::grow`, which takes the growth's cache first).
+    /// (`ElasticBank::grow`, which takes the growth's cache first via
+    /// `Ledger::backing` / `backing_pinned`, synchronously reclaiming any
+    /// yielding `Spare`, `GraphSlots`, or `Prefix` in `Value` order).
     fn grow_expert_bank(
         &mut self,
         holding: BankHolding,
         to: u64,
         wake: crate::CompletionWake,
-        slot_wake: crate::CompletionWake,
+        _slot_wake: crate::CompletionWake,
     ) -> Result<BankStep, DomainError> {
         let started = Instant::now();
         // Runtime `BankTier::Host` growth yields to active decode steps with a
@@ -983,68 +1111,48 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         let bank = self.family.expert_bank().expect("invariant violated: a growth of a load without a bank");
-        // If the ledger derived this bank/host growth by pricing
-        // `CacheKind::GraphSlots` below `CacheKind::Bank`, release `IdleClass`
-        // and wait for its buffers to finish dropping on the release thread
-        // before calling `bank.grow` so device VRAM or pinned host RAM never
-        // holds both the idle graph slots and the newly allocated bank blocks
-        // simultaneously. Auxiliary `Table` holdings never evict warm
-        // `GraphSlots` (only `CacheKind::Bank` is valued against it).
         let bank_tier = match (holding, bank.holding_storage(holding)?) {
             (BankHolding::Experts, crate::planning::BankTier::Bank) => Some(crate::planning::BankTier::Bank),
             (BankHolding::Host, crate::planning::BankTier::Host) => Some(crate::planning::BankTier::Host),
             _ => None,
         };
-        let mut to = to;
-        if let Some(tier) = bank_tier {
-            // Wait for any in-flight async `IdleClass` slot/buffer release to
-            // finish before beginning a bank/host growth, even if current free
-            // headroom would cover a partial growth: otherwise `bank.grow`
-            // races the release worker, overlaps peak memory with retiring
-            // prompt-group buffers, and fragments growth into a smaller step
-            // that can strand slots below `block_bytes`.
-            if self.resources.releasing_slots() {
-                return Ok(BankStep::Deferred);
-            }
-            let est = self.resources.ledgers().of(tier).estimate();
-            let targets = bank.targets()?;
-            let target = targets.iter().find(|t| t.holding == holding);
-            let target_bytes = target.map_or(0, |t| (t.charge)(to).saturating_sub((t.charge)(t.at)));
-            if growth_releases_idle_class(holding, tier, target_bytes, &est, self.idle_class.bytes()) {
-                let Some(quiet) = self.quiet() else {
-                    self.wants_idle_class_gap = true;
-                    return Ok(BankStep::Deferred);
-                };
-                self.wants_idle_class_gap = false;
-                if Self::release_idle_class_slots(
-                    &self.family,
-                    &mut self.resources,
-                    &mut self.idle_class,
-                    &mut self.served,
-                    Some(quiet),
-                    slot_wake,
-                )? {
-                    return Ok(BankStep::Deferred);
+        if bank_tier.is_some() && self.resources.releasing_slots() {
+            return Ok(BankStep::Deferred);
+        }
+        let start_reclaim_epoch = bank.reclaim_epoch(bank.holding_storage(holding)?);
+        // `bank.grow` claims via `Ledger::backing` / `backing_pinned`, which
+        // synchronously reclaims yielding `Spare`, `GraphSlots`, and `Prefix`
+        // in `Value` order. If full `to` still defers because a reclaimer
+        // reported `AtFloor` (e.g. pinned prefix slabs) without waiting on an
+        // idle-class gap, retry once clamped to immediate headroom so the bank
+        // makes partial progress rather than stranding.
+        let shared_wake = std::sync::Arc::new(std::sync::Mutex::new(Some(wake)));
+        let make_wake = || {
+            let shared = std::sync::Arc::clone(&shared_wake);
+            crate::CompletionWake::new(move || {
+                if let Some(wake) = shared.lock().expect("grow wake").take() {
+                    wake.complete();
                 }
-            }
-            // If `derived::derive` credited yielding `Reclaim::Deferred` cache
-            // (e.g. `CacheKind::Prefix`) that could not be evicted at this
-            // boundary (such as mid-chain decode or a shared state-pool block),
-            // clamp `to` to what immediately fits inside `min(budget, cap)`
-            // instead of letting `Ledger::backing` refuse the full target and
-            // stranding the bank at its lower slot count for the whole request.
-            if let Some(t) = target {
-                let est = self.resources.ledgers().of(tier).estimate();
-                let budget = match tier {
-                    crate::planning::BankTier::Host => est.pinned_budget(),
-                    crate::planning::BankTier::Bank => est.bank_budget(),
-                };
-                let limit = est.cap().map_or(budget, |cap| budget.min(cap));
-                let immediate_headroom = limit
-                    .saturating_sub(est.held_now())
-                    .saturating_sub(est.guarantee())
-                    .saturating_add(est.bank_spare());
-                if target_bytes > immediate_headroom {
+            })
+        };
+        let mut step = bank.grow(self.resources.ledgers(), holding, to, make_wake())?;
+        if matches!(step, BankStep::Deferred)
+            && !self.wants_idle_class_gap.get()
+            && !self.resources.releasing_slots()
+        {
+            if let Some(tier) = bank_tier {
+                let targets = bank.targets()?;
+                if let Some(t) = targets.iter().find(|t| t.holding == holding) {
+                    let est = self.resources.ledgers().of(tier).estimate();
+                    let budget = match tier {
+                        crate::planning::BankTier::Host => est.pinned_budget(),
+                        crate::planning::BankTier::Bank => est.bank_budget(),
+                    };
+                    let limit = est.cap().map_or(budget, |cap| budget.min(cap));
+                    let immediate_headroom = limit
+                        .saturating_sub(est.held_now())
+                        .saturating_sub(est.guarantee())
+                        .saturating_add(est.bank_spare());
                     let clamped = crate::experts::derived::slots_within(
                         immediate_headroom,
                         (t.at, to),
@@ -1052,15 +1160,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     )
                     .unwrap_or_else(|never| match never {});
                     let clamped_bytes = (t.charge)(clamped).saturating_sub((t.charge)(t.at));
-                    if clamped <= t.at || clamped_bytes < t.shape.block_bytes() {
-                        return Ok(BankStep::Deferred);
+                    if clamped > t.at && clamped < to && clamped_bytes >= t.shape.block_bytes() {
+                        step = bank.grow(self.resources.ledgers(), holding, clamped, make_wake())?;
                     }
-                    to = clamped;
                 }
             }
         }
-        let start_reclaim_epoch = bank.reclaim_epoch(bank.holding_storage(holding)?);
-        let step = bank.grow(self.resources.ledgers(), holding, to, wake)?;
         if let BankStep::Begun(tier) = step {
             self.resize_held.begin(tier, started);
             self.growth_refused[tier.index()] = None;
@@ -1098,7 +1203,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             None => BankStep::Deferred,
             Some(_) => {
                 let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
-                bank.shrink(holding, to, &mut || self.queue.conclude(&mut self.requests, experts, Some(bank)), wake)?
+                let queue_pinned = &self.queue_pinned;
+                bank.shrink(
+                    holding,
+                    to,
+                    &mut || {
+                        let out = self.queue.conclude(&mut self.requests, experts, Some(bank));
+                        queue_pinned.set(false);
+                        out
+                    },
+                    wake,
+                )?
             }
         };
         match step {
@@ -1114,15 +1229,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// A round served: a decode step counts a use of the bank's slots.
     pub fn served_round(&mut self, decode: bool) {
         if decode {
-            self.served.decode_steps += 1;
+            self.served.borrow_mut().decode_steps += 1;
         }
     }
 
     /// A request arrived, its input encoded by the vision projector where
     /// `vision`: a use of the drafter, and of the projector with images.
     pub fn served_request(&mut self, vision: bool) {
-        self.served.drafter += u64::from(self.head_component.imported());
-        self.served.vision += u64::from(vision && self.vision_component.imported());
+        let mut served = self.served.borrow_mut();
+        served.drafter += u64::from(self.head_component.imported());
+        served.vision += u64::from(vision && self.vision_component.imported());
     }
 
     /// The slots the bank and its host tier hold now, as the decode
@@ -1169,8 +1285,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // during early drafted decode `CacheKind::Bank` is compared to
             // `CacheKind::GraphSlots` (`IdleClass`) on a commensurate
             // per-request horizon instead of `0` uses.
-            let prior_steps = self.served.prompt_groups.saturating_mul(self.prior()?.decode_steps());
-            let bank_uses = self.served.decode_steps.max(prior_steps);
+            let served_snapshot = *self.served.borrow();
+            let prior_steps = served_snapshot.prompt_groups.saturating_mul(self.prior()?.decode_steps());
+            let bank_uses = served_snapshot.decode_steps.max(prior_steps);
             if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
                 if let Some(held) = self.held_slots()? {
                     let live_steps = bank.live_steps();
@@ -1418,17 +1535,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         let read = self.expert_measures().and_then(|measures| measures.read.measured().copied());
-        let served = self.served;
-        for (cache, uses, measured_import) in [
-            (self.head_component.idle_cache(), served.drafter, served.drafter_import_seconds),
-            (self.vision_component.idle_cache(), served.vision, served.vision_import_seconds),
-        ] {
-            let Some(cache) = cache else { continue };
-            let Some(bytes) = std::num::NonZeroU64::new(cache.bytes()) else { continue };
+        let served = *self.served.borrow();
+        if let Some(bytes) = self.head_component.idle_bytes().and_then(std::num::NonZeroU64::new) {
             let read_seconds = read.map_or(0.0, |line| line.seconds(bytes.get()));
-            let reload_seconds = measured_import.max(read_seconds);
+            let reload_seconds = served.drafter_import_seconds.max(read_seconds);
             if reload_seconds > 0.0 {
-                cache.value(Value::recompute(reload_seconds, uses.max(1), bytes));
+                self.head_component.value_idle(Value::recompute(reload_seconds, served.drafter.max(1), bytes));
+            }
+        }
+        if let Some(bytes) = self.vision_component.idle_bytes().and_then(std::num::NonZeroU64::new) {
+            let read_seconds = read.map_or(0.0, |line| line.seconds(bytes.get()));
+            let reload_seconds = served.vision_import_seconds.max(read_seconds);
+            if reload_seconds > 0.0 {
+                self.vision_component.value_idle(Value::recompute(reload_seconds, served.vision.max(1), bytes));
             }
         }
         Ok(())
@@ -1447,15 +1566,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let device_store = ledgers.device().store();
         let host_store = ledgers.host().store();
         let device_bytes = self.idle_class.bytes_in(&device_store);
+        let served = *self.served.borrow();
         let total_cost = self.idle_class.rebuild_seconds()
-            + self
-                .served
+            + served
                 .graph_slots_surrender_seconds_for(device_bytes, scale_by_bytes)
                 .unwrap_or(0.0);
         if total_cost <= 0.0 {
             return;
         }
-        let uses = self.served.prompt_groups.max(1);
+        let uses = served.prompt_groups.max(1);
         if let Some(bytes) = std::num::NonZeroU64::new(device_bytes) {
             self.idle_class.value_in(&device_store, Value::recompute(total_cost, uses, bytes));
         }
@@ -1473,11 +1592,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Takes disjoint field references so callers holding an immutable borrow of
     /// `self.family` (such as `grow_expert_bank_to`) can release idle slots
     /// without conflicting with `bank`.
-    fn detach_idle_class_group(
+    pub(super) fn detach_idle_class_group(
         family: &F,
         resources: &super::AllocatedResources,
-        idle_class: &super::state::IdleClass,
-        served: &mut Served,
+        idle_class: &super::state::IdleClassInner,
+        served: &std::cell::RefCell<Served>,
         quiet: super::Quiet,
     ) -> Result<Option<Box<dyn FnOnce() + Send>>, DomainError> {
         let detach_began = std::time::Instant::now();
@@ -1489,7 +1608,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let device_store = resources.ledgers().device().store();
             let detached_bytes = idle_class.detached_bytes_in(&device_store);
             if detached_bytes > 0 {
-                served.record_graph_slots_surrender(detach_s, detached_bytes);
+                served.borrow_mut().record_graph_slots_surrender(detach_s, detached_bytes);
                 tracing::info!(
                     detach_micros = (detach_s * 1e6) as u64,
                     detached_bytes,
@@ -1502,42 +1621,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 
     fn release_idle_class_slots(
         family: &F,
-        resources: &mut super::AllocatedResources,
+        resources: &super::AllocatedResources,
         idle_class: &mut super::state::IdleClass,
-        served: &mut Served,
+        served: &std::cell::RefCell<Served>,
         quiet: Option<super::Quiet>,
         wake: crate::CompletionWake,
     ) -> Result<bool, DomainError> {
         let retired = if idle_class.held_places().is_some() {
             let quiet = quiet.expect("invariant violated: detaching held graph-slot places requires a quiet bank gap");
-            Self::detach_idle_class_group(family, resources, idle_class, served, quiet)?
+            let inner = idle_class.weak().upgrade().expect("live IdleClass");
+            let retired = Self::detach_idle_class_group(family, resources, &inner.borrow(), served, quiet)?;
+            retired
         } else {
             None
         };
         Ok(resources.release_idle_slots(idle_class.release(), retired, wake))
     }
 
-    /// Free what the ledger took of the load's cache other than the bank's
-    /// (which follows its target) and the retained prefixes' (which their
-    /// holder evicts, [`Self::prefix_owed`]): the spare slabs' empty slabs,
-    /// the idle graph slots off this thread (`wake` completed once they
-    /// are), an idle optional component whole. An optional component idles
-    /// as cache first where no request is resident. Between flights only:
-    /// the queued steps are orphaned where slabs leave the stores, so spare
-    /// slabs wait while a chain is under way ([`Self::chain_holder`]).
+    /// Free what the ledger took of the load's cache during an in-flight
+    /// logical yield (`ReliefBoundary::InFlight`) and finish any async
+    /// state-pool or slot releases: idle optional components, spare slabs,
+    /// and idle graph slots. Between flights only (`ReliefBoundary::Idle`
+    /// already reclaims synchronously inside the ledger).
     pub fn release_yielded(&mut self, bindings: &mut StateBindings, wake: crate::CompletionWake) -> Result<Yielded, DomainError> {
         self.idle_optional();
         let mut freed = self.take_finished_state_pool_release();
-        if self.head_component.idle_cache().is_some_and(IdleCache::taken) {
-            if !self.try_park_idle_drafter() {
-                if let Some(cache) = self.head_component.take_idle_if(IdleCache::taken) {
-                    self.unload_component(OptionalComponent::Drafter, cache);
-                }
-            }
+        if self.head_component.idle_taken() {
+            self.reclaim_taken_optional(OptionalComponent::Drafter);
             freed = true;
         }
-        if let Some(cache) = self.vision_component.take_idle_if(IdleCache::taken) {
-            self.unload_component(OptionalComponent::Vision, cache);
+        if self.vision_component.idle_taken() {
+            self.reclaim_taken_optional(OptionalComponent::Vision);
             freed = true;
         }
         let (mut released, mut returned) = (0, 0);
@@ -1600,19 +1714,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     self.conclude_chain()?;
                 }
                 let Some(quiet) = self.quiet() else {
-                    self.wants_idle_class_gap = true;
+                    self.wants_idle_class_gap.set(true);
                     return Ok(Yielded::Nothing);
                 };
                 Some(quiet)
             } else {
                 None
             };
-            self.wants_idle_class_gap = false;
+            self.wants_idle_class_gap.set(false);
             return Ok(match Self::release_idle_class_slots(
                 &self.family,
-                &mut self.resources,
+                &self.resources,
                 &mut self.idle_class,
-                &mut self.served,
+                &self.served,
                 quiet,
                 wake,
             )? {
@@ -1643,11 +1757,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// take them, worth least first, until a request that needs them opens
     /// again ([`Self::activate_components`]).
     pub(super) fn idle_optional(&mut self) {
+        let device_store = self.resources.ledgers().device().store();
         if self.optional_idle() {
-            self.head_component.idle(CacheKind::Drafter);
+            self.head_component.idle(CacheKind::Drafter, &device_store);
         }
         if self.vision_idle() {
-            self.vision_component.idle(CacheKind::Vision);
+            self.vision_component.idle(CacheKind::Vision, &device_store);
         }
     }
 
@@ -1682,59 +1797,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
-    /// Park a taken idle drafter head into host RAM on discrete GPUs so its
-    /// VRAM frees immediately while later restoration (`restore_from_parked`)
-    /// needs zero `head_upload_peak_bytes` staging and zero disk re-import.
-    /// Returns `true` when parked in host RAM; returns `false` on unified
-    /// stores, when host RAM cannot admit the park, or when unparkable so the
-    /// caller falls back to unloading it.
-    pub(super) fn try_park_idle_drafter(&mut self) -> bool {
-        if !self.head_component.idle_cache().is_some_and(IdleCache::taken) {
-            return false;
+    /// Synchronously reclaim an idle optional component that was logically
+    /// taken during an `InFlight` yield, using the same park-or-unload helper
+    /// that backs its synchronous `CacheReclaimer`.
+    pub(super) fn reclaim_taken_optional(&mut self, component: OptionalComponent) {
+        match component {
+            OptionalComponent::Drafter => {
+                if let Some(slot) = self.head_component.weak().upgrade() {
+                    let vision = self.vision_component.weak().upgrade();
+                    let _ = super::reclaim_idle_optional(
+                        &*self.family,
+                        &self.resources,
+                        &self.served,
+                        &slot,
+                        vision.as_deref(),
+                        OptionalComponent::Drafter,
+                        super::ParkPolicy::PreferPark,
+                        true,
+                    );
+                }
+            }
+            OptionalComponent::Vision => {
+                if let Some(slot) = self.vision_component.weak().upgrade() {
+                    let _ = super::reclaim_idle_optional(
+                        &*self.family,
+                        &self.resources,
+                        &self.served,
+                        &slot,
+                        None,
+                        OptionalComponent::Vision,
+                        super::ParkPolicy::ParkIfFreeHost,
+                        true,
+                    );
+                }
+            }
         }
-        let changes = self.resources.ledgers().changes().clone();
-        changes.change(|keeping| {
-            let claiming = keeping.claims();
-            let ledgers = self.resources.ledgers();
-            if ledgers.host().store() == ledgers.device().store() {
-                return false;
-            }
-            let Ok(own_bytes) = self.head_component.own_bytes() else {
-                return false;
-            };
-            let Some(unit) = std::num::NonZeroU64::new(own_bytes) else {
-                return false;
-            };
-            let (host_claim, units) = ledgers.host().claim_units(
-                &claiming,
-                crate::memory::ledger::CommittedKind::Component,
-                unit,
-                1,
-            );
-            if units != 1 {
-                return false;
-            }
-            let began = std::time::Instant::now();
-            self.family.unbind_optional(OptionalComponent::Drafter);
-            match self.head_component.park_to_host(Some(host_claim)) {
-                Ok(Some(bytes)) => {
-                    tracing::info!(
-                        bytes,
-                        park_ms = began.elapsed().as_secs_f64() * 1000.0,
-                        "parked evicted drafter head to host RAM"
-                    );
-                    true
-                }
-                Ok(None) => false,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "failed to park evicted drafter head to host RAM; falling back to unload"
-                    );
-                    false
-                }
-            }
-        })
     }
 
     /// The open stands: the kept components are its loaders' and
@@ -1747,8 +1844,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// The open is refused: the kept components idle as cache again, as
     /// they were, values and all.
     pub(super) fn idle_kept(&mut self) {
-        self.head_component.idle_kept(CacheKind::Drafter);
-        self.vision_component.idle_kept(CacheKind::Vision);
+        let device_store = self.resources.ledgers().device().store();
+        self.head_component.idle_kept(CacheKind::Drafter, &device_store);
+        self.vision_component.idle_kept(CacheKind::Vision, &device_store);
     }
 
     /// Unload `component` whole: unbound, its imports released, and `held`,
@@ -1756,8 +1854,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// again from its next import.
     pub(super) fn unload_component<H>(&mut self, component: OptionalComponent, held: H) {
         match component {
-            OptionalComponent::Drafter => self.served.drafter = 0,
-            OptionalComponent::Vision => self.served.vision = 0,
+            OptionalComponent::Drafter => self.served.borrow_mut().drafter = 0,
+            OptionalComponent::Vision => self.served.borrow_mut().vision = 0,
         }
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|_| {
@@ -1772,25 +1870,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// Synchronously release any idle prompt-group buffers and graph slots
     /// held in `IdleClass` so their device VRAM is physically available
-    /// immediately (e.g. before restoring a parked drafter at the
-    /// prefill→decode handoff). Must be called outside any active
-    /// `Changes::change`.
+    /// immediately. Must be called outside any active `Changes::change`.
+    #[cfg(test)]
     pub(super) fn release_idle_class_now(&mut self) -> Result<(), DomainError> {
         let retired = if self.idle_class.held_places().is_some() {
             let Some(quiet) = self.quiet() else {
                 return Ok(());
             };
-            Self::detach_idle_class_group(
-                &self.family,
+            let inner = self.idle_class.weak().upgrade().expect("live IdleClass");
+            let retired = Self::detach_idle_class_group(
+                &*self.family,
                 &self.resources,
-                &self.idle_class,
-                &mut self.served,
+                &inner.borrow(),
+                &self.served,
                 quiet,
-            )?
+            )?;
+            retired
         } else {
             None
         };
-        self.wants_idle_class_gap = false;
+        self.wants_idle_class_gap.set(false);
         let cache = self.idle_class.release();
         self.resources.release_idle_slots_now(cache, retired);
         Ok(())

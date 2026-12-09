@@ -579,7 +579,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn grow_vision(
         &mut self,
         demand: crate::memory::ClaimDemand,
-        mut grow: impl FnMut(&mut crate::VisionGraphPool, &seismic::Device, crate::memory::ledger::Held) -> Result<(), crate::resources::VisionGrowth>,
+        mut grow: impl FnMut(&crate::VisionGraphPool, &seismic::Device, crate::memory::ledger::Held) -> Result<(), crate::resources::VisionGrowth>,
     ) -> Result<(), DomainError> {
         let ledgers = self.resources.ledgers();
         let split_host = ledgers.has_separate_host();
@@ -589,8 +589,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let claiming = &keeping.claims();
             let held = match self.claim_growth(claiming, crate::memory::ledger::CommittedKind::Component, demand) {
                 Ok(held) => held,
+                // Idle `Drafter` is already reclaimed synchronously inside
+                // `claim_growth`. Only an actively `Bound` drafter
+                // (`CommittedKind::Component`) needs a mutually-exclusive
+                // Encode phase-switch park.
                 Err(DomainError::Capacity(capacity))
                     if capacity.resource == ResourceKind::DeviceMemory
+                        && self.head_component.is_bound()
                         && self.evict_optional_component(
                             claiming,
                             super::OptionalComponent::Drafter,
@@ -603,7 +608,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             };
             Ok::<_, DomainError>(grow(
                 self.resources
-                    .vision_graph_mut()
+                    .vision_graph()
                     .expect("the vision graph was found above"),
                 self.domain.device(),
                 held,
@@ -623,12 +628,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// the launch finds its output: a request keeps its last published
     /// output after its launch completes, so the pool follows the live
     /// requests. A target launch's pool is of the readout class that holds
-    /// its `projected` rows (`AllocatedResources::retained_outputs_mut`).
+    /// its `projected` rows (`AllocatedResources::retained_outputs`).
     /// The slot is claimed first like any growth ([`Self::claim_growth`])
     /// and keeps its claim until released; a refusal is a demand deficit
     /// for the owner's release order.
     pub(super) fn provision_output(&mut self, lane: ReservationLane, projected: usize) -> Result<(), DomainError> {
-        let Some(pool) = self.resources.retained_outputs_mut(lane, projected) else {
+        let Some(pool) = self.resources.retained_outputs(lane, projected) else {
             return Ok(());
         };
         if pool.available_output() > 0 {
@@ -644,7 +649,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 crate::memory::ClaimDemand { device: bytes, ..Default::default() },
             )?;
             self.resources
-                .retained_outputs_mut(lane, projected)
+                .retained_outputs(lane, projected)
                 .expect("the pool was found above")
                 .grow_claimed_output(self.domain.device(), held)
                 .map_err(|error| growth_failure(error, split_host, bytes, 0, "graph output growth"))
@@ -957,6 +962,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
         self.queue.conclude(&mut self.requests, experts, self.family.expert_bank())?;
+        self.sync_queue_pinned();
         let bindings = unchained.bindings();
         let history_pool = self.target_store.pool().clone();
         let recurrent_pool = self.target_store.recurrent_pool().cloned();
@@ -1219,45 +1225,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(quiet) = self.quiet() else {
             return Ok(());
         };
-        // If this group cannot reuse `IdleClass` in place, check whether its
-        // full-width device claim exceeds uncached room (`free - guarantee` or
-        // physical `allocatable`). Only when cache reclaim is actually needed —
-        // and finished requests left idle `CacheKind::Spare` slabs in the state
-        // pool(s) — return those empty slabs to the OS before `claim_group_class`
-        // runs `admit_units`; otherwise `admit_units` cannot shrink `StateStore`
-        // itself (`StateSlabs` is `Reclaim::Unbacked`) and would needlessly evict
-        // higher-value `CacheKind::Bank` or step `places` down. When uncached
-        // room already covers the claim, keep warm spare slabs pooled so they
-        // remain reusable (and subject to ledger relief) without unmap/remap
-        // thrash.
         let max_prefill_rows = Self::max_prefill_rows(operations);
-        let needed_arena_bytes = self
-            .family
-            .prefill_arena_bytes_for(chunks, (chunks == 1).then_some(max_prefill_rows).flatten());
-        if !self.idle_class.taken()
-            && (self.idle_class.held_places().is_none_or(|held| held.get() < chunks)
-                || self.idle_class.held_arena_bytes() < needed_arena_bytes)
-        {
-            let est = self.resources.ledgers().device().estimate();
-            if est.cache_of(crate::memory::ledger::CacheKind::Spare) > 0 {
-                let device = self.domain.device().clone();
-                let demand = class_demand(
-                    &self.execution,
-                    &mut self.resources,
-                    &self.family,
-                    &device,
-                    chunks,
-                    (chunks == 1).then_some(max_prefill_rows).flatten(),
-                )?;
-                let (on_device, _) = self.resources.ledgers().placed(&device, demand);
-                let uncached_room = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
-                if on_device > uncached_room {
-                    if let Some(mut unchained) = self.unchained(bindings) {
-                        let _ = self.yield_state(&mut unchained)?;
-                    }
-                }
-            }
-        }
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
         // (`IdleClass::reclaim`): the class's claims then hold only what it
@@ -1407,7 +1375,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let max_prefill_rows = Self::max_prefill_rows(operations);
         let mut reclaimed_device_on_capacity = false;
         let mut reclaimed_host_on_capacity = false;
-        let mut evicted_vision = false;
         let mut parked_drafter = false;
         let mut places = chunks;
         let mut last_refused: (ResourceKind, u64, u64) = (ResourceKind::DeviceMemory, 0, 0);
@@ -1449,7 +1416,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         continue;
                     }
                     if self.resources.rehold_class(limits.class_slots(places, fronts)) {
-                        self.served.prompt_groups += 1;
+                        self.served.borrow_mut().prompt_groups += 1;
                         self.group_class = Some(GroupClass {
                             places: grown,
                             buffer_places: held_places,
@@ -1461,7 +1428,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         break 'try_places Ok(());
                     }
                 }
-                let demand = match class_demand(&self.execution, &mut self.resources, &self.family, &device, places, row_cap) {
+                let demand = match class_demand(&self.execution, &self.resources, &*self.family, &device, places, row_cap) {
                     Ok(demand) => demand,
                     Err(error) => break 'try_places Err(error),
                 };
@@ -1497,22 +1464,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 if !yielded {
                     drop(claims);
-                    if device_refused
-                        && !evicted_vision
-                        && self.vision_component.is_bound_or_idle()
-                        && self.vision_idle()
-                    {
-                        evicted_vision = true;
-                        match self.evict_optional_component(
-                            claiming,
-                            super::OptionalComponent::Vision,
-                            super::ParkPolicy::ParkIfFreeHost,
-                        ) {
-                            Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(error) => break 'try_places Err(error),
-                        }
-                    }
+                    // Idle `Vision` is already reclaimed synchronously inside
+                    // `claim_units` (`admit_units`). Only an actively `Bound`
+                    // drafter (`CommittedKind::Component`) requires a
+                    // mutually-exclusive prefill phase-switch park.
                     if device_refused && allow_park_drafter && !parked_drafter {
                         parked_drafter = true;
                         match self.park_drafter_for_prefill(claiming) {
@@ -1561,7 +1516,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 match held {
                     Ok(()) => {
                         self.idle_class.record_rebuild(alloc_started.elapsed().as_secs_f64(), idle_places.is_some());
-                        self.served.prompt_groups += 1;
+                        self.served.borrow_mut().prompt_groups += 1;
                         // Claimed at the class's priced demand: each claim now
                         // holds what its allocations charged, so its graphs'
                         // price, which CUDA charges to the device's own entry,
@@ -1609,7 +1564,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             };
                             if !*reclaimed_flag && reclaim_need > 0 {
                                 *reclaimed_flag = true;
-                                if reclaim_ledger.reclaim_backed(reclaim_need, crate::memory::ledger::ReliefBoundary::Idle) > 0 {
+                                if reclaim_ledger.reclaim(reclaim_need, crate::memory::ledger::ReliefBoundary::Idle) > 0 {
                                     continue;
                                 }
                             }
@@ -2037,45 +1992,134 @@ pub(crate) fn claimed_through(position: usize, rows: usize, method: crate::Plann
 /// ([`ExecutorDomain::release_yielded`]). A class that opens again keeps them
 /// in place with zero alloc/free thrash ([`Self::reclaim`]).
 #[derive(Default)]
-pub(super) struct IdleClass {
+pub(super) struct IdleClassInner {
     /// Warm group buffers' places held by `family` (`hold_group`) while idle.
-    places: Option<std::num::NonZeroUsize>,
+    pub(super) places: Option<std::num::NonZeroUsize>,
     /// Held elastic `prefill_arena` size (bytes) currently backed in `family`
     /// while idle (`0` when no elastic prefill arena is held).
-    arena_bytes: u64,
-    cached: Vec<crate::memory::ledger::Cached>,
+    pub(super) arena_bytes: u64,
+    pub(super) cached: Vec<crate::memory::ledger::Cached>,
     /// Measured wall-clock seconds to allocate and warm this group class from
     /// cold (`claim_group_class`), used to value `CacheKind::GraphSlots` on the
     /// ledger in the same seconds-per-byte units as `CacheKind::Bank`.
     /// `None` until measured at runtime.
-    rebuild_seconds: Option<f64>,
+    pub(super) rebuild_seconds: Option<f64>,
+}
+
+impl IdleClassInner {
+    pub(super) fn bytes(&self) -> u64 {
+        self.cached.iter().map(crate::memory::ledger::Cached::bytes).sum()
+    }
+
+    pub(super) fn detached_bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.cached
+            .iter()
+            .filter(|cached| cached.store() == *store)
+            .map(crate::memory::ledger::Cached::total_bytes)
+            .sum()
+    }
+
+    pub(super) fn release(&mut self) -> Vec<crate::memory::ledger::Cached> {
+        self.places = None;
+        self.arena_bytes = 0;
+        self.rebuild_seconds = None;
+        std::mem::take(&mut self.cached)
+    }
+}
+
+/// A closed group's class's idle graph slots and warm group buffers beyond one
+/// place, until their pools and family release them: their one owner. Each is
+/// cache (`CacheKind::GraphSlots`), its allocation kept, backed by a
+/// synchronous [`crate::memory::ledger::LocalReclaimer`] so admission and
+/// relief reclaim it strictly by `Value`. A class that opens again keeps them
+/// in place with zero alloc/free thrash ([`Self::reclaim`]).
+#[derive(Default)]
+pub(super) struct IdleClass {
+    inner: Rc<RefCell<IdleClassInner>>,
+    device_store: Option<seismic::StoreIdentity>,
+    device_reclaimer: Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>,
+    host_reclaimer: Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>,
 }
 
 impl IdleClass {
+    pub(super) fn weak(&self) -> std::rc::Weak<RefCell<IdleClassInner>> {
+        Rc::downgrade(&self.inner)
+    }
+
+    pub(super) fn attach_reclaimers(
+        &mut self,
+        device_store: seismic::StoreIdentity,
+        device: std::sync::Arc<crate::memory::ledger::LocalReclaimer>,
+        host: std::sync::Arc<crate::memory::ledger::LocalReclaimer>,
+    ) {
+        self.device_store = Some(device_store);
+        self.device_reclaimer = Some(device);
+        self.host_reclaimer = Some(host);
+        #[cfg(any(test, feature = "fixtures"))]
+        {
+            for cached in &self.inner.borrow().cached {
+                cached.set_reclaim(self.reclaim_policy_for(&cached.store()));
+            }
+        }
+    }
+
+    pub(super) fn revoke_reclaimers(&self) {
+        if let Some(reclaimer) = &self.device_reclaimer {
+            reclaimer.revoke();
+        }
+        if let Some(reclaimer) = &self.host_reclaimer {
+            reclaimer.revoke();
+        }
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(super) fn detach_reclaimers(&mut self) {
+        self.revoke_reclaimers();
+        self.device_reclaimer = None;
+        self.host_reclaimer = None;
+    }
+
+    fn reclaim_policy_for(&self, store: &seismic::StoreIdentity) -> crate::memory::ledger::Reclaim {
+        let slot = match &self.device_store {
+            Some(device) if device == store => &self.device_reclaimer,
+            Some(_) => &self.host_reclaimer,
+            None => &self.device_reclaimer,
+        };
+        match slot {
+            Some(reclaimer) => crate::memory::ledger::Reclaim::Backed(
+                std::sync::Arc::downgrade(reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+            ),
+            None => crate::memory::ledger::Reclaim::Unbacked,
+        }
+    }
+
     pub(super) fn record_rebuild(&mut self, seconds: f64, incremental: bool) {
         if seconds.is_finite() && seconds >= 0.0 {
+            let mut inner = self.inner.borrow_mut();
             if incremental {
-                self.rebuild_seconds = Some(self.rebuild_seconds.unwrap_or(0.0) + seconds);
+                inner.rebuild_seconds = Some(inner.rebuild_seconds.unwrap_or(0.0) + seconds);
             } else {
-                self.rebuild_seconds = Some(seconds);
+                inner.rebuild_seconds = Some(seconds);
             }
         }
     }
 
     pub(super) fn measured_rebuild_seconds(&self) -> Option<f64> {
-        self.rebuild_seconds
+        self.inner.borrow().rebuild_seconds
     }
 
     pub(super) fn rebuild_seconds(&self) -> f64 {
-        self.rebuild_seconds.unwrap_or(0.0)
+        self.inner.borrow().rebuild_seconds.unwrap_or(0.0)
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        self.cached.iter().map(crate::memory::ledger::Cached::bytes).sum()
+        self.inner.borrow().bytes()
     }
 
     pub(super) fn bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
-        self.cached
+        self.inner
+            .borrow()
+            .cached
             .iter()
             .filter(|cached| cached.store() == *store)
             .map(crate::memory::ledger::Cached::bytes)
@@ -2086,21 +2130,17 @@ impl IdleClass {
     /// idle class and detached when its prompt group retires, preserved even
     /// after ledger eviction moves part or all of `bytes` into `releasing`.
     pub(super) fn detached_bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
-        self.cached
-            .iter()
-            .filter(|cached| cached.store() == *store)
-            .map(crate::memory::ledger::Cached::total_bytes)
-            .sum()
+        self.inner.borrow().detached_bytes_in(store)
     }
 
     pub(super) fn value(&self, value: crate::memory::ledger::Value) {
-        for cached in &self.cached {
+        for cached in &self.inner.borrow().cached {
             cached.value(value);
         }
     }
 
     pub(super) fn value_in(&self, store: &seismic::StoreIdentity, value: crate::memory::ledger::Value) {
-        for cached in &self.cached {
+        for cached in &self.inner.borrow().cached {
             if cached.store() == *store {
                 cached.value(value);
             }
@@ -2124,41 +2164,38 @@ impl IdleClass {
         arena_bytes: u64,
         claims: impl IntoIterator<Item = crate::memory::ledger::Claim>,
     ) {
+        let mut inner = self.inner.borrow_mut();
         if let Some(places) = places {
-            self.places = Some(self.places.map_or(places, |cur| cur.max(places)));
+            inner.places = Some(inner.places.map_or(places, |cur| cur.max(places)));
         }
-        self.arena_bytes = self.arena_bytes.max(arena_bytes);
-        self.cached.extend(
-            claims
-                .into_iter()
-                .map(|claim| claim.into_cache(crate::memory::ledger::CacheKind::GraphSlots, crate::memory::ledger::Reclaim::Deferred)),
-        );
+        inner.arena_bytes = inner.arena_bytes.max(arena_bytes);
+        inner.cached.extend(claims.into_iter().map(|claim| {
+            let reclaim = self.reclaim_policy_for(&claim.store());
+            claim.into_cache(crate::memory::ledger::CacheKind::GraphSlots, reclaim)
+        }));
     }
 
     /// Warm group buffers' places currently held by `family` while idle.
     pub(super) fn held_places(&self) -> Option<std::num::NonZeroUsize> {
-        self.places
+        self.inner.borrow().places
     }
 
     /// Held elastic `prefill_arena` size (bytes) currently backed by `family`
     /// while idle.
     pub(super) fn held_arena_bytes(&self) -> u64 {
-        self.arena_bytes
+        self.inner.borrow().arena_bytes
     }
 
     /// Whether a claim took any of the slots' cache in process: they then
     /// hold memory the ledger lent, and are released at once.
     pub(super) fn taken(&self) -> bool {
-        self.cached.iter().any(|cached| cached.releasing() > 0)
+        self.inner.borrow().cached.iter().any(|cached| cached.releasing() > 0)
     }
 
     /// Every slot's cache, handed to their release
     /// (`AllocatedResources::release_idle_slots`).
     pub(super) fn release(&mut self) -> Vec<crate::memory::ledger::Cached> {
-        self.places = None;
-        self.arena_bytes = 0;
-        self.rebuild_seconds = None;
-        std::mem::take(&mut self.cached)
+        self.inner.borrow_mut().release()
     }
 
     /// The slots and warm buffers kept whole for a class that takes them up
@@ -2169,10 +2206,11 @@ impl IdleClass {
         &mut self,
         keeping: &crate::memory::ledger::Keeping,
     ) -> Option<(Option<std::num::NonZeroUsize>, u64, Vec<crate::memory::ledger::Claim>)> {
-        match keeping.keep(std::mem::take(&mut self.cached), crate::memory::ledger::CommittedKind::GroupClass) {
-            Ok(claims) => Some((self.places.take(), std::mem::take(&mut self.arena_bytes), claims)),
+        let mut inner = self.inner.borrow_mut();
+        match keeping.keep(std::mem::take(&mut inner.cached), crate::memory::ledger::CommittedKind::GroupClass) {
+            Ok(claims) => Some((inner.places.take(), std::mem::take(&mut inner.arena_bytes), claims)),
             Err(idle) => {
-                self.cached = idle;
+                inner.cached = idle;
                 None
             }
         }
@@ -2270,9 +2308,44 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 /// [`CacheKind::Prefix`](crate::memory::ledger::CacheKind::Prefix), and the
 /// spare slabs past the committed room are spare granules. No slab byte is
 /// held twice, and none reads as other programs' memory.
-pub(super) struct StateSlabs {
+pub(super) struct StateSlabsInner {
     history: PoolSlabs,
     recurrent: PoolSlabs,
+}
+
+impl StateSlabsInner {
+    fn new() -> Self {
+        use crate::memory::ledger::PoolClass;
+        Self {
+            history: PoolSlabs::new(PoolClass::HistoryState),
+            recurrent: PoolSlabs::new(PoolClass::RecurrentState),
+        }
+    }
+
+    /// Shrink held cache entries for `(pool, kind)` by up to `freed` bytes
+    /// immediately after synchronous state-slab reclaim frees physical slabs.
+    pub(super) fn shrink_cache(&mut self, pool: crate::memory::ledger::PoolClass, kind: crate::memory::ledger::CacheKind, freed: u64) {
+        if freed == 0 {
+            return;
+        }
+        let slabs = match pool {
+            crate::memory::ledger::PoolClass::HistoryState => &mut self.history,
+            crate::memory::ledger::PoolClass::RecurrentState => &mut self.recurrent,
+            _ => return,
+        };
+        let cache = match kind {
+            crate::memory::ledger::CacheKind::Spare => &mut slabs.spare,
+            crate::memory::ledger::CacheKind::Prefix => &mut slabs.prefix,
+            _ => return,
+        };
+        cache.shrink_by(freed);
+    }
+}
+
+pub(super) struct StateSlabs {
+    inner: Rc<RefCell<StateSlabsInner>>,
+    spare_reclaimers: [Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>; 2],
+    prefix_reclaimers: [Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>; 2],
 }
 
 /// Per-pool state slab tracker for one [`PoolClass`] (`HistoryState` or
@@ -2290,8 +2363,7 @@ struct PoolSlabs {
 
 /// One kind of the slabs' cache: its holdings over a pool's granules, in
 /// the pieces they were held in, and what yields took of it that the slabs
-/// still hold. A yield lowers what the pieces hold at once (the ledger's
-/// pooled cache); the granules stay the slabs' until they give them back.
+/// still hold.
 struct SlabCache {
     pool: crate::memory::ledger::PoolClass,
     kind: crate::memory::ledger::CacheKind,
@@ -2317,11 +2389,35 @@ impl SlabCache {
         self.owed + self.settled.saturating_sub(self.held())
     }
 
+    fn shrink_by(&mut self, freed: u64) {
+        let mut left = freed;
+        while left > 0 && !self.held.is_empty() {
+            let at = self.held.len() - 1;
+            let has = self.held[at].bytes();
+            let cut = left.min(has);
+            if cut == has {
+                drop(self.held.remove(at));
+            } else {
+                drop(self.held[at].split(cut, self.kind));
+            }
+            left -= cut;
+        }
+        self.held.retain(|cached| cached.bytes() > 0);
+        self.owed = self.owed.saturating_sub(freed);
+        self.settled = self.held();
+    }
+
     /// Settle with `slabs`, the bytes the slabs hold of its kind now: what
     /// yields took since the last settle is owed, the slabs gone pay what
     /// is owed first, and the pieces hold the rest, cut (the latest first)
     /// or held anew from the pool's spare granules.
-    fn settle(&mut self, ledger: &crate::memory::ledger::Ledger, slabs: u64) {
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &mut self,
+        ledger: &crate::memory::ledger::Ledger,
+        slabs: u64,
+        reclaim: crate::memory::ledger::Reclaim,
+    ) {
         self.owed = self.owed().min(slabs);
         let bytes = slabs - self.owed;
         let mut held = self.held();
@@ -2337,10 +2433,6 @@ impl SlabCache {
         }
         // Refused where the room is held already, so not held twice.
         if bytes > held {
-            let reclaim = match self.kind {
-                crate::memory::ledger::CacheKind::Spare => crate::memory::ledger::Reclaim::Unbacked,
-                _ => crate::memory::ledger::Reclaim::Deferred,
-            };
             self.held
                 .extend(ledger.cache_in_pool(self.kind, self.pool, bytes - held, reclaim).ok());
         }
@@ -2360,57 +2452,104 @@ impl PoolSlabs {
         }
     }
 
-    fn reserve(
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
         &mut self,
-        claiming: &crate::memory::ledger::Claiming,
         ledger: &crate::memory::ledger::Ledger,
-        alloc_bytes: u64,
-    ) -> Result<(), crate::memory::ledger::Short> {
-        if alloc_bytes == 0 {
-            return Ok(());
-        }
-        assert!(self.pending.is_none(), "invariant violated: a state growth is reserved while another waits to settle");
-        self.pending = ledger.reserve_pool_backing(claiming, self.pool, alloc_bytes)?;
-        Ok(())
-    }
-
-    fn clear_pending(&mut self) {
-        self.pending = None;
-    }
-
-    fn settle(&mut self, ledger: &crate::memory::ledger::Ledger, backed: u64, referenced: u64, written: u64, committed: u64) {
+        backed: u64,
+        referenced: u64,
+        written: u64,
+        committed: u64,
+        spare_reclaim: crate::memory::ledger::Reclaim,
+        prefix_reclaim: crate::memory::ledger::Reclaim,
+    ) {
         let written = written.min(backed);
         let prefix = referenced.saturating_sub(written).min(backed - written);
         let spare = backed - written - prefix;
         let room = committed.saturating_sub(written);
         let within = spare.min(room);
         if let Some(pending) = self.pending.take() {
-            let cached = pending.into_backed_cache(crate::memory::ledger::CacheKind::Spare, crate::memory::ledger::Reclaim::Unbacked);
+            let cached = pending.into_backed_cache(crate::memory::ledger::CacheKind::Spare, spare_reclaim.clone());
             self.spare.held.push(cached);
         }
-        self.prefix.settle(ledger, prefix);
-        self.spare.settle(ledger, spare - within);
+        self.prefix.settle(ledger, prefix, prefix_reclaim);
+        self.spare.settle(ledger, spare - within, spare_reclaim);
     }
 }
 
 impl Default for StateSlabs {
     fn default() -> Self {
-        use crate::memory::ledger::PoolClass;
         Self {
-            history: PoolSlabs::new(PoolClass::HistoryState),
-            recurrent: PoolSlabs::new(PoolClass::RecurrentState),
+            inner: Rc::new(RefCell::new(StateSlabsInner::new())),
+            spare_reclaimers: [None, None],
+            prefix_reclaimers: [None, None],
         }
     }
 }
 
 impl StateSlabs {
+    pub(super) fn weak(&self) -> std::rc::Weak<RefCell<StateSlabsInner>> {
+        Rc::downgrade(&self.inner)
+    }
+
+    pub(super) fn attach_reclaimers(
+        &mut self,
+        spare: [std::sync::Arc<crate::memory::ledger::LocalReclaimer>; 2],
+        prefix: [std::sync::Arc<crate::memory::ledger::LocalReclaimer>; 2],
+    ) {
+        self.spare_reclaimers = spare.map(Some);
+        self.prefix_reclaimers = prefix.map(Some);
+        #[cfg(any(test, feature = "fixtures"))]
+        {
+            let h_spare = Self::reclaim_for(&self.spare_reclaimers[0]);
+            let r_spare = Self::reclaim_for(&self.spare_reclaimers[1]);
+            let h_prefix = Self::reclaim_for(&self.prefix_reclaimers[0]);
+            let r_prefix = Self::reclaim_for(&self.prefix_reclaimers[1]);
+            let inner = self.inner.borrow();
+            for cached in &inner.history.spare.held {
+                cached.set_reclaim(h_spare.clone());
+            }
+            for cached in &inner.recurrent.spare.held {
+                cached.set_reclaim(r_spare.clone());
+            }
+            for cached in &inner.history.prefix.held {
+                cached.set_reclaim(h_prefix.clone());
+            }
+            for cached in &inner.recurrent.prefix.held {
+                cached.set_reclaim(r_prefix.clone());
+            }
+        }
+    }
+
+    pub(super) fn revoke_reclaimers(&self) {
+        for reclaimer in self.spare_reclaimers.iter().chain(&self.prefix_reclaimers).flatten() {
+            reclaimer.revoke();
+        }
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(super) fn detach_reclaimers(&mut self) {
+        self.revoke_reclaimers();
+        self.spare_reclaimers = [None, None];
+        self.prefix_reclaimers = [None, None];
+    }
+
+    fn reclaim_for(slot: &Option<std::sync::Arc<crate::memory::ledger::LocalReclaimer>>) -> crate::memory::ledger::Reclaim {
+        match slot {
+            Some(reclaimer) => crate::memory::ledger::Reclaim::Backed(
+                std::sync::Arc::downgrade(reclaimer) as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+            ),
+            None => crate::memory::ledger::Reclaim::Unbacked,
+        }
+    }
+
     /// Prepare the history and recurrent state pools before the stores
     /// allocate `(history_alloc, recurrent_alloc)` of new physical pool
     /// blocks: ensures both logical pooled coverage (holding any shortfall as
     /// a pooled `Backing` claim in `claiming`, which [`Self::settle`] turns
     /// spare) and physical `allocatable >= alloc_bytes` via synchronous cache
-    /// reclaim. Refused where free room and reclaimable cache lack it;
-    /// nothing is held then.
+    /// reclaim. Calls `reserve_pool_backing` OUTSIDE any `inner` borrow so
+    /// synchronous state-slab/prefix reclaimers never alias `inner`.
     pub(super) fn reserve(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
@@ -2418,10 +2557,44 @@ impl StateSlabs {
         history_alloc: u64,
         recurrent_alloc: u64,
     ) -> Result<(), crate::memory::ledger::Short> {
-        self.history.reserve(claiming, ledger, history_alloc)?;
-        if let Err(short) = self.recurrent.reserve(claiming, ledger, recurrent_alloc) {
-            self.history.clear_pending();
-            return Err(short);
+        use crate::memory::ledger::PoolClass;
+        {
+            let inner = self.inner.borrow();
+            if history_alloc > 0 {
+                assert!(
+                    inner.history.pending.is_none(),
+                    "invariant violated: a state growth is reserved while another waits to settle"
+                );
+            }
+            if recurrent_alloc > 0 {
+                assert!(
+                    inner.recurrent.pending.is_none(),
+                    "invariant violated: a state growth is reserved while another waits to settle"
+                );
+            }
+        }
+        let history_pending = if history_alloc > 0 {
+            ledger.reserve_pool_backing(claiming, PoolClass::HistoryState, history_alloc)?
+        } else {
+            None
+        };
+        let recurrent_pending = if recurrent_alloc > 0 {
+            match ledger.reserve_pool_backing(claiming, PoolClass::RecurrentState, recurrent_alloc) {
+                Ok(claim) => claim,
+                Err(short) => {
+                    drop(history_pending);
+                    return Err(short);
+                }
+            }
+        } else {
+            None
+        };
+        let mut inner = self.inner.borrow_mut();
+        if history_alloc > 0 {
+            inner.history.pending = history_pending;
+        }
+        if recurrent_alloc > 0 {
+            inner.recurrent.pending = recurrent_pending;
         }
         Ok(())
     }
@@ -2429,36 +2602,39 @@ impl StateSlabs {
     /// What yields took of the retained prefixes' cache that the slabs
     /// still hold: what their holder evicts entries for.
     pub(super) fn prefix_owed(&self) -> u64 {
-        self.history.prefix.owed() + self.recurrent.prefix.owed()
+        let inner = self.inner.borrow();
+        inner.history.prefix.owed() + inner.recurrent.prefix.owed()
     }
 
     pub(super) fn history_prefix_owed(&self) -> u64 {
-        self.history.prefix.owed()
+        self.inner.borrow().history.prefix.owed()
     }
 
     pub(super) fn recurrent_prefix_owed(&self) -> u64 {
-        self.recurrent.prefix.owed()
+        self.inner.borrow().recurrent.prefix.owed()
     }
 
     /// Value the retained prefixes' cache (`Cached::value`): what the entry
     /// their holder evicts first saves ([`ExecutorDomain::value_cache`]).
     pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
-        self.history.prefix.held.iter().for_each(|cached| cached.value(value));
-        self.recurrent.prefix.held.iter().for_each(|cached| cached.value(value));
+        let inner = self.inner.borrow();
+        inner.history.prefix.held.iter().for_each(|cached| cached.value(value));
+        inner.recurrent.prefix.held.iter().for_each(|cached| cached.value(value));
     }
 
     /// What yields took of the spare slabs that the stores still hold:
     /// what releasing their empty slabs frees.
     pub(super) fn spare_owed(&self) -> u64 {
-        self.history.spare.owed() + self.recurrent.spare.owed()
+        let inner = self.inner.borrow();
+        inner.history.spare.owed() + inner.recurrent.spare.owed()
     }
 
     pub(super) fn history_spare_owed(&self) -> u64 {
-        self.history.spare.owed()
+        self.inner.borrow().history.spare.owed()
     }
 
     pub(super) fn recurrent_spare_owed(&self) -> u64 {
-        self.recurrent.spare.owed()
+        self.inner.borrow().recurrent.spare.owed()
     }
 
     /// Settle both the history and recurrent pools independently with each
@@ -2469,8 +2645,13 @@ impl StateSlabs {
         history: (u64, u64, u64, u64),
         recurrent: (u64, u64, u64, u64),
     ) {
-        self.history.settle(ledger, history.0, history.1, history.2, history.3);
-        self.recurrent.settle(ledger, recurrent.0, recurrent.1, recurrent.2, recurrent.3);
+        let h_spare = Self::reclaim_for(&self.spare_reclaimers[0]);
+        let h_prefix = Self::reclaim_for(&self.prefix_reclaimers[0]);
+        let r_spare = Self::reclaim_for(&self.spare_reclaimers[1]);
+        let r_prefix = Self::reclaim_for(&self.prefix_reclaimers[1]);
+        let mut inner = self.inner.borrow_mut();
+        inner.history.settle(ledger, history.0, history.1, history.2, history.3, h_spare, h_prefix);
+        inner.recurrent.settle(ledger, recurrent.0, recurrent.1, recurrent.2, recurrent.3, r_spare, r_prefix);
     }
 }
 
@@ -2482,7 +2663,7 @@ impl StateSlabs {
 /// budget (`graph_demand`).
 pub(super) fn class_demand<F: ProgramFamily>(
     execution: &ExecutionPlan,
-    resources: &mut AllocatedResources,
+    resources: &AllocatedResources,
     family: &F,
     device: &seismic::Device,
     places: usize,
@@ -2768,22 +2949,22 @@ mod group_demand_tests {
 
     #[test]
     fn split_store_vulkan_heap_reserve_refusal_reclaims_host_bank_not_device_bank() {
-        use crate::memory::ledger::{CacheKind, CacheReclaimer, Reclaim, ReclaimError, ReliefBoundary};
+        use crate::memory::ledger::{CacheKind, CacheReclaimer, Reclaim, ReclaimError, ReclaimOutcome, ReliefBoundary};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         struct CountingReclaimer(Arc<AtomicU64>);
         impl CacheReclaimer for CountingReclaimer {
-            fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+            fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
                 self.0.fetch_add(need, Ordering::SeqCst);
-                Ok(need)
+                Ok(ReclaimOutcome::Reclaimed(need))
             }
         }
 
         let (mut domain, _bindings) = super::super::fixtures::fixture(None);
         let (split_ledgers, host_ledger) = domain.resources.ledgers().with_split_host_store(16 << 30, 16 << 30);
         let device_ledger = split_ledgers.device().clone();
-        domain.resources.set_test_ledgers(split_ledgers);
+        domain.set_test_ledgers(split_ledgers);
 
         let dev_reclaimed = Arc::new(AtomicU64::new(0));
         let host_reclaimed = Arc::new(AtomicU64::new(0));
@@ -2824,7 +3005,7 @@ mod group_demand_tests {
             ResourceKind::HostStaging => (domain.resources.ledgers().host(), cap.required.max(on_host)),
             _ => (domain.resources.ledgers().device(), cap.required.max(on_device)),
         };
-        let freed = reclaim_ledger.reclaim_backed(reclaim_need, ReliefBoundary::Idle);
+        let freed = reclaim_ledger.reclaim(reclaim_need, ReliefBoundary::Idle);
         assert_eq!(freed, on_host);
         assert_eq!(
             host_reclaimed.load(Ordering::SeqCst),
@@ -2840,22 +3021,22 @@ mod group_demand_tests {
 
     #[test]
     fn split_store_host_staging_relief_reclaims_host_bank_not_device_bank() {
-        use crate::memory::ledger::{CacheKind, CacheReclaimer, Reclaim, ReclaimError, Relief};
+        use crate::memory::ledger::{CacheKind, CacheReclaimer, Reclaim, ReclaimError, ReclaimOutcome, Relief, ReliefBoundary};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         struct CountingReclaimer(Arc<AtomicU64>);
         impl CacheReclaimer for CountingReclaimer {
-            fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+            fn reclaim(&self, need: u64, _boundary: ReliefBoundary) -> Result<ReclaimOutcome, ReclaimError> {
                 self.0.fetch_add(need, Ordering::SeqCst);
-                Ok(need)
+                Ok(ReclaimOutcome::Reclaimed(need))
             }
         }
 
         let (mut domain, _bindings) = super::super::fixtures::fixture(None);
         let (split_ledgers, host_ledger) = domain.resources.ledgers().with_split_host_store(4 << 30, 4 << 30);
         let device_ledger = split_ledgers.device().clone();
-        domain.resources.set_test_ledgers(split_ledgers);
+        domain.set_test_ledgers(split_ledgers);
 
         let dev_reclaimed = Arc::new(AtomicU64::new(0));
         let host_reclaimed = Arc::new(AtomicU64::new(0));
