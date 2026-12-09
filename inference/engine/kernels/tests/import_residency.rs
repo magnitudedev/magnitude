@@ -584,6 +584,82 @@ fn vulkan_planar_streamed_conversion_matches_the_host_at_real_extents() {
     }
 }
 
+/// Regression check for Issue #355: `routed_round` on Vulkan must convert
+/// `Contract::Shared` host-staged conveyors identically to `Element::repack_host`
+/// across recycled pool ranges (host zeroing after GPU reads of non-zero bytes
+/// at the same pinned `Contract::Shared` block), in-place host overwrites,
+/// full `whole` tiles, and partial-row / sub-word tail shapes.
+#[test]
+fn vulkan_streamed_routed_round_matches_host_over_recycled_shared_conveyor() {
+    let Some(device) = device(seismic::BackendName::Vulkan) else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let _pin_shared = seismic::Tensor::shared(&charges, seismic::Element::i32(), &[16]).unwrap();
+    let cases: &[(&str, &str, &[[u64; 3]])] = &[
+        ("gguf_nvfp4", "nvfp4g16@rows16", &[[1, 512, 2048], [1, 17, 192]]),
+        ("gguf_nvfp4", "nvfp4g16a4@rows16", &[[1, 512, 2048]]),
+        ("gguf_q2_0", "q2g64@rows16", &[[1, 512, 2048], [1, 17, 192]]),
+        ("gguf_q2_k", "q2k@rows16", &[[1, 256, 2048], [1, 17, 512]]),
+        ("gguf_iq2_s", "iq2s@rows16", &[[1, 512, 2048], [1, 17, 512]]),
+        ("gguf_iq1_s", "iq1s@rows16", &[[1, 512, 2048], [1, 17, 512]]),
+        ("gguf_iq1_m", "iq1m@rows16", &[[1, 512, 2048], [1, 17, 512]]),
+        ("gguf_q4_k", "q4k@rows16", &[[1, 256, 2048], [1, 17, 512]]),
+    ];
+    for &(src_name, dst_name, shapes) in cases {
+        let src_el = seismic::Element::named(src_name).unwrap();
+        let dst_el = seismic::Element::named(dst_name).unwrap();
+        for &shape in shapes {
+            let stored_len = src_el.canonical_byte_len(&shape).unwrap();
+            let zero_src = vec![0u8; stored_len as usize];
+            let pat_src = source_bytes(stored_len, shape[1] as u32);
+            let exp_zero = dst_el.repack_host(src_el, &shape, &zero_src).unwrap();
+            let exp_pat = dst_el.repack_host(src_el, &shape, &pat_src).unwrap();
+
+            // 1. Dirty GPU caches on a pinned `Contract::Shared` pool range,
+            //    drop it so the pool recycles the range, then allocate a
+            //    host-zeroed `Tensor::shared` conveyor and run `routed_round`.
+            let sh_pat = seismic::Tensor::shared(&charges, src_el, &shape).unwrap();
+            // SAFETY: no device work uses `sh_pat` yet.
+            unsafe { sh_pat.write_shared(0, &pat_src).unwrap() };
+            let actual_pat = streamed_conversion(&device, &sh_pat, dst_el, &shape);
+            assert!(
+                actual_pat == exp_pat,
+                "{src_name} -> {dst_name} {shape:?} shared pattern mismatch: {} of {} bytes differ",
+                actual_pat.iter().zip(&exp_pat).filter(|(a, b)| a != b).count(),
+                exp_pat.len()
+            );
+            drop(sh_pat);
+
+            let sh_zero = seismic::Tensor::shared(&charges, src_el, &shape).unwrap();
+            let actual_zero = streamed_conversion(&device, &sh_zero, dst_el, &shape);
+            assert!(
+                actual_zero == exp_zero,
+                "{src_name} -> {dst_name} {shape:?} recycled shared zero mismatch: {} of {} bytes differ (first at {:?})",
+                actual_zero.iter().zip(&exp_zero).filter(|(a, b)| a != b).count(),
+                exp_zero.len(),
+                actual_zero.iter().zip(&exp_zero).position(|(a, b)| a != b)
+            );
+
+            // 2. In-place host overwrite on the same `Contract::Shared` tensor.
+            // SAFETY: previous `streamed_conversion` completed before returning.
+            unsafe { sh_zero.write_shared(0, &pat_src).unwrap() };
+            let actual_inplace_pat = streamed_conversion(&device, &sh_zero, dst_el, &shape);
+            assert!(
+                actual_inplace_pat == exp_pat,
+                "{src_name} -> {dst_name} {shape:?} in-place shared pattern mismatch"
+            );
+            // SAFETY: previous `streamed_conversion` completed before returning.
+            unsafe { sh_zero.write_shared(0, &zero_src).unwrap() };
+            let actual_inplace_zero = streamed_conversion(&device, &sh_zero, dst_el, &shape);
+            assert!(
+                actual_inplace_zero == exp_zero,
+                "{src_name} -> {dst_name} {shape:?} in-place shared zero mismatch"
+            );
+        }
+    }
+}
+
 fn dense_import_matches_host_for_all_nine_pairs(device: &seismic::Device) {
     let device = device.clone();
     let charges = seismic::Charges::tally(&device);

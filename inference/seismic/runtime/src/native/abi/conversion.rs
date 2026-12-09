@@ -1306,14 +1306,22 @@ impl<'a> Code<'a> {
                 moved.slot,
                 name = self.name
             ),
-            // The view's first element: the packet's byte offset (a
-            // multiple of the alignment) in `size`-byte elements.
+            // The view's first element: `seismic_shared_u32` is the sole
+            // Workgroup block streaming windows write and read (eliminating
+            // cross-block `WorkgroupMemoryExplicitLayoutKHR` type-punning
+            // across non-inlined calls). 4-byte reads index directly by word;
+            // 1- and 2-byte aligned reads hold the byte offset and shift/mask
+            // out of the containing 32-bit word (never straddling a word).
             #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
-            (Reads::Packet(PacketDialect::GlslShared), None) => format!("const uint {view} = {base} / {size}u;"),
+            (Reads::Packet(PacketDialect::GlslShared), None) => match size {
+                4 => format!("const uint {view} = {base} >> 2u;"),
+                _ => format!("const uint {view} = {base};"),
+            },
             #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
-            (Reads::Packet(PacketDialect::GlslShared), Some(moved)) => {
-                format!("const uint {view} = uint(int({base}) + d{}b) / {size}u;", moved.slot)
-            }
+            (Reads::Packet(PacketDialect::GlslShared), Some(moved)) => match size {
+                4 => format!("const uint {view} = uint(int({base}) + d{}b) >> 2u;", moved.slot),
+                _ => format!("const uint {view} = uint(int({base}) + d{}b);", moved.slot),
+            },
             (_, moved) => {
                 let base = moved.map_or_else(|| String::from(base), |moved| format!("{base} + d{}b", moved.slot));
                 let word = ["uchar", "ushort", "", "uint"][size as usize - 1];
@@ -1326,9 +1334,26 @@ impl<'a> Code<'a> {
             #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
             Reads::Packet(PacketDialect::Glsl) => spelling.word(&format!("{view}.v[{index}]")),
             #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
-            Reads::Packet(PacketDialect::GlslShared) => {
-                spelling.word(&format!("seismic_shared_u{}[{view} + {index}u]", 8 * size))
-            }
+            Reads::Packet(PacketDialect::GlslShared) => match size {
+                4 => format!("seismic_shared_u32[{view} + {index}u]"),
+                2 => {
+                    let at = if index == 0 {
+                        view.clone()
+                    } else {
+                        format!("({view} + {}u)", 2 * index)
+                    };
+                    format!("((seismic_shared_u32[{at} >> 2u] >> (({at} & 2u) * 8u)) & 0xffffu)")
+                }
+                1 => {
+                    let at = if index == 0 {
+                        view.clone()
+                    } else {
+                        format!("({view} + {index}u)")
+                    };
+                    format!("((seismic_shared_u32[{at} >> 2u] >> (({at} & 3u) * 8u)) & 0xffu)")
+                }
+                _ => unreachable!("packet word size is 1, 2, or 4"),
+            },
             _ => spelling.word(&format!("{view}[{index}]")),
         };
         self.declare(local.clone(), format!("const uint {local} = {load};"));
