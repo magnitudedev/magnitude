@@ -524,6 +524,12 @@ const program = Effect.scoped(Effect.gen(function* () {
     // email addresses. Any other scheme could start another program, so it is not opened.
     value.webContents.setWindowOpenHandler(({ url }) => {
       if (/^(https?:\/\/|mailto:)/i.test(url)) run(Effect.tryPromise(() => shell.openExternal(url)).pipe(
+        // Only the origin (the scheme for mailto, which has none): the rest of a link can carry tokens or an email address.
+        Effect.tapError(error => {
+          const link = URL.parse(url)
+          return Effect.logWarning("Could not open link", String(error.cause)).pipe(
+            Effect.annotateLogs({ origin: link?.origin === "null" ? link.protocol : link?.origin }))
+        }),
         Effect.catchAll(() => showNotice({ title: "Could not open the link", description: "Open your browser and try the link again." })),
       ))
       return { action: "deny" }
