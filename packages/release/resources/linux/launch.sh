@@ -22,4 +22,21 @@ exec 9<"$gate/installation.lock"
 flock -s -n 9 || unavailable 'Magnitude is being installed, upgraded or removed. Start it again after the package manager finishes.'
 [ ! -e "$gate/installing" ] || unavailable "$repair"
 # Electron adopts this shared descriptor as close-on-exec before starting children.
+# Enable native Wayland when available (while keeping X11/Xvfb working) and avoid
+# Chromium's Vulkan/ANGLE compositor crashes on Wayland, unless the caller overrides them.
+has_ozone=0
+has_disable_features=0
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --ozone-platform|--ozone-platform=*|--ozone-platform-hint|--ozone-platform-hint=*) has_ozone=1 ;;
+    --disable-features|--disable-features=*) has_disable_features=1 ;;
+  esac
+done
+if [ "$has_disable_features" -eq 0 ]; then
+  set -- --disable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan "$@"
+fi
+if [ "$has_ozone" -eq 0 ]; then
+  set -- --ozone-platform-hint=auto "$@"
+fi
 exec /usr/lib/magnitude-desktop/magnitude "$@"

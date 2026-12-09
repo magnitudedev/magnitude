@@ -18,19 +18,63 @@ const fixture = () => {
   writeFileSync(join(bin, "notify-send"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${root}/notified"\n`, { mode: 0o755 })
   const script = join(root, "launch")
   writeFileSync(script, source.replace("gate=/var/lib/magnitude-desktop", `gate=${gate}`).replace("/usr/lib/magnitude-desktop/magnitude", app), { mode: 0o755 })
-  const run = () => spawnSync("/bin/sh", [script, "--background"], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } })
+  const run = (args: readonly string[] = ["--background"]) =>
+    spawnSync("/bin/sh", [script, ...args], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } })
   const notified = () => { try { return readFileSync(join(root, "notified"), "utf8") } catch { return null } }
   return { gate, run, notified }
 }
 
+const defaultOzoneFlag = "--ozone-platform-hint=auto"
+const defaultDisableFeaturesFlag = "--disable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan"
+
 describe.skipIf(process.platform !== "linux" || !hasFlock)("Linux installed launcher", () => {
-  it("starts the application with its arguments when the installation is complete", () => {
+  it("starts the application with Wayland/Vulkan flags before its arguments when the installation is complete", () => {
     const { gate, run, notified } = fixture()
     writeFileSync(join(gate, "installation.lock"), "")
     chmodSync(join(gate, "installation.lock"), 0o444)
     const result = run()
     expect(result.status).toBe(0)
-    expect(result.stdout).toBe("started --background\n")
+    expect(result.stdout).toBe(`started ${defaultOzoneFlag} ${defaultDisableFeaturesFlag} --background\n`)
+    expect(notified()).toBeNull()
+  })
+  it("starts cleanly with no caller arguments", () => {
+    const { gate, run, notified } = fixture()
+    writeFileSync(join(gate, "installation.lock"), "")
+    chmodSync(join(gate, "installation.lock"), 0o444)
+    const result = run([])
+    expect(result.status).toBe(0)
+    expect(result.stdout).toBe(`started ${defaultOzoneFlag} ${defaultDisableFeaturesFlag}\n`)
+    expect(notified()).toBeNull()
+  })
+  it("preserves caller-supplied ozone and disable-features overrides without duplicating flags", () => {
+    const { gate, run, notified } = fixture()
+    writeFileSync(join(gate, "installation.lock"), "")
+    chmodSync(join(gate, "installation.lock"), 0o444)
+
+    const x11Equals = run(["--ozone-platform=x11", "--background"])
+    expect(x11Equals.status).toBe(0)
+    expect(x11Equals.stdout).toBe(`started ${defaultDisableFeaturesFlag} --ozone-platform=x11 --background\n`)
+
+    const x11Separate = run(["--ozone-platform", "x11", "--background"])
+    expect(x11Separate.status).toBe(0)
+    expect(x11Separate.stdout).toBe(`started ${defaultDisableFeaturesFlag} --ozone-platform x11 --background\n`)
+
+    const ozoneHintSeparate = run(["--ozone-platform-hint", "wayland", "--background"])
+    expect(ozoneHintSeparate.status).toBe(0)
+    expect(ozoneHintSeparate.stdout).toBe(`started ${defaultDisableFeaturesFlag} --ozone-platform-hint wayland --background\n`)
+
+    const customFeaturesEquals = run(["--disable-features=UseOzonePlatform", "--background"])
+    expect(customFeaturesEquals.status).toBe(0)
+    expect(customFeaturesEquals.stdout).toBe(`started ${defaultOzoneFlag} --disable-features=UseOzonePlatform --background\n`)
+
+    const customFeaturesSeparate = run(["--disable-features", "UseOzonePlatform", "--background"])
+    expect(customFeaturesSeparate.status).toBe(0)
+    expect(customFeaturesSeparate.stdout).toBe(`started ${defaultOzoneFlag} --disable-features UseOzonePlatform --background\n`)
+
+    // Relaunches pass the previous process's argv back into the launcher: flags must stay idempotent.
+    const relaunch = run([defaultOzoneFlag, defaultDisableFeaturesFlag, "--background"])
+    expect(relaunch.status).toBe(0)
+    expect(relaunch.stdout).toBe(`started ${defaultOzoneFlag} ${defaultDisableFeaturesFlag} --background\n`)
     expect(notified()).toBeNull()
   })
   it("tells a launch without a terminal that an interrupted package change needs a reinstall", () => {

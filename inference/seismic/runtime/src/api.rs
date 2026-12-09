@@ -63,6 +63,22 @@ pub enum CallError {
     },
 }
 
+impl CallError {
+    /// The memory-capacity refusal `(required, available)` carried by this call
+    /// error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Invocation(error) => error.capacity_refusal(),
+            Self::Execution(error) => error.capacity_refusal(),
+            Self::Workflow(error) => error.capacity_refusal(),
+            Self::Unfenced { issue, fence } => {
+                issue.capacity_refusal().or_else(|| fence.capacity_refusal())
+            }
+            Self::Output(_) => None,
+        }
+    }
+}
+
 /// A caller-supplied native result does not match the checked entry contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputError {
@@ -546,6 +562,28 @@ pub enum TensorError {
     Execution(ExecutionError),
 }
 
+impl TensorError {
+    /// The memory-capacity refusal `(required, available)` carried by this
+    /// tensor error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Execution(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+}
+
+impl WorkflowError {
+    /// The memory-capacity refusal `(required, available)` carried by this
+    /// workflow error, if any.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::TensorView(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+}
+
 /// Why a 32-bit word of a view cannot be accessed in place by the host
 /// (`load_acquire`, `store_release`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -836,6 +874,17 @@ pub mod device {
         /// ([`seismic_topology::Executor::is_wddm`]).
         pub fn is_wddm(&self) -> bool {
             self.info.is_wddm()
+        }
+        /// Whether this opened logical device has observed a terminal device
+        /// loss (e.g. `VK_ERROR_DEVICE_LOST` from a GPU driver timeout / TDR).
+        pub fn is_lost(&self) -> bool {
+            match &self.kind {
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => opened.service().is_lost(),
+                OpenedKind::Cuda(_) | OpenedKind::Cpu(_) => false,
+                #[cfg(target_os = "macos")]
+                OpenedKind::Metal(_) => false,
+            }
         }
         /// Live headroom of a discrete device's non-device-local / shared
         /// system heap (Vulkan GTT / WDDM shared heap, Windows WDDM CUDA

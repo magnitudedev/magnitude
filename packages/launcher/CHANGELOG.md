@@ -1,5 +1,27 @@
 # @magnitudedev/cli
 
+## 0.3.24
+
+### Patch Changes
+
+- [`431af21`](https://github.com/magnitudedev/magnitude/commit/431af21e8acdb2d8f822898b7583e265acdc315f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Linux discrete CUDA double-subtracting competing GPU memory (`others`) in `bank_budget` by removing the stale global `CudaCtxTrack` reserve tracker and using the pure capacity-derived elastic headroom `(capacity / 32).clamp(256 MiB, 512 MiB).min(capacity / 4)`, restoring full VRAM utilization and dynamic bank growth when external GPU memory frees ([#431](https://github.com/magnitudedev/magnitude/issues/431)).
+
+- [`36b007e`](https://github.com/magnitudedev/magnitude/commit/36b007e48f20cf727062936c3f1683022c051c40) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate Desktop Chat cold-start flash and model-selector jitter by holding the startup loading skeleton until installed models finish initial assessment and servable models catch up, without ever blanking an already-settled chat view.
+
+- [`f5c7054`](https://github.com/magnitudedev/magnitude/commit/f5c705429855bdd952125744ca8c7215f86603f9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Linux Desktop crashes under GNOME Wayland (such as Ubuntu 26.04 LTS) by passing `--ozone-platform-hint=auto` and `--disable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan` in the Linux launcher unless overridden by the caller ([#451](https://github.com/magnitudedev/magnitude/issues/451)).
+
+- [`412b2d9`](https://github.com/magnitudedev/magnitude/commit/412b2d975b9985e6aab9315668b820668f1ac19c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal kernel tuner reference specialization mismatch on mixed-quant MoE models such as Inkling 2 Mini at 32K context by preserving distinct reference values on dependent launch parameters in `OnDevice::with_defaults_at` ([#417](https://github.com/magnitudedev/magnitude/issues/417)).
+
+- [`5ab073d`](https://github.com/magnitudedev/magnitude/commit/5ab073d0e3ba9e56d438290e7c2e6855e0a18714) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix transient VRAM contention during standing kernel measurement permanently caching `Record::Unobtainable` across restarts by preserving structured capacity-refusal provenance, releasing attempt markers and emitting `MeasureFailure::Busy` when `required <= physical_capacity`, and waking backed-off measurement retries immediately when `models load` is requested ([#448](https://github.com/magnitudedev/magnitude/issues/448)).
+
+- [`dec0977`](https://github.com/magnitudedev/magnitude/commit/dec0977fe0e029cfcdcb3bede543712d2f12c032) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix vision requests hanging for minutes with 0% GPU utilization and wedging follow-up text requests on quantized multimodal projectors (such as `LFM3-VL-2B-Q8_0`, `Muse-Glimmer-30B`, and `Qwen4-35B-A3B`) by replacing the single-threaded scalar reference interpreter in host dequantization with multi-threaded SIMD `decode_f32_host` across all registered GGUF formats ([#416](https://github.com/magnitudedev/magnitude/issues/416)).
+
+- [`2f68ef3`](https://github.com/magnitudedev/magnitude/commit/2f68ef3cbcb7bd2eb9e5b6c0e82be5a1e82eb06b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows AMD Vulkan (`amdvlk64.dll`) routed-expert corruption and stalls by enabling call inlining on `AMD_PROPRIETARY`, replacing the Vulkan two-phase `LANDED` state machine with a uniform scalar grid-stride loop, unifying `routed_land`/`routed_round` onto a single `Workgroup` block with standard `barrier()`, and emitting member-level `devicecoherent` loads ([#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`ed132bb`](https://github.com/magnitudedev/magnitude/commit/ed132bbcc2db0f5a6385f5c7d11d386be115e8eb) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows Vulkan immediate `opening the Vulkan device failed: device lost: vkQueueSubmit2` retry failures after a driver reset/TDR by invalidating poisoned `VkInstance` handles on `VK_ERROR_DEVICE_LOST`, retrying `Device::open` on a fresh `VkInstance` across the WDDM reset window, preserving `LoadError::DeviceLost` across open/tuning/qualification, and stopping `prepare()` from absorbing `DeviceLost` into `Preparation::Incomplete` ([#393](https://github.com/magnitudedev/magnitude/issues/393)).
+
+- [`1849c5a`](https://github.com/magnitudedev/magnitude/commit/1849c5ab69bf8fb22334a34ab4d362937fd1cd7f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Speed up Metal decode and prefill across Apple Silicon (up to +70% faster on M1 Ultra, beating `llama.cpp` by 1.26x on `Qwen4-35B-A3B`) by keeping one concurrent compute encoder open across `DirectBatch::group()` boundaries with in-encoder buffer barriers instead of tearing down/reopening an encoder per launch group, and by fusing Metal `stream_mix_up_collapsed` ([#373](https://github.com/magnitudedev/magnitude/issues/373)).
+
 ## 0.3.23
 
 ### Patch Changes

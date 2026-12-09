@@ -190,7 +190,7 @@ pub(crate) use super::headroom::windows_uma_bank_reserve;
 #[cfg(test)]
 pub(crate) use super::headroom::{discrete_device_safe_occupancy, parse_linux_uma_reserve};
 pub(crate) use super::headroom::{
-    cuda_primary_ctx_reserve, discrete_device_cache_reserve, scarcity_threshold,
+    discrete_cuda_elastic_headroom, discrete_device_cache_reserve, scarcity_threshold,
     unified_gpu_bank_reserve, wddm_local_cache_reserve,
 };
 
@@ -1761,27 +1761,13 @@ Node 0, zone   Normal
         // Empty or missing zoneinfo returns None cleanly.
         assert_eq!(parse_linux_uma_reserve("", Some(65536), 4096), None);
 
-        // 2. CUDA: measured `free_before_ctx - free_after_ctx` on 12 GB, 24 GB, 32 GB.
-        // 12 GB RTX 3060 (~280 MiB primary context):
-        assert_eq!(
-            cuda_primary_ctx_reserve(Some(12 * GIB - 200 * MIB), 12 * GIB - 480 * MIB, 12 * GIB),
-            280 * MIB
-        );
-        // 24 GB A10G (~258 MiB primary context):
-        assert_eq!(
-            cuda_primary_ctx_reserve(Some(24 * GIB), 24 * GIB - 258 * MIB, 24 * GIB),
-            258 * MIB
-        );
-        // 32 GB RTX 5090 (~410 MiB primary context):
-        assert_eq!(
-            cuda_primary_ctx_reserve(Some(32 * GIB), 32 * GIB - 410 * MIB, 32 * GIB),
-            410 * MIB
-        );
-        // Direct open without prior unopened sample uses initial post-open driver delta:
-        assert_eq!(
-            cuda_primary_ctx_reserve(None, 24 * GIB - 320 * MIB, 24 * GIB),
-            320 * MIB
-        );
+        // 2. CUDA: pure capacity-derived elastic headroom on 8/12/16/24/32 GB & tiny stores.
+        assert_eq!(discrete_cuda_elastic_headroom(8 * GIB), 256 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(12 * GIB), 384 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(24 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
 
         // 3. Metal: `Ceiling::execution_reserve()` derives from OS `reclaim_band`, bounded by `limit`.
         let m4_sample = seismic::host_samples::m4_pro();

@@ -35,7 +35,7 @@ for the CLI-only install, running `magnitude serve` in the background, updates, 
 The following commands manage models and agent connections:
 
 ```text
-magnitude update [check|status|download|install|discard]
+magnitude update [<version>|check|status|download|install|discard|pin|unpin]
 magnitude app open
 magnitude serve
 magnitude status

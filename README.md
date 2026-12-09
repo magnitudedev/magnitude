@@ -31,6 +31,9 @@ Download the installer:
 - **Linux x64:** [.deb](https://magnitude.dev/api/installer?os=linux&arch=x64&package=deb) · [.rpm](https://magnitude.dev/api/installer?os=linux&arch=x64&package=rpm) · [.pkg.tar.zst](https://magnitude.dev/api/installer?os=linux&arch=x64&package=pacman)
 - **Linux ARM64:** [.deb](https://magnitude.dev/api/installer?os=linux&arch=arm64&package=deb) · [.rpm](https://magnitude.dev/api/installer?os=linux&arch=arm64&package=rpm)
 
+> [!NOTE]
+> **Updating from Desktop 0.3.21 or 0.3.22?** In-app updates fail on those two versions. Download and run the latest installer above (or from [magnitude.dev/download](https://magnitude.dev/download)) — it upgrades in-place and keeps your models, chats, and settings.
+
 Setting up a server? Install the CLI only:
 
 ```sh

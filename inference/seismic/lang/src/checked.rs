@@ -1395,11 +1395,11 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
 }
 
 impl OnDevice {
-    /// The implementation with every parameter's default resolved at
-    /// `statics` and stated as its value: a change to the parameters'
-    /// listed values ([`Self::adjusted`]) then keeps each default where
-    /// its declaration put it, whatever `least` or `greatest` would pick
-    /// over the new values.
+    /// The implementation with every parameter's default (and validation
+    /// reference, when distinct) resolved at `statics` and stated as its
+    /// value: a change to the parameters' listed values ([`Self::adjusted`])
+    /// then keeps each default and reference where its declaration put it,
+    /// whatever `least` or `greatest` would pick over the new values.
     pub fn with_defaults_at(
         mut self,
         statics: &NativeSpecialization,
@@ -1418,7 +1418,7 @@ impl OnDevice {
             .zip(references)
         {
             parameter.default = NativeDefault::Value(NativeNatExpr::Constant(default_value));
-            if parameter.reference.is_some() {
+            if parameter.reference.is_some() || reference_value != default_value {
                 parameter.reference = Some(NativeDefault::Value(NativeNatExpr::Constant(reference_value)));
             }
         }
@@ -1828,8 +1828,11 @@ pub struct NativeParameter {
     pub form: bool,
     pub values: Vec<u64>,
     pub default: NativeDefault,
-    /// Optional numerical-validation oracle value (only on `arithmetic`
-    /// parameters). When `None`, `default` is also the validation reference.
+    /// Optional numerical-validation oracle value. Declarations only permit
+    /// `reference` on `arithmetic` parameters, and [`OnDevice::with_defaults_at`]
+    /// also materializes it on dependent parameters whose resolved reference
+    /// differs from their resolved default. When `None`, `default` is also the
+    /// validation reference.
     pub reference: Option<NativeDefault>,
     pub role: NativeParameterRole,
 }
@@ -6320,6 +6323,32 @@ mod native_tests {
         let reference = fixed.reference_specialization(&statics).unwrap();
         assert_eq!(default.param("LANES"), Some(8));
         assert_eq!(reference.param("LANES"), Some(8));
+    }
+
+    #[test]
+    fn with_defaults_at_preserves_dependent_launch_param_reference() {
+        let ok = crate::native_source::check_fixture(
+            source(
+                "native scale for metal from \"scale.metal\":\n    static (N)\n    params (arithmetic PACK in [0, 1] default 1 reference 0)\n    launch scale:\n        params (TALL_K in [64, 128] default greatest where TALL_K == 64 or (TALL_K == 128 and PACK == 0))\n        threadgroups (ceil_div(N, TALL_K), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+            ),
+            &[],
+        )
+        .expect("dependent launch parameter checks");
+        let entry = ok.entry_named("scale").unwrap();
+        let native = ok.native_implementation(entry, BackendName::Metal).unwrap();
+        let statics = NativeSpecialization::new().with_static("N", 512);
+        let before = DeviceBound(native.clone());
+        let after = before.clone().with_defaults_at(&statics).unwrap();
+        let default_before = before.default_specialization(&statics).unwrap();
+        let default_after = after.default_specialization(&statics).unwrap();
+        let reference_before = before.reference_specialization(&statics).unwrap();
+        let reference_after = after.reference_specialization(&statics).unwrap();
+        assert_eq!(default_before.param("PACK"), Some(1));
+        assert_eq!(default_before.launch_param(0, "TALL_K"), Some(64));
+        assert_eq!(default_after, default_before);
+        assert_eq!(reference_before.param("PACK"), Some(0));
+        assert_eq!(reference_before.launch_param(0, "TALL_K"), Some(128));
+        assert_eq!(reference_after, reference_before);
     }
 
     /// The declared defaults are only the first candidate: at statics where

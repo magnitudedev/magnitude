@@ -881,6 +881,11 @@ impl Device {
     pub fn is_wddm(&self) -> bool {
         self.inner.is_wddm()
     }
+    /// Whether this opened logical device has observed a terminal device loss
+    /// (e.g. `VK_ERROR_DEVICE_LOST` from a GPU driver timeout / TDR).
+    pub fn is_lost(&self) -> bool {
+        self.inner.is_lost()
+    }
     /// Whether this device mirrors graph upload regions from pinned host
     /// memory (`Contract::Upload`) into device-local VRAM (`Contract::DeviceOnly`).
     pub fn mirrors_upload_to_device(&self) -> bool {
@@ -1320,6 +1325,21 @@ impl Element {
             .map(|extent| usize::try_from(*extent).ok())
             .collect::<Option<Vec<_>>>()?;
         seismic_lang::interp::decode_values(self.0, &shape, bytes).ok()
+    }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` into row-major `f32` values
+    /// (`seismic_native_cpu::decode::decode_f32`), parallelized across host
+    /// threads. `None` when the representation has no native decode path or
+    /// `bytes` is not its canonical byte count.
+    pub fn decode_f32_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<f32>> {
+        seismic_native_cpu::decode::decode_f32(self.0, shape, bytes)
+    }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` into row-major little-endian `f32` bytes
+    /// (`seismic_native_cpu::decode::decode_f32_bytes`), parallelized across
+    /// host threads. `None` as [`Element::decode_f32_host`].
+    pub fn decode_f32_bytes_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<u8>> {
+        seismic_native_cpu::decode::decode_f32_bytes(self.0, shape, bytes)
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer

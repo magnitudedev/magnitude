@@ -3649,17 +3649,18 @@ fn metal_transient_async_drop_lag_does_not_permanently_pin_wired_grant() {
 /// admission.
 #[test]
 fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_admission() {
-    use crate::memory::supply::{cuda_primary_ctx_reserve, discrete_device_cache_reserve};
+    use crate::memory::supply::{discrete_cuda_elastic_headroom, discrete_device_cache_reserve};
 
     const MIB: u64 = 1 << 20;
     const VRAM: u64 = 23 * GB; // A10G 23 GiB
-    const RESERVE: u64 = 260 * MIB;
+    const RESERVE: u64 = 512 * MIB;
     const COMMITTED: u64 = 10 * GB;
     const EXTERNAL_CTX: u64 = 260 * MIB;
 
-    assert_eq!(cuda_primary_ctx_reserve(Some(VRAM), VRAM - RESERVE, VRAM), RESERVE);
-    assert_eq!(cuda_primary_ctx_reserve(Some(12 * GB), 12 * GB - 280 * MIB, 12 * GB), 280 * MIB);
-    assert_eq!(cuda_primary_ctx_reserve(None, 32 * GB - 410 * MIB, 32 * GB), 410 * MIB);
+    assert_eq!(discrete_cuda_elastic_headroom(8 * GB), 256 * MIB);
+    assert_eq!(discrete_cuda_elastic_headroom(12 * GB), 384 * MIB);
+    assert_eq!(discrete_cuda_elastic_headroom(VRAM), RESERVE);
+    assert_eq!(discrete_cuda_elastic_headroom(32 * GB), RESERVE);
     use crate::memory::supply::discrete_device_safe_occupancy;
     // Below 75% spill point: keeps only the baseline (capacity / 32).min(512 MiB).
     assert_eq!(discrete_device_cache_reserve(8 * GB, 0), (8 * GB) / 32);
@@ -3789,6 +3790,156 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
     let pressed = ledger.estimate();
     assert_eq!(pressed.hold_room(), bank_bytes - EXTERNAL_CTX);
     assert_eq!(pressed.budget(), VRAM - EXTERNAL_CTX);
+}
+
+/// Issue #431 regression 1: Linux discrete CUDA with 4.5 GiB held by an
+/// external process on a 10.79 GiB / 12 GiB GPU must NOT bake `others` into
+/// `cache_reserve` and double-subtract it from elastic bank sizing.
+#[test]
+fn issue_431_discrete_cuda_external_contention_does_not_double_subtract_others() {
+    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+
+    const MIB: u64 = 1 << 20;
+    const CAPACITY: u64 = 10_790 * MIB; // ~10.79 GiB usable on 12 GiB RTX 3060
+    const OTHERS: u64 = 4_608 * MIB;    // 4.5 GiB held by external CUDA process
+    const COMMITTED: u64 = 2_048 * MIB; // 2 GiB resident weights/state
+    let reserve = discrete_cuda_elastic_headroom(CAPACITY);
+
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device(CAPACITY, CAPACITY - OTHERS, NOW)
+            .with_cache_reserve(reserve)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let _committed = commit(&ledger, COMMITTED);
+    let est = ledger.estimate();
+
+    assert_eq!(est.others(), OTHERS);
+    assert_eq!(est.budget(), CAPACITY - OTHERS);
+    assert_eq!(est.cache_reserve(), reserve);
+    // Elastic bank sizing subtracts `others` ONCE (via `budget`) plus the small
+    // bounded elastic cushion `reserve` (~337 MiB), NOT `others` a second time!
+    let expected_bank_budget = (CAPACITY - OTHERS) - reserve;
+    assert_eq!(est.bank_budget(), expected_bank_budget);
+    assert_eq!(est.import_room(), expected_bank_budget - COMMITTED);
+    assert_eq!(est.hold_room(), expected_bank_budget - COMMITTED);
+}
+
+/// Issue #431 regression 2: when competing processes hold more than half of
+/// VRAM (`others > capacity / 2`), double-subtraction previously collapsed
+/// elastic bank room to zero (`budget - others == 0`); with pure capacity
+/// headroom, elastic bank room stays `budget - headroom - committed`.
+#[test]
+fn issue_431_discrete_cuda_others_over_half_capacity_keeps_remaining_room() {
+    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+
+    const MIB: u64 = 1 << 20;
+    const CAPACITY: u64 = 12 * GB;
+    const OTHERS: u64 = 7 * GB; // > 50% of 12 GiB
+    const COMMITTED: u64 = 1 * GB;
+    let reserve = discrete_cuda_elastic_headroom(CAPACITY);
+    assert_eq!(reserve, 384 * MIB);
+
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device(CAPACITY, CAPACITY - OTHERS, NOW)
+            .with_cache_reserve(reserve)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let _committed = commit(&ledger, COMMITTED);
+    let est = ledger.estimate();
+
+    assert_eq!(est.budget(), 5 * GB);
+    assert_eq!(est.bank_budget(), 5 * GB - 384 * MIB);
+    assert_eq!(est.import_room(), 4 * GB - 384 * MIB);
+    assert_eq!(est.hold_room(), 4 * GB - 384 * MIB);
+}
+
+/// Issue #431 regression 3: when a competing CUDA process exits after device
+/// open, `cache_reserve` stays bounded at `discrete_cuda_elastic_headroom`
+/// (no frozen global tracker!) and elastic bank room immediately recovers to
+/// full `capacity - headroom`.
+#[test]
+fn issue_431_discrete_cuda_recovers_full_vram_when_external_process_exits() {
+    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+
+    const MIB: u64 = 1 << 20;
+    const CAPACITY: u64 = 12 * GB;
+    const OTHERS: u64 = 4_608 * MIB;
+    const COMMITTED: u64 = 2 * GB;
+    let reserve = discrete_cuda_elastic_headroom(CAPACITY);
+
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    // Initial reading while external process holds 4.5 GiB:
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device(CAPACITY, CAPACITY - OTHERS, NOW)
+            .with_cache_reserve(reserve)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let _committed = commit(&ledger, COMMITTED);
+    let contended = ledger.estimate();
+    assert_eq!(contended.hold_room(), CAPACITY - OTHERS - reserve - COMMITTED);
+
+    // External process exits, freeing its 4.5 GiB (device now reports CAPACITY - COMMITTED free):
+    ledger.read(
+        ledger.sampled(clock.next()),
+        Reading::device(CAPACITY, CAPACITY - COMMITTED, NOW)
+            .with_cache_reserve(reserve)
+            .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+    );
+    let recovered = ledger.estimate();
+    assert_eq!(recovered.others(), 0);
+    assert_eq!(recovered.budget(), CAPACITY);
+    assert_eq!(recovered.bank_budget(), CAPACITY - reserve);
+    assert_eq!(recovered.hold_room(), CAPACITY - reserve - COMMITTED);
+    assert_eq!(recovered.import_room(), CAPACITY - reserve - COMMITTED);
+}
+
+/// Issue #431 regression 4 (F-050 idle cushion): on a solo discrete CUDA GPU
+/// with zero competing usage, `discrete_cuda_elastic_headroom` preserves a
+/// 256–512 MiB elastic cushion so a newly started external CUDA process can
+/// initialize its primary context (~260 MiB) and trigger live bank shrink
+/// without immediate OOM, while resident admission (`budget`/`room`) still
+/// sees full `capacity`.
+#[test]
+fn issue_431_discrete_cuda_solo_preserves_f050_idle_cushion() {
+    use crate::memory::supply::{discrete_cuda_elastic_headroom, DiscreteCacheReservePolicy};
+
+    const MIB: u64 = 1 << 20;
+    for &(cap, expected_cushion) in &[
+        (8 * GB, 256 * MIB),
+        (12 * GB, 384 * MIB),
+        (16 * GB, 512 * MIB),
+        (24 * GB, 512 * MIB),
+        (32 * GB, 512 * MIB),
+    ] {
+        let reserve = discrete_cuda_elastic_headroom(cap);
+        assert_eq!(reserve, expected_cushion);
+
+        let (_scope, ledger, _pool) = host();
+        let mut clock = Clock::new();
+        ledger.read(
+            ledger.sampled(clock.next()),
+            Reading::device(cap, cap, NOW)
+                .with_cache_reserve(reserve)
+                .with_reserve_policy(DiscreteCacheReservePolicy::Fixed),
+        );
+        let est = ledger.estimate();
+        assert_eq!(est.budget(), cap, "resident admission sees full capacity");
+        assert_eq!(est.room(), cap, "resident room sees full capacity");
+        assert_eq!(est.bank_budget(), cap - expected_cushion);
+        assert_eq!(est.target(), cap - expected_cushion);
+        assert!(
+            cap - est.target() >= 256 * MIB,
+            "idle cushion must accommodate an external CUDA primary context"
+        );
+    }
 }
 
 /// Executing a relief plan at `ReliefBoundary::InFlight` must NEVER invoke a

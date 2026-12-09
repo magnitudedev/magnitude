@@ -20,7 +20,6 @@ use magnitude_ggml::tables::{
     IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL, KVALUES_MXFP4,
 };
 use seismic::{DType, Element};
-use std::borrow::Cow;
 
 /// Number of top coarse candidates refined against the exact target LM head.
 pub(crate) const SHORTLIST_K: u64 = 64;
@@ -257,22 +256,14 @@ fn quantize_rows_with(
         .unwrap_or(1)
         .min(rows.max(1));
     let rows_per_thread = rows.div_ceil(threads);
-    let fallback_packet = if fast.is_some() {
-        None
-    } else {
-        Some(
-            crate::planning::value_packets(source)
-                .ok_or_else(|| format!("{} has no packet representation", source.name()))?,
-        )
-    };
-    // Keep each fallback repack batch under 512 KiB of source bytes (below
+    // Keep each fallback decode batch under 512 KiB of source bytes (below
     // `repack`'s 1 MiB multi-thread threshold so worker threads never nest
-    // thread pools) and under 2 MiB of decoded F64 scratch per worker.
+    // thread pools) and under 2 MiB of decoded F32 scratch per worker.
     const FALLBACK_SRC_BYTES: usize = 512 * 1024;
     const FALLBACK_SCRATCH_BYTES: usize = 2 * 1024 * 1024;
     const FALLBACK_MAX_BATCH_ROWS: usize = 256;
     let fallback_batch_rows = (FALLBACK_SRC_BYTES / src_row_bytes.max(1))
-        .min(FALLBACK_SCRATCH_BYTES / (columns * std::mem::size_of::<f64>()).max(1))
+        .min(FALLBACK_SCRATCH_BYTES / (columns * std::mem::size_of::<f32>()).max(1))
         .clamp(1, FALLBACK_MAX_BATCH_ROWS);
 
     std::thread::scope(|scope| -> Result<(), String> {
@@ -286,8 +277,8 @@ fn quantize_rows_with(
             let src_chunk = &bytes[start_row * src_row_bytes..(start_row + chunk_rows) * src_row_bytes];
             handles.push(
                 seismic::threads::spawn_scoped(scope, "draft-quantize", move || -> Result<(), String> {
-                    let mut row_f32 = vec![0.0f32; columns];
                     if let Some(decoder) = fast {
+                        let mut row_f32 = vec![0.0f32; columns];
                         for r in 0..chunk_rows {
                             let src_row = &src_chunk[r * src_row_bytes..(r + 1) * src_row_bytes];
                             let dst_row = &mut dst_chunk[r * dst_row_bytes..(r + 1) * dst_row_bytes];
@@ -295,40 +286,21 @@ fn quantize_rows_with(
                             encode_row(&row_f32, dst_row);
                         }
                     } else {
-                        let packet = fallback_packet.expect("fallback packet present");
                         let mut r = 0;
                         while r < chunk_rows {
                             let batch = (chunk_rows - r).min(fallback_batch_rows);
                             let batch_shape = [batch as u64, columns as u64];
                             let src_batch =
                                 &src_chunk[r * src_row_bytes..(r + batch) * src_row_bytes];
-                            let canonical = if packet == source {
-                                Cow::Borrowed(src_batch)
-                            } else {
-                                Cow::Owned(
-                                    packet
-                                        .repack_host(source, &batch_shape, src_batch)
-                                        .ok_or_else(|| {
-                                            format!(
-                                                "{} has no conversion into {}",
-                                                source.name(),
-                                                packet.name()
-                                            )
-                                        })?,
-                                )
-                            };
-                            let values = packet
-                                .decode_host(&batch_shape, &canonical)
+                            let values = source
+                                .decode_f32_host(&batch_shape, src_batch)
                                 .ok_or_else(|| {
-                                    format!("{} does not decode on the host", packet.name())
+                                    format!("{} does not decode on the host", source.name())
                                 })?;
                             for (i, row_vals) in values.chunks_exact(columns).enumerate() {
-                                for (dst, &src) in row_f32.iter_mut().zip(row_vals) {
-                                    *dst = src as f32;
-                                }
                                 let dst_row = &mut dst_chunk
                                     [(r + i) * dst_row_bytes..(r + i + 1) * dst_row_bytes];
-                                encode_row(&row_f32, dst_row);
+                                encode_row(row_vals, dst_row);
                             }
                             r += batch;
                         }

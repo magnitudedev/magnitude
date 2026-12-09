@@ -293,15 +293,37 @@ native stream_mix_down for cpu from "cpu/stream_mix_down.rs":
         threadgroups (min(LR + C * S, device.units), 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
-# Metal: the `dense` projection (single) over the plain low-rank rows, with
-# the `Mix` epilogue; keep `gemv_rows` at 16 simdgroups (qualified at M=3..4)
-# and `gemv_pair` at 8 simdgroups (1.50x faster at M=2).
+# Metal: up to PROJECTION_GEMV_MAX_M (`S in 2..=32`, `LR <= 1024`),
+# `stream_mix_up_collapsed*` fuse all streams' projections over an 8-column
+# tile per threadgroup (2 rows per 8-lane group, 1 simdgroup per stream up to
+# 4) directly into collapsed `[M, H]` with zero `per_stream` scratch and zero
+# separate collapse launch; wider or prefill calls write `per_stream` partials
+# and collapse them in stream order.
 native stream_mix_up for metal from "metal/stream_mix_up.metal":
     static (H, S, LR)
     where H % 32 == 0 and LR % 32 == 0
-    scratch per_stream bytes (M * S * H * 4) when S > 1
+    scratch per_stream bytes (M * S * H * 4) when S > 1 and (M > PROJECTION_GEMV_MAX_M or S > 32 or LR > 1024 or operands(UW) != 0)
     project dense single (up_weight)
-    launch stream_mix_up_collapse when S > 1:
+    launch stream_mix_up_collapsed replaces gemv when S > 1 and S <= 32 and LR <= 1024 and operands(UW) == 0:
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes ((min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)) * (LR * 2 + S * 4 + min(S, 4) * 32 + min(1, S / 5) * 32))
+    launch stream_mix_up_collapsed_pair replaces gemv_pair when S > 1 and S <= 32 and LR <= 1024 and operands(UW) == 0:
+        alike (stream_mix_up_collapsed)
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes ((min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)) * (LR * 2 + S * 4 + min(S, 4) * 32 + min(1, S / 5) * 32))
+    launch stream_mix_up_collapsed_rows replaces gemv_rows when S > 1 and S <= 32 and LR <= 1024 and operands(UW) == 0:
+        alike (stream_mix_up_collapsed)
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes ((min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)) * (LR * 2 + S * 4 + min(S, 4) * 32 + min(1, S / 5) * 32))
+    launch stream_mix_up_collapsed_batch replaces batch when M <= PROJECTION_GEMV_MAX_M and S > 1 and S <= 32 and LR <= 1024 and operands(UW) == 0:
+        alike (stream_mix_up_collapsed)
+        threadgroups (ceil_div(H, 8), 1, 1)
+        threads_per_threadgroup (min(S, 4) * 32, 1, 1)
+        shared_bytes ((min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)) * (LR * 2 + S * 4 + min(S, 4) * 32 + min(1, S / 5) * 32))
+    launch stream_mix_up_collapse when S > 1 and (M > PROJECTION_GEMV_MAX_M or S > 32 or LR > 1024 or operands(UW) != 0):
         threadgroups (ceil_div(H, 1024), min(M, 32768), 1)
         threads_per_threadgroup (256, 1, 1)
 

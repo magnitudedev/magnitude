@@ -1497,7 +1497,7 @@ pub(crate) fn device_grant(
                 let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
                 let used = capacity.saturating_sub(free);
                 let (cache_reserve, reserve_policy) =
-                    discrete_own_cache_reserve(executor, store_id, capacity, free, used, false);
+                    discrete_own_cache_reserve(executor, capacity, used);
                 DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
             }
             seismic::GrantKind::DeviceOpened => {
@@ -1506,7 +1506,7 @@ pub(crate) fn device_grant(
                 let free = grant_from_status().min(capacity);
                 let used = capacity.saturating_sub(free);
                 let (cache_reserve, reserve_policy) =
-                    discrete_own_cache_reserve(executor, store_id, capacity, free, used, true);
+                    discrete_own_cache_reserve(executor, capacity, used);
                 DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
             }
         },
@@ -1524,15 +1524,14 @@ pub(crate) fn device_grant(
 ///   75% TTM spill point (`discrete_device_cache_reserve` /
 ///   `discrete_device_safe_occupancy`).
 /// - Non-WDDM discrete CUDA (`DiscreteCacheReservePolicy::Fixed`, Linux /
-///   Windows TCC) retains full VRAM utilization, reserving only the measured
-///   CUDA primary-context overhead (`cuda_primary_ctx_reserve`).
+///   Windows TCC) retains full VRAM utilization, reserving only the bounded
+///   capacity-derived elastic cushion (`discrete_cuda_elastic_headroom`),
+///   structurally immune to external-process VRAM contention and stale global
+///   state (Issue #431).
 fn discrete_own_cache_reserve(
     executor: &seismic::Executor,
-    store_id: seismic::StoreId,
     capacity: u64,
-    free: u64,
     used: u64,
-    opened: bool,
 ) -> (u64, crate::memory::supply::DiscreteCacheReservePolicy) {
     use crate::memory::supply::DiscreteCacheReservePolicy;
     let policy = DiscreteCacheReservePolicy::for_discrete_executor(executor);
@@ -1545,11 +1544,7 @@ fn discrete_own_cache_reserve(
         }
         DiscreteCacheReservePolicy::Fixed => match executor.backend() {
             seismic::BackendName::Cuda => {
-                if opened {
-                    measure_cuda_opened_reserve(store_id, free, capacity)
-                } else {
-                    record_cuda_unopened_free(store_id, free)
-                }
+                crate::memory::supply::discrete_cuda_elastic_headroom(capacity)
             }
             _ => 0,
         },
@@ -1560,50 +1555,18 @@ fn discrete_own_cache_reserve(
 #[cfg(test)]
 fn discrete_own_cache_reserve_for_test(
     executor: &seismic::Executor,
-    store_id: seismic::StoreId,
     capacity: u64,
     free: u64,
 ) -> DeviceGrant {
     let used = capacity.saturating_sub(free);
     let (cache_reserve, reserve_policy) =
-        discrete_own_cache_reserve(executor, store_id, capacity, free, used, true);
+        discrete_own_cache_reserve(executor, capacity, used);
     DeviceGrant::Own {
         capacity,
         free,
         cache_reserve,
         reserve_policy,
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct CudaCtxTrack {
-    unopened_free: Option<u64>,
-    measured_reserve: Option<u64>,
-}
-
-fn cuda_ctx_tracker() -> &'static std::sync::Mutex<std::collections::HashMap<seismic::StoreId, CudaCtxTrack>> {
-    static TRACKER: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<seismic::StoreId, CudaCtxTrack>>,
-    > = std::sync::OnceLock::new();
-    TRACKER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-fn record_cuda_unopened_free(store: seismic::StoreId, free: u64) -> u64 {
-    let mut map = cuda_ctx_tracker().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(store).or_default();
-    if entry.measured_reserve.is_none() {
-        entry.unopened_free = Some(free);
-    }
-    entry.measured_reserve.unwrap_or(0)
-}
-
-fn measure_cuda_opened_reserve(store: seismic::StoreId, free_after: u64, capacity: u64) -> u64 {
-    let mut map = cuda_ctx_tracker().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(store).or_default();
-    let measured = *entry.measured_reserve.get_or_insert_with(|| {
-        crate::memory::supply::cuda_primary_ctx_reserve(entry.unopened_free, free_after, capacity)
-    });
-    measured.max(crate::memory::headroom::discrete_cuda_elastic_headroom_floor(capacity))
 }
 
 /// Whether `device`'s own memory and host RAM are one store: unified memory,
@@ -1907,7 +1870,7 @@ mod tests {
             free,
             cache_reserve,
             reserve_policy,
-        } = super::discrete_own_cache_reserve_for_test(wddm_cuda, wddm_path.store(), wddm_cap, dxgi_budget)
+        } = super::discrete_own_cache_reserve_for_test(wddm_cuda, wddm_cap, dxgi_budget)
         else {
             panic!("expected Own grant");
         };
@@ -2006,9 +1969,10 @@ mod tests {
         let linux_path = linux_topology.access_path(linux_cuda.paths(Contract::DeviceOnly)[0]).unwrap();
         let linux_cap = linux_topology.store(linux_path.store()).unwrap().capacity().value;
         let DeviceGrant::Own {
+            cache_reserve: linux_reserve,
             reserve_policy: linux_policy,
             ..
-        } = super::discrete_own_cache_reserve_for_test(linux_cuda, linux_path.store(), linux_cap, linux_cap)
+        } = super::discrete_own_cache_reserve_for_test(linux_cuda, linux_cap, linux_cap)
         else {
             panic!("expected Own grant");
         };
@@ -2016,6 +1980,11 @@ mod tests {
             linux_policy,
             crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
             "Linux discrete CUDA must keep DiscreteCacheReservePolicy::Fixed for full VRAM utilization"
+        );
+        assert_eq!(
+            linux_reserve,
+            crate::memory::supply::discrete_cuda_elastic_headroom(linux_cap),
+            "Linux discrete CUDA must use capacity-derived elastic headroom"
         );
     }
 }

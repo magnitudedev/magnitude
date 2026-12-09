@@ -264,9 +264,11 @@ where
 /// missing; a host calls it directly only to prepare a model no load is
 /// waiting for (after an installation).
 ///
-/// [`LoadError::PricesPending`] is returned as `Err` (never absorbed as
-/// [`Preparation::Incomplete`]), as is a Prepare process that cannot be
-/// shown to have ended; callers settle pending prices through [`run_priced`].
+/// [`LoadError::PricesPending`] and [`LoadError::DeviceLost`] are returned as
+/// `Err` (never absorbed as [`Preparation::Incomplete`]), as is a Prepare
+/// process that cannot be shown to have ended; callers settle pending prices
+/// through [`run_priced`], and a lost device (e.g. Windows TDR) must not be
+/// masked by immediately starting a default load into a mid-reset GPU driver.
 pub fn prepare<T, R>(
     manifest: &ExecutionManifest,
     start: impl FnOnce() -> Result<WorkerProcess<T, R>, LoadError>,
@@ -281,7 +283,9 @@ where
     }
     let WorkerProcess { transport, retire } = match start() {
         Ok(process) => process,
-        Err(error @ LoadError::PricesPending { .. }) => return Err(error),
+        Err(error @ (LoadError::PricesPending { .. } | LoadError::DeviceLost { .. })) => {
+            return Err(error);
+        }
         Err(error) => return Ok(Preparation::Incomplete(error)),
     };
     // The host's end of the transport is closed by now: the worker waits on
@@ -299,7 +303,9 @@ where
     // no other trace.
     match prepared {
         Ok(Ok(())) => Ok(Preparation::Prepared),
-        Ok(Err(error @ LoadError::PricesPending { .. })) => Err(error),
+        Ok(Err(error @ (LoadError::PricesPending { .. } | LoadError::DeviceLost { .. }))) => {
+            Err(error)
+        }
         Ok(Err(error)) => Ok(Preparation::Incomplete(error)),
         Err(lost) => Ok(Preparation::Incomplete(LoadError::WorkerLost {
             reason: format!("{}; {end}", lost.reason),
@@ -1003,5 +1009,27 @@ mod tests {
             |_| {},
         );
         assert!(matches!(outcome, Err(LoadError::PricesPending { .. })));
+    }
+
+    /// A Prepare that reports `DeviceLost` (e.g. Windows TDR during tuning)
+    /// propagates it as `Err` and never becomes `Preparation::Incomplete`, so
+    /// `load_prepared` does not immediately launch a default load into a
+    /// mid-reset GPU driver.
+    #[test]
+    fn device_lost_prepare_never_becomes_incomplete() {
+        let events = RefCell::new(Vec::new());
+        let outcome = prepare(
+            &manifest(Some("kernels".into())),
+            scripted_prepare(
+                vec![WorkerMessage::LoadFailed {
+                    error: LoadError::DeviceLost {
+                        reason: "vkQueueSubmit2: The logical device has been lost.".into(),
+                    },
+                }],
+                &events,
+            ),
+            |_| {},
+        );
+        assert!(matches!(outcome, Err(LoadError::DeviceLost { .. })));
     }
 }

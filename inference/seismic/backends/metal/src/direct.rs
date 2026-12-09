@@ -541,39 +541,54 @@ impl LaunchTimestamps {
     }
 }
 
-/// Encoder state shared by grouped production batches (observed or not): every
-/// group of launches ([`DirectBatch::group`]) runs in a concurrent encoder of
-/// its own, ordered after the previous one by [`ordered`]. Keeping every
-/// compute encoder in a command buffer [`MTLDispatchType::Concurrent`] avoids
-/// mixing `Serial` and `Concurrent` encoders in one command buffer: on AGX
-/// (`AGXMetalG16X`, macOS 15.7), an indirect dispatch in an encoder of one
-/// dispatch type after an encoder of the other writes or reads address 0 inside
-/// the driver and kills the process, whereas encoders of one type throughout a
-/// command buffer run any order of direct and indirect dispatches without
-/// cutting command buffers (2026-11-17). `open` is `None` after an event
-/// command or a group boundary, until the next launch opens a concurrent
-/// encoder.
+/// Encoder state shared by grouped production batches (observed or not): a
+/// command buffer keeps one [`MTLDispatchType::Concurrent`] compute encoder
+/// open across consecutive launch groups ([`DirectBatch::group`]), separating
+/// groups with an in-encoder `memoryBarrierWithScope(MTLBarrierScope::Buffers)`
+/// instead of ending and reopening a compute encoder at every group boundary.
+/// Keeping one concurrent encoder eliminates per-group compute-pass teardown
+/// and kickoff bubbles (especially costly on Apple7/M1 GPUs where ~500
+/// encoders/step add ~7 ms/step) while still letting launches inside a group
+/// overlap concurrently and keeping every encoder in a command buffer on one
+/// dispatch type: on AGX (`AGXMetalG16X`, macOS 15.7), mixing `Serial` and
+/// `Concurrent` encoders in one command buffer around indirect dispatches
+/// writes or reads address 0 inside the driver and kills the process
+/// (2026-11-17). `open` is ended only at event boundaries (`wait_event`,
+/// `signal_event`) or batch completion.
 struct GroupedState {
     open: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
-    /// Whether this concurrent encoder has already issued a buffer memory
-    /// barrier before an indirect dispatch.
+    /// Whether at least one launch has been encoded into `open` since it
+    /// opened or since the last buffer memory barrier.
+    dirty: bool,
+    /// Whether the next launch in `open` must be preceded by a buffer memory
+    /// barrier (set at `group()` boundaries after `dirty` launches).
+    barrier: bool,
+    /// Whether a buffer memory barrier has already been issued in the current
+    /// group before an indirect dispatch (for AGX indirect-buffer visibility
+    /// when a newly opened encoder starts with an indirect dispatch after a
+    /// prior encoder).
     indirect_barrier: bool,
 }
 
 impl GroupedState {
     fn new() -> Self {
-        Self { open: None, indirect_barrier: false }
+        Self { open: None, dirty: false, barrier: false, indirect_barrier: false }
     }
 
     fn end_open(&mut self) {
         if let Some(encoder) = self.open.take() {
             crate::pooled(|| encoder.endEncoding());
         }
+        self.dirty = false;
+        self.barrier = false;
         self.indirect_barrier = false;
     }
 
     fn group(&mut self, _launches: usize) {
-        self.end_open();
+        if self.dirty {
+            self.barrier = true;
+            self.indirect_barrier = false;
+        }
     }
 
     fn encoder(
@@ -589,21 +604,27 @@ impl GroupedState {
         if self.open.is_none() {
             let encoder = open(MTLDispatchType::Concurrent)?;
             self.open = Some(encoder);
+            self.dirty = false;
+            self.barrier = false;
             self.indirect_barrier = false;
         }
         let encoder = self.open.as_ref().expect("grouped encoder is open");
-        if indirect && !self.indirect_barrier {
+        if self.barrier || (indirect && !self.indirect_barrier) {
+            // Between groups, a buffer barrier orders all prior buffer writes
+            // (including GPU-address-table and indirect-grid writes) before the
+            // new group starts, without closing and reopening the compute pass.
             // On AGX (observed on M2 Pro and M4 Max), `useResource` on the
             // ordering buffer alone does not make prior-encoder buffer writes
-            // visible to `dispatchThreadgroupsWithIndirectBuffer` in a
-            // concurrent encoder when the kernel only uses
+            // visible to `dispatchThreadgroupsWithIndirectBuffer` in a newly
+            // opened concurrent encoder when the kernel only uses
             // `[[thread_position_in_grid]]` (the dispatch silently runs zero
-            // threads). One buffer barrier before the encoder's first indirect
-            // launch synchronizes all indirect launches in the group without
-            // serializing them against each other.
+            // threads), so a fresh encoder whose first group contains an
+            // indirect dispatch also issues one buffer barrier before it.
             crate::pooled(|| encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers));
+            self.barrier = false;
             self.indirect_barrier = true;
         }
+        self.dirty = true;
         Ok(&**encoder)
     }
 }
@@ -1692,8 +1713,10 @@ mod tests {
     }
 
     /// Alternating single-launch and multi-launch groups around indirect
-    /// dispatches keeps every compute encoder on `MTLDispatchType::Concurrent`
-    /// and never cuts a new command buffer.
+    /// dispatches keeps one `MTLDispatchType::Concurrent` encoder open across
+    /// groups (separated by `memoryBarrierWithScope(MTLBarrierScope::Buffers)`),
+    /// never cuts a new command buffer, and makes prior writes visible to both
+    /// subsequent direct and indirect dispatches.
     #[test]
     fn mixed_groups_with_indirect_dispatches_never_cut_command_buffers() {
         use seismic_compiler::executable::DeviceService;
@@ -1710,9 +1733,10 @@ mod tests {
             text: "#include <metal_stdlib>\nusing namespace metal;\n\
                    kernel void grid(device uint* g [[buffer(0)]], uint i [[thread_position_in_grid]]) \
                    { if (i == 0) { g[0] = 2; g[1] = 1; g[2] = 1; } }\n\
-                   kernel void noop(device uint* x [[buffer(0)]]) { (void)x; }\n"
+                   kernel void write_inc(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) \
+                   { x[i] += i + 1u; }\n"
                 .into(),
-            entries: vec![ProgramEntry::named("grid"), ProgramEntry::named("noop")],
+            entries: vec![ProgramEntry::named("grid"), ProgramEntry::named("write_inc")],
         };
         let pipelines = toolchain.compile(&source).unwrap().1;
         let entry: std::sync::Arc<dyn seismic_memory::entry::Entry> = std::sync::Arc::new(
@@ -1721,29 +1745,34 @@ mod tests {
         let grid_buf = device
             .allocate(crate::topology::SHARED_KIND, 16, 16, &entry)
             .unwrap();
-        let scratch = device
-            .allocate(crate::topology::SHARED_KIND, 16, 16, &entry)
+        let scratch_a = device
+            .allocate(crate::topology::SHARED_KIND, 64 * 4, 16, &entry)
             .unwrap();
+        let scratch_b = device
+            .allocate(crate::topology::SHARED_KIND, 64 * 4, 16, &entry)
+            .unwrap();
+        scratch_a.write_bytes(0, &[0u8; 64 * 4]).unwrap();
+        scratch_b.write_bytes(0, &[0u8; 64 * 4]).unwrap();
         let mut batch = DirectBatch::new(&device).unwrap();
-        let direct = |batch: &mut DirectBatch, p: usize, buf: &MetalBuffer| {
+        let direct = |batch: &mut DirectBatch, p: usize, buf: &MetalBuffer, tgs: u64| {
             batch
                 .encode(&DirectLaunch {
                     pipeline: &pipelines[p],
                     buffers: &[(buf, 0)],
                     words: &[],
                     scalar_results: None,
-                    threadgroups: [1, 1, 1],
+                    threadgroups: [tgs, 1, 1],
                     grid: None,
                     threads_per_threadgroup: [32, 1, 1],
                     threadgroup_bytes: 0,
                 })
                 .unwrap();
         };
-        let indirect = |batch: &mut DirectBatch| {
+        let indirect = |batch: &mut DirectBatch, buf: &MetalBuffer| {
             batch
                 .encode(&DirectLaunch {
                     pipeline: &pipelines[1],
-                    buffers: &[(&scratch, 0), (&grid_buf, 0)],
+                    buffers: &[(buf, 0), (&grid_buf, 0)],
                     words: &[],
                     scalar_results: None,
                     threadgroups: [2, 1, 1],
@@ -1753,16 +1782,39 @@ mod tests {
                 })
                 .unwrap();
         };
+        let open_encoder_ptr = |batch: &DirectBatch| -> Option<usize> {
+            match &batch.mode {
+                BatchMode::Grouped(g) | BatchMode::Observed { grouped: g, .. } => {
+                    g.open.as_ref().map(|e| std::ptr::from_ref(&**e).cast::<()>() as usize)
+                }
+                BatchMode::Timed { .. } => None,
+            }
+        };
+        // Group 1: write indirect grid [2, 1, 1] (64 threads).
         batch.group(1);
-        direct(&mut batch, 0, &grid_buf);
+        direct(&mut batch, 0, &grid_buf, 1);
+        let first_encoder = open_encoder_ptr(&batch).expect("encoder opened on first launch");
+        // Group 2: concurrent indirect on scratch_a + direct on scratch_b (disjoint buffers).
         batch.group(2);
-        indirect(&mut batch);
-        direct(&mut batch, 1, &scratch);
+        indirect(&mut batch, &scratch_a);
+        direct(&mut batch, 1, &scratch_b, 2);
+        assert_eq!(
+            open_encoder_ptr(&batch),
+            Some(first_encoder),
+            "group() must keep the same concurrent encoder open instead of reopening per group"
+        );
+        // Group 3: dependent indirect on scratch_a (must see Group 2's writes via buffer barrier).
         batch.group(1);
-        indirect(&mut batch);
+        indirect(&mut batch, &scratch_a);
+        // Group 4: concurrent direct on scratch_b + indirect on scratch_a.
         batch.group(2);
-        direct(&mut batch, 1, &scratch);
-        indirect(&mut batch);
+        direct(&mut batch, 1, &scratch_b, 2);
+        indirect(&mut batch, &scratch_a);
+        assert_eq!(
+            open_encoder_ptr(&batch),
+            Some(first_encoder),
+            "all groups within one command buffer must share one concurrent encoder"
+        );
         assert!(
             batch.committed.is_empty(),
             "indirect dispatches across mixed groups must stay in one command buffer, cut {}",
@@ -1771,5 +1823,76 @@ mod tests {
         let submission = batch.commit();
         assert_eq!(submission.commands.len(), 1);
         submission.finish().unwrap();
+        let mut a_raw = [0u8; 64 * 4];
+        let mut b_raw = [0u8; 64 * 4];
+        scratch_a.read_bytes(0, &mut a_raw).unwrap();
+        scratch_b.read_bytes(0, &mut b_raw).unwrap();
+        for i in 0..64usize {
+            let a_val = u32::from_le_bytes(a_raw[i * 4..(i + 1) * 4].try_into().unwrap());
+            let b_val = u32::from_le_bytes(b_raw[i * 4..(i + 1) * 4].try_into().unwrap());
+            let expected_a = 3 * (i as u32 + 1);
+            let expected_b = 2 * (i as u32 + 1);
+            assert_eq!(a_val, expected_a, "scratch_a[{i}] mismatch across indirect groups");
+            assert_eq!(b_val, expected_b, "scratch_b[{i}] mismatch across direct groups");
+        }
+    }
+
+    /// Observed grouped batches keeping one concurrent encoder across groups
+    /// still resolve a valid GPU timestamp span.
+    #[test]
+    fn observed_single_encoder_resolves_gpu_span() {
+        use seismic_compiler::executable::DeviceService;
+        use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
+        let Ok(handle) = crate::DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let description =
+            crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
+                .unwrap();
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), description.device_info());
+        let source = ProgramSource {
+            text: "#include <metal_stdlib>\nusing namespace metal;\n\
+                   kernel void add1(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) \
+                   { x[i] += 1u; }\n"
+                .into(),
+            entries: vec![ProgramEntry::named("add1")],
+        };
+        let pipelines = toolchain.compile(&source).unwrap().1;
+        let entry: std::sync::Arc<dyn seismic_memory::entry::Entry> = std::sync::Arc::new(
+            seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam),
+        );
+        let buf = device
+            .allocate(crate::topology::SHARED_KIND, 128 * 4, 16, &entry)
+            .unwrap();
+        buf.write_bytes(0, &[0u8; 128 * 4]).unwrap();
+        let mut batch = DirectBatch::observed(&device).unwrap();
+        for _ in 0..4 {
+            batch.group(1);
+            batch
+                .encode(&DirectLaunch {
+                    pipeline: &pipelines[0],
+                    buffers: &[(&buf, 0)],
+                    words: &[],
+                    scalar_results: None,
+                    threadgroups: [4, 1, 1],
+                    grid: None,
+                    threads_per_threadgroup: [32, 1, 1],
+                    threadgroup_bytes: 0,
+                })
+                .unwrap();
+        }
+        let submission = batch.commit();
+        submission.finish().unwrap();
+        let (start, end) = submission
+            .device_interval()
+            .expect("observed batch resolves GPU interval");
+        assert!(end >= start, "expected end ({end}) >= start ({start})");
+        let mut raw = [0u8; 128 * 4];
+        buf.read_bytes(0, &mut raw).unwrap();
+        for i in 0..128usize {
+            let v = u32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
+            assert_eq!(v, 4, "expected 4 chained increments at index {i}, got {v}");
+        }
     }
 }

@@ -14,29 +14,35 @@ import {
 
 /**
  * Whether Chat's startup model and settings data is still arriving: before servable models, local
- * model discovery, or saved per-model defaults have settled. Failures settle immediately so errors
- * never stay behind a skeleton.
+ * model discovery, installed model assessment, or saved per-model defaults have settled. Failures
+ * settle immediately so errors never stay behind a skeleton.
  */
 export const chatModelsPending = ({
   servable,
   local,
   defaults,
   models,
+  settled = false,
 }: {
   readonly servable: Result.Result<unknown, unknown>
   readonly local: Result.Result<LocalModelsState, unknown>
   readonly defaults: Result.Result<unknown, unknown>
   readonly models: readonly InferenceModel[]
+  readonly settled?: boolean
 }): boolean => {
   if (Result.isFailure(servable) || Result.isFailure(defaults)) return false
   if (Result.isInitial(servable) || Result.isInitial(defaults) || Result.isInitial(local)) return true
   if (!Result.isSuccess(local)) return false
   if (local.value.preparation?.discovery?.complete === false) return true
+  const installedReady = local.value.models.filter(readyToChat)
+  if (installedReady.length === 0) return false
+  const installedAssessing = installedReady.some((model) => model.servingState._tag === "Assessing")
+  if (installedAssessing && (models.length === 0 || !settled)) return true
+  const installedFitting = installedReady.filter((model) => model.servingState._tag === "Assessed").length
   return (
     Result.isSuccess(servable) &&
     servable.waiting &&
-    models.length === 0 &&
-    local.value.models.some(readyToChat)
+    (models.length === 0 || (!settled && models.length < installedFitting))
   )
 }
 

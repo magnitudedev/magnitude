@@ -31,6 +31,7 @@
 pub mod abi;
 pub mod amx;
 pub(crate) mod components;
+pub mod decode;
 pub mod element;
 pub mod gemm;
 pub mod isa;

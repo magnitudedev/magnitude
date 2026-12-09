@@ -49,6 +49,7 @@ const COMMAND_SUBMIT_HEADROOM_MIN: u64 = 16 << 20;
 /// The stores of the embedder's ledger a device's memory lies in, which it
 /// is opened with: each memory type's (kind's), and host RAM's, which
 /// staging is charged to whatever heap it is on.
+#[derive(Clone)]
 pub struct MemoryStores {
     pub kinds: Vec<(u32, Arc<dyn Store>)>,
     pub host: Arc<dyn Store>,

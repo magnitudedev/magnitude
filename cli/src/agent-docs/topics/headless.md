@@ -232,15 +232,15 @@ To stop the automatic downloads while staying on the release channel, set `"auto
 `serve` then only prints that an update is available. Install one on demand with:
 
 ```sh
-magnitude update install
+magnitude update
 ```
 
 To pin a specific version (pausing automatic downloads, idle installs, and update notices), install
-with `--version <semver>` (`-Version <semver>` on Windows), run `magnitude update install <semver>`
+with `--version <semver>` (`-Version <semver>` on Windows), run `magnitude update <semver>`
 or `magnitude update pin`, or set `"pinnedVersion": "<semver>"` in `~/.magnitude/config.json`. Run
 `magnitude update unpin` (or clear `pinnedVersion`) to resume normal channel updates.
 
-Without a running `serve`, nothing updates by itself; `magnitude update install [version]` still works.
+Without a running `serve`, nothing updates by itself; `magnitude update [version]` still works.
 
 ## Switching to the desktop app
 

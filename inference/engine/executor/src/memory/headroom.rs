@@ -39,44 +39,24 @@ pub(crate) fn scarcity_threshold(reclaim_band: u64, unit: u64, others_step: u64)
     reclaim_band.saturating_add(unit).saturating_add(others_step)
 }
 
-/// Derive the discrete CUDA elastic-cache reserve from measured primary-context
-/// overhead: `free_before_ctx - free_after_ctx` when both pre-open (NVML/DXGI)
-/// and post-open (`cuMemGetInfo`) readings were observed, or the initial
-/// post-open driver footprint `capacity - free_after_ctx` when opened directly
-/// without a pre-open reading.
+/// Bounded elastic-bank VRAM headroom kept free on non-WDDM discrete CUDA
+/// devices (`DiscreteCacheReservePolicy::Fixed`).
 ///
-/// Leaves enough free VRAM for an external process to retain a CUDA primary
-/// context and trigger Magnitude's live shrink path instead of failing
-/// immediately with `CUDA_ERROR_OUT_OF_MEMORY` (F-050), without arbitrary
-/// capacity fractions or clamps.
+/// Derived purely from physical device `capacity` rather than live
+/// `cuMemGetInfo` free VRAM so competing processes present at device-open time
+/// can never pollute `cache_reserve` and be double-subtracted alongside
+/// `others` (Issue #431), nor freeze stale headroom across external process
+/// exits or under-measure deferred contexts.
+///
+/// Formula: `(capacity / 32).clamp(256 MiB, 512 MiB).min(capacity / 4)`
+/// (256 MiB @ 8 GiB, 384 MiB @ 12 GiB, 512 MiB @ 16–32 GiB). Leaves room for
+/// an external CUDA primary context to initialize and trigger Magnitude's live
+/// shrink path instead of failing immediately with `CUDA_ERROR_OUT_OF_MEMORY`
+/// (F-050).
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
-pub(crate) fn cuda_primary_ctx_reserve(
-    free_before_ctx: Option<u64>,
-    free_after_ctx: u64,
-    capacity: u64,
-) -> u64 {
-    match free_before_ctx {
-        Some(before) => before.saturating_sub(free_after_ctx).min(capacity),
-        None => capacity.saturating_sub(free_after_ctx).min(capacity),
-    }
-}
-
-/// Minimum elastic-bank headroom preserved on opened non-WDDM discrete CUDA
-/// devices (`DiscreteCacheReservePolicy::Fixed`).
-///
-/// When a worker subprocess opens CUDA directly without a pre-open snapshot
-/// (`free_before_ctx == None`) or the driver defers context allocation,
-/// `cuda_primary_ctx_reserve` can measure near zero (~17 MiB on 16 GiB / ~90
-/// MiB on 32 GiB), letting full-capacity elastic banks fill VRAM down to
-/// ~22–91 MiB free so competing CUDA processes hit `CUDA_ERROR_OUT_OF_MEMORY`
-/// before periodic polling can trigger a shrink. Keeping a bounded elastic-only
-/// cushion of `(capacity / 32).clamp(256 MiB, 512 MiB).min(capacity / 4)`
-/// (256 MiB @ 8 GiB, 384 MiB @ 12 GiB, 512 MiB @ 16–32 GiB) leaves room for
-/// external contexts and stepped allocations while never restricting resident
-/// model admission.
-pub(crate) fn discrete_cuda_elastic_headroom_floor(capacity: u64) -> u64 {
+pub(crate) fn discrete_cuda_elastic_headroom(capacity: u64) -> u64 {
     const MIB: u64 = 1 << 20;
     (capacity / 32).clamp(256 * MIB, 512 * MIB).min(capacity / 4)
 }
@@ -943,11 +923,11 @@ mod tests {
     }
 
     #[test]
-    fn discrete_cuda_elastic_headroom_floor_scales_smoothly_across_vram_tiers() {
-        assert_eq!(discrete_cuda_elastic_headroom_floor(8 * GIB), 256 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom_floor(12 * GIB), 384 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom_floor(16 * GIB), 512 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom_floor(32 * GIB), 512 * MIB);
-        assert_eq!(discrete_cuda_elastic_headroom_floor(512 * MIB), 128 * MIB);
+    fn discrete_cuda_elastic_headroom_scales_smoothly_across_vram_tiers() {
+        assert_eq!(discrete_cuda_elastic_headroom(8 * GIB), 256 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(12 * GIB), 384 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
     }
 }
