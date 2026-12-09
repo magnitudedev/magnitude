@@ -1166,16 +1166,17 @@ mod elastic_bank_budget_tests {
     use super::*;
     use seismic::{BackendName, Contract};
 
-    /// Issue #413 (Issue C): `MemoryBudget::stable` and `live_status` on
-    /// Windows WDDM discrete CUDA must keep full `device.available` for
-    /// resident/bank-floor admissibility while bounding `for_elastic_bank()`
-    /// via `DiscreteCacheReservePolicy::WddmLocal::safe_occupancy`; Linux
-    /// discrete CUDA leaves `for_elastic_bank()` unchanged.
+    /// Issues #413 (Issue C) & #382: `MemoryBudget::stable` retains physical
+    /// VRAM capacity (`16 GiB`) while `MemoryBudget::live_status` tracks live
+    /// dynamic `DxgiLocalBudget` (recovering when a low startup dip lifts) and
+    /// bounds `for_elastic_bank()` via `DiscreteCacheReservePolicy::WddmLocal`;
+    /// Linux discrete CUDA leaves `for_elastic_bank()` unchanged.
     #[test]
     fn memory_budget_for_elastic_bank_matches_wddm_policy_and_leaves_linux_cuda_full() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let luid = [0x40, 0x80, 0x16, 0x00, 0, 0, 0, 0];
+        let low_startup_dxgi = 8_000 * MIB;
         let dxgi_budget = 14_720 * MIB;
 
         let mut reports = seismic::fixtures::rtx3090();
@@ -1186,7 +1187,6 @@ mod elastic_bank_budget_tests {
         let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
         adapter.luid = luid;
         adapter.dedicated = 16 * GIB;
-        adapter.local_budget = Some(dxgi_budget);
         reports.adapters.push(adapter);
         let topology = seismic::fixtures::topology(&reports);
         let cuda = topology
@@ -1219,7 +1219,7 @@ mod elastic_bank_budget_tests {
                 growth: std::time::Duration::ZERO,
             },
         };
-        let status = seismic::Status {
+        let status_with = |live_dxgi: u64| seismic::Status {
             sample: seismic::Sample {
                 taken: std::time::SystemTime::now(),
                 host,
@@ -1227,23 +1227,40 @@ mod elastic_bank_budget_tests {
                 executors: vec![cuda.id()],
                 grants: vec![(
                     path_id,
-                    Ok(seismic::Reported::new(dxgi_budget, seismic::ReportedBy::DxgiLocalBudget)),
+                    Ok(seismic::Reported::new(live_dxgi, seismic::ReportedBy::DxgiLocalBudget)),
                 )],
             },
             runtime: seismic::RuntimeStatus::default(),
         };
 
-        let stable = MemoryBudget::stable(&topology, cuda, &status).expect("stable budget");
+        let low_status = status_with(low_startup_dxgi);
+        let stable = MemoryBudget::stable(&topology, cuda, &low_status).expect("stable budget");
         let elastic_stable = stable.for_elastic_bank();
-        assert_eq!(stable.device.available, dxgi_budget, "resident/floor budget untouched");
+        assert_eq!(stable.device.capacity, 16 * GIB, "stable capacity stays physical VRAM");
+        assert_eq!(stable.device.available, 16 * GIB, "resident/floor stable budget stays physical VRAM");
         assert_eq!(
             elastic_stable.device.available,
-            dxgi_budget - crate::memory::supply::wddm_local_cache_reserve(dxgi_budget),
-            "elastic bank budget applies WddmLocal reserve"
+            16 * GIB - crate::memory::supply::wddm_local_cache_reserve(16 * GIB),
+            "elastic bank stable budget applies WddmLocal reserve"
         );
 
-        let live = MemoryBudget::live_status(&topology, cuda, &status).expect("live budget");
-        assert_eq!(live.for_elastic_bank().device.available, elastic_stable.device.available);
+        let live_low = MemoryBudget::live_status(&topology, cuda, &low_status).expect("live low budget");
+        assert_eq!(live_low.device.capacity, 16 * GIB);
+        assert_eq!(live_low.device.available, low_startup_dxgi);
+        assert_eq!(
+            live_low.for_elastic_bank().device.available,
+            low_startup_dxgi - crate::memory::supply::wddm_local_cache_reserve(low_startup_dxgi),
+        );
+
+        // Live DXGI recovery above a low startup dip is observed immediately (#382).
+        let status = status_with(dxgi_budget);
+        let live = MemoryBudget::live_status(&topology, cuda, &status).expect("live recovered budget");
+        assert_eq!(live.device.available, dxgi_budget, "live budget recovers above startup dip");
+        assert_eq!(
+            live.for_elastic_bank().device.available,
+            dxgi_budget - crate::memory::supply::wddm_local_cache_reserve(dxgi_budget),
+            "elastic bank live budget applies WddmLocal reserve to live DXGI budget"
+        );
 
         // Linux discrete CUDA (`!is_wddm()`): `for_elastic_bank()` keeps full budget.
         let linux_top = seismic::fixtures::recorded::rtx3090();

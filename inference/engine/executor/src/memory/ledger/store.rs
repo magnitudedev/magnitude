@@ -1394,14 +1394,12 @@ pub(crate) fn device_grant(
         }
         (total, dedicated)
     };
-    let granted_capacity = |store_id, grant: &seismic::Grant| {
-        let store_capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
-        match grant.bytes.by {
-            seismic::ReportedBy::DxgiLocalBudget | seismic::ReportedBy::VulkanHeapBudget => {
-                store_capacity.min(grant.bytes.value)
-            }
-            _ => store_capacity,
-        }
+    let store_capacity = |store_id| {
+        topology
+            .store(store_id)
+            .expect("a path's store is of its revision")
+            .capacity()
+            .value
     };
     match first.grant() {
         None => DeviceGrant::Host,
@@ -1432,7 +1430,7 @@ pub(crate) fn device_grant(
             }
             seismic::GrantKind::DeviceUnopened => {
                 let store_id = first.store();
-                let capacity = granted_capacity(store_id, &grant);
+                let capacity = store_capacity(store_id);
                 let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
                 let used = capacity.saturating_sub(free);
                 let (cache_reserve, reserve_policy) =
@@ -1441,7 +1439,7 @@ pub(crate) fn device_grant(
             }
             seismic::GrantKind::DeviceOpened => {
                 let store_id = first.store();
-                let capacity = granted_capacity(store_id, &grant);
+                let capacity = store_capacity(store_id);
                 let free = grant_from_status().min(capacity);
                 let used = capacity.saturating_sub(free);
                 let (cache_reserve, reserve_policy) =
@@ -1766,13 +1764,7 @@ mod tests {
         let device_path = vulkan.paths(Contract::DeviceOnly)[0];
         let first = topology.access_path(device_path).expect("device path");
         let store_id = first.store();
-        let store_cap = topology.store(store_id).expect("device store").capacity().value;
-        let capacity = match first.grant().expect("discrete Vulkan grant").bytes {
-            seismic::Reported { value, by: seismic::ReportedBy::VulkanHeapBudget | seismic::ReportedBy::DxgiLocalBudget } => {
-                store_cap.min(value)
-            }
-            _ => store_cap,
-        };
+        let capacity = topology.store(store_id).expect("device store").capacity().value;
 
         let scope = Ledgers::new();
         let host = windows_host_sample(32 * seismic::fixtures::GB, 16 * seismic::fixtures::GB);
@@ -1806,20 +1798,17 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let luid = [0x40, 0x70, 0x50, 0x70, 0, 0, 0, 0];
-        // Tighter than `A10_8Q_CUDA_USABLE` (~6.15 GiB) so topology attaches
-        // `ReportedBy::DxgiLocalBudget`, matching an 8 GiB WDDM laptop GPU
-        // where DXGI local budget sits below `cuMemGetInfo` usable VRAM.
         let dxgi_budget = 6_000 * MIB;
 
         // Build an 8 GiB Windows WDDM discrete CUDA topology (like an RTX 4070/5070 Laptop).
         let mut reports = seismic::fixtures::a10_8q();
+        reports.vulkan.clear();
         reports.cuda[0].luid = Some(luid);
         reports.cuda[0].total = 8 * GIB;
         reports.cuda[0].max_allocation = 8 * GIB;
         let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
         adapter.luid = luid;
         adapter.dedicated = 8 * GIB;
-        adapter.local_budget = Some(dxgi_budget);
         reports.adapters.push(adapter);
         let wddm_topology = seismic::fixtures::topology(&reports);
         let wddm_cuda = wddm_topology
@@ -1830,30 +1819,36 @@ mod tests {
         assert!(wddm_cuda.is_wddm(), "CUDA device with adapter LUID must report is_wddm()");
 
         let wddm_path = wddm_topology.access_path(wddm_cuda.paths(Contract::DeviceOnly)[0]).unwrap();
-        let wddm_store_cap = wddm_topology.store(wddm_path.store()).unwrap().capacity().value;
-        let wddm_cap = match wddm_path.grant().unwrap().bytes {
-            seismic::Reported { value, by: seismic::ReportedBy::DxgiLocalBudget | seismic::ReportedBy::VulkanHeapBudget } => {
-                wddm_store_cap.min(value)
-            }
-            _ => wddm_store_cap,
-        };
-        assert_eq!(wddm_cap, dxgi_budget);
+        let wddm_cap = wddm_topology.store(wddm_path.store()).unwrap().capacity().value;
+        assert_eq!(
+            wddm_cap,
+            8 * GIB,
+            "physical store capacity must keep physical VRAM and never freeze a discovery-time DXGI dip"
+        );
+        assert_eq!(
+            wddm_path.grant().expect("discrete CUDA carries a device grant").bytes.value,
+            seismic::fixtures::A10_8Q_CUDA_USABLE,
+            "static CUDA grant must keep physical usable VRAM while live DXGI budget is read via GrantSource"
+        );
 
         // Verify `device_grant` selects `WddmLocal` with bounded WDDM local
-        // reserve (`wddm_local_cache_reserve`) on Windows WDDM discrete CUDA.
+        // reserve (`wddm_local_cache_reserve`) on Windows WDDM discrete CUDA,
+        // and recovers dynamically when live DXGI budget rises after a low startup.
         let scope = Ledgers::new();
         let host = windows_host_sample(32 * GIB, 16 * GIB);
         let mut sample = Sample::scripted(scope.changes(), host);
-        sample.grant = Some(seismic::memory::Grant { left: wddm_cap });
+        sample.grant = Some(seismic::memory::Grant { left: dxgi_budget });
         let DeviceGrant::Own {
             capacity,
             free,
             cache_reserve,
             reserve_policy,
-        } = super::discrete_own_cache_reserve_for_test(wddm_cuda, wddm_path.store(), wddm_cap, wddm_cap)
+        } = super::discrete_own_cache_reserve_for_test(wddm_cuda, wddm_path.store(), wddm_cap, dxgi_budget)
         else {
             panic!("expected Own grant");
         };
+        assert_eq!(capacity, 8 * GIB);
+        assert_eq!(free, dxgi_budget);
         assert_eq!(
             reserve_policy,
             crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal,
@@ -1869,10 +1864,10 @@ mod tests {
         );
 
         // Feed the WDDM grant into a real `DeviceLedgers` and verify resident
-        // admission (`budget`, `room`) is untouched while elastic bank sizing
-        // (`import_room`, `hold_room`) stops at `WddmLocal::safe_occupancy`,
-        // keeping 512 MiB VidMm headroom below `DXGI.Budget` without imposing
-        // Linux TTM's 3 GiB double-counted spill ramp.
+        // admission (`budget`, `room`) equals live `dxgi_budget` while elastic
+        // bank sizing (`import_room`, `hold_room`) stops at
+        // `WddmLocal::safe_occupancy`, keeping 512 MiB VidMm headroom below
+        // `dxgi_budget`.
         let (ledgers, reading) = DeviceLedgers::discrete_in(
             &scope,
             Arc::new(LoadShape { stores: Vec::new() }),
@@ -1886,7 +1881,7 @@ mod tests {
                 reserve_policy,
             },
         );
-        assert_eq!(reading.device.budget(), capacity, "resident budget must remain full DXGI budget");
+        assert_eq!(reading.device.budget(), dxgi_budget, "resident budget must equal live DXGI budget");
         assert!(reading.device.is_wddm_local(), "WDDM local estimate must report is_wddm_local()");
         let committed = 2 * GIB;
         let _claim = ledgers
@@ -1894,16 +1889,45 @@ mod tests {
             .change(|keeping| ledgers.device().claim_at(&keeping.claims(), None, super::CommittedKind::Load, committed))
             .expect("resident load fits");
         let est = ledgers.device().estimate();
-        assert_eq!(est.budget(), capacity, "resident admission budget unaffected");
-        assert_eq!(est.room(), capacity - committed, "resident admission room unaffected");
-        let safe_ceiling = reserve_policy.safe_occupancy(capacity, 0, capacity, cache_reserve);
+        assert_eq!(est.budget(), dxgi_budget, "resident admission budget unaffected");
+        assert_eq!(est.room(), dxgi_budget - committed, "resident admission room unaffected");
+        let safe_ceiling = reserve_policy.safe_occupancy(capacity, capacity - dxgi_budget, dxgi_budget, cache_reserve);
         assert_eq!(est.import_room(), safe_ceiling - committed);
         assert_eq!(est.hold_room(), safe_ceiling - committed);
         assert_eq!(
-            capacity - safe_ceiling,
+            dxgi_budget - safe_ceiling,
             512 * MIB,
-            "8 GiB WDDM CUDA elastic ceiling ({safe_ceiling}) must leave 512 MiB VidMm headroom below {capacity}"
+            "8 GiB WDDM CUDA elastic ceiling ({safe_ceiling}) must leave 512 MiB VidMm headroom below {dxgi_budget}"
         );
+
+        // Issue #382: when the competing GPU app exits and live DXGI local
+        // budget recovers from 6_000 MiB to 7_200 MiB, `budget()` and
+        // `bank_budget()` must recover dynamically instead of staying capped at
+        // the low startup figure.
+        let recovered_dxgi = 7_200 * MIB;
+        let t1 = host.at + Duration::from_secs(1);
+        ledgers.device().read(
+            ledgers.device().sampled(t1),
+            crate::memory::supply::Reading::device(capacity, recovered_dxgi, super::IN_STEP)
+                .with_cache_reserve(cache_reserve)
+                .with_reserve_policy(reserve_policy),
+        );
+        let recovered_est = ledgers.device().estimate();
+        assert_eq!(recovered_est.budget(), recovered_dxgi, "live DXGI budget must recover above startup dip");
+        assert_eq!(
+            recovered_est.bank_budget(),
+            reserve_policy.safe_occupancy(capacity, capacity - recovered_dxgi, recovered_dxgi, cache_reserve),
+            "elastic bank budget must recover dynamically with live DXGI budget"
+        );
+        let dropped_dxgi = 4_500 * MIB;
+        let t2 = host.at + Duration::from_secs(2);
+        ledgers.device().read(
+            ledgers.device().sampled(t2),
+            crate::memory::supply::Reading::device(capacity, dropped_dxgi, super::IN_STEP)
+                .with_cache_reserve(cache_reserve)
+                .with_reserve_policy(reserve_policy),
+        );
+        assert_eq!(ledgers.device().estimate().budget(), dropped_dxgi, "later DXGI budget drop must be observed dynamically");
 
         // Contrast with Linux discrete CUDA (RTX 3090, `!is_wddm()`): retains
         // full VRAM utilization with `DiscreteCacheReservePolicy::Fixed` and
