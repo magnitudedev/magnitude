@@ -163,7 +163,7 @@ pub(super) fn encode(
             )));
         };
         batch
-            .follow_event(event)
+            .follow_event(&event)
             .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
     }
     let is_whole_step = work.list.has_cuda_external_ops();
@@ -1483,7 +1483,7 @@ fn launch_direct_segment(
 pub(super) fn launch_on_transfer(
     queue: &seismic_cuda::transfer::TransferQueue,
     value: u32,
-    wait_events: &[&seismic_cuda::Event],
+    wait_events: &[Arc<seismic_cuda::PooledEvent>],
     record_event: bool,
     list: &impl DispatchList,
 ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError> {

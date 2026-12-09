@@ -16,6 +16,7 @@ use seismic_ir::schedule::{AnyScalarSlot, FillValue};
 use seismic_lang::expr::compiled::InvocationValues;
 use seismic_memory::entry::{Entry, Store};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Per-device pool of completed CUDA [`Event`] handles, eliminating per-submission
@@ -63,11 +64,33 @@ const PREWARM_SYNC_EVENTS: usize = 256;
 /// `TransferQueue` / `TransferSync` batches and host-gated flight tracking.
 const PREWARM_STREAM_SYNC_EVENTS: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PooledEventKind {
+    Timed,
+    Sync,
+    StreamSync,
+}
+
 /// A pooled CUDA [`Event`] returned automatically to its owning [`EventPool`]
 /// on drop without invoking `cuEventDestroy_v2` on hot or host-gated paths.
+///
+/// Wrapped in `Arc<PooledEvent>` whenever shared across streams via
+/// `cuStreamWaitEvent`, so the underlying `CUevent` handle cannot return to
+/// [`EventPool`] (and be re-recorded by another stream) until BOTH its
+/// producer submission AND every waiting stream submission have completed.
 pub struct PooledEvent {
     event: Option<Event>,
     pool: Arc<EventPool>,
+    kind: PooledEventKind,
+    recycle: AtomicBool,
+}
+
+impl PooledEvent {
+    /// Prevent this event from being returned to the pool on drop (e.g. when
+    /// its producing submission failed to synchronize on drop or faulted).
+    pub(crate) fn disable_recycle(&self) {
+        self.recycle.store(false, Ordering::Relaxed);
+    }
 }
 
 impl std::ops::Deref for PooledEvent {
@@ -83,7 +106,15 @@ impl std::ops::Deref for PooledEvent {
 impl Drop for PooledEvent {
     fn drop(&mut self) {
         if let Some(event) = self.event.take() {
-            self.pool.release_stream_sync(event);
+            if !self.recycle.load(Ordering::Relaxed) {
+                self.pool.defer_or_drop(event);
+                return;
+            }
+            match self.kind {
+                PooledEventKind::Timed => self.pool.release_timed(event),
+                PooledEventKind::Sync => self.pool.release_sync(event),
+                PooledEventKind::StreamSync => self.pool.release_stream_sync(event),
+            }
         }
     }
 }
@@ -163,6 +194,32 @@ impl EventPool {
         Event::blocking_sync_only(context)
     }
 
+    pub(crate) fn acquire_timed_pooled(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let event = self.acquire_timed(context)?;
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+            kind: PooledEventKind::Timed,
+            recycle: AtomicBool::new(true),
+        })
+    }
+
+    pub(crate) fn acquire_sync_pooled(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let event = self.acquire_sync(context)?;
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+            kind: PooledEventKind::Sync,
+            recycle: AtomicBool::new(true),
+        })
+    }
+
     pub(crate) fn acquire_stream_sync(
         self: &Arc<Self>,
         context: &Arc<Context>,
@@ -204,10 +261,16 @@ impl EventPool {
         Ok(PooledEvent {
             event: Some(event),
             pool: Arc::clone(self),
+            kind: PooledEventKind::StreamSync,
+            recycle: AtomicBool::new(true),
         })
     }
 
     pub(crate) fn release_timed(&self, event: Event) {
+        if !event.query().unwrap_or(false) {
+            self.defer_or_drop(event);
+            return;
+        }
         let overflow = {
             let mut pool = self.timed.lock().expect("CUDA timed event pool lock");
             if pool.len() < MAX_POOLED_EVENTS {
@@ -223,6 +286,10 @@ impl EventPool {
     }
 
     pub(crate) fn release_sync(&self, event: Event) {
+        if !event.query().unwrap_or(false) {
+            self.defer_or_drop(event);
+            return;
+        }
         let overflow = {
             let mut pool = self.sync.lock().expect("CUDA sync event pool lock");
             if pool.len() < MAX_POOLED_EVENTS {
