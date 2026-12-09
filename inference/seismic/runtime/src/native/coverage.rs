@@ -2561,13 +2561,37 @@ pub fn form_requests(
     requests: &[Request],
     progress: &Progress,
 ) -> Vec<Result<(), RequestFailure>> {
+    form_requests_with(module, toolchain, forming, requests, progress, false)
+}
+
+/// Like [`form_requests`], but forms each request across every base device
+/// configuration of `toolchain` (on Vulkan: Wave32/Wave64, `MATRIX=0/1`,
+/// `MAXIMAL_RECONVERGENCE=0/1`).
+pub fn form_requests_on_bases(
+    module: &CheckedModule,
+    toolchain: &Toolchain,
+    forming: &dyn Forming,
+    requests: &[Request],
+    progress: &Progress,
+) -> Vec<Result<(), RequestFailure>> {
+    form_requests_with(module, toolchain, forming, requests, progress, true)
+}
+
+fn form_requests_with(
+    module: &CheckedModule,
+    toolchain: &Toolchain,
+    forming: &dyn Forming,
+    requests: &[Request],
+    progress: &Progress,
+    all_bases: bool,
+) -> Vec<Result<(), RequestFailure>> {
     let forms = Forms {
         former: &toolchain.former,
         forming,
     };
     progress.begin(requests.len());
     in_parallel(requests, |request| {
-        let formed = form_request(module, forms, request);
+        let formed = form_request(module, forms, request, all_bases);
         progress.advance();
         formed
     })
@@ -2577,6 +2601,7 @@ fn form_request(
     module: &CheckedModule,
     forms: Forms<'_>,
     request: &Request,
+    all_bases: bool,
 ) -> Result<(), RequestFailure> {
     let info = module
         .entries()
@@ -2591,17 +2616,21 @@ fn form_request(
         &request.statics,
     )
     .map_err(|error| RequestFailure::Inadmissible(error.to_string()))?;
-    let configurations: Vec<Configuration> = match forms.former.base() {
-        Configuration::Vulkan(facts) => [false, true]
-            .into_iter()
-            .map(|maximal_reconvergence| {
-                Configuration::Vulkan(seismic_vulkan::FormationTarget {
-                    maximal_reconvergence,
-                    ..facts
+    let configurations: Vec<Configuration> = if all_bases {
+        forms.former.bases()
+    } else {
+        match forms.former.base() {
+            Configuration::Vulkan(facts) => [false, true]
+                .into_iter()
+                .map(|maximal_reconvergence| {
+                    Configuration::Vulkan(seismic_vulkan::FormationTarget {
+                        maximal_reconvergence,
+                        ..facts
+                    })
                 })
-            })
-            .collect(),
-        base => vec![base],
+                .collect(),
+            base => vec![base],
+        }
     };
     for configuration in configurations {
         let row = Row {

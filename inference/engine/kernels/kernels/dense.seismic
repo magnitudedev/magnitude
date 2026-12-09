@@ -796,7 +796,8 @@ projection dense for vulkan:
     let ORDERED_ANY = min(1, sum(W, ORDERED))
     let ORDERED_ALL = sum(W, ORDERED) / WEIGHTS
     let OPERANDS = min(1, sum(W, operands(W)))
-    let GEMV_HEAD = 256 + 32 * OPERANDS
+    let NVFP4_GLOBALS = min(1, sum(W, min(1, operands(W)) * (1 - operands(W) / 3)))
+    let GEMV_HEAD = 256 + 32 * NVFP4_GLOBALS
     let GEMV_PACKET = 72 + 64 * STAGE
     let GEMV_STAGING = min(8 * ceil_div(K / P, 32), 288 / (1 + STAGE)) * GEMV_PACKET
     let GEMV_SHARED = GEMV_HEAD + GEMV_STAGING
@@ -852,7 +853,6 @@ projection dense for vulkan:
     where (ORDERED_ANY == 1 or GEMM_REGION <= device.shared_bytes_per_group)
     where (G == 1 or OPERANDS == 0)
     where each(W, form(W, DECODED) == 1)
-    where each(W, operands(W) <= 1)
     scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > PROJECTION_GEMV_MAX_M and SPLIT > 1 for single
     scratch partials bytes (M * P * sum(W, N) * 4) when ORDERED_ANY == 0 and M <= PROJECTION_GEMV_MAX_M and PARTED == 1 for segmented
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms

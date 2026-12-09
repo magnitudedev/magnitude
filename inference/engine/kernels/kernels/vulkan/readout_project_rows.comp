@@ -23,11 +23,7 @@
 #define HEAD_ACT ACTIVATION_A
 // The weight's operand rows (the feature rows, or NVFP4 operands): the GEMV
 // forms them while staging, the stage launch into the scratch the GEMM reads.
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_WEIGHT)
-#define HEAD_OPERANDS PROJECTION_OPERANDS_NVFP4
-#else
-#define HEAD_OPERANDS PROJECTION_OPERANDS_ROUNDED
-#endif
+#define HEAD_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_WEIGHT)
 
 #define HEAD_K uint(SEISMIC_DIM_D)
 
@@ -60,7 +56,7 @@ projection_prologue projected_input(uint g) { return feature_rows(0ul); }
 // The rows the GEMM reads: the feature rows, or the operands the stage
 // launch formed.
 projection_prologue projected_rows(uint g) {
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_WEIGHT)
+#if PACKETS_OPERAND_RECIPE(SEISMIC_WEIGHT) != 0
     return projection_plain(HEAD_ACT, PROJECTION_STAGED, uint64_t(HEAD_K), 1ul, HEAD_K, 0ul);
 #else
     return projection_plain(HEAD_ACT, SEISMIC_PTR(SEISMIC_BUFFER_FEATURES), SEISMIC_FEATURES_STRIDE_0,

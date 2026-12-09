@@ -8,10 +8,11 @@
 mod common;
 
 use magnitude_kernels::{
-    attention_output, attention_rel_bias, constants, dense_expand, dense_up, project_rows,
-    project_segments, routed_experts, routed_experts_up,
+    attention_output, attention_project, attention_rel_bias, constants, dense_expand, dense_output,
+    dense_up, per_layer_gate, project_rows, project_segments, readout_head_rows, routed_down,
+    routed_expand, routed_experts, routed_experts_up, routed_gate_up, routed_output,
 };
-use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
+use seismic::coverage::{form_requests, form_requests_on_bases, InProcess, Progress, Toolchain};
 use seismic::{BackendName, Charges, Element, Entry as _, EntryContract, KernelRequest, NativeSpecialization};
 use seismic_lang::registry::{self, Layout};
 
@@ -1014,4 +1015,123 @@ fn routed_gate_up_part_late_4_matches_sourced_non_hits() {
     assert_eq!(&part[f..2 * f], &whole[f..2 * f], "late=4 must compute landed miss choice 1");
     assert_eq!(&part[2 * f..3 * f], &whole[2 * f..3 * f], "late=4 must compute tier-held choice 2");
     assert_eq!(&part[3 * f..4 * f], &vec![sentinel; f][..], "late=4 must not touch record==-1 choice 3");
+}
+
+/// Offline SPIR-V formation regression (#400): dynamic activation operand
+/// recipes 1 (`nvfp4g16a4@rows16`), 2 (`nvfp4g16a4f@rows16`), and 3
+/// (`mxfp8g32a8@rows16`) must form across dense and routed Vulkan entries on
+/// every base Vulkan target (Wave32/Wave64, `MATRIX=0/1`,
+/// `MAXIMAL_RECONVERGENCE=0/1`).
+#[test]
+fn vulkan_operand_recipes_form_across_targets() {
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let recipes = [
+        Element::named("nvfp4g16a4@rows16").unwrap(),
+        Element::named("nvfp4g16a4f@rows16").unwrap(),
+        Element::named("mxfp8g32a8@rows16").unwrap(),
+    ];
+
+    let make_req = |entry: &'static str, elements: &[(&str, Element)], statics: &[(&str, u64)]| {
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry,
+            elements: elements.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+            statics: statics.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+        }
+    };
+
+    let mut requests = Vec::new();
+    for weight in recipes {
+        let is_nvfp4 = weight.name().starts_with("nvfp4");
+        let s = u64::from(is_nvfp4);
+        requests.push(make_req(
+            dense_expand::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("GW", weight), ("UW", weight)],
+            &[("H", 256), ("PT", 1), ("NM", 256), ("F", 128), ("GS", s), ("US", s), ("LB", 0)],
+        ));
+        requests.push(make_req(
+            dense_output::Entry::NAME,
+            &[("A", bf16), ("DW", weight)],
+            &[("H", 256), ("SN", 1), ("IN", 0), ("F", 128), ("DS", s)],
+        ));
+        requests.push(make_req(
+            dense_up::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("UW", weight)],
+            &[("H", 256), ("F", 128), ("US", s)],
+        ));
+        requests.push(make_req(
+            project_rows::Entry::NAME,
+            &[("A", bf16), ("W", weight), ("Y", bf16)],
+            &[("G", 1), ("K", 256), ("N", 128), ("WS", s)],
+        ));
+        requests.push(make_req(
+            project_segments::Entry::NAME,
+            &[("A", bf16), ("Y", bf16), ("W0", weight), ("W1", weight), ("W2", weight), ("W3", weight)],
+            &[("K", 256), ("N0", 64), ("N1", 64), ("N2", 64), ("N3", 64), ("WS0", s), ("WS1", s), ("WS2", s), ("WS3", s)],
+        ));
+        requests.push(make_req(
+            attention_project::Entry::NAME,
+            &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", f32_el), ("QW", weight), ("GW", weight), ("KW", weight), ("VW", weight), ("IQW", weight), ("IKW", weight)],
+            &[("D", 256), ("PT", 1), ("NM", 256), ("Q", 128), ("GR", 0), ("K", 64), ("V", 64), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+        ));
+        requests.push(make_req(
+            attention_output::Entry::NAME,
+            &[("A", bf16), ("OW", weight)],
+            &[("D", 256), ("SN", 1), ("IN", 0), ("Q", 4), ("W", 64), ("OS", s)],
+        ));
+        requests.push(make_req(
+            readout_head_rows::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("OW", weight)],
+            &[("V", 128), ("D", 256), ("PT", 1), ("NM", 256), ("WS", s)],
+        ));
+        requests.push(make_req(
+            per_layer_gate::Entry::NAME,
+            &[("A", bf16), ("GW", weight)],
+            &[("D", 256), ("L", 2), ("P", 128), ("GS", s)],
+        ));
+        requests.push(make_req(
+            routed_experts::Entry::NAME,
+            &[("A", bf16), ("EGW", weight), ("EUW", weight), ("EDW", weight)],
+            &[("H", 256), ("F", 128), ("GS", s), ("US", s), ("LB", 0)],
+        ));
+        requests.push(make_req(
+            routed_experts_up::Entry::NAME,
+            &[("A", bf16), ("EUW", weight), ("EDW", weight)],
+            &[("H", 256), ("F", 256), ("US", s), ("RHT", u64::from(!is_nvfp4))],
+        ));
+        requests.push(make_req(
+            routed_expand::Entry::NAME,
+            &[("A", bf16), ("EGW", weight), ("EUW", weight), ("SGW", weight), ("SUW", weight)],
+            &[("H", 256), ("K", 4), ("F", 128), ("S", 128), ("GS", s), ("US", s)],
+        ));
+        requests.push(make_req(
+            routed_gate_up::Entry::NAME,
+            &[("A", bf16), ("EGW", weight), ("EUW", weight)],
+            &[("H", 256), ("K", 4), ("F", 128), ("GS", s), ("US", s), ("LB", 0)],
+        ));
+        requests.push(make_req(
+            routed_down::Entry::NAME,
+            &[("A", bf16), ("R", f32_el), ("EDW", weight)],
+            &[("H", 256), ("K", 4), ("F", 128)],
+        ));
+        requests.push(make_req(
+            routed_output::Entry::NAME,
+            &[("A", bf16), ("NW", f32_el), ("EDW", weight), ("SDW", weight)],
+            &[("H", 256), ("SN", 1), ("IN", 0), ("K", 4), ("F", 128), ("S", 128)],
+        ));
+    }
+
+    let results = form_requests_on_bases(&module, &toolchain, &InProcess, &requests, &Progress::default());
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "Vulkan operand recipe formation failures across Wave32/Wave64/MATRIX/MAXIMAL_RECONVERGENCE:\n{failed:#?}"
+    );
 }

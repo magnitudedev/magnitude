@@ -17,11 +17,7 @@
 #error "project_segments requires a bf16 or f16 activation"
 #endif
 #define PROJECT_ACT ACTIVATION_A
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_W0)
-#define PROJECT_OPERANDS PROJECTION_OPERANDS_NVFP4
-#else
-#define PROJECT_OPERANDS PROJECTION_OPERANDS_ROUNDED
-#endif
+#define PROJECT_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_W0)
 
 #define PROJECT_K uint(SEISMIC_DIM_K)
 #define PROJECTION_STAGED SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
@@ -36,7 +32,7 @@ projection_prologue projected_input(uint g) {
 }
 
 projection_prologue projected_rows(uint g) {
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_W0)
+#if PACKETS_OPERAND_RECIPE(SEISMIC_W0) != 0
     return projection_plain(PROJECT_ACT, PROJECTION_STAGED, uint64_t(PROJECT_K), 1ul, PROJECT_K, 0ul);
 #else
     return project_segments_source();

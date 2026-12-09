@@ -19,11 +19,7 @@
 // The output weight's operand rows (the gated rows, or NVFP4 operands): the
 // GEMV forms them while staging, the stage launch into the scratch the GEMM
 // reads.
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_OUTPUT_WEIGHT)
-#define OUTPUT_OPERANDS PROJECTION_OPERANDS_NVFP4
-#else
-#define OUTPUT_OPERANDS PROJECTION_OPERANDS_ROUNDED
-#endif
+#define OUTPUT_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_OUTPUT_WEIGHT)
 
 
 #define OUTPUT_K uint(SEISMIC_DIM_Q * SEISMIC_DIM_W)
@@ -48,7 +44,7 @@ projection_prologue projected_input(uint g) {
 // The rows the GEMM reads: the gated rows, or the operands the stage launch
 // formed.
 projection_prologue projected_rows(uint g) {
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_OUTPUT_WEIGHT)
+#if PACKETS_OPERAND_RECIPE(SEISMIC_OUTPUT_WEIGHT) != 0
     return projection_plain(OUTPUT_ACT, PROJECTION_STAGED, uint64_t(OUTPUT_K), 1ul, OUTPUT_K, 0ul);
 #else
     return projection_plain(OUTPUT_ACT, SEISMIC_PTR(SEISMIC_BUFFER_GATED), SEISMIC_GATED_STRIDE_0,

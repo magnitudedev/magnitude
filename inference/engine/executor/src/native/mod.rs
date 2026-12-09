@@ -129,10 +129,12 @@ pub enum CatalogFailure {
         bindings: String,
         outcome: String,
     },
-    /// The model's statics for an entry lie outside its kernel's domain on
-    /// the backend: no configuration of the implementation executes them.
+    /// The model's statics or bound elements for an entry lie outside its
+    /// kernel's domain on the backend: no configuration of the implementation
+    /// executes them.
     KernelDomain {
         entry: &'static str,
+        elements: Vec<(String, String)>,
         statics: Vec<(String, u64)>,
     },
     /// Not a failure of the model or the device: a load asked to report
@@ -174,16 +176,28 @@ impl fmt::Display for CatalogError {
                 formatter,
                 "failed to qualify {entry} on {path} ({backend}) with {bindings}: {outcome}"
             ),
-            CatalogFailure::KernelDomain { entry, statics } => {
+            CatalogFailure::KernelDomain {
+                entry,
+                elements,
+                statics,
+            } => {
+                write!(formatter, "{entry} has no admissible {backend} configuration")?;
+                if !elements.is_empty() {
+                    formatter.write_str(" for [")?;
+                    for (index, (name, repr)) in elements.iter().enumerate() {
+                        if index > 0 {
+                            formatter.write_str(", ")?;
+                        }
+                        write!(formatter, "{name}={repr}")?;
+                    }
+                    formatter.write_str("]")?;
+                }
                 let statics = statics
                     .iter()
                     .map(|(name, value)| format!("{name}={value}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                write!(
-                    formatter,
-                    "{entry} has no admissible {backend} configuration at {statics}"
-                )
+                write!(formatter, " at {statics}")
             }
             CatalogFailure::Unprepared { entry, bindings } => write!(
                 formatter,

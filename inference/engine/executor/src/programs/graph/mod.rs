@@ -18,7 +18,7 @@ use std::fmt;
 pub enum GraphError {
     /// A kernel call at statics outside its kernel's domain on this backend:
     /// the model's shapes are beyond what the engine's kernels execute.
-    KernelDomain(KernelDomainViolation),
+    KernelDomain(Box<KernelDomainViolation>),
     /// Any other failure: an engine defect.
     Invalid(String),
 }
@@ -47,7 +47,7 @@ impl std::error::Error for GraphError {}
 impl From<NativeGraphMetadataError> for GraphError {
     fn from(error: NativeGraphMetadataError) -> Self {
         match error {
-            NativeGraphMetadataError::Inadmissible(violation) => Self::KernelDomain(violation),
+            NativeGraphMetadataError::Inadmissible(violation) => Self::KernelDomain(Box::new(violation)),
             error => Self::Invalid(error.to_string()),
         }
     }

@@ -909,6 +909,7 @@ fn unsupported_reason(reason: EngineUnsupportedReason) -> UnsupportedReason {
         EngineUnsupportedReason::KernelDomain {
             backend,
             entry,
+            elements: _,
             statics,
         } => KnownUnsupportedReason::KernelDomain {
             backend,

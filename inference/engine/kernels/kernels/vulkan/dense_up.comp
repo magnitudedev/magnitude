@@ -18,11 +18,7 @@
 #define DENSE_NORM ELEMENT_OF(SEISMIC_NORM)
 // The up weight's operand rows (the normalized rows, or NVFP4 operands): the
 // GEMV forms them while staging, the stage launch into the GEMM's scratch.
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_UP_WEIGHT)
-#define DENSE_OPERANDS PROJECTION_OPERANDS_NVFP4
-#else
-#define DENSE_OPERANDS PROJECTION_OPERANDS_ROUNDED
-#endif
+#define DENSE_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_UP_WEIGHT)
 
 
 #define PROJECTION_SINGLE

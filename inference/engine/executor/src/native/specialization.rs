@@ -393,6 +393,7 @@ fn failure(entry: &'static str, bindings: &str, outcome: String) -> CatalogFailu
 fn domain_statics(
     implementation: &seismic::OnDevice,
     entry: &'static str,
+    elements: &[(&str, seismic::Element)],
     bindings: &str,
     values: &[(&str, u64)],
 ) -> Result<NativeSpecialization, CatalogFailure> {
@@ -424,6 +425,10 @@ fn domain_statics(
         Ok(()) => Ok(specialization),
         Err(NativeSpecializationError::Inadmissible) => Err(CatalogFailure::KernelDomain {
             entry,
+            elements: elements
+                .iter()
+                .map(|(name, element)| ((*name).to_owned(), element.name().to_owned()))
+                .collect(),
             statics: specialization
                 .statics()
                 .iter()
@@ -448,7 +453,7 @@ pub(crate) fn entry_statics<E: Entry>(
             .map_err(|error| failure(E::NAME, bindings, error.to_string()))?
             .ok_or_else(|| failure(E::NAME, bindings, "native implementation absent".into()))?
             .at_device(&seismic::device::BackendFloor(backend));
-    domain_statics(&implementation, E::NAME, bindings, values)
+    domain_statics(&implementation, E::NAME, entry.elements(), bindings, values)
 }
 
 impl<'a> Specializer<'a> {
@@ -609,7 +614,7 @@ impl<'a> Specializer<'a> {
     ) -> Result<Option<NativeKernel<E>>, CatalogFailure> {
         let implementation = self.implementation(&entry, bindings)?;
         let specialization =
-            domain_statics(&implementation, E::NAME, bindings, values)?;
+            domain_statics(&implementation, E::NAME, entry.elements(), bindings, values)?;
         self.form(entry, bindings, &specialization, false)
     }
 
@@ -623,7 +628,7 @@ impl<'a> Specializer<'a> {
         entry: BoundEntry<E>,
     ) -> Result<Option<NativeKernel<E>>, CatalogFailure> {
         let implementation = self.implementation(&entry, bindings)?;
-        let statics = domain_statics(&implementation, E::NAME, bindings, values)?;
+        let statics = domain_statics(&implementation, E::NAME, entry.elements(), bindings, values)?;
         let specialization = match &self.mode {
             Mode::Prepare(_) | Mode::CountUntuned(..) => implementation
                 .default_specialization(&statics)
@@ -897,7 +902,7 @@ fn case_statics<T: EntryTuning>(
     let values = case
         .statics(model)
         .map_err(|outcome| failure(entry, &bindings, outcome))?;
-    domain_statics(implementation, entry, &bindings, &values)
+    domain_statics(implementation, entry, case.entry().elements(), &bindings, &values)
 }
 
 /// The unit of `case` on a device with `properties` for `model`.
@@ -1020,12 +1025,22 @@ mod tests {
             ("F", 16_384),
             ("S", 256),
         ];
-        let Err(CatalogFailure::KernelDomain { entry, statics }) =
-            domain_statics(&implementation, "routed_output", "A=bf16", &values)
+        let Err(CatalogFailure::KernelDomain {
+            entry,
+            elements,
+            statics,
+        }) = domain_statics(
+            &implementation,
+            "routed_output",
+            &[("A", seismic::Element::bf16())],
+            "A=bf16",
+            &values,
+        )
         else {
             panic!("out-of-domain statics were admitted");
         };
         assert_eq!(entry, "routed_output");
+        assert_eq!(elements, vec![("A".to_owned(), "bf16".to_owned())]);
         assert_eq!(
             statics,
             [
@@ -1043,6 +1058,7 @@ mod tests {
             domain_statics(
                 &implementation,
                 "routed_output",
+                &[("A", seismic::Element::bf16())],
                 "A=bf16",
                 &[
                     ("H", 256),
@@ -1107,6 +1123,7 @@ mod tests {
             let prefill_statics = domain_statics(
                 &prefill_impl,
                 "attention_prefill",
+                &[("A", bf16)],
                 "A=bf16,M=1..9",
                 &prefill_values,
             )
@@ -1135,6 +1152,7 @@ mod tests {
             let dense_statics = domain_statics(
                 &dense_impl,
                 "dense_output",
+                &[("A", bf16), ("DW", bf16)],
                 "A=bf16,DW=bf16",
                 &[("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0)],
             )
@@ -1156,6 +1174,7 @@ mod tests {
             let routed_statics = domain_statics(
                 &routed_impl,
                 "routed_expand",
+                &[("A", bf16), ("EGW", bf16), ("EUW", bf16), ("SGW", bf16), ("SUW", bf16)],
                 "A=bf16",
                 &[("H", 2048), ("E", 64), ("K", 8), ("F", 1536), ("S", 0), ("GS", 0), ("US", 0)],
             )
@@ -1178,6 +1197,7 @@ mod tests {
             let stream_statics = domain_statics(
                 &stream_impl,
                 "stream_mix_sinkhorn",
+                &[],
                 "",
                 &[("H", 2048), ("S", 4), ("P", 4)],
             )
@@ -1195,7 +1215,7 @@ mod tests {
                     .unwrap()
                     .at_device(&floor);
             let sample_statics =
-                domain_statics(&sample_impl, "sample_rows", "", &[("V", 151_936)])
+                domain_statics(&sample_impl, "sample_rows", &[], "", &[("V", 151_936)])
                     .unwrap_or_else(|e| panic!("sample_rows domain_statics on {backend:?}: {e:?}"));
             sample_impl
                 .default_specialization(&sample_statics)

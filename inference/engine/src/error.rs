@@ -649,6 +649,7 @@ pub(crate) fn classify_plan_for(
         PlanError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
             violation.backend.as_str(),
             violation.entry,
+            violation.elements,
             violation.statics,
         )),
         PlanError::Resource(capacity)
@@ -686,6 +687,7 @@ pub(crate) fn classify_graph(error: GraphError) -> PlanOutcome {
         GraphError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
             violation.backend.as_str(),
             violation.entry,
+            violation.elements,
             violation.statics,
         )),
         GraphError::Invalid(reason) => PlanOutcome::Internal(reason),
@@ -696,9 +698,16 @@ pub(crate) fn classify_graph(error: GraphError) -> PlanOutcome {
 /// classifying a kernel call outside its kernel's domain as the same value.
 pub(crate) fn classify_catalog(error: CatalogError) -> PlanOutcome {
     match error.failure {
-        CatalogFailure::KernelDomain { entry, statics } => {
-            PlanOutcome::Unsupported(kernel_domain(error.backend.as_str(), entry, statics))
-        }
+        CatalogFailure::KernelDomain {
+            entry,
+            elements,
+            statics,
+        } => PlanOutcome::Unsupported(kernel_domain(
+            error.backend.as_str(),
+            entry,
+            elements,
+            statics,
+        )),
         // A load that stops unprepared is taken as its own outcome before
         // any failure is classified; one that reaches here was not asked for.
         CatalogFailure::Preparation { .. }
@@ -708,12 +717,18 @@ pub(crate) fn classify_catalog(error: CatalogError) -> PlanOutcome {
     }
 }
 
-/// A kernel call of the model's program with statics outside the kernel's
-/// domain on the backend: no configuration executes them.
-fn kernel_domain(backend: &str, entry: &str, statics: Vec<(String, u64)>) -> UnsupportedModel {
+/// A kernel call of the model's program with statics or bound elements outside
+/// the kernel's domain on the backend: no configuration executes them.
+fn kernel_domain(
+    backend: &str,
+    entry: &str,
+    elements: Vec<(String, String)>,
+    statics: Vec<(String, u64)>,
+) -> UnsupportedModel {
     let reason = UnsupportedReason::KernelDomain {
         backend: backend.to_owned(),
         entry: entry.to_owned(),
+        elements,
         statics,
     };
     let detail = format!("no admissible configuration for {reason}");

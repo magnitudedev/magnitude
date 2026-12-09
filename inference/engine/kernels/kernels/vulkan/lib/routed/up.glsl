@@ -11,11 +11,7 @@
 #define ROUTED_ACT ACTIVATION_A
 // The up weight's operand row (the normalized row, or NVFP4 operands),
 // formed while the GEMV stages it.
-#if PACKETS_OPERANDS_NVFP4(SEISMIC_EXPERT_UP)
-#define ROUTED_OPERANDS PROJECTION_OPERANDS_NVFP4
-#else
-#define ROUTED_OPERANDS PROJECTION_OPERANDS_ROUNDED
-#endif
+#define ROUTED_OPERANDS PACKETS_OPERAND_RECIPE(SEISMIC_EXPERT_UP)
 
 // The GEMV over the up rows of choice `choice`'s expert for `count`
 // activation rows: GEMV row r reads activation row `rows[r]` (0: the

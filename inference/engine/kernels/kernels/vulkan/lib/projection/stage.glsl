@@ -15,11 +15,18 @@ uint projection_row(uint64_t table, uint m) {
 #define PROJECTION_ORDERED_SUMMED 5
 
 // The operand recipe of the weights a prologue's rows feed (the portable
-// `operand_rows`): the rows as they are, or as NVFP4 operands. An entry reads
-// its weights' recipe through their prefix (`PACKETS_OPERANDS_NVFP4(W)`,
-// <seismic/producers.glsl>).
+// `operand_rows`): 0 = rounded A, 1 = NVFP4 amax/6, 2 = NVFP4 four-over-six
+// MAE, 3 = OCP MXFP8. An entry reads its weights' recipe through their prefix
+// (`PACKETS_OPERAND_RECIPE(W)`, <seismic/producers.glsl>).
 #define PROJECTION_OPERANDS_ROUNDED 0
 #define PROJECTION_OPERANDS_NVFP4 1
+#define PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE 2
+#define PROJECTION_OPERANDS_MXFP8 3
+
+bool projection_operands_need_global(const int operands) {
+    return operands == PROJECTION_OPERANDS_NVFP4
+        || operands == PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE;
+}
 
 struct projection_prologue {
     int kind;
@@ -201,24 +208,86 @@ float projection_rms_squares(projection_prologue in_, uint m, uint part, uint la
     return sum;
 }
 
+#if PACKETS_ANY_OPERAND_RECIPE(2)
+void projection_nvfp4_mae_elem(float x, float d6, float d4, inout float mae6, inout float mae4) {
+    mae6 = seismic_add_rn(mae6, abs(nvfp4_value(x, d6) - x));
+    mae4 = seismic_add_rn(mae4, abs(nvfp4_value(x, d4) - x));
+}
+
+void projection_nvfp4_mae8(vec4 e, vec4 o, float d6, float d4, inout float mae6, inout float mae4) {
+    projection_nvfp4_mae_elem(e.x, d6, d4, mae6, mae4);
+    projection_nvfp4_mae_elem(o.x, d6, d4, mae6, mae4);
+    projection_nvfp4_mae_elem(e.y, d6, d4, mae6, mae4);
+    projection_nvfp4_mae_elem(o.y, d6, d4, mae6, mae4);
+    projection_nvfp4_mae_elem(e.z, d6, d4, mae6, mae4);
+    projection_nvfp4_mae_elem(o.z, d6, d4, mae6, mae4);
+    projection_nvfp4_mae_elem(e.w, d6, d4, mae6, mae4);
+    projection_nvfp4_mae_elem(o.w, d6, d4, mae6, mae4);
+}
+
+// Per-16-value block scale for NVFP4 four-over-six MAE (recipe 2): picks
+// d4 = g * s_4 iff MAE(4) < MAE(6) in exact sequential element order (ties
+// keep d6 = g * s_6).
+float nvfp4_fouroversix_scale(vec4 e0, vec4 o0, vec4 e1, vec4 o1, float g) {
+    const float amax = max(nvfp4_magnitude(e0, o0), nvfp4_magnitude(e1, o1));
+    const float d6 = nvfp4_scale(amax, g);
+    const float d4 = nvfp4_scale_4(amax, g);
+    float mae6 = 0.0, mae4 = 0.0;
+    projection_nvfp4_mae8(e0, o0, d6, d4, mae6, mae4);
+    projection_nvfp4_mae8(e1, o1, d6, d4, mae6, mae4);
+    return mae4 < mae6 ? d4 : d6;
+}
+#endif
+
 // x[m, k..k+8) as the operands the prologue's recipe forms, given the norm
-// inverse of row m and, for NVFP4 operands, its global scale g: the 16-value
-// block that holds k formed under g (K's tail past `columns` is zero, as
-// `projection_load8` loads it).
+// inverse of row m and, for NVFP4 recipes 1/2, its global scale g: the
+// 16-value (NVFP4) or 32-value (MXFP8) block that holds k (K's tail past
+// `columns` is zero, as `projection_load8` loads it).
 void projection_operand_load8(projection_prologue in_, uint m, uint k, float inverse, float g, out vec4 even,
     out vec4 odd) {
     if (in_.operands == PROJECTION_OPERANDS_ROUNDED) {
         projection_load8(in_, m, k, inverse, even, odd);
         return;
     }
+#if PACKETS_ANY_OPERAND_RECIPE(3)
+    if (in_.operands == PROJECTION_OPERANDS_MXFP8) {
+        const uint block = k & ~31u;
+        vec4 e0, o0, e1, o1, e2, o2, e3, o3;
+        projection_load8(in_, m, block, inverse, e0, o0);
+        projection_load8(in_, m, block + 8u, inverse, e1, o1);
+        projection_load8(in_, m, block + 16u, inverse, e2, o2);
+        projection_load8(in_, m, block + 24u, inverse, e3, o3);
+        uint amax = nvfp4_peak(0u, e0, o0);
+        amax = nvfp4_peak(amax, e1, o1);
+        amax = nvfp4_peak(amax, e2, o2);
+        amax = nvfp4_peak(amax, e3, o3);
+        const float s = mxfp8_block_scale(amax);
+        const uint slot = (k >> 3u) & 3u;
+        const vec4 se = slot == 0u ? e0 : (slot == 1u ? e1 : (slot == 2u ? e2 : e3));
+        const vec4 so = slot == 0u ? o0 : (slot == 1u ? o1 : (slot == 2u ? o2 : o3));
+        even = mxfp8_values(se, s);
+        odd = mxfp8_values(so, s);
+        return;
+    }
+#endif
+#if PACKETS_ANY_OPERAND_RECIPE(1) || PACKETS_ANY_OPERAND_RECIPE(2)
     const uint block = k & ~15u;
     vec4 e0, o0, e1, o1;
     projection_load8(in_, m, block, inverse, e0, o0);
     projection_load8(in_, m, block + 8u, inverse, e1, o1);
-    const float d = nvfp4_scale(max(nvfp4_magnitude(e0, o0), nvfp4_magnitude(e1, o1)), g);
+    float d;
+#if PACKETS_ANY_OPERAND_RECIPE(2)
+    if (in_.operands == PROJECTION_OPERANDS_NVFP4_FOUROVERSIX_MAE)
+        d = nvfp4_fouroversix_scale(e0, o0, e1, o1, g);
+    else
+#endif
+        d = nvfp4_scale(max(nvfp4_magnitude(e0, o0), nvfp4_magnitude(e1, o1)), g);
     const bool upper = (k & 8u) != 0u;
     even = nvfp4_values(upper ? e1 : e0, d);
     odd = nvfp4_values(upper ? o1 : o0, d);
+#else
+    projection_load8(in_, m, k, inverse, even, odd);
+#endif
 }
 
 

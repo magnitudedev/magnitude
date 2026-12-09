@@ -5961,17 +5961,16 @@ mod tests {
         }
     }
 
-    /// Formats unconditionally refuted by a backend's `dense_expand` contract
-    /// (such as `nvfp4g16a4f@rows16` and `mxfp8g32a8@rows16` on Vulkan, where
-    /// `where each(W, operands(W) <= 1)` rejects recipes 2 and 3) are excluded
-    /// from `measured_formats(backend)` while admitted backends keep them.
+    /// Every backend's `dense_expand` contract admits recipes 1 (`nvfp4g16a4`),
+    /// 2 (`nvfp4g16a4f`), and 3 (`mxfp8g32a8`), so `measured_formats(backend)`
+    /// includes all three on CPU, Metal, CUDA, and Vulkan.
     #[test]
     fn measured_formats_excludes_elements_refuted_by_backend_dense_expand() {
         let vulkan = measured_formats(seismic::BackendName::Vulkan);
         let a4f_rows16 = Element::named("nvfp4g16a4f@rows16").unwrap();
         let a8_rows16 = Element::named("mxfp8g32a8@rows16").unwrap();
-        assert!(!vulkan.contains(&a4f_rows16), "Vulkan dense_expand rejects nvfp4g16a4f@rows16");
-        assert!(!vulkan.contains(&a8_rows16), "Vulkan dense_expand rejects mxfp8g32a8@rows16");
+        assert!(vulkan.contains(&a4f_rows16), "Vulkan dense_expand admits nvfp4g16a4f@rows16 (operands == 2)");
+        assert!(vulkan.contains(&a8_rows16), "Vulkan dense_expand admits mxfp8g32a8@rows16 (operands == 3)");
         assert!(
             vulkan.contains(&Element::named("nvfp4g16a4@rows16").unwrap()),
             "Vulkan dense_expand admits nvfp4g16a4@rows16 (operands == 1)"
@@ -5980,6 +5979,7 @@ mod tests {
             (seismic::BackendName::Cpu, "rows16"),
             (seismic::BackendName::Metal, "rows16"),
             (seismic::BackendName::Cuda, "mma16"),
+            (seismic::BackendName::Vulkan, "rows16"),
         ] {
             let formats = measured_formats(backend);
             assert!(
@@ -5989,6 +5989,117 @@ mod tests {
             assert!(
                 formats.iter().any(|e| e.name().starts_with("mxfp8g32a8@")),
                 "{backend:?} ({suffix}) must measure mxfp8g32a8"
+            );
+        }
+    }
+
+    /// Issue #400: Ergo's dense and routed entries must be admissible on Vulkan
+    /// for recipes 2 (`nvfp4g16a4f@rows16`) and 3 (`mxfp8g32a8@rows16`).
+    #[test]
+    fn vulkan_admits_ergo_operand_recipes_in_assessment_domain() {
+        use magnitude_kernels::{
+            attention_output, attention_project, dense_expand, dense_output, dense_up,
+            routed_down, routed_experts_up, routed_up,
+        };
+        use seismic::{BackendName, NativeSpecialization};
+
+        let bf16 = Element::bf16();
+        let f32_el = Element::f32();
+        let floor = seismic::device::BackendFloor(BackendName::Vulkan);
+
+        for weight_name in ["nvfp4g16a4f@rows16", "mxfp8g32a8@rows16"] {
+            let w = Element::named(weight_name).unwrap();
+            let s = u64::from(weight_name.starts_with("nvfp4"));
+            let check = |name: &str,
+                         imp: std::sync::Arc<seismic::NativeImplementation>,
+                         statics: &[(&str, u64)]| {
+                let on_dev = imp.at_device(&floor);
+                let spec = statics
+                    .iter()
+                    .fold(NativeSpecialization::new(), |sp, (k, v)| sp.with_static(*k, *v));
+                on_dev.admits(&spec).unwrap_or_else(|err| {
+                    panic!("Vulkan {name} rejected {weight_name}: {err}");
+                });
+            };
+            check(
+                "dense_expand",
+                seismic::generated::native_implementation_at::<dense_expand::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("NW", f32_el), ("GW", w), ("UW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("PT", 1), ("NM", 2048), ("F", 4096), ("GS", s), ("US", s), ("LB", 0)],
+            );
+            check(
+                "dense_up",
+                seismic::generated::native_implementation_at::<dense_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("NW", f32_el), ("UW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("F", 4096), ("US", s)],
+            );
+            check(
+                "dense_output",
+                seismic::generated::native_implementation_at::<dense_output::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("DW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("SN", 1), ("IN", 0), ("F", 4096), ("DS", s)],
+            );
+            check(
+                "attention_project",
+                seismic::generated::native_implementation_at::<attention_project::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", f32_el), ("QW", w), ("GW", w), ("KW", w), ("VW", w), ("IQW", w), ("IKW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+            );
+            check(
+                "attention_output",
+                seismic::generated::native_implementation_at::<attention_output::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("OW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s)],
+            );
+            check(
+                "routed_up",
+                seismic::generated::native_implementation_at::<routed_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("EUW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("K", 8), ("F", 512), ("US", s)],
+            );
+            check(
+                "routed_down",
+                seismic::generated::native_implementation_at::<routed_down::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("R", f32_el), ("EDW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("K", 8), ("F", 512)],
+            );
+            check(
+                "routed_experts_up",
+                seismic::generated::native_implementation_at::<routed_experts_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("EUW", w), ("EDW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("F", 512), ("US", s), ("RHT", 1)],
             );
         }
     }
