@@ -2956,13 +2956,14 @@ fn grow_expert_bank_evicting_idle_graph_slots_records_surrender() {
         domain.open_group(&mut bindings, &[chunk(0)]).unwrap();
         domain.close_group().unwrap();
         let idle_bytes = domain.idle_class.bytes();
-        assert!(idle_bytes > 0, "{backend:?}: closed group must idle real graph slots");
+        let device_idle_bytes = ledger.estimate().cache_of(crate::memory::ledger::CacheKind::GraphSlots);
+        assert!(idle_bytes > 0 && device_idle_bytes > 0, "{backend:?}: closed group must idle real graph slots");
         domain.idle_class.record_rebuild(1e-12, false);
 
         // Claim enough active `Load` memory so `free < row` (forcing even a
         // 1-slot `2 -> 3` growth to invoke `GraphSlotsReclaimer`), while
-        // `free + idle_bytes >= row` so freeing `IdleClass` admits `2 -> 3`.
-        let leave_free = row.saturating_sub((idle_bytes / 2).max(1));
+        // `free + device_idle_bytes >= row` so freeing `IdleClass` admits `2 -> 3`.
+        let leave_free = row.saturating_sub((device_idle_bytes / 2).max(1));
         let filler_bytes = ledger
             .estimate()
             .free()
@@ -3036,6 +3037,12 @@ fn continuous_marginal_valuation_prevents_bank_budget_thrash_with_prefix_and_idl
         let ledger = domain.resources.ledgers().device().clone();
         let start = Instant::now();
 
+        // Ensure decode price is populated (`misses_at`) BEFORE sizing the
+        // filler claim so `measure_load` cannot shift `committed` afterward
+        // (e.g. Vulkan post-measure reservation release).
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served.borrow_mut().decode_steps = 500;
+
         // Give the store a `pressure_cache_reserve = true` reading where
         // `bank_budget()` is strictly smaller than `budget()`, and fill
         // `bank_budget()` up to the current 4-slot bank so `bank_free() < row`
@@ -3063,11 +3070,6 @@ fn continuous_marginal_valuation_prevents_bank_budget_thrash_with_prefix_and_idl
             .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
             .expect("filler allocates");
         read_wddm(start + Duration::from_millis(300));
-
-        // Ensure decode price is populated (`misses_at`) so `value_cache` prices
-        // bank slots against competing caches.
-        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
-        domain.served.borrow_mut().decode_steps = 500;
 
         // Park a cold Prefix cache (`2 * row`) inside the
         // `budget() - bank_budget()` reserve band so `held_now > bank_budget`.
@@ -3098,10 +3100,11 @@ fn continuous_marginal_valuation_prevents_bank_budget_thrash_with_prefix_and_idl
             est.prefix_yields_to_bank(),
             "{backend:?}: cold Prefix above bank_budget must continue yielding to full Bank (no Value::NONE cliff)"
         );
+        let step = domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap();
         assert_eq!(
-            domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
+            step,
             Followed::Holds,
-            "{backend:?}: bank must NOT shrink when yielding cold Prefix sits above bank_budget"
+            "{backend:?}: bank must NOT shrink when yielding cold Prefix sits above bank_budget (est={est:?}, row={row})"
         );
 
         // Now value Prefix higher than Bank: Prefix stops yielding and Bank
