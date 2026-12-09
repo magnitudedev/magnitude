@@ -304,7 +304,10 @@ pub fn discover_and_measure_group_links(
     };
     let file_store = manifest.kernel_cache.as_deref().map(|cache_dir| {
         let store_path = cache_dir.join("mesh_links");
-        seismic::measure::JsonFileStore::new(&store_path)
+        seismic::measure::JsonFileStore::scoped_unobtainable(
+            &store_path,
+            magnitude_executor::executor_build(),
+        )
     });
     let held_store = seismic::measure::HeldStore::default();
 

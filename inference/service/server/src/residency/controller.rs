@@ -800,6 +800,7 @@ fn preview_failure<S: StoredRecords>(
             }
             ("prices_pending", true)
         }
+        PreviewError::PricesUnavailable { .. } => ("device_unavailable", false),
         PreviewError::Internal { .. } => ("load_preview_failed", false),
     };
     ModelOperationFailure::new(code, error.to_string(), retryable)
@@ -837,6 +838,7 @@ fn load_failure<S: StoredRecords>(
             }
             "prices_pending"
         }
+        LoadError::PricesUnavailable { .. } => "device_unavailable",
         LoadError::Internal { .. } => "model_load_failed",
     };
     let message = match &error {
@@ -1972,6 +1974,20 @@ mod tests {
         assert_eq!(direct.code(), "device_unavailable");
         assert_eq!(direct.message(), reason);
         assert!(!direct.retryable());
+
+        // `PreviewError::PricesUnavailable` surfaces directly as `device_unavailable`
+        // carrying the measurement failure reason, never `load_preview_failed`.
+        let (_pending_tx, pending_measurement) = test_measurement(TestRecords::Pending);
+        let unavail_reason = "measuring it ended 2 measurement jobs (last failure: hung after 250s)";
+        let direct_unavailable = preview_failure(
+            PreviewError::PricesUnavailable {
+                reason: unavail_reason.into(),
+            },
+            &pending_measurement,
+        );
+        assert_eq!(direct_unavailable.code(), "device_unavailable");
+        assert!(direct_unavailable.message().contains(unavail_reason), "{}", direct_unavailable.message());
+        assert!(!direct_unavailable.retryable());
     }
 
     /// When a background job (measurement or optimization) holds the device and occupies VRAM

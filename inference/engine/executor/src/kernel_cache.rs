@@ -323,10 +323,12 @@ impl KernelCache {
 
     /// Seismic's measurement records kept in the kernel cache at `root`, one
     /// file per point key: the store a measurement reads and writes them
-    /// through. Eviction leaves them alone: a record is valid while its key
-    /// matches.
+    /// through. Eviction leaves them alone: measured records stay valid while
+    /// their key matches, while `Record::Unobtainable` entries are scoped to
+    /// [`crate::executor_build`] so upgrades automatically re-attempt
+    /// previously-unobtainable points.
     pub fn measurement_records(root: &Path) -> JsonFileStore {
-        JsonFileStore::new(&root.join(RECORDS))
+        JsonFileStore::scoped_unobtainable(&root.join(RECORDS), crate::executor_build())
     }
 
     /// The point requests kept in the kernel cache at `root`

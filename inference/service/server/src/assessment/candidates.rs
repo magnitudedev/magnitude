@@ -73,8 +73,42 @@ const MAX_LOCAL_SCAN_DEPTH: usize = 2;
 /// Drafters "in this folder" are the folder's own files, never a subfolder's.
 const DRAFTER_SCAN_DEPTH: usize = 1;
 const MAX_LOCAL_SCAN_FILES: usize = 512;
-/// How long a custom model whose enrichment failed waits before it is tried again.
+/// Initial delay a custom model or Explore drafter check whose enrichment failed waits before it
+/// is tried again; consecutive failures double up to [`MAX_ENRICHMENT_RETRY_DELAY`].
 const ENRICHMENT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
+/// Maximum delay between retries of a failing background enrichment or Explore drafter check.
+const MAX_ENRICHMENT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Capped exponential backoff for background enrichment and Explore drafter retries:
+/// starts at [`ENRICHMENT_RETRY_DELAY`] on the first failure (`consecutive_failures == 1`) and
+/// doubles on each consecutive failure up to [`MAX_ENRICHMENT_RETRY_DELAY`].
+fn enrichment_retry_delay(consecutive_failures: u32) -> std::time::Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(30);
+    let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    ENRICHMENT_RETRY_DELAY
+        .saturating_mul(multiplier)
+        .min(MAX_ENRICHMENT_RETRY_DELAY)
+}
+
+#[derive(Clone, Debug)]
+struct FailedEnrichment {
+    revision: u64,
+    env_id: AssessmentEnvironmentId,
+    last_failed: std::time::Instant,
+    failures: u32,
+}
+
+impl FailedEnrichment {
+    fn cooling_down(&self, revision: u64, env_id: &AssessmentEnvironmentId) -> bool {
+        self.revision == revision
+            && self.env_id == *env_id
+            && self.last_failed.elapsed() < enrichment_retry_delay(self.failures)
+    }
+
+    fn remaining(&self) -> std::time::Duration {
+        enrichment_retry_delay(self.failures).saturating_sub(self.last_failed.elapsed())
+    }
+}
 const MAX_WEIGHT_SAMPLE_CACHE_ENTRIES: usize = 256;
 const MAX_DRAFTER_CONTENT_CACHE_ENTRIES: usize = 512;
 
@@ -1428,8 +1462,7 @@ impl ManagedModelCandidates {
         let enrichment = &self.enrichment;
         let mut changes = self.local.watch_local();
         let mut environments = self.assessor.watch_environment();
-        let mut failed =
-            BTreeMap::<(ModelId, String), (u64, AssessmentEnvironmentId, std::time::Instant)>::new();
+        let mut failed = BTreeMap::<(ModelId, String), FailedEnrichment>::new();
         loop {
             let environment = Arc::clone(&environments.borrow_and_update());
             let env_id = environment.id.clone();
@@ -1457,23 +1490,20 @@ impl ManagedModelCandidates {
                     .map(|model| &model.model_id)
                     .collect::<BTreeSet<_>>();
                 enrichment.retain_models(&active_models);
-                failed.retain(|(model_id, _), (failed_at, failed_env, _)| {
-                    *failed_at == revision
-                        && *failed_env == env_id
+                failed.retain(|(model_id, _), entry| {
+                    entry.revision == revision
+                        && entry.env_id == env_id
                         && active_models.contains(model_id)
                 });
             } else {
-                failed.retain(|_, (failed_at, failed_env, _)| {
-                    *failed_at == revision && *failed_env == env_id
-                });
+                failed.retain(|_, entry| entry.revision == revision && entry.env_id == env_id);
             }
             for model in &models {
                 let key = (model.model_id.clone(), "presentation".to_owned());
-                if failed.get(&key).is_some_and(|(failed_at, failed_env, at)| {
-                    *failed_at == revision
-                        && *failed_env == env_id
-                        && at.elapsed() < ENRICHMENT_RETRY_DELAY
-                }) {
+                if failed
+                    .get(&key)
+                    .is_some_and(|entry| entry.cooling_down(revision, &env_id))
+                {
                     continue;
                 }
                 match self.restore_pending_presentation(model, reach).await {
@@ -1485,7 +1515,18 @@ impl ManagedModelCandidates {
                     }
                     Err(error) => {
                         tracing::warn!(model.id = %model.model_id.as_str(), ?reach, %error, "pending model presentation could not be restored");
-                        failed.insert(key, (revision, env_id.clone(), std::time::Instant::now()));
+                        let failures = failed
+                            .get(&key)
+                            .map_or(1, |entry| entry.failures.saturating_add(1));
+                        failed.insert(
+                            key,
+                            FailedEnrichment {
+                                revision,
+                                env_id: env_id.clone(),
+                                last_failed: std::time::Instant::now(),
+                                failures,
+                            },
+                        );
                     }
                 }
             }
@@ -1524,11 +1565,10 @@ impl ManagedModelCandidates {
                     context_choice,
                     measured,
                     reach,
-                ) || failed.get(&key).is_some_and(|(failed_at, failed_env, at)| {
-                    *failed_at == revision
-                        && *failed_env == env_id
-                        && at.elapsed() < ENRICHMENT_RETRY_DELAY
-                }) {
+                ) || failed
+                    .get(&key)
+                    .is_some_and(|entry| entry.cooling_down(revision, &env_id))
+                {
                     continue;
                 }
                 match self.enrich_model_in(&environment, &key.0, reach).await {
@@ -1555,30 +1595,49 @@ impl ManagedModelCandidates {
                         ) {
                             resolver.custom_model_enrichment_changed();
                         }
-                        failed.insert(key, (revision, env_id.clone(), std::time::Instant::now()));
+                        let failures = failed
+                            .get(&key)
+                            .map_or(1, |entry| entry.failures.saturating_add(1));
+                        failed.insert(
+                            key,
+                            FailedEnrichment {
+                                revision,
+                                env_id: env_id.clone(),
+                                last_failed: std::time::Instant::now(),
+                                failures,
+                            },
+                        );
                     }
                 }
             }
+            let next_retry = failed
+                .values()
+                .map(FailedEnrichment::remaining)
+                .min()
+                .unwrap_or(ENRICHMENT_RETRY_DELAY);
             tokio::select! {
                 change = changes.next() => if change.is_none() { return },
                 changed = environments.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep(ENRICHMENT_RETRY_DELAY), if !failed.is_empty() => {}
+                () = tokio::time::sleep(next_retry), if !failed.is_empty() => {}
             }
         }
     }
 
     /// Works out each Explore model's drafter admission in the assessor's current environment and
-    /// configured context choice, retrying on transient failure until every one is known, and
-    /// re-evaluating whenever [`ModelAssessor::adopt`] moves the environment (such as
-    /// `Pending -> Measured`) or local model configuration (including context overrides) changes.
+    /// configured context choice, retrying on transient failure with capped exponential backoff
+    /// until every one is known, and re-evaluating immediately whenever [`ModelAssessor::adopt`]
+    /// moves the environment (such as `Pending -> Measured`) or local model configuration
+    /// (including context overrides) changes.
     async fn run_explore_drafter_fits(&self, resolver: &ModelDomainResolver) {
         let mut environments = self.assessor.watch_environment();
         let mut changes = self.local.watch_local();
         let mut local_open = true;
+        let mut consecutive_failures: u32 = 0;
         loop {
             let environment = Arc::clone(&environments.borrow_and_update());
             let complete = self.fit_explore_drafters(resolver, &environment).await;
             if complete {
+                consecutive_failures = 0;
                 tokio::select! {
                     changed = environments.changed() => if changed.is_err() { return },
                     change = changes.next(), if local_open => {
@@ -1588,14 +1647,22 @@ impl ManagedModelCandidates {
                     }
                 }
             } else {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let retry_delay = enrichment_retry_delay(consecutive_failures);
                 tokio::select! {
-                    changed = environments.changed() => if changed.is_err() { return },
+                    changed = environments.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        consecutive_failures = 0;
+                    }
                     change = changes.next(), if local_open => {
                         if change.is_none() {
                             local_open = false;
                         }
+                        consecutive_failures = 0;
                     }
-                    () = tokio::time::sleep(ENRICHMENT_RETRY_DELAY) => {}
+                    () = tokio::time::sleep(retry_delay) => {}
                 }
             }
         }
@@ -8318,5 +8385,19 @@ mod tests {
             .unwrap();
         assert!(!pinned_64k.fits);
         assert_eq!(pinned_64k.drafter_effect, None);
+    }
+
+    /// Background enrichment and Explore drafter retries double exponentially from
+    /// `ENRICHMENT_RETRY_DELAY` (5 min) and cap at `MAX_ENRICHMENT_RETRY_DELAY` (6 h)
+    /// without overflowing on repeated failures.
+    #[test]
+    fn enrichment_retry_delay_backs_off_exponentially_and_caps() {
+        assert_eq!(enrichment_retry_delay(0), ENRICHMENT_RETRY_DELAY);
+        assert_eq!(enrichment_retry_delay(1), std::time::Duration::from_secs(300));
+        assert_eq!(enrichment_retry_delay(2), std::time::Duration::from_secs(600));
+        assert_eq!(enrichment_retry_delay(3), std::time::Duration::from_secs(1200));
+        assert_eq!(enrichment_retry_delay(4), std::time::Duration::from_secs(2400));
+        assert_eq!(enrichment_retry_delay(8), MAX_ENRICHMENT_RETRY_DELAY);
+        assert_eq!(enrichment_retry_delay(u32::MAX), MAX_ENRICHMENT_RETRY_DELAY);
     }
 }

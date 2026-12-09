@@ -285,6 +285,9 @@ pub enum PreviewError {
         reason: String,
         pending: PendingPrices,
     },
+    /// The plan requires this machine's standing measurements (for example to price a streamed
+    /// model larger than device memory), but those measurements could not be obtained.
+    PricesUnavailable { reason: String },
     Internal { reason: String },
 }
 
@@ -301,6 +304,9 @@ impl fmt::Display for PreviewError {
                 write!(formatter, "memory observation unavailable: {reason}")
             }
             Self::PricesPending { reason, .. } => write!(formatter, "the plan's prices are pending: {reason}"),
+            Self::PricesUnavailable { reason } => {
+                write!(formatter, "the plan's prices are unavailable: {reason}")
+            }
             Self::Internal { reason } => write!(formatter, "internal preview failure: {reason}"),
         }
     }
@@ -323,6 +329,7 @@ impl From<PreviewError> for LoadError {
             PreviewError::PricesPending { reason, pending } => {
                 Self::PricesPending { reason, pending }
             }
+            PreviewError::PricesUnavailable { reason } => Self::PricesUnavailable { reason },
             PreviewError::Internal { reason } => Self::Internal { reason },
         }
     }
@@ -358,6 +365,8 @@ pub enum LoadError {
         reason: String,
         pending: PendingPrices,
     },
+    /// The plan requires this machine's standing measurements, which could not be obtained.
+    PricesUnavailable { reason: String },
     Internal { reason: String },
 }
 
@@ -393,6 +402,9 @@ impl fmt::Display for LoadError {
             Self::Configuration { reason } => write!(formatter, "invalid engine configuration: {reason}"),
             Self::WeightBound(error) => error.fmt(formatter),
             Self::PricesPending { reason, .. } => write!(formatter, "the plan's prices are pending: {reason}"),
+            Self::PricesUnavailable { reason } => {
+                write!(formatter, "the plan's prices are unavailable: {reason}")
+            }
             Self::Internal { reason } => write!(formatter, "internal load failure: {reason}"),
         }
     }
@@ -646,6 +658,7 @@ pub(crate) fn classify_plan_for(
         | PlanError::Unstreamed(_)) => unsupported(&error),
         PlanError::WeightBound { bound, needed } => PlanOutcome::WeightBound(WeightBoundBelowWeights { bound, needed }),
         PlanError::Pending(pending) => PlanOutcome::PricesPending(pending),
+        PlanError::Unavailable(reason) => PlanOutcome::PricesUnavailable(reason),
         PlanError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
             violation.backend.as_str(),
             violation.entry,
@@ -674,8 +687,7 @@ pub(crate) fn classify_plan_for(
         }
         error @ (PlanError::Arithmetic(_)
         | PlanError::ResourcePlanning(_)
-        | PlanError::Resource(_)
-        | PlanError::Unavailable(_)) => PlanOutcome::Internal(error.to_string()),
+        | PlanError::Resource(_)) => PlanOutcome::Internal(error.to_string()),
     }
 }
 
@@ -746,6 +758,7 @@ pub(crate) enum PlanOutcome {
     /// property of the model or the backend.
     WeightBound(WeightBoundBelowWeights),
     PricesPending(PendingPrices),
+    PricesUnavailable(String),
     Internal(String),
 }
 
@@ -817,6 +830,7 @@ impl From<PlanOutcome> for PreviewError {
                 reason: pending.to_string(),
                 pending,
             },
+            PlanOutcome::PricesUnavailable(reason) => Self::PricesUnavailable { reason },
             PlanOutcome::Internal(reason) => Self::Internal { reason },
         }
     }
@@ -836,6 +850,7 @@ impl From<PlanOutcome> for LoadError {
                 reason: pending.to_string(),
                 pending,
             },
+            PlanOutcome::PricesUnavailable(reason) => Self::PricesUnavailable { reason },
             PlanOutcome::Internal(reason) => Self::Internal { reason },
         }
     }
@@ -973,5 +988,32 @@ mod tests {
                 available: 34_000_000,
             })
         );
+    }
+
+    /// Unavailable standing measurements surface as typed `PricesUnavailable`
+    /// carrying the underlying measurement failure reason, never opaque `Internal`.
+    #[test]
+    fn unavailable_prices_surface_as_typed_non_retryable_error() {
+        let reason = "measuring it ended 2 measurement jobs (last failure: hung after 250s)";
+        let preview = PreviewError::from(classify_plan(
+            PlanError::Unavailable(reason.into()),
+            seismic::BackendName::Cuda,
+        ));
+        assert_eq!(
+            preview,
+            PreviewError::PricesUnavailable {
+                reason: reason.into()
+            }
+        );
+        assert!(preview.to_string().contains(reason), "{preview}");
+        let load = LoadError::from(preview);
+        assert_eq!(
+            load,
+            LoadError::PricesUnavailable {
+                reason: reason.into()
+            }
+        );
+        assert!(!load.retryable());
+        assert!(load.to_string().contains(reason), "{load}");
     }
 }

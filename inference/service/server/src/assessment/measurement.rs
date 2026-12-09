@@ -34,7 +34,7 @@ use magnitude_engine::worker::protocol::{RoomAnswer, RoomRefusal};
 use magnitude_engine::worker::measure::{
     EngineMeasurementPhase, JobLost, MeasureEvent, MeasureFailure, MeasureJob, MeasureRequest,
     MeasurementProgress as EngineMeasurementProgress, OPENING_LIMIT, POINT_LIMIT, hang_silence,
-    job_time, measure_worker, release_killed,
+    job_time, measure_worker, record_attempt_failure, release_killed,
 };
 use magnitude_service_contracts::models::{MeasurementPhase, MeasurementProgress, MeasurementState};
 use seismic::PointKey;
@@ -223,6 +223,12 @@ pub trait MeasuredMachine: Send + Sync + 'static {
     fn start(&self, time: Duration) -> anyhow::Result<StartedJob>;
     /// Release preempted `job`'s attempts of `keys`, so none is counted. Blocking.
     fn release_killed(&self, job: MeasureJob, keys: &[PointKey]) -> anyhow::Result<()>;
+    /// Record why `job`'s active attempt of `key` ended (a hang kill or unexpected worker crash)
+    /// so that if the point later becomes unobtainable its recorded reason includes the actual
+    /// failure diagnostic. Blocking.
+    fn record_failure(&self, _job: MeasureJob, _key: &PointKey, _reason: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// The room a job takes of its device's storage at most, its worker's own bytes among it,
     /// which a job beside an idle resident model claims of it first. Blocking.
     fn room(&self) -> anyhow::Result<u64>;
@@ -322,6 +328,11 @@ impl MeasuredMachine for ServiceMachine {
         for key in keys {
             release_killed(&self.kernels, job, key)?;
         }
+        Ok(())
+    }
+
+    fn record_failure(&self, job: MeasureJob, key: &PointKey, reason: &str) -> anyhow::Result<()> {
+        record_attempt_failure(&self.kernels, job, key, reason)?;
         Ok(())
     }
 
@@ -497,7 +508,7 @@ async fn run<M: MeasuredMachine>(
             }
             let started = tokio::time::Instant::now();
             let mut last_published: Option<(MeasurementProgress, tokio::time::Instant)> = None;
-            let (end, released) = run_job(&machine, held, &mut shutdown, |progress| {
+            let (end, released, failed_attempt) = run_job(&machine, held, &mut shutdown, |progress| {
                 if measured {
                     return;
                 }
@@ -550,6 +561,16 @@ async fn run<M: MeasuredMachine>(
                     }
                 }
             }
+            // Persist the concrete diagnostic (hang timeout + stderr or worker crash reason) onto
+            // the active point's attempt marker before the next job reads it.
+            if let Some((job, key, reason)) = failed_attempt {
+                if let Err(error) = record_failed_attempt(&machine, job, key, reason).await {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "a failed measurement job's attempt diagnostic could not be recorded"
+                    );
+                }
+            }
             // The room was the model's again as the hold ended, and what the job stored prices its
             // experts, read from what is stored, measuring nothing.
             let JobEnd { outcome, recorded, opened } = end;
@@ -559,13 +580,17 @@ async fn run<M: MeasuredMachine>(
             // Whether the job could not open the device: it ended without, or hung in the
             // opening. One the device refused as busy may open it later, and one never started
             // says nothing of the device: each is retried on the failures' backoff alone.
-            let (outcome, unopened_job) = match outcome {
-                JobOutcome::Unstarted(reason) => (Some(Err(JobLost(format!("starting the job: {reason}")))), false),
+            let (outcome, hung_detail, unopened_job) = match outcome {
+                JobOutcome::Unstarted(reason) => (
+                    Some(Err(JobLost(format!("starting the job: {reason}")))),
+                    None,
+                    false,
+                ),
                 JobOutcome::Ended(outcome) => {
                     let busy = matches!(&outcome, Ok(failures) if failures.iter().any(|failure| matches!(failure, MeasureFailure::Busy { .. })));
-                    (Some(outcome), !opened && !busy)
+                    (Some(outcome), None, !opened && !busy)
                 }
-                JobOutcome::Hung => (None, !opened),
+                JobOutcome::Hung { reason, point } => (None, Some((reason, point)), !opened),
                 // No failure and no progress: the state is what is stored, the records the job
                 // stored before it was killed among it, as they already price the model it ran
                 // beside.
@@ -583,10 +608,11 @@ async fn run<M: MeasuredMachine>(
             if opened {
                 unopened = None;
             } else if unopened_job {
-                let reason = match &outcome {
-                    Some(Ok(failures)) => failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "),
-                    Some(Err(lost)) => lost.to_string(),
-                    None => format!("opening it did not end within {OPENING_LIMIT:?}"),
+                let reason = match (&outcome, &hung_detail) {
+                    (Some(Ok(failures)), _) => failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "),
+                    (Some(Err(lost)), _) => lost.to_string(),
+                    (None, Some((reason, _))) => format!("opening it did not end within {OPENING_LIMIT:?} ({reason})"),
+                    (None, None) => format!("opening it did not end within {OPENING_LIMIT:?}"),
                 };
                 let jobs = unopened.as_ref().map_or(0, |unopened| unopened.jobs) + 1;
                 tracing::warn!(jobs, %reason, "the measurement job could not open the device");
@@ -604,7 +630,19 @@ async fn run<M: MeasuredMachine>(
                     true
                 }
                 None => {
-                    tracing::warn!("the measurement job hung, and was killed");
+                    match &hung_detail {
+                        Some((reason, Some(point))) => tracing::warn!(
+                            %reason,
+                            configuration = ?point.configuration,
+                            point = ?point.point,
+                            "the measurement job hung, and was killed"
+                        ),
+                        Some((reason, None)) => tracing::warn!(
+                            %reason,
+                            "the measurement job hung, and was killed"
+                        ),
+                        None => tracing::warn!("the measurement job hung, and was killed"),
+                    }
                     true
                 }
             };
@@ -691,8 +729,11 @@ enum JobOutcome {
     /// It reported its outcome, or was lost.
     Ended(Result<Vec<MeasureFailure>, JobLost>),
     /// It hung: it was silent past [`hang_silence`]. It was killed, and the attempt it was inside
-    /// counts.
-    Hung,
+    /// counts, carrying its timeout + worker diagnostics and active point when known.
+    Hung {
+        reason: String,
+        point: Option<PointKey>,
+    },
     /// Residency wanted the device, a request wanted the idle model the job ran beside, or an
     /// external shutdown signal interrupted the worker: the job was killed, and its attempts
     /// released.
@@ -777,6 +818,20 @@ async fn release_killed_attempts<M: MeasuredMachine>(
     magnitude_service_utils::blocking::run(move || machine.release_killed(job, &keys)).await
 }
 
+/// Record the concrete failure diagnostic for `job`'s active attempt of `key` on the blocking pool.
+async fn record_failed_attempt<M: MeasuredMachine>(
+    machine: &Arc<M>,
+    job: MeasureJob,
+    key: PointKey,
+    reason: String,
+) -> anyhow::Result<()> {
+    let machine = Arc::clone(machine);
+    magnitude_service_utils::blocking::run(move || machine.record_failure(job, &key, &reason)).await
+}
+
+/// A failed attempt diagnostic to attach to `job`'s active point marker: `(job, key, reason)`.
+type FailedAttempt = (MeasureJob, PointKey, String);
+
 /// One job on `exclusive`, given the [`job_time`] from its device's opening, in which it begins
 /// points and each it begins runs to its end. Its frames are read until it reports its outcome,
 /// it hangs (silent past [`hang_silence`] since its start or its last frame), residency wants
@@ -784,13 +839,14 @@ async fn release_killed_attempts<M: MeasuredMachine>(
 /// is then proven retired, and only then the device released. A preempted, shutdown, or
 /// signal-interrupted job's attempts are returned, its process gone and every one it reported
 /// read, for its owner to release, so normal preemption or shutdown does not count against a
-/// point; a hung or crashed job's are not, as what it was inside hung or crashed.
+/// point; a hung or crashed job's are not, as what it was inside hung or crashed, and its
+/// active point's failure diagnostic is returned to record on the attempt marker.
 async fn run_job<M: MeasuredMachine>(
     machine: &Arc<M>,
     mut exclusive: DeviceJob,
     shutdown: &mut watch::Receiver<bool>,
     mut on_progress: impl FnMut(MeasurementProgress),
-) -> (JobEnd, Option<(MeasureJob, Vec<PointKey>)>) {
+) -> (JobEnd, Option<(MeasureJob, Vec<PointKey>)>, Option<FailedAttempt>) {
     if *shutdown.borrow() {
         return (
             JobEnd {
@@ -798,6 +854,7 @@ async fn run_job<M: MeasuredMachine>(
                 recorded: 0,
                 opened: false,
             },
+            None,
             None,
         );
     }
@@ -814,7 +871,7 @@ async fn run_job<M: MeasuredMachine>(
         Ok(started) => started,
         Err(error) => {
             let outcome = JobOutcome::Unstarted(format!("{error:#}"));
-            return (JobEnd { outcome, recorded: 0, opened: false }, None);
+            return (JobEnd { outcome, recorded: 0, opened: false }, None, None);
         }
     };
     // Beside an idle resident model, the room it made is credited by the job's footprint.
@@ -824,6 +881,8 @@ async fn run_job<M: MeasuredMachine>(
     let started = tokio::time::Instant::now();
     // Every point the job reported attempting: those a killed job's markers may count.
     let mut attempted = Vec::new();
+    // The point currently in flight (last `Attempting` not yet `Recorded`).
+    let mut active_point: Option<PointKey> = None;
     // Whether the job reported opening the device.
     let mut opened = false;
     // The records the job reported storing.
@@ -840,6 +899,7 @@ async fn run_job<M: MeasuredMachine>(
                             point = ?key.point,
                             "measurement attempting"
                         );
+                        active_point = Some(key.clone());
                         attempted.push(key);
                     }
                     Some(JobFrame::Opened) => {
@@ -854,6 +914,9 @@ async fn run_job<M: MeasuredMachine>(
                     }
                     Some(JobFrame::Recorded(key, record)) => {
                         recorded += 1;
+                        if active_point.as_ref() == Some(&key) {
+                            active_point = None;
+                        }
                         log_record(&key, &record);
                     }
                     Some(JobFrame::Finished(outcome)) => break Ok(outcome),
@@ -866,6 +929,7 @@ async fn run_job<M: MeasuredMachine>(
             () = wait_shutdown(shutdown) => break Err(Killed::Shutdown),
         }
     };
+    let hung_diagnostics = matches!(outcome, Err(Killed::Hung)).then(|| process.diagnostics());
     tracing::info!(
         elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         outcome = match &outcome {
@@ -939,30 +1003,81 @@ async fn run_job<M: MeasuredMachine>(
         // The worker was terminated by an external shutdown signal (`SIGTERM` or `SIGINT`) before
         // the parent observed shutdown: treat as preempted so its attempts are released.
         Ok(Err(_)) if retired_exit.interrupted => Killed::Preempted,
-        Ok(outcome) => return (JobEnd { outcome: JobOutcome::Ended(outcome), recorded, opened }, None),
+        Ok(outcome) => {
+            let failed_attempt = match (&outcome, active_point) {
+                (Err(lost), Some(key)) => Some((job, key, lost.0.clone())),
+                _ => None,
+            };
+            return (
+                JobEnd {
+                    outcome: JobOutcome::Ended(outcome),
+                    recorded,
+                    opened,
+                },
+                None,
+                failed_attempt,
+            );
+        }
         Err(killed) => killed,
     };
     // The process is gone, so its stream has ended: every attempt it reported, one its markers may
     // count, and every record it reported, which is stored, is read.
     while let Some(frame) = frames.recv().await {
         match frame {
-            JobFrame::Attempting(key) => attempted.push(key),
+            JobFrame::Attempting(key) => {
+                active_point = Some(key.clone());
+                attempted.push(key);
+            }
             JobFrame::Opened => opened = true,
             JobFrame::Recorded(key, record) => {
                 recorded += 1;
+                if active_point.as_ref() == Some(&key) {
+                    active_point = None;
+                }
                 log_record(&key, &record);
             }
             JobFrame::Progress(_) | JobFrame::Finished(_) => {}
         }
     }
     // A preempted or shutdown job says nothing of its points: their attempts are released. A hung
-    // one hung in the point it was inside, whose attempt stays counted, as one that ended the job.
-    let (outcome, released) = match killed {
-        Killed::Hung => (JobOutcome::Hung, false),
-        Killed::Preempted => (JobOutcome::Preempted, true),
-        Killed::Shutdown => (JobOutcome::Shutdown, true),
+    // one hung in the point it was inside, whose attempt stays counted, as one that ended the job,
+    // with its timeout and stderr diagnostics attached.
+    let (outcome, released, failed_attempt) = match killed {
+        Killed::Hung => {
+            let limit = hang_silence(opened);
+            let mut reason = format!("hung after {}s", limit.as_secs());
+            if let Some(diagnostics) = hung_diagnostics
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                reason.push_str("; worker diagnostics: ");
+                reason.push_str(diagnostics);
+            }
+            let failed_attempt = active_point
+                .as_ref()
+                .map(|key| (job, key.clone(), reason.clone()));
+            (
+                JobOutcome::Hung {
+                    reason,
+                    point: active_point,
+                },
+                false,
+                failed_attempt,
+            )
+        }
+        Killed::Preempted => (JobOutcome::Preempted, true, None),
+        Killed::Shutdown => (JobOutcome::Shutdown, true, None),
     };
-    (JobEnd { outcome, recorded, opened }, released.then_some((job, attempted)))
+    (
+        JobEnd {
+            outcome,
+            recorded,
+            opened,
+        },
+        released.then_some((job, attempted)),
+        failed_attempt,
+    )
 }
 
 fn log_record(key: &PointKey, record: &Record) {
@@ -1033,6 +1148,8 @@ mod tests {
         given: Mutex<Vec<Duration>>,
         /// Every killed job's released attempts.
         released: Mutex<Vec<(MeasureJob, Vec<PointKey>)>>,
+        /// Every hung or crashed job's recorded failure diagnostic.
+        recorded_failures: Mutex<Vec<(MeasureJob, PointKey, String)>>,
         /// How many releases are refused before one succeeds.
         refusals: AtomicUsize,
         /// Each job's start and what a resident model beside it was asked, in order.
@@ -1048,6 +1165,7 @@ mod tests {
                 started: AtomicUsize::new(0),
                 given: Mutex::new(Vec::new()),
                 released: Mutex::new(Vec::new()),
+                recorded_failures: Mutex::new(Vec::new()),
                 refusals: AtomicUsize::new(0),
                 log: Arc::default(),
             })
@@ -1118,6 +1236,14 @@ mod tests {
             let refused = self.refusals.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok();
             anyhow::ensure!(!refused, "the scripted store refuses the release");
             self.released.lock().unwrap().push((job, keys.to_vec()));
+            Ok(())
+        }
+
+        fn record_failure(&self, job: MeasureJob, key: &PointKey, reason: &str) -> anyhow::Result<()> {
+            self.recorded_failures
+                .lock()
+                .unwrap()
+                .push((job, key.clone(), reason.to_owned()));
             Ok(())
         }
 
@@ -1980,5 +2106,77 @@ mod tests {
             shutting_down.elapsed() < FIRST_RETRY,
             "shutdown exits the retry backoff immediately"
         );
+        let failures = machine.recorded_failures.lock().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].1, key("converted"));
+        assert!(failures[0].2.contains("worker crashed with SIGSEGV"), "{:?}", failures[0]);
+    }
+
+    /// A hung job captures worker stderr diagnostics and attaches the hang timeout +
+    /// diagnostics to the active point's attempt marker via `record_failure`.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_job_captures_worker_diagnostics_and_records_active_point_failure() {
+        struct DiagnosticProcess {
+            retired: Arc<Mutex<Option<bool>>>,
+            diagnostics: String,
+            _stream: mpsc::Sender<JobFrame>,
+        }
+        impl JobProcess for DiagnosticProcess {
+            fn retire(
+                self: Box<Self>,
+                reported: bool,
+            ) -> Result<RetiredProcess, (Box<dyn JobProcess>, std::io::Error)> {
+                *self.retired.lock().unwrap() = Some(reported);
+                Ok(RetiredProcess::default())
+            }
+            fn diagnostics(&self) -> String {
+                self.diagnostics.clone()
+            }
+        }
+
+        let (sender, receiver) = mpsc::channel(8);
+        assert!(sender.try_send(JobFrame::Opened).is_ok());
+        assert!(sender.try_send(JobFrame::Attempting(key("probe"))).is_ok());
+        let retired = Arc::new(Mutex::new(None));
+        let hung = StartedJob {
+            job: MeasureJob(42),
+            frames: receiver,
+            process: Box::new(DiagnosticProcess {
+                retired: Arc::clone(&retired),
+                diagnostics: "CUDA NVRTC compile stalled on bf16 expand".into(),
+                _stream: sender,
+            }),
+        };
+        let machine = ScriptedMachine::new(vec![hung], vec![PENDING]);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (mut status, owner) = start(
+            machine.clone(),
+            PENDING,
+            DeviceLock::default(),
+            settled(),
+            shutdown_rx,
+        );
+        status
+            .wait_for(|status| matches!(status.state, MeasurementState::Failed { .. }))
+            .await
+            .unwrap();
+        assert_eq!(retirement(&retired), Some(false));
+        assert!(machine.released.lock().unwrap().is_empty());
+        let failures = machine.recorded_failures.lock().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, MeasureJob(42));
+        assert_eq!(failures[0].1, key("probe"));
+        assert!(
+            failures[0].2.contains(&format!("hung after {}s", POINT_LIMIT.as_secs())),
+            "{}",
+            failures[0].2
+        );
+        assert!(
+            failures[0].2.contains("CUDA NVRTC compile stalled on bf16 expand"),
+            "{}",
+            failures[0].2
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
     }
 }

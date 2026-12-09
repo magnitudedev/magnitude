@@ -223,29 +223,71 @@ impl fmt::Display for JobLost {
 
 impl std::error::Error for JobLost {}
 
+/// The maximum byte length of an attempt failure diagnostic stored in
+/// [`AttemptRecord::last_reason`], kept bounded so every read stays small.
+const MAX_ATTEMPT_REASON_BYTES: usize = 1024;
+
+fn truncate_attempt_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.len() <= MAX_ATTEMPT_REASON_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_ATTEMPT_REASON_BYTES;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
 /// The jobs that ended while measuring one point, since it last resolved,
-/// and the job whose attempt counted last.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+/// the job whose attempt counted last, and the concrete failure diagnostic of
+/// the last failed, lost, or hung attempt (if known).
+///
+/// Keyed under the current [`EngineBuild`] schema so upgrading Magnitude
+/// starts attempt counts anew instead of carrying over pre-upgrade failures.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct AttemptRecord {
     ended_jobs: u32,
     job: Option<MeasureJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_reason: Option<String>,
+}
+
+impl AttemptRecord {
+    fn largest() -> u64 {
+        static LARGEST: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            let widest = AttemptRecord {
+                ended_jobs: u32::MAX,
+                job: Some(MeasureJob(u64::MAX)),
+                last_reason: Some("\u{1}".repeat(MAX_ATTEMPT_REASON_BYTES)),
+            };
+            serde_json::to_vec(&widest)
+                .expect("an attempt record serializes")
+                .len() as u64
+        });
+        *LARGEST
+    }
 }
 
 impl seismic::measure::Stored for AttemptRecord {
-    const SCHEMA: &'static str = "attempt.1";
-}
+    const SCHEMA: &'static str = "";
 
-/// The most bytes an [`AttemptRecord`] is written as: `{"ended_jobs":`,
-/// the ten digits of `u32::MAX`, `,"job":`, the twenty of `u64::MAX` and
-/// `}`.
-const LARGEST_RECORD: u64 = 14 + 10 + 7 + 20 + 1;
+    fn schema() -> &'static str {
+        static SCHEMA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!("attempt.2.{}", EngineBuild::current())
+        });
+        SCHEMA.as_str()
+    }
+}
 
 /// The measurement job's attempts, kept in the kernel cache beside the
 /// records ([`KernelCache::measurement_attempts`]). An attempt is recorded
 /// as one more ended job before its point is formed and timed, and cleared
 /// when the point resolves with a record; so a job that ends while timing
-/// it, or whose timing of it fails, leaves its key counted. Keyed by the
-/// point's key, so a changed driver or device starts its count anew.
+/// it, or whose timing of it fails, leaves its key counted along with the
+/// last concrete failure reason. Keyed by the point's key and scoped to the
+/// current engine build, so a changed driver, device, or Magnitude release
+/// starts its count anew.
 struct AttemptMarkers {
     files: JsonFileStore,
 }
@@ -259,7 +301,7 @@ impl AttemptMarkers {
     }
 
     fn record(&self, key: &impl Serialize) -> Result<AttemptRecord, StoreError> {
-        Ok(self.files.load(key, LARGEST_RECORD)?.unwrap_or_default())
+        Ok(self.files.load(key, AttemptRecord::largest())?.unwrap_or_default())
     }
 
     /// Replace `key`'s record by `change` of it, every other change of it,
@@ -267,25 +309,53 @@ impl AttemptMarkers {
     /// ([`JsonFileStore::update`]); none leaves it as it is.
     fn change(&self, key: &impl Serialize, change: impl FnOnce(AttemptRecord) -> Option<AttemptRecord>) -> Result<(), StoreError> {
         self.files
-            .update(key, LARGEST_RECORD, |record: Option<AttemptRecord>| change(record.unwrap_or_default()).map(Some).ok_or(()))
+            .update(key, AttemptRecord::largest(), |record: Option<AttemptRecord>| {
+                change(record.unwrap_or_default()).map(Some).ok_or(())
+            })
             .map(|_changed_or_left| ())
     }
 
-    /// Why `key` cannot be measured on this machine: it ended two jobs.
+    /// Why `key` cannot be measured on this machine: it ended two jobs,
+    /// carrying the concrete last failure diagnostic when recorded.
     /// `None` while it may be attempted.
     fn unobtainable(&self, key: &impl Serialize) -> Result<Option<String>, StoreError> {
-        let ended = self.record(key)?.ended_jobs;
-        Ok((ended >= ENDED_JOBS).then(|| {
-            format!("measuring it ended {ended} measurement jobs on this hardware and driver")
+        let record = self.record(key)?;
+        let ended = record.ended_jobs;
+        Ok((ended >= ENDED_JOBS).then(|| match record.last_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cause) => format!(
+                "measuring it ended {ended} measurement jobs on this hardware and driver (last failure: {cause})"
+            ),
+            None => format!(
+                "measuring it ended {ended} measurement jobs on this hardware and driver"
+            ),
         }))
     }
 
-    /// Record that `job` is about to time `key`.
+    /// Record that `job` is about to time `key`, preserving any failure
+    /// diagnostic from an earlier ended job until superseded.
     fn attempting(&self, key: &impl Serialize, job: MeasureJob) -> Result<(), StoreError> {
         self.change(key, |record| {
             Some(AttemptRecord {
                 ended_jobs: record.ended_jobs.saturating_add(1),
                 job: Some(job),
+                last_reason: record.last_reason,
+            })
+        })
+    }
+
+    /// Attach a concrete failure diagnostic (`reason`) to `job`'s active
+    /// attempt of `key` (from `Outcome::Unmade`, `Outcome::Failed`, a hung
+    /// kill, or a lost worker). Ignored if another job has since updated `key`.
+    fn note_failure(&self, key: &impl Serialize, job: MeasureJob, reason: &str) -> Result<(), StoreError> {
+        let note = truncate_attempt_reason(reason);
+        if note.is_empty() {
+            return Ok(());
+        }
+        self.change(key, |record| {
+            (record.job == Some(job)).then(|| AttemptRecord {
+                ended_jobs: record.ended_jobs,
+                job: record.job,
+                last_reason: Some(note),
             })
         })
     }
@@ -294,9 +364,13 @@ impl AttemptMarkers {
     /// its host preempted or shut down the job, which says nothing of the point.
     fn release(&self, key: &impl Serialize, job: MeasureJob) -> Result<(), StoreError> {
         self.change(key, |record| {
-            (record.job == Some(job)).then(|| AttemptRecord {
-                ended_jobs: record.ended_jobs.saturating_sub(1),
-                job: None,
+            (record.job == Some(job)).then(|| {
+                let ended_jobs = record.ended_jobs.saturating_sub(1);
+                AttemptRecord {
+                    ended_jobs,
+                    job: None,
+                    last_reason: (ended_jobs > 0).then_some(record.last_reason).flatten(),
+                }
             })
         })
     }
@@ -318,6 +392,19 @@ pub fn release_killed(
     key: &PointKey,
 ) -> Result<(), StoreError> {
     AttemptMarkers::new(kernels).release(key, job)
+}
+
+/// Record why `job`'s attempt of `key` ended (e.g. a hang kill with stderr
+/// diagnostics or an unexpected worker crash) in the kernel cache at `kernels`,
+/// so that if the point later becomes unobtainable its recorded reason includes
+/// the actual root cause. Only attaches to `job`'s own attempt.
+pub fn record_attempt_failure(
+    kernels: &Path,
+    job: MeasureJob,
+    key: &PointKey,
+    reason: &str,
+) -> Result<(), StoreError> {
+    AttemptMarkers::new(kernels).note_failure(key, job, reason)
 }
 
 /// A Measure: run the job of `request` and report each attempt and each
@@ -888,20 +975,23 @@ fn measure_job(request: &MeasureRequest, report: &mut dyn FnMut(MeasureEvent), r
                     })
                 }
                 // Left unrecorded, with its attempt still counted as one
-                // ended job: the next job takes it, and only the two-job rule
-                // makes the failure permanent.
+                // ended job and its failure reason persisted: the next job
+                // takes it, and only the two-job rule makes the failure
+                // permanent (surfacing this diagnostic).
                 Outcome::Unmade(error) => {
-                    failures.push(MeasureFailure::Point {
-                        key,
-                        reason: error.to_string(),
-                    });
+                    let reason = error.to_string();
+                    if let Err(err) = markers.note_failure(&key, request.job, &reason) {
+                        unrecorded.borrow_mut().push(err);
+                    }
+                    failures.push(MeasureFailure::Point { key, reason });
                     return;
                 }
                 Outcome::Failed(error) => {
-                    failures.push(MeasureFailure::Point {
-                        key,
-                        reason: error.to_string(),
-                    });
+                    let reason = error.to_string();
+                    if let Err(err) = markers.note_failure(&key, request.job, &reason) {
+                        unrecorded.borrow_mut().push(err);
+                    }
+                    failures.push(MeasureFailure::Point { key, reason });
                     return;
                 }
                 // The job's time ended before the point was begun: it was
@@ -1099,6 +1189,102 @@ mod tests {
         markers.attempting(&key, MeasureJob(11)).unwrap();
         let reason = markers.unobtainable(&key).unwrap();
         assert!(reason.is_some_and(|reason| reason.contains("ended 2 measurement jobs")));
+    }
+
+    /// Failure diagnostics recorded on ended or hung jobs are preserved into the
+    /// `Unobtainable` reason instead of being discarded, and a stale job cannot
+    /// overwrite a newer job's diagnostic.
+    #[test]
+    fn attempt_failure_diagnostics_survive_into_unobtainable_reason() {
+        let kernels = tempfile::tempdir().unwrap();
+        let key = PointKey {
+            subject: seismic::PointSubject::executor(&seismic::Identity {
+                physical: seismic::PhysicalIdentity::Uuid([4; 16]),
+                backend: seismic::BackendName::Cuda,
+                driver: "570.124".into(),
+            }),
+            kernels: Vec::new(),
+            configuration: Default::default(),
+            point: [("probe".to_owned(), 1)].into(),
+        };
+        let markers = AttemptMarkers::new(kernels.path());
+        markers.attempting(&key, MeasureJob(1)).unwrap();
+        record_attempt_failure(
+            kernels.path(),
+            MeasureJob(1),
+            &key,
+            "hung after 250s; worker diagnostics: NVRTC stalled",
+        )
+        .unwrap();
+        // Job 2 starts and dies abruptly without writing a new note: job 1's diagnostic is kept.
+        markers.attempting(&key, MeasureJob(2)).unwrap();
+        // Stale job 1 cannot overwrite job 2's record.
+        record_attempt_failure(kernels.path(), MeasureJob(1), &key, "stale note").unwrap();
+        let reason = markers.unobtainable(&key).unwrap().expect("should be unobtainable");
+        assert!(reason.contains("ended 2 measurement jobs"), "{reason}");
+        assert!(reason.contains("hung after 250s; worker diagnostics: NVRTC stalled"), "{reason}");
+
+        // Job 2 writing a fresher diagnostic supersedes job 1's note.
+        record_attempt_failure(
+            kernels.path(),
+            MeasureJob(2),
+            &key,
+            "CUDA_ERROR_OUT_OF_MEMORY allocating operand",
+        )
+        .unwrap();
+        let updated = markers.unobtainable(&key).unwrap().expect("should be unobtainable");
+        assert!(updated.contains("CUDA_ERROR_OUT_OF_MEMORY allocating operand"), "{updated}");
+        assert!(!updated.contains("NVRTC stalled"), "{updated}");
+    }
+
+    /// Pre-upgrade unscoped `Record::Unobtainable` records written by older
+    /// Magnitude releases are treated as absent by `KernelCache::measurement_records`
+    /// while valid `Record::Measured` records are preserved intact.
+    #[test]
+    fn measurement_records_invalidates_legacy_unobtainable_while_keeping_measured() {
+        let kernels = tempfile::tempdir().unwrap();
+        let legacy = JsonFileStore::new(&kernels.path().join("records"));
+        let current = KernelCache::measurement_records(kernels.path());
+        let measured_key = PointKey {
+            subject: seismic::PointSubject::executor(&seismic::Identity {
+                physical: seismic::PhysicalIdentity::Uuid([1; 16]),
+                backend: seismic::BackendName::Cuda,
+                driver: "570.124".into(),
+            }),
+            kernels: Vec::new(),
+            configuration: Default::default(),
+            point: [("good".to_owned(), 1)].into(),
+        };
+        let poisoned_key = PointKey {
+            subject: measured_key.subject.clone(),
+            kernels: Vec::new(),
+            configuration: Default::default(),
+            point: [("poisoned".to_owned(), 2)].into(),
+        };
+        let timing = seismic::measure::Timing {
+            median: 0.001,
+            interval: Some((0.0009, 0.0011)),
+            samples: 8,
+        };
+        RecordStore::store(&legacy, &measured_key, &Record::Measured(timing)).unwrap();
+        RecordStore::store(
+            &legacy,
+            &poisoned_key,
+            &Record::Unobtainable {
+                reason: Reason::new("measuring it ended 2 measurement jobs on this hardware and driver"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(RecordStore::load(&current, &measured_key).unwrap(), Some(Record::Measured(timing)));
+        assert_eq!(RecordStore::load(&current, &poisoned_key).unwrap(), None);
+
+        // Current build's own Unobtainable persists within the same build.
+        let fresh = Record::Unobtainable {
+            reason: Reason::new("measuring it ended 2 measurement jobs (last failure: hung after 250s)"),
+        };
+        RecordStore::store(&current, &poisoned_key, &fresh).unwrap();
+        assert_eq!(RecordStore::load(&current, &poisoned_key).unwrap(), Some(fresh));
     }
 
     /// In-process jobs on the host's CPU executor, their records and their

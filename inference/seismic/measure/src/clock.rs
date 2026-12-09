@@ -141,6 +141,18 @@ impl<E> Saturation<'_, E> {
 /// forever.
 const SETTLED_MAX_READINGS: usize = 32;
 
+/// Upper bound on consecutive strictly-decreasing readings in any stabilization
+/// loop ([`establish`] or an expired [`raise`]): on stationary readings the
+/// probability of 32 consecutive strictly-decreasing samples is `1 / 33! < 1e-36`,
+/// and a real GPU clock ramp finishes in far fewer readings, while slow
+/// monotonic boost-clock or thermal drift would otherwise spin indefinitely.
+const MAX_DESCENT_READINGS: usize = 32;
+
+/// Device-time ceiling (seconds) for each descent stabilization loop in
+/// [`establish`] so slow passes under monotonic drift cannot consume a
+/// measurement job's hang budget.
+const MAX_DESCENT_SECONDS: f64 = 10.0;
+
 /// The level of a saturation whose device is at a sustained clock: readings
 /// taken now, until one adds nothing to their range (the fewest that say
 /// how far the gauge's readings spread within the saturation), in ascending
@@ -350,10 +362,17 @@ fn establish<E>(
     // rather than disjoint pairs so a steady periodic oscillation (such as
     // period-2 alternation `A > B, A > B, ...` under pipelined submissions)
     // terminates on the very next reading instead of looping indefinitely.
-    while second < first {
+    // Cap consecutive strictly-decreasing readings and cumulative device time
+    // so slow monotonic boost-clock or thermal drift cannot spin indefinitely.
+    let max_descent_seconds = MAX_DESCENT_SECONDS.max(seconds * MAX_DESCENT_READINGS as f64);
+    let mut descent = 0;
+    let mut descent_seconds = 0.;
+    while second < first && descent < MAX_DESCENT_READINGS && descent_seconds < max_descent_seconds {
+        descent += 1;
         first_passes = second_passes;
         first = second;
         (second_passes, second) = reading(length, &mut pass)?;
+        descent_seconds += second * second_passes as f64;
     }
     // The same question at the length of a reading, before a level is
     // taken at it: readings of `seconds` until one is not faster than the
@@ -362,8 +381,12 @@ fn establish<E>(
     let target_passes = passes_covering(seconds, pass);
     if first_passes != target_passes || second_passes != target_passes {
         let mut before = pass;
-        loop {
-            let (_, after) = reading(seconds, &mut pass)?;
+        let mut descent = 0;
+        let mut descent_seconds = 0.;
+        while descent < MAX_DESCENT_READINGS && descent_seconds < max_descent_seconds {
+            let (after_passes, after) = reading(seconds, &mut pass)?;
+            descent += 1;
+            descent_seconds += after * after_passes as f64;
             if after >= before {
                 break;
             }
@@ -424,10 +447,11 @@ fn raise<E>(
             // The allowance says when to ask, not what the answer is: the
             // readings go on while each is faster than the one before it,
             // as an establishment's do, and a level is taken only where
-            // they have stopped coming down. One that comes down to the
-            // bound on the way ends the raise as any other does.
+            // they have stopped coming down (or the descent cap is reached).
+            // One that comes down to the bound on the way ends the raise as
+            // any other does.
             let mut before = reading;
-            loop {
+            for _ in 0..MAX_DESCENT_READINGS {
                 let after = read()?;
                 readings += 1;
                 if after <= bound {
@@ -1344,5 +1368,75 @@ mod tests {
         })
         .unwrap();
         assert_eq!(drifted.len(), SETTLED_MAX_READINGS);
+    }
+
+    /// Strictly monotonically-decreasing readings (e.g. laptop GPU boost-clock
+    /// drift) must terminate cleanly in both `establish()` (both final-stage
+    /// and target-length descent loops) and an expired `raise()` instead of
+    /// spinning past the measurement hang limit.
+    #[test]
+    fn establish_and_expired_raise_terminate_under_monotonic_decreasing_drift() {
+        // Fast pass drifting monotonically faster by 0.1% on every single reading.
+        let mut per_pass = 500e-6;
+        let (passes, settled_vals, taken) = establish(
+            |p| {
+                per_pass *= 0.999;
+                Ok::<_, Infallible>(per_pass * p as f64)
+            },
+            SECONDS,
+            STAGES,
+        )
+        .unwrap();
+        assert!(passes >= 1);
+        assert!(!settled_vals.is_empty());
+        // 1 initial + 2*STAGES + at most MAX_DESCENT_READINGS (final) + MAX_DESCENT_READINGS (target) + SETTLED_MAX_READINGS.
+        let max_expected = 1 + 2 * STAGES as usize + 2 * MAX_DESCENT_READINGS + SETTLED_MAX_READINGS;
+        assert!(
+            taken <= max_expected,
+            "establish exceeded bounded reading count under monotonic drift: {taken} > {max_expected}"
+        );
+
+        // Slow pass (1.5 s) drifting monotonically faster: bounded by MAX_DESCENT_SECONDS
+        // so it terminates in far fewer than MAX_DESCENT_READINGS readings.
+        let mut slow_pass = 1.5;
+        let mut slow_calls = 0usize;
+        let (_, _, slow_taken) = establish(
+            |p| {
+                slow_calls += 1;
+                slow_pass *= 0.999;
+                Ok::<_, Infallible>(slow_pass * p as f64)
+            },
+            SECONDS,
+            STAGES,
+        )
+        .unwrap();
+        assert_eq!(slow_calls, slow_taken);
+        assert!(
+            slow_taken <= 1 + 2 + 10 + SETTLED_MAX_READINGS,
+            "slow pass monotonic drift took too many readings: {slow_taken}"
+        );
+
+        // Expired raise drifting monotonically faster while staying above bound:
+        // must terminate within MAX_DESCENT_READINGS + SETTLED_MAX_READINGS.
+        let mut reference = Reference::established(vec![1.0, 1.0]);
+        let mut reading = 10.0;
+        let mut left = 2;
+        let (outcome, readings, _, _, _) = raise(
+            || {
+                reading *= 0.999;
+                Ok::<_, Infallible>(reading)
+            },
+            &mut reference,
+            || {
+                left -= 1;
+                left == 0
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, RaiseOutcome::Expired);
+        assert!(
+            readings <= 2 + MAX_DESCENT_READINGS + SETTLED_MAX_READINGS,
+            "expired raise looped under monotonic drift: {readings}"
+        );
     }
 }

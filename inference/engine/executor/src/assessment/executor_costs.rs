@@ -1462,12 +1462,30 @@ impl ProgramSet {
                 (0..set.converts.len()).map(Job::Convert).collect()
             };
             let formed = measuring.run(|| {
-                seismic::Workers::of_the_host().each(&jobs, |job| {
-                    let Some(_compiling) = forming.formation.begin() else {
-                        return;
-                    };
-                    forming.form(&set, &device, *job);
-                })
+                if let Some((first, rest)) = jobs.split_first() {
+                    if set.walk.is_some() {
+                        // Form the probe's kernel first, completely uncontended and outside
+                        // `Compiles::begin()`, so `walk.probe` can hold background formation
+                        // while its own kernel compiles and establishes the sustained clock
+                        // without starving behind ~35-40 unrelated compiles.
+                        if !forming.formation.is_closed() {
+                            forming.form(&set, &device, *first);
+                        }
+                        seismic::Workers::of_the_host().each(rest, |job| {
+                            let Some(_compiling) = forming.formation.begin() else {
+                                return;
+                            };
+                            forming.form(&set, &device, *job);
+                        });
+                    } else {
+                        seismic::Workers::of_the_host().each(&jobs, |job| {
+                            let Some(_compiling) = forming.formation.begin() else {
+                                return;
+                            };
+                            forming.form(&set, &device, *job);
+                        });
+                    }
+                }
             });
             if let Err(panic) = formed {
                 forming.abandon(&panic);
@@ -1670,6 +1688,11 @@ impl Compiles {
         }
     }
 
+    /// Whether the job's walks are done (`Self::close` was called).
+    fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
     /// The job's walks are done: no program begins forming from here, so
     /// the formation ends with the compiles running.
     fn close(&self) {
@@ -1865,6 +1888,10 @@ struct Share {
     /// regardless of its share of the budget (e.g. scaling baselines like the
     /// probe and composition chain).
     bounded: bool,
+    /// Whether this point is the walk's probe ([`Step::probe`]): holds
+    /// background formation of all other ~35-40 kernels until the probe has
+    /// compiled uncontended and established the device's sustained clock.
+    probe: bool,
 }
 
 /// What sampling a point is forecast to take: the seconds of one pass of
@@ -1892,7 +1919,13 @@ impl Share {
     /// No forecast, of itself or of the points after it. A point nothing
     /// forecasts (one before the probe, the launch graph's, a figure's other
     /// than the walk's) reserves none of the budget.
-    const UNFORECAST: Self = Self { forecast: None, after: Forecast::NONE, host: false, bounded: false };
+    const UNFORECAST: Self = Self {
+        forecast: None,
+        after: Forecast::NONE,
+        host: false,
+        bounded: false,
+        probe: false,
+    };
 
     /// This share where reading its point is forecast as `forecast`.
     fn forecast(self, forecast: Forecast) -> Self {
@@ -1912,6 +1945,11 @@ impl Share {
     /// This share of a point whose median must be bounded ([`Self::bounded`]).
     fn bounded(self) -> Self {
         Self { bounded: true, ..self }
+    }
+
+    /// This share of the walk's probe ([`Self::probe`]).
+    fn for_probe(self) -> Self {
+        Self { probe: true, ..self }
     }
 }
 
@@ -2221,8 +2259,12 @@ impl Times for Measured<'_, '_> {
         // timed while no program forms beside it and no backing is being
         // released: once it is made, the releases begun end, and the
         // formation is held once its own kernels are formed, until it is
-        // timed.
-        let (mut quiet, mut made) = (None, None);
+        // timed. The walk's probe holds background formation of the remaining
+        // kernels even before its own kernel finishes forming, so it compiles
+        // uncontended and establishes the sustained clock without starving
+        // behind ~35-40 unrelated compiles.
+        let quiet = std::cell::RefCell::new(None);
+        let mut made = None;
         let mut outcomes = self.measurer.measure_all(
             vec![(key, || {
                 let formed = &formed.get_or_init(|| program_set.form(device)).programs;
@@ -2230,7 +2272,9 @@ impl Times for Measured<'_, '_> {
                 if formed.touches_host(share.host) {
                     backings.settle();
                 }
-                quiet = formed.quiet(share.host);
+                if quiet.borrow().is_none() {
+                    *quiet.borrow_mut() = formed.quiet(share.host);
+                }
                 made = Some(std::time::Instant::now());
                 Ok(point)
             })],
@@ -2238,7 +2282,10 @@ impl Times for Measured<'_, '_> {
             seismic::measure::Deadline::new(Some(ends)),
             self.records.store,
             &mut |key| {
-                formed.get_or_init(|| program_set.form(device));
+                let formed = &formed.get_or_init(|| program_set.form(device)).programs;
+                if share.probe {
+                    *quiet.borrow_mut() = Some(formed.formation.hold());
+                }
                 host(key)
             },
         );
@@ -4406,7 +4453,7 @@ impl Walk<'_> {
             self.cache,
             true,
             times,
-            share.bounded(),
+            share.bounded().for_probe(),
         )
     }
 
@@ -6363,5 +6410,54 @@ mod tests {
             weak.upgrade().is_none(),
             "ExecutorCosts::stored must release its PlanningSession pin on return"
         );
+    }
+
+    /// Holding `Compiles` during the probe lets the probe's kernel form
+    /// uncontended while keeping background `rest` compiles paused until the
+    /// probe finishes and drops its `Quiet` hold, then immediately runs them.
+    #[test]
+    fn probe_formation_completes_uncontended_before_background_compiles_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let compiles = Arc::new(Compiles::default());
+        let probe_ready = Pending::<&'static str>::new();
+        let background_started = Arc::new(AtomicUsize::new(0));
+
+        // Probe acquires the hold immediately (as `Measured::time` does when `share.probe`).
+        let probe_hold = compiles.hold();
+
+        let thread = {
+            let compiles = Arc::clone(&compiles);
+            let probe_ready = Arc::clone(&probe_ready);
+            let background_started = Arc::clone(&background_started);
+            std::thread::spawn(move || {
+                // Probe kernel forms outside `Compiles::begin()`, so it is never blocked by `probe_hold`.
+                if !compiles.is_closed() {
+                    probe_ready.set("probe-formed");
+                }
+                // Background kernels gate on `Compiles::begin()` and pause until `probe_hold` drops.
+                for _ in 0..4 {
+                    let Some(_compiling) = compiles.begin() else {
+                        return;
+                    };
+                    background_started.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+
+        assert_eq!(*probe_ready.wait(), "probe-formed");
+        // Give the formation thread a brief window to reach `compiles.begin()`;
+        // no background compile may start while the probe holds `probe_hold`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            background_started.load(Ordering::SeqCst),
+            0,
+            "background compiles must not run while the probe holds formation"
+        );
+
+        // Once the probe drops its hold, all background compiles run to completion.
+        drop(probe_hold);
+        thread.join().unwrap();
+        assert_eq!(background_started.load(Ordering::SeqCst), 4);
     }
 }

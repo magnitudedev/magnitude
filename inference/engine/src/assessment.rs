@@ -3164,7 +3164,9 @@ fn inventory(
             Err(ModelAssessmentError::Planning(format!("{store}: {memory}")))
         }
         PlanOutcome::WeightBound(error) => Err(ModelAssessmentError::WeightBound(error)),
-        PlanOutcome::PricesPending(_) => unreachable!("assessment plans without banking"),
+        PlanOutcome::PricesPending(_) | PlanOutcome::PricesUnavailable(_) => {
+            unreachable!("assessment plans without banking")
+        }
         PlanOutcome::Internal(reason) => Err(ModelAssessmentError::Planning(reason)),
     };
     let plan = match plan_backend(manifest, backend) {
@@ -3202,7 +3204,9 @@ impl Refusal {
                 Self::Failed(ModelAssessmentError::Planning(format!("{store}: {memory}")))
             }
             PlanOutcome::WeightBound(error) => Self::Failed(ModelAssessmentError::WeightBound(error)),
-            PlanOutcome::PricesPending(_) => unreachable!("assessment plans without banking"),
+            PlanOutcome::PricesPending(_) | PlanOutcome::PricesUnavailable(_) => {
+            unreachable!("assessment plans without banking")
+        }
             PlanOutcome::Internal(reason) => Self::Failed(ModelAssessmentError::Planning(reason)),
         }
     }
