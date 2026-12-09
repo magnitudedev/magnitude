@@ -654,7 +654,7 @@ fn wired_stays_under_the_ceiling() {
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
     let mut machine = filled(os, 0);
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let cushion = GRANULE;
     for _ in 0..10 {
         machine.step(300);
@@ -862,7 +862,7 @@ fn wired(machine: &Machine) -> (Option<u64>, Option<u64>) {
 /// (with `wired_rise` applied to growth targets rather than baked into `grant`).
 #[test]
 fn only_wired_memory_is_the_processs_in_the_wire_count() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -975,7 +975,7 @@ fn an_exact_count_leaves_no_bytes_unobserved_but_an_accounting_error() {
 /// snapshot.
 #[test]
 fn a_wire_count_short_of_the_processs_is_a_shortfall() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 0));
     let mut machine = Machine::load(os, 20 * GB, 0);
@@ -1003,7 +1003,7 @@ fn a_wire_count_short_of_the_processs_is_a_shortfall() {
 /// idle for 3 s.
 #[test]
 fn an_idle_span_past_the_residency_lapse_moves_nothing() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;

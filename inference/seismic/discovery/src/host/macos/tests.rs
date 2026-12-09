@@ -107,7 +107,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         ..unsafe { std::mem::zeroed() }
     };
     let start = Instant::now();
-    let first = paired(None, statistics(10), start, 3, 0, 0, None);
+    let first = paired(None, statistics(10), start, 3, 0, 0, None, None);
     assert_eq!(
         (first.counted, first.own),
         (
@@ -128,6 +128,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         5,
         0,
         0,
+        None,
         None,
     );
     assert_eq!(
@@ -152,6 +153,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         0,
         0,
         None,
+        None,
     );
     assert_eq!(
         (fresh.counted, fresh.own),
@@ -173,6 +175,7 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         7,
         0,
         0,
+        None,
         None,
     );
     assert_eq!(
@@ -205,6 +208,7 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
         },
         own: 0,
         file_floor,
+        iogpu_in_use: None,
     };
     let target = 4000;
     let bg = 50_000;
@@ -593,6 +597,9 @@ fn firmware_reads_hw_model_and_system_profiler_json() {
 /// The machine's sample reads every figure, within the machine.
 #[test]
 fn the_host_sample_reads_within_the_machine() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sample = sample(&LiveSys);
     assert!(sample.supply.total() <= sample.total);
     assert!(sample.supply.cold_reclaimable <= sample.cold.machine && sample.cold.machine <= sample.total);
@@ -615,6 +622,9 @@ fn the_host_sample_reads_within_the_machine() {
 /// available and falls back to `vm_statistics64.wire_count` otherwise.
 #[test]
 fn wired_count_prefers_iogpu_in_use_memory_and_falls_back_to_vm_wire_count() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let base = Mac::new().counts(&[
         ("vm.page_free_count", 100_000),
         ("vm.vm_page_free_target", 4_000),
@@ -672,6 +682,9 @@ fn iogpu_in_use_memory_excludes_kernel_wired_pages() {
 /// `free_target`), and `0` when unreported.
 #[test]
 fn reclaim_band_is_background_target_above_free_target() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let page = 16 << 10;
     let total = 48 * GB;
     let base = Mac::new()
@@ -693,6 +706,10 @@ fn reclaim_band_is_background_target_above_free_target() {
 /// Macs retain `WiredLimit::OsDefault`.
 #[test]
 fn high_non_gpu_wired_clamps_wired_ceiling_against_physical_ram() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
     let page = 16 << 10;
     let total = 64 * GB;
     let base = Mac::new().counts(&[
@@ -717,4 +734,165 @@ fn high_non_gpu_wired_clamps_wired_ceiling_against_physical_ram() {
         WiredLimit::Set(total - 16 * GB - s.reclaim_band),
         "high non-GPU kernel wired pages must bound effective GPU wired limit below physical RAM"
     );
+}
+
+/// Issue #383: macOS dynamic APFS SSD swap (`vm.swapusage.xsu_avail`) must
+/// never inflate `cold_reclaimable`, while live `xsu_used` continues to update
+/// `evicted_anon` immediately.
+#[test]
+fn swap_avail_is_excluded_from_cold_reclaimable_while_swap_used_updates_evicted_anon() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
+    let page = 16u64 << 10;
+    let swap = libc::xsw_usage {
+        xsu_total: 32 * GB,
+        xsu_avail: 30 * GB,
+        xsu_used: 2 * GB,
+        xsu_pagesize: page as u32,
+        xsu_encrypted: 1,
+    };
+    let swap_bytes: [u8; std::mem::size_of::<libc::xsw_usage>()] =
+        unsafe { std::mem::transmute_copy(&swap) };
+    let mut base = Mac::new().counts(&[
+        ("vm.page_free_count", 100_000),
+        ("vm.vm_page_free_target", 4_000),
+    ]);
+    base.sysctls.insert("vm.swapusage".into(), swap_bytes.to_vec());
+
+    struct ColdMac {
+        base: Mac,
+        stats: libc::vm_statistics64,
+    }
+    impl Sys for ColdMac {
+        fn sysctl(&self, name: &str) -> Option<Vec<u8>> { self.base.sysctl(name) }
+        fn vm_statistics(&self) -> libc::vm_statistics64 { self.stats }
+        fn task_vm(&self) -> TaskVm { self.base.task_vm() }
+        fn page(&self) -> u64 { self.base.page() }
+        fn parallelism(&self) -> NonZeroUsize { self.base.parallelism() }
+        fn hardware_profiler_json(&self) -> Option<Vec<u8>> { self.base.hardware_profiler_json() }
+        fn iogpu_in_use_memory(&self) -> Option<u64> { self.base.iogpu_in_use_memory() }
+    }
+
+    // 10 GiB inactive anon, empty compressor, 30 GiB APFS swap available:
+    // `cold_reclaimable` must be 0 (never backed by disk swap), while
+    // `evicted_anon` reflects live `xsu_used` (2 GiB).
+    let mac = ColdMac {
+        base,
+        stats: libc::vm_statistics64 {
+            inactive_count: ((10 * GB) / page) as u32,
+            ..unsafe { std::mem::zeroed() }
+        },
+    };
+    let s = sample(&mac);
+    assert_eq!(s.cold.machine, 10 * GB);
+    assert_eq!(
+        s.supply.cold_reclaimable, 0,
+        "dynamic APFS swap xsu_avail must never count as cold_reclaimable"
+    );
+    assert_eq!(s.evicted_anon, 2 * GB, "live swap xsu_used still updates evicted_anon");
+    reset_sample_history();
+}
+
+/// Issue #383: live `vm.compressor_bytes_used` and
+/// `vm.compressor_segment_pages_compressed` update `evicted_anon`,
+/// `cold_reclaimable`, and `own_reclaimed.stored` immediately even while
+/// `host_statistics64` serves a 1 s-cached snapshot, and `non_gpu_wired`
+/// stays invariant without 1 s skew when `iogpu_in_use_memory` changes inside
+/// the cached snapshot window.
+#[test]
+fn live_compressor_and_paired_iogpu_eliminate_1s_host_statistics_skew() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
+    let page = 16u64 << 10;
+    let total = 64 * GB;
+
+    struct LiveMac {
+        sysctls: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+        stats: libc::vm_statistics64,
+        iogpu: std::sync::Mutex<Option<u64>>,
+        task_compressed: u64,
+    }
+    impl Sys for LiveMac {
+        fn sysctl(&self, name: &str) -> Option<Vec<u8>> {
+            self.sysctls.lock().unwrap().get(name).cloned()
+        }
+        fn vm_statistics(&self) -> libc::vm_statistics64 { self.stats }
+        fn task_vm(&self) -> TaskVm {
+            TaskVm { compressed: self.task_compressed, ..TaskVm::default() }
+        }
+        fn page(&self) -> u64 { 16 << 10 }
+        fn parallelism(&self) -> NonZeroUsize { NonZeroUsize::MIN }
+        fn hardware_profiler_json(&self) -> Option<Vec<u8>> { None }
+        fn iogpu_in_use_memory(&self) -> Option<u64> { *self.iogpu.lock().unwrap() }
+    }
+
+    let mut map = BTreeMap::new();
+    for (k, v) in [
+        ("hw.memsize", total),
+        ("vm.page_free_count", 100_000),
+        ("vm.vm_page_free_target", 4_000),
+        ("vm.vm_page_background_target", 50_000),
+        ("iogpu.wired_limit_mb", 0),
+        ("vm.compressor_bytes_used", 0),
+        ("vm.compressor_segment_pages_compressed", 0),
+    ] {
+        map.insert(k.into(), v.to_ne_bytes().to_vec());
+    }
+    // Cached `host_statistics64`: 18 GiB total wired, 8 GiB inactive anon, 0 compressor.
+    let cached_stats = libc::vm_statistics64 {
+        wire_count: ((18 * GB) / page) as u32,
+        inactive_count: ((8 * GB) / page) as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mac = LiveMac {
+        sysctls: std::sync::Mutex::new(map),
+        stats: cached_stats,
+        iogpu: std::sync::Mutex::new(Some(2 * GB)),
+        task_compressed: 4 * GB,
+    };
+
+    // Sample 1: captures `non_gpu_wired = 18 - 2 = 16 GiB`, compressor = 0.
+    let s1 = sample(&mac);
+    assert_eq!(s1.evicted_anon, 0);
+    assert_eq!(s1.supply.cold_reclaimable, 0);
+    assert_eq!(s1.own_reclaimed.unwrap().stored, 0);
+    let cap1 = s1.wired.unwrap().limit;
+    assert_eq!(cap1, WiredLimit::Set(total - 16 * GB - s1.reclaim_band));
+
+    // Inside the 1 s `host_statistics64` cache window:
+    // - XNU compresses 4 GiB logical into 1 GiB compressed (3 GiB evicted_anon, 75% saving).
+    // - Metal wires +6 GiB (`iogpu_in_use`: 2 GiB -> 8 GiB), while `vm_statistics64` is still cached!
+    {
+        let mut s = mac.sysctls.lock().unwrap();
+        s.insert("vm.compressor_bytes_used".into(), GB.to_ne_bytes().to_vec());
+        s.insert(
+            "vm.compressor_segment_pages_compressed".into(),
+            ((4 * GB) / page).to_ne_bytes().to_vec(),
+        );
+    }
+    *mac.iogpu.lock().unwrap() = Some(8 * GB);
+
+    let s2 = sample(&mac);
+    assert_eq!(s2.evicted_anon, 3 * GB, "live compressor sysctls report 3 GiB evicted_anon immediately");
+    assert_eq!(
+        s2.supply.cold_reclaimable,
+        6 * GB,
+        "live 75% compressor ratio applied to 8 GiB cold immediately without 1 s lag"
+    );
+    assert_eq!(
+        s2.own_reclaimed.unwrap().stored,
+        GB,
+        "live 25% stored ratio applied to task.compressed immediately"
+    );
+    let wired2 = s2.wired.unwrap();
+    assert_eq!(wired2.wire_count, 8 * GB, "live IOGPU wire_count jumps immediately to 8 GiB");
+    assert_eq!(
+        wired2.limit, cap1,
+        "paired snapshot non_gpu_wired stays 16 GiB with zero 1 s skew when IOGPU grows"
+    );
+    reset_sample_history();
 }

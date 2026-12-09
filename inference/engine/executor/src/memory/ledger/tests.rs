@@ -4918,3 +4918,77 @@ fn component_claim_restore_reserve_reclaims_bank_cache_after_idle_round_trip() {
     drop(bank);
     assert_eq!(ledger.estimate().free(), BUDGET);
 }
+
+/// Issue #383: on wired Apple Silicon Metal (`HostGrant::Wired`), elastic
+/// caches (`CacheKind::Prefix` and `CacheKind::Bank`) must NEVER grow into
+/// `cold_reclaimable`, even while mandatory `CommittedKind::Load` can still
+/// admit alongside `cold_reclaimable`.
+#[test]
+fn wired_metal_prefix_and_bank_caches_exclude_cold_reclaimable() {
+    const MIB: u64 = 1 << 20;
+    // `host()` opens `PoolClass::Records` with `unit = GB`.
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let at = clock.next();
+    let reclaim_band = 256 * MIB;
+    let sample = seismic::HostSample {
+        at,
+        page_bytes: 16_384,
+        total: 64 * GB,
+        supply: seismic::Supply {
+            free_beyond_target: (2 * GB) as i64,
+            clean_cache: 0,
+            cold_reclaimable: 12 * GB,
+        },
+        reclaim_band,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        cold: seismic::ColdPages { machine: 16 * GB, own: None },
+        evicted_anon: 0,
+        own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(48 * GB),
+            wire_count: 4 * GB,
+            at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+    };
+    ledger.read(ledger.sampled(at), Reading::unified(&sample, 48 * GB));
+
+    let est = ledger.estimate();
+    // Mandatory Load still sees cold_reclaimable in `free()` (14 GiB).
+    assert_eq!(est.free(), 14 * GB);
+    // Elastic bank sizing preserves `reclaim_band + unit` below immediate supply.
+    let expected_pinned = 2 * GB - (reclaim_band + GB);
+    assert_eq!(est.pinned_free(), expected_pinned);
+    assert_eq!(est.bank_free(), expected_pinned);
+    // Elastic cache admission (`Prefix`, `Bank`) stays strictly within `2 * GB`
+    // immediate supply and never consumes `cold_reclaimable`.
+    let expected_immediate = 2 * GB;
+    assert_eq!(est.elastic_immediate_free(), expected_immediate);
+
+    // Prefix cache cannot grow past immediate supply into `cold_reclaimable`.
+    assert!(
+        ledger.cache(CacheKind::Prefix, expected_immediate + MIB, Reclaim::Deferred).is_err(),
+        "Prefix cache must not grow into cold_reclaimable on wired Metal"
+    );
+    // Bank cache cannot grow past immediate supply into `cold_reclaimable`.
+    assert!(
+        ledger.cache(CacheKind::Bank, expected_immediate + MIB, Reclaim::Unbacked).is_err(),
+        "Bank cache must not grow into cold_reclaimable on wired Metal"
+    );
+    // Both fit cleanly within immediate supply, after which elastic caches stop
+    // while mandatory Load can still admit into `cold_reclaimable`.
+    let prefix = ledger
+        .cache(CacheKind::Prefix, GB, Reclaim::Deferred)
+        .expect("Prefix cache fits within immediate supply");
+    let bank = ledger
+        .cache(CacheKind::Bank, GB, Reclaim::Unbacked)
+        .expect("Bank cache fits within remaining immediate supply");
+    assert_eq!(ledger.estimate().elastic_immediate_free(), 0);
+    assert!(ledger.cache(CacheKind::Prefix, MIB, Reclaim::Deferred).is_err());
+    let _load = commit(&ledger, GB);
+    drop(bank);
+    drop(prefix);
+}

@@ -496,6 +496,40 @@ impl Estimate {
         self.bank_budget().saturating_sub(self.held().saturating_add(self.shed))
     }
 
+    /// Whether optional elastic caches (`Bank`, `Prefix`) on this store must
+    /// stay strictly within immediate non-swapping supply (never consuming
+    /// swap/compressor-backed `cold_reclaimable`): true on wired Apple Silicon
+    /// Metal (`HostGrant::Wired`) and unwired unified GPU host stores (#383).
+    pub(crate) fn is_elastic_immediate_store(&self) -> bool {
+        self.read.ceiling.is_some() || self.is_unwired_unified_host()
+    }
+
+    /// What the process may hold in the store using immediate non-swapping
+    /// supply alone (`free_beyond_target + clean_cache`, excluding
+    /// `cold_reclaimable`), bounded by the store's `grant` where one applies
+    /// (#383).
+    pub(crate) fn immediate_budget(&self) -> u64 {
+        let room = u64::try_from(
+            (i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0),
+        )
+        .expect("a store's bytes fit u64");
+        self.read.grant.map_or(room, |grant| grant.min(room))
+    }
+
+    /// Room a new optional elastic cache holding (`CacheKind::Prefix`,
+    /// `CacheKind::Bank`, `CacheKind::Table`) may take without spending
+    /// swap/compressor-backed `cold_reclaimable` (#383). Bank-specific safety
+    /// cushions (`pinned_reserve`, `cache_reserve + unit`) remain enforced by
+    /// [`Self::bank_budget`] / [`Self::pinned_budget`].
+    pub(crate) fn elastic_immediate_free(&self) -> u64 {
+        if self.is_elastic_immediate_store() {
+            self.immediate_budget()
+                .saturating_sub(self.held().saturating_add(self.shed))
+        } else {
+            self.free()
+        }
+    }
+
     /// Non-bank cache bytes (`GraphSlots`, `Prefix`) that currently yield to
     /// `CacheKind::Bank` under the ledger's per-byte value comparison.
     pub(crate) fn yielding_cache(&self) -> u64 {

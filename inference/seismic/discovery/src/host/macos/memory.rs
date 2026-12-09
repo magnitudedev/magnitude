@@ -157,6 +157,10 @@ pub(super) struct Snapshot {
     pub(super) own: u64,
     /// The file pages the OS keeps ([`file_floor`]), in pages.
     pub(super) file_floor: u64,
+    /// IOGPU `"In use system memory"` captured beside `statistics.wire_count`
+    /// when this snapshot was first served, so `non_gpu_wired = vm_wired -
+    /// iogpu_in_use` stays free of 1 s clock skew while `statistics` is cached.
+    pub(super) iogpu_in_use: Option<u64>,
 }
 
 /// The non-speculative file pages the OS keeps while it compresses or swaps
@@ -267,6 +271,7 @@ fn snapshot(
     free_target: u64,
     background_target: u64,
     pressure: Option<PressureLevel>,
+    iogpu_in_use: Option<u64>,
 ) -> (Snapshot, TaskVm) {
     // A holder that panicked left the last snapshot whole: it is replaced
     // in one store.
@@ -286,6 +291,7 @@ fn snapshot(
         free_target,
         background_target,
         pressure,
+        iogpu_in_use,
     );
     *served = Some(Served { snapshot, began });
     (snapshot, task)
@@ -295,6 +301,7 @@ fn snapshot(
 /// `own`, after the sample `before` ([`snapshot`]), its file floor judged
 /// against the free-page target `free_target` and `background_target`
 /// ([`file_floor`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paired(
     before: Option<Served>,
     statistics: libc::vm_statistics64,
@@ -303,6 +310,7 @@ pub(super) fn paired(
     free_target: u64,
     background_target: u64,
     pressure: Option<PressureLevel>,
+    iogpu_in_use: Option<u64>,
 ) -> Snapshot {
     match before {
         Some(Served { snapshot, .. })
@@ -314,6 +322,7 @@ pub(super) fn paired(
                 Snapshot {
                     counted: Counted { at, lag: STATISTICS_WINDOW },
                     own,
+                    iogpu_in_use,
                     ..snapshot
                 }
             } else {
@@ -336,6 +345,7 @@ pub(super) fn paired(
                 counted: Counted { at, lag },
                 own,
                 file_floor,
+                iogpu_in_use,
             }
         }
     }
@@ -520,7 +530,8 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let reclaim_band = pages(background_target.saturating_sub(free_target));
     let external_live = sysctl_count(sys, "vm.page_pageable_external_count");
     let wired_limit = wired_limit(sys);
-    let (swap, swap_used) = swap_usage(sys);
+    let iogpu_live = wired_limit.and_then(|_| sys.iogpu_in_use_memory());
+    let (_swap_avail, swap_used) = swap_usage(sys);
     let pressure = pressure_level(sys);
     let (
         Snapshot {
@@ -528,9 +539,18 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             counted,
             own,
             file_floor,
+            iogpu_in_use: snap_iogpu,
         },
         task,
-    ) = snapshot(sys, at, page, free_target_raw, background_target, pressure);
+    ) = snapshot(
+        sys,
+        at,
+        page,
+        free_target_raw,
+        background_target,
+        pressure,
+        iogpu_live,
+    );
     // Free and volatile purgeable pages (purged at no one's cost) less the
     // free-page target, which the pageout daemon refills by compressing,
     // swapping and evicting other pages: pages taken below it are never free
@@ -543,10 +563,11 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     // never exceed `total` nor double-count volatile pages.
     let external_snap = u64::from(statistics.external_page_count);
     let non_spec_external = external_snap.saturating_sub(u64::from(statistics.speculative_count));
+    let purgeable_snap = u64::from(statistics.purgeable_count).max(purgeable);
     let cold = pages(
         u64::from(statistics.inactive_count)
             .saturating_sub(non_spec_external)
-            .saturating_sub(purgeable),
+            .saturating_sub(purgeable_snap),
     );
     // Live file-backed pages (`vm.page_pageable_external_count` when present,
     // preventing 1s clock skew against `vm.page_free_count`), minus any
@@ -558,23 +579,38 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     // data-file cache pages.
     let external = external_live.unwrap_or(external_snap);
     let clean_cache = pages(external.saturating_sub(file_floor));
-    let stored = pages(u64::from(statistics.compressor_page_count));
-    let logical = pages(statistics.total_uncompressed_pages_in_compressor);
+    // Prefer live `vm.compressor_bytes_used` + `vm.compressor_segment_pages_compressed`
+    // paired together so compressor occupancy, compression savings, `evicted_anon`,
+    // and `own_reclaimed.stored` stay in lockstep with live `vm.page_free_count`
+    // without XNU's 1 s `host_statistics64` cache lag (#383).
+    let (stored, logical) = match (
+        sysctl_count(sys, "vm.compressor_bytes_used"),
+        sysctl_count(sys, "vm.compressor_segment_pages_compressed").map(pages),
+    ) {
+        (Some(stored), Some(logical)) => (stored.min(logical), logical),
+        _ => (
+            pages(u64::from(statistics.compressor_page_count)),
+            pages(statistics.total_uncompressed_pages_in_compressor),
+        ),
+    };
     // `free_beyond_target` and `clean_cache` come from live `vm.*` sysctls while
-    // `cold` comes from the 1s `host_statistics64` snapshot; bound `cold_reclaimable`
+    // `cold` comes from the `host_statistics64` snapshot; bound `cold_reclaimable`
     // so an app exiting inside that window never causes `supply.total() > total`.
+    // Never add dynamic APFS SSD swap (`vm.swapusage.xsu_avail`) into
+    // `cold_reclaimable`: pushing inactive pages out to disk swap is never free
+    // RAM supply (#383). Count only in-RAM compressor savings.
     let immediate = u64::try_from(free_beyond_target.max(0))
         .unwrap_or(0)
         .saturating_add(clean_cache);
     let cold_reclaimable = cold
-        .min(compressed_saving(cold, stored, logical).saturating_add(swap))
+        .min(compressed_saving(cold, stored, logical))
         .min(total.saturating_sub(immediate));
     // Physical RAM freed by XNU compressing anonymous pages into the compressor
     // and swapping compressed segments out to disk: `logical - stored` already
     // includes both in-core compression savings and swapped-out segments (whose
-    // pages leave `compressor_page_count` while remaining in
-    // `total_uncompressed_pages_in_compressor`); taking `.max(swap_used)` also
-    // reflects live swap-file growth inside the 1 s `host_statistics64` window.
+    // pages leave `compressor_bytes_used` / `compressor_page_count` while
+    // remaining in compressed segment counts); taking `.max(swap_used)` also
+    // reflects live swap-file growth immediately.
     let evicted_anon = logical.saturating_sub(stored).max(swap_used);
     HostSample {
         at,
@@ -598,18 +634,21 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             exact: true,
         }),
         wired: wired_limit.map(|limit| {
-            // Prefer IOGPU's live `"In use system memory"` (sampled at `at`)
-            // over 1 s-cached `vm_statistics64.wire_count` (sampled at
-            // `counted.at`) so XNU kernel wired pages are not double-charged
-            // against the IOGPU wired ceiling and the ledger reconciles
-            // `wire_count` against the process's wired bytes at the matching
-            // timestamp. Also bound the effective GPU ceiling so IOGPU plus
-            // non-GPU kernel wired pages cannot exceed physical RAM minus the
-            // OS reclaim band.
-            let vm_wired = pages(u64::from(statistics.wire_count));
-            let (wire_count, wired_at, non_gpu_wired) = match sys.iogpu_in_use_memory() {
-                Some(bytes) => (bytes, at, vm_wired.saturating_sub(bytes)),
-                None => (vm_wired, counted.at, 0),
+            // Prefer live `vm.page_wired_count` when available; otherwise pair
+            // `vm_statistics64.wire_count` with `snap_iogpu` captured at the
+            // same snapshot instant so `non_gpu_wired` never skews by up to 1 s
+            // when our Metal wired allocations change inside `STATISTICS_WINDOW`
+            // (#383), while `wire_count` stays live from IOGPU at `at`.
+            let vm_wired_live = sysctl_count(sys, "vm.page_wired_count").map(pages);
+            let (wire_count, wired_at, non_gpu_wired) = match (iogpu_live, vm_wired_live) {
+                (Some(bytes), Some(vm_wired)) => (bytes, at, vm_wired.saturating_sub(bytes)),
+                (Some(bytes), None) => {
+                    let vm_wired_snap = pages(u64::from(statistics.wire_count));
+                    let iogpu_snap = snap_iogpu.unwrap_or(bytes);
+                    (bytes, at, vm_wired_snap.saturating_sub(iogpu_snap))
+                }
+                (None, Some(vm_wired)) => (vm_wired, at, 0),
+                (None, None) => (pages(u64::from(statistics.wire_count)), counted.at, 0),
             };
             let phys_gpu_cap = total
                 .saturating_sub(non_gpu_wired)
