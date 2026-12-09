@@ -291,6 +291,11 @@ impl Stores {
         self.pools.iter().any(|(pool, _)| pool.owed() > 0)
     }
 
+    /// Whether any pool has an asynchronous block release currently in flight.
+    fn any_releasing(&self) -> bool {
+        self.pools.iter().any(|(pool, _)| pool.releasing())
+    }
+
     /// Synchronously return at least `need` bytes across the pools
     /// (`seismic::Pool::return_freed_sync`).
     fn return_freed_sync(&self, need: u64) -> Result<u64, TensorError> {
@@ -953,6 +958,7 @@ impl ExpertBank {
         &self,
         ledgers: &crate::memory::ledger::DeviceLedgers,
     ) -> Result<u64, DomainError> {
+        self.cache.attach_ledgers(ledgers);
         if !self.is_serving() {
             return Err(DomainError::invariant(
                 "elastic device bank growth is forbidden during BankPhase::Loading; call seal_load(LoadComplete) first",
@@ -1453,6 +1459,9 @@ impl ExpertBank {
                 None => stores.return_freed_per_pool(&released_per_pool),
             }
             .map_err(|error| DomainError::invariant(format!("the expert bank's pool could not return a shrink's blocks: {error}")))?;
+            if !stores.any_releasing() {
+                self.cache.reconcile_records_releasing(tier);
+            }
             tracing::debug!(?holding, released, returned, sync = sync_need.is_some(), "a shrink's granules return to the pool, its empty blocks to the OS");
             Ok((released, returned))
         })

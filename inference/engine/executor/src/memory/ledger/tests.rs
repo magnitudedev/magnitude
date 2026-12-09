@@ -5569,3 +5569,68 @@ fn reclaim_outcome_pending_falls_through_and_local_reclaimer_revokes_safely() {
         drop(gs);
     });
 }
+
+/// Regression for BUG-3B-2: when an `InFlight` shortage yield marks `CacheKind::Bank`
+/// bytes releasing on `PoolClass::Records(0)` and a partial-block shrink returns
+/// fewer whole blocks than yielded, reconciling `PoolClass::Records(0)` clears the
+/// residual `releasing`/`shed` so `active_shrink` returns to `false` and `peak_rise`
+/// decays smoothly instead of freezing bank growth permanently.
+#[test]
+fn reconcile_pool_releasing_for_records_unblocks_peak_rise_decay() {
+    let (_scope, ledger, pools) = host();
+    let start = Instant::now();
+    let t0 = start + Duration::from_secs(1);
+    ledger.read(ledger.sampled(t0), device(16 * GB, 12 * GB));
+
+    let bank = ledger
+        .cached_with(CacheKind::Bank, 4 * GB, Reclaim::Unbacked)
+        .expect("4 GiB bank fits");
+    // Baseline reading with 4 GiB bank allocated and 4 GiB others (`16 - 4 - 4 = 8 GiB` free).
+    let t1 = start + Duration::from_secs(2);
+    ledger.read(ledger.sampled(t1), device(16 * GB, 8 * GB));
+    // Spike `others` by 2 GiB (`4 GiB -> 6 GiB`, so `6 GiB` free) -> `peak_rise == 2 GiB`.
+    let t2 = start + Duration::from_secs(3);
+    ledger.read(ledger.sampled(t2), device(16 * GB, 6 * GB));
+    assert_eq!(ledger.estimate().peak_guarantee(), 2 * GB);
+
+    // Yield 2 GiB of Bank via `InFlight` relief, putting 2 GiB into Records(0) releasing,
+    // then return only 1 GiB of whole blocks (leaving 1 GiB fragmented in partially occupied blocks).
+    let plan = ledger
+        .plan_relief(2 * GB, Relief::CacheOnly, Frees::Room)
+        .expect("bank covers 2 GiB relief");
+    let _owed = ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
+    ledger.change(|_| {
+        pools.records.freed(&pools.records.change(), GB, Pageable);
+    });
+    assert_eq!(ledger.pool_releasing(PoolClass::Records(0)), GB);
+    assert_eq!(ledger.estimate().releasing(), GB);
+
+    // Reconcile the unreturnable residual releasing bytes on Records(0):
+    // `releasing` and `shed` drop to 0 while preserving total `allocated`.
+    let alloc_before = ledger.estimate().allocated();
+    assert_eq!(ledger.reconcile_pool_releasing(PoolClass::Records(0)), GB);
+    assert_eq!(ledger.pool_releasing(PoolClass::Records(0)), 0);
+    assert_eq!(ledger.estimate().releasing(), 0);
+    assert_eq!(ledger.estimate().shed(), 0);
+    assert_eq!(ledger.estimate().allocated(), alloc_before);
+
+    // With `releasing == 0` (`active_shrink == false`), calm readings decay `peak_rise`
+    // smoothly toward 0 instead of freezing at 2 GiB forever.
+    for sec in 4..=34 {
+        let t = start + Duration::from_secs(sec);
+        ledger.read(ledger.sampled(t), device(16 * GB, 9 * GB));
+    }
+    assert!(
+        ledger.estimate().peak_guarantee() < 256 * (1 << 20),
+        "peak_rise must decay once Records(0) releasing is reconciled, still {}",
+        ledger.estimate().peak_guarantee()
+    );
+
+    ledger.change(|_| {
+        let alloc = ledger.estimate().allocated();
+        if alloc > 0 {
+            pools.records.freed(&pools.records.change(), alloc, Pageable);
+        }
+        drop(bank);
+    });
+}

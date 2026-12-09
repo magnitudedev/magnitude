@@ -11,7 +11,7 @@
 //! shrink, stop, or partial growth.
 
 use crate::domain::BankHolding;
-use crate::memory::ledger::{CacheKind, CacheReclaimer, Cached, Changes, Claim, DeviceLedgers, Reclaim, Value};
+use crate::memory::ledger::{CacheKind, CacheReclaimer, Cached, Changes, Claim, DeviceLedgers, Ledger, Reclaim, Value};
 use crate::planning::BankTier;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,10 @@ pub(crate) struct BankCache {
     table_reclaimers: Mutex<Vec<Option<Arc<dyn CacheReclaimer>>>>,
     /// Whether the host tier's open backing was registered via [`Self::open_host`].
     host_opened: AtomicBool,
+    /// Per-tier ledger handles attached when the bank is served or settled,
+    /// used to reconcile unreturnable residual `PoolClass::Records(rank)`
+    /// `releasing` bytes after shrinks return every whole empty pool block.
+    ledgers: Mutex<[Option<Ledger>; 2]>,
     /// The changes of the ledgers' scope it holds its cache in, from the
     /// bank's open: every memory change of the bank is recorded under this scope.
     changes: Arc<Changes>,
@@ -72,7 +76,27 @@ impl BankCache {
             reclaimers: Mutex::new([None, None]),
             table_reclaimers: Mutex::default(),
             host_opened: AtomicBool::new(false),
+            ledgers: Mutex::new([None, None]),
             changes,
+        }
+    }
+
+    /// Attach `ledgers` for reconciling unreturnable residual
+    /// `PoolClass::Records(rank)` `releasing` bytes after shrink returns.
+    pub(crate) fn attach_ledgers(&self, ledgers: &DeviceLedgers) {
+        let mut guard = self.ledgers.lock().expect("bank ledgers");
+        guard[BankTier::Bank.index()] = Some(ledgers.of(BankTier::Bank).clone());
+        guard[BankTier::Host.index()] = Some(ledgers.of(BankTier::Host).clone());
+    }
+
+    /// Reconcile any unreturnable residual `releasing` bytes on `tier`'s
+    /// `PoolClass::Records(rank)` entry back into `allocated` (`own_spare`)
+    /// once all whole empty blocks have returned and no async release is in
+    /// flight, so `self.releasing` / `shed` / `active_shrink` never leak.
+    pub(crate) fn reconcile_records_releasing(&self, tier: BankTier) {
+        let ledger = self.ledgers.lock().expect("bank ledgers")[tier.index()].clone();
+        if let Some(ledger) = ledger {
+            ledger.reconcile_pool_releasing(ledger.records_class());
         }
     }
 
@@ -164,6 +188,7 @@ impl BankCache {
         } else {
             assert!(!host_opened, "invariant violated: a bank without host slots served with a host backing opened");
         }
+        self.attach_ledgers(ledgers);
     }
 
     /// The changes of the scope it holds its cache in.

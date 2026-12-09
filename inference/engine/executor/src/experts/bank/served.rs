@@ -747,6 +747,10 @@ impl ElasticBank for ServedBank {
         self.bank.watcher.shared().wait_covered().map_err(DomainError::invariant)
     }
 
+    fn records_releasing(&self, tier: BankTier) -> bool {
+        self.bank.pool_releasing(tier).is_some()
+    }
+
     fn residency(&self) -> Result<ExpertResidency, DomainError> {
         let tables = self
             .tables

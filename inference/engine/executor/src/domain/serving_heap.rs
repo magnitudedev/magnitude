@@ -950,6 +950,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(Followed::Holds);
         };
+        // When no bank resize or async records-pool block release is in flight,
+        // reconcile any residual `PoolClass::Records(rank)` `releasing` bytes
+        // left behind by an `InFlight` logical yield or a partial-block shrink
+        // so `self.releasing` / `shed` / `active_shrink` never leak across turns.
+        if !self.resize_held.runs() && bank.running_begun().is_none() {
+            for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
+                if !bank.records_releasing(tier) {
+                    let ledger = self.resources.ledgers().of(tier);
+                    ledger.reconcile_pool_releasing(ledger.records_class());
+                }
+            }
+        }
         // Clear any prior gap request before re-deriving; `GraphSlotsReclaimer`
         // sets it again only if synchronous reclaim at this boundary needs a
         // quiet gap to detach `IdleClass` (`CacheKind::GraphSlots`).
@@ -1685,6 +1697,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             if self.state_slabs.recurrent_prefix_owed() == 0 {
                 ledger.reconcile_pool_releasing(crate::memory::ledger::PoolClass::RecurrentState);
+            }
+            if let Some(bank) = self.family.expert_bank() {
+                if !self.resize_held.runs() && bank.running_begun().is_none() {
+                    for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
+                        if !bank.records_releasing(tier) {
+                            let tier_ledger = self.resources.ledgers().of(tier);
+                            tier_ledger.reconcile_pool_releasing(tier_ledger.records_class());
+                        }
+                    }
+                }
             }
         }
         if freed {

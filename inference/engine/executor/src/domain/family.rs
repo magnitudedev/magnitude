@@ -246,6 +246,12 @@ pub trait ElasticBank {
     /// meanwhile, so a pipeline of queued steps breaks for it.
     fn wants_gap(&self) -> bool;
 
+    /// Whether any records pool backing `tier` currently has an asynchronous
+    /// block release in flight.
+    fn records_releasing(&self, _tier: crate::planning::BankTier) -> bool {
+        false
+    }
+
     /// Where the load's routed experts are now ([`ExpertResidency`]), each
     /// holding with its last finished resize ([`Self::record_resize`]).
     fn residency(&self) -> Result<ExpertResidency, super::DomainError>;
