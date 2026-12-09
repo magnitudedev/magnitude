@@ -1929,9 +1929,15 @@ fn planning_room_capacity_is_structural_not_momentary_free() {
         expected_uma_room,
         "momentary settlement room at load matches unwired_uma_settlement_room"
     );
+    let expected_reserve = crate::memory::headroom::unified_gpu_bank_reserve(
+        linux_sample.reclaim_band,
+        linux_sample.page_bytes,
+        linux_sample.total,
+    );
     assert!(
-        l_budget.available() <= 30 * GB && l_budget.available() >= 28 * GB,
-        "momentary settlement room ({}) deducts unwired UMA compaction reserve from 30 GiB free",
+        l_budget.available() <= (30 * GB).saturating_sub(expected_reserve)
+            && l_budget.available() >= (30 * GB).saturating_sub(expected_reserve + 512 * MB),
+        "momentary settlement room ({}) deducts unwired UMA compaction reserve ({expected_reserve}) + unit from 30 GiB free",
         l_budget.available()
     );
     assert_eq!(l_budget.capacity(), 120 * GB, "structural capacity is 120 GiB CUDA limit");
