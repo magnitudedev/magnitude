@@ -4,8 +4,10 @@ import {
   ArrowUpRightIcon,
   CaretDownIcon,
   CaretRightIcon,
+  CheckIcon,
   CircleNotchIcon,
   InfoIcon,
+  LightningIcon,
   MagnifyingGlassIcon,
   StarIcon,
   XIcon,
@@ -409,7 +411,45 @@ function ExpandedPickPanel({
   )
 }
 
-/** 3-card Magnitude Picks grid with rank badges, prominent quant, interactive mini placement bar, and in-place expansion. */
+/** Model lab mark with an optional green corner check badge + hover tooltip when already downloaded. */
+function PickLabMark({ lab, downloaded }: { lab: ModelLab | undefined; downloaded: boolean }) {
+  const [hovered, setHovered] = useState(false)
+  return (
+    <span className="relative mt-0.5 shrink-0">
+      <LabMark lab={lab} className="size-8" />
+      {downloaded && (
+        <>
+          <span
+            aria-label="Downloaded"
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
+            className="absolute -bottom-1 -right-1 inline-flex cursor-pointer items-center justify-center"
+          >
+            <span
+              className={cn(
+                "inline-flex size-4 items-center justify-center rounded-full bg-green-600 text-white ring-2 ring-white transition-transform duration-150 dark:bg-green-500 dark:text-slate-925 dark:ring-slate-850",
+                hovered && "scale-110 bg-green-500 dark:bg-green-400",
+              )}
+            >
+              <CheckIcon weight="bold" aria-hidden="true" className="size-2.5" />
+            </span>
+          </span>
+          {hovered && (
+            <span
+              role="tooltip"
+              className="pointer-events-none absolute bottom-full left-0 z-30 mb-2 inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-925"
+            >
+              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-green-400" />
+              Downloaded
+            </span>
+          )}
+        </>
+      )}
+    </span>
+  )
+}
+
+/** 3-card Magnitude Picks grid with rank badges, prominent quant, dedicated speed/drafter band, aligned interactive placement bar, and in-place expansion. */
 function MagnitudePicksSection({
   picks,
   owned,
@@ -461,6 +501,7 @@ function MagnitudePicksSection({
           const isExpanded = expandedKey === model.key
           const bits = bitWidthLabel(best.bits)
           const drafterMethod = model.drafter && !best.drafterWithheld ? model.drafter.method : null
+          const isOwned = owned.has(best.key)
           return (
             <button
               key={model.key}
@@ -475,7 +516,7 @@ function MagnitudePicksSection({
               )}
             >
               <span className="flex w-full items-start gap-2.5">
-                <LabMark lab={model.lab} className="mt-0.5 size-8" />
+                <PickLabMark lab={model.lab} downloaded={isOwned} />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center justify-between gap-2">
                     <span className="truncate text-[14px] font-medium text-slate-900 dark:text-slate-100">{model.name}</span>
@@ -484,38 +525,32 @@ function MagnitudePicksSection({
                   <span className="mt-0.5 block truncate text-xs text-slate-600 dark:text-slate-300">
                     {bits ? `${bits} ` : ""}
                     <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{best.name}</span>
-                    {owned.has(best.key) && (
-                      <span className="text-[11px] text-green-600 dark:text-green-400">
-                        <span aria-hidden="true" className="mx-1 text-slate-300 dark:text-slate-600">·</span>Downloaded
-                      </span>
-                    )}
                   </span>
                 </span>
               </span>
 
-              <span className="mt-3.5 block w-full">
-                {best.fits && best.placement.length > 0 ? (
-                  <InteractiveMiniPlacementBar tiers={best.placement} gpuCount={best.gpuCount} />
-                ) : (
-                  <span className="my-1 block h-1.5 rounded-full bg-slate-100 dark:bg-slate-800" />
-                )}
-
-                <span className="mt-1.5 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 tabular-nums">
-                  <span className="min-w-0 whitespace-nowrap">
-                    <span className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                      {best.fits && best.speed !== null ? formatEstSpeed(best.speed) : fitLabel(best)}
-                    </span>
-                    {drafterMethod && (
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        <span aria-hidden="true" className="mx-1 text-slate-300 dark:text-slate-600">·</span>
-                        {drafterMethod}
-                      </span>
-                    )}
+              <span className="mt-4 block w-full space-y-2 tabular-nums">
+                <span className="flex min-h-5 items-center justify-between gap-2">
+                  <span className="whitespace-nowrap text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {best.fits && best.speed !== null ? formatEstSpeed(best.speed) : fitLabel(best)}
                   </span>
-                  <span className="ml-auto whitespace-nowrap text-right text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>{best.phrase ?? fitLabel(best)}</span>
-                    <span aria-hidden="true" className="mx-1 text-slate-300 dark:text-slate-600">·</span>
-                    <span className="font-medium text-slate-700 dark:text-slate-300">{formatStorageSize(best.sizeBytes)}</span>
+                  {drafterMethod && (
+                    <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      <LightningIcon weight="fill" aria-hidden="true" className="size-2.5 text-blue-500 dark:text-blue-400" />
+                      {drafterMethod}
+                    </span>
+                  )}
+                </span>
+
+                <span className="block">
+                  {best.fits && best.placement.length > 0 ? (
+                    <InteractiveMiniPlacementBar tiers={best.placement} gpuCount={best.gpuCount} />
+                  ) : (
+                    <span className="my-1 block h-1.5 rounded-full bg-slate-100 dark:bg-slate-800" />
+                  )}
+                  <span className="mt-1 flex items-baseline justify-between gap-2 text-[11px]">
+                    <span className="truncate text-slate-500 dark:text-slate-400">{best.phrase ?? fitLabel(best)}</span>
+                    <span className="shrink-0 whitespace-nowrap font-medium text-slate-700 dark:text-slate-300">{formatStorageSize(best.sizeBytes)}</span>
                   </span>
                 </span>
               </span>

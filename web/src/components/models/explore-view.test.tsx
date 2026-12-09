@@ -9,8 +9,9 @@ const render = (
   results: Parameters<typeof ExploreView>[0]["results"],
   families: readonly RunnableFamily[] = [],
   huggingFace?: ExploreHuggingFaceAccess,
+  owned: ReadonlySet<string> = new Set(),
 ) => renderToStaticMarkup(
-  <ExploreView query={query} setQuery={() => {}} results={results} families={families} owned={new Set()}
+  <ExploreView query={query} setQuery={() => {}} results={results} families={families} owned={owned}
     download={() => null} useOpened={model => model} huggingFace={huggingFace} />,
 )
 
@@ -64,7 +65,7 @@ describe("Explore models", () => {
     expect(html).not.toContain("Recommended for your machine")
   })
 
-  it("renders ranked 1·2·3 Magnitude Picks cards with prominent quant, mini placement bar, Est. speed + drafter on left, and size + placement on right", () => {
+  it("renders ranked 1·2·3 Magnitude Picks cards with prominent quant, speed + drafter band, aligned mini placement bar + memory caption, and downloaded corner badge", () => {
     const pick1 = makePick("deepseek-v4", "DeepSeek V4.1 Flash", "Smartest that runs well here", {
       bits: 2,
       name: "IQ2_XXS",
@@ -85,13 +86,14 @@ describe("Explore models", () => {
       { lab: undefined, models: "Qwen 3.5–4", comingSoon: false },
       { lab: undefined, models: "Gemma 4", comingSoon: false },
     ]
-    const html = render("", { _tag: "Idle", picks: [pick1, pick2, pick3], popular }, families)
+    const html = render("", { _tag: "Idle", picks: [pick1, pick2, pick3], popular }, families, undefined, new Set([pick1.model.recommended!]))
     expect(html).toContain("Magnitude Picks")
     expect(html).not.toContain("speeds are estimates")
     expect(html).not.toContain("Smartest that runs well here")
     expect(html).toContain("DeepSeek V4.1 Flash")
     expect(html).toContain("2-bit")
     expect(html).toContain("IQ2_XXS")
+    expect(html).toContain('aria-label="Downloaded"')
     expect(html).toContain("Est. 24 tok/s")
     expect(html).toContain("DFlash 2")
     expect(html).toContain("170 GB")
