@@ -5,6 +5,10 @@ description: "Find the problem and take the next useful action."
 
 Start with **Settings → General → Status** in the app or `magnitude status` in a terminal. It distinguishes service startup from model loading and downloads.
 
+## Updating from 0.3.21 or 0.3.22
+
+Desktop versions 0.3.21 and 0.3.22 fail to download updates in-app with "Could not download Magnitude …" across macOS, Windows, and Linux. Install 0.3.23 or newer using the installer from [magnitude.dev/download](https://magnitude.dev/download) — it upgrades in-place and keeps your models, chats, and settings. You can also quit Magnitude Desktop completely and run `magnitude update` from a terminal.
+
 ## The service won't start
 
 Read the error on **Status** and use **Retry service** when offered. If it reports an occupied port, close the application using that port before retrying. For a headless server, read the error printed by `magnitude serve`.
@@ -76,10 +80,6 @@ Changing **Model storage** does not move models. They are still in the previous 
 Open **Settings → About** and read the error. Use **Retry update** when offered. You can **Discard download** if you want to remove the retained installer and download it again.
 
 On Linux, installation may require package-manager authorization. Do not quit the installer while it is replacing the app.
-
-## Updating from 0.3.21 or 0.3.22
-
-Desktop versions 0.3.21 and 0.3.22 fail to download updates in-app with "Could not download Magnitude …" across macOS, Windows, and Linux. Install 0.3.23 or newer using the installer from [magnitude.dev/download](https://magnitude.dev/download) — it upgrades in-place and keeps your models, chats, and settings. You can also quit Magnitude Desktop completely and run `magnitude update` from a terminal.
 
 ## Windows cannot save an update
 
