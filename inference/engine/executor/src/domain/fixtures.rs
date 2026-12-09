@@ -796,7 +796,7 @@ pub fn banked_of(fixture: Fixture, backend: seismic::BackendName, rows: u64, com
 /// of them backed ([`banked`]).
 fn with_bank((mut domain, bindings): Fixture, backend: seismic::BackendName, rows: u64, committed: u64) -> Fixture {
     // The bank's slots lie in its store's records pool, as a load's records do.
-    let (pool, entry) = fixture_pool(domain.domain.device(), domain.resources.ledgers(), crate::memory::ledger::PoolClass::Records);
+    let (pool, entry) = fixture_pool(domain.domain.device(), domain.resources.ledgers(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS);
     let region = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![pool.granule()] }];
     let slots = seismic::SlabTensor::in_pool(&seismic::Charges::tally(domain.domain.device()), &pool, 1, rows, &region)
         .unwrap_or_else(|error| panic!("{backend:?}: the device's pool holds the bank: {error}"));
@@ -1460,7 +1460,7 @@ impl FakeBank {
         // device store's own on unified memory.
         let mut pools = vec![device_pool];
         if ledgers.host().store() != ledgers.device().store() {
-            pools.push(ledgers.host().pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(self.row()).expect("a slot's block")).blocks);
+            pools.push(ledgers.host().pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(self.row()).expect("a slot's block")).blocks);
         }
         assert!(self.pools.set(pools).is_ok(), "invariant violated: a fake bank holds its cache twice");
         ledger
@@ -1805,7 +1805,7 @@ impl ElasticBank for FakeBank {
         if holding == crate::BankHolding::Host {
             let from = self.host.load(std::sync::atomic::Ordering::Relaxed);
             let host = ledgers.of(crate::planning::BankTier::Host);
-            let Ok(claim) = host.change(|keeping| host.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, to.saturating_sub(from))) else {
+            let Ok(claim) = host.change(|keeping| host.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, to.saturating_sub(from))) else {
                 return Ok(BankStep::Deferred);
             };
             // Its slots back at once, the host pool's blocks charged.
@@ -1830,7 +1830,7 @@ impl ElasticBank for FakeBank {
         }
         let bytes = to.saturating_sub(self.slots()) * self.row();
         let bank = ledgers.of(crate::planning::BankTier::Bank);
-        let Ok(claim) = bank.change(|keeping| bank.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)) else {
+        let Ok(claim) = bank.change(|keeping| bank.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, bytes)) else {
             return Ok(BankStep::Deferred);
         };
         let step = self.begin(to, wake)?;

@@ -188,48 +188,52 @@ pub enum Holding {
 /// The class of a store's granule pool, each pooled at its own granule
 /// (§4.7): sequences' KV history slabs at the history page slab
 /// (`HistoryState`), recurrent-state bank slabs at the recurrent bank granule
-/// (`RecurrentState`), and the expert bank's records at its record slab
-/// (`Records`). A store holds at most one pool of each class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// (`RecurrentState`), and each mesh rank's expert bank records at its record
+/// slab (`Records(rank)`, with `rank == 0` for single-device loads). A store
+/// holds at most one pool per `(class, rank)` slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PoolClass {
     HistoryState,
     RecurrentState,
-    Records,
+    /// Expert-bank records pool owned by mesh `rank` (`0` for single-device loads).
+    Records(u32),
 }
 
 impl PoolClass {
-    pub(super) const COUNT: usize = 3;
-
-    pub(super) fn index(self) -> usize {
-        match self {
-            Self::HistoryState => 0,
-            Self::RecurrentState => 1,
-            Self::Records => 2,
-        }
-    }
+    /// Records pool class for single-device loads and mesh rank 0.
+    pub const PRIMARY_RECORDS: Self = Self::Records(0);
 
     pub(super) fn is_state(self) -> bool {
         matches!(self, Self::HistoryState | Self::RecurrentState)
     }
+
+    pub(super) fn is_records(self) -> bool {
+        matches!(self, Self::Records(_))
+    }
 }
 
 impl Holding {
-    /// The default pool whose granules the holding lies in: KV slabs (a
-    /// request's reservation, the request slot, retained prefixes, spare state
-    /// slabs) in `HistoryState` (entries in a dedicated recurrent pool carry a
-    /// per-entry `PoolClass::RecurrentState` override or recurrent share in
+    /// The default pool whose granules the holding lies in for rank 0: KV
+    /// slabs (a request's reservation, the request slot, retained prefixes,
+    /// spare state slabs) in `HistoryState` (entries in a dedicated recurrent
+    /// pool carry a per-entry `PoolClass::RecurrentState` assignment in
     /// `State`), bank slots (the floor, landing rows, a growth's backing,
-    /// slots above the floor) in `Records`; a pool's own entry in itself.
+    /// slots above the floor) in `Records(0)`; a pool's own entry in itself.
     /// The pool's entry allocates them; moving one between holdings of one
     /// class moves only what is held.
     pub(super) fn pool_class(self) -> Option<PoolClass> {
+        self.pool_class_for_rank(0)
+    }
+
+    /// The pool whose granules the holding lies in when owned by mesh `rank`.
+    pub(super) fn pool_class_for_rank(self, rank: u32) -> Option<PoolClass> {
         match self {
             Self::Committed(CommittedKind::Request(_) | CommittedKind::RequestSlot) => Some(PoolClass::HistoryState),
-            Self::Committed(CommittedKind::BankFloor | CommittedKind::Landing) => Some(PoolClass::Records),
+            Self::Committed(CommittedKind::BankFloor | CommittedKind::Landing) => Some(PoolClass::Records(rank)),
             Self::Committed(CommittedKind::Backing(class)) => Some(class),
             Self::Committed(_) => None,
             Self::Cache(CacheKind::Spare | CacheKind::Prefix) => Some(PoolClass::HistoryState),
-            Self::Cache(CacheKind::Bank | CacheKind::Table) => Some(PoolClass::Records),
+            Self::Cache(CacheKind::Bank | CacheKind::Table) => Some(PoolClass::Records(rank)),
             Self::Cache(_) => None,
             Self::Pool(class) => Some(class),
         }

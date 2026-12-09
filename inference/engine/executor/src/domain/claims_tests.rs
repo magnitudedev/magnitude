@@ -273,7 +273,7 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
         // Another holding takes every byte of free room, none of the cache:
         // the most the ledger backs from free room alone.
         let ledger = domain.resources.ledgers().device().clone();
-        let backs = |bytes| ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, bytes)).is_ok();
+        let backs = |bytes| ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, bytes)).is_ok();
         let (mut low, mut high) = (0u64, 1u64 << 50);
         while low < high {
             let mid = low + (high - low).div_ceil(2);
@@ -283,7 +283,7 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
                 high = mid - 1;
             }
         }
-        let room = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, low)).unwrap();
+        let room = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, low)).unwrap();
         // And the spare granules, which yield before the idle slots: the
         // growth's claim then yields the idle slots, worth nothing, before
         // the bank.
@@ -531,7 +531,7 @@ fn grown_rows() -> (
     let scope = crate::memory::ledger::Ledgers::scripted(move || epoch);
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape);
     read_at(&ledger, epoch, 2 * GIB, 0);
-    let records = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(GIB).expect("a block")).blocks;
+    let records = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(GIB).expect("a block")).blocks;
     let pool = ledger.pool_block(crate::memory::ledger::PoolClass::HistoryState, std::num::NonZeroU64::new(16 * MIB).expect("a block")).blocks;
     let floor = ledger.change(|keeping| ledger.claim(&keeping.claims(), Need::BankFloor { bytes: GIB })).expect("the floor fits");
     ledger.change(|_| { let entry = &records; entry.take(&entry.change(), GIB, seismic::memory::Wiring::Pageable) }).expect("the pool backs the floor");
@@ -694,7 +694,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         domain.close_group().unwrap();
         let warm_idle = idle_cache(&domain);
         assert!(warm_idle > 0, "{backend:?}: warm class idles as GraphSlots");
-        let _ = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, warm_idle));
+        let _ = ledger.change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, warm_idle));
         assert!(
             !domain.idle_class.taken(),
             "{backend:?}: bank growth must never cannibalize warm GraphSlots"

@@ -24992,6 +24992,7 @@ mod tests {
             .expect("resolve_readout_vocab");
 
         let numerical_profile = crate::ResolvedNumericalProfile::standard();
+        let ledgers_scope = crate::memory::ledger::Ledgers::new();
         let mut rank_inits = Vec::with_capacity(2);
         for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
             staged.into_iter().zip(readout_vocabs)
@@ -25030,11 +25031,11 @@ mod tests {
                 Rc::new(device.clone()),
             )
             .expect("DeviceReader");
-            let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
                 &ledgers_scope,
                 &device,
                 std::sync::Arc::new(LoadShape::of(&execution_plan)),
+                rank as u32,
             ));
             let _owner = ledgers.changes().own();
             let pools =

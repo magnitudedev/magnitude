@@ -1197,11 +1197,10 @@ pub fn search_sharded_mesh(
             Rc::new(device.clone()),
         )
         .map_err(|e| platform_error(PlatformError::Memory(e)))?;
-        let rank_ledgers_scope = magnitude_executor::memory::ledger::Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
-            &rank_ledgers_scope,
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_for_rank(
             &device,
             Arc::new(LoadShape { stores: Vec::new() }),
+            rank as u32,
         ));
         let _ledger_owner = ledgers.changes().own();
         let room =
@@ -1492,11 +1491,10 @@ fn load_sharded_rank(
         Rc::new(device.clone()),
     )
     .map_err(|e| platform_error(PlatformError::Memory(e)))?;
-    let rank_ledgers_scope = magnitude_executor::memory::ledger::Ledgers::for_mesh_rank();
-    let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
-        &rank_ledgers_scope,
+    let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_for_rank(
         &device,
         Arc::new(LoadShape { stores: Vec::new() }),
+        rank as u32,
     ));
     let _ledger_owner = ledgers.changes().own();
     let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)

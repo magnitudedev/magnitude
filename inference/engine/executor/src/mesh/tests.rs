@@ -1329,6 +1329,7 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
         .expect("resolve_readout_vocab");
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let ledgers_scope = crate::memory::ledger::Ledgers::new();
     let mut rank_inits = Vec::with_capacity(2);
     for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -1367,11 +1368,11 @@ fn non_cuda_p2_sharded_mesh_executor_prefill_and_decode_matches_p1() {
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
             &ledgers_scope,
             &device,
             std::sync::Arc::new(LoadShape { stores: Vec::new() }),
+            rank as u32,
         ));
         let _owner = ledgers.changes().own();
         let pools =
@@ -1746,6 +1747,7 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
         .expect("resolve_readout_vocab");
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let ledgers_scope = crate::memory::ledger::Ledgers::new();
     let mut rank_inits = Vec::with_capacity(3);
     for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -1784,11 +1786,11 @@ fn non_cuda_p3_full_model_resident_dense_ffn_matches_p1() {
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
             &ledgers_scope,
             &device,
             std::sync::Arc::new(LoadShape { stores: Vec::new() }),
+            rank as u32,
         ));
         let _owner = ledgers.changes().own();
         let pools =
@@ -2347,6 +2349,7 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
     )
     .expect("resolve_readout_vocab");
 
+    let ledgers_scope = crate::memory::ledger::Ledgers::new();
     let mut rank_inits = Vec::with_capacity(2);
     for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -2391,11 +2394,11 @@ fn non_cuda_p2_sharded_vision_encode_and_overlay_matches_p1() {
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let ledgers_scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
             &ledgers_scope,
             &device,
             Arc::new(LoadShape { stores: Vec::new() }),
+            rank as u32,
         ));
         let _owner = ledgers.changes().own();
         let pools =
@@ -2753,6 +2756,7 @@ fn build_p2_cpu_sharded_executor(
         .expect("resolve_readout_vocab");
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let scope = crate::memory::ledger::Ledgers::new();
     let mut rank_inits = Vec::with_capacity(2);
     for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -2796,11 +2800,11 @@ fn build_p2_cpu_sharded_executor(
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
             &scope,
             &device,
             Arc::new(LoadShape { stores: Vec::new() }),
+            rank as u32,
         ));
         let _owner = ledgers.changes().own();
         let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
@@ -3839,6 +3843,7 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
     );
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let scope = crate::memory::ledger::Ledgers::new();
     let mut rank_inits = Vec::with_capacity(P);
     for ((rank, device, method, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -3896,11 +3901,11 @@ fn p4_sharded_dflash2_shared_output_prepare_bind_and_draft() {
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(crate::memory::ledger::DeviceLedgers::open_in(
+        let (ledgers, reading) = reader.read_opened(crate::memory::ledger::DeviceLedgers::open_in_rank(
             &scope,
             &device,
             Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+            rank as u32,
         ));
         let _own = ledgers.changes().own();
         let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
@@ -4869,6 +4874,7 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
         })
         .expect("resolve_readout_vocab");
 
+        let ledgers_scope = Ledgers::new();
         let mut rank_inits = Vec::with_capacity(p);
         for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
             staged.into_iter().zip(readout_vocabs)
@@ -4918,11 +4924,11 @@ fn inkling2_looped_nvfp4_mxfp8_expert_owned_p2_parity() {
                 Rc::new(device.clone()),
             )
             .expect("reader");
-            let ledgers_scope = Ledgers::for_mesh_rank();
-            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
                 &ledgers_scope,
                 &device,
                 Arc::new(LoadShape { stores: Vec::new() }),
+                rank as u32,
             ));
             let _owner = ledgers.changes().own();
             let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)
@@ -5515,6 +5521,7 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
         .expect("resolve_readout_vocab P=2");
 
     let numerical_profile = crate::ResolvedNumericalProfile::standard();
+    let scope = crate::memory::ledger::Ledgers::new();
     let mut rank_inits = Vec::with_capacity(P);
     for ((rank, device, method, base_draft, sharded_def, sharded_load), readout_vocab) in
         staged.into_iter().zip(readout_vocabs)
@@ -5570,11 +5577,11 @@ fn p2_sharded_dflash2_multi_token_prefill_speculative_decode_shared_workspace_an
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let scope = crate::memory::ledger::Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(crate::memory::ledger::DeviceLedgers::open_in(
+        let (ledgers, reading) = reader.read_opened(crate::memory::ledger::DeviceLedgers::open_in_rank(
             &scope,
             &device,
             Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+            rank as u32,
         ));
         let _own = ledgers.changes().own();
         let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan)

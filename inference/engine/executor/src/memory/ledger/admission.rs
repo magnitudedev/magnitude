@@ -10,7 +10,7 @@ use crate::operation::RequestId;
 
 use super::estimate::Read;
 use super::relief::ReliefBoundary;
-use super::state::{EntryId, State};
+use super::state::{EntryId, PoolKey, State};
 use super::view::Ledger;
 use super::vocabulary::{CacheKind, CommittedKind, Holding, PoolClass, Value};
 
@@ -142,11 +142,11 @@ impl State {
 
     /// Whether free room at `at` and the cache cover `bytes` more committed
     /// memory.
-    pub(super) fn covers(&self, at: Read, bytes: u64) -> Admit {
+    pub(super) fn covers(&self, at: Read, bytes: u64, rank: u32) -> Admit {
         if bytes == 0 {
             return Admit::Admit;
         }
-        let covered = self.estimate_at(at).free() + self.cache;
+        let covered = self.estimate_at(at, rank).free() + self.cache;
         match bytes.checked_sub(covered) {
             Some(over) if over > 0 => Admit::Refuse(Over { bytes: over }),
             _ => Admit::Admit,
@@ -154,10 +154,10 @@ impl State {
     }
 
     /// Free room at `at`; none asked of none.
-    pub(super) fn free(&self, at: Read, bytes: u64) -> u64 {
+    pub(super) fn free(&self, at: Read, bytes: u64, rank: u32) -> u64 {
         match bytes {
             0 => 0,
-            _ => self.estimate_at(at).free(),
+            _ => self.estimate_at(at, rank).free(),
         }
     }
 
@@ -168,11 +168,11 @@ impl State {
     /// process's own spends the room the bank's target leaves for others'
     /// rise: the bank owes what such a change took of it, and sheds it
     /// whatever the room's threshold says (`experts::derived::held_target`).
-    pub(super) fn free_for(&self, at: Read, holding: Holding, bytes: u64) -> u64 {
+    pub(super) fn free_for(&self, at: Read, holding: Holding, bytes: u64, rank: u32) -> u64 {
         if bytes == 0 {
             return 0;
         }
-        let estimate = self.estimate_at(at);
+        let estimate = self.estimate_at(at, rank);
         let free = match holding {
             Holding::Cache(CacheKind::Prefix | CacheKind::Bank | CacheKind::Table)
                 if estimate.is_elastic_immediate_store() =>
@@ -201,9 +201,9 @@ impl State {
         if matches!(holding, Holding::Pool(_)) {
             return;
         }
-        let lacks = self.estimate_at(folded.read).over_guarantee().min(took).min(self.cache);
+        let lacks = self.estimate_at(folded.read, 0).over_guarantee().min(took).min(self.cache);
         if lacks > 0 {
-            self.give(lacks, of, Some(holding));
+            self.give(lacks, of, Some(holding), 0);
         }
     }
 
@@ -212,29 +212,31 @@ impl State {
     /// guarantee, then cache in rank order, then (only once cache is gone)
     /// the guarantee's own room. Refused past the budget. Admitted at `at`
     /// ([`Self::reading`]).
-    pub(super) fn take(&mut self, at: Read, kind: CommittedKind, bytes: u64) -> Result<EntryId, Over> {
-        if let Admit::Refuse(over) = self.covers(at, bytes) {
+    pub(super) fn take(&mut self, at: Read, kind: CommittedKind, bytes: u64, rank: u32) -> Result<EntryId, Over> {
+        if let Admit::Refuse(over) = self.covers(at, bytes, rank) {
             return Err(over);
         }
-        let free = self.free(at, bytes);
-        let beside = self.free_for(at, Holding::Committed(kind), bytes);
+        let free = self.free(at, bytes, rank);
+        let beside = self.free_for(at, Holding::Committed(kind), bytes, rank);
         let holding = Holding::Committed(kind);
-        let same_pool = |class: PoolClass| holding.pooled() && holding.pool_class() == Some(class);
+        let target_key = holding.pooled().then(|| holding.pool_class_for_rank(rank).map(|c| PoolKey::of(c, rank))).flatten();
         let yieldable: u64 = self
             .held
-            .values()
-            .filter_map(|entry| match entry.holding {
+            .iter()
+            .filter_map(|(id, entry)| match entry.holding {
                 Holding::Cache(_) if entry.bytes > 0 => Some(entry.bytes),
-                Holding::Pool(class) if entry.bytes > 0 && same_pool(class) => Some(entry.bytes),
+                Holding::Pool(_) if entry.bytes > 0 && target_key.is_some() && self.entry_pool_key(*id, entry.holding) == target_key => {
+                    Some(entry.bytes)
+                }
                 _ => None,
             })
             .sum();
         if free.saturating_add(yieldable) < bytes {
             return Err(Over { bytes: bytes - free.saturating_add(yieldable) });
         }
-        let owed = self.give(bytes.saturating_sub(beside), |_| true, Some(holding)).saturating_sub(free - beside);
+        let owed = self.give(bytes.saturating_sub(beside), |_| true, Some(holding), rank).saturating_sub(free - beside);
         debug_assert_eq!(owed, 0, "yieldable cache check guarantees give covers the shortfall");
-        Ok(self.insert(holding, bytes))
+        Ok(self.insert_for_rank(holding, bytes, rank))
     }
 
     /// Yield up to `bytes` of the cache of the kinds `of` admits, in the one
@@ -247,14 +249,19 @@ impl State {
     /// they can only be reclaimed synchronously via their [`CacheReclaimer`]
     /// (`Pool::return_freed_sync`) so blocks physically drop to the driver
     /// before any claim is minted.
-    pub(super) fn give(&mut self, mut bytes: u64, of: impl Fn(CacheKind) -> bool, to: Option<Holding>) -> u64 {
-        let same_pool = |class: PoolClass| to.is_some_and(|to| to.pooled() && to.pool_class() == Some(class));
+    pub(super) fn give(&mut self, mut bytes: u64, of: impl Fn(CacheKind) -> bool, to: Option<Holding>, rank: u32) -> u64 {
+        let to_key = to.and_then(|to| to.pooled().then(|| to.pool_class_for_rank(rank).map(|c| PoolKey::of(c, rank))).flatten());
         let mut order: Vec<(Value, CacheKind, EntryId)> = self
             .held
             .iter()
             .filter_map(|(id, entry)| match entry.holding {
                 Holding::Cache(kind) if of(kind) && entry.bytes > 0 => Some((entry.value, kind, *id)),
-                Holding::Pool(class) if of(CacheKind::Spare) && entry.bytes > 0 && same_pool(class) => {
+                Holding::Pool(_)
+                    if of(CacheKind::Spare)
+                        && entry.bytes > 0
+                        && to_key.is_some()
+                        && self.entry_pool_key(*id, entry.holding) == to_key =>
+                {
                     Some((entry.value, CacheKind::Spare, *id))
                 }
                 _ => None,
@@ -268,8 +275,8 @@ impl State {
             let yields = self.held[&id].bytes.min(bytes);
             // A pooled holding takes the granules of its own class's pool
             // in place.
-            let target_class = self.entry_pool_class(id, self.held[&id].holding);
-            let within = to.is_some_and(|to| to.pooled() && to.pool_class().is_some() && to.pool_class() == target_class);
+            let target_key = self.entry_pool_key(id, self.held[&id].holding);
+            let within = to_key.is_some() && to_key == target_key;
             self.yields(id, yields, within, to.is_some());
             bytes -= yields;
         }
@@ -352,7 +359,7 @@ impl State {
     /// invoked on the owner thread while a flight is active.
     fn reclaim_candidates(
         &self,
-        own_pool: Option<PoolClass>,
+        own_pool: Option<PoolKey>,
         of: &impl Fn(CacheKind) -> bool,
         need_own_pool_flush: bool,
         exhausted: &BTreeSet<EntryId>,
@@ -364,11 +371,15 @@ impl State {
             .filter_map(|(id, entry)| {
                 let (kind, bytes, releasing) = match entry.holding {
                     Holding::Cache(ck) if of(ck) && entry.bytes > 0 => (ck, entry.bytes, 0),
-                    Holding::Pool(class) if Some(class) != own_pool && of(CacheKind::Spare) && (entry.bytes > 0 || entry.releasing > 0) => {
-                        (CacheKind::Spare, entry.bytes, entry.releasing)
-                    }
-                    Holding::Pool(class) if Some(class) == own_pool && entry.releasing > 0 && need_own_pool_flush => {
-                        (CacheKind::Spare, 0, entry.releasing)
+                    Holding::Pool(_) => {
+                        let key = self.entry_pool_key(*id, entry.holding);
+                        if key != own_pool && of(CacheKind::Spare) && (entry.bytes > 0 || entry.releasing > 0) {
+                            (CacheKind::Spare, entry.bytes, entry.releasing)
+                        } else if key == own_pool && entry.releasing > 0 && need_own_pool_flush {
+                            (CacheKind::Spare, 0, entry.releasing)
+                        } else {
+                            return None;
+                        }
                     }
                     _ => return None,
                 };
@@ -399,7 +410,8 @@ impl State {
     /// Yield up to `bytes` of [`Reclaim::Unbacked`] cache entries matching `of`
     /// (entries that hold no physical memory of their own). Returns any
     /// remaining bytes not covered by unbacked cache.
-    fn give_unbacked(&mut self, mut bytes: u64, of: &impl Fn(CacheKind) -> bool, to: Holding) -> u64 {
+    fn give_unbacked(&mut self, mut bytes: u64, of: &impl Fn(CacheKind) -> bool, to: Holding, rank: u32) -> u64 {
+        let to_key = to.pooled().then(|| to.pool_class_for_rank(rank).map(|c| PoolKey::of(c, rank))).flatten();
         let mut order: Vec<(Value, CacheKind, EntryId)> = self
             .held
             .iter()
@@ -414,28 +426,28 @@ impl State {
                 break;
             }
             let yields = self.held[&id].bytes.min(bytes);
-            let target_class = self.entry_pool_class(id, self.held[&id].holding);
-            let within = to.pooled() && to.pool_class().is_some() && to.pool_class() == target_class;
+            let target_key = self.entry_pool_key(id, self.held[&id].holding);
+            let within = to_key.is_some() && to_key == target_key;
             self.yields(id, yields, within, true);
             bytes -= yields;
         }
         bytes
     }
 
-    /// Exact logical shortfall `State::entry_take` will check on `class`'s
+    /// Exact logical shortfall `State::entry_take` will check on `key`'s
     /// pool entry for an allocation of `alloc_bytes` (already a sum of whole
     /// physical block charges).
-    pub(super) fn pool_shortfall_for_alloc(&self, class: PoolClass, alloc_bytes: u64) -> u64 {
+    pub(super) fn pool_shortfall_for_alloc(&self, key: PoolKey, alloc_bytes: u64) -> u64 {
         if alloc_bytes == 0 {
             return 0;
         }
-        match self.pool(class) {
+        match self.pool(key) {
             Some(pool) => {
                 let entry = self.held[&pool.entry];
                 let allocated = entry.allocated.checked_add(alloc_bytes).expect("a store's bytes fit u64");
-                self.spare_at(class, allocated) - entry.bytes
+                self.spare_at(key, allocated) - entry.bytes
             }
-            None => self.spare_at(class, alloc_bytes),
+            None => self.spare_at(key, alloc_bytes),
         }
     }
 
@@ -446,21 +458,25 @@ impl State {
     fn try_admit<F: Fn(CacheKind) -> bool>(
         &mut self,
         store: &seismic::StoreIdentity,
+        rank: u32,
         policy: &AdmitPolicy<F>,
         exhausted: &BTreeSet<EntryId>,
         reclaimed: u64,
         boundary: ReliefBoundary,
     ) -> ReclaimStep<Result<EntryId, Short>> {
         let read = self.reading(store, policy.at);
-        let estimate = self.estimate_at(read);
+        let estimate = self.estimate_at(read, rank);
         let holding = Holding::Committed(policy.kind);
         let own_pool = if policy.recurrent_bytes == policy.bytes && policy.recurrent_bytes > 0 {
-            Some(PoolClass::RecurrentState)
+            Some(PoolKey::RecurrentState(rank))
         } else {
-            holding.pool_class().filter(|_| holding.pooled())
+            holding
+                .pooled()
+                .then(|| holding.pool_class_for_rank(rank).map(|class| PoolKey::of(class, rank)))
+                .flatten()
         };
         // With `HistoryState` and `RecurrentState` tracked in separate pool
-        // slots, `spare_of(class)` holds only genuine free granules of `class`.
+        // slots, `spare_of(key)` holds only genuine free granules of `key`.
         // When `exact_alloc` is `Some`, `policy.bytes` is already the net
         // shortfall beyond existing pooled holdings for an exact new physical
         // block allocation (`reserve_pool_alloc`), so existing spare does not
@@ -469,27 +485,27 @@ impl State {
             0
         } else if policy.recurrent_bytes > 0 {
             let history_part = policy.bytes.saturating_sub(policy.recurrent_bytes);
-            self.spare_of(PoolClass::HistoryState).min(history_part)
-                + self.spare_of(PoolClass::RecurrentState).min(policy.recurrent_bytes)
+            self.spare_of(PoolKey::HistoryState(rank)).min(history_part)
+                + self.spare_of(PoolKey::RecurrentState(rank)).min(policy.recurrent_bytes)
         } else {
-            own_pool.map_or(0, |class| self.spare_of(class))
+            own_pool.map_or(0, |key| self.spare_of(key))
         };
         let external = policy.bytes.saturating_sub(own_spare);
         if external == 0 {
-            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes)));
+            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes, rank)));
         }
         let alloc_needed = match policy.exact_alloc {
             Some(exact) => exact,
             None => match holding {
                 // State pools (`HistoryState` / `RecurrentState`) grow in their
                 // own `pool.block` increments when `exact_alloc` is omitted.
-                // `PoolClass::Records` sums whole physical blocks across
+                // `PoolClass::Records(_)` sums whole physical blocks across
                 // heterogeneous expert quant pools (`ExpertBankPlan::resident_charge`),
                 // so its `external` demand is already exact — rounding it up to
                 // one representative `pool.block` fabricates phantom headroom
                 // inflation and strands bank growth below `bank_budget()`.
                 Holding::Committed(CommittedKind::Backing(class)) if class.is_state() => {
-                    match self.pool(class) {
+                    match self.pool(PoolKey::of(class, rank)) {
                         Some(pool) => external.div_ceil(pool.block.get()).saturating_mul(pool.block.get()),
                         None => external,
                     }
@@ -557,7 +573,7 @@ impl State {
         let need_reclaim = need_room.max(need_alloc);
 
         if need_reclaim == 0 {
-            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes)));
+            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes, rank)));
         }
 
         if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
@@ -576,13 +592,13 @@ impl State {
             self.waiting = true;
             return ReclaimStep::Done(Err(Over { bytes: need_alloc }.of(store, policy.bytes)));
         }
-        let owed = self.give_unbacked(need_room, &policy.of, holding);
+        let owed = self.give_unbacked(need_room, &policy.of, holding, rank);
         let short = if policy.allow_guarantee { owed.saturating_sub(free - beside) } else { owed };
         if short > 0 {
             self.waiting = true;
             return ReclaimStep::Done(Err(Over { bytes: short }.of(store, policy.bytes)));
         }
-        ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes)))
+        ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes, rank)))
     }
 }
 
@@ -590,8 +606,9 @@ impl Ledger {
     /// Register `reclaimer` for the store's granule pool of `class`, owned for
     /// the pool's lifetime and stored as [`Reclaim::Backed`].
     pub(super) fn register_pool_reclaimer(&self, class: PoolClass, reclaimer: Arc<dyn CacheReclaimer>) {
+        let key = PoolKey::of(class, self.rank);
         let mut state = self.state();
-        if let Some(pool) = state.pool_mut(class) {
+        if let Some(pool) = state.pool_mut(key) {
             let entry = pool.entry;
             let weak = Arc::downgrade(&reclaimer);
             pool.reclaimer = Some(reclaimer);
@@ -657,7 +674,7 @@ impl Ledger {
     /// committed entry under the lock.
     pub(super) fn admit_or_reclaim<F: Fn(CacheKind) -> bool>(&self, policy: AdmitPolicy<F>) -> Result<EntryId, Short> {
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
-            state.try_admit(&self.store.identity, &policy, exhausted, reclaimed, boundary)
+            state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary)
         })
     }
 
@@ -668,8 +685,9 @@ impl Ledger {
     /// cover part or all of `alloc_bytes`.
     pub(super) fn reserve_pool_alloc(&self, class: PoolClass, alloc_bytes: u64) -> Result<Option<EntryId>, Short> {
         let kind = CommittedKind::Backing(class);
+        let key = PoolKey::of(class, self.rank);
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
-            let shortfall = state.pool_shortfall_for_alloc(class, alloc_bytes);
+            let shortfall = state.pool_shortfall_for_alloc(key, alloc_bytes);
             if shortfall > 0 {
                 let policy = AdmitPolicy {
                     at: None,
@@ -682,14 +700,14 @@ impl Ledger {
                     within_boundary: false,
                     allow_guarantee: true,
                 };
-                return match state.try_admit(&self.store.identity, &policy, exhausted, reclaimed, boundary) {
+                return match state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary) {
                     ReclaimStep::Done(Ok(id)) => ReclaimStep::Done(Ok(Some(id))),
                     ReclaimStep::Done(Err(short)) => ReclaimStep::Done(Err(short)),
                     ReclaimStep::Reclaim { id, reclaimer, need } => ReclaimStep::Reclaim { id, reclaimer, need },
                 };
             }
             let read = state.reading(&self.store.identity, None);
-            let estimate = state.estimate_at(read);
+            let estimate = state.estimate_at(read, self.rank);
             let need_alloc = estimate
                 .allocated()
                 .saturating_add(estimate.credited())
@@ -698,7 +716,7 @@ impl Ledger {
             if need_alloc == 0 {
                 return ReclaimStep::Done(Ok(None));
             }
-            let candidates = state.reclaim_candidates(Some(class), &|_| true, true, exhausted, boundary);
+            let candidates = state.reclaim_candidates(Some(key), &|_| true, true, exhausted, boundary);
             if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
                 CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
                 CandidateReclaim::Unbacked => None,
@@ -744,9 +762,12 @@ impl Ledger {
         let yielding = |ck: CacheKind| matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table | CacheKind::Bank);
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
             let read = state.reading(&self.store.identity, None);
-            let estimate = state.estimate_at(read);
+            let estimate = state.estimate_at(read, self.rank);
             let holding = Holding::Committed(kind);
-            let free = state.free_for(read, holding, most).saturating_add(reclaimed).min(state.free(read, most));
+            let free = state
+                .free_for(read, holding, most, self.rank)
+                .saturating_add(reclaimed)
+                .min(state.free(read, most, self.rank));
             let candidates = state.reclaim_candidates(None, &yielding, false, exhausted, boundary);
             let reclaimable_room: u64 = candidates.iter().map(|c| c.bytes).sum();
             let reclaimable_shed: u64 = candidates.iter().map(|c| c.releasing).sum::<u64>().min(estimate.shed());
@@ -763,14 +784,14 @@ impl Ledger {
             let units = most.min(cover / unit.get());
             let bytes = units * unit.get();
             if bytes == 0 {
-                return ReclaimStep::Done((state.insert(holding, 0), 0));
+                return ReclaimStep::Done((state.insert_for_rank(holding, 0, self.rank), 0));
             }
             let budget = estimate.budget();
             let need_held = estimate.held_now().saturating_add(bytes).saturating_sub(budget);
             let need_alloc = estimate.allocated().saturating_add(estimate.credited()).saturating_add(bytes).saturating_sub(budget);
             let need_reclaim = bytes.saturating_sub(free).max(need_held).max(need_alloc);
             if need_reclaim == 0 {
-                return ReclaimStep::Done((state.insert(holding, bytes), units));
+                return ReclaimStep::Done((state.insert_for_rank(holding, bytes, self.rank), units));
             }
             if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
                 CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
@@ -782,9 +803,9 @@ impl Ledger {
             // unbacked room and physical `allocatable` actually cover.
             let physical_units = most.min(free.saturating_add(unbacked_room).min(estimate.allocatable()) / unit.get());
             let physical_bytes = physical_units * unit.get();
-            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding);
+            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding, self.rank);
             assert_eq!(owed, 0, "free and unbacked cache cover the units counted from them");
-            ReclaimStep::Done((state.insert(holding, physical_bytes), physical_units))
+            ReclaimStep::Done((state.insert_for_rank(holding, physical_bytes, self.rank), physical_units))
         })
     }
 
@@ -830,7 +851,7 @@ impl Ledger {
                     within_boundary: true,
                     allow_guarantee: false,
                 };
-                match state.try_admit(&self.store.identity, &policy, exhausted, reclaimed, boundary) {
+                match state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary) {
                     ReclaimStep::Reclaim { id, reclaimer, need } => {
                         return ReclaimStep::Reclaim { id, reclaimer, need };
                     }
@@ -848,7 +869,7 @@ impl Ledger {
                     state.resize_split(into, has + drawn, has_rec + drawn_rec);
                     into
                 }
-                None => state.insert_split(Holding::Committed(kind), drawn, drawn_rec),
+                None => state.insert_split(Holding::Committed(kind), drawn, drawn_rec, self.rank),
             };
             if let Some(beside) = beside {
                 state.merge(beside, id);

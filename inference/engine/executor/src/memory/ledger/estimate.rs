@@ -1260,16 +1260,18 @@ impl Estimate {
 }
 
 impl State {
-    /// The estimate of the store now; none before its first reading.
-    pub(super) fn estimate(&self) -> Option<Estimate> {
-        self.folded.map(|folded| self.estimate_at(folded.read))
+    /// The estimate of the store now for mesh `rank`; none before its first reading.
+    pub(super) fn estimate(&self, rank: u32) -> Option<Estimate> {
+        self.folded.map(|folded| self.estimate_at(folded.read, rank))
     }
 
     /// The estimate of the store at `read`'s OS figures with what the
     /// process holds now: the latest reading's ([`Self::estimate`]), or
     /// one a load holds ([`DeviceReading::room_after`]), every holding
-    /// since counted.
-    pub(super) fn estimate_at(&self, read: Read) -> Estimate {
+    /// since counted. `bank_spare` reports ONLY `PoolClass::Records(rank)`'s
+    /// free granules so peer ranks sharing `HostRam` never count each other's
+    /// records-pool spare granules as their own in-place spare.
+    pub(super) fn estimate_at(&self, read: Read, rank: u32) -> Estimate {
         Estimate {
             read,
             committed: self.committed,
@@ -1278,7 +1280,7 @@ impl State {
             releasing: self.releasing,
             shed: self.releasing - self.taken,
             cache_of: self.cache_of,
-            bank_spare: self.spare_of(super::vocabulary::PoolClass::Records),
+            bank_spare: self.spare_of(super::state::PoolKey::Records(rank)),
             bank_value: self.bank_value(),
             graph_slots_yield_to_bank: self.graph_slots_yield_to_bank(),
             prefix_yields_to_bank: self.prefix_yields_to_bank(),
@@ -1304,9 +1306,9 @@ impl State {
             .unwrap_or_else(|| panic!("invariant violated: {store:?} admits before its first reading"))
     }
 
-    /// The estimate at the latest reading ([`Self::reading`]).
-    pub(super) fn judged(&self, store: &seismic::StoreIdentity) -> Estimate {
-        self.estimate_at(self.reading(store, None))
+    /// The estimate at the latest reading ([`Self::reading`]) for mesh `rank`.
+    pub(super) fn judged(&self, store: &seismic::StoreIdentity, rank: u32) -> Estimate {
+        self.estimate_at(self.reading(store, None), rank)
     }
 
     /// Fold in `reading`, sampled at `at` (§4.1-4.3), `events`, the OS's
@@ -1586,7 +1588,7 @@ impl State {
             grows,
         };
         self.folded = Some(FoldedReading { read, wired_others, answered: prev.and_then(|before| before.answered) });
-        let estimate = self.estimate_at(read);
+        let estimate = self.estimate_at(read, 0);
         let cause = shortage::cause(&estimate, self.boundary.harmed(), self.boundary.pressed());
         // Only a floor shortfall unloads: its persistence alone is kept,
         // so a rise, harm or pressure that stood before it never makes it

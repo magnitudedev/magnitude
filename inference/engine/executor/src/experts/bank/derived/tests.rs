@@ -140,7 +140,7 @@ fn a_load_imports_what_its_first_reading_keeps() {
     let now = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
     let scope = Ledgers::new();
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(LoadShape { stores: Vec::new() }));
-    let _pool = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(SLOT).unwrap()).blocks;
+    let _pool = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(SLOT).unwrap()).blocks;
     let (start, others, beside) = (Instant::now(), 40 * GB, 7 * GB);
     // The OS shows free what neither other programs nor the load's
     // allocations hold.
@@ -201,7 +201,7 @@ fn host_tier_target_clamps_to_post_domain_host_ram_supply() {
     let now = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
     let scope = Ledgers::new();
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(LoadShape { stores: Vec::new() }));
-    let _pool = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(HOST_SLOT).unwrap()).blocks;
+    let _pool = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(HOST_SLOT).unwrap()).blocks;
     let start = Instant::now();
     let host_charge = |slots: u64| HOST_FLOOR + slots * HOST_SLOT;
     let host_shape = BankShape::new(HOST_SLOT, 0, PLANNED_HOST_SLOTS, PLANNED_HOST_SLOTS);
@@ -296,7 +296,7 @@ fn pinned_host_budget_clamping_and_per_slot_guard_agree_on_64g_linux_container()
 
     let scope = Ledgers::new();
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
-    let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(HOST_SLOT).unwrap());
+    let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(HOST_SLOT).unwrap());
     ledger.read(ledger.sampled(t0), Reading::host(&sample));
 
     // Claim and allocate the 3 GiB committed host floor.
@@ -387,7 +387,7 @@ fn head_upload_reserve_prevents_host_tier_from_starving_drafter_upload() {
 
     let scope = Ledgers::new();
     let host = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
-    let _pool = host.pool_block(PoolClass::Records, NonZeroU64::new(HOST_SLOT).unwrap());
+    let _pool = host.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(HOST_SLOT).unwrap());
     host.read(host.sampled(t0), Reading::host(&sample));
 
     // Commit the host tier's floor (landing reserve) and reserve `HEAD_UPLOAD_PEAK`
@@ -452,7 +452,7 @@ fn tight_ram_swapless_cma_host_clamps_and_guards_host_tier_below_oom() {
 
     let scope = Ledgers::new();
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
-    let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap());
+    let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap());
 
     // Post-warmup on cliqa-r3-cuda AFTER excluding 2.49 GiB CMA and reserving
     // 2.58 GiB swapless host floor (instead of the old 24.96 GB raw supply):
@@ -569,7 +569,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
     let (ledgers, _init) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
         .read_granted(&Sample::scripted(scope.changes(), init_sample), DeviceGrant::Host);
     let ledger = ledgers.device().clone();
-    let _records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let _records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
     let _state_pool = ledger.pool_block(PoolClass::HistoryState, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let mut tick = 1u32;
@@ -743,7 +743,7 @@ fn uma_guarantee_pulse_never_oscillates_bank_slots() {
     let (ledgers, _) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
         .read_granted(&Sample::scripted(scope.changes(), init), DeviceGrant::Wired { working_set: WORKING_SET, left: None });
     let ledger = ledgers.device().clone();
-    let records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let base_claim = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, committed_bytes))
@@ -918,7 +918,7 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
     let (ledgers, _) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
         .read_granted(&Sample::scripted(scope.changes(), sample_at(start, init_supply)), DeviceGrant::Host);
     let ledger = ledgers.device().clone();
-    let records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let base_claim = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, committed_bytes))
@@ -1083,7 +1083,7 @@ fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
     let (ledgers, _) = DeviceLedgers::unified_in(&scope, shape)
         .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     let ledger = ledgers.device().clone();
-    let _records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let _records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let bank_shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
 
@@ -1219,7 +1219,7 @@ fn linux_uma_bank_guard_reserves_unallocated_prefill_without_double_counting() {
         .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     let ledger = ledgers.device().clone();
     let bank_shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
-    let _records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let _records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
     let committed = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, committed_bytes))
         .expect("committed fits");
@@ -1394,7 +1394,7 @@ fn unwired_uma_single_owner_admission_420_to_421_with_shortlist_graph_yield_and_
         .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     let ledger = ledgers.device().clone();
     let bank_shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
-    let _records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let _records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     // Backed target weights + 420 bank slots, PLUS an outstanding UNBACKED
     // `head_upload_reserve` (including the 186 MB `DraftOutput` shortlist)
@@ -1565,7 +1565,7 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
         .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     let ledger = ledgers.device().clone();
     let bank_shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
-    let _records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let _records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let target_committed = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, committed_target))
@@ -1598,7 +1598,7 @@ fn unwired_uma_guard_credits_own_claim_without_hiding_competing_unbacked() {
 
     // `served::grow` reserves the unbacked 1-block growth claim before backing begins.
     let growth_claim = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, SLOT_BYTES))
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, SLOT_BYTES))
         .expect("served::grow reserves 1-block growth claim");
     let s_guard = mk_sample(start + Duration::from_secs(2), one_block_free as i64);
     let est_claimed = ledger.estimate();
@@ -1700,7 +1700,7 @@ fn unwired_uma_binding_cap_reserves_unallocated_prefill_under_abundant_supply() 
         .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     let ledger = ledgers.device().clone();
     let bank_shape = BankShape::new(POOL_BLOCK, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
-    let _records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let _records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let target_committed = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, committed_target))
@@ -1852,7 +1852,7 @@ fn unwired_uma_settlement_room_counts_records_spare_once_and_survives_critical_t
     let (ledgers, _) = DeviceLedgers::unified_in(&scope, shape)
         .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     let ledger = ledgers.device().clone();
-    let pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SPARE_BLOCK).unwrap());
+    let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SPARE_BLOCK).unwrap());
     // Back one 2 MiB Records block directly via the pool's entry so it sits
     // spare in `PoolClass::Records` (`bank_spare == SPARE_BLOCK` and already
     // counted in `self.cache()`).
@@ -1959,7 +1959,7 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         let (ledgers, _) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
             .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
         let ledger = ledgers.device().clone();
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap());
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap());
         ledgers.read_granted(
             &Sample::scripted(scope.changes(), mk_sample(start + Duration::from_millis(500), free_below as i64)),
             DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 },
@@ -2019,7 +2019,7 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         let (ledgers, _) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
             .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
         let ledger = ledgers.device().clone();
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap());
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap());
         let preclaimed_floor = ledger
             .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, FLOOR_RECORDS))
             .expect("preclaimed floor fits");
@@ -2058,7 +2058,7 @@ fn unwired_uma_import_slots_with_demand_prices_tables_and_layout_for_deferred_an
         let (ledgers, _) = DeviceLedgers::unified_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
             .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
         let ledger = ledgers.device().clone();
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap());
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap());
         ledgers.read_granted(
             &Sample::scripted(scope.changes(), mk_sample(start + Duration::from_millis(500), free_for_105 as i64)),
             DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 },
@@ -2194,7 +2194,7 @@ fn discrete_and_wired_stores_do_not_withhold_prefill_idle_class_and_match_bank_g
         };
         let (ledgers, _) = unread.read_granted(&s0, import_grant);
         let ledger = ledgers.device().clone();
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap());
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap());
 
         let committed = ledger
             .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED_BYTES))
@@ -2333,7 +2333,7 @@ fn discrete_pressure_bank_shrinks_against_bank_budget_without_oscillation() {
     let (ledgers, _) = DeviceLedgers::discrete_in(&scope, std::sync::Arc::new(LoadShape { stores: Vec::new() }))
         .read_granted(&Sample::scripted(scope.changes(), host_at(start)), grant_with_free(VRAM));
     let ledger = ledgers.device().clone();
-    let records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let records_pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let committed = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED))
@@ -2503,7 +2503,7 @@ fn parked_drafter_device_reserve_blocks_blind_bank_growth_without_shrinking_held
     let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape).read_granted(&s0, own_grant(3300 * MIB));
     let _pool = ledgers
         .device()
-        .pool_block(PoolClass::Records, NonZeroU64::new(SLOT_BYTES).unwrap());
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT_BYTES).unwrap());
     let bank_shape = BankShape::new(SLOT_BYTES, FLOOR_SLOTS, CEILING_SLOTS, CEILING_SLOTS);
     let charge = |slots: u64| slots * SLOT_BYTES;
 
@@ -2619,7 +2619,7 @@ fn linked_host_tier_derive_reserves_prefill_host_headroom_and_shrinks_on_heap_ex
     let (ledgers, _) = DeviceLedgers::discrete_in(&scope, shape).read_granted(&s0, own_grant);
     let _host_pool = ledgers
         .host()
-        .pool_block(PoolClass::Records, NonZeroU64::new(HOST_SLOT).unwrap());
+        .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(HOST_SLOT).unwrap());
     let at1 = start + Duration::from_secs(1);
     ledgers.read_granted(&Sample::scripted(scope.changes(), host_sample(at1)), own_grant);
 

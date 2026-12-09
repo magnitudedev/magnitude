@@ -300,7 +300,7 @@ impl Machine {
         let clock = now.clone();
         let scope = Ledgers::scripted(move || *clock.lock().expect("the clock"));
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, super::tests::shape());
-        let pool = ledger.pool_block(PoolClass::Records, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
+        let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
         let state = ledger.pool_block(PoolClass::HistoryState, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
         let wiring = match os.wired {
             Some(_) => Wiring::Wired,

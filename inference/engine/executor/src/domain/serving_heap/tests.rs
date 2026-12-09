@@ -1207,7 +1207,7 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
 
     let scope = Ledgers::new();
     let host = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
-    let _pool = host.pool_block(PoolClass::Records, NonZeroU64::new(BLOCK).unwrap());
+    let _pool = host.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(BLOCK).unwrap());
 
     // Opening read before model load / warm-up.
     let t0 = Instant::now();
@@ -3034,7 +3034,7 @@ fn growth_releases_idle_class_ignores_state_pool_spare() {
     let (device, _host) = discrete_ledgers(t0);
     let mib = 1u64 << 20;
     let _state_pool = device.pool_block(PoolClass::HistoryState, std::num::NonZeroU64::new(16 * mib).unwrap());
-    let _records_pool = device.pool_block(PoolClass::Records, std::num::NonZeroU64::new(16 * mib).unwrap());
+    let _records_pool = device.pool_block(PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(16 * mib).unwrap());
     device.read(device.sampled(t0 + Duration::from_millis(10)), Reading::device(256 * mib, 256 * mib, NO_LAG));
     device.read(device.sampled(t0 + Duration::from_millis(20)), Reading::device(256 * mib, 256 * mib, NO_LAG));
 

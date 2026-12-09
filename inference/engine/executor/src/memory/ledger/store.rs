@@ -56,14 +56,6 @@ impl Ledgers {
         PROCESS.get_or_init(|| Ledgers::of(Changes::default(), Arc::new(SystemFootprints)))
     }
 
-    /// An isolated per-rank ledger scope for a multi-GPU mesh rank loaded in
-    /// the same process, so each rank's device-owned host-tier pool charges
-    /// cleanly against its own device without colliding on the shared `HostRam`
-    /// `Records` pool slot.
-    pub fn for_mesh_rank() -> Self {
-        Self::of(Changes::default(), Arc::new(SystemFootprints))
-    }
-
     /// The ledger in this scope of each of `stores`, as Seismic charges
     /// it: what a device opens charging, the stores it reaches
     /// ([`seismic::Devices::reached_stores`], [`seismic::Devices::open_in`]).
@@ -88,6 +80,14 @@ impl Ledgers {
     /// ([`Self::stores`]) or inside ledgers not yet read
     /// ([`UnreadLedgers`]).
     fn view(&self, store: seismic::StoreIdentity, shape: Arc<LoadShape>) -> Ledger {
+        self.view_rank(store, shape, 0)
+    }
+
+    /// Like [`Self::view`], tagging the returned view with mesh `rank` so its
+    /// records pool uses `PoolClass::Records(rank)` on a shared `HostRam`
+    /// store while sharing aggregate accounting, budget, and cross-rank
+    /// reclaim with every other rank in `self`.
+    fn view_rank(&self, store: seismic::StoreIdentity, shape: Arc<LoadShape>, rank: u32) -> Ledger {
         let mut stores = self.stores.lock().expect("ledger scope lock poisoned");
         let found = stores.get(&store).and_then(Weak::upgrade);
         let store = found.unwrap_or_else(|| {
@@ -101,7 +101,7 @@ impl Ledgers {
             stores.insert(store, Arc::downgrade(&made));
             made
         });
-        Ledger { store, shape }
+        Ledger { store, shape, rank }
     }
 }
 
@@ -179,7 +179,14 @@ impl DeviceLedgers {
     /// The ledgers `device` reaches in the process's scope, as a load of
     /// `shape` sees them, before their first reading.
     pub fn open(device: &seismic::Device, shape: Arc<LoadShape>) -> UnreadLedgers {
-        Self::open_in(Ledgers::process(), device, shape)
+        Self::open_for_rank(device, shape, 0)
+    }
+
+    /// The ledgers `device` reaches in the process's scope for mesh `rank`,
+    /// sharing the process-wide `HostRam` store and `Changes` coordinator
+    /// across all ranks while isolating each rank's `PoolClass::Records(rank)`.
+    pub fn open_for_rank(device: &seismic::Device, shape: Arc<LoadShape>, rank: u32) -> UnreadLedgers {
+        Self::open_in_rank(Ledgers::process(), device, shape, rank)
     }
 
     /// The ledgers `device` reaches in `scope`: a test's own, so tests
@@ -189,12 +196,23 @@ impl DeviceLedgers {
     /// Where `device`'s own memory is a store apart from host RAM and its
     /// access path carries no device grant ([`seismic::GrantKind`]).
     pub fn open_in(scope: &Ledgers, device: &seismic::Device, shape: Arc<LoadShape>) -> UnreadLedgers {
-        let view = |contract, shape| scope.view(placed_store(device.topology(), device.info(), contract), shape);
+        Self::open_in_rank(scope, device, shape, 0)
+    }
+
+    /// The ledgers `device` reaches in `scope` for mesh `rank`, sharing
+    /// `scope`'s `HostRam` store and `Changes` coordinator across all ranks
+    /// while assigning this rank's records pool to `PoolClass::Records(rank)`.
+    ///
+    /// # Panics
+    /// Where `device`'s own memory is a store apart from host RAM and its
+    /// access path carries no device grant ([`seismic::GrantKind`]).
+    pub fn open_in_rank(scope: &Ledgers, device: &seismic::Device, shape: Arc<LoadShape>, rank: u32) -> UnreadLedgers {
+        let view = |contract, shape| scope.view_rank(placed_store(device.topology(), device.info(), contract), shape, rank);
         let device_ledger = view(seismic::Contract::DeviceOnly, shape.clone());
         let host_ledger = view(seismic::Contract::Shared, shape.clone());
         let reached_host = (Arc::ptr_eq(&device_ledger.store, &host_ledger.store)
             && device_ledger.store.identity != seismic::StoreIdentity::HostRam)
-            .then(|| scope.view(seismic::StoreIdentity::HostRam, shape));
+            .then(|| scope.view_rank(seismic::StoreIdentity::HostRam, shape, rank));
         let ledgers = Self { device: device_ledger, host: host_ledger, reached_host };
         if !Arc::ptr_eq(&ledgers.device.store, &ledgers.host.store) {
             let path = device
@@ -218,7 +236,7 @@ impl DeviceLedgers {
     /// These ledgers as a load of `shape` sees them: the same stores, read
     /// as these are.
     pub fn shaped(&self, shape: Arc<LoadShape>) -> Self {
-        let view = |ledger: &Ledger| Ledger { store: ledger.store.clone(), shape: shape.clone() };
+        let view = |ledger: &Ledger| Ledger { store: ledger.store.clone(), shape: shape.clone(), rank: ledger.rank };
         Self {
             device: view(&self.device),
             host: view(&self.host),
@@ -241,6 +259,7 @@ impl DeviceLedgers {
                 footprints: self.device.store.footprints.clone(),
             }),
             shape: self.host.shape.clone(),
+            rank: self.host.rank,
         };
         let at = std::time::Instant::now();
         host.read(
@@ -598,8 +617,22 @@ impl DeviceLedgers {
     /// opening a hardware device.
     #[cfg(any(test, feature = "fixtures"))]
     pub fn discrete_in(scope: &Ledgers, shape: Arc<LoadShape>) -> UnreadLedgers {
-        let device = scope.view(seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0; 16])), shape.clone());
-        let host = scope.view(seismic::StoreIdentity::HostRam, shape);
+        Self::discrete_in_rank(scope, shape, 0)
+    }
+
+    /// Like [`Self::discrete_in`], opening a distinct discrete device store
+    /// per `rank` while sharing `scope`'s single `HostRam` store and `Changes`
+    /// coordinator across ranks.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn discrete_in_rank(scope: &Ledgers, shape: Arc<LoadShape>, rank: u32) -> UnreadLedgers {
+        let mut uuid = [0u8; 16];
+        uuid[0..4].copy_from_slice(&rank.to_le_bytes());
+        let device = scope.view_rank(
+            seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid(uuid)),
+            shape.clone(),
+            rank,
+        );
+        let host = scope.view_rank(seismic::StoreIdentity::HostRam, shape, rank);
         UnreadLedgers(Self { device, host, reached_host: None })
     }
 
@@ -724,7 +757,8 @@ impl DeviceLedgers {
         contract: seismic::Contract,
         granules: &[u64],
     ) -> Result<Vec<seismic::Pool>, OpenPoolError> {
-        self.open_pools_at(reading, device, contract, PoolClass::Records, granules, device.native_allocations())
+        let class = self.of_contract(device, contract).records_class();
+        self.open_pools_at(reading, device, contract, class, granules, device.native_allocations())
     }
 
     /// Open one or more granule pools of `class` in the store `device` places
@@ -1197,8 +1231,8 @@ impl Held {
             Some(claim) => claim.split_backing(bytes),
             None => {
                 assert_eq!(bytes, 0, "invariant violated: a backing split from an allocation claiming nothing in {:?}", ledger.store.identity);
-                let kind = CommittedKind::Backing(PoolClass::Records);
-                let id = ledger.state().insert(Holding::Committed(kind), 0);
+                let kind = CommittedKind::Backing(ledger.records_class());
+                let id = ledger.state().insert_for_rank(Holding::Committed(kind), 0, ledger.rank);
                 Claim::held(ledger.clone(), id, kind)
             }
         }
@@ -1267,7 +1301,7 @@ impl Recorded {
                     CommittedKind::Load
                         | CommittedKind::Arena
                         | CommittedKind::StateTables
-                        | CommittedKind::Backing(PoolClass::Records)
+                        | CommittedKind::Backing(PoolClass::Records(_))
                 ),
                 "invariant violated: a load records only its own, its arena's, its state tables' and its record backings' allocations, not {:?}",
                 claim.kind()
@@ -1308,12 +1342,15 @@ impl Recorded {
             .iter()
             .find(|recorded| recorded.claim.ledger().store.identity == *store)
             .map(|recorded| recorded.claim.ledger().clone());
-        for source in [CommittedKind::Backing(PoolClass::Records), CommittedKind::Load] {
-            for recorded in self
-                .claims
-                .iter()
-                .filter(|recorded| recorded.claim.kind() == source && recorded.claim.ledger().store.identity == *store)
-            {
+        for is_backing in [true, false] {
+            for recorded in self.claims.iter().filter(|recorded| {
+                let kind_matches = if is_backing {
+                    matches!(recorded.claim.kind(), CommittedKind::Backing(PoolClass::Records(_)))
+                } else {
+                    recorded.claim.kind() == CommittedKind::Load
+                };
+                kind_matches && recorded.claim.ledger().store.identity == *store
+            }) {
                 let claim = &recorded.claim;
                 let mut state = claim.ledger().state();
                 let entry = *state.entry(claim.id());
@@ -1325,9 +1362,9 @@ impl Recorded {
         }
         assert_eq!(left, 0, "invariant violated: a holding carves {bytes} bytes of a load's unallocated bytes in {store:?}");
         self.claims
-            .retain(|recorded| !(recorded.claim.kind() == CommittedKind::Backing(PoolClass::Records) && recorded.claim.bytes() == 0));
+            .retain(|recorded| !(matches!(recorded.claim.kind(), CommittedKind::Backing(PoolClass::Records(_))) && recorded.claim.bytes() == 0));
         let ledger = ledger.unwrap_or_else(|| panic!("invariant violated: a load records nothing in {store:?}"));
-        let id = ledger.state().insert(Holding::Committed(kind), bytes);
+        let id = ledger.state().insert_for_rank(Holding::Committed(kind), bytes, ledger.rank);
         Claim::held(ledger, id, kind)
     }
 

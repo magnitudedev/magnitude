@@ -3681,6 +3681,7 @@ mod tests {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         fn build_rank_init(
+            scope: &magnitude_executor::memory::ledger::Ledgers,
             rank: usize,
             device: seismic::Device,
             base_draft: Box<magnitude_executor::ExecutionPlanDraft>,
@@ -3725,11 +3726,11 @@ mod tests {
                 Rc::new(device.clone()),
             )
             .unwrap();
-            let scope = magnitude_executor::memory::ledger::Ledgers::for_mesh_rank();
-            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
-                &scope,
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
+                scope,
                 &device,
                 Arc::new(LoadShape { stores: Vec::new() }),
+                rank as u32,
             ));
             let _own = ledgers.changes().own();
             let pools = LoadPools::open_at(&device, &ledgers, Some(&reading), &exec_plan).unwrap();
@@ -3948,11 +3949,13 @@ mod tests {
                 out_refs[r].resident.can_slice_leading(&out_refs[r].shape, s, e)
             })
             .unwrap();
+            let ledgers_scope = magnitude_executor::memory::ledger::Ledgers::new();
             let mut inits = Vec::new();
             for ((rank, device, base_draft, sharded_def, sharded_load), rv) in
                 staged.into_iter().zip(rvs)
             {
                 let init = Self::build_rank_init(
+                    &ledgers_scope,
                     rank,
                     device,
                     base_draft,

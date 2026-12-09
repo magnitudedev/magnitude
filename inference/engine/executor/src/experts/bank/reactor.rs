@@ -2967,7 +2967,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);

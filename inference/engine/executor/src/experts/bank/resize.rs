@@ -1998,7 +1998,7 @@ mod rise_gate_tests {
 
         let scope = Ledgers::new();
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(LoadShape { stores: Vec::new() }));
-        let _pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
+        let _pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT).unwrap());
 
         // Initial 64 GiB Linux container reading: 10 GiB free, 4 GiB clean cache,
         // 16 GiB swap-backed cold_reclaimable (must never be counted for pinned).
@@ -2113,7 +2113,7 @@ mod rise_gate_tests {
             seismic::StoreIdentity::HostRam,
             Arc::new(LoadShape { stores: Vec::new() }),
         );
-        let pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(SLOT).unwrap());
+        let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(SLOT).unwrap());
         let s0 = sample_at(t0, (20 * GIB) as i64, 0, 20 * GIB, seismic::PressureLevel::Normal);
         ledger.read(ledger.sampled(t0), Reading::unified(&s0, WORKING_SET));
         let t1 = t0 + Duration::from_secs(1);

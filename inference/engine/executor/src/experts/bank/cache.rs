@@ -517,7 +517,7 @@ mod tests {
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(LoadShape { stores: Vec::new() }));
         let at = std::time::Instant::now();
         ledger.read(ledger.sampled(at), Reading::device(64 * GB, 64 * GB, NO_LAG));
-        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(GB).expect("a block")).blocks;
+        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(GB).expect("a block")).blocks;
         (scope, ledger, pool)
     }
 
@@ -547,7 +547,7 @@ mod tests {
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(LoadShape { stores: Vec::new() }));
         ledger.read(ledger.sampled(std::time::Instant::now()), Reading::device(64 * GB, 64 * GB, NO_LAG));
         let cache = Arc::new(BankCache::new(scope.changes().clone()));
-        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(GB).expect("a block")).blocks;
+        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(GB).expect("a block")).blocks;
         let piece = ledger.cached(CacheKind::Bank, 8 * GB).expect("room");
         cache.hold(BankHolding::Experts, piece);
         let release = crate::storage_thread::Releases::start().expect("a release thread");
@@ -599,7 +599,7 @@ mod tests {
     fn a_bank_served_after_its_open_finds_its_host_backing() {
         let scope = Ledgers::new();
         let ledgers = device_ledgers(&scope);
-        let claim = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 8 * GB)).expect("room");
+        let claim = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 8 * GB)).expect("room");
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(claim));
         cache.served_on(&ledgers, 4);
@@ -612,10 +612,10 @@ mod tests {
     fn an_expert_growth_runs_beside_the_host_backing() {
         let scope = Ledgers::new();
         let ledgers = device_ledgers(&scope);
-        let backing = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 8 * GB)).expect("room");
+        let backing = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 8 * GB)).expect("room");
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(backing));
-        let claim = ledgers.of(crate::planning::BankTier::Bank).change(|keeping| ledgers.of(crate::planning::BankTier::Bank).backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, GB)).expect("room");
+        let claim = ledgers.of(crate::planning::BankTier::Bank).change(|keeping| ledgers.of(crate::planning::BankTier::Bank).backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, GB)).expect("room");
         cache.grow(BankHolding::Experts, claim);
         assert!(cache.growing(BankHolding::Experts));
         cache.settle(&BankResized::Stopped { holding: BankHolding::Experts, at: 10, preempted: true });
@@ -647,7 +647,7 @@ mod tests {
         let (scope, ledger, pool) = ledger();
         let cache = cache_with_reclaimers(scope.changes().clone());
         let holding = BankHolding::Experts;
-        let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 3 * GB)).expect("room");
+        let claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 3 * GB)).expect("room");
         assert_eq!(ledger.estimate().allocated(), 0, "nothing backs it yet");
         ledger.change(|_| { let entry = &pool; entry.take(&entry.change(), 3 * GB, seismic::memory::Wiring::Pageable) }).expect("the pool backs its slots");
         cache.grow(holding, claim);
@@ -668,7 +668,7 @@ mod tests {
         let cache = cache_with_reclaimers(scope.changes().clone());
         let holding = BankHolding::Experts;
         let claim = ledger
-            .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 4 * GB))
+            .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 4 * GB))
             .expect("room");
         // Only 2 GB of the planned 4 GB were actually backed before refusal/stop.
         ledger
@@ -722,7 +722,7 @@ mod tests {
     fn a_host_tier_with_zero_byte_backing_serves_cleanly() {
         let scope = Ledgers::new();
         let ledgers = device_ledgers(&scope);
-        let claim = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 0)).expect("zero bytes");
+        let claim = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 0)).expect("zero bytes");
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(claim));
         assert_eq!(cache.held.lock().unwrap().len(), 0, "0-byte host backing is not retained in held");
@@ -736,7 +736,7 @@ mod tests {
     fn a_host_tier_reclaimed_to_floor_before_serving_serves_cleanly() {
         let scope = Ledgers::new();
         let ledgers = device_ledgers(&scope);
-        let claim = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 8 * GB)).expect("room");
+        let claim = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 8 * GB)).expect("room");
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(claim));
         cache.fit(BankHolding::Host, 0);
@@ -760,8 +760,8 @@ mod tests {
     fn a_host_tier_opened_twice_panics() {
         let scope = Ledgers::new();
         let ledgers = device_ledgers(&scope);
-        let first = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 0)).expect("zero bytes");
-        let second = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 0)).expect("zero bytes");
+        let first = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 0)).expect("zero bytes");
+        let second = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 0)).expect("zero bytes");
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(first));
         cache.open_host(4, Some(second));
@@ -869,7 +869,7 @@ mod tests {
         // claims and opens host-tier backing as the single owner.
         let backing_bytes = 512 * 1024 * 1024u64;
         let claim = host
-            .change(|keeping| host.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, backing_bytes))
+            .change(|keeping| host.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, backing_bytes))
             .expect("host backing fits after head upload release");
         cache.open_host(8, Some(claim));
         assert!(cache.host_opened());

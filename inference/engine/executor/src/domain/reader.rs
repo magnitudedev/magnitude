@@ -601,7 +601,7 @@ mod tests {
             .open_pool_at(Some(&reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::HistoryState, granule)
             .expect("state pool opens and claims its absent granule");
         let records_pool = ledgers
-            .open_pool_at(Some(&reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::Records, granule)
+            .open_pool_at(Some(&reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::PRIMARY_RECORDS, granule)
             .expect("records pool opens and claims its absent granule");
         assert_eq!(reading.room_after(&ledgers).device.room(), 3 * slot + 2 * MIB, "both absent granules are held before bank admission");
 

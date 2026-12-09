@@ -155,7 +155,8 @@ impl ServedBank {
                 BankHolding::Host => floor.saturating_sub(landed),
                 _ => floor,
             };
-            let store = ledgers.of(target.tier).store();
+            let ledger = ledgers.of(target.tier);
+            let store = ledger.store();
             floors.push(recorded.carve(&store, CommittedKind::BankFloor, floor));
             let from = (target.charge)(target.shape.floor_slots());
             let above = (target.charge)(target.at) - from;
@@ -167,7 +168,7 @@ impl ServedBank {
                 holding => {
                     let reclaim = served.bank.cache.reclaim_for(holding);
                     let kind = super::cache::BankCache::cache_kind(holding);
-                    served.bank.cache.hold(holding, recorded.carve(&store, CommittedKind::Backing(crate::memory::ledger::PoolClass::Records), above).into_backed_cache(kind, reclaim));
+                    served.bank.cache.hold(holding, recorded.carve(&store, CommittedKind::Backing(ledger.records_class()), above).into_backed_cache(kind, reclaim));
                 }
             }
         }
@@ -676,7 +677,7 @@ impl ElasticBank for ServedBank {
         let ledger = ledgers.of(tier);
         let Ok(claim) = ledger.change(|keeping| match tier {
             BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
-            BankTier::Bank => ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes),
+            BankTier::Bank => ledger.backing(&keeping.claims(), ledger.records_class(), bytes),
         }) else {
             return Ok(BankStep::Deferred);
         };

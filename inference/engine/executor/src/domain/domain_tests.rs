@@ -4676,7 +4676,7 @@ fn parked_drafter_restore_reclaims_bank_or_preserves_parked_for_target_only_deco
     //    Restoring the parked drafter must synchronously reclaim `CacheKind::Bank`
     //    and rebind cleanly.
     let _records_pool = device_ledger.pool_block(
-        crate::memory::ledger::PoolClass::Records,
+        crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
         std::num::NonZeroU64::new(own_bytes).unwrap(),
     );
     domain.resources.set_test_ledgers(split_ledgers.clone());
