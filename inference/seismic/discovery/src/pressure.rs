@@ -333,7 +333,35 @@ mod platform {
                 .write(true)
                 .open(path)
                 .and_then(|mut file| file.write_all(trigger().as_bytes()).map(|()| file))
+                .map_err(|error| refused_by_fuse(error, on_fuse(path)))
         })
+    }
+
+    /// `statfs`'s `f_type` of a FUSE mount.
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+
+    /// Whether `path` is served by a FUSE filesystem, not the kernel's own
+    /// procfs or cgroup2: as `lxcfs` serves `/proc/pressure` in an LXC
+    /// container. A path that cannot be asked is none.
+    fn on_fuse(path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+        // SAFETY: a NUL-terminated path, and a zeroed `statfs` the call fills.
+        let mut status = unsafe { std::mem::zeroed::<libc::statfs>() };
+        unsafe { libc::statfs(c_path.as_ptr(), &mut status) == 0 && status.f_type as u64 == FUSE_SUPER_MAGIC }
+    }
+
+    /// A trigger write's `error`, where `fuse` serves the file, as a
+    /// refusal: `lxcfs` reads its virtualized PSI files but fails every
+    /// trigger written to them with `EINVAL`, so that file is left out as
+    /// one with PSI off (`EOPNOTSUPP`) is. The kernel's own `EINVAL` (a
+    /// trigger it cannot parse) is left an invariant violation.
+    fn refused_by_fuse(error: std::io::Error, fuse: bool) -> std::io::Error {
+        if fuse && error.raw_os_error() == Some(libc::EINVAL) {
+            std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+        } else {
+            error
+        }
     }
 
     /// A trigger set by `set` on each of `files` on its own: a file whose
@@ -559,6 +587,18 @@ mod platform {
         #[should_panic(expected = "invariant violated: a PSI trigger on /sys/fs/cgroup/load/memory.pressure")]
         fn a_trigger_failing_otherwise_panics() {
             set(&[(CGROUP, libc::EINVAL)]);
+        }
+
+        /// `lxcfs`'s `EINVAL` on its FUSE-served `/proc/pressure/memory`
+        /// leaves the cgroup's trigger set; the kernel's own does not.
+        #[test]
+        fn an_lxcfs_refused_trigger_leaves_the_cgroups_set() {
+            let einval = || std::io::Error::from_raw_os_error(libc::EINVAL);
+            let triggers = set_each(vec![PathBuf::from(MACHINE), PathBuf::from(CGROUP)], |path| {
+                if path == Path::new(MACHINE) { Err(refused_by_fuse(einval(), true)) } else { File::open("/dev/null") }
+            });
+            assert_eq!(paths(&triggers), [Path::new(CGROUP)]);
+            assert_eq!(refused_by_fuse(einval(), false).raw_os_error(), Some(libc::EINVAL));
         }
     }
 
