@@ -61,23 +61,27 @@ import type { ServiceObservation } from "../service-view"
 export function ChatPage({ observation }: { observation?: ServiceObservation }) {
   const id = useAtomValue(selectedChat)
   const select = useAtomSet(selectedChat)
+  const modelsSettled = useRef(false)
   if (observation !== undefined) {
     const service = Result.isSuccess(observation.service) ? observation.service.value : null
     if (service?._tag !== "Ready") {
+      modelsSettled.current = false
       if (Result.isFailure(observation.service)) {
         return <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
       }
       return <ChatSkeleton startingService />
     }
   }
-  return <ChatView key={id ?? "new"} id={id} select={select} />
+  return <ChatView key={id ?? "new"} id={id} select={select} modelsSettled={modelsSettled} />
 }
 function ChatView({
   id,
   select,
+  modelsSettled,
 }: {
   id: SessionId | null
   select: (id: SessionId | null) => void
+  modelsSettled: { current: boolean }
 }) {
   const client = useAgentClient()
   const registry = useContext(RegistryContext)
@@ -281,9 +285,10 @@ function ChatView({
     context: contextFor(m),
     note: pickerNote(m),
   }))
-  if (chatModelsPending({ servable: modelResult, local, defaults: savedResult, models })) {
+  if (chatModelsPending({ servable: modelResult, local, defaults: savedResult, models, settled: modelsSettled.current })) {
     return <ChatSkeleton />
   }
+  modelsSettled.current = true
   const loadingConversation = id !== null && Result.isInitial(watched)
   return (
     <section aria-label="Chat" className="flex min-h-0 flex-1 flex-col">

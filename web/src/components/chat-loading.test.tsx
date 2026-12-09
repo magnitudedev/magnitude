@@ -74,6 +74,69 @@ describe("chatModelsPending", () => {
     })).toBe(false)
   })
 
+  it("holds pending while installed models are still assessing so chat does not flash between skeleton and empty state", () => {
+    const assessingModel = { ...makeSetupModel(true), servingState: { _tag: "Assessing" as const, profile: { contextLength: 32768 } } }
+    const assessedModel = makeSetupModel(true)
+    const assessingState: LocalModelsState = {
+      ...localState(true, true),
+      preparation: {
+        discovery: { complete: true, modelsFound: 1 },
+        assessment: { complete: false, settledModels: 0, totalModels: 1 },
+        measurement: { _tag: "Measured" },
+      },
+      models: [assessingModel],
+    }
+    expect(chatModelsPending({
+      servable: Result.success({ data: [] }, { waiting: false }),
+      local: Result.success(assessingState),
+      defaults: Result.success({}),
+      models: [],
+    })).toBe(true)
+
+    const partialState: LocalModelsState = {
+      ...assessingState,
+      preparation: {
+        discovery: { complete: true, modelsFound: 2 },
+        assessment: { complete: false, settledModels: 1, totalModels: 2 },
+        measurement: { _tag: "Measured" },
+      },
+      models: [assessingModel, assessedModel],
+    }
+    expect(chatModelsPending({
+      servable: Result.success({ data: [inferenceModel] }, { waiting: false }),
+      local: Result.success(partialState),
+      defaults: Result.success({}),
+      models: [inferenceModel],
+      settled: false,
+    })).toBe(true)
+    expect(chatModelsPending({
+      servable: Result.success({ data: [inferenceModel] }, { waiting: false }),
+      local: Result.success(partialState),
+      defaults: Result.success({}),
+      models: [inferenceModel],
+      settled: true,
+    })).toBe(false)
+
+    const allAssessedTwo: LocalModelsState = {
+      ...localState(true, true),
+      models: [assessedModel, assessedModel],
+    }
+    expect(chatModelsPending({
+      servable: Result.success({ data: [inferenceModel] }, { waiting: true }),
+      local: Result.success(allAssessedTwo),
+      defaults: Result.success({}),
+      models: [inferenceModel],
+      settled: false,
+    })).toBe(true)
+    expect(chatModelsPending({
+      servable: Result.success({ data: [inferenceModel] }, { waiting: true }),
+      local: Result.success(allAssessedTwo),
+      defaults: Result.success({}),
+      models: [inferenceModel],
+      settled: true,
+    })).toBe(false)
+  })
+
   it("never stays pending when a query fails or everything has settled", () => {
     expect(chatModelsPending({ servable: Result.fail("offline"), local: Result.initial(), defaults: Result.initial(), models: [] })).toBe(false)
     expect(chatModelsPending({ servable: Result.initial(), local: Result.initial(), defaults: Result.fail("offline"), models: [] })).toBe(false)
