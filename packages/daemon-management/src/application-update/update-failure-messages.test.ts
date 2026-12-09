@@ -18,7 +18,7 @@ const candidate = (await Effect.runPromise(signUpdateManifest(manifest, generate
 describe("update failure messages", () => {
   it.each([
     new WindowsInstallerSignatureFailed(), new PrivateFilePermissionsFailed(), new MacBundleVerificationFailed(),
-    new MacUpdateFilesystemFailed(), new UpdateIdentityFailed(),
+    new MacUpdateFilesystemFailed(), new MacUpdateFilesystemFailed({ permissionDenied: true }), new UpdateIdentityFailed(),
   ])("$_tag explains itself in words", error => {
     expect(error.message).toMatch(/^[A-Z].*\.$/)
     expect(String(error)).not.toContain("{")

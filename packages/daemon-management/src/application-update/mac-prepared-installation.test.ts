@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 import { signUpdateRelease } from "../../../release/src/hosted-update/release"
 import { PreparedUpdateStore, PreparedUpdateFailed, type PreparedUpdate } from "../desktop-native/prepared-update"
-import { nativeMacUpdateFilesystem, MacUpdateFilesystem } from "../desktop-native/mac-update-filesystem"
+import { MAC_UPDATE_PERMISSION_DENIED_MESSAGE, MacUpdateFilesystemFailed, nativeMacUpdateFilesystem, MacUpdateFilesystem } from "../desktop-native/mac-update-filesystem"
 import { nativeMacUpdateAdmission, MacUpdateAdmission } from "../desktop-native/mac-update-lease"
 import { MacApplicationInstallation } from "../desktop-native/mac-update-installation"
 import { MacBundleVerifier, MacBundleVerificationFailed } from "../desktop-native/mac-update-validation"
@@ -131,5 +131,32 @@ describe.skipIf(process.platform !== "darwin")("prepared macOS installation", ()
       Effect.provideService(MacUpdateArchiveStager, f.stager), Effect.isFailure)).toBe(true)
     expect(f.events).toEqual(["failure"])
     expect(yield* f.fs.readFileString(join(f.bundle, "version"))).toBe("0.1.5")
+  })))
+
+  it("records actionable App Management failure and retires workspace when exchange is permission-denied", () => run(Effect.gen(function* () {
+    const f = yield* fixture
+    const realFs = yield* MacUpdateFilesystem
+    const deniedFs = MacUpdateFilesystem.of({
+      ...realFs,
+      exchange: () => Effect.fail(new MacUpdateFilesystemFailed({ permissionDenied: true })),
+    })
+    const result = yield* f.install.pipe(
+      Effect.provideService(PreparedUpdateStore, f.store),
+      Effect.provideService(MacUpdateArchiveStager, f.stager),
+      Effect.provideService(MacUpdateFilesystem, deniedFs),
+    )
+    expect(result).toEqual({ _tag: "Preserved", version: "0.1.5", reason: "PermissionDenied" })
+    expect(yield* f.fs.readFileString(join(f.bundle, "version"))).toBe("0.1.5")
+    expect(yield* f.fs.exists(join(f.root, ".Magnitude.app.update"))).toBe(false)
+    const saved = Option.getOrThrow(yield* f.store.read)
+    expect(saved.installation).toEqual({ _tag: "Failed", kind: "install", reason: MAC_UPDATE_PERMISSION_DENIED_MESSAGE })
+
+    const archiveResult = yield* f.archiveInstall.pipe(
+      Effect.provideService(MacUpdateFilesystem, deniedFs),
+      Effect.either,
+    )
+    expect(archiveResult._tag).toBe("Left")
+    if (archiveResult._tag === "Left") expect(archiveResult.left.message).toBe(MAC_UPDATE_PERMISSION_DENIED_MESSAGE)
+    expect(yield* f.fs.exists(join(f.root, ".Magnitude.app.update"))).toBe(false)
   })))
 })

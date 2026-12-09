@@ -11,7 +11,7 @@ import { buildApplicationMenu } from "./application-menu"
 import { buildTrayMenu, MODEL_STATUS_ITEM } from "./tray-menu"
 import { loadTrayStatusRow } from "./tray-status"
 import { initializeLoginStartup, makeLoginStartup, WINDOWS_APPLICATION_ID } from "./login-startup"
-import { ApplicationUpdateFailed, ApplicationUpdateSource, makeApplicationUpdate, unavailableApplicationUpdate, readLinuxUpdateMetadata, makeUpdateIdentity, makeUpdateSchedule, makeLinuxUpdateSource, makeWindowsUpdateSource, hostedUpdateSource, startMacForegroundInstallation, macStartupUpdateOperation } from "@magnitudedev/daemon-management/application-update"
+import { ApplicationUpdateFailed, ApplicationUpdateSource, makeApplicationUpdate, unavailableApplicationUpdate, readLinuxUpdateMetadata, makeUpdateIdentity, makeUpdateSchedule, makeLinuxUpdateSource, makeWindowsUpdateSource, hostedUpdateSource, startMacForegroundInstallation, macStartupUpdateOperation, MAC_INSTALL_PREPARED_UPDATE_ARG } from "@magnitudedev/daemon-management/application-update"
 import { PreparedUpdateInstaller, reconcilePreparedUpdate, recordStartupFailure, installPreparedUpdate, UpdateHardwareSource, updateHardwareFromService, type UpdateInstallationIntent } from "@magnitudedev/daemon-management/application-update"
 import { isNewerVersion } from "@magnitudedev/release"
 import { LINUX_DESKTOP_EXECUTABLE_PATH } from "@magnitudedev/release/executables"
@@ -61,6 +61,7 @@ if (process.platform === "win32") app.setAppUserModelId(WINDOWS_APPLICATION_ID)
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../../..")
 const background = process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
+const installPreparedUpdateOnly = process.platform === "darwin" && app.isPackaged && process.argv.includes(MAC_INSTALL_PREPARED_UPDATE_ARG)
 const applicationRuntime: ApplicationRuntime = app.isPackaged
   ? { _tag: "Installed", resourcesDirectory: process.resourcesPath, layout: "Desktop" }
   : { _tag: "Development", repository: root }
@@ -604,6 +605,21 @@ const program = Effect.scoped(Effect.gen(function* () {
     }
   }
 })).pipe(Effect.provide(nativeHostLayer(addonPath)), Effect.provideService(ProcessGroupController, ProcessGroupControllerLive))
+if (installPreparedUpdateOnly) {
+  app.dock?.hide()
+  const install = Effect.scoped(Effect.gen(function* () {
+    const stateDirectory = yield* applicationStateDirectory({ platform: process.platform, dataDirectory: dataDir, override: Option.fromNullable(stateOverride) })
+    yield* acquireApplicationMaintenance(stateDirectory)
+    yield* acquireUpdateInstallationLease(stateDirectory)
+    const architecture = yield* Schema.decodeUnknown(Schema.Literal("arm64", "x64"))(process.arch)
+    return yield* startMacForegroundInstallation({ resources: process.resourcesPath, stateDirectory, dataDirectory: dataDir,
+      version: app.getVersion(), architecture, operation: "Install", continuation: { _tag: "None" } })
+  })).pipe(Effect.provide([NodeContext.layer, nativeHostLayer(addonPath)]))
+  void Effect.runPromiseExit(install).then(result => {
+    if (Exit.isFailure(result)) console.error(Cause.pretty(result.cause))
+    app.exit(Exit.isFailure(result) ? 1 : 0)
+  })
+} else {
 Effect.runPromiseExit(program.pipe(
   Effect.tapErrorCause(cause => Effect.logFatal("Magnitude stopped unexpectedly", cause)),
   Effect.provide(desktopLogLayer(dataDir)),
@@ -652,3 +668,4 @@ Effect.runPromiseExit(program.pipe(
     })
   },
 }))
+}
