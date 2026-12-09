@@ -11,6 +11,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use axum::error_handling::HandleErrorLayer;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -296,6 +297,11 @@ impl AppState {
     }
 }
 
+/// Requests answered at once; past this the router sheds load with 503 instead of queueing
+/// unbounded work (and unbounded request bodies) ahead of the engine. The concurrency gate alone
+/// would wait for a slot, so [`LoadShed`](tower::load_shed::LoadShed) makes saturation fail fast.
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+
 /// The service router: management routes plus the engine's protocol routes
 /// (`magnitude_serving`), both behind the owner capability.
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
@@ -392,6 +398,18 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         .layer(DefaultBodyLimit::max(
             magnitude_serving::MAX_HTTP_BODY_BYTES,
         ))
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(handle_overload))
+                .layer(tower::load_shed::LoadShedLayer::new())
+                .layer(tower::limit::ConcurrencyLimitLayer::new(
+                    MAX_CONCURRENT_REQUESTS,
+                )),
+        )
+}
+
+async fn handle_overload(_: axum::BoxError) -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
 async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {

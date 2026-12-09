@@ -20,6 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+tower = { workspace = true, features = ["limit", "load-shed", "util"] }
 tracing.workspace = true
 utoipa.workspace = true
 
