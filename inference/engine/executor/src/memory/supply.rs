@@ -767,17 +767,15 @@ impl Reading {
         self.own_reclaimed
     }
 
-    /// The clean cache that is supply: all of it, unless the host gives no
-    /// feedback of any kind (no harm and no pressure level: Linux without
-    /// PSI, in a cgroup shared with other processes), where growth into
-    /// cache others use would go unobserved, and the free pages above the
-    /// target are the supply alone. Clean cache costs nothing to drop; what
-    /// it risks is others' refaults, which harm or pressure would show.
+    /// The clean cache that is supply: all clean, unmapped, non-dirty file
+    /// cache reported by the OS (`Supply::clean_cache`). Even in a shared
+    /// Linux cgroup without PSI (`harm: None, pressure: None`), clean file
+    /// cache (such as freshly read GGUF model pages) is immediately
+    /// reclaimable by the kernel without writing dirty pages or swapping
+    /// anonymous working sets, while swap-backed `cold_reclaimable` remains
+    /// excluded when `harm` is unavailable (#418).
     pub(crate) fn clean_cache_supply(&self) -> u64 {
-        match self.paging {
-            Some(Paging { harm: None, pressure: None, .. }) => 0,
-            _ => self.supply.clean_cache,
-        }
+        self.supply.clean_cache
     }
 
     /// Immediate non-swapping supply: free pages beyond the OS target plus

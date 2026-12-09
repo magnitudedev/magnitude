@@ -1957,10 +1957,11 @@ mod rise_gate_tests {
     /// growth approaching the `clean_cache` / `guarantee` floor:
     /// `Estimate::live_pinned_headroom` (the single owner replacing ad-hoc
     /// `host_supply_covers`) never counts swap-backed `cold_reclaimable`,
-    /// excludes `clean_cache` on unmonitored shared cgroups, always preserves
-    /// the machine's OS/container clean-page-cache reserve (`pinned_reserve` =
-    /// 2 GiB on 64 GiB) plus `guarantee` (others' rise), and stops per-slot
-    /// growth cleanly before clean page cache can be driven to 0 bytes.
+    /// retains clean file cache even in a shared cgroup without PSI (#418),
+    /// always preserves the machine's OS/container clean-page-cache reserve
+    /// (`pinned_reserve` = `reclaim_band + unit`) plus `guarantee` (others'
+    /// rise), and stops per-slot growth cleanly before clean page cache can be
+    /// driven to 0 bytes.
     #[test]
     fn live_pinned_headroom_stops_growth_before_draining_clean_cache_or_guarantee() {
         use crate::memory::ledger::{Ledgers, LoadShape, PoolClass};
@@ -2027,11 +2028,13 @@ mod rise_gate_tests {
         let one_byte_short = sample_with(t0 + Duration::from_secs(1), 0, RESERVE + SLOT - 1, 16 * GIB, true);
         assert!(est.live_pinned_headroom(&one_byte_short) < SLOT);
 
-        // Unmonitored shared cgroup (harm: None, pressure: None) excludes clean_cache.
-        let unmonitored = sample_with(t0 + Duration::from_secs(1), (RESERVE + SLOT) as i64, 8 * GIB, 0, false);
-        assert_eq!(est.live_pinned_headroom(&unmonitored), SLOT);
-        let unmonitored_cache_only = sample_with(t0 + Duration::from_secs(1), 0, 8 * GIB, 0, false);
-        assert_eq!(est.live_pinned_headroom(&unmonitored_cache_only), 0);
+        // Shared cgroup without PSI (`harm: None, pressure: None`, #418):
+        // retains clean_cache supply while still preserving `RESERVE` and
+        // excluding swap-backed `cold_reclaimable`.
+        let shared_no_psi = sample_with(t0 + Duration::from_secs(1), (RESERVE + SLOT) as i64, 8 * GIB, 16 * GIB, false);
+        assert_eq!(est.live_pinned_headroom(&shared_no_psi), SLOT + 8 * GIB);
+        let shared_cache_only = sample_with(t0 + Duration::from_secs(1), 0, 8 * GIB, 16 * GIB, false);
+        assert_eq!(est.live_pinned_headroom(&shared_cache_only), 8 * GIB - RESERVE);
 
         // Negative free_beyond_target (cgroup/OS dipped below watermark) offsets clean_cache.
         let dipped = sample_with(t0 + Duration::from_secs(1), -(512 * MIB as i64), RESERVE + 512 * MIB, 0, true);

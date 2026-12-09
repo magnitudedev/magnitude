@@ -824,24 +824,29 @@ fn without_harm_growth_is_bounded_by_the_supply_alone() {
     assert!(machine.ledger.shortage(&std::collections::BTreeSet::new()).is_none() && machine.ledger.standing().is_none(), "nothing stands");
 }
 
-/// Where the host gives no feedback of any kind (no harm and no pressure
-/// level: Linux without PSI, in a cgroup shared with other processes), clean
-/// cache is no supply: growth into it would go unobserved. Beside the load's
-/// 20 GB the bank takes the 7 GB free above the target and holds it, the 4 GB
-/// of clean cache left to others.
+/// Issue #418: in a shared Linux cgroup without PSI (`harm: None`,
+/// `pressure: None`), clean unmapped file cache (`clean_cache`) remains supply
+/// rather than collapsing to 0 (so freshly read GGUF page cache never starves
+/// loads or host tiers), while anonymous `cold_reclaimable` remains excluded
+/// (`cold_supply == 0`) because others' refaults cannot be isolated.
 #[test]
-fn without_harm_and_pressure_clean_cache_is_no_supply() {
+fn shared_cgroup_without_psi_retains_clean_cache_supply_while_excluding_cold() {
     let mut os = Os::new();
     (os.counts_own, os.reports_pressure) = (false, false);
     let mut machine = Machine::load(os, 20 * GB, 0);
     machine.step(100);
-    assert_eq!(machine.ledger.estimate().supply(), 7 * GB as i64, "free above the target alone");
-    assert_eq!(machine.bank_bytes(), 7 * GB, "the bank takes the supply at once");
+    // 7 GB free above target + 4 GB clean file cache = 11 GB (8 GB cold excluded).
+    assert_eq!(
+        machine.ledger.estimate().supply(),
+        11 * GB as i64,
+        "free above target plus clean file cache, excluding cold_reclaimable"
+    );
+    assert_eq!(machine.bank_bytes(), 11 * GB, "the bank uses clean cache supply");
     let grown = machine.resizes;
     for _ in 0..10 {
         machine.step(300);
     }
-    assert_eq!((machine.bank_bytes(), machine.resizes), (7 * GB, grown), "the bank holds");
+    assert_eq!((machine.bank_bytes(), machine.resizes), (11 * GB, grown), "the bank holds");
 }
 
 /// Others' wired bytes and the wired ceiling's grant at `machine`'s latest

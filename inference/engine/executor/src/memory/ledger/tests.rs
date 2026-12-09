@@ -1945,13 +1945,13 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
         page_bytes: 4_096,
         total: seismic::fixtures::GB10_HOST,
         supply: seismic::Supply {
-            free_beyond_target: i64::try_from(112 * GB).expect("bytes fit i64"),
+            free_beyond_target: i64::try_from(108 * GB).expect("bytes fit i64"),
             clean_cache: 8 * GB,
-            cold_reclaimable: 0,
+            cold_reclaimable: 4 * GB,
         },
         reclaim_band: 125 << 20,
         counted: seismic::Counted { at, lag: Duration::ZERO },
-        cold: seismic::ColdPages::default(),
+        cold: seismic::ColdPages { machine: 4 * GB, own: None },
         evicted_anon: 0,
         own_reclaimed: None,
         wired: None,
@@ -1971,11 +1971,11 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     assert_eq!(cuda_reading.device.wire_count(), None);
     assert_eq!(
         cuda_reading.device.budget(),
-        112 * GB,
-        "without PSI harm monitoring, clean page cache is withheld from Linux host supply"
+        116 * GB,
+        "without PSI harm monitoring, Linux retains clean page cache while withholding cold_reclaimable (#418)"
     );
 
-    // With PSI harm monitoring (`harm: Some(...)`, as on GB10 Linux), clean cache is usable (`120 GB`).
+    // With PSI harm monitoring (`harm: Some(...)`, as on GB10 Linux), cold_reclaimable is also usable (`120 GB`).
     let mut monitored_gb10 = linux_gb10.clone();
     monitored_gb10.harm = Some(seismic::Harm { machine: 0, own: 0 });
     let monitored_scope = Ledgers::new();
@@ -1983,7 +1983,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let (_, monitored_reading) = DeviceLedgers::unified_in(&monitored_scope, shape())
         .read_granted(&monitored_sample, DeviceGrant::HostLimit { limit: seismic::fixtures::GB10_CUDA_TOTAL, dedicated: 0 });
     assert_eq!(monitored_reading.device.wired_limit(), None);
-    assert_eq!(monitored_reading.device.budget(), 120 * GB, "monitored Linux host supply includes clean cache");
+    assert_eq!(monitored_reading.device.budget(), 120 * GB, "monitored Linux host supply includes clean cache and cold_reclaimable");
 
     // Unified Vulkan on GB10: `path.grant()` is `VulkanHeaps` (`GB10_VULKAN_HEAP` < `112 GB` supply).
     let vulkan_scope = Ledgers::new();
@@ -2000,7 +2000,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let (_, cpu_reading) = DeviceLedgers::unified_in(&cpu_scope, shape())
         .read_granted(&cpu_sample, DeviceGrant::Host);
     assert_eq!(cpu_reading.device.wired_limit(), None);
-    assert_eq!(cpu_reading.device.budget(), 112 * GB);
+    assert_eq!(cpu_reading.device.budget(), 116 * GB);
 }
 
 /// A native object whose allocation and free are observed against the
