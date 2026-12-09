@@ -48,7 +48,7 @@ Coding agents can install Magnitude skills from the agent-agnostic marketplace a
 
 ```sh
 codex plugin marketplace add magnitudedev/magnitude
-codex plugin install magnitude@magnitude
+codex plugin add magnitude@magnitude
 
 claude plugin marketplace add magnitudedev/magnitude
 claude plugin install magnitude@magnitude
