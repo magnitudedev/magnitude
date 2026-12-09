@@ -1,10 +1,15 @@
+import { EventEmitter } from "node:events"
 import { Effect } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import {
   configureElectronProxy,
+  electronNetFetch,
   electronProxyConfigFromEnvironment,
   makeElectronProxyAuthHandler,
+  type ElectronClientRequest,
+  type ElectronIncomingMessage,
   type ElectronLoginHandler,
+  type ElectronNetModule,
 } from "./proxy"
 
 describe("desktop proxy integration", () => {
@@ -95,5 +100,107 @@ describe("desktop proxy integration", () => {
       expect(listeners).toHaveLength(1)
     })))
     expect(listeners).toHaveLength(0)
+  })
+
+  it("returns 302 Response with Location header for redirect: manual instead of throwing via net.fetch", async () => {
+    const netFetch = vi.fn(async () => {
+      throw new Error("net.fetch must not be called for redirect: manual")
+    })
+    const capturedHeaders: Record<string, string> = {}
+    let capturedOptions: Record<string, unknown> | undefined
+    const netModule: ElectronNetModule = {
+      fetch: netFetch,
+      request: (options) => {
+        capturedOptions = options
+        const emitter = new EventEmitter()
+        const req: ElectronClientRequest = {
+          setHeader: (name, value) => { capturedHeaders[name.toLowerCase()] = value },
+          write: () => {},
+          abort: () => { emitter.emit("abort") },
+          end: () => {
+            queueMicrotask(() => {
+              emitter.emit(
+                "redirect",
+                302,
+                "GET",
+                "https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev/cli%400.3.22/magnitude-desktop-darwin-arm64.zip",
+                { location: ["https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev/cli%400.3.22/magnitude-desktop-darwin-arm64.zip"] },
+              )
+              // Electron emits "Redirect was cancelled" after redirect when followRedirect() is not invoked.
+              emitter.emit("error", new Error("Redirect was cancelled"))
+            })
+          },
+          on: (event, listener) => emitter.on(event, listener as (...args: unknown[]) => void),
+        }
+        return req
+      },
+    }
+
+    const wrappedFetch = electronNetFetch(netModule)
+    const response = await wrappedFetch("https://magnitude.dev/api/download?release=0.3.22", {
+      redirect: "manual",
+      credentials: "omit",
+      headers: { authorization: "test-auth", range: "bytes=0-1023" },
+    })
+    expect(netFetch).not.toHaveBeenCalled()
+    expect(capturedOptions).toEqual({
+      method: "GET",
+      url: "https://magnitude.dev/api/download?release=0.3.22",
+      redirect: "manual",
+      credentials: "omit",
+    })
+    expect(capturedHeaders.authorization).toBe("test-auth")
+    expect(capturedHeaders.range).toBe("bytes=0-1023")
+    expect(response.status).toBe(302)
+    expect(response.headers.get("location")).toBe(
+      "https://github.com/magnitudedev/magnitude/releases/download/%40magnitudedev/cli%400.3.22/magnitude-desktop-darwin-arm64.zip",
+    )
+  })
+
+  it("streams non-redirect 200 and handles 204 responses under redirect: manual, and delegates follow requests to net.fetch", async () => {
+    const netFetch = vi.fn(async () => new Response("via-net-fetch", { status: 200 }))
+    let mode: "200" | "204" = "200"
+    const netModule: ElectronNetModule = {
+      fetch: netFetch,
+      request: () => {
+        const emitter = new EventEmitter()
+        const req: ElectronClientRequest = {
+          setHeader: () => {},
+          write: () => {},
+          abort: () => { emitter.emit("abort") },
+          end: () => {
+            queueMicrotask(() => {
+              const incoming = new EventEmitter() as EventEmitter & ElectronIncomingMessage
+              Object.assign(incoming, {
+                statusCode: mode === "200" ? 200 : 204,
+                statusMessage: mode === "200" ? "OK" : "No Content",
+                headers: mode === "200" ? { "content-type": "application/json" } : {},
+              })
+              emitter.emit("response", incoming)
+              if (mode === "200") {
+                incoming.emit("data", Buffer.from("{\"version\":"))
+                incoming.emit("data", Buffer.from("\"0.3.23\"}"))
+                incoming.emit("end")
+              }
+            })
+          },
+          on: (event, listener) => emitter.on(event, listener as (...args: unknown[]) => void),
+        }
+        return req
+      },
+    }
+
+    const wrappedFetch = electronNetFetch(netModule)
+    const r200 = await wrappedFetch("https://magnitude.dev/api/update", { redirect: "manual" })
+    expect(r200.status).toBe(200)
+    expect(await r200.text()).toBe("{\"version\":\"0.3.23\"}")
+
+    mode = "204"
+    const r204 = await wrappedFetch("https://magnitude.dev/api/update", { redirect: "manual" })
+    expect(r204.status).toBe(204)
+
+    const rFollow = await wrappedFetch("https://magnitude.dev/normal")
+    expect(netFetch).toHaveBeenCalledOnce()
+    expect(await rFollow.text()).toBe("via-net-fetch")
   })
 })
