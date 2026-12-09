@@ -1,0 +1,26 @@
+{
+  "name": "magnitude",
+  "description": "Magnitude agent skills for Claude Code — local inference CLI, API wiring, and monorepo contribution.",
+  "owner": {
+    "name": "Magnitude",
+    "url": "https://magnitude.dev"
+  },
+  "plugins": [
+    {
+      "name": "magnitude",
+      "displayName": "Magnitude",
+      "source": "./plugins/magnitude",
+      "description": "Skills for operating Magnitude, connecting OpenAI/Anthropic-compatible clients, and contributing to the Magnitude monorepo.",
+      "category": "development",
+      "keywords": [
+        "magnitude",
+        "local-inference",
+        "llm",
+        "gguf",
+        "openai-compatible",
+        "cli",
+        "agent-skills"
+      ]
+    }
+  ]
+}

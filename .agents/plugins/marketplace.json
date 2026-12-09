@@ -1,0 +1,22 @@
+{
+  "name": "magnitude",
+  "description": "Agent-agnostic marketplace for Magnitude — run open models locally, connect agents through the CLI and OpenAI-compatible API, and contribute to the Magnitude monorepo.",
+  "interface": {
+    "displayName": "Magnitude"
+  },
+  "plugins": [
+    {
+      "name": "magnitude",
+      "source": {
+        "source": "local",
+        "path": "./plugins/magnitude"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Coding",
+      "description": "Skills for operating Magnitude (local inference CLI), wiring OpenAI/Anthropic-compatible clients, and contributing to the Magnitude engine and monorepo."
+    }
+  ]
+}

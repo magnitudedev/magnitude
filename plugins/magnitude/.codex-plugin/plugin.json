@@ -1,0 +1,45 @@
+{
+  "name": "magnitude",
+  "version": "0.1.0",
+  "description": "Teach coding agents to run Magnitude local inference, connect OpenAI/Anthropic-compatible clients, and contribute to the Magnitude monorepo using the real CLI, API, and contributor docs.",
+  "author": {
+    "name": "Magnitude",
+    "url": "https://magnitude.dev"
+  },
+  "homepage": "https://magnitude.dev",
+  "repository": "https://github.com/magnitudedev/magnitude",
+  "license": "Apache-2.0",
+  "keywords": [
+    "magnitude",
+    "local-inference",
+    "llm",
+    "gguf",
+    "openai-compatible",
+    "cli",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Magnitude",
+    "shortDescription": "Run open models locally and connect your agent",
+    "longDescription": "Magnitude is an open source inference engine that spreads models across GPU, RAM, and SSD so they run on everyday Macs and PCs (Apple Silicon, NVIDIA, AMD, Intel, or CPU). This plugin teaches coding agents to:\n\n- Operate the headless `magnitude` CLI: serve, recommend and pull models, monitor status, and connect supported harnesses (Pi, OpenCode, Hermes, OpenClaw, Codex, Claude Code, Oh My Pi, Cline).\n- Point any OpenAI-compatible or Anthropic-compatible client at the local API on port 10100.\n- Contribute to the Magnitude monorepo using AGENTS.md principles, `mrig` hardware checks, and the documented package boundaries.\n\nInstall Magnitude from https://magnitude.dev/download or the CLI-only installer. Keep Magnitude running while agents use its models. Everything stays on your machine under Apache 2.0.",
+    "developerName": "Magnitude",
+    "category": "Coding",
+    "capabilities": [
+      "Run and monitor Magnitude serve / Desktop",
+      "Recommend, download, load, and manage local GGUF models",
+      "Connect supported agent harnesses with magnitude connections",
+      "Call the OpenAI-compatible and Anthropic-compatible local API",
+      "Contribute to the Magnitude engine and monorepo safely"
+    ],
+    "websiteURL": "https://magnitude.dev",
+    "defaultPrompt": [
+      "Recommend a local model for this machine and pull it with Magnitude",
+      "Connect Codex to my downloaded Magnitude model",
+      "Show how to call Magnitude's OpenAI-compatible API from this project"
+    ],
+    "brandColor": "#0369a1",
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png"
+  }
+}

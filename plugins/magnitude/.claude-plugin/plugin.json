@@ -1,0 +1,21 @@
+{
+  "name": "magnitude",
+  "version": "0.1.0",
+  "description": "Teach coding agents to run Magnitude local inference, connect OpenAI/Anthropic-compatible clients, and contribute to the Magnitude monorepo using the real CLI, API, and contributor docs.",
+  "author": {
+    "name": "Magnitude",
+    "url": "https://magnitude.dev"
+  },
+  "homepage": "https://magnitude.dev",
+  "repository": "https://github.com/magnitudedev/magnitude",
+  "license": "Apache-2.0",
+  "keywords": [
+    "magnitude",
+    "local-inference",
+    "llm",
+    "gguf",
+    "openai-compatible",
+    "cli",
+    "agent-skills"
+  ]
+}

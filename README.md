@@ -40,6 +40,20 @@ irm https://magnitude.dev/install.ps1 | iex          # Windows PowerShell
 
 For more info, see [CLI only](https://docs.magnitude.dev/installation/cli-only). For Docker container installs, see [Docker](https://docs.magnitude.dev/installation/docker).
 
+## Agent skills
+
+Coding agents can install Magnitude skills from the agent-agnostic marketplace at
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). The shared plugin lives in
+[`plugins/magnitude`](plugins/magnitude) (CLI usage, local API, and contributing to this repo).
+
+```sh
+codex plugin marketplace add magnitudedev/magnitude
+codex plugin install magnitude@magnitude
+
+claude plugin marketplace add magnitudedev/magnitude
+claude plugin install magnitude@magnitude
+```
+
 ## Why Magnitude?
 
 - **Use your whole machine:** streams experts from RAM and SSD, not just your GPU
