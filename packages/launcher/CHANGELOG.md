@@ -1,5 +1,27 @@
 # @magnitudedev/cli
 
+## 0.3.22
+
+### Patch Changes
+
+- [`d55e0b3`](https://github.com/magnitudedev/magnitude/commit/d55e0b301857fac8f44dfac7db367a4d32c02b81) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix a Windows WDDM CUDA load-time panic ("a graph is recorded only with no device work queued") by retiring stream-level state with `cuStreamSynchronize` in `Device::drain`, after `cuGraphUpload` in `DirectGraphBuilder::instantiate`, and during graph cost calibration ([#427](https://github.com/magnitudedev/magnitude/issues/427)).
+
+- [`859bdab`](https://github.com/magnitudedev/magnitude/commit/859bdab1061695d79a3c95aaf70e1ad5d663537f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support multi-GPU execution for `PostNorm`, `ScaledPostNorm`, and `GatedPostNorm` models (including Ergo) and enable pooled multi-GPU streamed-MoE admission backed by host RAM with accurate mixed-quantization and rank-0 auxiliary/shared-expert pricing ([#412](https://github.com/magnitudedev/magnitude/issues/412)).
+
+- [`903d132`](https://github.com/magnitudedev/magnitude/commit/903d1329df880d6a98e52efd6f391b26bd8a8712) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent permanent cross-upgrade measurement cache poisoning and `walk.probe` hangs on streamed (>VRAM) models: scope `Record::Unobtainable` and attempt markers to the engine build while preserving valid `Measured` records, capture worker diagnostics and active `PointKey` on hung/failed jobs, bound clock-stabilization descent loops and form `walk.probe` uncontended before background kernel compiles, surface unavailable measurements as `device_unavailable` instead of `load_preview_failed`, and add connect/request timeouts plus capped exponential retry backoff for Hub metadata checks ([#424](https://github.com/magnitudedev/magnitude/issues/424)).
+
+- [`937d8d9`](https://github.com/magnitudedev/magnitude/commit/937d8d9e49dfa5524aa370253c10c41396de2214) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan streamed-MoE (`routed_round` / `routed_land`) qualification byte corruption on Windows AMD `AMD_PROPRIETARY` (`amdvlk64.dll` LLPC) GPUs: add `HOST | HOST_WRITE` synchronization to Vulkan batch/transfer leading barriers, read host-shared `conveyor` buffers via coherent `PhysicalStorageBuffer` loads (`MakePointerVisible | NonPrivatePointer`), eliminate cross-block `WorkgroupMemoryExplicitLayoutKHR` shared-memory type-punning by unifying window writes and `GlslShared` reads on `seismic_shared_u32`, and inline streaming barrier macros ([#355](https://github.com/magnitudedev/magnitude/issues/355)).
+
+- [`88dadd6`](https://github.com/magnitudedev/magnitude/commit/88dadd653fb2f4fb86fd691715b28c8a5cf0cc02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Scale Vulkan vector `attention_prefill` (`MATRIX = 0`) partition scratch by `M * SLICES` (`VECTOR_PARTS`) so `deepseek41` and `glm5-next` no longer allocate 8.00 GiB of temporary partials and hit Linux RADV 4 GiB / Windows AMD 2 GiB single-allocation `DoesNotFit` limits, and detect body-matrix quantization for split-shard GGUFs ([#425](https://github.com/magnitudedev/magnitude/issues/425)).
+
+- [`859bdab`](https://github.com/magnitudedev/magnitude/commit/859bdab1061695d79a3c95aaf70e1ad5d663537f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support Ergo models on Vulkan by implementing dynamic activation operand recipes `nvfp4g16a4f` (FourOverSix MAE) and `mxfp8g32a8` across Vulkan projection and routed-MoE kernels, and include bound element representations in `KernelDomain` diagnostics ([#400](https://github.com/magnitudedev/magnitude/issues/400)).
+
+- [`9d7f5ba`](https://github.com/magnitudedev/magnitude/commit/9d7f5ba5c4f98a2884dffdcd3f933753bef45c24) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix load-time SIGABRT (`an opened executor places every contract` at `seismic/runtime/src/memory.rs:187`) on Intel Arrow Lake / Meteor Lake iGPUs (and other Vulkan devices without a combined `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory type) by falling back to coherent uncached `HOST_VISIBLE | HOST_COHERENT` memory for `Shared`/`Words` when no cached coherent type exists, and enforce complete contract placement before marking any executor `Available` ([#423](https://github.com/magnitudedev/magnitude/issues/423)).
+
+- [`859bdab`](https://github.com/magnitudedev/magnitude/commit/859bdab1061695d79a3c95aaf70e1ad5d663537f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Reclaim expert-bank VRAM headroom on Windows WDDM CUDA and Vulkan GPUs by replacing the Linux TTM 75% double-reserve with a bounded `WddmLocal` reserve policy, adding a live per-slot DXGI headroom guard during bank growth, aligning planner/assessment elastic-bank sizing with runtime reserves, and bucketing `prefill_arena` workspaces by prompt length ([#413](https://github.com/magnitudedev/magnitude/issues/413)).
+
+- [`5685ec5`](https://github.com/magnitudedev/magnitude/commit/5685ec53aab05de2656a59cdc0e6a17d2f92a1d5) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows service startup failure (`ERROR_INVALID_PARAMETER` / "Could not create the owned Windows process") when proxy or case-duplicate environment variables (such as `NO_PROXY` + `no_proxy` or `HTTP_PROXY` + `http_proxy`) are present ([#419](https://github.com/magnitudedev/magnitude/issues/419)).
+
 ## 0.3.21
 
 ### Patch Changes
