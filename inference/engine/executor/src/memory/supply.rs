@@ -205,28 +205,26 @@ pub(crate) fn scarcity_threshold(reclaim_band: u64, unit: u64, others_step: u64)
     reclaim_band.saturating_add(unit).saturating_add(others_step)
 }
 
-/// Derive the discrete CUDA elastic-cache reserve from measured primary-context
-/// overhead: `free_before_ctx - free_after_ctx` when both pre-open (NVML/DXGI)
-/// and post-open (`cuMemGetInfo`) readings were observed, or the initial
-/// post-open driver footprint `capacity - free_after_ctx` when opened directly
-/// without a pre-open reading.
+/// Bounded elastic-bank VRAM headroom kept free on non-WDDM discrete CUDA
+/// devices (`DiscreteCacheReservePolicy::Fixed`).
 ///
-/// Leaves enough free VRAM for an external process to retain a CUDA primary
-/// context and trigger Magnitude's live shrink path instead of failing
-/// immediately with `CUDA_ERROR_OUT_OF_MEMORY` (F-050), without arbitrary
-/// capacity fractions or clamps.
+/// Derived purely from physical device `capacity` rather than live
+/// `cuMemGetInfo` free VRAM so competing processes present at device-open time
+/// can never pollute `cache_reserve` and be double-subtracted alongside
+/// `others` (Issue #431), nor freeze stale headroom across external process
+/// exits.
+///
+/// Formula: `(capacity / 32).clamp(256 MiB, 512 MiB).min(capacity / 4)`
+/// (256 MiB @ 8 GiB, 384 MiB @ 12 GiB, 512 MiB @ 16–32 GiB). Leaves room for
+/// an external CUDA primary context to initialize and trigger Magnitude's live
+/// shrink path instead of failing immediately with `CUDA_ERROR_OUT_OF_MEMORY`
+/// (F-050).
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
-pub(crate) fn cuda_primary_ctx_reserve(
-    free_before_ctx: Option<u64>,
-    free_after_ctx: u64,
-    capacity: u64,
-) -> u64 {
-    match free_before_ctx {
-        Some(before) => before.saturating_sub(free_after_ctx).min(capacity),
-        None => capacity.saturating_sub(free_after_ctx).min(capacity),
-    }
+pub(crate) fn discrete_cuda_elastic_headroom(capacity: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    (capacity / 32).clamp(256 * MIB, 512 * MIB).min(capacity / 4)
 }
 
 /// Elastic VRAM cache reserve for discrete devices whose memory manager needs
@@ -1976,27 +1974,13 @@ Node 0, zone   Normal
         // Empty or missing zoneinfo returns None cleanly.
         assert_eq!(parse_linux_uma_reserve("", Some(65536), 4096), None);
 
-        // 2. CUDA: measured `free_before_ctx - free_after_ctx` on 12 GB, 24 GB, 32 GB.
-        // 12 GB RTX 3060 (~280 MiB primary context):
-        assert_eq!(
-            cuda_primary_ctx_reserve(Some(12 * GIB - 200 * MIB), 12 * GIB - 480 * MIB, 12 * GIB),
-            280 * MIB
-        );
-        // 24 GB A10G (~258 MiB primary context):
-        assert_eq!(
-            cuda_primary_ctx_reserve(Some(24 * GIB), 24 * GIB - 258 * MIB, 24 * GIB),
-            258 * MIB
-        );
-        // 32 GB RTX 5090 (~410 MiB primary context):
-        assert_eq!(
-            cuda_primary_ctx_reserve(Some(32 * GIB), 32 * GIB - 410 * MIB, 32 * GIB),
-            410 * MIB
-        );
-        // Direct open without prior unopened sample uses initial post-open driver delta:
-        assert_eq!(
-            cuda_primary_ctx_reserve(None, 24 * GIB - 320 * MIB, 24 * GIB),
-            320 * MIB
-        );
+        // 2. CUDA: pure capacity-derived elastic headroom on 8/12/16/24/32 GB & tiny stores.
+        assert_eq!(discrete_cuda_elastic_headroom(8 * GIB), 256 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(12 * GIB), 384 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(16 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(24 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(32 * GIB), 512 * MIB);
+        assert_eq!(discrete_cuda_elastic_headroom(512 * MIB), 128 * MIB);
 
         // 3. Metal: `Ceiling::execution_reserve()` derives from OS `reclaim_band`, bounded by `limit`.
         let m4_sample = seismic::host_samples::m4_pro();
