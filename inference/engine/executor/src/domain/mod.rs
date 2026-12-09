@@ -2354,7 +2354,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// How urgently the domain's ledgers and bank ask for timed re-reads when idle:
     /// `Active` on an active shortage/wait/step, `Opportunity` when calm but a bank
-    /// holding is short of saturation, `Settled` otherwise.
+    /// holding is short of saturation or holds elastic slots above floor on a
+    /// discrete GPU (which has no OS push pressure notification for external VRAM
+    /// contention), `Settled` otherwise.
     pub fn memory_standing(&self) -> Result<MemoryStanding, DomainError> {
         if self.stores().any(|ledger| {
             matches!(
@@ -2371,8 +2373,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(MemoryStanding::Settled);
         };
-        let unsaturated = self.derive_bank(bank, |derived| derived.iter().any(|(target, _)| target.at < target.shape.saturation_slots()))?;
-        Ok(match unsaturated {
+        let ledgers = self.resources.ledgers();
+        let poll = self.derive_bank(bank, |derived| {
+            derived.iter().any(|(target, _)| {
+                target.at < target.shape.saturation_slots()
+                    || (target.at > target.shape.floor_slots()
+                        && ledgers.of(target.tier).store() != seismic::StoreIdentity::HostRam)
+            })
+        })?;
+        Ok(match poll {
             true => MemoryStanding::Opportunity,
             false => MemoryStanding::Settled,
         })

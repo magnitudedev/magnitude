@@ -1573,10 +1573,14 @@ impl BetweenFlights {
     /// has elapsed since the last reading. External pressure, completed resizes,
     /// and owed readings still force a read inside `observe_memory`.
     fn boundary_read_due(&self, holdings: u64, allow_steady: bool) -> bool {
+        self.boundary_read_due_at(holdings, allow_steady, Instant::now())
+    }
+
+    fn boundary_read_due_at(&self, holdings: u64, allow_steady: bool, now: Instant) -> bool {
         let steady_due = allow_steady
             && self
                 .last_read_at
-                .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL);
+                .is_none_or(|at| now.saturating_duration_since(at) >= STEADY_MEMORY_READ_INTERVAL);
         self.last_read_holdings != Some(holdings) || steady_due
     }
 }
@@ -6945,6 +6949,76 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(
             per_call < std::time::Duration::from_micros(100),
             "observe_memory(boundary = false) took {per_call:?} per call"
+        );
+    }
+
+    /// During steady-state decode with unchanged `byte_holdings_generation`,
+    /// `boundary_read_due` suppresses redundant per-token reads inside
+    /// `STEADY_MEMORY_READ_INTERVAL` (250 ms) and triggers a periodic poll once
+    /// the interval elapses so external discrete GPU VRAM budget drops (DXGI
+    /// LOCAL / VK_EXT_memory_budget) are observed promptly in the shadow of a
+    /// flight and shrink the expert bank before Sysmem Fallback or `DeviceRefused`.
+    #[test]
+    fn steady_state_decode_polls_after_interval_with_unchanged_holdings() {
+        let definition = fixtures::tiny_definition();
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let (domain, bindings) = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        let (mut service, mut bindings) = match owner.pipeline {
+            Pipeline::Idle(bindings) => (owner.service, bindings),
+            Pipeline::InFlight(..) => panic!("fresh owner must start idle"),
+        };
+
+        // Initial read settles holdings and timestamps `last_read_at`.
+        let _ = service.observe(Some(&mut bindings), true).unwrap();
+        let holdings = service.domain.byte_holdings_generation();
+        let read_at = service.memory.last_read_at.expect("last_read_at recorded");
+        let readings_before = service.domain.readings_generation();
+
+        // Within `STEADY_MEMORY_READ_INTERVAL` with unchanged holdings: no poll due.
+        assert!(
+            !service.memory.boundary_read_due_at(
+                holdings,
+                true,
+                read_at + STEADY_MEMORY_READ_INTERVAL - Duration::from_millis(1),
+            ),
+            "must not poll inside steady-state interval when holdings are unchanged"
+        );
+        // Once `STEADY_MEMORY_READ_INTERVAL` elapses with unchanged holdings:
+        // Target boundaries (`allow_steady = true`) poll; Head boundaries skip.
+        let due_at = read_at + STEADY_MEMORY_READ_INTERVAL;
+        assert!(
+            !service.memory.boundary_read_due_at(holdings, false, due_at),
+            "pure Head boundaries never force steady-state poll"
+        );
+        assert!(
+            service.memory.boundary_read_due_at(holdings, true, due_at),
+            "Target boundary triggers steady-state VRAM/memory poll once interval elapses"
+        );
+
+        // Simulate the interval having elapsed and verify the shadow in-flight
+        // poll (`observe(None, true)`) actually reads memory and advances the
+        // readings generation without requiring holdings to change.
+        service.memory.last_read_at = Some(Instant::now() - STEADY_MEMORY_READ_INTERVAL - Duration::from_millis(10));
+        assert!(service.memory.boundary_read_due(holdings, true));
+        let shadow = service.observe(None, true).unwrap();
+        assert!(!shadow.unload);
+        assert_eq!(
+            service.domain.readings_generation(),
+            readings_before + 1,
+            "steady-state periodic poll must invoke read_memory when interval elapses"
+        );
+        assert!(
+            !service.memory.boundary_read_due(holdings, true),
+            "next immediate decode token skips redundant poll after reading"
         );
     }
 
