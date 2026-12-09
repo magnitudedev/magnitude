@@ -1003,6 +1003,12 @@ pub(crate) trait ShardedExecutorOps {
     fn reclaim_under_pressure(&mut self) -> u64;
     fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation>;
     fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading>;
+    fn poll_streamed_banks(
+        &mut self,
+        _make_wake: &dyn Fn() -> magnitude_executor::CompletionWake,
+    ) -> magnitude_executor::MemoryStanding {
+        magnitude_executor::MemoryStanding::Settled
+    }
     fn create_sequence(&mut self) -> Result<MeshSequenceState, String>;
     fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String>;
     fn step_drafter(
@@ -1105,6 +1111,13 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
 
     fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading> {
         ShardedMeshExecutor::observe_memory(self)
+    }
+
+    fn poll_streamed_banks(
+        &mut self,
+        make_wake: &dyn Fn() -> magnitude_executor::CompletionWake,
+    ) -> magnitude_executor::MemoryStanding {
+        ShardedMeshExecutor::poll_streamed_banks(self, make_wake)
     }
 
     fn create_sequence(&mut self) -> Result<MeshSequenceState, String> {
@@ -1225,6 +1238,13 @@ pub(crate) struct ShardedExecutionOwner<E: ShardedExecutorOps = ShardedMeshExecu
     next_request_id: u64,
     measurement_room_claim: Option<u64>,
     stopped: Option<UnloadCause>,
+    /// Wall-clock time of the last per-rank streamed bank memory poll.
+    last_bank_poll: Option<Instant>,
+    /// Whether a per-rank streamed bank poll is owed on the next `run()`
+    /// (startup, timed `Event::Reread`, OS pressure, or waking from idle).
+    bank_poll_owed: bool,
+    /// Standing returned by the latest per-rank streamed bank poll.
+    bank_standing: magnitude_executor::MemoryStanding,
 }
 
 fn sharded_request_timings(req: &ShardedRequest) -> RequestTimings {
@@ -1266,7 +1286,51 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             next_request_id: 1,
             measurement_room_claim: None,
             stopped: None,
+            last_bank_poll: None,
+            bank_poll_owed: true,
+            bank_standing: magnitude_executor::MemoryStanding::Settled,
         }
+    }
+
+    /// Convert the latest per-rank streamed-bank [`MemoryStanding`] into the
+    /// worker's timed [`Reread`] schedule (matching single-GPU `Owner::observe_memory`).
+    fn bank_reread(&self) -> Reread {
+        const ACTIVE_COST: std::time::Duration = std::time::Duration::from_millis(50);
+        const ACTIVE_CEILING: std::time::Duration = std::time::Duration::from_millis(250);
+        const OPPORTUNITY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        match self.bank_standing {
+            magnitude_executor::MemoryStanding::Active => Reread::Stands {
+                cost: ACTIVE_COST,
+                changed: true,
+                ceiling: Some(ACTIVE_CEILING),
+            },
+            magnitude_executor::MemoryStanding::Opportunity => Reread::Stands {
+                cost: OPPORTUNITY_INTERVAL,
+                changed: false,
+                ceiling: Some(OPPORTUNITY_INTERVAL),
+            },
+            magnitude_executor::MemoryStanding::Settled => Reread::Settled,
+        }
+    }
+
+    /// Poll live per-rank device & shared `HostRam` memory and follow each
+    /// rank's derived shrink/growth target when owed or past the 250 ms
+    /// steady-state polling interval.
+    fn maybe_poll_streamed_banks(&mut self) {
+        const STEADY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+        let due = self.bank_poll_owed
+            || self
+                .last_bank_poll
+                .is_none_or(|at| at.elapsed() >= STEADY_INTERVAL);
+        if !due {
+            return;
+        }
+        let wakes = Arc::clone(&self.wakes);
+        if let Some(executor) = self.executor.as_mut() {
+            self.bank_standing = executor.poll_streamed_banks(&|| wakes.completion());
+        }
+        self.last_bank_poll = Some(Instant::now());
+        self.bank_poll_owed = false;
     }
 
     fn held_entries_with(
@@ -1413,8 +1477,10 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         }
         if self.has_runnable_request() {
             self.wakes.completion().complete();
+            return Ok(Reread::Settled);
         }
-        Ok(Reread::Settled)
+        self.maybe_poll_streamed_banks();
+        Ok(self.bank_reread())
     }
 
     #[inline(never)]
@@ -1706,8 +1772,10 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
             if self.has_runnable_request() {
                 self.wakes.completion().complete();
+                return Ok(Reread::Settled);
             }
-            return Ok(Reread::Settled);
+            self.maybe_poll_streamed_banks();
+            return Ok(self.bank_reread());
         }
 
         if let Some(finish) = req.generation.finish_reason() {
@@ -1742,8 +1810,10 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
 
         if self.has_runnable_request() {
             self.wakes.completion().complete();
+            return Ok(Reread::Settled);
         }
-        Ok(Reread::Settled)
+        self.maybe_poll_streamed_banks();
+        Ok(self.bank_reread())
     }
 }
 
@@ -1869,6 +1939,13 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 .map_err(|e| e.to_string())?;
                 let retirement = receiver.retirement();
                 sender.began();
+                if self.active.is_empty()
+                    && self
+                        .last_bank_poll
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250))
+                {
+                    self.bank_poll_owed = true;
+                }
                 self.active.push_back(Box::new(ShardedRequest {
                     id: request,
                     generation,
@@ -2016,8 +2093,12 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
 
     fn event(&mut self, event: Event, _now: u64) {
         match event {
-            Event::Completion | Event::Reread => {}
+            Event::Completion => {}
+            Event::Reread => {
+                self.bank_poll_owed = true;
+            }
             Event::MemoryPressure => {
+                self.bank_poll_owed = true;
                 let held = Self::held_entries_with(&self.prefix_cache, &self.active, None);
                 if held.is_empty() {
                     self.prefix_cache.evict_all();
@@ -2097,6 +2178,9 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         // First retry publishing any buffered tokens and complete any finished
         // requests whose output buffer is now completely drained.
         self.flush_all_pending();
+        // Poll per-rank streamed expert banks on startup, timed `Event::Reread`,
+        // OS pressure, waking from idle, or every 250 ms between serving rounds.
+        self.maybe_poll_streamed_banks();
 
         // Pick the next active request whose output queue has room (not blocked
         // on unpublished tokens or pending completion).
@@ -2105,7 +2189,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             .iter()
             .position(|r| r.output.is_empty() && !r.output.has_pending_finish())
         else {
-            return Ok(Reread::Settled);
+            return Ok(self.bank_reread());
         };
         let mut req = self.active.remove(runnable_pos).expect("runnable request");
         if !req.sender.receiver_open() {
@@ -2113,8 +2197,10 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
             if self.has_runnable_request() {
                 self.wakes.completion().complete();
+                return Ok(Reread::Settled);
             }
-            return Ok(Reread::Settled);
+            self.maybe_poll_streamed_banks();
+            return Ok(self.bank_reread());
         }
         let allowance = clamped_sharded_round_allowance(
             &req.generation,
@@ -2160,8 +2246,9 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 self.active.push_back(req);
                 if self.has_runnable_request() {
                     self.wakes.completion().complete();
+                    return Ok(Reread::Settled);
                 }
-                return Ok(Reread::Settled);
+                return Ok(self.bank_reread());
             }
             Err((generation, err)) => {
                 req.generation = generation;
@@ -5667,5 +5754,160 @@ mod tests {
             "transient completion must reclaim idle state pools"
         );
         assert_eq!(exec.mesh_state_occupied_bytes(), 0);
+    }
+
+    #[test]
+    fn sharded_owner_polls_streamed_banks_across_reread_pressure_and_idle_admit() {
+        use std::collections::VecDeque as StdVecDeque;
+        use magnitude_executor::MemoryStanding;
+
+        struct BankPollExecutor {
+            inner: Box<magnitude_executor::ShardedMeshExecutor>,
+            standings: StdVecDeque<MemoryStanding>,
+            poll_calls: usize,
+        }
+
+        impl ShardedExecutorOps for BankPollExecutor {
+            fn is_quarantined(&self) -> bool { self.inner.is_quarantined() }
+            fn hidden(&self) -> u64 { self.inner.hidden() }
+            fn supports_vision(&self) -> bool { false }
+            fn encode_vision(&mut self, _: &magnitude_family_contracts::PreparedVisionInput) -> Result<Vec<u8>, String> { Err("no vision".into()) }
+            fn supports_drafter(&self) -> bool { false }
+            fn drafter_domain_id(&self) -> Option<ResourceDomainId> { None }
+            fn mesh_state_occupied_bytes(&self) -> u64 { self.inner.mesh_state_occupied_bytes() }
+            fn reclaim_state_pools(&mut self) -> u64 { self.inner.reclaim_state_pools() }
+            fn reclaim_under_pressure(&mut self) -> u64 { self.inner.reclaim_under_pressure() }
+            fn poll_streamed_banks(
+                &mut self,
+                _make_wake: &dyn Fn() -> magnitude_executor::CompletionWake,
+            ) -> MemoryStanding {
+                self.poll_calls += 1;
+                self.standings.pop_front().unwrap_or(MemoryStanding::Settled)
+            }
+            fn store_allocations(&self) -> Vec<magnitude_executor::StoreAllocation> { self.inner.store_allocations() }
+            fn observe_memory(&self) -> Vec<magnitude_executor::platform::DomainReading> { self.inner.observe_memory() }
+            fn create_sequence(&mut self) -> Result<MeshSequenceState, String> { self.inner.create_sequence() }
+            fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String> { self.inner.create_head_sequence() }
+            fn step_drafter(
+                &mut self,
+                head_seq: magnitude_state::SequenceState,
+                op: &Operation,
+            ) -> Result<
+                (magnitude_state::SequenceState, magnitude_executor::Outcome),
+                (Option<magnitude_state::SequenceState>, String),
+            > {
+                self.inner.step_drafter(head_seq, op)
+            }
+            fn reconcile_head_sequence(
+                &self,
+                head_seq: magnitude_state::SequenceState,
+                pos: usize,
+            ) -> Result<magnitude_state::SequenceState, String> {
+                self.inner.reconcile_head_sequence(head_seq, pos)
+            }
+            fn step_verify_with_conditioning(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                committed: usize,
+                acceptable: usize,
+                out_rows: usize,
+                collect_full_logits: bool,
+                capture_features: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<
+                (
+                    magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                    magnitude_executor::MeshVerifyOutput,
+                ),
+                (MeshSequenceState, String),
+            > {
+                self.inner.step_verify_with_conditioning(
+                    seq, tokens, coords, conditioning, committed, acceptable,
+                    out_rows, collect_full_logits, capture_features, launch_work,
+                )
+            }
+            fn commit_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+                accepted: usize,
+            ) -> Result<MeshSequenceState, String> {
+                self.inner.commit_verify(adv, accepted)
+            }
+            fn abort_verify(
+                &mut self,
+                adv: magnitude_executor::mesh::sharded::MeshVerifyAdvance,
+            ) -> MeshSequenceState {
+                self.inner.abort_verify(adv)
+            }
+            fn step_tokens_with_work_recoverable(
+                &mut self,
+                seq: MeshSequenceState,
+                tokens: &[i32],
+                coords: Option<&[[i32; 3]]>,
+                conditioning: Option<&[ConditioningOverlay<'_>]>,
+                collect_full_logits: bool,
+                launch_work: magnitude_executor::LaunchWork,
+            ) -> Result<(MeshSequenceState, magnitude_executor::MeshStepOutput), (MeshSequenceState, String)> {
+                self.inner.step_tokens_with_work_recoverable(
+                    seq, tokens, coords, conditioning, collect_full_logits, launch_work,
+                )
+            }
+        }
+
+        let fixture = TestShardedMmFixture::new();
+        let exec = Box::new(BankPollExecutor {
+            inner: fixture.build_executor(false, 256),
+            standings: StdVecDeque::from([
+                MemoryStanding::Opportunity,
+                MemoryStanding::Active,
+                MemoryStanding::Settled,
+            ]),
+            poll_calls: 0,
+        });
+        let service = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let mut owner = ShardedExecutionOwner::new(
+            exec,
+            Arc::new(Plain),
+            service,
+            Arc::new(TestShardedRecordingWakes),
+            16 << 20,
+            4,
+        );
+
+        // Initial run owes a bank poll and propagates `Opportunity` via `Reread::Stands`.
+        assert!(matches!(
+            owner.run(0).unwrap(),
+            Reread::Stands { changed: false, ceiling: Some(d), .. } if d == std::time::Duration::from_secs(2)
+        ));
+        assert_eq!(owner.executor.as_ref().unwrap().poll_calls, 1);
+
+        // Back-to-back idle run within the 250ms cadence skips redundant polling.
+        assert!(matches!(
+            owner.run(1).unwrap(),
+            Reread::Stands { changed: false, .. }
+        ));
+        assert_eq!(owner.executor.as_ref().unwrap().poll_calls, 1);
+
+        // Timed `Event::Reread` owes an immediate poll and propagates `Active`.
+        owner.event(Event::Reread, 2);
+        assert!(matches!(
+            owner.run(2).unwrap(),
+            Reread::Stands { changed: true, ceiling: Some(d), .. } if d == std::time::Duration::from_millis(250)
+        ));
+        assert_eq!(owner.executor.as_ref().unwrap().poll_calls, 2);
+
+        // `Event::MemoryPressure` owes an immediate poll and propagates `Settled`.
+        owner.event(Event::MemoryPressure, 3);
+        assert_eq!(owner.run(3).unwrap(), Reread::Settled);
+        assert_eq!(owner.executor.as_ref().unwrap().poll_calls, 3);
     }
 }

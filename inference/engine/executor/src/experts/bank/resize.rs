@@ -23,6 +23,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+/// Outcome of one live between-flight rank bank poll
+/// ([`ExpertBank::follow_live_target`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveBankStep {
+    /// Bank is steady at its derived target with no resize in motion.
+    Idle,
+    /// A shrink or growth completed at this step.
+    Changed,
+    /// A resize or async pool release is still in flight.
+    Running,
+    /// Growth was refused by the device/OS; caller should back off retries.
+    GrowthRefused,
+}
+
 /// Waiter-priority gate paired with the bank's `rises: Mutex<()>` so
 /// domain-thread observations ([`ExpertBank::hold_rises`]) are never starved
 /// behind consecutive background growth slots ([`grow_by_slots`]) under an
@@ -1013,6 +1027,246 @@ impl ExpertBank {
         let landed = self.slots();
         self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
         Ok(landed)
+    }
+
+    /// Outcome of one live between-flight bank target step on an independently
+    /// polled rank ([`Self::follow_live_target`]).
+    pub(crate) fn follow_live_target(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        allow_grow: bool,
+        make_wake: &dyn Fn() -> CompletionWake,
+    ) -> Result<LiveBankStep, DomainError> {
+        if !self.is_serving() {
+            return Ok(LiveBankStep::Idle);
+        }
+        let mut changed = false;
+        let mut refused = false;
+        if let Some(resized) = self.advance()? {
+            if matches!(
+                resized,
+                BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }
+            ) {
+                self.watcher.shared().record_growth_refusal();
+                refused = true;
+            }
+            let landed = self.slots();
+            self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+            changed = true;
+        }
+        if let Some((resized, _)) = self.advance_host()? {
+            if matches!(
+                resized,
+                BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }
+            ) {
+                self.watcher.shared().record_growth_refusal();
+                refused = true;
+            }
+            let landed = self.host_slots();
+            self.cache.fit(BankHolding::Host, self.above_floor(BankTier::Host, landed));
+            changed = true;
+        }
+        // Reconcile any residual `PoolClass::Records(rank)` releasing bytes
+        // once a tier's bank is idle with no async pool release in flight.
+        for tier in [BankTier::Bank, BankTier::Host] {
+            let busy = match tier {
+                BankTier::Bank => self.resizing(),
+                BankTier::Host => self.host_growing() || self.host_backing(),
+            };
+            if !busy && self.pool_releasing(tier).is_none() {
+                let ledger = ledgers.of(tier);
+                ledger.reconcile_pool_releasing(ledger.records_class());
+            }
+        }
+        if refused {
+            return Ok(LiveBankStep::GrowthRefused);
+        }
+        let counts = &self.counts;
+        let at = self.slots();
+        let mut targets = Vec::with_capacity(2);
+        if !self.plan.whole() {
+            let bank_block = self.plan.tier_block_bytes(BankTier::Bank);
+            let floor = counts.floor();
+            targets.push(crate::experts::derived::HoldingTarget {
+                holding: BankHolding::Experts,
+                tier: BankTier::Bank,
+                at,
+                owed: self
+                    .cache
+                    .deficit(BankHolding::Experts, self.above_floor(BankTier::Bank, at)),
+                prefill_reserve: self.plan.prefill_idle_class_bytes,
+                device_headroom: None,
+                shape: crate::experts::derived::BankShape::new(
+                    bank_block,
+                    floor,
+                    self.plan.ceiling,
+                    self.plan.ceiling,
+                ),
+                charge: Box::new(move |slots| counts.resident_charge(slots)),
+            });
+        }
+        if let Some((host, ceiling)) = self.host_tier() {
+            let host_block = self.plan.tier_block_bytes(BankTier::Host);
+            let sat = counts.host_saturation_at(at);
+            let bound = if self.host_backing() {
+                host
+            } else {
+                ceiling.min(sat)
+            };
+            targets.push(crate::experts::derived::HoldingTarget {
+                holding: BankHolding::Host,
+                tier: BankTier::Host,
+                at: host,
+                owed: self
+                    .cache
+                    .deficit(BankHolding::Host, self.above_floor(BankTier::Host, host)),
+                prefill_reserve: self.plan.prefill_idle_host_bytes,
+                device_headroom: self.device.host_tier_headroom(),
+                shape: crate::experts::derived::BankShape::host(
+                    host_block,
+                    ceiling,
+                    bound,
+                    self.plan.whole_at(at),
+                ),
+                charge: Box::new(move |slots| counts.host_charge(slots)),
+            });
+        }
+        if targets.is_empty() {
+            return Ok(if changed { LiveBankStep::Changed } else { LiveBankStep::Idle });
+        }
+        let derived = crate::experts::derived::derive(ledgers, &targets);
+        // Shrinks always take priority over growths (matching P = 1 `select_bank_move`).
+        for &(target, want) in &derived {
+            if want < target.at {
+                let tier = target.tier;
+                self.stop_growth(tier);
+                let running = match tier {
+                    BankTier::Bank => self.resizing(),
+                    BankTier::Host => self.host_growing() || self.host_backing(),
+                };
+                if running {
+                    return Ok(LiveBankStep::Running);
+                }
+                let floor = self.floor(tier);
+                let Some(shallowest) = crate::planning::releasing(
+                    target.at,
+                    floor,
+                    0,
+                    |s| Ok::<_, DomainError>((target.charge)(s)),
+                )?
+                .filter(|_| want < target.at) else {
+                    continue;
+                };
+                let deepest = want.min(shallowest);
+                let step = self.shrink(tier, (shallowest, deepest), Instant::now(), Duration::ZERO)?;
+                if matches!(step, BankStep::Begun(_)) {
+                    match tier {
+                        BankTier::Bank => {
+                            let _ = self.advance()?;
+                            let landed = self.slots();
+                            self.cache
+                                .fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
+                        }
+                        BankTier::Host => {
+                            let _ = self.advance_host()?;
+                            let landed = self.host_slots();
+                            self.cache
+                                .fit(BankHolding::Host, self.above_floor(BankTier::Host, landed));
+                        }
+                    }
+                    make_wake().complete();
+                    return Ok(LiveBankStep::Changed);
+                }
+                if matches!(step, BankStep::Running) {
+                    return Ok(LiveBankStep::Running);
+                }
+            }
+        }
+        if allow_grow {
+            for &(target, want) in &derived {
+                if want > target.at {
+                    let tier = target.tier;
+                    let busy = match tier {
+                        BankTier::Bank => self.resizing(),
+                        BankTier::Host => self.host_growing() || self.host_backing(),
+                    };
+                    if busy {
+                        return Ok(LiveBankStep::Running);
+                    }
+                    if let Some(pool) = self.pool_releasing(tier) {
+                        let w = make_wake();
+                        pool.wake_on_release(move || w.complete());
+                        return Ok(LiveBankStep::Running);
+                    }
+                    let from_bytes = (target.charge)(target.at);
+                    let bytes = (target.charge)(want).saturating_sub(from_bytes);
+                    if bytes == 0 {
+                        continue;
+                    }
+                    let ledger = ledgers.of(tier);
+                    let Ok(claim) = ledger.change(|keeping| match tier {
+                        BankTier::Host => ledger.backing_pinned(&keeping.claims(), bytes),
+                        BankTier::Bank => {
+                            ledger.backing(&keeping.claims(), ledger.records_class(), bytes)
+                        }
+                    }) else {
+                        continue;
+                    };
+                    self.cache.grow(target.holding, claim);
+                    let step = match target.holding {
+                        BankHolding::Experts => self.grow(want, ledger.clone(), make_wake()),
+                        BankHolding::Host => self.grow_host(want, ledger.clone(), make_wake()),
+                        BankHolding::Table { .. } => Ok(BankStep::AtLimit),
+                    };
+                    if !matches!(step, Ok(BankStep::Begun(_))) {
+                        let landed = match tier {
+                            BankTier::Bank => self.slots(),
+                            BankTier::Host => self.host_slots(),
+                        };
+                        self.cache.fit(target.holding, self.above_floor(tier, landed));
+                    }
+                    if matches!(step?, BankStep::Begun(_) | BankStep::Running) {
+                        return Ok(LiveBankStep::Running);
+                    }
+                }
+            }
+        }
+        let any_running = self.resizing() || self.host_growing() || self.host_backing();
+        if any_running {
+            Ok(LiveBankStep::Running)
+        } else if changed {
+            Ok(LiveBankStep::Changed)
+        } else {
+            Ok(LiveBankStep::Idle)
+        }
+    }
+
+    /// Whether this rank's bank should keep periodic idle polling active
+    /// (short of saturation or holding elastic slots above floor on a discrete
+    /// GPU that has no OS push notification for external VRAM contention).
+    pub(crate) fn needs_idle_poll(&self, ledgers: &crate::memory::ledger::DeviceLedgers) -> bool {
+        if !self.is_serving() {
+            return false;
+        }
+        if self.resizing() || self.host_growing() || self.host_backing() {
+            return true;
+        }
+        if !self.plan.whole() {
+            let at = self.slots();
+            let floor = self.counts.floor();
+            if at < self.plan.ceiling
+                || (at > floor && ledgers.of(BankTier::Bank).store() != seismic::StoreIdentity::HostRam)
+            {
+                return true;
+            }
+        }
+        if let Some((host, ceiling)) = self.host_tier() {
+            let sat = self.counts.host_saturation_at(self.slots()).min(ceiling);
+            if !self.plan.whole_at(self.slots()) && host < sat {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether this bank has a linked host tier with planned load-time host

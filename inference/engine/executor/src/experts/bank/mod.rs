@@ -28,6 +28,7 @@ use seismic::{Device, Tensor};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use super::{copies, HostCompute, Machine};
+pub(crate) use resize::LiveBankStep;
 pub(in crate::experts) use resize::Stores;
 use resize::{Commitment, HostTier};
 use crate::storage_thread::StorageThread;

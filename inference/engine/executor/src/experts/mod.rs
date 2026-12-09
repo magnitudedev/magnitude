@@ -104,7 +104,7 @@ pub use directory::{LayerCurve, MissCurve, RoutedRead};
 pub use directory::{Recency, replay};
 pub use bank::LoadPools;
 pub(crate) use bank::Places;
-pub(crate) use bank::{ExpertBank, ExpertStep, HeldTable, PooledRecords, PromptRoutes, Recording, ServedBank, StepFailure, StepRoute, StepTiming, fixture_pool, pooled_records, pooled_slabs};
+pub(crate) use bank::{ExpertBank, ExpertStep, HeldTable, LiveBankStep, PooledRecords, PromptRoutes, Recording, ServedBank, StepFailure, StepRoute, StepTiming, fixture_pool, pooled_records, pooled_slabs};
 
 use magnitude_kernels::constants;
 
