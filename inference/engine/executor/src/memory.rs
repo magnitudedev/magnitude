@@ -7,6 +7,7 @@
 //! allocation's bytes are stated in by the storage they lie in
 //! ([`ClaimDemand`]).
 
+pub mod headroom;
 pub(crate) mod journal;
 pub mod ledger;
 pub mod scratch;

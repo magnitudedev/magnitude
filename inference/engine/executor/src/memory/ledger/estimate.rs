@@ -2,8 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+use crate::memory::headroom::{
+    LiveIncrementalInput, StoreHeadroom, StoreHeadroomInput, StoreReserveKind, StoreReservePolicy,
+};
 use crate::memory::shortage;
-use crate::memory::supply::{Ceiling, DiscreteCacheReservePolicy, HostGrant, Observed, Reading};
+use crate::memory::supply::{Ceiling, HostGrant, Observed, Reading};
 
 use super::changes::Sampled;
 use super::state::{FoldedReading, State};
@@ -41,6 +44,7 @@ mod m5_estimate_derivation_tests {
     #[test]
     fn live_wddm_bank_headroom_stops_immediately_on_dxgi_budget_snapback() {
         use crate::memory::ledger::{CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use crate::memory::supply::DiscreteCacheReservePolicy;
         use std::sync::Arc;
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
@@ -180,9 +184,9 @@ pub(super) struct Read {
     /// compaction floor); 0 on plain host stores and wired-ceiling Metal.
     /// Never subtracted from `budget()` or resident admission `room()`.
     cache_reserve: u64,
-    /// Elastic VRAM cache reserve policy for discrete device stores
-    /// (`Fixed`, `WddmLocal`, or `TtmSpill`).
-    reserve_policy: DiscreteCacheReservePolicy,
+    /// Single-owner reserve policy profile derived from [`Reading`], feeding
+    /// [`StoreReservePolicy::compute`] and [`StoreReservePolicy::live_incremental_headroom`].
+    policy: StoreReservePolicy,
     /// The store's pool block unit at the reading (`State::unit`).
     unit: u64,
     /// What the process had allocated as the sample shows it (including any
@@ -627,8 +631,31 @@ impl Estimate {
         u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64")
     }
 
+    /// Single-owner headroom snapshot from [`StoreReservePolicy::compute`].
+    fn headroom(&self, allow_critical_veto: bool) -> StoreHeadroom {
+        let budget = self.budget();
+        let immediate_budget = u64::try_from(
+            (i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0),
+        )
+        .expect("a store's bytes fit u64");
+        self.read.policy.compute(StoreHeadroomInput {
+            total: self.read.total,
+            capacity: self.read.capacity,
+            budget,
+            immediate_budget,
+            others: self.read.others,
+            grant: self.read.grant,
+            unit: self.read.unit,
+            guarantee: self.guarantee(),
+            cap: self.read.cap,
+            pressure: self.read.pressure,
+            allow_critical_veto,
+        })
+    }
+
     /// Effective budget ceiling for elastic bank holdings (`hold_room`,
-    /// `grow_room`, `import_room`, and runtime shrink derivation):
+    /// `grow_room`, `import_room`, and runtime shrink derivation), delegated
+    /// to the single-owner [`StoreReservePolicy::compute`]:
     /// - on a wired GPU ceiling (`HostGrant::Wired`, e.g. Apple Silicon Metal),
     ///   bank buffers are unreclaimable wired host memory (`Wiring::Wired`), so
     ///   they obey the same physical law as pinned host tiers
@@ -636,41 +663,13 @@ impl Estimate {
     ///   always preserving `pinned_reserve` = `reclaim_band + unit`), bounded by
     ///   `grant - unit` (where `grant` already excludes `Ceiling::execution_reserve()`);
     /// - on unwired unified GPU host stores, bounds by `immediate_supply` minus
-    ///   `cache_reserve` and one `unit` cushion;
+    ///   `cache_reserve` and one `unit` cushion (and `grant - cache_reserve - unit`);
     /// - on discrete stores, delegates to
     ///   [`DiscreteCacheReservePolicy::safe_occupancy`] (`WddmLocal` reserves
-    ///   [`wddm_local_cache_reserve`] below `budget()`, `TtmSpill` enforces
+    ///   `wddm_local_cache_reserve` below `budget()`, `TtmSpill` enforces
     ///   `discrete_device_safe_occupancy`, and `Fixed` subtracts `cache_reserve`).
     pub fn bank_budget(&self) -> u64 {
-        match (self.read.ceiling, self.read.grant) {
-            (Some(_), Some(grant)) => self
-                .pinned_supply_budget()
-                .min(grant.saturating_sub(self.read.unit)),
-            // Unwired unified GPU host stores (e.g. Linux UMA `cuMemAlloc`
-            // with `cache_reserve` = `/proc/zoneinfo` compaction floor):
-            // high-order GPU/DMA allocations cannot safely consume swap-backed
-            // `cold_reclaimable` without triggering multi-second synchronous
-            // `compact_zone` + direct reclaim stalls. Bound elastic bank
-            // budget by `immediate_supply` (`free_beyond_target + clean_cache`)
-            // minus `cache_reserve` and one `unit` cushion so the next slot
-            // claim never straddles the compaction watermark.
-            (None, Some(_)) if self.read.cache_reserve > 0 => {
-                let budget = self.budget().saturating_sub(self.read.cache_reserve);
-                let immediate_budget = u64::try_from(
-                    (i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0),
-                )
-                .expect("a store's bytes fit u64")
-                .saturating_sub(self.read.cache_reserve)
-                .saturating_sub(self.read.unit);
-                budget.min(immediate_budget)
-            }
-            _ => self.read.reserve_policy.safe_occupancy(
-                self.read.total,
-                self.read.others,
-                self.budget(),
-                self.read.cache_reserve,
-            ),
-        }
+        self.headroom(false).elastic_bank_budget
     }
 
     /// Room available to elastic bank growth under `rise` (host supply pulse)
@@ -740,8 +739,7 @@ impl Estimate {
     /// never counting swap-backed `cold_reclaimable` pages and always keeping
     /// the OS/container clean-page-cache reserve intact.
     pub fn pinned_budget(&self) -> u64 {
-        let room = self.pinned_supply_budget();
-        self.read.grant.map_or(room, |grant| grant.min(room))
+        self.headroom(false).pinned_budget
     }
 
     /// What a pinned host allocation may take beside committed memory and the
@@ -792,11 +790,26 @@ impl Estimate {
     /// (`scarcity_threshold(sample.reclaim_band, unit, 0)`), `guarantee`
     /// (others' rise), and any standing boundary `cap`.
     pub fn live_pinned_headroom(&self, sample: &seismic::HostSample) -> u64 {
-        let live = Reading::host(sample).pinned_headroom(self.guarantee(), self.read.unit);
-        match self.read.cap {
-            Some(cap) => live.min(cap.saturating_sub(self.allocated.saturating_add(self.read.credited))),
-            None => live,
-        }
+        StoreReservePolicy::host(sample.reclaim_band, u64::MAX).live_incremental_headroom(
+            LiveIncrementalInput {
+                immediate_supply: Reading::host(sample).immediate_supply(),
+                pressure: sample.pressure,
+                allow_pressure_veto: false,
+                unit: self.read.unit,
+                rise: self.guarantee(),
+                allocated: self.allocated,
+                credited: self.read.credited,
+                competing_unbacked: 0,
+                extra_demand: 0,
+                newly_evicted: 0,
+                wired_room: None,
+                grant: None,
+                cap: self.read.cap,
+                discrete_live: None,
+                total: sample.total,
+                others: self.read.others,
+            },
+        )
     }
 
     /// Whether this store is an unwired unified GPU host store (e.g. Linux
@@ -804,7 +817,7 @@ impl Estimate {
     /// non-zero `/proc/zoneinfo` compaction `cache_reserve`, as distinct from
     /// discrete VRAM or wired Apple Metal `recommendedMaxWorkingSetSize`).
     pub fn is_unwired_unified_host(&self) -> bool {
-        self.read.ceiling.is_none() && self.read.grant.is_some() && self.read.cache_reserve > 0
+        self.read.policy.is_unwired_unified()
     }
 
     /// Whether this store is a Windows WDDM discrete device store
@@ -812,7 +825,7 @@ impl Estimate {
     /// tighten mid-growth and must be checked per slot during elastic bank
     /// growth ([`Self::live_wddm_bank_headroom`]).
     pub fn is_wddm_local(&self) -> bool {
-        self.read.reserve_policy == DiscreteCacheReservePolicy::WddmLocal
+        self.read.policy.is_wddm_local()
     }
 
     /// Live incremental headroom for `BankTier::Bank` growth on a Windows WDDM
@@ -832,20 +845,24 @@ impl Estimate {
             .held_now()
             .saturating_sub(self.allocated)
             .saturating_sub(self_reserved_unbacked);
-        let reserve = crate::memory::supply::wddm_local_cache_reserve(live_budget);
-        let mut headroom = live_left
-            .saturating_sub(reserve)
-            .saturating_sub(self.guarantee())
-            .saturating_sub(competing_unbacked);
-        if let Some(cap) = self.read.cap {
-            let cap_room = cap.saturating_sub(
-                self.allocated
-                    .saturating_add(self.read.credited)
-                    .saturating_add(competing_unbacked),
-            );
-            headroom = headroom.min(cap_room);
-        }
-        headroom
+        self.read.policy.live_incremental_headroom(LiveIncrementalInput {
+            immediate_supply: 0,
+            pressure: None,
+            allow_pressure_veto: false,
+            unit: self.read.unit,
+            rise: self.guarantee(),
+            allocated: self.allocated,
+            credited: self.read.credited,
+            competing_unbacked,
+            extra_demand: 0,
+            newly_evicted: 0,
+            wired_room: None,
+            grant: None,
+            cap: self.read.cap,
+            discrete_live: Some((live_budget, live_left)),
+            total: self.read.total,
+            others: self.read.others,
+        })
     }
 
     /// Portion of `planned_prefill_reserve` not yet physically held in
@@ -880,48 +897,49 @@ impl Estimate {
     ///   and excluded from bank room, i.e. `!graph_slots_yield_to_bank()`), and
     ///   any unclaimed `remaining_non_bank_load`;
     /// - bounds by any standing `grant` and pressure `cap`.
+    #[allow(clippy::too_many_arguments)]
     fn unwired_uma_incremental_headroom(
         &self,
         immediate_supply: i64,
         pressure: Option<seismic::PressureLevel>,
+        allow_pressure_veto: bool,
         rise: u64,
         planned_prefill_reserve: u64,
         remaining_non_bank_load: u64,
         self_reserved_unbacked: u64,
     ) -> u64 {
-        if pressure == Some(seismic::PressureLevel::Critical) {
-            return 0;
-        }
         let competing_unbacked = self
             .held_now()
             .saturating_sub(self.allocated)
             .saturating_sub(self_reserved_unbacked);
-        let unallocated_prefill = self.unallocated_prefill_reserve(planned_prefill_reserve);
-        let demand = competing_unbacked
-            .saturating_add(unallocated_prefill)
+        let extra_demand = self
+            .unallocated_prefill_reserve(planned_prefill_reserve)
             .saturating_add(remaining_non_bank_load);
-        let reserve = i128::from(self.read.cache_reserve)
-            .saturating_add(i128::from(self.read.unit))
-            .saturating_add(i128::from(rise))
-            .saturating_add(i128::from(demand));
-        let mut live = u64::try_from((i128::from(immediate_supply) - reserve).max(0))
-            .expect("a store's bytes fit u64");
-        let used_and_demand = self
-            .allocated
-            .saturating_add(self.read.credited)
-            .saturating_add(demand);
-        if let Some(grant) = self.read.grant {
-            let grant_room = grant
-                .saturating_sub(self.read.cache_reserve)
-                .saturating_sub(self.read.unit)
-                .saturating_sub(used_and_demand);
-            live = live.min(grant_room);
-        }
-        if let Some(cap) = self.read.cap {
-            let cap_room = cap.saturating_sub(used_and_demand);
-            live = live.min(cap_room);
-        }
-        live
+        let policy = StoreReservePolicy {
+            kind: StoreReserveKind::UnwiredUnified {
+                cache_reserve: self.read.cache_reserve,
+                reclaim_band: self.read.pinned_reserve.saturating_sub(self.read.unit),
+            },
+            max_allocation_bytes: u64::MAX,
+        };
+        policy.live_incremental_headroom(LiveIncrementalInput {
+            immediate_supply,
+            pressure,
+            allow_pressure_veto,
+            unit: self.read.unit,
+            rise,
+            allocated: self.allocated,
+            credited: self.read.credited,
+            competing_unbacked,
+            extra_demand,
+            newly_evicted: 0,
+            wired_room: None,
+            grant: self.read.grant,
+            cap: self.read.cap,
+            discrete_live: None,
+            total: self.read.total,
+            others: self.read.others,
+        })
     }
 
     /// Total non-displacing settlement room on an unwired unified host store
@@ -937,7 +955,8 @@ impl Estimate {
         self.cache()
             .saturating_add(self.unwired_uma_incremental_headroom(
                 self.read.immediate_supply,
-                None,
+                self.read.pressure,
+                false,
                 self.guarantee(),
                 0,
                 0,
@@ -956,6 +975,7 @@ impl Estimate {
         bank.saturating_add(self.unwired_uma_incremental_headroom(
             self.read.immediate_supply,
             self.read.pressure,
+            true,
             self.guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
@@ -975,6 +995,7 @@ impl Estimate {
         let room = bank.saturating_add(self.unwired_uma_incremental_headroom(
             self.read.immediate_supply,
             self.read.pressure,
+            true,
             self.peak_guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
@@ -1008,6 +1029,7 @@ impl Estimate {
         self.unwired_uma_incremental_headroom(
             Reading::host(sample).with_dedicated(self.read.dedicated).immediate_supply(),
             sample.pressure,
+            true,
             self.guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
@@ -1038,42 +1060,50 @@ impl Estimate {
         sample: &seismic::HostSample,
         self_reserved_unbacked: u64,
     ) -> u64 {
-        if matches!(
-            sample.pressure,
-            Some(seismic::PressureLevel::Warn | seismic::PressureLevel::Critical)
-        ) {
-            return 0;
-        }
         let competing_unbacked = self
             .held_now()
             .saturating_sub(self.allocated)
             .saturating_sub(self_reserved_unbacked);
         let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
-        let mut live = Reading::host(sample)
-            .pinned_headroom(self.guarantee(), self.read.unit)
-            .saturating_sub(newly_evicted)
-            .saturating_sub(competing_unbacked);
-        if let (Some(ceiling), Some(wired)) = (self.read.ceiling, sample.wired) {
-            let effective_limit = match wired.limit {
-                seismic::WiredLimit::OsDefault => ceiling.limit,
-                seismic::WiredLimit::Set(bytes) => bytes.min(ceiling.limit),
-            };
-            let wired_room = effective_limit
-                .saturating_sub(wired.wire_count)
-                .saturating_sub(ceiling.execution_reserve())
-                .saturating_sub(self.read.unit)
-                .saturating_sub(competing_unbacked);
-            live = live.min(wired_room);
-        }
-        if let Some(cap) = self.read.cap {
-            let cap_room = cap.saturating_sub(
-                self.allocated
-                    .saturating_add(self.read.credited)
-                    .saturating_add(competing_unbacked),
-            );
-            live = live.min(cap_room);
-        }
-        live
+        let wired_room = match (self.read.ceiling, sample.wired) {
+            (Some(ceiling), Some(wired)) => {
+                let effective_limit = match wired.limit {
+                    seismic::WiredLimit::OsDefault => ceiling.limit,
+                    seismic::WiredLimit::Set(bytes) => bytes.min(ceiling.limit),
+                };
+                Some(
+                    effective_limit
+                        .saturating_sub(wired.wire_count)
+                        .saturating_sub(ceiling.execution_reserve()),
+                )
+            }
+            _ => None,
+        };
+        let policy = StoreReservePolicy {
+            kind: StoreReserveKind::WiredUnified {
+                reclaim_band: sample.reclaim_band,
+                wired_limit: self.read.ceiling.map_or(self.read.total, |c| c.limit),
+            },
+            max_allocation_bytes: u64::MAX,
+        };
+        policy.live_incremental_headroom(LiveIncrementalInput {
+            immediate_supply: Reading::host(sample).immediate_supply(),
+            pressure: sample.pressure,
+            allow_pressure_veto: true,
+            unit: self.read.unit,
+            rise: self.guarantee(),
+            allocated: self.allocated,
+            credited: self.read.credited,
+            competing_unbacked,
+            extra_demand: 0,
+            newly_evicted,
+            wired_room,
+            grant: self.read.grant,
+            cap: self.read.cap,
+            discrete_live: None,
+            total: sample.total,
+            others: self.read.others,
+        })
     }
 
     /// Highest live per-byte [`Value`] of held `CacheKind::Bank` entries
@@ -1529,7 +1559,7 @@ impl State {
         let immediate_supply = reading.immediate_supply();
         let pinned_reserve = reading.pinned_reserve(unit);
         let cache_reserve = reading.cache_reserve();
-        let reserve_policy = reading.reserve_policy();
+        let policy = reading.reserve_policy_spec(u64::MAX);
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
@@ -1564,7 +1594,7 @@ impl State {
             immediate_supply,
             pinned_reserve,
             cache_reserve,
-            reserve_policy,
+            policy,
             unit,
             visible: visible_allocated,
             nonresident,

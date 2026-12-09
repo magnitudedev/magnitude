@@ -15,6 +15,7 @@
 
 use super::{AssessmentFit, AssessmentFitVerdict, AssessmentMemoryCharge, ExecutionPlanDraft, PlannedDevice, StoreDemands};
 use crate::assessment::DomainFit;
+use crate::memory::headroom::{StoreHeadroomInput, StoreReservePolicy};
 use crate::memory::ledger::{DeviceLedgers, DeviceReading};
 use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice};
 use crate::PlanError;
@@ -219,8 +220,13 @@ impl MemoryBudget {
         });
         let wired_immediate_available = (unified_host && at.device.wired_limit().is_some())
             .then(|| at.device.pinned_room().saturating_add(held).min(device_available));
-        let bank_device_available = (!unified_host && at.device.bank_budget() < at.device.budget())
-            .then(|| at.device.import_room().saturating_add(held).min(device_available));
+        let bank_device_available = if at.device.is_unwired_unified_host() {
+            Some(device_available)
+        } else if at.device.bank_budget() < at.device.budget() {
+            Some(at.device.import_room().saturating_add(held).min(device_available))
+        } else {
+            None
+        };
         let max_allocation_bytes = executor.limits().max_allocation.bytes();
         Self {
             device,
@@ -393,27 +399,116 @@ impl MemoryBudget {
                     PlanError::ResourcePlanning("executor has no device storage path".into())
                 })?
         };
-        let wired_reserve = if unified_host && executor.backend() == seismic::BackendName::Metal {
-            status.sample.host.reclaim_band.min(device_placement.stable_bytes)
-        } else {
-            0
-        };
+        let (device_policy, dedicated) = StoreReservePolicy::from_executor(
+            topology,
+            executor,
+            &status.sample.host,
+            device_placement.stable_bytes,
+        );
+        let wired_reserve = device_policy.wired_execution_reserve();
         let device_capacity = device_placement.stable_bytes.saturating_sub(wired_reserve);
-        let device_available = match mode {
-            FitMode::Stable => device_capacity,
+        let host_fit_opt = if !unified_host || device_policy.is_wired_unified() {
+            Some(
+                fit.store(host_ram)
+                    .map_err(|error| PlanError::ResourcePlanning(error.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let host_immediate_supply = u64::try_from(
+            crate::memory::supply::Reading::host(&status.sample.host)
+                .with_dedicated(dedicated)
+                .immediate_supply()
+                .max(0),
+        )
+        .expect("a store's bytes fit u64");
+        let device_headroom = match mode {
+            FitMode::Stable => {
+                let immediate_budget = if device_policy.is_wired_unified() {
+                    host_fit_opt.map_or(device_capacity, |h| h.capacity_bytes)
+                } else {
+                    device_capacity
+                };
+                device_policy.compute(StoreHeadroomInput {
+                    total: device_placement.stable_bytes,
+                    capacity: device_capacity,
+                    budget: device_capacity,
+                    immediate_budget,
+                    others: 0,
+                    grant: unified_host.then_some(device_capacity),
+                    unit: 0,
+                    guarantee: 0,
+                    cap: None,
+                    pressure: None,
+                    allow_critical_veto: false,
+                })
+            }
             FitMode::Live => {
-                let mut live = device_placement.ceiling_bytes.min(device_capacity);
-                if unified_host && executor.backend() == seismic::BackendName::Metal {
-                    if let Some(wired) = status.sample.host.wired {
-                        let limit = match wired.limit {
-                            seismic::WiredLimit::OsDefault => device_placement.stable_bytes,
-                            seismic::WiredLimit::Set(bytes) => bytes.min(device_placement.stable_bytes),
-                        };
-                        let reserve = status.sample.host.reclaim_band.min(limit);
-                        live = live.min(limit.saturating_sub(wired.wire_count).saturating_sub(reserve));
-                    }
+                let live_grant = if device_policy.is_wired_unified() {
+                    Some(match status.sample.host.wired {
+                        Some(wired) => {
+                            let limit = match wired.limit {
+                                seismic::WiredLimit::OsDefault => device_placement.stable_bytes,
+                                seismic::WiredLimit::Set(bytes) => {
+                                    bytes.min(device_placement.stable_bytes)
+                                }
+                            };
+                            let reserve = status.sample.host.reclaim_band.min(limit);
+                            limit.saturating_sub(wired.wire_count).saturating_sub(reserve)
+                        }
+                        None => device_capacity,
+                    })
+                } else if device_policy.is_unwired_unified() {
+                    let grant_left = executor
+                        .paths(Contract::DeviceOnly)
+                        .iter()
+                        .filter_map(|id| topology.access_path(*id))
+                        .filter_map(|path| {
+                            let cap = path.grant()?.bytes.value;
+                            let left = status
+                                .grant_left(path)
+                                .and_then(Result::ok)
+                                .map_or(cap, |r| r.value.min(cap));
+                            Some(left)
+                        })
+                        .fold(0u64, u64::saturating_add)
+                        .min(device_placement.stable_bytes);
+                    Some(grant_left)
+                } else {
+                    None
+                };
+                let mut live_budget = device_placement.ceiling_bytes.min(device_capacity);
+                if let Some(grant) = live_grant {
+                    live_budget = live_budget.min(grant);
                 }
-                live
+                let immediate_budget = if unified_host {
+                    host_immediate_supply
+                } else {
+                    live_budget
+                };
+                device_policy.compute(StoreHeadroomInput {
+                    total: device_capacity,
+                    capacity: device_capacity,
+                    budget: live_budget,
+                    immediate_budget,
+                    others: device_capacity.saturating_sub(live_budget),
+                    grant: live_grant,
+                    unit: 0,
+                    guarantee: 0,
+                    cap: None,
+                    pressure: status.sample.host.pressure,
+                    allow_critical_veto: false,
+                })
+            }
+        };
+        let device_available = match mode {
+            FitMode::Stable => device_headroom.resident_budget,
+            FitMode::Live => {
+                if device_policy.is_unwired_unified() {
+                    device_headroom.elastic_bank_budget
+                } else {
+                    device_headroom.resident_budget
+                }
             }
         };
         let device = StoreBudget {
@@ -425,12 +520,40 @@ impl MemoryBudget {
         let host = if unified_host {
             None
         } else {
-            let host_fit = fit
-                .store(host_ram)
-                .map_err(|error| PlanError::ResourcePlanning(error.to_string()))?;
+            let host_fit = host_fit_opt.expect("invariant violated: split topology has host_fit");
             let host_available = match mode {
                 FitMode::Stable => host_fit.capacity_bytes,
-                FitMode::Live => crate::memory::supply::Reading::host(&status.sample.host).pinned_headroom(0, 0),
+                FitMode::Live => {
+                    let host_policy = StoreReservePolicy::host(
+                        status.sample.host.reclaim_band,
+                        host_fit.capacity_bytes,
+                    );
+                    let host_imm = u64::try_from(
+                        crate::memory::supply::Reading::host(&status.sample.host)
+                            .immediate_supply()
+                            .max(0),
+                    )
+                    .expect("a store's bytes fit u64");
+                    host_policy
+                        .compute(StoreHeadroomInput {
+                            total: status.sample.host.total,
+                            capacity: host_fit.capacity_bytes,
+                            budget: host_fit.headroom_bytes,
+                            immediate_budget: host_imm,
+                            others: status
+                                .sample
+                                .host
+                                .total
+                                .saturating_sub(host_fit.headroom_bytes),
+                            grant: None,
+                            unit: 0,
+                            guarantee: 0,
+                            cap: None,
+                            pressure: status.sample.host.pressure,
+                            allow_critical_veto: false,
+                        })
+                        .pinned_budget
+                }
             };
             Some(StoreBudget {
                 store: Some(host_ram),
@@ -439,10 +562,8 @@ impl MemoryBudget {
                 available: host_available,
             })
         };
-        let unified_host_ram = if unified_host && executor.backend() == seismic::BackendName::Metal {
-            let host_fit = fit
-                .store(host_ram)
-                .map_err(|error| PlanError::ResourcePlanning(error.to_string()))?;
+        let unified_host_ram = if device_policy.is_wired_unified() {
+            let host_fit = host_fit_opt.expect("invariant violated: wired unified has host_fit");
             let host_available = match mode {
                 FitMode::Stable => host_fit.capacity_bytes,
                 FitMode::Live => host_fit.headroom_bytes,
@@ -458,30 +579,14 @@ impl MemoryBudget {
         };
         let wired_immediate_available = match mode {
             FitMode::Stable => None,
-            FitMode::Live => (unified_host
-                && executor.backend() == seismic::BackendName::Metal
+            FitMode::Live => (device_policy.is_wired_unified()
                 && status.sample.host.wired.is_some())
-            .then(|| {
-                crate::memory::supply::Reading::host(&status.sample.host)
-                    .pinned_headroom(0, 0)
-                    .min(device_available)
-            }),
+            .then(|| device_headroom.pinned_budget.min(device_available)),
         };
-        let bank_device_available = if unified_host {
-            None
-        } else {
-            let policy =
-                crate::memory::supply::DiscreteCacheReservePolicy::for_discrete_executor(executor);
-            match policy {
-                crate::memory::supply::DiscreteCacheReservePolicy::Fixed => None,
-                crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal
-                | crate::memory::supply::DiscreteCacheReservePolicy::TtmSpill => {
-                    let others = device_capacity.saturating_sub(device_available);
-                    Some(policy.safe_occupancy(device_capacity, others, device_available, 0))
-                }
-            }
-        };
-        let max_allocation_bytes = executor.limits().max_allocation.bytes();
+        let bank_device_available = (device_headroom.elastic_bank_budget
+            < device_headroom.resident_budget)
+            .then_some(device_headroom.elastic_bank_budget.min(device_available));
+        let max_allocation_bytes = device_headroom.max_allocation_bytes;
         Ok(Self {
             device,
             host,
@@ -1282,5 +1387,231 @@ mod elastic_bank_budget_tests {
         };
         let linux_stable = MemoryBudget::stable(&linux_top, linux_cuda, &linux_status).expect("linux stable");
         assert_eq!(linux_stable.for_elastic_bank().device.available, linux_stable.device.available);
+    }
+
+    /// Workstream 4.1 parity proof: `MemoryBudget::stable`, `MemoryBudget::live_status`,
+    /// `MemoryBudget::live_ledger`, and runtime `Estimate::bank_budget()` /
+    /// `pinned_budget()` share the single `memory::headroom::StoreReservePolicy`
+    /// authority across `Host`, `WiredUnified` (Metal), `UnwiredUnified` (Linux UMA),
+    /// and `Discrete::{Fixed, WddmLocal, TtmSpill}`, including `Critical` pressure vetoes.
+    #[test]
+    fn unified_headroom_parity_across_stable_live_status_live_ledger_and_estimate() {
+        use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use crate::memory::supply::{
+            DiscreteCacheReservePolicy, discrete_device_safe_occupancy, unified_gpu_bank_reserve,
+            wddm_local_cache_reserve,
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant, SystemTime};
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let now = Instant::now();
+        let make_host = |total: u64, free: u64, cold: u64, reclaim_band: u64| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: i64::try_from(free).unwrap(),
+                clean_cache: 0,
+                cold_reclaimable: cold,
+            },
+            reclaim_band,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(seismic::PressureLevel::Normal),
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        };
+        let make_status = |host: seismic::HostSample, exec_id: seismic::ExecutorId, grants| {
+            seismic::Status {
+                sample: seismic::Sample {
+                    taken: SystemTime::now(),
+                    host,
+                    volumes: Vec::new(),
+                    executors: vec![exec_id],
+                    grants,
+                },
+                runtime: seismic::RuntimeStatus::default(),
+            }
+        };
+        let shape = || Arc::new(LoadShape { stores: Vec::new() });
+
+        // 1. Unwired Unified (Linux GB10 CUDA): `stable.for_elastic_bank()`,
+        //    `live_status`, `live_ledger`, and `Estimate::bank_budget()` all agree
+        //    on `unified_gpu_bank_reserve` and exclude `cold_reclaimable`.
+        let gb10 = seismic::fixtures::recorded::gb10();
+        let gb10_cuda = gb10
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Cuda)
+            .expect("GB10 CUDA");
+        let gb10_reclaim = 512 * MIB;
+        let gb10_host = make_host(128 * GIB, 30 * GIB, 10 * GIB, gb10_reclaim);
+        let gb10_status = make_status(gb10_host, gb10_cuda.id(), Vec::new());
+        let expected_uma_reserve = unified_gpu_bank_reserve(gb10_reclaim, 4096, 128 * GIB);
+        assert!(expected_uma_reserve > 0);
+
+        let gb10_stable = MemoryBudget::stable(&gb10, gb10_cuda, &gb10_status).unwrap();
+        assert_eq!(gb10_stable.device.available, gb10_stable.device.capacity);
+        assert_eq!(
+            gb10_stable.for_elastic_bank().device.available,
+            gb10_stable.device.capacity - expected_uma_reserve,
+            "Unwired UMA stable.for_elastic_bank must deduct unified_gpu_bank_reserve"
+        );
+
+        let gb10_live_status = MemoryBudget::live_status(&gb10, gb10_cuda, &gb10_status).unwrap();
+        let scope = Ledgers::new();
+        let sample = Sample::scripted(scope.changes(), gb10_host);
+        let (ledgers, reading) = DeviceLedgers::unified_in(&scope, shape())
+            .read_granted(&sample, DeviceGrant::HostLimit { limit: 120 * GIB, dedicated: 0 });
+        let gb10_live_ledger = MemoryBudget::live_ledger(&gb10, gb10_cuda, &reading, &ledgers, 0);
+        let gb10_est = ledgers.device().estimate();
+        assert_eq!(gb10_live_status.device.available, 30 * GIB - expected_uma_reserve);
+        assert_eq!(
+            gb10_live_status.device.available,
+            gb10_live_ledger.device.available,
+            "Unwired UMA live_status and live_ledger must agree byte-for-byte"
+        );
+        assert_eq!(
+            gb10_live_status.for_elastic_bank().device.available,
+            gb10_est.bank_budget(),
+            "Unwired UMA live_status.for_elastic_bank and Estimate::bank_budget must agree byte-for-byte"
+        );
+
+        // Critical pressure vetoes optional unwired UMA elastic growth while
+        // keeping mandatory settlement room intact.
+        let mut crit_host = gb10_host;
+        crit_host.pressure = Some(seismic::PressureLevel::Critical);
+        let crit_sample = Sample::scripted(scope.changes(), crit_host);
+        let (crit_ledgers, _) = DeviceLedgers::unified_in(&scope, shape())
+            .read_granted(&crit_sample, DeviceGrant::HostLimit { limit: 120 * GIB, dedicated: 0 });
+        let crit_est = crit_ledgers.device().estimate();
+        assert_eq!(crit_est.unwired_uma_import_room(0, 0), 0, "Critical pressure vetoes optional UMA growth");
+        assert_eq!(
+            crit_est.unwired_uma_settlement_room(),
+            30 * GIB - expected_uma_reserve,
+            "Critical pressure does not zero mandatory settlement room"
+        );
+
+        // 2. Wired Unified (Apple Silicon M4 Pro Metal): live_status, live_ledger,
+        //    and Estimate agree on resident budget, wired_immediate_available, and
+        //    for_elastic_bank() (excluding cold_reclaimable + reclaim_band).
+        let m4 = seismic::fixtures::recorded::m4_pro();
+        let metal = m4
+            .executors()
+            .iter()
+            .find(|e| e.backend() == BackendName::Metal)
+            .expect("M4 Pro Metal");
+        let metal_reclaim = 512 * MIB;
+        let mut m4_host = make_host(64 * GIB, 24 * GIB, 12 * GIB, metal_reclaim);
+        m4_host.wired = Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::OsDefault,
+            wire_count: 2 * GIB,
+            at: now,
+        });
+        let m4_status = make_status(m4_host, metal.id(), Vec::new());
+        let m4_live_status = MemoryBudget::live_status(&m4, metal, &m4_status).unwrap();
+        let m4_scope = Ledgers::new();
+        let m4_sample = Sample::scripted(m4_scope.changes(), m4_host);
+        let (m4_ledgers, m4_reading) = DeviceLedgers::unified_in(&m4_scope, shape()).read_granted(
+            &m4_sample,
+            DeviceGrant::Wired {
+                working_set: seismic::fixtures::M4_PRO_WORKING_SET,
+                left: None,
+            },
+        );
+        let m4_live_ledger = MemoryBudget::live_ledger(&m4, metal, &m4_reading, &m4_ledgers, 0);
+        let m4_est = m4_ledgers.device().estimate();
+        assert_eq!(m4_live_status.device.available, m4_live_ledger.device.available);
+        assert_eq!(m4_live_status.for_streamable_whole().device.available, m4_live_ledger.for_streamable_whole().device.available);
+        assert_eq!(m4_live_status.for_elastic_bank().device.available, m4_est.bank_budget());
+        assert_eq!(m4_live_ledger.for_elastic_bank().device.available, m4_est.bank_budget());
+
+        // 3. Discrete GPU (`Fixed`, `WddmLocal`, `TtmSpill`) + `Host` staging parity.
+        let rtx = seismic::fixtures::recorded::rtx3090();
+        let rtx_cuda = rtx.executors().iter().find(|e| e.backend() == BackendName::Cuda).unwrap();
+        let rtx_vk = rtx.executors().iter().find(|e| e.backend() == BackendName::Vulkan).unwrap();
+        let split_host = make_host(64 * GIB, 20 * GIB, 8 * GIB, 256 * MIB);
+
+        // Discrete TtmSpill (Linux Vulkan) + Host pinned parity:
+        let vk_path = rtx_vk.paths(Contract::DeviceOnly)[0];
+        let vk_cap = rtx.store(rtx.access_path(vk_path).unwrap().store()).unwrap().capacity().value;
+        let vk_free = vk_cap - 2 * GIB;
+        let vk_status = make_status(
+            split_host,
+            rtx_vk.id(),
+            vec![(vk_path, Ok(seismic::Reported::new(vk_free, seismic::ReportedBy::VulkanHeapBudget)))],
+        );
+        let vk_live_status = MemoryBudget::live_status(&rtx, rtx_vk, &vk_status).unwrap();
+        let vk_scope = Ledgers::new();
+        let vk_sample = Sample::scripted(vk_scope.changes(), split_host);
+        let (vk_ledgers, vk_reading) = DeviceLedgers::discrete_in(&vk_scope, shape()).read_granted(
+            &vk_sample,
+            DeviceGrant::Own {
+                capacity: vk_cap,
+                free: vk_free,
+                cache_reserve: 0,
+                reserve_policy: DiscreteCacheReservePolicy::TtmSpill,
+            },
+        );
+        let vk_live_ledger = MemoryBudget::live_ledger(&rtx, rtx_vk, &vk_reading, &vk_ledgers, 0);
+        let vk_est = vk_ledgers.device().estimate();
+        assert_eq!(
+            vk_live_status.for_elastic_bank().device.available,
+            discrete_device_safe_occupancy(vk_cap, 2 * GIB, vk_free),
+        );
+        assert_eq!(vk_live_status.for_elastic_bank().device.available, vk_est.bank_budget());
+        assert_eq!(vk_live_ledger.for_elastic_bank().device.available, vk_est.bank_budget());
+        assert_eq!(
+            vk_live_status.host.unwrap().available,
+            vk_live_ledger.host.unwrap().available,
+            "Host staging pinned budget agrees across live_status and live_ledger"
+        );
+        assert_eq!(
+            vk_live_status.host.unwrap().available,
+            vk_ledgers.host().estimate().pinned_budget()
+        );
+
+        // Discrete Fixed (Linux CUDA) with measured primary-context reserve:
+        let cuda_path = rtx_cuda.paths(Contract::DeviceOnly)[0];
+        let cuda_cap = rtx.store(rtx.access_path(cuda_path).unwrap().store()).unwrap().capacity().value;
+        let cuda_free = cuda_cap - GIB;
+        let ctx_reserve = 320 * MIB;
+        let cuda_scope = Ledgers::new();
+        let cuda_sample = Sample::scripted(cuda_scope.changes(), split_host);
+        let (cuda_ledgers, cuda_reading) = DeviceLedgers::discrete_in(&cuda_scope, shape()).read_granted(
+            &cuda_sample,
+            DeviceGrant::Own {
+                capacity: cuda_cap,
+                free: cuda_free,
+                cache_reserve: ctx_reserve,
+                reserve_policy: DiscreteCacheReservePolicy::Fixed,
+            },
+        );
+        let cuda_live_ledger = MemoryBudget::live_ledger(&rtx, rtx_cuda, &cuda_reading, &cuda_ledgers, 0);
+        assert_eq!(cuda_live_ledger.for_elastic_bank().device.available, cuda_free - ctx_reserve);
+        assert_eq!(cuda_live_ledger.for_elastic_bank().device.available, cuda_ledgers.device().estimate().bank_budget());
+
+        // Discrete WddmLocal parity:
+        let wddm_scope = Ledgers::new();
+        let wddm_sample = Sample::scripted(wddm_scope.changes(), split_host);
+        let dxgi_budget = 14_720 * MIB;
+        let (wddm_ledgers, _) = DeviceLedgers::discrete_in(&wddm_scope, shape()).read_granted(
+            &wddm_sample,
+            DeviceGrant::Own {
+                capacity: 16 * GIB,
+                free: dxgi_budget,
+                cache_reserve: 0,
+                reserve_policy: DiscreteCacheReservePolicy::WddmLocal,
+            },
+        );
+        assert_eq!(
+            wddm_ledgers.device().estimate().bank_budget(),
+            dxgi_budget - wddm_local_cache_reserve(dxgi_budget)
+        );
     }
 }
