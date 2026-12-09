@@ -301,7 +301,7 @@ impl Machine {
         let scope = Ledgers::scripted(move || *clock.lock().expect("the clock"));
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, super::tests::shape());
         let pool = ledger.pool_block(PoolClass::Records, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
-        let state = ledger.pool_block(PoolClass::State, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
+        let state = ledger.pool_block(PoolClass::HistoryState, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
         let wiring = match os.wired {
             Some(_) => Wiring::Wired,
             None => Wiring::Pageable,
@@ -1337,7 +1337,7 @@ fn windows_level_triggered_pressure_yields_smoothly_until_relief() {
 
 /// A store with paging (such as `HostRam` on a dedicated GPU) may hold
 /// non-pooled cache (`GraphSlots`, `Drafter`, `Vision`) without ever opening
-/// a granule pool (`PoolClass::State` or `PoolClass::Records`). Readings must
+/// a granule pool (`PoolClass::HistoryState` or `PoolClass::Records`). Readings must
 /// not panic in `State::unit()`, and OS pressure events must lower `cap` by
 /// the largest non-pooled cache entry and relieve it cleanly.
 #[test]

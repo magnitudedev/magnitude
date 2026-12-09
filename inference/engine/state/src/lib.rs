@@ -1465,6 +1465,9 @@ pub struct StateStore {
     /// non-empty); may be distinct from `pool` so large recurrent banks do not
     /// inflate history granules.
     recurrent_pool: Option<Pool>,
+    /// Whether `recurrent_pool` is a distinct granule pool opened separately
+    /// from `pool` (corresponding to `PoolClass::RecurrentState`).
+    separate_recurrent_pool: bool,
     context_capacity: usize,
     domains: Vec<HistoryDomain>,
     /// Layers of Shared domains and the stored layers they read.
@@ -1659,6 +1662,7 @@ impl StateStore {
         let reads = HistoryReads::new(&stored, &shared);
         let recurrent_bank_bytes = recurrent_bank_bytes(&component_specs)?;
         let regions = bank_regions(&component_specs);
+        let separate_recurrent_pool = !component_specs.is_empty() && recurrent_pool_opt.is_some();
         let recurrent_pool = (!component_specs.is_empty())
             .then(|| recurrent_pool_opt.unwrap_or_else(|| pool.clone()));
         let bank_slab_banks = match &recurrent_pool {
@@ -1733,6 +1737,7 @@ impl StateStore {
             device: charges.device(),
             pool,
             recurrent_pool,
+            separate_recurrent_pool,
             context_capacity,
             domains,
             shared,
@@ -1832,6 +1837,12 @@ impl StateStore {
         self.recurrent_pool.as_ref()
     }
 
+    /// Whether recurrent bank slabs live in a separate granule pool distinct
+    /// from [`Self::pool`].
+    pub fn has_separate_recurrent_pool(&self) -> bool {
+        self.separate_recurrent_pool
+    }
+
     fn bank_start_slab(&self) -> usize {
         usize::from(self.bank_slab_banks == 1)
     }
@@ -1852,11 +1863,31 @@ impl StateStore {
     /// committed backing less its address tables, which their own claim
     /// commits.
     pub fn backed_slab_bytes(&self) -> u64 {
+        let (history, recurrent) = self.backed_slab_bytes_by_pool();
+        history + recurrent
+    }
+
+    /// Bytes of backed slabs partitioned by backing granule pool:
+    /// `(history_pool_bytes, separate_recurrent_pool_bytes)`. When recurrent
+    /// banks share the history pool (`!self.has_separate_recurrent_pool()`),
+    /// their slabs are counted in the first element and the second is `0`.
+    pub fn backed_slab_bytes_by_pool(&self) -> (u64, u64) {
         let backing = self.backing.borrow();
-        backing
-            .all_slabs()
-            .map(|slabs| slabs.backed_count() as u64 * slabs.pool().granule())
-            .sum()
+        let history: u64 = backing
+            .history
+            .slabs()
+            .iter()
+            .map(|h| h.slabs.backed_count() as u64 * h.slabs.pool().granule())
+            .sum();
+        let recurrent: u64 = backing
+            .recurrent
+            .as_ref()
+            .map_or(0, |r| r.slabs().backed_count() as u64 * r.slabs().pool().granule());
+        if self.separate_recurrent_pool {
+            (history, recurrent)
+        } else {
+            (history + recurrent, 0)
+        }
     }
 
     /// Bytes of the backed slabs that still hold at least one referenced
@@ -1865,6 +1896,14 @@ impl StateStore {
     /// Used by `StateSlabs::settle` so `backed`, `referenced`, and `written`
     /// share the same slab-granule units.
     pub fn referenced_slab_bytes(&self) -> u64 {
+        let (history, recurrent) = self.referenced_slab_bytes_by_pool();
+        history + recurrent
+    }
+
+    /// Bytes of referenced slabs partitioned by backing granule pool:
+    /// `(history_pool_bytes, separate_recurrent_pool_bytes)`, matching
+    /// [`Self::backed_slab_bytes_by_pool`].
+    pub fn referenced_slab_bytes_by_pool(&self) -> (u64, u64) {
         let backing = self.backing.borrow();
         let history_slabs: u64 = self
             .domains
@@ -1875,6 +1914,7 @@ impl StateStore {
                 history.slabs.backed().into_iter().filter(|&slab| !arena.empty_slab(slab)).count() as u64
             })
             .sum();
+        let history_bytes = history_slabs * self.pool.granule();
         let recurrent_bytes: u64 = backing.recurrent.as_ref().map_or(0, |recurrent| {
             let occupied = self.banks.claimed();
             let reserved = self.bank_capacity.storage_total().unwrap_or(usize::MAX);
@@ -1890,7 +1930,11 @@ impl StateStore {
                 .count() as u64;
             slabs * recurrent.slabs().pool().granule()
         });
-        history_slabs * self.pool.granule() + recurrent_bytes
+        if self.separate_recurrent_pool {
+            (history_bytes, recurrent_bytes)
+        } else {
+            (history_bytes + recurrent_bytes, 0)
+        }
     }
 
     /// The state its holders reference: every row some history claims and
@@ -2081,15 +2125,19 @@ impl StateStore {
                 .unwrap_or(usize::MAX);
             needed.div_ceil(per_block) as u64
         };
-        match self.recurrent_pool() {
-            Some(recurrent) => Ok((
+        if self.separate_recurrent_pool {
+            let recurrent = self
+                .recurrent_pool()
+                .expect("separate_recurrent_pool implies recurrent_pool");
+            Ok((
                 new_blocks(&self.pool, history_slabs),
                 new_blocks(recurrent, bank_slabs),
-            )),
-            None => Ok((
+            ))
+        } else {
+            Ok((
                 new_blocks(&self.pool, history_slabs.saturating_add(bank_slabs)),
                 0,
-            )),
+            ))
         }
     }
 

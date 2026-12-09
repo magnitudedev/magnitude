@@ -1876,7 +1876,7 @@ impl StateResourcePlan {
         )
         .opening(1);
         let opening_history = crate::memory::ledger::LoadShape::of_states(target_state, head_state)
-            .state_bytes(opening_rows);
+            .history_state_bytes(opening_rows);
         let history_slabs = opening_history.max(initial_history);
         if target_state.recurrent_granule.is_some() {
             target_state
@@ -2305,7 +2305,7 @@ impl ResourcePlanner {
         let mut workload_history_slabs = 0u64;
         for store in std::iter::once(&target_state).chain(head_state.as_ref()) {
             let slabs = crate::memory::ledger::StoreShape::of(store)
-                .state_bytes(conversations, fit_depth)
+                .history_state_bytes(conversations, fit_depth)
                 .map_err(|error| error.to_string())?;
             workload_history_slabs = workload_history_slabs.checked_add(slabs).ok_or("state fit charge overflows")?;
         }
@@ -3387,7 +3387,7 @@ mod slab_plan_tests {
             )
             .opening(1);
             let unrounded_history = shape
-                .state_bytes(warmup_rows)
+                .history_state_bytes(warmup_rows)
                 .max(ts.startup_history_slab_bytes().unwrap());
             let initial_banks = ts.startup_bank_slab_bytes().unwrap();
             let expected_slot = if ts.recurrent_granule.is_some() {

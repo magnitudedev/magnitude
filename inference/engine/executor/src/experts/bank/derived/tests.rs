@@ -570,7 +570,7 @@ fn other_cache_jitter_never_shrinks_while_falling_grant_relieves_without_double_
         .read_granted(&Sample::scripted(scope.changes(), init_sample), DeviceGrant::Host);
     let ledger = ledgers.device().clone();
     let _records_pool = ledger.pool_block(PoolClass::Records, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
-    let _state_pool = ledger.pool_block(PoolClass::State, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
+    let _state_pool = ledger.pool_block(PoolClass::HistoryState, NonZeroU64::new(POOL_BLOCK).unwrap()).blocks;
 
     let mut tick = 1u32;
     let mut read_host_supply = |free_beyond_target: i64| {

@@ -150,7 +150,7 @@ impl seismic::memory::Entry for Record {
     fn residency_priority(&self) -> f32 {
         let mut state = self.ledger.state();
         match state.entry(self.id).holding {
-            Holding::Pool(PoolClass::State) => 1.0,
+            Holding::Pool(PoolClass::HistoryState | PoolClass::RecurrentState) => 1.0,
             Holding::Committed(_) => 0.75,
             Holding::Cache(_) | Holding::Pool(PoolClass::Records) => 0.1,
         }
@@ -413,7 +413,7 @@ impl super::CacheReclaimer for TestReclaimer {
             return Err(super::ReclaimError::AtFloor);
         }
         if entry.holding.pooled() {
-            let class = entry.holding.pool_class().expect("pooled cache has a pool class");
+            let class = state.entry_pool_class(id, entry.holding).expect("pooled cache has a pool class");
             let pool_id = state.pool(class).expect("pooled cache has open pool").entry;
             state.resize(id, entry.bytes - free);
             state.entry_freed(pool_id, free, seismic::memory::Wiring::Pageable);

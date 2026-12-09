@@ -527,12 +527,23 @@ fn fixture_over_with_state_block_granules(
             .open_pool_with_allocations(
                 &device,
                 seismic::Contract::DeviceOnly,
-                crate::memory::ledger::PoolClass::State,
+                crate::memory::ledger::PoolClass::HistoryState,
                 target_plan.granule,
                 allocations,
             )
             .expect("the fixture's device opens its multi-granule state pool");
-        (pool, None)
+        let recurrent_pool = target_plan.recurrent_granule.map(|recurrent_granule| {
+            ledgers
+                .open_pool_at(
+                    None,
+                    &device,
+                    seismic::Contract::DeviceOnly,
+                    crate::memory::ledger::PoolClass::RecurrentState,
+                    recurrent_granule,
+                )
+                .expect("the fixture's device opens its recurrent state pool")
+        });
+        (pool, recurrent_pool)
     } else {
         ledgers
             .open_state_pools_at(None, &device, seismic::Contract::DeviceOnly, target_plan.granule, target_plan.recurrent_granule)

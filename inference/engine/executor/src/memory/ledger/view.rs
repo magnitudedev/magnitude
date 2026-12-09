@@ -249,7 +249,10 @@ impl Ledger {
                     assert_eq!(bytes, 0, "invariant violated: pooled {holding:?} allocates its own bytes");
                     continue;
                 }
-                Holding::Pool(PoolClass::State) | Holding::Committed(CommittedKind::Absent(PoolClass::State)) => &mut classes.context,
+                Holding::Pool(PoolClass::HistoryState | PoolClass::RecurrentState)
+                | Holding::Committed(CommittedKind::Absent(PoolClass::HistoryState | PoolClass::RecurrentState)) => {
+                    &mut classes.context
+                }
                 Holding::Pool(PoolClass::Records) | Holding::Committed(CommittedKind::Absent(PoolClass::Records)) => &mut classes.model,
                 Holding::Committed(CommittedKind::Load) => &mut classes.model,
                 Holding::Committed(CommittedKind::StateTables) => &mut classes.context,
@@ -306,6 +309,20 @@ impl Ledger {
     /// The bytes `need` takes, by the formulas a claim of it is sized by.
     pub fn bytes(&self, need: &Need) -> u64 {
         size(&self.shape, need)
+    }
+
+    /// History-pool state bytes for one sequence of `rows` rows (including any
+    /// small recurrent banks that share the history pool).
+    pub fn history_pool_state_bytes(&self, rows: u64) -> u64 {
+        self.shape
+            .state_bytes(rows)
+            .saturating_sub(self.shape.separate_recurrent_state_bytes(rows))
+    }
+
+    /// Dedicated recurrent-pool state bytes for one sequence of `rows` rows
+    /// (`0` when no separate `PoolClass::RecurrentState` pool exists).
+    pub fn recurrent_pool_state_bytes(&self, rows: u64) -> u64 {
+        self.shape.separate_recurrent_state_bytes(rows)
     }
 
     /// Whether `bytes` more could be held beside

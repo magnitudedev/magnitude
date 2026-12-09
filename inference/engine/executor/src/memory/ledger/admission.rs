@@ -120,7 +120,7 @@ impl State {
             self.lent
                 .iter()
                 .filter(|(id, _)| self.held[*id].holding == Holding::Committed(CommittedKind::Request(sequence)))
-                .map(|(_, (_, drawn))| *drawn)
+                .map(|(_, (_, drawn, _))| *drawn)
                 .sum::<u64>()
         };
         let mut sequences: Vec<(Value, RequestId, u64)> = self
@@ -257,8 +257,8 @@ impl State {
             let yields = self.held[&id].bytes.min(bytes);
             // A pooled holding takes the granules of its own class's pool
             // in place.
-            let class = |holding: Holding| holding.pool_class();
-            let within = to.is_some_and(|to| to.pooled() && class(to).is_some() && class(to) == class(self.held[&id].holding));
+            let target_class = self.entry_pool_class(id, self.held[&id].holding);
+            let within = to.is_some_and(|to| to.pooled() && to.pool_class().is_some() && to.pool_class() == target_class);
             self.yields(id, yields, within, to.is_some());
             bytes -= yields;
         }
@@ -300,7 +300,7 @@ enum ReclaimStep<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdmitBudget {
     /// Full store budget (`Estimate::budget()`): committed allocations and
-    /// `PoolClass::State` backing.
+    /// `PoolClass::HistoryState` / `PoolClass::RecurrentState` backing.
     Store,
     /// Elastic bank ceiling (`Estimate::bank_budget()`): device/unified
     /// `PoolClass::Records` backing.
@@ -315,6 +315,10 @@ pub(super) struct AdmitPolicy<F> {
     pub(super) at: Option<Read>,
     pub(super) kind: CommittedKind,
     pub(super) bytes: u64,
+    /// Bytes of `bytes` belonging to [`PoolClass::RecurrentState`] for a
+    /// hybrid `Request` / `RequestSlot` claim spanning both state pools (`0`
+    /// for all other claims).
+    pub(super) recurrent_bytes: u64,
     /// Exact physical allocation (`allocatable >= exact`) required when
     /// known precisely (e.g. a hybrid pool growing by a specific pool's
     /// block granule rather than `self.pool(class).block`). When `None`,
@@ -399,7 +403,8 @@ impl State {
                 break;
             }
             let yields = self.held[&id].bytes.min(bytes);
-            let within = to.pooled() && to.pool_class().is_some() && to.pool_class() == self.held[&id].holding.pool_class();
+            let target_class = self.entry_pool_class(id, self.held[&id].holding);
+            let within = to.pooled() && to.pool_class().is_some() && to.pool_class() == target_class;
             self.yields(id, yields, within, true);
             bytes -= yields;
         }
@@ -438,31 +443,42 @@ impl State {
         let read = self.reading(store, policy.at);
         let estimate = self.estimate_at(read);
         let holding = Holding::Committed(policy.kind);
-        let own_pool = holding.pool_class().filter(|_| holding.pooled());
-        // `Backing(PoolClass::State)` is only requested when the state store
-        // must allocate a fresh slab block (no free granules exist in the pool):
-        // any non-zero `spare_of(State)` is uncounted live slabs, not reusable
-        // free granules, so it must not mask `external` demand from reclaim.
-        let own_spare = match holding {
-            Holding::Committed(CommittedKind::Backing(PoolClass::State)) => 0,
-            _ => own_pool.map_or(0, |class| self.spare_of(class)),
+        let own_pool = if policy.recurrent_bytes == policy.bytes && policy.recurrent_bytes > 0 {
+            Some(PoolClass::RecurrentState)
+        } else {
+            holding.pool_class().filter(|_| holding.pooled())
+        };
+        // With `HistoryState` and `RecurrentState` tracked in separate pool
+        // slots, `spare_of(class)` holds only genuine free granules of `class`.
+        // When `exact_alloc` is `Some`, `policy.bytes` is already the net
+        // shortfall beyond existing pooled holdings for an exact new physical
+        // block allocation (`reserve_pool_alloc`), so existing spare does not
+        // reduce `external`.
+        let own_spare = if policy.exact_alloc.is_some() {
+            0
+        } else if policy.recurrent_bytes > 0 {
+            let history_part = policy.bytes.saturating_sub(policy.recurrent_bytes);
+            self.spare_of(PoolClass::HistoryState).min(history_part)
+                + self.spare_of(PoolClass::RecurrentState).min(policy.recurrent_bytes)
+        } else {
+            own_pool.map_or(0, |class| self.spare_of(class))
         };
         let external = policy.bytes.saturating_sub(own_spare);
         if external == 0 {
-            return ReclaimStep::Done(Ok(self.insert(holding, policy.bytes)));
+            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes)));
         }
         let alloc_needed = match policy.exact_alloc {
             Some(exact) => exact,
             None => match holding {
-                // `PoolClass::State` grows a single state pool in `pool.block`
-                // increments when `exact_alloc` is omitted. `PoolClass::Records`
-                // sums whole physical blocks across heterogeneous expert quant
-                // pools (`ExpertBankPlan::resident_charge`), so its `external`
-                // demand is already exact — rounding it up to one representative
-                // `pool.block` fabricates phantom headroom inflation and strands
-                // bank growth below `bank_budget()`.
-                Holding::Committed(CommittedKind::Backing(PoolClass::State)) => {
-                    match self.pool(PoolClass::State) {
+                // State pools (`HistoryState` / `RecurrentState`) grow in their
+                // own `pool.block` increments when `exact_alloc` is omitted.
+                // `PoolClass::Records` sums whole physical blocks across
+                // heterogeneous expert quant pools (`ExpertBankPlan::resident_charge`),
+                // so its `external` demand is already exact — rounding it up to
+                // one representative `pool.block` fabricates phantom headroom
+                // inflation and strands bank growth below `bank_budget()`.
+                Holding::Committed(CommittedKind::Backing(class)) if class.is_state() => {
+                    match self.pool(class) {
                         Some(pool) => external.div_ceil(pool.block.get()).saturating_mul(pool.block.get()),
                         None => external,
                     }
@@ -530,7 +546,7 @@ impl State {
         let need_reclaim = need_room.max(need_alloc);
 
         if need_reclaim == 0 {
-            return ReclaimStep::Done(Ok(self.insert(holding, policy.bytes)));
+            return ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes)));
         }
 
         if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
@@ -555,7 +571,7 @@ impl State {
             self.waiting = true;
             return ReclaimStep::Done(Err(Over { bytes: short }.of(store, policy.bytes)));
         }
-        ReclaimStep::Done(Ok(self.insert(holding, policy.bytes)))
+        ReclaimStep::Done(Ok(self.insert_split(holding, policy.bytes, policy.recurrent_bytes)))
     }
 }
 
@@ -648,6 +664,7 @@ impl Ledger {
                     at: None,
                     kind,
                     bytes: shortfall,
+                    recurrent_bytes: 0,
                     exact_alloc: Some(alloc_bytes),
                     of: |_| true,
                     budget: AdmitBudget::Store,
@@ -760,15 +777,34 @@ impl Ledger {
         })
     }
 
-    /// Draw `bytes` for a request's state (`reserve` / `extend`): recomputes
-    /// `drawn` from `slot` and `rem` atomically under the ledger lock on every
-    /// [`Self::reclaim_until`] iteration, so `slot` is never read across a
-    /// lock drop.
-    pub(super) fn reclaim_and_draw(&self, slot: EntryId, into: Option<EntryId>, kind: CommittedKind, bytes: u64) -> Result<EntryId, Short> {
+    /// Draw `bytes` (of which `recurrent_bytes` belong to
+    /// [`PoolClass::RecurrentState`]) for a request's state (`reserve` /
+    /// `extend`): recomputes `drawn` from `slot` and `rem` atomically under
+    /// the ledger lock on every [`Self::reclaim_until`] iteration, so `slot`
+    /// is never read across a lock drop.
+    pub(super) fn reclaim_and_draw(
+        &self,
+        slot: EntryId,
+        into: Option<EntryId>,
+        kind: CommittedKind,
+        bytes: u64,
+        recurrent_bytes: u64,
+    ) -> Result<EntryId, Short> {
+        let history_bytes = bytes
+            .checked_sub(recurrent_bytes)
+            .expect("invariant violated: recurrent_bytes exceeds total state bytes");
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
-            let held = state.entry(slot).bytes;
-            let drawn = held.min(bytes);
-            let rem = bytes - drawn;
+            let slot_total = state.entry(slot).bytes;
+            let slot_rec = state.entry_recurrent_share(slot);
+            let slot_hist = slot_total
+                .checked_sub(slot_rec)
+                .expect("invariant violated: request slot recurrent share exceeds slot bytes");
+            let drawn_hist = slot_hist.min(history_bytes);
+            let drawn_rec = slot_rec.min(recurrent_bytes);
+            let drawn = drawn_hist + drawn_rec;
+            let rem_hist = history_bytes - drawn_hist;
+            let rem_rec = recurrent_bytes - drawn_rec;
+            let rem = rem_hist + rem_rec;
             let beside = if rem == 0 {
                 None
             } else {
@@ -776,6 +812,7 @@ impl Ledger {
                     at: None,
                     kind,
                     bytes: rem,
+                    recurrent_bytes: rem_rec,
                     exact_alloc: None,
                     of: |ck: CacheKind| !ck.valued(),
                     budget: AdmitBudget::Store,
@@ -792,21 +829,23 @@ impl Ledger {
                     ReclaimStep::Done(Ok(id)) => Some(id),
                 }
             };
-            state.resize(slot, held - drawn);
+            state.resize_split(slot, slot_total - drawn, slot_rec - drawn_rec);
             let id = match into {
                 Some(into) => {
                     let has = state.entry(into).bytes;
-                    state.resize(into, has + drawn);
+                    let has_rec = state.entry_recurrent_share(into);
+                    state.resize_split(into, has + drawn, has_rec + drawn_rec);
                     into
                 }
-                None => state.insert(Holding::Committed(kind), drawn),
+                None => state.insert_split(Holding::Committed(kind), drawn, drawn_rec),
             };
             if let Some(beside) = beside {
                 state.merge(beside, id);
             }
             if drawn > 0 {
-                let lent = state.lent.entry(id).or_insert((slot, 0));
+                let lent = state.lent.entry(id).or_insert((slot, 0, 0));
                 lent.1 += drawn;
+                lent.2 += drawn_rec;
             }
             ReclaimStep::Done(Ok(id))
         })

@@ -186,38 +186,49 @@ pub enum Holding {
 }
 
 /// The class of a store's granule pool, each pooled at its own granule
-/// (§4.7): sequences' state slabs at the state's page slab, and the expert
-/// bank's records at its record slab. A store holds at most one pool of
-/// each class.
+/// (§4.7): sequences' KV history slabs at the history page slab
+/// (`HistoryState`), recurrent-state bank slabs at the recurrent bank granule
+/// (`RecurrentState`), and the expert bank's records at its record slab
+/// (`Records`). A store holds at most one pool of each class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PoolClass {
-    State,
+    HistoryState,
+    RecurrentState,
     Records,
 }
 
 impl PoolClass {
+    pub(super) const COUNT: usize = 3;
+
     pub(super) fn index(self) -> usize {
         match self {
-            Self::State => 0,
-            Self::Records => 1,
+            Self::HistoryState => 0,
+            Self::RecurrentState => 1,
+            Self::Records => 2,
         }
+    }
+
+    pub(super) fn is_state(self) -> bool {
+        matches!(self, Self::HistoryState | Self::RecurrentState)
     }
 }
 
 impl Holding {
-    /// The pool whose granules the holding lies in: KV slabs (a request's
-    /// reservation, the request slot, retained prefixes, spare state slabs) in the
-    /// state's, bank slots (the floor, landing rows, a growth's backing,
-    /// slots above the floor) in the records'; a pool's own entry in
-    /// itself. The pool's entry allocates them; moving one between
-    /// holdings of one class moves only what is held.
+    /// The default pool whose granules the holding lies in: KV slabs (a
+    /// request's reservation, the request slot, retained prefixes, spare state
+    /// slabs) in `HistoryState` (entries in a dedicated recurrent pool carry a
+    /// per-entry `PoolClass::RecurrentState` override or recurrent share in
+    /// `State`), bank slots (the floor, landing rows, a growth's backing,
+    /// slots above the floor) in `Records`; a pool's own entry in itself.
+    /// The pool's entry allocates them; moving one between holdings of one
+    /// class moves only what is held.
     pub(super) fn pool_class(self) -> Option<PoolClass> {
         match self {
-            Self::Committed(CommittedKind::Request(_) | CommittedKind::RequestSlot) => Some(PoolClass::State),
+            Self::Committed(CommittedKind::Request(_) | CommittedKind::RequestSlot) => Some(PoolClass::HistoryState),
             Self::Committed(CommittedKind::BankFloor | CommittedKind::Landing) => Some(PoolClass::Records),
             Self::Committed(CommittedKind::Backing(class)) => Some(class),
             Self::Committed(_) => None,
-            Self::Cache(CacheKind::Spare | CacheKind::Prefix) => Some(PoolClass::State),
+            Self::Cache(CacheKind::Spare | CacheKind::Prefix) => Some(PoolClass::HistoryState),
             Self::Cache(CacheKind::Bank | CacheKind::Table) => Some(PoolClass::Records),
             Self::Cache(_) => None,
             Self::Pool(class) => Some(class),
@@ -317,26 +328,64 @@ pub struct LoadShape {
     pub stores: Vec<StoreShape>,
 }
 
-/// One state store's history domains, the context and largest advance the
-/// store lays their pages out at, and the granule it backs them in, a slab
-/// a granule ([`magnitude_state::HistoryDomainLayout::geometry`]).
+/// One state store's history domains and recurrent bank shape, the context and
+/// largest advance the store lays their pages out at, and the granule(s) it
+/// backs them in, a slab a granule
+/// ([`magnitude_state::HistoryDomainLayout::geometry`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreShape {
     pub domains: Vec<magnitude_state::HistoryDomainLayout>,
     pub context: usize,
     pub max_advance: usize,
     pub granule: u64,
+    /// Granule size (bytes) of the pool backing recurrent state banks, or `0`
+    /// when this store has no recurrent components.
+    pub recurrent_bank_granule: u64,
+    /// Number of recurrent banks packed per slab (`0` when this store has no
+    /// recurrent components).
+    pub recurrent_banks_per_slab: u32,
+    /// Whether recurrent bank slabs live in their own
+    /// [`PoolClass::RecurrentState`] pool (`state.recurrent_granule.is_some()`).
+    pub separate_recurrent_pool: bool,
+    /// Startup recurrent bank slab charge (whole recurrent pool blocks when
+    /// `separate_recurrent_pool` is true, else `0`): the recurrent portion of
+    /// [`CommittedKind::RequestSlot`].
+    pub startup_recurrent_slot_bytes: u64,
 }
 
 impl StoreShape {
     /// The shape of the state store `state` plans. The one way a store's
     /// shape is built.
     pub fn of(state: &crate::StateStorePlan) -> Self {
+        let has_recurrent = !state.recurrent_components.is_empty();
+        let recurrent_bank_granule = if has_recurrent {
+            state.recurrent_granule.unwrap_or(state.granule)
+        } else {
+            0
+        };
+        let recurrent_banks_per_slab = if has_recurrent {
+            state.bank_slab_banks().unwrap_or(1)
+        } else {
+            0
+        };
+        let separate_recurrent_pool = state.recurrent_granule.is_some();
+        let startup_recurrent_slot_bytes = if separate_recurrent_pool {
+            state
+                .startup_bank_slab_bytes()
+                .and_then(|slabs| state.recurrent_slab_charge(slabs))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         Self {
             domains: state.history.iter().map(|domain| domain.layout.clone()).collect(),
             context: state.context_rows,
             max_advance: state.max_advance,
             granule: state.granule,
+            recurrent_bank_granule,
+            recurrent_banks_per_slab,
+            separate_recurrent_pool,
+            startup_recurrent_slot_bytes,
         }
     }
 
@@ -346,13 +395,50 @@ impl StoreShape {
     pub(crate) fn paged(domains: Vec<magnitude_state::HistoryDomainLayout>, context: usize, max_advance: usize) -> Self {
         let pages = domains[0].pages(&domains, context, max_advance).expect("the pages");
         let granule = (pages.page_rows as u64) * domains[0].row_bytes().expect("a row's bytes");
-        Self { domains, context, max_advance, granule }
+        Self {
+            domains,
+            context,
+            max_advance,
+            granule,
+            recurrent_bank_granule: 0,
+            recurrent_banks_per_slab: 0,
+            separate_recurrent_pool: false,
+            startup_recurrent_slot_bytes: 0,
+        }
     }
 
-    /// The state `sequences` histories of `depth` rows take in this store,
-    /// in its slabs ([`magnitude_state::state_bytes`]).
-    pub fn state_bytes(&self, sequences: u64, depth: u64) -> Result<u64, magnitude_state::Error> {
+    /// The history slabs `sequences` histories of `depth` rows take in this
+    /// store ([`magnitude_state::state_bytes`]), excluding recurrent banks.
+    pub fn history_state_bytes(&self, sequences: u64, depth: u64) -> Result<u64, magnitude_state::Error> {
         magnitude_state::state_bytes(&self.domains, self.context, self.max_advance, self.granule, sequences, depth)
+    }
+
+    /// The recurrent bank slabs `sequences` live sequences at `depth` rows
+    /// occupy in this store (`0` when `sequences == 0`, `depth == 0`, or the
+    /// store has no recurrent components).
+    pub fn recurrent_state_bytes(&self, sequences: u64, depth: u64) -> u64 {
+        if sequences == 0 || depth == 0 || self.recurrent_bank_granule == 0 {
+            return 0;
+        }
+        let per_slab = u64::from(self.recurrent_banks_per_slab.max(1));
+        let slabs = if per_slab == 1 {
+            // Bank 0 (`ZERO_SEED_BANK`) is unbacked; each active sequence
+            // occupies one writable recurrent bank slab.
+            sequences
+        } else {
+            sequences.div_ceil(per_slab)
+        };
+        slabs
+            .checked_mul(self.recurrent_bank_granule)
+            .expect("a store's recurrent state bytes fit u64")
+    }
+
+    /// The total state (`history_state_bytes + recurrent_state_bytes`)
+    /// `sequences` histories of `depth` rows take in this store, in its slabs.
+    pub fn state_bytes(&self, sequences: u64, depth: u64) -> Result<u64, magnitude_state::Error> {
+        let history = self.history_state_bytes(sequences, depth)?;
+        let recurrent = self.recurrent_state_bytes(sequences, depth);
+        Ok(history.checked_add(recurrent).expect("a store's state bytes fit u64"))
     }
 }
 
@@ -363,34 +449,76 @@ impl LoadShape {
         Self::of_states(plan.resources().target_state(), plan.resources().head_state())
     }
 
-    /// The history domains of every state store a load holds: the
-    /// target's, and its drafter's own where it keeps one (an MTP or draft
-    /// head of its own history). A sequence's rows advance both, so its
+    /// The history domains and recurrent bank shape of every state store a load
+    /// holds: the target's, and its drafter's own where it keeps one (an MTP or
+    /// draft head of its own history). A sequence's rows advance both, so its
     /// state claim holds both; state no claim holds is memory the ledger
     /// cannot see.
     pub fn of_states(target: &crate::StateStorePlan, head: Option<&crate::StateStorePlan>) -> Self {
         Self { stores: std::iter::once(target).chain(head).map(StoreShape::of).collect() }
     }
 
-    /// The state one history of `rows` rows occupies across the load's
-    /// stores, in the slabs each store backs it in
-    /// ([`magnitude_state::state_bytes`]):
-    /// the target's, and its drafter's own where it keeps one. What a
-    /// request's reservation holds is then what backing its rows allocates,
-    /// never less: one count of one quantity, as the load's fit counts it.
+    /// The history slabs one sequence of `rows` rows occupies across the load's
+    /// stores ([`StoreShape::history_state_bytes`]), excluding recurrent banks.
+    pub fn history_state_bytes(&self, rows: u64) -> u64 {
+        self.stores
+            .iter()
+            .try_fold(0u64, |total, store| {
+                let bytes = store
+                    .history_state_bytes(1, rows)
+                    .expect("a load's history domains size every history it admits");
+                total.checked_add(bytes)
+            })
+            .expect("a load's history state bytes fit u64")
+    }
+
+    /// The recurrent bank slabs one sequence of `rows` rows occupies across the
+    /// load's stores ([`StoreShape::recurrent_state_bytes`]).
+    pub fn recurrent_state_bytes(&self, rows: u64) -> u64 {
+        self.stores
+            .iter()
+            .try_fold(0u64, |total, store| total.checked_add(store.recurrent_state_bytes(1, rows)))
+            .expect("a load's recurrent state bytes fit u64")
+    }
+
+    /// The recurrent bank slabs backed by a dedicated
+    /// [`PoolClass::RecurrentState`] pool for one sequence of `rows` rows.
+    pub fn separate_recurrent_state_bytes(&self, rows: u64) -> u64 {
+        self.stores
+            .iter()
+            .filter(|store| store.separate_recurrent_pool)
+            .try_fold(0u64, |total, store| total.checked_add(store.recurrent_state_bytes(1, rows)))
+            .expect("a load's separate recurrent state bytes fit u64")
+    }
+
+    /// Startup recurrent bank slab charge (whole recurrent pool blocks) across
+    /// stores with a dedicated [`PoolClass::RecurrentState`] pool.
+    pub fn startup_recurrent_slot_bytes(&self) -> u64 {
+        self.stores
+            .iter()
+            .filter(|store| store.separate_recurrent_pool)
+            .try_fold(0u64, |total, store| total.checked_add(store.startup_recurrent_slot_bytes))
+            .expect("a load's startup recurrent slot bytes fit u64")
+    }
+
+    /// Whether any state store of this load opens a dedicated
+    /// [`PoolClass::RecurrentState`] pool.
+    pub fn has_separate_recurrent_pool(&self) -> bool {
+        self.stores.iter().any(|store| store.separate_recurrent_pool)
+    }
+
+    /// The total state (KV history slabs + recurrent bank slabs) one sequence
+    /// of `rows` rows occupies across the load's stores, in the slabs each
+    /// store backs it in: the target's, and its drafter's own where it keeps
+    /// one. What a request's reservation holds is then what backing its rows
+    /// and recurrent state allocates, never less.
     ///
     /// # Panics
     /// Where a store's history domains do not size it: a load's domains
     /// size every history it admits.
     pub fn state_bytes(&self, rows: u64) -> u64 {
-        self.stores
-            .iter()
-            .try_fold(0u64, |total, store| {
-                let bytes = store
-                    .state_bytes(1, rows)
-                    .expect("a load's history domains size every history it admits");
-                total.checked_add(bytes)
-            })
+        self.history_state_bytes(rows)
+            .checked_add(self.recurrent_state_bytes(rows))
             .expect("a load's state bytes fit u64")
     }
 }

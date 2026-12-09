@@ -7036,7 +7036,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // `CacheKind::Bank`.
         let _room = fixtures::take_non_bank_room(&service.domain);
         let free_before = ledger.estimate().free();
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
 
         // Turn 2: fresh request with larger growing context (different prompt
         // tokens so it allocates new state rather than resuming Turn 1).
@@ -7077,9 +7078,14 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             "growing context must succeed by evicting Prefix + shrinking 128-slot Bank (not ContextExceedsMemory)"
         );
         assert_eq!(
-            ledger.pool_releasing(PoolClass::State),
+            ledger.pool_releasing(PoolClass::HistoryState),
             0,
-            "PoolClass::State releasing must be 0 after make_resident relief (zero shed leak)"
+            "PoolClass::HistoryState releasing must be 0 after make_resident relief (zero shed leak)"
+        );
+        assert_eq!(
+            ledger.pool_releasing(PoolClass::RecurrentState),
+            0,
+            "PoolClass::RecurrentState releasing must be 0 after make_resident relief (zero shed leak)"
         );
         assert_eq!(
             ledger.estimate().releasing(),
@@ -7096,7 +7102,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // leak `shed` or shrink `Estimate::free()` monotonically.
         service.domain.close(turn2).unwrap();
         let _ = service.follow_yields(&mut bindings).unwrap();
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
         assert_eq!(ledger.estimate().releasing(), 0);
         assert!(
             ledger.estimate().free() >= free_before,
@@ -7294,7 +7301,8 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             );
         }
 
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
         drop(filler);
     }
 

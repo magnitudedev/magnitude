@@ -1541,11 +1541,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             freed = true;
         }
         let (mut released, mut returned) = (0, 0);
-        let state_pool_releasing = self
-            .resources
-            .ledgers()
-            .device()
-            .pool_releasing(crate::memory::ledger::PoolClass::State);
+        let device_ledger = self.resources.ledgers().device();
+        let state_pool_releasing = device_ledger.pool_releasing(crate::memory::ledger::PoolClass::HistoryState)
+            + device_ledger.pool_releasing(crate::memory::ledger::PoolClass::RecurrentState);
         if let Some(mut unchained) = self
             .unchained(bindings)
             .filter(|_| self.state_slabs.spare_owed() > 0 || state_pool_releasing > 0)
@@ -1568,16 +1566,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return Ok(Yielded::Pending);
         }
         // Once unchained with all owed prefixes evicted and no async state-pool
-        // block drop in flight, any residual `PoolClass::State` `releasing`
-        // bytes sit in partially-occupied blocks (or unshrinkable live slabs)
-        // for which no `entry_freed` callback will arrive. Reconcile them back
-        // into `state_pool.allocated` (`own_spare`) so `shed` never leaks
-        // across turns.
-        if self.unchained(bindings).is_some() && self.state_slabs.prefix_owed() == 0 {
-            self.resources
-                .ledgers()
-                .device()
-                .reconcile_pool_releasing(crate::memory::ledger::PoolClass::State);
+        // block drop in flight, any residual `HistoryState` / `RecurrentState`
+        // `releasing` bytes sit in partially-occupied blocks (or unshrinkable
+        // live slabs) for which no `entry_freed` callback will arrive.
+        // Reconcile them back into each pool's `allocated` (`own_spare`) so
+        // `shed` never leaks across turns.
+        if self.unchained(bindings).is_some() {
+            let ledger = self.resources.ledgers().device();
+            if self.state_slabs.history_prefix_owed() == 0 {
+                ledger.reconcile_pool_releasing(crate::memory::ledger::PoolClass::HistoryState);
+            }
+            if self.state_slabs.recurrent_prefix_owed() == 0 {
+                ledger.reconcile_pool_releasing(crate::memory::ledger::PoolClass::RecurrentState);
+            }
         }
         if freed {
             return Ok(Yielded::Released { released, returned });

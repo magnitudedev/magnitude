@@ -434,7 +434,7 @@ fn an_open_refused_short_keeps_the_prefix_cache() {
     let (room, _) = ledger.change(|keeping| ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::new(1).unwrap(), u64::MAX));
     // Also claim any in-pool spare slabs already backed inside `holder`'s live
     // multi-slab VMM block (e.g. CUDA 2 MiB block holding a single 64 KiB slab),
-    // which non-pooled `Scratch` cannot reclaim but another `PoolClass::State`
+    // which non-pooled `Scratch` cannot reclaim but another `PoolClass::HistoryState`
     // request could otherwise sub-allocate in place.
     let state_spare = ledger.estimate().cache_of(CacheKind::Spare);
     let state_pin = (state_spare > 0).then(|| {
@@ -532,7 +532,7 @@ fn grown_rows() -> (
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape);
     read_at(&ledger, epoch, 2 * GIB, 0);
     let records = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(GIB).expect("a block")).blocks;
-    let pool = ledger.pool_block(crate::memory::ledger::PoolClass::State, std::num::NonZeroU64::new(16 * MIB).expect("a block")).blocks;
+    let pool = ledger.pool_block(crate::memory::ledger::PoolClass::HistoryState, std::num::NonZeroU64::new(16 * MIB).expect("a block")).blocks;
     let floor = ledger.change(|keeping| ledger.claim(&keeping.claims(), Need::BankFloor { bytes: GIB })).expect("the floor fits");
     ledger.change(|_| { let entry = &records; entry.take(&entry.change(), GIB, seismic::memory::Wiring::Pageable) }).expect("the pool backs the floor");
     read_at(&ledger, epoch, GIB, 1);
@@ -553,15 +553,15 @@ fn a_state_growth_is_not_admitted_beside_its_own_rows() {
     use crate::memory::ledger::CacheKind;
     let (_scope, ledger, (_floor, _records, pool), (slot, rows), mut slabs, _epoch) = grown_rows();
     let committed = slot.bytes() + rows.bytes();
-    ledger.change(|_| slabs.settle(&ledger, 0, 0, 0, committed));
+    ledger.change(|_| slabs.settle(&ledger, (0, 0, 0, committed), (0, 0, 0, 0)));
     let growth = rows.bytes() + 16 * MIB;
-    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth)).expect("the growth past the rows fits free room");
+    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth, 0)).expect("the growth past the rows fits free room");
     ledger.change(|_| { let entry = &pool; entry.take(&entry.change(), growth, seismic::memory::Wiring::Pageable) }).expect("the pool backs the growth");
-    ledger.change(|_| slabs.settle(&ledger, growth, rows.bytes(), rows.bytes(), committed));
+    ledger.change(|_| slabs.settle(&ledger, (growth, rows.bytes(), rows.bytes(), committed), (0, 0, 0, 0)));
     assert_eq!(ledger.estimate().cache_of(CacheKind::Spare), 16 * MIB, "only the slab's excess is held anew");
     // A second growth past rows already backed is all spare, and refused
     // past free room.
-    assert!(ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, GIB)).is_err());
+    assert!(ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, GIB, 0)).is_err());
 }
 
 /// After a reading, a request's state bytes are the process's own, never
@@ -571,16 +571,16 @@ fn a_sequences_state_is_never_read_as_others_memory() {
     let (_scope, ledger, (_floor, _records, pool), (slot, rows), mut slabs, epoch) = grown_rows();
     let others = ledger.estimate().others();
     let committed = slot.bytes() + rows.bytes();
-    ledger.change(|_| slabs.settle(&ledger, 0, 0, 0, committed));
+    ledger.change(|_| slabs.settle(&ledger, (0, 0, 0, committed), (0, 0, 0, 0)));
     let growth = rows.bytes() + 16 * MIB;
-    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth)).expect("the growth fits");
+    ledger.change(|keeping| slabs.reserve(&keeping.claims(), &ledger, growth, 0)).expect("the growth fits");
     ledger.change(|_| { let entry = &pool; entry.take(&entry.change(), growth, seismic::memory::Wiring::Pageable) }).expect("the pool backs the growth");
-    ledger.change(|_| slabs.settle(&ledger, growth, rows.bytes(), rows.bytes(), committed));
+    ledger.change(|_| slabs.settle(&ledger, (growth, rows.bytes(), rows.bytes(), committed), (0, 0, 0, 0)));
     read_at(&ledger, epoch, GIB - growth, 2);
     assert_eq!(ledger.estimate().others(), others, "the state's bytes read as the process's own");
     // Closed, its rows' slab bytes stay the process's: the slot's room.
     drop(rows);
-    ledger.change(|_| slabs.settle(&ledger, growth, 0, 0, slot.bytes()));
+    ledger.change(|_| slabs.settle(&ledger, (growth, 0, 0, slot.bytes()), (0, 0, 0, 0)));
     read_at(&ledger, epoch, GIB - growth, 3);
     assert_eq!(ledger.estimate().others(), others, "a closed request's slabs read as the process's own");
 }

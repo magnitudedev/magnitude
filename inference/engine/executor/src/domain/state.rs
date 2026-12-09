@@ -714,14 +714,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let granularity = self.domain.device().native_allocations().granularity.max(1);
         for choice in [GrowthChoice::Preferred, GrowthChoice::Minimum] {
-            let alloc_bytes = store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+            let (history_alloc, recurrent_alloc) =
+                store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
             // Ensure both logical pooled coverage (`lacks == 0`) and physical
-            // allocatable room (`allocatable >= alloc_bytes`) hold before the
-            // store allocates its new pool block(s); preferred growth falls
-            // back to minimum where it does not.
+            // allocatable room (`allocatable >= alloc_bytes`) hold for each
+            // state pool before the store allocates its new pool block(s);
+            // preferred growth falls back to minimum where it does not.
             let changes = self.resources.ledgers().changes().clone();
             let ledger = self.resources.ledgers().device();
-            if let Err(short) = changes.change(|keeping| self.state_slabs.reserve(&keeping.claims(), ledger, alloc_bytes)) {
+            if let Err(short) = changes.change(|keeping| {
+                self.state_slabs
+                    .reserve(&keeping.claims(), ledger, history_alloc, recurrent_alloc)
+            }) {
                 if choice == GrowthChoice::Preferred {
                     continue;
                 }
@@ -1039,17 +1043,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
             }
         }
-        if completed
-            && self.chain_holder().is_none()
-            && self.state_slabs.spare_owed() == 0
-            && self.state_slabs.prefix_owed() == 0
-            && !self.state_pools().any(|pool| pool.releasing())
-            && self.state_pool_release.is_none()
-        {
-            self.resources
-                .ledgers()
-                .device()
-                .reconcile_pool_releasing(crate::memory::ledger::PoolClass::State);
+        if completed && self.chain_holder().is_none() && self.state_pool_release.is_none() {
+            let ledger = self.resources.ledgers().device();
+            if self.state_slabs.history_spare_owed() == 0
+                && self.state_slabs.history_prefix_owed() == 0
+                && !self.target_store.pool().releasing()
+            {
+                ledger.reconcile_pool_releasing(crate::memory::ledger::PoolClass::HistoryState);
+            }
+            if self.state_slabs.recurrent_spare_owed() == 0
+                && self.state_slabs.recurrent_prefix_owed() == 0
+                && self.target_store.recurrent_pool().is_none_or(|pool| !pool.releasing())
+            {
+                ledger.reconcile_pool_releasing(crate::memory::ledger::PoolClass::RecurrentState);
+            }
         }
         completed
     }
@@ -1144,7 +1151,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let target = state.demands(rows);
             let target_queued = state.queued_demands(rows, ahead);
             let target_banks = 1 + queued.len().min(1);
-            let bytes = store_growth_alloc_bytes(
+            let (history_bytes, recurrent_bytes) = store_growth_alloc_bytes(
                 bindings.store(false),
                 granularity,
                 &target,
@@ -1152,7 +1159,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 target_banks,
                 GrowthChoice::Minimum,
             )?;
-            total = total.saturating_add(bytes);
+            total = total.saturating_add(history_bytes.saturating_add(recurrent_bytes));
         }
         if self.head_store.is_some() {
             let entry = prime.as_ref().map_or(0, |prime| prime.tokens.len());
@@ -1176,7 +1183,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let head = state.demands(own);
                 let head_queued = state.queued_demands(own, ahead);
                 let head_banks = entries.len() + fronts;
-                let bytes = store_growth_alloc_bytes(
+                let (history_bytes, recurrent_bytes) = store_growth_alloc_bytes(
                     bindings.store(true),
                     granularity,
                     &head,
@@ -1184,7 +1191,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     head_banks,
                     GrowthChoice::Minimum,
                 )?;
-                total = total.saturating_add(bytes);
+                total = total.saturating_add(history_bytes.saturating_add(recurrent_bytes));
             }
         }
         Ok(total)
@@ -1966,8 +1973,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 }
 
-/// Physical device bytes of the pool blocks that `store` must allocate for
-/// `(demands, queued, banks)` under `choice`, rounded to `granularity`.
+/// Physical device bytes of the `(history, recurrent)` pool blocks that `store`
+/// must allocate for `(demands, queued, banks)` under `choice`, rounded to
+/// `granularity`. When `store` has no separate recurrent pool, all block bytes
+/// are returned in the history element and the recurrent element is `0`.
 fn store_growth_alloc_bytes(
     store: &mut magnitude_state::StoreBindings,
     granularity: u64,
@@ -1975,7 +1984,7 @@ fn store_growth_alloc_bytes(
     queued: &[RowDemand],
     banks: usize,
     choice: GrowthChoice,
-) -> Result<u64, DomainError> {
+) -> Result<(u64, u64), DomainError> {
     let history_block_held = store
         .pool()
         .block_bytes()
@@ -1991,14 +2000,13 @@ fn store_growth_alloc_bytes(
         .unwrap_or(0);
     let (history_blocks, recurrent_blocks) =
         store.growth_pool_blocks(demands, queued, banks, choice)?;
-    Ok(history_blocks
+    let history = history_blocks
         .checked_mul(history_block_held)
-        .and_then(|history| {
-            recurrent_blocks
-                .checked_mul(recurrent_block_held)
-                .and_then(|recurrent| history.checked_add(recurrent))
-        })
-        .expect("invariant violated: state pool block growth overflows"))
+        .expect("invariant violated: history state pool block growth overflows");
+    let recurrent = recurrent_blocks
+        .checked_mul(recurrent_block_held)
+        .expect("invariant violated: recurrent state pool block growth overflows");
+    Ok((history, recurrent))
 }
 
 /// The bytes of the load `execution`'s request slot
@@ -2208,24 +2216,53 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // The slabs alone: the stores' address tables are committed by
             // their own claim, never room the reservations' rows fill.
             // Both `backed` and `referenced` are counted in pool slab granules
-            // so `written`, `prefix`, and `spare` share one unit.
-            let backed = self.target_store.backed_slab_bytes() + self.head_store.as_ref().map_or(0, |store| store.backed_slab_bytes());
-            let referenced = self.target_store.referenced_slab_bytes() + self.head_store.as_ref().map_or(0, |store| store.referenced_slab_bytes());
+            // per pool (`HistoryState` vs `RecurrentState`) so `written`,
+            // `prefix`, and `spare` share one unit inside each pool.
+            let (target_hist_backed, target_rec_backed) = self.target_store.backed_slab_bytes_by_pool();
+            let (head_hist_backed, head_rec_backed) = self
+                .head_store
+                .as_ref()
+                .map_or((0, 0), |store| store.backed_slab_bytes_by_pool());
+            let (target_hist_ref, target_rec_ref) = self.target_store.referenced_slab_bytes_by_pool();
+            let (head_hist_ref, head_rec_ref) = self
+                .head_store
+                .as_ref()
+                .map_or((0, 0), |store| store.referenced_slab_bytes_by_pool());
             let ledger = self.resources.ledgers().device();
-            let written = self
-                .resident_requests()
-                .map(|(sequence, resident)| ledger.bytes(&crate::memory::ledger::Need::Request { sequence, rows: resident.claim.through() }))
-                .sum::<u64>();
-            let committed = self.resident_requests().map(|(_, resident)| resident.claim.bytes()).sum::<u64>() + self.request_slot.bytes();
-            self.state_slabs.settle(ledger, backed, referenced, written, committed);
+            let (mut history_written, mut recurrent_written) = (0u64, 0u64);
+            let (mut history_committed, mut recurrent_committed) =
+                (self.request_slot.history_bytes(), self.request_slot.recurrent_bytes());
+            for (_, resident) in self.resident_requests() {
+                let rows = resident.claim.through();
+                history_written += ledger.history_pool_state_bytes(rows);
+                recurrent_written += ledger.recurrent_pool_state_bytes(rows);
+                history_committed += resident.claim.history_bytes();
+                recurrent_committed += resident.claim.recurrent_bytes();
+            }
+            self.state_slabs.settle(
+                ledger,
+                (
+                    target_hist_backed + head_hist_backed,
+                    target_hist_ref + head_hist_ref,
+                    history_written,
+                    history_committed,
+                ),
+                (
+                    target_rec_backed + head_rec_backed,
+                    target_rec_ref + head_rec_ref,
+                    recurrent_written,
+                    recurrent_committed,
+                ),
+            );
             changed
         })
     }
 }
 
 /// The state slabs the stores hold, against the committed room the load's
-/// request slot and its requests' reservations hold on the device's ledger.
-/// The pool's entry allocates every slab once
+/// request slot and its requests' reservations hold on the device's ledger,
+/// tracked independently per state pool class (`PoolClass::HistoryState` and
+/// `PoolClass::RecurrentState`). Each pool's entry allocates every slab once
 /// (`memory::ledger::Ledger::pool_block`); the holdings over its granules
 /// move only what is held. Slabs the requests' written rows occupy, and
 /// spare slabs within the committed room, are that room's; what holders
@@ -2234,20 +2271,29 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 /// spare slabs past the committed room are spare granules. No slab byte is
 /// held twice, and none reads as other programs' memory.
 pub(super) struct StateSlabs {
-    /// The spare slabs past the committed room.
+    history: PoolSlabs,
+    recurrent: PoolSlabs,
+}
+
+/// Per-pool state slab tracker for one [`PoolClass`] (`HistoryState` or
+/// `RecurrentState`).
+struct PoolSlabs {
+    pool: crate::memory::ledger::PoolClass,
+    /// The spare slabs past the committed room in `pool`.
     spare: SlabCache,
-    /// The slabs retained prefixes alone reference.
+    /// The slabs retained prefixes alone reference in `pool`.
     prefix: SlabCache,
-    /// What a growth adds past the pool's pooled holdings, held before the
-    /// stores allocate it in the pool: spare once settled ([`Self::settle`]).
+    /// What a growth adds past `pool`'s pooled holdings, held before the
+    /// stores allocate it in `pool`: spare once settled ([`Self::settle`]).
     pending: Option<crate::memory::ledger::Claim>,
 }
 
-/// One kind of the slabs' cache: its holdings over the pool's granules, in
+/// One kind of the slabs' cache: its holdings over a pool's granules, in
 /// the pieces they were held in, and what yields took of it that the slabs
 /// still hold. A yield lowers what the pieces hold at once (the ledger's
 /// pooled cache); the granules stay the slabs' until they give them back.
 struct SlabCache {
+    pool: crate::memory::ledger::PoolClass,
     kind: crate::memory::ledger::CacheKind,
     held: Vec<crate::memory::ledger::Cached>,
     /// What the pieces held after the last settle.
@@ -2257,8 +2303,8 @@ struct SlabCache {
 }
 
 impl SlabCache {
-    fn new(kind: crate::memory::ledger::CacheKind) -> Self {
-        Self { kind, held: Vec::new(), settled: 0, owed: 0 }
+    fn new(pool: crate::memory::ledger::PoolClass, kind: crate::memory::ledger::CacheKind) -> Self {
+        Self { pool, kind, held: Vec::new(), settled: 0, owed: 0 }
     }
 
     fn held(&self) -> u64 {
@@ -2295,28 +2341,26 @@ impl SlabCache {
                 crate::memory::ledger::CacheKind::Spare => crate::memory::ledger::Reclaim::Unbacked,
                 _ => crate::memory::ledger::Reclaim::Deferred,
             };
-            self.held.extend(ledger.cache(self.kind, bytes - held, reclaim).ok());
+            self.held
+                .extend(ledger.cache_in_pool(self.kind, self.pool, bytes - held, reclaim).ok());
         }
         self.held.retain(|cached| cached.bytes() > 0);
         self.settled = self.held();
     }
 }
 
-impl Default for StateSlabs {
-    fn default() -> Self {
+impl PoolSlabs {
+    fn new(pool: crate::memory::ledger::PoolClass) -> Self {
         use crate::memory::ledger::CacheKind;
-        Self { spare: SlabCache::new(CacheKind::Spare), prefix: SlabCache::new(CacheKind::Prefix), pending: None }
+        Self {
+            pool,
+            spare: SlabCache::new(pool, CacheKind::Spare),
+            prefix: SlabCache::new(pool, CacheKind::Prefix),
+            pending: None,
+        }
     }
-}
 
-impl StateSlabs {
-    /// Prepare the state pool before the stores allocate `alloc_bytes` of new
-    /// physical pool blocks: ensures both logical pooled coverage (holding any
-    /// shortfall as a pooled `Backing` claim in `claiming`, which
-    /// [`Self::settle`] turns spare) and physical `allocatable >= alloc_bytes`
-    /// via synchronous cache reclaim. Refused where free room and reclaimable
-    /// cache lack it; nothing is held then.
-    pub(super) fn reserve(
+    fn reserve(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
         ledger: &crate::memory::ledger::Ledger,
@@ -2326,37 +2370,15 @@ impl StateSlabs {
             return Ok(());
         }
         assert!(self.pending.is_none(), "invariant violated: a state growth is reserved while another waits to settle");
-        self.pending = ledger.reserve_pool_backing(claiming, crate::memory::ledger::PoolClass::State, alloc_bytes)?;
+        self.pending = ledger.reserve_pool_backing(claiming, self.pool, alloc_bytes)?;
         Ok(())
     }
 
-    /// What yields took of the retained prefixes' cache that the slabs
-    /// still hold: what their holder evicts entries for.
-    pub(super) fn prefix_owed(&self) -> u64 {
-        self.prefix.owed()
+    fn clear_pending(&mut self) {
+        self.pending = None;
     }
 
-    /// Value the retained prefixes' cache (`Cached::value`): what the entry
-    /// their holder evicts first saves ([`ExecutorDomain::value_cache`]).
-    pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
-        self.prefix.held.iter().for_each(|cached| cached.value(value));
-    }
-
-    /// What yields took of the spare slabs that the stores still hold:
-    /// what releasing their empty slabs frees.
-    pub(super) fn spare_owed(&self) -> u64 {
-        self.spare.owed()
-    }
-
-    /// Settle with `backed`, the slab bytes the stores hold now in the
-    /// pool, of which holders reference `referenced`, the requests' written
-    /// rows `written` as their reservations count them, and `committed`, the room the
-    /// request slot and the reservations hold. The written rows' slabs are
-    /// the committed room's; what holders reference beyond them is the
-    /// retained prefixes'; the spare slabs fill the committed room first,
-    /// and the rest is spare granules. The reserved growth turns spare, and
-    /// each cache settles ([`SlabCache::settle`]).
-    pub(super) fn settle(&mut self, ledger: &crate::memory::ledger::Ledger, backed: u64, referenced: u64, written: u64, committed: u64) {
+    fn settle(&mut self, ledger: &crate::memory::ledger::Ledger, backed: u64, referenced: u64, written: u64, committed: u64) {
         let written = written.min(backed);
         let prefix = referenced.saturating_sub(written).min(backed - written);
         let spare = backed - written - prefix;
@@ -2368,6 +2390,87 @@ impl StateSlabs {
         }
         self.prefix.settle(ledger, prefix);
         self.spare.settle(ledger, spare - within);
+    }
+}
+
+impl Default for StateSlabs {
+    fn default() -> Self {
+        use crate::memory::ledger::PoolClass;
+        Self {
+            history: PoolSlabs::new(PoolClass::HistoryState),
+            recurrent: PoolSlabs::new(PoolClass::RecurrentState),
+        }
+    }
+}
+
+impl StateSlabs {
+    /// Prepare the history and recurrent state pools before the stores
+    /// allocate `(history_alloc, recurrent_alloc)` of new physical pool
+    /// blocks: ensures both logical pooled coverage (holding any shortfall as
+    /// a pooled `Backing` claim in `claiming`, which [`Self::settle`] turns
+    /// spare) and physical `allocatable >= alloc_bytes` via synchronous cache
+    /// reclaim. Refused where free room and reclaimable cache lack it;
+    /// nothing is held then.
+    pub(super) fn reserve(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+        ledger: &crate::memory::ledger::Ledger,
+        history_alloc: u64,
+        recurrent_alloc: u64,
+    ) -> Result<(), crate::memory::ledger::Short> {
+        self.history.reserve(claiming, ledger, history_alloc)?;
+        if let Err(short) = self.recurrent.reserve(claiming, ledger, recurrent_alloc) {
+            self.history.clear_pending();
+            return Err(short);
+        }
+        Ok(())
+    }
+
+    /// What yields took of the retained prefixes' cache that the slabs
+    /// still hold: what their holder evicts entries for.
+    pub(super) fn prefix_owed(&self) -> u64 {
+        self.history.prefix.owed() + self.recurrent.prefix.owed()
+    }
+
+    pub(super) fn history_prefix_owed(&self) -> u64 {
+        self.history.prefix.owed()
+    }
+
+    pub(super) fn recurrent_prefix_owed(&self) -> u64 {
+        self.recurrent.prefix.owed()
+    }
+
+    /// Value the retained prefixes' cache (`Cached::value`): what the entry
+    /// their holder evicts first saves ([`ExecutorDomain::value_cache`]).
+    pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
+        self.history.prefix.held.iter().for_each(|cached| cached.value(value));
+        self.recurrent.prefix.held.iter().for_each(|cached| cached.value(value));
+    }
+
+    /// What yields took of the spare slabs that the stores still hold:
+    /// what releasing their empty slabs frees.
+    pub(super) fn spare_owed(&self) -> u64 {
+        self.history.spare.owed() + self.recurrent.spare.owed()
+    }
+
+    pub(super) fn history_spare_owed(&self) -> u64 {
+        self.history.spare.owed()
+    }
+
+    pub(super) fn recurrent_spare_owed(&self) -> u64 {
+        self.recurrent.spare.owed()
+    }
+
+    /// Settle both the history and recurrent pools independently with each
+    /// pool's `(backed, referenced, written, committed)` byte counts.
+    pub(super) fn settle(
+        &mut self,
+        ledger: &crate::memory::ledger::Ledger,
+        history: (u64, u64, u64, u64),
+        recurrent: (u64, u64, u64, u64),
+    ) {
+        self.history.settle(ledger, history.0, history.1, history.2, history.3);
+        self.recurrent.settle(ledger, recurrent.0, recurrent.1, recurrent.2, recurrent.3);
     }
 }
 

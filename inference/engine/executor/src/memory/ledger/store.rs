@@ -667,13 +667,13 @@ impl DeviceLedgers {
         Ok(pools.pop().expect("one granule opens one pool"))
     }
 
-    /// Open the load's state granule pool(s) under [`PoolClass::State`]: one
-    /// pool at `history_granule` for KV history slabs and, when the model has
-    /// recurrent components (`recurrent_granule.is_some()`), a separate pool
-    /// at `recurrent_granule` for recurrent-state bank slabs so large
-    /// recurrent banks never inflate KV history granules. Both share the one
-    /// `PoolClass::State` ledger entry and composite reclaimer, while each
-    /// claims its own `CommittedKind::Absent(PoolClass::State)` granule.
+    /// Open the load's state granule pool(s): `history_pool` under
+    /// [`PoolClass::HistoryState`] at `history_granule` for KV history slabs
+    /// and, when the model has a dedicated recurrent pool
+    /// (`recurrent_granule.is_some()`), `recurrent_pool` under
+    /// [`PoolClass::RecurrentState`] at `recurrent_granule` for recurrent-state
+    /// bank slabs. Each pool owns its own `PoolClass` ledger entry,
+    /// `CommittedKind::Absent` granule, spare accounting, and reclaimer.
     pub fn open_state_pools_at(
         &self,
         reading: Option<&DeviceReading>,
@@ -682,14 +682,30 @@ impl DeviceLedgers {
         history_granule: u64,
         recurrent_granule: Option<u64>,
     ) -> Result<(seismic::Pool, Option<seismic::Pool>), OpenPoolError> {
-        let mut granules = Vec::with_capacity(1 + usize::from(recurrent_granule.is_some()));
-        granules.push(history_granule);
-        if let Some(granule) = recurrent_granule {
-            granules.push(granule);
-        }
-        let mut pools = self.open_pools_at(reading, device, contract, PoolClass::State, &granules, device.native_allocations())?;
-        let recurrent = if recurrent_granule.is_some() { pools.pop() } else { None };
-        let history = pools.pop().expect("history pool");
+        let allocations = device.native_allocations();
+        let mut history_pools = self.open_pools_at(
+            reading,
+            device,
+            contract,
+            PoolClass::HistoryState,
+            &[history_granule],
+            allocations,
+        )?;
+        let history = history_pools.pop().expect("history pool");
+        let recurrent = match recurrent_granule {
+            Some(granule) => {
+                let mut recurrent_pools = self.open_pools_at(
+                    reading,
+                    device,
+                    contract,
+                    PoolClass::RecurrentState,
+                    &[granule],
+                    allocations,
+                )?;
+                Some(recurrent_pools.pop().expect("recurrent pool"))
+            }
+            None => None,
+        };
         Ok((history, recurrent))
     }
 

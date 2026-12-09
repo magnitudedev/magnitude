@@ -58,9 +58,19 @@ pub(super) struct State {
     /// Each request's reservation, by admission.
     pub(super) state_of: BTreeMap<RequestId, u64>,
     /// The reservations that drew on a request slot, each with the slot's
-    /// entry and the bytes it drew ([`Ledger::reserve`], [`Ledger::extend`]),
-    /// which go back to the slot as it drops.
-    pub(super) lent: HashMap<EntryId, (EntryId, u64)>,
+    /// entry, total bytes drawn, and recurrent-pool share drawn
+    /// ([`Ledger::reserve`], [`Ledger::extend`]), which go back to the slot as
+    /// it drops.
+    pub(super) lent: HashMap<EntryId, (EntryId, u64, u64)>,
+    /// Per-entry pool class override for pooled cache entries (`CacheKind::Spare`
+    /// / `CacheKind::Prefix`) backed by [`PoolClass::RecurrentState`] rather
+    /// than [`PoolClass::HistoryState`].
+    pub(super) pool_override: HashMap<EntryId, PoolClass>,
+    /// Per-entry [`PoolClass::RecurrentState`] byte share for state holdings
+    /// (`CommittedKind::Request(_)` / `CommittedKind::RequestSlot`) that span
+    /// both `HistoryState` and a dedicated `RecurrentState` pool. Always
+    /// `<= entry.bytes`; absent when `0`.
+    pub(super) recurrent_share: HashMap<EntryId, u64>,
     /// The grants, and the process each one's growth is credited from
     /// ([`Grant`]).
     pub(super) grants: BTreeMap<EntryId, super::grant::Granted>,
@@ -76,7 +86,7 @@ pub(super) struct State {
     /// The store's granule pool slots, by class ([`PoolClass::index`],
     /// [`Ledger::pool_block`]), each pairing its open pool (if opened) with
     /// the sum of bytes held by pooled holdings of its class.
-    pub(super) pools: [PoolSlot; 2],
+    pub(super) pools: [PoolSlot; PoolClass::COUNT],
     /// Moves on every change of the entries or a value
     /// ([`Ledger::holdings_generation`]).
     pub(super) holdings: u64,
@@ -274,10 +284,38 @@ impl State {
     /// the largest non-pooled cache entry where no pool is open (`0` when
     /// neither exists). Used as the allocation/reclaim granularity in
     /// `Reading::pinned_reserve` even before the first block is filled.
+    /// Effective pool class of entry `id`, honoring any per-entry
+    /// [`Self::pool_override`] for [`PoolClass::RecurrentState`] pooled cache.
+    pub(super) fn entry_pool_class(&self, id: EntryId, holding: Holding) -> Option<PoolClass> {
+        self.pool_override.get(&id).copied().or_else(|| holding.pool_class())
+    }
+
+    /// Bytes of entry `id` accounted to [`PoolClass::RecurrentState`] (`0`
+    /// unless `id` is a hybrid `Request` / `RequestSlot` entry spanning both
+    /// `HistoryState` and `RecurrentState`).
+    pub(super) fn entry_recurrent_share(&self, id: EntryId) -> u64 {
+        self.recurrent_share.get(&id).copied().unwrap_or(0)
+    }
+
     pub(super) fn block_unit(&self) -> u64 {
-        for entry in self.held.values() {
-            if entry.bytes > 0 {
-                if let Some(class) = entry.holding.pool_class().filter(|_| entry.holding.pooled()) {
+        for (id, entry) in &self.held {
+            if entry.bytes > 0 && entry.holding.pooled() {
+                let recurrent = self.entry_recurrent_share(*id);
+                if recurrent > 0 {
+                    assert!(
+                        self.pool(PoolClass::RecurrentState).is_some(),
+                        "invariant violated: {:?} ({recurrent} recurrent bytes) held in a store whose RecurrentState pool never opened",
+                        entry.holding,
+                    );
+                    if entry.bytes > recurrent {
+                        assert!(
+                            self.pool(PoolClass::HistoryState).is_some(),
+                            "invariant violated: {:?} ({} history bytes) held in a store whose HistoryState pool never opened",
+                            entry.holding,
+                            entry.bytes - recurrent
+                        );
+                    }
+                } else if let Some(class) = self.entry_pool_class(*id, entry.holding) {
                     assert!(
                         self.pool(class).is_some(),
                         "invariant violated: {:?} ({} bytes) held in a store whose {class:?} pool never opened",
@@ -423,7 +461,7 @@ impl State {
             "invariant violated: restore_pooled_claimed called on non-pooled holding {:?}",
             entry.holding
         );
-        let Some(class) = entry.holding.pool_class() else {
+        let Some(class) = self.entry_pool_class(id, entry.holding) else {
             return 0;
         };
         let Some(pool_id) = self.pool(class).map(|pool| pool.entry) else {
@@ -548,45 +586,86 @@ impl State {
             .unwrap_or(Value::NONE)
     }
 
-    /// Add `bytes` to the totals of `holding`, or take them away.
+    /// Add `bytes` to the totals of `holding` (with `recurrent` of them in
+    /// `PoolClass::RecurrentState` when spanning both state pools), or take
+    /// them away.
     fn count(&mut self, holding: Holding, bytes: u64, add: bool) {
+        self.count_with_pool(holding, bytes, holding.pool_class(), 0, add);
+    }
+
+    fn count_entry(&mut self, id: EntryId, holding: Holding, bytes: u64, recurrent: u64, add: bool) {
+        let class = self.entry_pool_class(id, holding);
+        self.count_with_pool(holding, bytes, class, recurrent, add);
+    }
+
+    fn count_with_pool(&mut self, holding: Holding, bytes: u64, class: Option<PoolClass>, recurrent: u64, add: bool) {
         self.holdings += 1;
         self.byte_holdings += 1;
-        let apply = |total: &mut u64| {
+        let apply = |total: &mut u64, amount: u64| {
             *total = if add {
-                total.checked_add(bytes).expect("a store's bytes fit u64")
+                total.checked_add(amount).expect("a store's bytes fit u64")
             } else {
-                total.checked_sub(bytes).expect("a total holds its entries")
+                total.checked_sub(amount).expect("a total holds its entries")
             }
         };
         match holding {
             Holding::Committed(kind) => {
-                apply(&mut self.committed);
+                apply(&mut self.committed, bytes);
                 if let CommittedKind::Request(sequence) = kind {
                     let held = self.state_of.entry(sequence).or_default();
-                    apply(held);
+                    apply(held, bytes);
                     if *held == 0 {
                         self.state_of.remove(&sequence);
                     }
                 }
             }
             Holding::Cache(kind) => {
-                apply(&mut self.cache);
-                apply(&mut self.cache_of[kind.index()]);
+                apply(&mut self.cache, bytes);
+                apply(&mut self.cache_of[kind.index()], bytes);
             }
             Holding::Pool(_) => {
-                apply(&mut self.cache);
-                apply(&mut self.cache_of[CacheKind::Spare.index()]);
+                apply(&mut self.cache, bytes);
+                apply(&mut self.cache_of[CacheKind::Spare.index()], bytes);
             }
         }
-        if let Some(class) = holding.pool_class().filter(|_| holding.pooled()) {
-            apply(&mut self.pools[class.index()].held);
-            self.repool(class);
+        if holding.pooled() {
+            if recurrent > 0 {
+                let history = bytes
+                    .checked_sub(recurrent)
+                    .expect("invariant violated: recurrent share exceeds entry bytes");
+                if history > 0 {
+                    apply(&mut self.pools[PoolClass::HistoryState.index()].held, history);
+                    self.repool(PoolClass::HistoryState);
+                }
+                apply(&mut self.pools[PoolClass::RecurrentState.index()].held, recurrent);
+                self.repool(PoolClass::RecurrentState);
+            } else if let Some(class) = class {
+                apply(&mut self.pools[class.index()].held, bytes);
+                self.repool(class);
+            }
         }
     }
 
     /// A new entry of `bytes`, none of them allocated yet.
     pub(super) fn insert(&mut self, holding: Holding, bytes: u64) -> EntryId {
+        self.insert_with(holding, bytes, None, 0)
+    }
+
+    /// A new pooled cache entry of `bytes` explicitly assigned to `pool_class`.
+    pub(super) fn insert_in_pool(&mut self, holding: Holding, bytes: u64, pool_class: PoolClass) -> EntryId {
+        let override_class = (holding.pool_class() != Some(pool_class)).then_some(pool_class);
+        self.insert_with(holding, bytes, override_class, 0)
+    }
+
+    /// A new state entry of `bytes`, of which `recurrent` belong to
+    /// [`PoolClass::RecurrentState`] and `bytes - recurrent` belong to
+    /// [`PoolClass::HistoryState`].
+    pub(super) fn insert_split(&mut self, holding: Holding, bytes: u64, recurrent: u64) -> EntryId {
+        assert!(recurrent <= bytes, "invariant violated: recurrent share {recurrent} exceeds {bytes}");
+        self.insert_with(holding, bytes, None, recurrent)
+    }
+
+    fn insert_with(&mut self, holding: Holding, bytes: u64, pool_override: Option<PoolClass>, recurrent: u64) -> EntryId {
         let id = self.next;
         self.next += 1;
         self.held.insert(
@@ -603,7 +682,13 @@ impl State {
                 value: Value::NONE,
             },
         );
-        self.count(holding, bytes, true);
+        if let Some(class) = pool_override {
+            self.pool_override.insert(id, class);
+        }
+        if recurrent > 0 {
+            self.recurrent_share.insert(id, recurrent);
+        }
+        self.count_entry(id, holding, bytes, recurrent, true);
         id
     }
 
@@ -663,7 +748,7 @@ impl State {
                 if taken && !within {
                     self.entry(id).claimed += bytes;
                 }
-                if let (false, Some(class)) = (within, holding.pool_class()) {
+                if let (false, Some(class)) = (within, self.entry_pool_class(id, holding)) {
                     self.release_pooled(class, bytes, taken);
                 }
                 return;
@@ -687,12 +772,26 @@ impl State {
     /// Resize entry `id` to `bytes`, its totals with it, what its holder
     /// allocated past them freed.
     pub(super) fn resize(&mut self, id: EntryId, bytes: u64) {
+        let recurrent = self.entry_recurrent_share(id).min(bytes);
+        self.resize_split(id, bytes, recurrent);
+    }
+
+    /// Resize state entry `id` to `bytes` with `recurrent` bytes attributed to
+    /// [`PoolClass::RecurrentState`] (`recurrent <= bytes`).
+    pub(super) fn resize_split(&mut self, id: EntryId, bytes: u64, recurrent: u64) {
+        assert!(recurrent <= bytes, "invariant violated: recurrent share {recurrent} exceeds {bytes}");
         let entry = *self.entry(id);
+        let old_recurrent = self.entry_recurrent_share(id);
         if entry.allocated > bytes {
             self.allocate(id, bytes);
         }
-        self.count(entry.holding, entry.bytes, false);
-        self.count(entry.holding, bytes, true);
+        self.count_entry(id, entry.holding, entry.bytes, old_recurrent, false);
+        if recurrent > 0 {
+            self.recurrent_share.insert(id, recurrent);
+        } else {
+            self.recurrent_share.remove(&id);
+        }
+        self.count_entry(id, entry.holding, bytes, recurrent, true);
         let entry = self.entry(id);
         entry.bytes = bytes;
         entry.reserved_floor = entry.reserved_floor.min(bytes);
@@ -701,7 +800,12 @@ impl State {
     /// Entry `from`'s bytes, and what of them is allocated, join committed
     /// entry `into` of the same kind.
     pub(super) fn merge(&mut self, from: EntryId, into: EntryId) {
+        let from_rec = self.recurrent_share.remove(&from).unwrap_or(0);
+        self.pool_override.remove(&from);
         let from = self.held.remove(&from).expect("a taken entry is in its ledger");
+        if from_rec > 0 {
+            *self.recurrent_share.entry(into).or_default() += from_rec;
+        }
         let into = self.entry(into);
         into.bytes += from.bytes;
         into.allocated += from.allocated;
@@ -711,14 +815,31 @@ impl State {
     /// Entry `id` turns `holding`, its bytes kept.
     pub(super) fn turn(&mut self, id: EntryId, holding: Holding) {
         let entry = *self.entry(id);
+        let before_class = self.entry_pool_class(id, entry.holding);
+        let next_override = match (before_class, holding) {
+            (Some(PoolClass::RecurrentState), Holding::Cache(CacheKind::Spare | CacheKind::Prefix)) => {
+                Some(PoolClass::RecurrentState)
+            }
+            _ => None,
+        };
+        let after_class = next_override.or_else(|| holding.pool_class());
         assert_eq!(
-            (entry.holding.pooled(), entry.holding.pool_class()),
-            (holding.pooled(), holding.pool_class()),
-            "invariant violated: {:?} turns {holding:?}, in or out of its pool",
+            (entry.holding.pooled(), before_class),
+            (holding.pooled(), after_class),
+            "invariant violated: {:?} ({before_class:?}) turns {holding:?} ({after_class:?}), in or out of its pool",
             entry.holding
         );
-        self.count(entry.holding, entry.bytes, false);
-        self.count(holding, entry.bytes, true);
+        let recurrent = self.entry_recurrent_share(id);
+        self.count_entry(id, entry.holding, entry.bytes, recurrent, false);
+        match next_override {
+            Some(class) => {
+                self.pool_override.insert(id, class);
+            }
+            None => {
+                self.pool_override.remove(&id);
+            }
+        }
+        self.count_entry(id, holding, entry.bytes, recurrent, true);
         let entry = self.entry(id);
         entry.holding = holding;
         if !matches!(holding, Holding::Committed(_)) {
@@ -734,17 +855,20 @@ impl State {
             }
         }
         self.reclaim.remove(&id);
+        let recurrent = self.recurrent_share.remove(&id).unwrap_or(0);
         let entry = self.held.remove(&id).expect("a holder's entry is in its ledger");
         self.allocated -= entry.allocated + entry.releasing;
         self.wired -= entry.wired;
         self.released(entry.releasing, entry.releasing_taken);
         self.grants.remove(&id);
-        self.count(entry.holding, entry.bytes, false);
+        self.count_entry(id, entry.holding, entry.bytes, recurrent, false);
+        self.pool_override.remove(&id);
         // A reservation gives what it drew of a request slot back to it;
         // the granules stay the pool's, so nothing allocated moves.
-        if let Some((slot, drawn)) = self.lent.remove(&id).filter(|(slot, _)| self.held.contains_key(slot)) {
+        if let Some((slot, drawn, recurrent_drawn)) = self.lent.remove(&id).filter(|(slot, _, _)| self.held.contains_key(slot)) {
             let has = self.held[&slot].bytes;
-            self.resize(slot, has + drawn);
+            let has_rec = self.entry_recurrent_share(slot);
+            self.resize_split(slot, has + drawn, has_rec + recurrent_drawn);
         }
     }
 
@@ -752,7 +876,20 @@ impl State {
     /// a pooled holding the spare granules of its class's pool too, which it
     /// holds in place.
     pub(super) fn room_for(&self, store: &seismic::StoreIdentity, holding: Holding, bytes: u64) -> u64 {
-        let pool = holding.pool_class().filter(|_| holding.pooled()).and_then(|class| self.pool(class));
+        self.room_for_in_pool(store, holding, holding.pool_class(), bytes)
+    }
+
+    /// Like [`Self::room_for`], naming the pool class explicitly for pooled
+    /// cache entries (e.g. `CacheKind::Spare` / `CacheKind::Prefix` in
+    /// [`PoolClass::RecurrentState`]).
+    pub(super) fn room_for_in_pool(
+        &self,
+        store: &seismic::StoreIdentity,
+        holding: Holding,
+        pool_class: Option<PoolClass>,
+        bytes: u64,
+    ) -> u64 {
+        let pool = pool_class.filter(|_| holding.pooled()).and_then(|class| self.pool(class));
         let spare = pool.map_or(0, |pool| self.held[&pool.entry].bytes);
         self.free_for(self.reading(store, None), holding, bytes).saturating_add(spare)
     }

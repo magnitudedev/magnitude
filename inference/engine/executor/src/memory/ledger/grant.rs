@@ -70,6 +70,7 @@ impl Ledger {
             at: None,
             kind,
             bytes,
+            recurrent_bytes: 0,
             exact_alloc: None,
             of: |_| true,
             budget: AdmitBudget::Store,

@@ -451,20 +451,20 @@ mod tests {
             .expect("Seismic allocates the import");
 
         let ledger = ledgers.device();
-        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::State, std::num::NonZeroU64::new(rounding).unwrap()).blocks;
+        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::HistoryState, std::num::NonZeroU64::new(rounding).unwrap()).blocks;
         let slot = ledgers
             .changes()
             .change(|keeping| ledgers.claim_request_slot(&keeping.claims(), &device, ClaimDemand { device: page, ..Default::default() }))
             .expect("the request slot fits the free room");
         let mut rows = ledger.change(|keeping| ledger.reserve(&keeping.claims(), &slot, crate::RequestId(1), page_rows)).expect("the first request draws on the slot");
         let mut slabs = crate::domain::state::StateSlabs::default();
-        ledger.change(|_| slabs.settle(ledger, 0, 0, 0, page));
+        ledger.change(|_| slabs.settle(ledger, (0, 0, 0, page), (0, 0, 0, 0)));
         let growth = page + rounding;
-        ledger.change(|keeping| slabs.reserve(&keeping.claims(), ledger, growth)).expect("the rounding past the rows fits the free room");
+        ledger.change(|keeping| slabs.reserve(&keeping.claims(), ledger, growth, 0)).expect("the rounding past the rows fits the free room");
         let _slab = seismic::Tensor::zeros(&device.charges(|_| pool.clone()), seismic::Element::bool(), &[growth])
             .expect("Seismic allocates the reserved slab");
         rows.grow(page_rows);
-        ledger.change(|_| slabs.settle(ledger, growth, 0, page, rows.bytes() + slot.bytes()));
+        ledger.change(|_| slabs.settle(ledger, (growth, 0, page, rows.bytes() + slot.bytes()), (0, 0, 0, 0)));
         let estimate = ledger.estimate();
         assert_eq!(estimate.committed() + estimate.cache(), estimate.allocated(), "the charge equals the allocations once the slab exists");
         assert_eq!(estimate.cache_of(crate::memory::ledger::CacheKind::Spare), rounding, "the rounding is spare");
@@ -494,7 +494,7 @@ mod tests {
         let reader = DeviceReader::open(Rc::new(reading), ReleaseRate::of_machine(None), device.clone()).unwrap();
         let (ledgers, _) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, shape));
         let ledger = ledgers.device();
-        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::State, std::num::NonZeroU64::new(page).unwrap()).blocks;
+        let pool = ledger.pool_block(crate::memory::ledger::PoolClass::HistoryState, std::num::NonZeroU64::new(page).unwrap()).blocks;
 
         // The load claims what it needs to serve, and allocates each claim
         // at once.
@@ -598,7 +598,7 @@ mod tests {
         let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
 
         let state_pool = ledgers
-            .open_pool_at(Some(&reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::State, granule)
+            .open_pool_at(Some(&reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::HistoryState, granule)
             .expect("state pool opens and claims its absent granule");
         let records_pool = ledgers
             .open_pool_at(Some(&reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::Records, granule)
@@ -627,7 +627,7 @@ mod tests {
         let tight = DeviceReader::open(Rc::new(Room::new(&catalog, &device, granule / 2, 0)), ReleaseRate::of_machine(None), device.clone()).unwrap();
         let (tight_ledgers, tight_reading) = tight.read_opened(DeviceLedgers::open_in(&Ledgers::new(), &device, stateless()));
         let Err(err) = tight_ledgers
-            .open_pool_at(Some(&tight_reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::State, granule)
+            .open_pool_at(Some(&tight_reading), &device, seismic::Contract::DeviceOnly, crate::memory::ledger::PoolClass::HistoryState, granule)
         else {
             panic!("tight store must refuse the absent granule");
         };

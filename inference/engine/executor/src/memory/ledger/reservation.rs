@@ -37,7 +37,8 @@ impl Ledger {
         self.check_slot(slot);
         let kind = CommittedKind::Request(sequence);
         let bytes = size(&self.shape, &Need::Request { sequence, rows });
-        let id = self.reclaim_and_draw(slot.id(), None, kind, bytes)?;
+        let recurrent = self.shape.separate_recurrent_state_bytes(rows).min(bytes);
+        let id = self.reclaim_and_draw(slot.id(), None, kind, bytes, recurrent)?;
         Ok(Reservation { claim: Claim::held(self.clone(), id, kind), rows, through: 0 })
     }
 
@@ -56,8 +57,12 @@ impl Ledger {
             unreachable!("a reservation holds a request's state")
         };
         let bytes = size(&self.shape, &Need::Request { sequence, rows });
+        let recurrent = self.shape.separate_recurrent_state_bytes(rows).min(bytes);
         let more = bytes.checked_sub(reservation.bytes()).expect("invariant violated: a request's state shrinks as its rows grow");
-        self.reclaim_and_draw(slot.id(), Some(reservation.claim.id()), reservation.claim.kind(), more)?;
+        let more_rec = recurrent
+            .checked_sub(reservation.recurrent_bytes())
+            .expect("invariant violated: a request's recurrent state shrinks as its rows grow");
+        self.reclaim_and_draw(slot.id(), Some(reservation.claim.id()), reservation.claim.kind(), more, more_rec)?;
         reservation.rows = rows;
         Ok(())
     }
@@ -84,6 +89,16 @@ impl Reservation {
 
     pub fn bytes(&self) -> u64 {
         self.claim.bytes()
+    }
+
+    /// Bytes of this reservation accounted to [`PoolClass::HistoryState`].
+    pub fn history_bytes(&self) -> u64 {
+        self.claim.history_bytes()
+    }
+
+    /// Bytes of this reservation accounted to [`PoolClass::RecurrentState`].
+    pub fn recurrent_bytes(&self) -> u64 {
+        self.claim.recurrent_bytes()
     }
 
     /// Its request writes rows through `through`, all within the rows it

@@ -62,7 +62,7 @@ fn host() -> (Ledgers, Ledger, Pools) {
     let scope = Ledgers::new();
     let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape());
     let records = ledger.pool_block(PoolClass::Records, NonZeroU64::new(GB).unwrap()).blocks;
-    let state = ledger.pool_block(PoolClass::State, NonZeroU64::new(GB).unwrap()).blocks;
+    let state = ledger.pool_block(PoolClass::HistoryState, NonZeroU64::new(GB).unwrap()).blocks;
     (scope, ledger, Pools { records, state })
 }
 
@@ -2181,7 +2181,7 @@ fn a_preempted_request_frees_its_whole_reservation_for_state_and_beside_the_slot
 
 /// `Ledger::admit_or_reclaim` invokes a registered [`CacheReclaimer`] outside
 /// the ledger mutex so physical memory is freed (`allocatable >= bytes`)
-/// before `claim_at` or `backing(PoolClass::State)` hands out a [`Claim`] —
+/// before `claim_at` or `backing(PoolClass::HistoryState)` hands out a [`Claim`] —
 /// and `entry_take` succeeds immediately against it.
 #[test]
 fn admit_or_reclaim_frees_bank_cache_before_handing_out_claim_and_backing() {
@@ -2237,10 +2237,10 @@ fn admit_or_reclaim_frees_bank_cache_before_handing_out_claim_and_backing() {
     assert!(ledger.estimate().allocatable() >= 2 * GB, "allocatable >= bytes before entry_take");
     claim.entry().take(&claim.entry().change(), 2 * GB, seismic::memory::Wiring::Pageable).expect("entry_take succeeds immediately");
 
-    // 2. Pooled state backing (`backing(PoolClass::State)`) synchronously reclaims bank cache.
+    // 2. Pooled state backing (`backing(PoolClass::HistoryState)`) synchronously reclaims bank cache.
     let backing = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::State, 1 * GB))
-        .expect("backing(PoolClass::State) reclaims bank cache");
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::HistoryState, 1 * GB))
+        .expect("backing(PoolClass::HistoryState) reclaims bank cache");
     assert!(ledger.estimate().allocatable() >= 1 * GB, "state pool block is physically allocatable");
     drop((claim, backing));
 }
@@ -2477,7 +2477,7 @@ fn relief_skips_at_floor_pool_and_reclaims_bank_synchronously() {
             Err(ReclaimError::AtFloor)
         }
     }
-    ledger.register_pool_reclaimer(PoolClass::State, Arc::new(FloorPool));
+    ledger.register_pool_reclaimer(PoolClass::HistoryState, Arc::new(FloorPool));
 
     // Bank holds 3 GB of reclaimable cache (worth > 0 so it ranks after Pool spare).
     struct BankReclaim {
@@ -4170,7 +4170,7 @@ fn pool_shortfall_accounts_for_whole_pool_block_growth() {
         shape(),
     );
     let state_pool = ledger
-        .pool_block(PoolClass::State, NonZeroU64::new(block).unwrap())
+        .pool_block(PoolClass::HistoryState, NonZeroU64::new(block).unwrap())
         .blocks;
     ledger.read(ledger.sampled(clock.next()), device(24 * GB, 24 * GB));
 
@@ -4182,21 +4182,21 @@ fn pool_shortfall_accounts_for_whole_pool_block_growth() {
         .expect("three 40 MiB blocks fit");
 
     // Zero bytes requires zero shortfall.
-    assert_eq!(ledger.pool_shortfall(PoolClass::State, 0), 0);
+    assert_eq!(ledger.pool_shortfall(PoolClass::HistoryState, 0), 0);
 
     // Growing by 1 granule (2 MiB) may allocate a full 40 MiB block on the
     // pool entry, taking allocated from 120 MiB to 160 MiB against 122 MiB
     // held: shortfall must be 38 MiB (not 0), so `StateSlabs::reserve` invokes
     // `Ledger::backing` and reclaims cache before `Pool::allocate` hits
     // `entry_take(40 MiB)`.
-    assert_eq!(ledger.pool_shortfall(PoolClass::State, granule), block - granule);
+    assert_eq!(ledger.pool_shortfall(PoolClass::HistoryState, granule), block - granule);
 
     // Once the remaining 38 MiB is held (160 MiB = 4 whole blocks), growing by
     // 1 granule has zero shortfall.
     let _extra = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::State, block - granule))
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::HistoryState, block - granule))
         .expect("38 MiB backing fits");
-    assert_eq!(ledger.pool_shortfall(PoolClass::State, granule), 0);
+    assert_eq!(ledger.pool_shortfall(PoolClass::HistoryState, granule), 0);
 }
 
 #[test]
@@ -4245,7 +4245,7 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
             shape(),
         );
         let state_pool = ledger
-            .pool_block(PoolClass::State, NonZeroU64::new(BLOCK).unwrap())
+            .pool_block(PoolClass::HistoryState, NonZeroU64::new(BLOCK).unwrap())
             .blocks;
         let records_pool = ledger
             .pool_block(PoolClass::Records, NonZeroU64::new(BANK_SLOT).unwrap())
@@ -4292,10 +4292,10 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
             device(BUDGET, tightened_budget - allocated_now),
         );
         assert_eq!(ledger.estimate().allocatable(), LEFTOVER);
-        assert_eq!(ledger.pool_shortfall(PoolClass::State, BLOCK), 0);
+        assert_eq!(ledger.pool_shortfall(PoolClass::HistoryState, BLOCK), 0);
 
         let backing = ledger
-            .change(|keeping| ledger.reserve_pool_backing(&keeping.claims(), PoolClass::State, BLOCK))
+            .change(|keeping| ledger.reserve_pool_backing(&keeping.claims(), PoolClass::HistoryState, BLOCK))
             .expect("reserve_pool_backing must reclaim bank when allocatable < BLOCK");
         assert!(backing.is_none(), "no extra Backing claim needed when RequestSlot covers BLOCK");
         assert_eq!(*bank_holder.reclaimed.lock().unwrap(), BANK_SLOT);
@@ -4316,7 +4316,7 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
             shape(),
         );
         let state_pool = ledger
-            .pool_block(PoolClass::State, NonZeroU64::new(BLOCK).unwrap())
+            .pool_block(PoolClass::HistoryState, NonZeroU64::new(BLOCK).unwrap())
             .blocks;
         let records_pool = ledger
             .pool_block(PoolClass::Records, NonZeroU64::new(BANK_SLOT).unwrap())
@@ -4351,10 +4351,10 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
         let other = BUDGET - (4 * BLOCK) - BANK_SLOT - LEFTOVER;
         let _weights = commit(&ledger, other);
         assert_eq!(ledger.estimate().allocatable(), BLOCK + LEFTOVER);
-        assert_eq!(ledger.pool_shortfall(PoolClass::State, 2 * BLOCK), BLOCK);
+        assert_eq!(ledger.pool_shortfall(PoolClass::HistoryState, 2 * BLOCK), BLOCK);
 
         let backing = ledger
-            .change(|keeping| ledger.reserve_pool_backing(&keeping.claims(), PoolClass::State, 2 * BLOCK))
+            .change(|keeping| ledger.reserve_pool_backing(&keeping.claims(), PoolClass::HistoryState, 2 * BLOCK))
             .expect("reserve_pool_backing must reclaim bank for full 2-block alloc_bytes");
         assert_eq!(backing.as_ref().map(Claim::bytes), Some(BLOCK));
         assert_eq!(*bank_holder.reclaimed.lock().unwrap(), BANK_SLOT);
@@ -4367,11 +4367,10 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
     }
 }
 
-/// A hybrid state store shares one `PoolClass::State` ledger pool sized by
-/// its largest (recurrent) block granule (64 MiB), while its KV history pool
-/// grows in 128 KiB blocks. Growing KV history by 128 KiB with only 4 MiB free
-/// must reserve the 128 KiB history block without rounding up to 64 MiB or
-/// refusing / evicting bank cache.
+/// A hybrid state store registers distinct `PoolClass::HistoryState` (128 KiB
+/// block) and `PoolClass::RecurrentState` (64 MiB block) ledger pools. Growing
+/// KV history by 128 KiB with only 4 MiB free reserves the 128 KiB history
+/// block without rounding up to 64 MiB or refusing / evicting bank cache.
 #[test]
 fn hybrid_kv_history_growth_reserves_history_block_with_small_free_room() {
     const KIB: u64 = 1 << 10;
@@ -4384,14 +4383,27 @@ fn hybrid_kv_history_growth_reserves_history_block_with_small_free_room() {
 
     let mut clock = Clock::new();
     let scope = Ledgers::new();
+    let hybrid_shape = LoadShape {
+        stores: vec![StoreShape {
+            domains: vec![],
+            context: 1024,
+            max_advance: 64,
+            granule: HISTORY_BLOCK,
+            recurrent_bank_granule: RECURRENT_BLOCK,
+            recurrent_banks_per_slab: 1,
+            separate_recurrent_pool: true,
+            startup_recurrent_slot_bytes: RECURRENT_BLOCK,
+        }],
+    };
     let ledger = scope.ledger(
         seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([4; 16])),
-        shape(),
+        Arc::new(hybrid_shape),
     );
-    // Register the shared State pool with the hybrid largest block (64 MiB),
-    // matching `Ledgers::open_pools_at([128 KiB history, 64 MiB recurrent])`.
-    let state_pool = ledger
-        .pool_block(PoolClass::State, NonZeroU64::new(RECURRENT_BLOCK).unwrap())
+    let history_pool = ledger
+        .pool_block(PoolClass::HistoryState, NonZeroU64::new(HISTORY_BLOCK).unwrap())
+        .blocks;
+    let recurrent_pool = ledger
+        .pool_block(PoolClass::RecurrentState, NonZeroU64::new(RECURRENT_BLOCK).unwrap())
         .blocks;
     let records_pool = ledger
         .pool_block(PoolClass::Records, NonZeroU64::new(BANK_CACHE).unwrap())
@@ -4403,8 +4415,13 @@ fn hybrid_kv_history_growth_reserves_history_block_with_small_free_room() {
     // 4 MiB physically allocatable) which must NOT be evicted.
     let initial_state = RECURRENT_BLOCK + HISTORY_BLOCK;
     let _slot = slot(&ledger, initial_state);
+    assert_eq!(_slot.recurrent_bytes(), RECURRENT_BLOCK);
+    assert_eq!(_slot.history_bytes(), HISTORY_BLOCK);
     ledger
-        .change(|_| state_pool.take(&state_pool.change(), initial_state, Pageable))
+        .change(|_| {
+            history_pool.take(&history_pool.change(), HISTORY_BLOCK, Pageable)?;
+            recurrent_pool.take(&recurrent_pool.change(), RECURRENT_BLOCK, Pageable)
+        })
         .expect("initial hybrid state fits");
     let bank = ledger
         .cache(CacheKind::Bank, BANK_CACHE, super::Reclaim::Unbacked)
@@ -4419,14 +4436,14 @@ fn hybrid_kv_history_growth_reserves_history_block_with_small_free_room() {
 
     let backing = ledger
         .change(|keeping| {
-            ledger.reserve_pool_backing(&keeping.claims(), PoolClass::State, HISTORY_BLOCK)
+            ledger.reserve_pool_backing(&keeping.claims(), PoolClass::HistoryState, HISTORY_BLOCK)
         })
         .expect("128 KiB history growth fits within 4 MiB free without rounding to 64 MiB")
         .expect("shortfall is 128 KiB");
     assert_eq!(backing.bytes(), HISTORY_BLOCK);
     assert_eq!(bank.bytes(), BANK_CACHE, "bank cache must not be evicted for 128 KiB growth");
     ledger
-        .change(|_| state_pool.take(&state_pool.change(), HISTORY_BLOCK, Pageable))
+        .change(|_| history_pool.take(&history_pool.change(), HISTORY_BLOCK, Pageable))
         .expect("128 KiB history block allocates physically");
 }
 
@@ -4916,5 +4933,227 @@ fn component_claim_restore_reserve_reclaims_bank_cache_after_idle_round_trip() {
     drop(entry);
     drop(restored);
     drop(bank);
+    assert_eq!(ledger.estimate().free(), BUDGET);
+}
+
+/// Regression test for Issue #378: `PoolClass::HistoryState` and
+/// `PoolClass::RecurrentState` maintain independent slab/spare/backing
+/// accounting without the old `own_spare = 0` workaround.
+///
+/// 1. Spare slabs physically allocated in `HistoryState` ARE reused by
+///    `backing(HistoryState, ...)` without evicting external `CacheKind::Bank`
+///    (proving `own_spare` works cleanly for state pools).
+/// 2. Slabs physically allocated in `RecurrentState` do NOT count as
+///    `HistoryState`'s spare (and vice versa): growing `HistoryState` with
+///    zero free room MUST reclaim external cache rather than falsely thinking
+///    recurrent slabs cover history demand.
+#[test]
+fn split_state_pools_track_independent_spare_without_own_spare_workaround() {
+    const MIB: u64 = 1 << 20;
+    const HISTORY_BLOCK: u64 = 32 * MIB;
+    const RECURRENT_BLOCK: u64 = 64 * MIB;
+    const BUDGET: u64 = 256 * MIB;
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([8; 16])),
+        shape(),
+    );
+    let history_pool = ledger
+        .pool_block(PoolClass::HistoryState, NonZeroU64::new(HISTORY_BLOCK).unwrap())
+        .blocks;
+    let recurrent_pool = ledger
+        .pool_block(PoolClass::RecurrentState, NonZeroU64::new(RECURRENT_BLOCK).unwrap())
+        .blocks;
+    let records_pool = ledger
+        .pool_block(PoolClass::Records, NonZeroU64::new(32 * MIB).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    // Allocate 64 MiB physically in RecurrentState (unclaimed spare) and 32 MiB
+    // in HistoryState (unclaimed spare), plus fill the remaining 160 MiB with
+    // backed evictable Bank cache (with a real CacheReclaimer so eviction frees
+    // records_pool physical blocks too) so free == 0 and allocatable == 0.
+    ledger
+        .change(|_| {
+            history_pool.take(&history_pool.change(), HISTORY_BLOCK, Pageable)?;
+            recurrent_pool.take(&recurrent_pool.change(), RECURRENT_BLOCK, Pageable)
+        })
+        .expect("state pools allocate physically");
+    struct BankReclaimer {
+        cached: std::sync::Mutex<Option<Cached>>,
+        pool: Arc<dyn seismic::memory::Entry>,
+    }
+    impl CacheReclaimer for BankReclaimer {
+        fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
+            let mut guard = self.cached.lock().unwrap();
+            let Some(cached) = guard.as_mut() else {
+                return Err(ReclaimError::AtFloor);
+            };
+            let take = need.min(cached.bytes());
+            if take == 0 {
+                return Err(ReclaimError::AtFloor);
+            }
+            if take == cached.bytes() {
+                *guard = None;
+            } else {
+                drop(cached.split(take, CacheKind::Bank));
+            }
+            self.pool.freed(&self.pool.change(), take, Pageable);
+            Ok(take)
+        }
+    }
+    let bank_bytes = BUDGET - HISTORY_BLOCK - RECURRENT_BLOCK;
+    let reclaimer = Arc::new(BankReclaimer {
+        cached: std::sync::Mutex::new(None),
+        pool: records_pool.clone(),
+    });
+    let bank = ledger
+        .cache(
+            CacheKind::Bank,
+            bank_bytes,
+            super::Reclaim::Backed(Arc::downgrade(&reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("bank fills remaining budget");
+    *reclaimer.cached.lock().unwrap() = Some(bank);
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), bank_bytes, Pageable))
+        .expect("bank allocates physically");
+    let bank_held = || reclaimer.cached.lock().unwrap().as_ref().map_or(0, Cached::bytes);
+    assert_eq!(ledger.estimate().free(), 0);
+    assert_eq!(ledger.estimate().allocatable(), 0);
+    assert_eq!(ledger.charge_classes().context, HISTORY_BLOCK + RECURRENT_BLOCK);
+
+    // 1. Backing 32 MiB in HistoryState consumes HistoryState's own 32 MiB spare
+    //    WITHOUT evicting a single byte of Bank cache.
+    let hist_backing_1 = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::HistoryState, HISTORY_BLOCK))
+        .expect("HistoryState reuses its own 32 MiB spare");
+    assert_eq!(hist_backing_1.bytes(), HISTORY_BLOCK);
+    assert_eq!(bank_held(), bank_bytes, "HistoryState own spare must cover backing without evicting Bank");
+
+    // 2. A second 32 MiB backing in HistoryState sees 0 HistoryState spare
+    //    (RecurrentState's 64 MiB spare MUST NOT mask HistoryState demand), so
+    //    it synchronously evicts 32 MiB of Bank cache.
+    let hist_backing_2 = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::HistoryState, HISTORY_BLOCK))
+        .expect("second HistoryState backing reclaims Bank rather than masking behind RecurrentState");
+    assert_eq!(hist_backing_2.bytes(), HISTORY_BLOCK);
+    assert_eq!(
+        bank_held(),
+        bank_bytes - HISTORY_BLOCK,
+        "RecurrentState spare must NOT be counted as HistoryState own_spare"
+    );
+
+    // 3. Meanwhile RecurrentState's own 64 MiB spare IS still intact and covers
+    //    64 MiB of RecurrentState backing without evicting any further Bank cache.
+    let rec_backing = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::RecurrentState, RECURRENT_BLOCK))
+        .expect("RecurrentState reuses its own 64 MiB spare");
+    assert_eq!(rec_backing.bytes(), RECURRENT_BLOCK);
+    assert_eq!(
+        bank_held(),
+        bank_bytes - HISTORY_BLOCK,
+        "RecurrentState own spare must cover its own backing without evicting Bank"
+    );
+
+    // 4. Releasing a RecurrentState cache entry marks ONLY RecurrentState releasing,
+    //    leaving HistoryState releasing at 0.
+    let rec_prefix = ledger.change(|_| rec_backing.into_cache(CacheKind::Prefix, super::Reclaim::Deferred));
+    let plan = ledger
+        .plan_relief(RECURRENT_BLOCK, Relief::CacheExcluding(&[CacheKind::Bank]), Frees::RequestState)
+        .expect("relief plans RecurrentState prefix");
+    let _owed = ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+    assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), RECURRENT_BLOCK);
+    assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
+    ledger.reconcile_pool_releasing(PoolClass::RecurrentState);
+    assert_eq!(ledger.pool_releasing(PoolClass::RecurrentState), 0);
+    drop(rec_prefix);
+    drop(hist_backing_1);
+    drop(hist_backing_2);
+    *reclaimer.cached.lock().unwrap() = None;
+}
+
+/// Regression test for Issue #378: `StoreShape::state_bytes` and
+/// `LoadShape::state_bytes` include recurrent bank slabs alongside history
+/// slabs, and hybrid `Request` reservations split their pool accounting
+/// cleanly between `HistoryState` and `RecurrentState`.
+#[test]
+fn load_shape_state_bytes_includes_recurrent_banks_and_splits_request_pools() {
+    const MIB: u64 = 1 << 20;
+    const RECURRENT_GRANULE: u64 = 16 * MIB;
+    const BUDGET: u64 = 512 * MIB;
+
+    let component = magnitude_state::ComponentDescriptor::new(
+        magnitude_state::LayerRef::Target(0),
+        magnitude_state::CodecSpec::dense(seismic::DType::F32, 1024, 1024),
+        1,
+    )
+    .expect("a component");
+    let mut store = StoreShape::paged(
+        vec![magnitude_state::HistoryDomainLayout::Token { components: vec![component] }],
+        1024,
+        16,
+    );
+    store.recurrent_bank_granule = RECURRENT_GRANULE;
+    store.recurrent_banks_per_slab = 1;
+    store.separate_recurrent_pool = true;
+    store.startup_recurrent_slot_bytes = RECURRENT_GRANULE;
+
+    let history_only = store.history_state_bytes(1, 128).unwrap();
+    let recurrent_only = store.recurrent_state_bytes(1, 128);
+    let total = store.state_bytes(1, 128).unwrap();
+    assert!(history_only > 0);
+    assert_eq!(recurrent_only, RECURRENT_GRANULE);
+    assert_eq!(total, history_only + recurrent_only);
+    assert_eq!(store.recurrent_state_bytes(1, 0), 0);
+
+    let load_shape = Arc::new(LoadShape { stores: vec![store] });
+    assert_eq!(load_shape.history_state_bytes(128), history_only);
+    assert_eq!(load_shape.recurrent_state_bytes(128), recurrent_only);
+    assert_eq!(load_shape.state_bytes(128), total);
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([9; 16])),
+        load_shape,
+    );
+    let _history_pool = ledger
+        .pool_block(PoolClass::HistoryState, NonZeroU64::new(history_only).unwrap())
+        .blocks;
+    let _recurrent_pool = ledger
+        .pool_block(PoolClass::RecurrentState, NonZeroU64::new(RECURRENT_GRANULE).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    let request_slot = slot(&ledger, history_only + RECURRENT_GRANULE);
+    assert_eq!(request_slot.history_bytes(), history_only);
+    assert_eq!(request_slot.recurrent_bytes(), RECURRENT_GRANULE);
+
+    // Reserve a request: draws from RequestSlot for both pools, and splits
+    // reservation accounting cleanly between HistoryState and RecurrentState.
+    let res = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &request_slot, RequestId(1), 128))
+        .expect("hybrid reservation fits");
+    assert_eq!(res.bytes(), total);
+    assert_eq!(res.history_bytes(), history_only);
+    assert_eq!(res.recurrent_bytes(), RECURRENT_GRANULE);
+    assert_eq!(ledger.history_pool_state_bytes(128), history_only);
+    assert_eq!(ledger.recurrent_pool_state_bytes(128), RECURRENT_GRANULE);
+
+    // Extending the request adds only history rows (recurrent bank stays 1 slab).
+    let mut res = res;
+    let before_ext = res.bytes();
+    ledger
+        .change(|keeping| ledger.extend(&keeping.claims(), &request_slot, &mut res, 512))
+        .expect("hybrid extension fits");
+    assert!(res.history_bytes() > history_only);
+    assert_eq!(res.recurrent_bytes(), RECURRENT_GRANULE);
+    assert_eq!(res.bytes() - before_ext, res.history_bytes() - history_only);
+
+    drop(res);
+    drop(request_slot);
     assert_eq!(ledger.estimate().free(), BUDGET);
 }

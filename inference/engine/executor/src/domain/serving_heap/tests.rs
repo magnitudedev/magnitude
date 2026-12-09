@@ -1364,7 +1364,7 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
         // Hold a freshly retained prefix in `state_slabs` (`CacheKind::Prefix`).
         let prefix_bytes = domain.retained_entry_bytes();
         assert!(prefix_bytes > 0, "{backend:?}: retained prefix entry has non-zero bytes");
-        ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_bytes, prefix_bytes, 0, 0));
+        ledger.change(|_| domain.state_slabs.settle(&ledger, (prefix_bytes, prefix_bytes, 0, 0), (0, 0, 0, 0)));
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
 
         // Value caches with a freshly retained prefix (`hits == 0`).
@@ -3033,16 +3033,16 @@ fn growth_releases_idle_class_ignores_state_pool_spare() {
     let t0 = Instant::now();
     let (device, _host) = discrete_ledgers(t0);
     let mib = 1u64 << 20;
-    let _state_pool = device.pool_block(PoolClass::State, std::num::NonZeroU64::new(16 * mib).unwrap());
+    let _state_pool = device.pool_block(PoolClass::HistoryState, std::num::NonZeroU64::new(16 * mib).unwrap());
     let _records_pool = device.pool_block(PoolClass::Records, std::num::NonZeroU64::new(16 * mib).unwrap());
     device.read(device.sampled(t0 + Duration::from_millis(10)), Reading::device(256 * mib, 256 * mib, NO_LAG));
     device.read(device.sampled(t0 + Duration::from_millis(20)), Reading::device(256 * mib, 256 * mib, NO_LAG));
 
-    // Hold 128 MiB of `PoolClass::State` spare slabs + 32 MiB of yielding
+    // Hold 128 MiB of `PoolClass::HistoryState` spare slabs + 32 MiB of yielding
     // `GraphSlots` + 80 MiB of `Bank` cache, leaving only 16 MiB `bank_free`
     // and `bank_spare == 0`.
     let state_backing = device
-        .change(|keeping| device.backing(&keeping.claims(), PoolClass::State, 128 * mib))
+        .change(|keeping| device.backing(&keeping.claims(), PoolClass::HistoryState, 128 * mib))
         .expect("state backing fits");
     let _state_spare = device.change(|_| state_backing.into_backed_cache(CacheKind::Spare, Reclaim::Unbacked));
     let bank = device

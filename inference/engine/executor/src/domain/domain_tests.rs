@@ -1101,7 +1101,7 @@ fn release_yielded_preserves_pipelined_successor_when_state_pool_owed_cannot_vac
 
     let ledger = domain.resources.ledgers().device().clone();
     let granule = domain.state_pool().granule();
-    ledger.change(|_| domain.state_slabs.settle(&ledger, granule, 0, 0, 0));
+    ledger.change(|_| domain.state_slabs.settle(&ledger, (granule, 0, 0, 0), (0, 0, 0, 0)));
     let spare = ledger.estimate().cache_of(CacheKind::Spare);
     assert!(spare >= granule, "state_slabs spare entry must register as CacheKind::Spare");
     let plan = ledger
@@ -4352,11 +4352,11 @@ fn chained_primed_chunks_admit_deferred_head_and_survive_reclaim() {
 
 /// QA Bugs A & B regression test:
 /// When `plan_relief_excluding` / `execute_relief` yields `CacheKind::Prefix`
-/// (`Reclaim::Deferred`, inside `PoolClass::State`), `state.yields` moves
+/// (`Reclaim::Deferred`, inside `PoolClass::HistoryState`), `state.yields` moves
 /// bytes from `state_pool.allocated` into `state_pool.releasing` (`shed`).
 /// After the prefix is evicted and `settle_state()` moves its slabs to spare
 /// (`spare_owed() == 0`), `release_yielded()` MUST still invoke `yield_state()`
-/// (because `pool_releasing(PoolClass::State) > 0`), return any freed blocks,
+/// (because `pool_releasing(PoolClass::HistoryState) > 0`), return any freed blocks,
 /// AND reconcile any unreleasable residual (e.g. granules sitting in
 /// partially-occupied blocks) back into `state_pool.allocated` so `shed`
 /// NEVER leaks across turns and `Estimate::free()` never shrinks monotonically.
@@ -4418,7 +4418,7 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     domain.state_slabs.value_prefix(Value::NONE);
 
     // Also hold a concurrent `taken` releasing entry (`CacheKind::GraphSlots`)
-    // to prove reconciling `PoolClass::State` preserves other entries' `taken`.
+    // to prove reconciling `PoolClass::HistoryState` preserves other entries' `taken`.
     let gs_bytes = 64 << 10;
     let gs_claim = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, gs_bytes))
@@ -4428,12 +4428,12 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
         .expect("allocate graph slots");
     let gs_cache = ledger.change(|_| gs_claim.into_cache(CacheKind::GraphSlots, crate::memory::ledger::Reclaim::Deferred));
     let free_before_gs_take = ledger.estimate().free();
-    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
     assert_eq!(ledger.estimate().releasing(), 0);
 
     // Plan relief taking `CacheKind::Prefix` (`Reclaim::Deferred`) specifically,
     // excluding `CacheKind::Spare` and `CacheKind::GraphSlots`, so `spare_owed()`
-    // stays 0 while `pool_releasing(PoolClass::State)` becomes `prefix_bytes`.
+    // stays 0 while `pool_releasing(PoolClass::HistoryState)` becomes `prefix_bytes`.
     let plan = ledger
         .plan_relief(
             prefix_bytes,
@@ -4445,8 +4445,8 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     assert!(owed.yielded > 0);
     assert!(domain.prefix_owed() > 0, "prefix must be owed after relief");
     assert!(
-        ledger.pool_releasing(PoolClass::State) > 0,
-        "yielding CacheKind::Prefix must mark PoolClass::State releasing"
+        ledger.pool_releasing(PoolClass::HistoryState) > 0,
+        "yielding CacheKind::Prefix must mark PoolClass::HistoryState releasing"
     );
 
     // Evict the retained prefix and settle slabs (exact `evict_owed_prefixes`
@@ -4471,9 +4471,9 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
         "release_yielded must shrink evicted prefix slabs even when spare_owed == 0, got {yielded:?}"
     );
     assert_eq!(
-        ledger.pool_releasing(PoolClass::State),
+        ledger.pool_releasing(PoolClass::HistoryState),
         0,
-        "PoolClass::State releasing must be reconciled to 0 (no shed leak)"
+        "PoolClass::HistoryState releasing must be reconciled to 0 (no shed leak)"
     );
     assert_eq!(ledger.estimate().releasing(), 0, "no leaked releasing bytes");
     assert_eq!(ledger.estimate().shed(), 0, "shed must be 0 after release_yielded");
@@ -4490,12 +4490,12 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
             .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
             .unwrap();
         assert_eq!(yielded, super::Yielded::Nothing);
-        assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+        assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
         assert_eq!(ledger.estimate().shed(), 0);
         assert_eq!(ledger.estimate().free(), free_stable);
     }
 
-    // Verify per-entry `releasing_taken` isolation: reconcile `PoolClass::State`
+    // Verify per-entry `releasing_taken` isolation: reconcile `PoolClass::HistoryState`
     // while `gs_cache` holds a concurrent entry without corrupting `shed`.
     let _gs_taker = ledger.change(|keeping| {
         let claiming = keeping.claims();
@@ -4510,7 +4510,7 @@ fn prefix_and_pool_state_relief_reconciles_releasing_without_shed_leak() {
     });
     drop(_gs_taker);
     drop(gs_cache);
-    assert_eq!(ledger.pool_releasing(PoolClass::State), 0);
+    assert_eq!(ledger.pool_releasing(PoolClass::HistoryState), 0);
     assert_eq!(ledger.estimate().shed(), 0);
     domain.close(live_req).unwrap();
 }
