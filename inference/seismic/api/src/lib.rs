@@ -1321,6 +1321,21 @@ impl Element {
             .collect::<Option<Vec<_>>>()?;
         seismic_lang::interp::decode_values(self.0, &shape, bytes).ok()
     }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` into row-major `f32` values
+    /// (`seismic_native_cpu::decode::decode_f32`), parallelized across host
+    /// threads. `None` when the representation has no native decode path or
+    /// `bytes` is not its canonical byte count.
+    pub fn decode_f32_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<f32>> {
+        seismic_native_cpu::decode::decode_f32(self.0, shape, bytes)
+    }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` into row-major little-endian `f32` bytes
+    /// (`seismic_native_cpu::decode::decode_f32_bytes`), parallelized across
+    /// host threads. `None` as [`Element::decode_f32_host`].
+    pub fn decode_f32_bytes_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<u8>> {
+        seismic_native_cpu::decode::decode_f32_bytes(self.0, shape, bytes)
+    }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer
     /// codes times one stored scale (`ScaledCodeRows::admit`), placed by

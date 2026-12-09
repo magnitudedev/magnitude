@@ -882,23 +882,17 @@ fn to_usize(value: u64) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| "tensor extent exceeds the host address range".into())
 }
 
-/// The F32 little-endian values of a `shape` tensor stored packed as
-/// `source` (`bytes`): the registered conversion into the canonical packet
-/// representation, then its reference decode. Exact: a packed value (a
-/// scale times a code) is an F32 value.
+/// The F32 little-endian values of a `shape` tensor stored as `source`
+/// (`bytes`): fast native SIMD decode via the registered `rows16` conversion
+/// and CPU row-decode components (`Element::decode_f32_bytes_host`). Exact: a
+/// packed value (a scale times a code, plus optional bias) is an F32 value.
 pub(crate) fn dequantize(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let packet = crate::planning::value_packets(source)
-        .ok_or_else(|| format!("{} has no packet representation", source.name()))?;
-    let canonical = packet
-        .repack_host(source, shape, bytes)
-        .ok_or_else(|| format!("{} has no conversion into {}", source.name(), packet.name()))?;
-    let values = packet
-        .decode_host(shape, &canonical)
-        .ok_or_else(|| format!("{} does not decode on the host", packet.name()))?;
-    Ok(values
-        .into_iter()
-        .flat_map(|value| (value as f32).to_le_bytes())
-        .collect())
+    source.decode_f32_bytes_host(shape, bytes).ok_or_else(|| {
+        format!(
+            "{} cannot be dequantized on the host for shape {shape:?}",
+            source.name()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1119,6 +1113,46 @@ mod tests {
             values,
             (-16..16).map(|code| code as f32 * 0.5).collect::<Vec<_>>()
         );
+    }
+
+    /// Large Q8_0 vision projector weight matrices (e.g. 4096x4096 = 16.78M
+    /// weights, as in `mmproj-LFM3-VL-2B-Q8_0.gguf`) dequantize via the native
+    /// multi-threaded SIMD path with exact values across every row and block.
+    #[test]
+    fn large_q8_0_matrix_dequantizes_fast_and_exactly() {
+        let (rows, cols) = (4096usize, 4096usize);
+        let blocks_per_row = cols / 32;
+        let mut bytes = vec![0u8; rows * blocks_per_row * 34];
+        let scale_half = 0x3800_u16.to_le_bytes(); // 0.5
+        let scale_quarter = 0x3400_u16.to_le_bytes(); // 0.25
+        for r in 0..rows {
+            let row_bytes = &mut bytes[r * blocks_per_row * 34..(r + 1) * blocks_per_row * 34];
+            let scale = if r % 2 == 0 { scale_half } else { scale_quarter };
+            for b in 0..blocks_per_row {
+                let block = &mut row_bytes[b * 34..(b + 1) * 34];
+                block[0..2].copy_from_slice(&scale);
+                let base = ((r + b) % 100) as i8 - 50;
+                for i in 0..32 {
+                    block[2 + i] = base.wrapping_add(i as i8) as u8;
+                }
+            }
+        }
+        let source = Element::named("gguf_q8_0").unwrap();
+        let out = dequantize(source, &[rows as u64, cols as u64], &bytes).unwrap();
+        assert_eq!(out.len(), rows * cols * 4);
+        for &(r, b, i) in &[
+            (0, 0, 0),
+            (0, 127, 31),
+            (1, 0, 15),
+            (2047, 64, 17),
+            (4095, 127, 31),
+        ] {
+            let idx = (r * cols + b * 32 + i) * 4;
+            let got = f32::from_le_bytes(out[idx..idx + 4].try_into().unwrap());
+            let scale = if r % 2 == 0 { 0.5f32 } else { 0.25f32 };
+            let code = (((r + b) % 100) as i8 - 50).wrapping_add(i as i8);
+            assert_eq!(got, scale * f32::from(code), "mismatch at ({r}, {b}, {i})");
+        }
     }
 
     /// Ordered `Rows(start..start+count) -> Shortlist` with a nonzero row start:
