@@ -7,7 +7,10 @@
 #include "lib/projection/projection.h"
 #include "lib/projection/packing.h"
 #include "lib/projection/operator.h"
-#if defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV) || defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV_ROWS) || defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV_PAIR)
+#if defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV) || defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV_ROWS) \
+    || defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV_PAIR) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED) \
+    || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_ROWS) \
+    || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_BATCH)
 #include "lib/projection/gemv.h"
 #endif
 
@@ -164,6 +167,166 @@ kernel void stream_mix_up_packed(PROJECTION_ARGUMENTS, PROJECTION_THREADGROUP_AR
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_UNPACKED
 kernel void stream_mix_up_unpacked(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMENTS) {
     PROJECTION_SINGLE_UNPACKED;
+}
+#endif
+
+#if defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR) \
+    || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_ROWS) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_BATCH)
+#define MIX_UP_COLLAPSED_PORTS                                                  \
+    device const uchar *low [[buffer(SEISMIC_BUFFER_LOW)]],                     \
+    device const uchar *up_weight [[buffer(SEISMIC_BUFFER_UP_WEIGHT)]],         \
+    device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],               \
+    device const float *inverse [[buffer(SEISMIC_BUFFER_INVERSE)]],             \
+    device const uchar *norm [[buffer(SEISMIC_BUFFER_NORM)]],                   \
+    SEISMIC_RESULT_0_PARAM(result_cells),                                       \
+    constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],             \
+    threadgroup uchar *shared [[threadgroup(0)]],                               \
+    uint2 group [[threadgroup_position_in_grid]],                               \
+    uint sg [[simdgroup_index_in_threadgroup]],                                 \
+    uint lane [[thread_index_in_simdgroup]]
+
+template <uint MAXM>
+static inline void mix_up_collapsed(device const uchar *low, device const uchar *up_weight,
+    device const float *hidden, device const float *inverse, device const uchar *norm,
+    SEISMIC_RESULT_0_PARAM(result_cells), constant ulong *seismic_words, threadgroup uchar *shared,
+    uint2 group, uint sg, uint lane) {
+    constexpr uint S = uint(SEISMIC_DIM_S);
+    constexpr uint S_SG = S <= 4u ? S : 4u;
+    constexpr bool MULTI_PASS = S > 4u;
+    constexpr uint H = uint(SEISMIC_DIM_H);
+    constexpr uint LR = uint(SEISMIC_DIM_LR);
+    constexpr uint PACKETS = LR / 32u;
+    constexpr uint LANES = 8u;
+    constexpr uint ROWS = 2u;
+    const uint m = uint(SEISMIC_DIM_M);
+    const uint h0 = group.x * 8u;
+    const uint tid = sg * 32u + lane;
+    const uint threads = S_SG * 32u;
+
+    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared);
+    threadgroup float *smem_inv = reinterpret_cast<threadgroup float *>(shared + ulong(MAXM) * ulong(LR) * 2ul);
+    threadgroup float *smem_partial = smem_inv + MAXM * S;
+    threadgroup float *smem_out = smem_partial + S_SG * MAXM * 8u;
+
+    const projection::Plain<activation_element, projection::AllRows> raw{
+        low, SEISMIC_LOW_STRIDE_0, SEISMIC_LOW_STRIDE_1, LR, {}};
+    projection::gemv_stage<MAXM>(raw, m, 0u, PACKETS, words, tid, threads);
+    for (uint idx = tid; idx < m * S; idx += threads) {
+        const uint mi = idx / S;
+        const uint si = idx % S;
+        smem_inv[idx] = inverse[ulong(mi) * SEISMIC_INVERSE_STRIDE_0 + ulong(si) * SEISMIC_INVERSE_STRIDE_1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const projection::Weights<packets::W0> w{{up_weight, KERNEL_W0_LAYOUT(LR), LR}};
+    const uint lg = lane / LANES;
+    const uint sub = lane % LANES;
+    const uint col0 = lg * ROWS;
+    const uint total_rows = S * H;
+    const element::Out<element::F32> out(result_cells);
+
+    for (uint s_base = 0u; s_base < S; s_base += S_SG) {
+        const uint s = s_base + sg;
+        const bool active_stream = s < S;
+        if (active_stream) {
+            const uint first_row = s * H + h0 + col0;
+            projection::gemv_rows<packets::W0, packets::W0, false, ROWS, false> at;
+            at.locate(w, w, first_row, total_rows);
+            projection::gemv_packets<packets::W0, packets::W0, false, ROWS> current;
+            if (sub < PACKETS)
+                current.load(w, w, at, sub);
+            float acc[ROWS][MAXM], acc2[ROWS][MAXM];
+            PROJECTION_UNROLL
+            for (uint r = 0u; r < ROWS; ++r) {
+                PROJECTION_UNROLL
+                for (uint mi = 0u; mi < MAXM; ++mi)
+                    acc[r][mi] = acc2[r][mi] = 0.0f;
+            }
+            for (uint local = sub; local < PACKETS; local += LANES) {
+                projection::gemv_packets<packets::W0, packets::W0, false, ROWS> next;
+                if (local + LANES < PACKETS)
+                    next.load(w, w, at, local + LANES);
+                projection::gemv_accumulate<packets::W0, packets::W0, false, ROWS, MAXM, activation_element>(
+                    acc, acc2, current, local, PACKETS, words);
+                current = next;
+            }
+            PROJECTION_UNROLL
+            for (uint r = 0u; r < ROWS; ++r) {
+                const uint col = col0 + r;
+                const ulong h_col = ulong(h0 + col);
+                const float nv =
+                    element::at<norm_element>(norm, ulong(s) * SEISMIC_NORM_STRIDE_0 + h_col * SEISMIC_NORM_STRIDE_1);
+                PROJECTION_UNROLL
+                for (uint mi = 0u; mi < MAXM; ++mi) {
+                    if (mi < m) {
+                        const float total = projection::gemv_group_sum<LANES>(acc[r][mi]);
+                        if (sub == (r * MAXM + mi) % LANES) {
+                            const float xv = hidden[ulong(mi) * SEISMIC_HIDDEN_STRIDE_0
+                                + ulong(s) * SEISMIC_HIDDEN_STRIDE_1 + h_col * SEISMIC_HIDDEN_STRIDE_2];
+                            const float normalized = xv * smem_inv[mi * S + s] * nv;
+                            const float gate = 1.0f / (1.0f + metal::exp(-total));
+                            smem_partial[(sg * MAXM + mi) * 8u + col] = gate * normalized / float(S);
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint active_s = (S - s_base) < S_SG ? (S - s_base) : S_SG;
+        const bool last_pass = s_base + S_SG >= S;
+        for (uint idx = tid; idx < m * 8u; idx += threads) {
+            const uint mi = idx >> 3u;
+            const uint c = idx & 7u;
+            float sum = (MULTI_PASS && s_base > 0u) ? smem_out[mi * 8u + c] : 0.0f;
+            PROJECTION_UNROLL
+            for (uint ws = 0u; ws < S_SG; ++ws) {
+                if (ws < active_s)
+                    sum += smem_partial[(ws * MAXM + mi) * 8u + c];
+            }
+            if (last_pass) {
+                out.put(ulong(mi) * SEISMIC_RESULT_0_STRIDE_0 + ulong(h0 + c) * SEISMIC_RESULT_0_STRIDE_1, sum);
+            } else if constexpr (MULTI_PASS) {
+                smem_out[mi * 8u + c] = sum;
+            }
+        }
+        if (!last_pass)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
+
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED
+template <uint MATRIX_FROM>
+kernel void stream_mix_up_collapsed(MIX_UP_COLLAPSED_PORTS) {
+    mix_up_collapsed<1u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+}
+#endif
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR
+template <uint MATRIX_FROM>
+kernel void stream_mix_up_collapsed_pair(MIX_UP_COLLAPSED_PORTS) {
+    mix_up_collapsed<2u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+}
+#endif
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_ROWS
+template <uint MATRIX_FROM>
+kernel void stream_mix_up_collapsed_rows(MIX_UP_COLLAPSED_PORTS) {
+    if (SEISMIC_DIM_M <= 4ul)
+        mix_up_collapsed<4u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+    else
+        mix_up_collapsed<8u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+}
+#endif
+#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_BATCH
+template <uint MATRIX_FROM>
+kernel void stream_mix_up_collapsed_batch(MIX_UP_COLLAPSED_PORTS) {
+    if (SEISMIC_DIM_M <= 1ul)
+        mix_up_collapsed<1u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+    else if (SEISMIC_DIM_M <= 2ul)
+        mix_up_collapsed<2u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+    else if (SEISMIC_DIM_M <= 4ul)
+        mix_up_collapsed<4u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
+    else
+        mix_up_collapsed<8u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
 }
 #endif
 
