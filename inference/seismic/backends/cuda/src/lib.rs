@@ -12,7 +12,6 @@ mod enqueue;
 mod executor;
 mod graph_cost;
 pub mod model;
-#[cfg(not(target_os = "windows"))]
 mod nvml;
 pub mod nvrtc;
 mod open;

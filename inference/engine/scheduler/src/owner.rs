@@ -2021,6 +2021,7 @@ impl<F: ProgramFamily> Service<F> {
         self.domain
             .install_input(id, input)
             .map_err(|error| AdmissionError::Refused(RequestError::Input(error)))?;
+        let is_idle = members.is_none();
         let (prefix, stage) = if prefix_cache {
             let plan = self.plan_branches(path, generation.resume_bound(), &cache_points, members);
             let stage = match plan.awaited {
@@ -2031,7 +2032,16 @@ impl<F: ProgramFamily> Service<F> {
         } else {
             (None, Stage::NonResident(None))
         };
-        self.memory.reading.on_admit();
+        if is_idle
+            && self
+                .memory
+                .last_read_at
+                .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL)
+        {
+            self.memory.reading.owe();
+        } else {
+            self.memory.reading.on_admit();
+        }
         self.requests.insert(
             id,
             Request {

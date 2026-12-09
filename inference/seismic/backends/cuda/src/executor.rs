@@ -307,6 +307,12 @@ pub struct Device {
     /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM;
     /// `None` on Linux and Windows TCC.
     luid: Option<[u8; 8]>,
+    /// Live NVML handle for discrete Windows WDDM devices (`luid.is_some() &&
+    /// !memory_is_host`) so [`Self::memory_info`] sees external processes'
+    /// VRAM allocations immediately while this process is idle (WDDM VidMm
+    /// lazily defers lowering an idle process's DXGI budget / `cuMemGetInfo`
+    /// free figure until it next submits GPU work).
+    nvml: Option<crate::nvml::NvmlDevice>,
 }
 
 /// One `cuMemGetInfo` sample.
@@ -372,6 +378,9 @@ impl Device {
         let memory_is_host = descriptor.memory_is_host();
         let prefers_direct_prefill = descriptor.prefers_direct_prefill();
         let luid = descriptor.luid;
+        let nvml = (luid.is_some() && !memory_is_host)
+            .then(|| crate::nvml::NvmlDevice::open(descriptor.uuid))
+            .flatten();
         context.charge_own_to(stores.device.own());
         Ok(Self {
             context,
@@ -386,6 +395,7 @@ impl Device {
             memory_is_host,
             prefers_direct_prefill,
             luid,
+            nvml,
         })
     }
 
@@ -450,8 +460,19 @@ impl Device {
     /// `cuMemGetInfo` on this opened context: device-wide free memory (other
     /// processes' and this process's allocations already excluded) and the
     /// total memory of the exposed device.
+    ///
+    /// Under Windows WDDM, VidMm lazily defers updating an idle process's
+    /// per-process DXGI budget (and `cuMemGetInfo().free`, which wraps it)
+    /// until the process next submits GPU work. Bounding `free_bytes` by live
+    /// device-wide NVML free VRAM (`nvmlDeviceGetMemoryInfo_v2`) surfaces
+    /// external VRAM contention immediately while idle without lowering
+    /// uncontended WDDM headroom (where `cuMemGetInfo().free < nvml.free`).
     pub fn memory_info(&self) -> Result<MemoryInfo, ExecutionError> {
-        memory_info(&self.context)
+        let mut info = memory_info(&self.context)?;
+        if let Some(sample) = self.nvml.as_ref().and_then(crate::nvml::NvmlDevice::sample) {
+            info.free_bytes = info.free_bytes.min(sample.free);
+        }
+        Ok(info)
     }
 
     /// Device storage of `bytes` as a range of a block, its bytes carved

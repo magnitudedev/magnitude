@@ -33,6 +33,7 @@ const MEMORY_V2_VERSION: c_uint = std::mem::size_of::<MemoryV2>() as c_uint | (2
 
 /// One NVML memory sample of a whole device: `total = reserved + used +
 /// free`, where `used` counts every process's allocations and contexts.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MemorySample {
     pub total: u64,
@@ -75,6 +76,7 @@ struct ProcessQueries {
 struct Nvml {
     by_uuid: unsafe extern "C" fn(*const c_char, *mut DeviceHandle) -> Return,
     memory_info: unsafe extern "C" fn(DeviceHandle, *mut MemoryV2) -> Return,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     processes: Option<ProcessQueries>,
     _library: Library,
 }
@@ -93,7 +95,11 @@ impl Nvml {
         // NVML symbols have the documented C ABI; the library is kept with
         // its function pointers for the life of the process.
         NVML.get_or_init(|| unsafe {
-            let library = Library::new("libnvidia-ml.so.1").ok()?;
+            #[cfg(target_os = "windows")]
+            const NVML_LIBRARY: &str = "nvml.dll";
+            #[cfg(not(target_os = "windows"))]
+            const NVML_LIBRARY: &str = "libnvidia-ml.so.1";
+            let library = Library::new(NVML_LIBRARY).ok()?;
             let init = *library
                 .get::<unsafe extern "C" fn() -> Return>(b"nvmlInit_v2\0")
                 .ok()?;
@@ -137,10 +143,16 @@ impl Nvml {
 }
 
 /// One device of the process's NVML session.
+#[derive(Clone, Copy)]
 pub(crate) struct NvmlDevice {
     nvml: &'static Nvml,
     handle: DeviceHandle,
 }
+
+// NVML device handles are opaque thread-safe identifiers into the loaded NVML
+// library (NVIDIA NVML API documents all device queries as thread-safe).
+unsafe impl Send for NvmlDevice {}
+unsafe impl Sync for NvmlDevice {}
 
 impl NvmlDevice {
     /// The NVML device whose UUID is `uuid` (`cuDeviceGetUuid_v2`), as a
@@ -158,6 +170,7 @@ impl NvmlDevice {
 
     /// What the device's driver holds for process `pid` (its context and
     /// allocations), as NVML counts it.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn process_bytes(&self, pid: u32) -> Result<u64, ProcessMemoryError> {
         let queries = self.nvml.processes.ok_or(ProcessMemoryError::Unsupported)?;
         own_bytes([&self.listed(queries.compute)?, &self.listed(queries.graphics)?], pid)
@@ -198,6 +211,7 @@ impl NvmlDevice {
 }
 
 /// Why NVML gave no count of a process's memory on a device.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProcessMemoryError {
     /// NVML is not loaded, or has no device of this UUID.
@@ -261,6 +275,7 @@ fn own_bytes(lists: [&[ProcessInfo]; 2], pid: u32) -> Result<u64, ProcessMemoryE
 /// their PIDs in the host's PID namespace, so a process in a container's
 /// namespace is not found by the PID it knows itself by, and reads
 /// unobserved there.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn process_footprint(process: ProcessId, uuid: [u8; 16]) -> ProcessFootprint {
     NvmlDevice::open(uuid)
         .ok_or(ProcessMemoryError::Unavailable)
@@ -271,6 +286,7 @@ pub(crate) fn process_footprint(process: ProcessId, uuid: [u8; 16]) -> ProcessFo
 /// What this process's context holds on the device `uuid`, as NVML counts
 /// the process there: read once, while the process holds the context and no
 /// allocation on the device (`seismic_native_target::process::DriverMemory`).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn context_bytes(uuid: [u8; 16]) -> Result<u64, ProcessMemoryError> {
     NvmlDevice::open(uuid)
         .ok_or(ProcessMemoryError::Unavailable)?
