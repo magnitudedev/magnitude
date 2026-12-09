@@ -522,47 +522,94 @@ impl State {
 
     /// Maximum net bytes evicting `CacheKind::Prefix` can actually release from
     /// `held()` across all state pools, honoring each pool's physical block
-    /// floor pinned by non-prefix holdings (`Request`, `RequestSlot`,
-    /// `Backing(State)`, `CacheKind::Spare`):
+    /// floor:
     ///
     /// For a state pool `key` with physical allocation `pool_allocated`,
     /// logical holdings `pool_held = other_held + prefix_held`, and block
     /// granularity `block`:
     /// - Current pool contribution to `held()` is `max(pool_held, pool_allocated)`.
-    /// - Even after evicting all `prefix_held` and returning every completely
-    ///   empty OS block, `other_held` pins at least
-    ///   `min_allocated = pool_allocated.min(other_held.div_ceil(block) * block)`.
+    /// - If `key` holds any [`Reclaim::Backed`] `Prefix` entries, their
+    ///   reclaimer can vacate slabs and shrink `StateStore` down to the blocks
+    ///   physically pinned by active non-prefix holdings
+    ///   (`CommittedKind::Request(_)` and `CommittedKind::Backing(_)`):
+    ///   `min_allocated = pool_allocated.min(pinned_physical.div_ceil(block) * block)`.
+    ///   Logical [`CommittedKind::RequestSlot`] reservations pin no physical
+    ///   slabs when idle, so evicting backed `Prefix` at idle returns the full
+    ///   emptied block(s).
+    /// - If `key` holds only [`Reclaim::Unbacked`] `Prefix` entries, no
+    ///   reclaimer can shrink `pool_allocated`, so `min_allocated = pool_allocated`.
     /// - Therefore evicting `prefix_held` can reduce `held()` by at most
     ///   `(max(pool_held, pool_allocated) - max(other_held, min_allocated)).min(prefix_held)`.
     ///
     /// Preserves monotonicity: inserting `CacheKind::Prefix` into spare
-    /// granules of a pinned multi-granule state pool block (e.g. Vulkan 64 MiB
-    /// blocks) can never fabricate phantom room in `yielding_cache()`,
-    /// `hold_room()`, or `grow_room()`.
+    /// granules of a pinned multi-granule state pool block (or an unbacked
+    /// prefix over an existing pool block) can never fabricate phantom room in
+    /// `yielding_cache()`, `hold_room()`, or `grow_room()`.
     pub(super) fn releasable_prefix(&self) -> u64 {
         let total_prefix = self.cache_of[CacheKind::Prefix.index()];
         if total_prefix == 0 {
             return 0;
         }
-        let mut by_pool: Vec<(PoolKey, u64)> = Vec::with_capacity(2);
+        // Per-pool `(key, prefix_held, has_backed_prefix, pinned_physical)`.
+        let mut by_pool: Vec<(PoolKey, u64, bool, u64)> = Vec::with_capacity(2);
         let mut unpooled = 0u64;
         for (&id, entry) in &self.held {
             if entry.bytes == 0 || entry.holding != Holding::Cache(CacheKind::Prefix) {
                 continue;
             }
+            let backed = matches!(self.reclaim.get(&id), Some(super::admission::Reclaim::Backed(_)));
             match self.entry_pool_key(id, entry.holding) {
                 Some(key) => {
-                    if let Some((_, sum)) = by_pool.iter_mut().find(|(k, _)| *k == key) {
+                    if let Some((_, sum, has_backed, _)) = by_pool.iter_mut().find(|(k, _, _, _)| *k == key) {
                         *sum = sum.saturating_add(entry.bytes);
+                        *has_backed |= backed;
                     } else {
-                        by_pool.push((key, entry.bytes));
+                        by_pool.push((key, entry.bytes, backed, 0));
                     }
                 }
                 None => unpooled = unpooled.saturating_add(entry.bytes),
             }
         }
+        if !by_pool.is_empty() {
+            for (&id, entry) in &self.held {
+                if entry.bytes == 0 {
+                    continue;
+                }
+                let is_pinned_physical = matches!(
+                    entry.holding,
+                    Holding::Committed(CommittedKind::Request(_) | CommittedKind::Backing(_))
+                );
+                if !is_pinned_physical {
+                    continue;
+                }
+                let recurrent = self.entry_recurrent_share(id);
+                let key = self.entry_pool_key(id, entry.holding);
+                if recurrent > 0 {
+                    let rank = key.map_or(0, PoolKey::rank);
+                    let history = entry.bytes.saturating_sub(recurrent);
+                    if history > 0 {
+                        if let Some((_, _, _, pinned)) = by_pool
+                            .iter_mut()
+                            .find(|(k, _, _, _)| *k == PoolKey::HistoryState(rank))
+                        {
+                            *pinned = pinned.saturating_add(history);
+                        }
+                    }
+                    if let Some((_, _, _, pinned)) = by_pool
+                        .iter_mut()
+                        .find(|(k, _, _, _)| *k == PoolKey::RecurrentState(rank))
+                    {
+                        *pinned = pinned.saturating_add(recurrent);
+                    }
+                } else if let Some(key) = key {
+                    if let Some((_, _, _, pinned)) = by_pool.iter_mut().find(|(k, _, _, _)| *k == key) {
+                        *pinned = pinned.saturating_add(entry.bytes);
+                    }
+                }
+            }
+        }
         let mut releasable = unpooled;
-        for (key, prefix_held) in by_pool {
+        for (key, prefix_held, has_backed, pinned_physical) in by_pool {
             let Some(pool) = self.pool(key) else {
                 releasable = releasable.saturating_add(prefix_held);
                 continue;
@@ -571,7 +618,11 @@ impl State {
             let pool_held = self.pooled_held(key);
             let other_held = pool_held.saturating_sub(prefix_held);
             let block = pool.block.get();
-            let min_allocated = pool_allocated.min(other_held.div_ceil(block).saturating_mul(block));
+            let min_allocated = if has_backed {
+                pool_allocated.min(pinned_physical.div_ceil(block).saturating_mul(block))
+            } else {
+                pool_allocated
+            };
             let total_before = pool_held.max(pool_allocated);
             let total_after = other_held.max(min_allocated);
             releasable = releasable.saturating_add(total_before.saturating_sub(total_after).min(prefix_held));

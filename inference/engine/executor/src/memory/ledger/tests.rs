@@ -5793,8 +5793,11 @@ fn reconcile_pool_releasing_for_records_unblocks_peak_rise_decay() {
 }
 
 /// Regression: inserting `CacheKind::Prefix` into spare granules of a
-/// multi-granule state pool block pinned by committed `RequestSlot` must never
-/// fabricate phantom room in `yielding_cache()` / `hold_room()` / `grow_room()`.
+/// multi-granule state pool block pinned by an active request (or holding an
+/// unbacked prefix over an existing pool block) must never fabricate phantom
+/// room in `yielding_cache()` / `hold_room()` / `grow_room()`, whereas a
+/// backed prefix alongside an idle logical `RequestSlot` remains fully
+/// releasable because shrinking an idle `StateStore` returns the whole block.
 #[test]
 fn releasable_prefix_respects_pinned_multi_granule_state_pool_block_floor() {
     const MIB: u64 = 1 << 20;
@@ -5803,8 +5806,8 @@ fn releasable_prefix_respects_pinned_multi_granule_state_pool_block_floor() {
     ledger.read(ledger.sampled(start), device(8 * GB, 8 * GB));
 
     // `host()` opens `HistoryState` with `block = 1 GB`. Back 1 whole 1 GiB
-    // block and pin 256 MiB of it with a committed `RequestSlot`, leaving
-    // 768 MiB of unreleasable `HistoryState` spare inside that pinned block.
+    // block and hold a 256 MiB logical `RequestSlot`, leaving 768 MiB of
+    // `HistoryState` spare inside that 1 GiB block.
     let slot = ledger
         .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::RequestSlot, 256 * MIB))
         .expect("request slot fits");
@@ -5823,13 +5826,12 @@ fn releasable_prefix_respects_pinned_multi_granule_state_pool_block_floor() {
     let hold_before = before.hold_room();
     let grow_before = before.grow_room();
 
-    // 1. A 512 MiB cold Prefix that fits entirely inside the pinned 1 GiB
-    //    state block cannot free any physical bytes when evicted:
+    // 1. An unbacked 512 MiB cold Prefix cannot shrink `pool.allocated`, so
     //    `releasable_prefix() == 0` and `hold_room()` / `grow_room()` stay
     //    strictly monotonic (never increase!).
     let small_prefix = ledger
         .cache(CacheKind::Prefix, 512 * MIB, Reclaim::Unbacked)
-        .expect("512 MiB prefix fits inside pinned state block");
+        .expect("512 MiB prefix fits inside state block");
     small_prefix.value(Value::per_byte(0.001, NonZeroU64::new(512 * MIB).unwrap()));
     let with_small = ledger.estimate();
     assert!(with_small.prefix_yields_to_bank());
@@ -5839,10 +5841,8 @@ fn releasable_prefix_respects_pinned_multi_granule_state_pool_block_floor() {
     assert_eq!(with_small.grow_room(), grow_before);
     drop(small_prefix);
 
-    // 2. A 2 GiB cold Prefix spills 1280 MiB past the pinned 1 GiB state block
-    //    (absorbing the 768 MiB pinned spare): only the 1280 MiB above the
-    //    pinned 1 GiB block is releasable, keeping `hold_room()` / `grow_room()`
-    //    exact and invariant (never fabricating +768 MiB of phantom bank room).
+    // 2. An unbacked 2 GiB cold Prefix spills 1280 MiB past the 1 GiB block:
+    //    only the 1280 MiB above `pool.allocated` is releasable.
     let large_prefix = ledger
         .cache(CacheKind::Prefix, 2 * GB, Reclaim::Unbacked)
         .expect("2 GiB prefix fits");
@@ -5853,9 +5853,39 @@ fn releasable_prefix_respects_pinned_multi_granule_state_pool_block_floor() {
     assert_eq!(with_large.releasable_prefix(), 1280 * MIB);
     assert_eq!(with_large.hold_room(), hold_before);
     assert_eq!(with_large.grow_room(), grow_before);
+    drop(large_prefix);
+
+    // 3. A `Reclaim::Backed` 512 MiB Prefix alongside an idle logical
+    //    `RequestSlot` (0 active requests) IS releasable because evicting it
+    //    and shrinking the idle `StateStore` returns the entire 1 GiB block;
+    //    once an active `Request` pins slabs in that block, `releasable_prefix`
+    //    drops back to 0.
+    let prefix_reclaimer = LocalReclaimer::new(|_need, _boundary| Ok(ReclaimOutcome::AtFloor));
+    let backed_prefix = ledger
+        .cache(
+            CacheKind::Prefix,
+            512 * MIB,
+            Reclaim::Backed(Arc::downgrade(&prefix_reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+        )
+        .expect("backed 512 MiB prefix fits");
+    backed_prefix.value(Value::per_byte(0.001, NonZeroU64::new(512 * MIB).unwrap()));
+    assert_eq!(
+        ledger.estimate().releasable_prefix(),
+        512 * MIB,
+        "backed Prefix alongside idle logical RequestSlot can return its emptied block"
+    );
+    let active_req = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &slot, RequestId(1), 1))
+        .expect("active request fits");
+    assert_eq!(
+        ledger.estimate().releasable_prefix(),
+        0,
+        "active Request physically pins the 1 GiB block, preventing 512 MiB Prefix from freeing bytes"
+    );
 
     ledger.change(|_| {
-        drop(large_prefix);
+        drop(active_req);
+        drop(backed_prefix);
         drop(bank);
         drop(slot);
         pools.state.freed(&pools.state.change(), GB, Pageable);
