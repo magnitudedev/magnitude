@@ -5640,3 +5640,74 @@ fn reconcile_pool_releasing_for_records_unblocks_peak_rise_decay() {
         drop(bank);
     });
 }
+
+/// Regression: inserting `CacheKind::Prefix` into spare granules of a
+/// multi-granule state pool block pinned by committed `RequestSlot` must never
+/// fabricate phantom room in `yielding_cache()` / `hold_room()` / `grow_room()`.
+#[test]
+fn releasable_prefix_respects_pinned_multi_granule_state_pool_block_floor() {
+    const MIB: u64 = 1 << 20;
+    let (_scope, ledger, pools) = host();
+    let start = Instant::now();
+    ledger.read(ledger.sampled(start), device(8 * GB, 8 * GB));
+
+    // `host()` opens `HistoryState` with `block = 1 GB`. Back 1 whole 1 GiB
+    // block and pin 256 MiB of it with a committed `RequestSlot`, leaving
+    // 768 MiB of unreleasable `HistoryState` spare inside that pinned block.
+    let slot = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::RequestSlot, 256 * MIB))
+        .expect("request slot fits");
+    ledger
+        .change(|_| pools.state.take(&pools.state.change(), GB, Pageable))
+        .expect("1 GiB state block allocates");
+    let bank = ledger
+        .cached_with(CacheKind::Bank, GB, Reclaim::Unbacked)
+        .expect("1 GiB bank fits");
+    bank.value(Value::per_byte(10.0, NonZeroU64::new(GB).unwrap()));
+    ledger.read(ledger.sampled(start + Duration::from_secs(1)), device(8 * GB, 6 * GB));
+
+    let before = ledger.estimate();
+    assert_eq!(before.cache_of(CacheKind::Spare), 768 * MIB);
+    assert_eq!(before.releasable_prefix(), 0);
+    let hold_before = before.hold_room();
+    let grow_before = before.grow_room();
+
+    // 1. A 512 MiB cold Prefix that fits entirely inside the pinned 1 GiB
+    //    state block cannot free any physical bytes when evicted:
+    //    `releasable_prefix() == 0` and `hold_room()` / `grow_room()` stay
+    //    strictly monotonic (never increase!).
+    let small_prefix = ledger
+        .cache(CacheKind::Prefix, 512 * MIB, Reclaim::Unbacked)
+        .expect("512 MiB prefix fits inside pinned state block");
+    small_prefix.value(Value::per_byte(0.001, NonZeroU64::new(512 * MIB).unwrap()));
+    let with_small = ledger.estimate();
+    assert!(with_small.prefix_yields_to_bank());
+    assert_eq!(with_small.cache_of(CacheKind::Spare), 256 * MIB);
+    assert_eq!(with_small.releasable_prefix(), 0);
+    assert_eq!(with_small.hold_room(), hold_before);
+    assert_eq!(with_small.grow_room(), grow_before);
+    drop(small_prefix);
+
+    // 2. A 2 GiB cold Prefix spills 1280 MiB past the pinned 1 GiB state block
+    //    (absorbing the 768 MiB pinned spare): only the 1280 MiB above the
+    //    pinned 1 GiB block is releasable, keeping `hold_room()` / `grow_room()`
+    //    exact and invariant (never fabricating +768 MiB of phantom bank room).
+    let large_prefix = ledger
+        .cache(CacheKind::Prefix, 2 * GB, Reclaim::Unbacked)
+        .expect("2 GiB prefix fits");
+    large_prefix.value(Value::per_byte(0.001, NonZeroU64::new(2 * GB).unwrap()));
+    let with_large = ledger.estimate();
+    assert!(with_large.prefix_yields_to_bank());
+    assert_eq!(with_large.cache_of(CacheKind::Spare), 0);
+    assert_eq!(with_large.releasable_prefix(), 1280 * MIB);
+    assert_eq!(with_large.hold_room(), hold_before);
+    assert_eq!(with_large.grow_room(), grow_before);
+
+    ledger.change(|_| {
+        drop(large_prefix);
+        drop(bank);
+        drop(slot);
+        pools.state.freed(&pools.state.change(), GB, Pageable);
+        pools.records.freed(&pools.records.change(), GB, Pageable);
+    });
+}

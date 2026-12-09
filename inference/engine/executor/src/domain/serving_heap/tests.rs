@@ -3231,24 +3231,26 @@ fn grow_expert_bank_clamps_to_immediate_bank_budget_when_deferred_prefix_remains
         read_wddm(start + Duration::from_millis(100));
         read_wddm(start + Duration::from_millis(200));
 
-        // Leave `2 * row` free inside `bank_budget()` plus `1 * row` held by
-        // pinned `Prefix` whose reclaimer reports `AtFloor` (simulating a
-        // pinned/shared slab), so `grow_room` targets `2 -> 5` (`3 * row`)
-        // while immediate headroom admits `2 -> 4` (`2 * row`).
+        // Leave `2 * row` free inside `bank_budget()` plus `1 * row` of
+        // releasable `Prefix` above any pre-existing pinned multi-granule state
+        // pool spare (e.g. Vulkan 64 MiB blocks), whose reclaimer reports
+        // `AtFloor` (simulating a pinned/shared slab), so `grow_room` targets
+        // `2 -> 5` (`3 * row`) while immediate headroom admits `2 -> 4` (`2 * row`).
         let pinned_prefix = crate::memory::ledger::LocalReclaimer::new(|_, _| {
             Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
         });
+        let prefix_bytes = row + ledger.estimate().cache_of(CacheKind::Spare);
         let prefix = ledger
             .cache(
                 CacheKind::Prefix,
-                row,
+                prefix_bytes,
                 Reclaim::Backed(
                     std::sync::Arc::downgrade(&pinned_prefix)
                         as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
                 ),
             )
             .expect("prefix fits");
-        prefix.value(Value::recompute(0.000_001, 1, std::num::NonZeroU64::new(row).unwrap()));
+        prefix.value(Value::recompute(0.000_001, 1, std::num::NonZeroU64::new(prefix_bytes).unwrap()));
         let filler_bytes = ledger.estimate().bank_free().saturating_sub(row * 2);
         let filler = ledger
             .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))

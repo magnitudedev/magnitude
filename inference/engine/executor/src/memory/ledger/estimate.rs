@@ -347,6 +347,10 @@ pub struct Estimate {
     /// Whether `CacheKind::Prefix` yields to `CacheKind::Bank` growth
     /// under the ledger's per-byte value comparison (`Value`).
     prefix_yields_to_bank: bool,
+    /// Maximum net bytes evicting `CacheKind::Prefix` can actually release from
+    /// `held()` after honoring each state pool's pinned physical block floor
+    /// (`State::releasable_prefix`).
+    releasable_prefix: u64,
     /// A change of the process's no reading shows yet.
     pending: bool,
     /// The store's readings so far with some of the process's bytes
@@ -591,6 +595,13 @@ impl Estimate {
         }
     }
 
+    /// Maximum net bytes evicting `CacheKind::Prefix` can actually release from
+    /// `held()` across all state pools, excluding bytes trapped inside
+    /// multi-granule state pool blocks pinned by non-prefix holdings.
+    pub fn releasable_prefix(&self) -> u64 {
+        self.releasable_prefix
+    }
+
     /// Non-bank cache bytes (`GraphSlots`, `Prefix`) that currently yield to
     /// `CacheKind::Bank` under the ledger's per-byte value comparison.
     pub(crate) fn yielding_cache(&self) -> u64 {
@@ -600,7 +611,7 @@ impl Estimate {
             0
         };
         let prefix = if self.prefix_yields_to_bank {
-            self.cache_of(CacheKind::Prefix)
+            self.releasable_prefix
         } else {
             0
         };
@@ -1371,6 +1382,7 @@ impl State {
             bank_value: self.bank_value(),
             graph_slots_yield_to_bank: self.graph_slots_yield_to_bank(),
             prefix_yields_to_bank: self.prefix_yields_to_bank(),
+            releasable_prefix: self.releasable_prefix(),
             pending: self.journal.pending(),
             unobserved_readings: self.unobserved_readings,
             accounting_violations: self.accounting_violations,

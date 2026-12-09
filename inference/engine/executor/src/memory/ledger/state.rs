@@ -520,6 +520,65 @@ impl State {
         self.cache_kind_yields_to_bank(CacheKind::Prefix)
     }
 
+    /// Maximum net bytes evicting `CacheKind::Prefix` can actually release from
+    /// `held()` across all state pools, honoring each pool's physical block
+    /// floor pinned by non-prefix holdings (`Request`, `RequestSlot`,
+    /// `Backing(State)`, `CacheKind::Spare`):
+    ///
+    /// For a state pool `key` with physical allocation `pool_allocated`,
+    /// logical holdings `pool_held = other_held + prefix_held`, and block
+    /// granularity `block`:
+    /// - Current pool contribution to `held()` is `max(pool_held, pool_allocated)`.
+    /// - Even after evicting all `prefix_held` and returning every completely
+    ///   empty OS block, `other_held` pins at least
+    ///   `min_allocated = pool_allocated.min(other_held.div_ceil(block) * block)`.
+    /// - Therefore evicting `prefix_held` can reduce `held()` by at most
+    ///   `(max(pool_held, pool_allocated) - max(other_held, min_allocated)).min(prefix_held)`.
+    ///
+    /// Preserves monotonicity: inserting `CacheKind::Prefix` into spare
+    /// granules of a pinned multi-granule state pool block (e.g. Vulkan 64 MiB
+    /// blocks) can never fabricate phantom room in `yielding_cache()`,
+    /// `hold_room()`, or `grow_room()`.
+    pub(super) fn releasable_prefix(&self) -> u64 {
+        let total_prefix = self.cache_of[CacheKind::Prefix.index()];
+        if total_prefix == 0 {
+            return 0;
+        }
+        let mut by_pool: Vec<(PoolKey, u64)> = Vec::with_capacity(2);
+        let mut unpooled = 0u64;
+        for (&id, entry) in &self.held {
+            if entry.bytes == 0 || entry.holding != Holding::Cache(CacheKind::Prefix) {
+                continue;
+            }
+            match self.entry_pool_key(id, entry.holding) {
+                Some(key) => {
+                    if let Some((_, sum)) = by_pool.iter_mut().find(|(k, _)| *k == key) {
+                        *sum = sum.saturating_add(entry.bytes);
+                    } else {
+                        by_pool.push((key, entry.bytes));
+                    }
+                }
+                None => unpooled = unpooled.saturating_add(entry.bytes),
+            }
+        }
+        let mut releasable = unpooled;
+        for (key, prefix_held) in by_pool {
+            let Some(pool) = self.pool(key) else {
+                releasable = releasable.saturating_add(prefix_held);
+                continue;
+            };
+            let pool_allocated = self.held[&pool.entry].allocated;
+            let pool_held = self.pooled_held(key);
+            let other_held = pool_held.saturating_sub(prefix_held);
+            let block = pool.block.get();
+            let min_allocated = pool_allocated.min(other_held.div_ceil(block).saturating_mul(block));
+            let total_before = pool_held.max(pool_allocated);
+            let total_after = other_held.max(min_allocated);
+            releasable = releasable.saturating_add(total_before.saturating_sub(total_after).min(prefix_held));
+        }
+        releasable.min(total_prefix)
+    }
+
     fn cache_kind_yields_to_bank(&self, other: CacheKind) -> bool {
         let mut bank: Option<Value> = None;
         let mut target: Option<Value> = None;

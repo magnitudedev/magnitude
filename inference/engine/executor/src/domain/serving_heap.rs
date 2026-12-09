@@ -1437,7 +1437,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         Value::recompute(saved, bank_uses.max(1), bytes)
                     };
                     let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
-                    let prefix_total = est.cache_of(CacheKind::Prefix);
+                    let prefix_total = est.releasable_prefix();
                     let prefix_entry = self.retained_entry_bytes().min(prefix_total);
                     let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
                     (
