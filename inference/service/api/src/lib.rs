@@ -412,7 +412,11 @@ async fn authorize(State(capability): State<Arc<str>>, request: Request, next: N
     if matches {
         next.run(request).await
     } else {
-        StatusCode::UNAUTHORIZED.into_response()
+        (
+            StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Bearer realm=\"magnitude\"")],
+        )
+            .into_response()
     }
 }
 
@@ -2881,6 +2885,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+            let challenge = denied
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok());
+            assert_eq!(challenge, Some("Bearer realm=\"magnitude\""), "{method} {path}");
         }
 
         let allowed = service
