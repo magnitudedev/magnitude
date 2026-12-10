@@ -1077,14 +1077,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         _slot_wake: crate::CompletionWake,
     ) -> Result<BankStep, DomainError> {
         let started = Instant::now();
-        // Runtime `BankTier::Host` growth yields to active decode steps with a
-        // 500 ms idle debounce (`Shared::backing_slot`), so starting one while
-        // requests are active leaves a sleeping resize that holds
-        // `resize_held.runs() == true` and poisons `launch_epoch()` for the
-        // entire request. Defer host-tier growth until no requests are active.
-        if holding == BankHolding::Host && !self.requests.is_empty() {
-            return Ok(BankStep::Deferred);
-        }
         // On Linux CUDA unified memory (`Placer::Bank` + `BackendName::Cuda`),
         // growing the expert bank allocates large device slabs from the shared
         // OS page pool, which near memory capacity triggers multi-second Linux
@@ -2272,9 +2264,7 @@ fn allow_bank_grow(
     serving: bool,
     now: Instant,
 ) -> bool {
-    if serving && target.holding == BankHolding::Host {
-        return false;
-    }
+    let _ = serving;
     let sat = target.shape.saturation_slots();
     let gained = (target.charge)(to).saturating_sub((target.charge)(target.at));
     if gained < target.shape.block_bytes() {

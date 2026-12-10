@@ -1200,7 +1200,6 @@ impl Directory {
         k: usize,
         lookahead_layers: usize,
     ) -> DecodeTransientBudget {
-        let stage_slots = self.bank.stage_ring_half(group) * 2;
         let cap = self.capacity(group);
         let members = self.homes[group].len();
         let present = self.bank.counts()[group];
@@ -1222,7 +1221,7 @@ impl Directory {
             return DecodeTransientBudget {
                 demand_floor: outstanding_demand,
                 promote_headroom: 0,
-                stage_slots,
+                stage_slots: 0,
             };
         }
         let e = self.homes[group]
@@ -1244,7 +1243,6 @@ impl Directory {
             members,
         );
         budget.demand_floor = budget.demand_floor.max(outstanding_demand).min(max_floor);
-        budget.stage_slots = stage_slots;
         budget
     }
 
@@ -1258,6 +1256,7 @@ impl Directory {
         let members = (0..self.bank.layers()).filter(|&layer| self.bank.group(layer) == group).count();
         if let Some((m_active, k, lookahead_layers)) = self.decode_params {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
+            self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
             self.reserve[group] = budget.demand_floor;
         }
@@ -1288,6 +1287,7 @@ impl Directory {
         let groups = self.homes.len();
         for group in 0..groups {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
+            self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
             self.reserve(group, budget.demand_floor);
         }

@@ -1422,7 +1422,7 @@ impl ExpertBank {
         thread: &StorageThread,
         wake: CompletionWake,
     ) -> Growing {
-        let yield_active_steps = matches!(tier, BankTier::Host);
+        let yield_active_steps = false;
         let (decided, from, charged) = (Instant::now(), slots.load(Ordering::Acquire), stores.charged());
         let (shared, slots, stop) = (self.watcher.shared().clone(), slots.clone(), Arc::new(AtomicBool::new(false)));
         let (stopping, rises, rise_gate, stores, records) =

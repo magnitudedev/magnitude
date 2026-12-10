@@ -922,7 +922,11 @@ pub mod device {
                                 registered,
                             )
                         });
-                    combine_host_tier_room(driver, memlock, registered)
+                    // NVIDIA driver-pinned host memory (`cuMemHostRegister_v2`)
+                    // is pinned by the kernel driver and is not subject to the
+                    // process POSIX `RLIMIT_MEMLOCK` cap (which is often 8 MiB
+                    // in containers and would falsely clamp CUDA HostTier).
+                    combine_host_tier_room(driver, None, registered)
                 }
                 _ => None,
             }

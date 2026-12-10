@@ -458,6 +458,15 @@ impl BankRecords {
         self.stage_limit.get(group).copied().unwrap_or(0) / 2
     }
 
+    /// Update the dynamic opportunistic staging concurrency cap for `group`
+    /// as the bank grows or shrinks past its initial floor.
+    pub(in crate::experts) fn set_stage_limit(&mut self, group: usize, slots: usize) {
+        assert!(slots.is_multiple_of(2), "group {group} staging cap {slots} must be even");
+        if let Some(limit) = self.stage_limit.get_mut(group) {
+            *limit = slots;
+        }
+    }
+
     /// The record step `step`'s pass reads `layer`'s `expert` in, as the
     /// device resolves the map: none where it reads it from its scratch
     /// slot. It never names a record lent to that step's group: the lend

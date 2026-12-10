@@ -85,9 +85,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 residency: RequestResidency::Dormant,
             },
         );
-        if let Some(bank) = self.family.expert_bank() {
-            bank.stop_host_growth();
-        }
         Ok(())
     }
 

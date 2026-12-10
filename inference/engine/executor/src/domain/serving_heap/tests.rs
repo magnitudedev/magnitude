@@ -1186,14 +1186,14 @@ fn host_growth_defers_while_serving_without_starving_experts_or_poisoning_launch
     let no_pause = [0.0; BankTier::COUNT];
     let no_refusal = [None; BankTier::COUNT];
 
-    // While serving, Host growth is skipped and never starves Experts growth
-    // even when Host appears before Experts; Host shrinks still win.
+    // While serving, Host growth runs live alongside serving (never starved at
+    // host_slots=0); Host shrinks still win unconditionally.
     assert_eq!(
         super::select_bank_move(&[(&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
-        None,
+        Some((BankHolding::Host, BankMove::Grow { to: 341 })),
     );
     assert_eq!(
-        super::select_bank_move(&[(&host_target, 341), (&experts, 128)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
+        super::select_bank_move(&[(&experts, 128), (&host_target, 341)], ledger_of, &no_refusal, &no_pause, 0, true, t0),
         Some((BankHolding::Experts, BankMove::Grow { to: 128 })),
     );
     assert_eq!(
@@ -1229,17 +1229,7 @@ fn host_growth_defers_while_serving_without_starving_experts_or_poisoning_launch
             )
             .unwrap();
 
-        // Direct Host growth is deferred while serving and leaves
-        // `resize_held.runs() == false` and `launch_epoch().is_some()`.
-        assert_eq!(
-            domain.grow_expert_bank(BankHolding::Host, 4, wake(), wake()).unwrap(),
-            BankStep::Deferred,
-            "{backend:?}: direct Host growth must defer while serving"
-        );
-        assert!(!domain.resize_held.runs(), "{backend:?}: deferred Host growth must not set resize_held");
-        assert!(domain.launch_epoch().is_some(), "{backend:?}: launch_epoch must remain Some during active decode");
-
-        // Meanwhile, Experts VRAM growth runs immediately while serving.
+        // Experts VRAM growth runs immediately while serving.
         assert_eq!(
             domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
             Followed::Grew(BankStep::Begun(BankTier::Bank)),
@@ -1249,63 +1239,27 @@ fn host_growth_defers_while_serving_without_starving_experts_or_poisoning_launch
         assert_eq!(domain.family.expert_bank().unwrap().slots(), 4, "{backend:?}: Experts reached target");
 
         // Now Experts is at target (4/4) and Host is still below target (0/4):
-        // while Request 1 is active, follow_cache_targets holds instead of
-        // starting a sleeping Host growth, keeping launch_epoch() valid.
+        // Host grows live while Request 1 is active instead of starving.
         read(&device_ledger, at(3));
         if host_ledger.store() != device_ledger.store() {
             read(&host_ledger, at(3));
         }
         assert_eq!(
             domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
-            Followed::Holds,
-            "{backend:?}: Host growth must stay deferred while request is active"
-        );
-        assert!(!domain.resize_held.runs(), "{backend:?}: resize_held must stay clear");
-        assert!(domain.launch_epoch().is_some(), "{backend:?}: launch_epoch must stay Some");
-        assert_eq!(domain.family.expert_bank().unwrap().host_slots(), 0, "{backend:?}: Host stayed at 0 while serving");
-
-        // Once the request finishes (`self.requests.is_empty()`), Host grows.
-        domain.requests.remove(&crate::RequestId(1));
-        assert_eq!(
-            domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
             Followed::Grew(BankStep::Begun(BankTier::Host)),
-            "{backend:?}: Host growth begins once domain is idle"
+            "{backend:?}: Host growth must begin live while request is active"
         );
-        // Simulate a new request arriving before slot 1 completes: `install_input`
-        // preempts the running Host growth (`stop_host_growth`), and when the
-        // storage thread settles `BankResized::Stopped` at the unchanged
-        // `reclaim_epoch`, `growth_refused[Host]` must NOT latch so the next
-        // idle gap retries immediately with unchanged headroom.
+        // A new request arriving does NOT preempt running Host growth.
         domain
             .install_input(
                 crate::RequestId(2),
                 magnitude_family_contracts::PreparedModelInput::continuation_only(),
             )
             .unwrap();
-        let (resized, _) = domain
-            .advance_expert_bank(wake())
-            .unwrap()
-            .expect("preempted Host growth settles");
-        assert!(
-            matches!(resized, BankResized::Stopped { holding: BankHolding::Host, at: 0, preempted: true }),
-            "{backend:?}: expected Stopped for preempted Host growth, got {resized:?}"
-        );
-        assert!(
-            domain.growth_refused[BankTier::Host.index()].is_none(),
-            "{backend:?}: request-preempted Host Stopped must not latch growth_refused"
-        );
-        // Once Request 2 finishes with unchanged headroom, the next idle
-        // `follow_cache_targets` retries Host growth immediately and succeeds.
-        domain.requests.remove(&crate::RequestId(2));
-        assert_eq!(
-            domain.follow_cache_targets(&mut bindings, wake(), wake()).unwrap(),
-            Followed::Grew(BankStep::Begun(BankTier::Host)),
-            "{backend:?}: Host growth retries immediately on next idle gap after request preemption"
-        );
         while domain.advance_expert_bank(wake()).unwrap().is_none() {}
         assert!(
             domain.family.expert_bank().unwrap().host_slots() > 0,
-            "{backend:?}: Host grew once idle"
+            "{backend:?}: Host grew while serving"
         );
     }
 }

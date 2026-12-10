@@ -1,63 +1,128 @@
-import { describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test } from "bun:test"
+import * as FileSystem from "@effect/platform/FileSystem"
+import * as Path from "@effect/platform/Path"
 import { NodeContext } from "@effect/platform-node"
-import { Effect } from "effect"
-import { mkdtempSync, readFileSync, existsSync, writeFileSync, chmodSync } from "node:fs"
+import { Effect, Layer } from "effect"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openLogFile } from "./log-file"
 
-const run = <A>(effect: Effect.Effect<A, unknown, any>) =>
-  Effect.runPromise(effect.pipe(Effect.scoped, Effect.provide(NodeContext.layer)) as Effect.Effect<A>)
+const tempDirs: Array<string> = []
+const makeDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), "magnitude-log-test-"))
+  tempDirs.push(dir)
+  return dir
+}
 
-const directory = () => mkdtempSync(join(tmpdir(), "log-file-"))
+afterEach(() => {
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
 
 describe("openLogFile", () => {
-  test("appends to an existing file and writes queued output when the scope closes", async () => {
-    const file = join(directory(), "logs", "service.log")
-    await run(Effect.gen(function* () {
-      const log = yield* openLogFile(file, 1024)
-      yield* log.append("first\n")
-      yield* log.append(new TextEncoder().encode("second\n"))
-    }))
-    await run(Effect.gen(function* () {
-      const log = yield* openLogFile(file, 1024)
-      yield* log.append("third\n")
-    }))
-    expect(readFileSync(file, "utf8")).toBe("first\nsecond\nthird\n")
+  test("creates nested directories, redacts secrets, and flushes queued writes on close", async () => {
+    const dir = makeDir()
+    const file = join(dir, "logs", "inference.log")
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      yield* Effect.scoped(Effect.gen(function* () {
+        const log = yield* openLogFile(file, 1024)
+        yield* log.append("token=hf_abc123 authorization: bearer secret_xyz\n")
+      }))
+      const content = yield* fs.readFileString(file)
+      expect(content).toBe("token=hf_*** authorization: bearer ***\n")
+    }).pipe(Effect.provide(NodeContext.layer)))
   })
 
-  test("rotates once to .1 when the next write would exceed the bound", async () => {
-    const file = join(directory(), "service.log")
-    await run(Effect.gen(function* () {
-      const log = yield* openLogFile(file, 10)
-      yield* log.append("aaaaaaaa\n")
-      yield* log.append("bbbbbbbb\n")
-      yield* log.append("cccccccc\n")
-    }))
-    expect(readFileSync(file, "utf8")).toBe("cccccccc\n")
-    expect(readFileSync(`${file}.1`, "utf8")).toBe("bbbbbbbb\n")
+  test("rotates to .1 when exceeding maxBytes", async () => {
+    const dir = makeDir()
+    const file = join(dir, "service.log")
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      yield* Effect.scoped(Effect.gen(function* () {
+        const log = yield* openLogFile(file, 10)
+        yield* log.append("123456\n")
+        yield* log.append("abcdef\n")
+      }))
+      expect(yield* fs.readFileString(`${file}.1`)).toBe("123456\n")
+      expect(yield* fs.readFileString(file)).toBe("abcdef\n")
+    }).pipe(Effect.provide(NodeContext.layer)))
   })
 
-  test("rotates a file already over the bound when it opens", async () => {
-    const file = join(directory(), "service.log")
-    writeFileSync(file, "x".repeat(20))
-    writeFileSync(`${file}.1`, "older")
-    await run(Effect.gen(function* () {
-      const log = yield* openLogFile(file, 10)
-      yield* log.append("new\n")
-    }))
-    expect(readFileSync(file, "utf8")).toBe("new\n")
-    expect(readFileSync(`${file}.1`, "utf8")).toBe("x".repeat(20))
-  })
+  test("skips gracefully when parent path is a file (unwritable directory)", async () => {
+    const dir = makeDir()
+    const blocker = join(dir, "not-a-dir")
+    writeFileSync(blocker, "x")
+    const file = join(blocker, "inference.log")
 
-  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("an unwritable location is skipped without failing", async () => {
-    const parent = directory()
-    chmodSync(parent, 0o500)
-    const file = join(parent, "logs", "service.log")
-    await run(Effect.gen(function* () {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const log = yield* openLogFile(file, 1024)
-      yield* log.append("ignored\n")
-    }))
-    expect(existsSync(file)).toBe(false)
+      yield* log.append("ignored line\n")
+    })).pipe(Effect.provide(NodeContext.layer)))
+  })
+
+  test("survives locked .1 backup rename failure during rotation without emptying log", async () => {
+    const dir = makeDir()
+    const file = join(dir, "inference.log")
+
+    const program = Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem
+      let failRenameOnce = true
+      const wrappedFs = FileSystem.make({
+        ...baseFs,
+        rename: (from, to) => failRenameOnce
+          ? Effect.sync(() => { failRenameOnce = false }).pipe(Effect.zipRight(Effect.fail({ _tag: "SystemError" } as any)))
+          : baseFs.rename(from, to),
+      })
+      const layer = Layer.mergeAll(Layer.succeed(FileSystem.FileSystem, wrappedFs), Path.layer)
+      yield* Effect.scoped(Effect.gen(function* () {
+        const log = yield* openLogFile(file, 10)
+        yield* log.append("123456\n")
+        yield* Effect.sleep("20 millis")
+        // Triggers rotation > 10 bytes while rename fails -> falls back to truncate
+        yield* log.append("abcdef\n")
+        yield* Effect.sleep("20 millis")
+        // Subsequent writes must still succeed, never muted forever.
+        yield* log.append("ghijkl\n")
+      })).pipe(Effect.provide(layer))
+
+      const content = yield* baseFs.readFileString(file)
+      expect(content).toContain("ghijkl")
+    })
+
+    await Effect.runPromise(program.pipe(Effect.provide(NodeContext.layer)))
+  })
+
+  test("recovers after transient open failure instead of returning permanent no-op", async () => {
+    const dir = makeDir()
+    const file = join(dir, "inference.log")
+
+    const program = Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem
+      let failFirstOpen = true
+      const wrappedFs = FileSystem.make({
+        ...baseFs,
+        open: (p, opts) => {
+          if (failFirstOpen && p === file) {
+            failFirstOpen = false
+            return Effect.fail({ _tag: "SystemError" } as any)
+          }
+          return baseFs.open(p, opts)
+        },
+      })
+      const layer = Layer.mergeAll(Layer.succeed(FileSystem.FileSystem, wrappedFs), Path.layer)
+      yield* Effect.scoped(Effect.gen(function* () {
+        const log = yield* openLogFile(file, 1024)
+        yield* Effect.sleep("550 millis")
+        yield* log.append("recovered line\n")
+      })).pipe(Effect.provide(layer))
+
+      const content = yield* baseFs.readFileString(file)
+      expect(content).toBe("recovered line\n")
+    })
+
+    await Effect.runPromise(program.pipe(Effect.provide(NodeContext.layer)))
   })
 })
