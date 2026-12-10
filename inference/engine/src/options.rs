@@ -966,8 +966,8 @@ pub struct InputModalities {
     /// Images: the definition has a vision component and its family renders
     /// images in the chat template.
     pub image: bool,
-    /// Audio: no definition carries an audio component yet, so this surface is
-    /// present but remains false until family binding declares one.
+    /// Audio: the definition has an audio component and its family renders
+    /// audio in the chat template.
     pub audio: bool,
 }
 

@@ -324,6 +324,7 @@ impl HostChat for ScriptedHost {
             context_tokens: 4096,
             training_context_tokens: 262_144,
             vision: false,
+            audio: false,
             chat_template: "{{ messages }}".into(),
             template_fingerprint: "fingerprint".into(),
             template_capabilities: [

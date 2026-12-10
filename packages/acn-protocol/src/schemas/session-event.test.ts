@@ -75,6 +75,22 @@ const cases: ReadonlyArray<readonly [SessionEvent, unknown]> = [
   ],
   [
     {
+      _tag: "response_audio",
+      time,
+      responseId,
+      data: "UklGRg==",
+      mediaType: "audio/wav",
+    },
+    {
+      type: "response_audio",
+      time: epoch,
+      responseId,
+      data: "UklGRg==",
+      mediaType: "audio/wav",
+    },
+  ],
+  [
+    {
       _tag: "response_ended",
       time,
       responseId,

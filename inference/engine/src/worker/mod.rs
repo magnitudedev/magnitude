@@ -336,9 +336,13 @@ struct ChatIdentity {
 /// rows experimentally while every other family keeps ordinary token output.
 fn method_for_definition(
     definition: &magnitude_family_contracts::ModelDefinition,
+    has_projector: bool,
     method: Arc<dyn magnitude_generation::Method>,
 ) -> Result<Arc<dyn magnitude_generation::Method>, String> {
-    if definition.family.0.as_str() == "qwen3" && definition.decoder.vocabulary == 8192 {
+    if has_projector
+        && definition.family.0.as_str() == "qwen3"
+        && definition.decoder.vocabulary == 8192
+    {
         Ok(Arc::new(FeaturePublishing::new(method)?))
     } else {
         Ok(method)
@@ -376,7 +380,14 @@ fn build_single_execution_owner(
             defer_prefill_priming,
         )
         .map_err(internal)
-        .and_then(|method| method_for_definition(&manifest.definition, method).map_err(internal))?;
+        .and_then(|method| {
+            method_for_definition(
+                &manifest.definition,
+                manifest.package.projector.is_some(),
+                method,
+            )
+            .map_err(internal)
+        })?;
     if domain.execution_path() != manifest.path {
         return Err(internal(
             "executor domain differs from the planned execution path",
@@ -486,7 +497,14 @@ fn load_mesh_worker(
                     defer_prefill_priming,
                 )
                 .map_err(internal)
-                .and_then(|method| method_for_definition(&manifest.definition, method).map_err(internal))?;
+                .and_then(|method| {
+                    method_for_definition(
+                        &manifest.definition,
+                        manifest.package.projector.is_some(),
+                        method,
+                    )
+                    .map_err(internal)
+                })?;
             let service = manifest.service.clone();
             let immutable_bytes: u64 = sharded
                 .rank_summaries()

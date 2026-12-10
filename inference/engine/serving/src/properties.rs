@@ -112,7 +112,7 @@ pub fn props_response(properties: ModelProperties) -> Result<PropsResponse, Serv
         },
         modalities: Modalities {
             vision: properties.vision,
-            audio: false,
+            audio: properties.audio,
             video: false,
         },
         chat_template: properties.chat_template,

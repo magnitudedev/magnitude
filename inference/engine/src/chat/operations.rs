@@ -179,6 +179,7 @@ pub struct ModelProperties {
     /// The artifact's declared context capability.
     pub training_context_tokens: u64,
     pub vision: bool,
+    pub audio: bool,
     pub chat_template: String,
     pub template_fingerprint: String,
     /// The native template's capability flags.
@@ -200,6 +201,7 @@ pub fn model_properties(host: &HostArtifacts) -> Result<ModelProperties, ChatErr
         context_tokens: host.definition().decoder.context_limit,
         training_context_tokens: host.declared_context_limit(),
         vision: host.media_placeholder().is_some(),
+        audio: host.audio_placeholder().is_some(),
         chat_template: host.templates().default_source().to_owned(),
         template_fingerprint: inspection.fingerprint,
         template_capabilities: host

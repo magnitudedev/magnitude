@@ -500,6 +500,7 @@ mod tests {
         let capabilities = ModelCapabilities {
             vision: false,
             audio: false,
+            audio_output: false,
             tools: true,
             structured_output: true,
             reasoning: ModelReasoningCapabilities {
@@ -539,6 +540,7 @@ mod tests {
             capabilities: ModelCapabilities {
                 vision: false,
                 audio: false,
+                audio_output: false,
                 tools: true,
                 structured_output: true,
                 reasoning: ModelReasoningCapabilities {

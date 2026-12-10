@@ -296,7 +296,7 @@ impl HostArtifacts {
             tracing::warn!("separate drafter disabled: {reason}");
         }
         if let Some(reason) = &projector_unavailable {
-            tracing::warn!("image input disabled: {}", reason.detail);
+            tracing::warn!("projector input disabled: {}", reason.detail);
         }
         let mut definition = declared.clone();
         definition.decoder.context_limit =
@@ -482,7 +482,7 @@ impl HostArtifacts {
     }
 
     /// The text one audio clip renders as in the chat template, when the model
-    /// accepts audio. No registered family exposes one yet.
+    /// accepts audio.
     pub fn audio_placeholder(&self) -> Option<&'static str> {
         self.audio
             .as_ref()

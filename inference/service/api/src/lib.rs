@@ -2290,6 +2290,7 @@ mod tests {
             magnitude_service_contracts::models::ModelCapabilities {
                 vision: true,
                 audio: true,
+                audio_output: true,
                 tools: true,
                 structured_output: true,
                 reasoning: magnitude_service_contracts::models::ModelReasoningCapabilities {
@@ -2307,6 +2308,10 @@ mod tests {
         assert_eq!(
             value["architecture"]["input_modalities"],
             json!(["text", "image", "audio"])
+        );
+        assert_eq!(
+            value["architecture"]["output_modalities"],
+            json!(["text", "audio"])
         );
         assert_eq!(
             value["reasoning"]["supported_efforts"],
@@ -3783,6 +3788,7 @@ mod tests {
                 capabilities: ModelCapabilities {
                     vision: false,
                     audio: false,
+                    audio_output: false,
                     tools: true,
                     structured_output: false,
                     reasoning: magnitude_service_contracts::models::ModelReasoningCapabilities {

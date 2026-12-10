@@ -127,8 +127,8 @@ pub trait ModelFamily: Send + Sync {
     fn media_placeholder(&self, definition: &ModelDefinition) -> Option<&'static str>;
 
     /// The text one audio clip renders as in the family's chat template, when
-    /// the definition has an audio component. No registered family declares one
-    /// yet; the default keeps text/image-only families unchanged.
+    /// the definition has an audio component. The default keeps text/image-only
+    /// families unchanged.
     fn audio_placeholder(&self, _definition: &ModelDefinition) -> Option<&'static str> {
         None
     }

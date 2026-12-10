@@ -1063,6 +1063,7 @@ fn unsupported_assessment(
         capabilities: ModelCapabilities {
             vision: false,
             audio: false,
+            audio_output: false,
             tools: false,
             structured_output: false,
             reasoning: ModelReasoningCapabilities {

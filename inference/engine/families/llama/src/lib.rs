@@ -14,7 +14,7 @@
 mod audio;
 mod family;
 
-pub use audio::describe_audio_projector;
+pub use audio::{describe_audio_projector, validate_soprano_projector};
 pub use family::{LlamaFamily, Qwen3Family, Qwen3VlFamily};
 
 use magnitude_artifacts::{
@@ -27,8 +27,8 @@ use magnitude_family_contracts::{
     Block, Decoder, DefinitionError, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm,
     FamilyError, FamilyId, FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm,
     InputSemantics, MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
-    OutputRotary, ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
-    RotaryDivisors, RotaryLayout, RotaryPair, RowProducer, RowRounding, Sublayer, TokenDomain,
+    ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
+    RowProducer, RowRounding, Sublayer, TokenDomain,
     ValueNorm, ValueSource, WeightDescriptor,
 };
 use std::{error, fmt};
@@ -256,74 +256,13 @@ pub fn inspect_qwen3_components(
 }
 
 /// Build the numerical definition of the dense `qwen3vl` decoder used by
-/// Qwen3-ASR. The audio projector is admitted but not interpreted yet.
+/// Qwen3-ASR, with its `qwen3a` audio projector when one is present.
 pub fn inspect_qwen3vl_components(
     directory: &Directory,
     projector: Option<&Directory>,
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, Error> {
     inspect_architecture(directory, projector, identity, QWEN3VL_ARCHITECTURE)
-}
-
-/// Llama 3.2 1B/3B rope scaling. These GGUFs store the resulting divisors
-/// in `rope_freqs.weight` but omit the scaling parameters from metadata.
-/// The values are the standard Llama 3.2 configuration: factor 32, low/high
-/// frequency factors 1/4, original context 8192.
-fn llama32_scaled_rotary(
-    width: u64,
-    base: f64,
-    context_limit: u64,
-    hidden: u64,
-    divisors: WeightDescriptor,
-) -> Option<Rotary> {
-    if context_limit != 131_072
-        || ![2_048, 3_072].contains(&hidden)
-        || (base - 500_000.0).abs() > 1e-6
-    {
-        return None;
-    }
-    let pairs = width / 2;
-    const FACTOR: f64 = 32.0;
-    const LOW: f64 = 1.0;
-    const HIGH: f64 = 4.0;
-    const ORIGINAL_CONTEXT: f64 = 8_192.0;
-    let mut bases = Vec::with_capacity(pairs as usize);
-    let mut frequencies = Vec::with_capacity(pairs as usize);
-    let base32 = base as f32;
-    for pair in 0..pairs {
-        // GGUF conversion performs this calculation in f32, and the stored
-        // divisors carry those rounding edges. Reproduce them bit for bit so
-        // the importer can validate the tensor rather than approximate it.
-        let exponent = 2.0 * pair as f32 / width as f32;
-        let unscaled32 = 1.0f32 / base32.powf(exponent);
-        let wavelength = 2.0f32 * std::f32::consts::PI / unscaled32;
-        let original = ORIGINAL_CONTEXT as f32;
-        let low = LOW as f32;
-        let high = HIGH as f32;
-        let divisor32 = if wavelength < original / high {
-            1.0
-        } else if wavelength > original / low {
-            FACTOR as f32
-        } else {
-            let smooth = (original / wavelength - low) / (high - low);
-            1.0f32 / ((1.0f32 - smooth) / FACTOR as f32 + smooth)
-        };
-        let unscaled = f64::from(unscaled32);
-        bases.push(unscaled);
-        frequencies.push(RotaryPair {
-            frequency: unscaled / f64::from(divisor32),
-            amplitude: 1.0,
-        });
-    }
-    Some(Rotary::Table {
-        pairs: frequencies,
-        layout: RotaryLayout::HALF_SPLIT_LEADING,
-        divisors: Some(RotaryDivisors {
-            weight: divisors,
-            bases,
-        }),
-        output: OutputRotary::None,
-    })
 }
 
 fn inspect_architecture(
@@ -380,11 +319,6 @@ fn inspect_architecture(
     let key_rows = product(&[kv_heads, width])?;
     let rms = |weight: WeightDescriptor| RmsNorm { weight, epsilon };
     let mut tensors = Tensors::new(&m)?;
-    let rope_freqs = if tensors.contains("rope_freqs.weight") {
-        Some(tensors.bind("rope_freqs.weight", &[width / 2])?)
-    } else {
-        None
-    };
     // Pair `p` rotates dimensions `(p, p + W/2)` at `base^(-2p/W)`.
     let rotary = if qwen3vl {
         let sections = <[u64; 4]>::try_from(m.counts("rope.dimension_sections")?).map_err(|_| {
@@ -402,9 +336,6 @@ fn inspect_architecture(
             sections: sections.into(),
             axis_pattern: vec![0, 1, 2],
         }
-    } else if let Some(weight) = rope_freqs {
-        llama32_scaled_rotary(width, base, context_limit, hidden, weight)
-            .unwrap_or(rotary::table(width, width, base)?)
     } else {
         rotary::table(width, width, base)?
     };
@@ -417,11 +348,11 @@ fn inspect_architecture(
     let output_norm = tensors.bind("output_norm.weight", &[hidden])?;
     let output = if tensors.contains("output.weight") {
         tensors.bind("output.weight", &[vocabulary, hidden])?
-    } else {
-        // Llama 3.2 1B/3B tie the output projection to the embedding in
-        // GGUF. The experimental engine probe admits that form by reusing
-        // the embedding descriptor rather than rejecting the artifact.
+    } else if qwen3 || qwen3vl {
+        // Qwen3 GGUFs tie the output projection to the embedding.
         embedding.clone()
+    } else {
+        return Err(Error::Unadmitted(vec![Feature::TiedOutput]));
     };
     let blocks = (0..block_count)
         .map(|index| {
@@ -524,6 +455,11 @@ fn inspect_architecture(
             .map(|projector| describe_audio_projector(projector, hidden))
             .transpose()?
     } else {
+        if qwen3 {
+            if let Some(projector) = projector {
+                validate_soprano_projector(projector, hidden)?;
+            }
+        }
         None
     };
 

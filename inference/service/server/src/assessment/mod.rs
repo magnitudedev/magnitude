@@ -1335,6 +1335,7 @@ mod tests {
             capabilities: magnitude_service_contracts::models::ModelCapabilities {
                 vision: false,
                 audio: false,
+                audio_output: false,
                 tools: false,
                 structured_output: false,
                 reasoning: magnitude_service_contracts::models::ModelReasoningCapabilities {
@@ -1672,6 +1673,7 @@ mod tests {
                 capabilities: magnitude_service_contracts::models::ModelCapabilities {
                     vision: false,
                     audio: false,
+                    audio_output: false,
                     tools: false,
                     structured_output: false,
                     reasoning: magnitude_service_contracts::models::ModelReasoningCapabilities {

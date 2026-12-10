@@ -647,6 +647,9 @@ mod schema {
     pub struct ModelCapabilities {
         pub vision: bool,
         pub audio: bool,
+        /// Older persisted assessments predate generated-audio capability and
+        /// decode as no audio output.
+        #[serde(default)]
         pub audio_output: bool,
         pub tools: bool,
         pub structured_output: bool,

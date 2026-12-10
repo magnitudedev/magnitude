@@ -1,7 +1,7 @@
 //! The Qwen3-ASR audio encoder/projector (`qwen3a`).
 
 use crate::Error;
-use magnitude_artifacts::gguf::{Directory, PROJECTOR_ARCHITECTURE, Scalar, Value};
+use magnitude_artifacts::gguf::{Directory, Scalar, Value, PROJECTOR_ARCHITECTURE};
 use magnitude_family_common::ProjectorMetadata;
 use magnitude_family_contracts::{
     ActivationDType, AudioAttention, AudioBlock, AudioConvolution, AudioDescription,
@@ -21,13 +21,57 @@ fn linear(weight: WeightDescriptor, bias: Option<WeightDescriptor>) -> VisionLin
     }
 }
 
+/// Validate the generated-audio projector metadata of Soprano's codec-token
+/// backbone. The vocoder's tensor inventory remains owned by the host loader;
+/// this family admission check is the contract that the artifact is actually
+/// a Soprano projector whose conditioning width feeds this decoder.
+pub fn validate_soprano_projector(directory: &Directory, target_width: u64) -> Result<(), Error> {
+    if directory
+        .value("general.architecture")
+        .and_then(Value::string)
+        != Some(PROJECTOR_ARCHITECTURE)
+        || directory.value("general.type").and_then(Value::string) != Some("mmproj")
+    {
+        return Err(Error::Projector);
+    }
+    if !matches!(
+        directory.value("clip.has_gen_audio_encoder"),
+        Some(Value::Scalar(Scalar::Bool(true)))
+    ) {
+        return Err(invalid("not a generated-audio projector"));
+    }
+    let meta = ProjectorMetadata::new(directory);
+    meta.ignore("clip.has_gen_audio_encoder");
+    if meta.string("clip.gen.audio.projector_type")? != "soprano" {
+        return Err(invalid("generated-audio projector type is not soprano"));
+    }
+    let projection = meta.integer("clip.gen.audio.projection_dim")?;
+    if projection != target_width {
+        return Err(invalid(format!(
+            "projector width {projection} differs from the target's {target_width}"
+        )));
+    }
+    let hidden = meta.integer("clip.gen.audio.embedding_length")?;
+    let intermediate = meta.integer("clip.gen.audio.feed_forward_length")?;
+    let depth = meta.bounded_block_count("clip.gen.audio.block_count")?;
+    let heads = meta.integer("clip.gen.audio.attention.head_count")?;
+    meta.positive_number("clip.gen.audio.attention.layer_norm_epsilon")?;
+    if hidden == 0 || intermediate == 0 || depth == 0 || heads == 0 || hidden % heads != 0 {
+        return Err(invalid("generated-audio encoder geometry is inconsistent"));
+    }
+    meta.finish()?;
+    Ok(())
+}
+
 /// Interpret a validated Qwen3-ASR mmproj inventory for a target of
 /// `target_width` without importing it.
 pub fn describe_audio_projector(
     directory: &Directory,
     target_width: u64,
 ) -> Result<Box<AudioDescription>, Error> {
-    if directory.value("general.architecture").and_then(Value::string)
+    if directory
+        .value("general.architecture")
+        .and_then(Value::string)
         != Some(PROJECTOR_ARCHITECTURE)
         || directory.value("general.type").and_then(Value::string) != Some("mmproj")
     {
@@ -94,11 +138,7 @@ pub fn describe_audio_projector(
                 &format!("a.conv2d.{index}.weight"),
                 &[channels, input, 3, 3],
             )?,
-            bias: vector(
-                &mut tensors,
-                &format!("a.conv2d.{index}.bias"),
-                channels,
-            )?,
+            bias: vector(&mut tensors, &format!("a.conv2d.{index}.bias"), channels)?,
         })
     };
     let convolutions = vec![convolution(1)?, convolution(2)?, convolution(3)?];
@@ -117,7 +157,9 @@ pub fn describe_audio_projector(
     let (position_rows, position_width) =
         tensors.matrix_or_batched_shape("a.position_embd.weight")?;
     if position_width != hidden {
-        return Err(invalid("position embedding width differs from encoder width"));
+        return Err(invalid(
+            "position embedding width differs from encoder width",
+        ));
     }
     let positions = AudioPositions::RepeatPerChunk {
         table: tensors.bind_matrix_or_batched("a.position_embd.weight", position_rows, hidden)?,
@@ -235,5 +277,9 @@ pub fn describe_audio_projector(
 }
 
 fn conv2d_out(length: u64) -> u64 {
-    if length == 0 { 0 } else { (length - 1) / 2 + 1 }
+    if length == 0 {
+        0
+    } else {
+        (length - 1) / 2 + 1
+    }
 }
