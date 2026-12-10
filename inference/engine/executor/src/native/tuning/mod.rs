@@ -369,7 +369,12 @@ pub const STREAMING_ROWS: u64 = 8;
 /// `alpha = 8.0`, admitting FP8/G3/s4 paths on coarse weights while tightening
 /// fine-weight bounds (`INT8` on `BF16`, `F16` activations), so stored searches
 /// run again to discover newly admissible candidates.
-pub const SEARCH_VERSION: u32 = 47;
+/// 48: invalidates poisoned `ReferenceFallback` records (and `prepared`
+/// markers) written prior to #417 (`412b2d975`) when `OnDevice::with_defaults_at`
+/// dropped distinct reference values on dependent launch parameters (e.g.
+/// `DOWN_TALL_K` on Metal `routed_experts`), so upgrading re-tunes cleanly
+/// instead of failing load against stale on-disk records.
+pub const SEARCH_VERSION: u32 = 48;
 /// The tuning budget of a served load: the time one first-load preparation
 /// spends tuning, on any device.
 pub const STANDARD_TUNING_BUDGET: Duration = Duration::from_secs(60);
