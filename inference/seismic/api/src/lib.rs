@@ -305,6 +305,27 @@ pub mod coverage {
             progress,
         )
     }
+
+    /// Like [`form_requests`], forming each request across explicit device
+    /// `configurations` (e.g. a non-floor Vulkan `FormationTarget`).
+    pub fn form_requests_on(
+        module: &Module,
+        toolchain: &Toolchain,
+        forming: &dyn Forming,
+        requests: &[KernelRequest],
+        configurations: &[Configuration],
+        progress: &Progress,
+    ) -> Vec<Result<(), RequestFailure>> {
+        let requests = lower_requests(module, toolchain, requests);
+        seismic_runtime::native::coverage::form_requests_on(
+            module.checked(),
+            toolchain,
+            forming,
+            &requests,
+            configurations,
+            progress,
+        )
+    }
 }
 /// Replay of the tuning search against recorded surveys (development).
 pub use seismic_runtime::native::replay;

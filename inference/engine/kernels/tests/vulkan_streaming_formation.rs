@@ -922,3 +922,247 @@ fn vulkan_readout_project_rows_gather_choice_forms_with_gather_lanes() {
         requests.len()
     );
 }
+
+/// Regression check for Issue #395 (Polaris / GCN4 Wave64 RADV, `!float16`,
+/// `!matrix`, `inline_calls: true`) and streamed CPU-sited decode coherency:
+/// 1. `vulkan/lib/routed/sited.glsl` reads recycled host-shared `site_output`
+///    (`Contract::Shared`) through `devicecoherent` (`streaming_coherent_u32_t` /
+///    `streaming_coherent_uvec4_t`) after an invocation-wide
+///    `streaming_acquire_fence()`, matching `control.glsl`, Metal `SYSTEM`, and
+///    CUDA `volatile`.
+/// 2. `routed_output_sited`, `routed_down_sited`, `routed_copy`, and the
+///    representative Qwen4 `IQ3_XXS` streamed MoE / HyperConnections / QSA
+///    kernels form cleanly under the Polaris RADV `FormationTarget`
+///    (`subgroup_lanes = 64`, `float16 = false`, `matrix = false`,
+///    `wide_accumulators = false`, `mixed_dot = false`, `inline_calls = true`,
+///    `maximal_reconvergence = true`), pass `spirv-val`, emit zero
+///    `OpCapability Float16`, and emit Device-scope `MakePointerVisible |
+///    NonPrivatePointer` loads in `routed_output_combine` and
+///    `routed_down_sited`.
+#[test]
+fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    let sited = include_str!("../kernels/vulkan/lib/routed/sited.glsl");
+    assert!(
+        sited.contains("streaming_acquire_fence();"),
+        "vulkan/lib/routed/sited.glsl must issue streaming_acquire_fence() on every invocation when answered"
+    );
+    assert!(
+        sited.contains("streaming_coherent_u32_t(") && sited.contains("streaming_coherent_uvec4_t("),
+        "vulkan/lib/routed/sited.glsl must read site_output through devicecoherent streaming_coherent_* references"
+    );
+    assert!(
+        !sited.contains("element_f32_at(") && !sited.contains("element_vec4_at("),
+        "vulkan/lib/routed/sited.glsl must not read host-shared site_output through non-coherent element_* loads"
+    );
+    let routed_copy = include_str!("../kernels/vulkan/routed_copy.comp");
+    assert!(
+        routed_copy.contains("streaming_load(SEISMIC_PTR(SEISMIC_BUFFER_STEP))"),
+        "vulkan/routed_copy.comp must read SEISMIC_BUFFER_STEP through streaming_load"
+    );
+
+    const POLARIS_RADV: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 2 * seismic_vulkan::SUBGROUP_WIDTH,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct PolarisRadvVerifier;
+    impl Forming for PolarisRadvVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_MEMORY_MODEL: u32 = 14;
+            const OP_CAPABILITY: u32 = 17;
+            const OP_TYPE_INT: u32 = 21;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_LOAD: u32 = 61;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_PTR_ACCESS_CHAIN: u32 = 67;
+            const MEMORY_MODEL_VULKAN: u32 = 3;
+            const CAP_FLOAT16: u32 = 9;
+            const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+            const SCOPE_DEVICE: u32 = 1;
+            const MEM_ALIGNED: u32 = 0x02;
+            const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
+            const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
+            const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
+            const COHERENT_LOAD_OPERANDS: u32 = MEM_MAKE_POINTER_VISIBLE | MEM_NON_PRIVATE_POINTER;
+
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[POLARIS_RADV] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut at = 5;
+                let mut saw_vmm = false;
+                let mut int32_types = HashSet::<u32>::new();
+                let mut u32_constants = HashMap::<u32, u32>::new();
+                let mut psb_ptr_types = HashSet::<u32>::new();
+                let mut psb_ptrs = HashSet::<u32>::new();
+                let mut device_coherent_loads = 0usize;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_MEMORY_MODEL if words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN => {
+                            saw_vmm = true;
+                        }
+                        OP_CAPABILITY if words >= 2 && module[at + 1] == CAP_FLOAT16 => {
+                            return Verdict::Failed(format!(
+                                "[POLARIS_RADV] {} emitted OpCapability Float16 with float16=false",
+                                entry.symbol
+                            ));
+                        }
+                        OP_TYPE_INT if words >= 4 && module[at + 2] == 32 => {
+                            int32_types.insert(module[at + 1]);
+                        }
+                        OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
+                            u32_constants.insert(module[at + 2], module[at + 3]);
+                        }
+                        OP_TYPE_POINTER
+                            if words >= 4 && module[at + 2] == STORAGE_PHYSICAL_STORAGE_BUFFER =>
+                        {
+                            psb_ptr_types.insert(module[at + 1]);
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
+                            if words >= 4 && psb_ptr_types.contains(&module[at + 1]) =>
+                        {
+                            psb_ptrs.insert(module[at + 2]);
+                        }
+                        OP_LOAD if words >= 5 && psb_ptrs.contains(&module[at + 3]) => {
+                            let mem_operands = module[at + 4];
+                            if (mem_operands & COHERENT_LOAD_OPERANDS) == COHERENT_LOAD_OPERANDS {
+                                let mut op_idx = at + 5;
+                                if (mem_operands & MEM_ALIGNED) != 0 {
+                                    op_idx += 1;
+                                }
+                                if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                    op_idx += 1;
+                                }
+                                if op_idx < at + words
+                                    && u32_constants.get(&module[op_idx]).copied() == Some(SCOPE_DEVICE)
+                                {
+                                    device_coherent_loads += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+                if !saw_vmm {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing OpMemoryModel ... Vulkan",
+                        entry.symbol
+                    ));
+                }
+                let is_sited_combine =
+                    entry.symbol == "routed_output_combine" || entry.symbol == "routed_down_sited";
+                if is_sited_combine && device_coherent_loads == 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad for site_output",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let g = Element::named("gguf_iq3_xxs").unwrap();
+    let w = Element::named("iq3xxs@rows16").unwrap();
+    let b = Element::bf16();
+    let f = Element::f32();
+    let requests = vec![
+        request("routed_output_sited", &[("A", b)], &[("H", 2560), ("SN", 4), ("IN", 4), ("K", 8)]),
+        request("routed_down_sited", &[("A", b), ("R", f)], &[("H", 2560), ("K", 8)]),
+        request("routed_copy", &[("U", w)], &[]),
+        request("routed_stage_host", &[("UG", w), ("UU", w), ("UD", w)], &[("K", 8)]),
+        request("routed_round", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w)], &[]),
+        request("routed_land", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w), ("A", b)], &[("K", 8)]),
+        request(
+            "routed_route_streamed",
+            &[("A", b), ("NW", b), ("RW", b), ("SRW", f), ("SGW", w), ("SUW", w)],
+            &[("H", 2560), ("PT", 1), ("NM", 2560), ("E", 256), ("K", 8), ("S", 640), ("ES", 0), ("TM", 256)],
+        ),
+        request(
+            "routed_output",
+            &[("A", b), ("EDW", w), ("SDW", w), ("NW", b)],
+            &[("H", 2560), ("K", 8), ("F", 640), ("SN", 4), ("IN", 4), ("S", 640)],
+        ),
+        request("stream_mix_down", &[("A", b), ("NW", b), ("DW", w), ("IW", b)], &[("H", 2560), ("S", 4), ("LR", 32), ("C", 1)]),
+        request("stream_mix_up", &[("A", b), ("NW", b), ("UW", w)], &[("H", 2560), ("S", 4), ("LR", 32)]),
+        request("pool_rows", &[("A", b), ("Y", f)], &[("P", 32), ("S", 64), ("GT", 0), ("PR", 0), ("TN", 0), ("RA", 0), ("RT", 0), ("RATE", 16)]),
+        request("indexer_score", &[("A", b)], &[("H", 4), ("P", 32), ("S", 64), ("RA", 0), ("RT", 0), ("NQ", 1), ("HW", 0)]),
+        request(
+            "attention_prefill",
+            &[("A", b)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 1025), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_decode",
+            &[("A", b)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+    ];
+    let configs = [Configuration::Vulkan(POLARIS_RADV)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &PolarisRadvVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed Polaris RADV formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}

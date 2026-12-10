@@ -22,7 +22,7 @@
 
 void routed_copy() {
     streaming_list_copy(SEISMIC_PTR(SEISMIC_BUFFER_SOURCE), SEISMIC_PTR(SEISMIC_BUFFER_LIST),
-        element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_STEP)), SEISMIC_PTR(SEISMIC_BUFFER_DESTINATION),
+        streaming_load(SEISMIC_PTR(SEISMIC_BUFFER_STEP)), SEISMIC_PTR(SEISMIC_BUFFER_DESTINATION),
         uint64_t(SEISMIC_SOURCE_STRIDE_0) * COPY_STRIDE_BYTES,
         gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y, gl_NumWorkGroups.x * gl_NumWorkGroups.y, 0u,
         gl_LocalInvocationIndex, gl_WorkGroupSize.x);
